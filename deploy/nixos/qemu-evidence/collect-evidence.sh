@@ -582,7 +582,7 @@ stop_post_probe() { # NAME [SYSTEMD-RUN PROPERTY...] -- COMMAND...
   shift
   dir="${PWD}/probes/${name}"
   mkdir -p "${dir}"
-  timeout 60 systemd-run --unit="probe-${name}" --wait --collect \
+  timeout 60 systemd-run --unit="probe-${name}" --wait --collect -E "PATH=${PATH}" \
     -p Type=exec -p "ExecStopPost=-${PWD}/probes/stop-post.sh ${dir}/stop-post probe-${name}" \
     "$@" >"${dir}/run-out" 2>"${dir}/run-err" || status=$?
   printf '%s\n' "${status}" >"${dir}/run-status"
@@ -594,6 +594,7 @@ stop_post_probe() { # NAME [SYSTEMD-RUN PROPERTY...] -- COMMAND...
 }
 stop_post_probe exit0 -- "${shell}" -c 'exit 0'
 stop_post_probe exit7 -- "${shell}" -c 'exit 7'
-stop_post_probe signal -- "${shell}" -c 'kill -KILL $$'
+# systemd turns `$$` into a literal `$`, so the process id of the shell is written `$$$$`.
+stop_post_probe signal -- "${shell}" -c 'kill -KILL $$$$'
 stop_post_probe timeout -p RuntimeMaxSec=2 -- "${shell}" -c 'sleep 100'
 stop_post_probe straggler -- "${shell}" -c 'sleep 300 </dev/null >/dev/null 2>&1 & exit 0'
