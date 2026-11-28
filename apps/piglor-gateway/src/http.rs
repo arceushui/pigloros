@@ -20,7 +20,7 @@ use crate::{
     MAX_EVENTS_RESPONSE_BYTES, MAX_HTTP_BODY_BYTES,
 };
 use axum::{
-    extract::{DefaultBodyLimit, FromRequestParts, RawQuery, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, RawQuery, Request, State},
     http::{
         header::{self, CONTENT_SECURITY_POLICY},
         request::Parts,
@@ -34,9 +34,10 @@ use axum::{
 use piglor_ledger::{render_html, LedgerView};
 use pos_core::{
     clock::{Seq, WallTime},
-    ActionRejected, CoreError, ErasureReferenceV1, TimelineId,
+    ActionRejected, CoreError, EntityId, ErasureReferenceV1, TimelineId,
 };
 use pos_plugin_ledger::NewPrediction;
+use pos_plugin_society::SocietySignal;
 use pos_runtime::ErasureHostStatusV1;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -624,6 +625,25 @@ impl<S: Send + Sync> FromRequestParts<S> for IdempotencyKey {
     }
 }
 
+struct SignalRequestBody {
+    entity_id: EntityId,
+    signal: SocietySignal,
+}
+
+impl<S: Send + Sync> FromRequest<S> for SignalRequestBody {
+    type Rejection = ProblemV1;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let ContractJson(body) =
+            ContractJson::<SignalRequest>::from_request(request, state).await?;
+        let entity_id = crate::parse_entity_id(&body.entity_id).map_err(ProblemV1::from)?;
+        Ok(Self {
+            entity_id,
+            signal: body.into_signal(),
+        })
+    }
+}
+
 async fn post_action(
     State(state): State<AppState>,
     ContractPath(id): ContractPath<String>,
@@ -659,10 +679,8 @@ async fn post_signal(
     State(state): State<AppState>,
     ContractPath(timeline_id): ContractPath<TimelineId>,
     authority: OperationAuthority<AppendSignalOperation>,
-    ContractJson(body): ContractJson<SignalRequest>,
+    SignalRequestBody { entity_id, signal }: SignalRequestBody,
 ) -> Result<impl IntoResponse, GatewayError> {
-    let entity_id = body.entity_id;
-    let signal = body.into_signal();
     let event =
         authority
             .acting_as(Some(entity_id))
