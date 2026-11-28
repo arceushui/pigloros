@@ -593,7 +593,7 @@ mod cases {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn proven_original_deletion_returns_process_evidence_without_signalling_a_reused_unit(
+    async fn a_deleted_cgroup_with_a_loaded_unit_still_requests_the_stop_and_sends_no_kill(
     ) -> TestResult {
         let mut fixture = Fixture::new(13)?;
         let host = fixture.host(Action::Fail, Action::Fail);
@@ -602,7 +602,26 @@ mod cases {
         assert_eq!(empty.basis(), AttemptCgroupEmptyBasis::Deleted);
         assert_eq!(empty.raw_events(), None);
         assert_eq!(empty.unit_name(), &fixture.unit);
-        assert!(host.calls()?.is_empty());
+        // An `active` unit whose cgroup is gone is stopped, or cleanup could not prove it absent;
+        // the failed stop does not change the process evidence, and no kill is sent.
+        let calls = host.calls()?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].operation, "stop");
+        assert_eq!(calls[0].unit, fixture.unit);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_never_returns_for_a_deleted_cgroup_is_cut_off_at_the_grace_deadline(
+    ) -> TestResult {
+        let mut fixture = Fixture::new(14)?;
+        let host = fixture.host(Action::Hang, Action::Ack);
+        fs::remove_dir_all(&fixture.directory)?;
+        let limits = deadlines()?;
+        let empty = fixture.bound.stop_processes(&host, limits).await?;
+        assert_eq!(empty.basis(), AttemptCgroupEmptyBasis::Deleted);
+        assert_eq!(Instant::now(), limits.grace);
+        assert_eq!(host.calls()?.len(), 1);
         Ok(())
     }
 
