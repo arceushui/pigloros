@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Re-derive the guest syscall trace names from the committed raw audit traces (ADR-069 R17, #444).
+
+A hand-edited `guest-syscall-trace-*.txt` or `syscall-table-*.txt` fails here, and the derivation's
+own refusals (an unknown or ambiguous number, a malformed line) are exercised.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent.parent
+DIRECTORY = ROOT / "crates/pos-reference/src/selector/installation"
+SCRIPT = DIRECTORY / "derive-guest-syscall-trace.py"
+SPEC = importlib.util.spec_from_file_location("derive_guest_syscall_trace", SCRIPT)
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError(f"cannot load {SCRIPT}")
+DERIVE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(DERIVE)
+
+
+def read_table_of(text: str) -> dict:
+    """The table the derivation reads from a file holding `text`."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "table.txt"
+        path.write_text(text)
+        return DERIVE.read_table(path)
+
+
+class DeriveGuestSyscallTrace(unittest.TestCase):
+    def test_the_committed_trace_names_are_the_derivation_of_the_raw_trace(self) -> None:
+        for architecture in DERIVE.ARCHITECTURES:
+            committed = (DIRECTORY / f"guest-syscall-trace-{architecture}.txt").read_text()
+            derived = "\n".join(DERIVE.derive(architecture)) + "\n"
+            self.assertEqual(committed, derived, architecture)
+
+    def test_the_raw_trace_holds_the_audit_rules_own_process(self) -> None:
+        for architecture in DERIVE.ARCHITECTURES:
+            raw = DERIVE.read_lines(DIRECTORY / f"guest-syscall-audit-{architecture}.txt")
+            commands = {command for _, command in DERIVE.parse_audit(raw)}
+            self.assertIn("auditctl", commands, architecture)
+
+    def test_the_committed_tables_are_whole_and_name_the_traced_calls(self) -> None:
+        for architecture in DERIVE.ARCHITECTURES:
+            table = DERIVE.read_table(DIRECTORY / f"syscall-table-{architecture}.txt")
+            self.assertGreater(len(table), 250, architecture)
+            self.assertEqual(table[0], "io_setup" if architecture == "aarch64" else "read")
+
+    def test_a_number_with_two_names_is_ambiguous_and_the_trace_refuses_it(self) -> None:
+        table = DERIVE.parse_table(
+            ["#define __NR_a 1", "#define __NR3264_b 2", "#define __NR_c 2", "#define x 3"]
+        )
+        self.assertEqual(table, {1: "a", 2: "b|c"})
+        with self.assertRaises(SystemExit):
+            DERIVE.trace_names([(2, "launcher")], table)
+
+    def test_names_are_sorted_and_distinct_without_the_audit_rules_process(self) -> None:
+        table = {1: "write", 2: "read", 3: "close"}
+        pairs = [(1, "a"), (2, "a"), (1, "b"), (3, "auditctl")]
+        self.assertEqual(DERIVE.trace_names(pairs, table), ["read", "write"])
+
+    def test_an_unknown_number_fails(self) -> None:
+        with self.assertRaises(SystemExit):
+            DERIVE.trace_names([(9, "launcher")], {1: "read"})
+
+    def test_a_malformed_audit_line_fails(self) -> None:
+        for line in ["", "12", "12 ", "x launcher", " 12 launcher"]:
+            with self.subTest(line=line), self.assertRaises(SystemExit):
+                DERIVE.parse_audit([line])
+
+    def test_a_malformed_table_line_fails(self) -> None:
+        for line in ["", "12", "12 a b", "x read"]:
+            with self.subTest(line=line), self.assertRaises(SystemExit):
+                read_table_of(line + "\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -441,7 +441,7 @@ fn guest_syscall_lists_hold_only_the_expected_process_names() -> TestResult {
     let directory = manifest_root().join("../../crates/pos-reference/src/selector/installation");
     for entry in fs::read_dir(directory)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        if name.starts_with("guest-syscalls-") {
+        if name.starts_with("guest-syscalls-") && !name.starts_with("guest-syscalls-extras-") {
             assert!(
                 GUEST_SYSCALL_FILES
                     .iter()
@@ -449,6 +449,59 @@ fn guest_syscall_lists_hold_only_the_expected_process_names() -> TestResult {
                 "{name} is not in GUEST_SYSCALL_FILES"
             );
         }
+    }
+    Ok(())
+}
+
+/// The syscalls the `terminal-hold` mode makes after systemd starts it, beyond what the launcher's
+/// startup makes (which the trace holds): the bounded sleep and the exit (ADR-069 R17-E7). A change
+/// of the mode that needs another call is a reviewed change to this list.
+const TERMINAL_HOLD_SYSCALLS: [&str; 3] = ["clock_nanosleep", "exit_group", "execve"];
+
+/// The sorted names of a data file, one per line; a line of an extras file is `name # why`, and the
+/// justification must not be empty.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn data_names(directory: &Path, file: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut names = Vec::new();
+    for line in fs::read_to_string(directory.join(file))?.lines() {
+        let (name, why) = line.split_once(" # ").unwrap_or((line, "-"));
+        assert!(
+            !name.is_empty() && !why.trim().is_empty(),
+            "{file}: {line:?}"
+        );
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+/// Each guest allow-list is exactly the trace it was derived from (the `guest-syscall-trace-*.txt`
+/// files, which `scripts/test_derive_guest_syscall_trace.py` re-derives from the committed raw
+/// audit trace, run 45975880285 of `diag/444-syscalls`), systemd's default sets, the reviewed
+/// extras (each with its justification) and the calls of the `terminal-hold` mode: nothing grows
+/// beyond them without a reviewed edit, and none of them is missing.
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn the_guest_allow_lists_are_exactly_the_reviewed_sets() -> TestResult {
+    let directory = manifest_root().join("../../crates/pos-reference/src/selector/installation");
+    for architecture in ["x86_64", "aarch64"] {
+        let mut expected = data_names(
+            &directory,
+            &format!("guest-syscall-trace-{architecture}.txt"),
+        )?;
+        expected.extend(data_names(
+            &directory,
+            "guest-syscalls-systemd-default.txt",
+        )?);
+        expected.extend(data_names(
+            &directory,
+            &format!("guest-syscalls-extras-{architecture}.txt"),
+        )?);
+        expected.extend(TERMINAL_HOLD_SYSCALLS.map(str::to_owned));
+        expected.sort_unstable();
+        expected.dedup();
+        let mut listed = data_names(&directory, &format!("guest-syscalls-{architecture}.txt"))?;
+        listed.sort_unstable();
+        assert_eq!(listed, expected, "{architecture}");
     }
     Ok(())
 }
