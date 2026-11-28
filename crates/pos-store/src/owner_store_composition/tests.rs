@@ -1,0 +1,406 @@
+#![cfg(any(test, feature = "test-support"))]
+//! ADR-137 L4 composition: lock order, the carried key, the identity-mismatch
+//! signal, quarantine retention and L5 (ADR-137 G3 L rules, ADR-123 Amendment
+//! 1 hosted cases).
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::sync::Arc;
+
+use pos_core::{
+    GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
+    GatewayModeProfileRefV1,
+};
+use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
+use rusqlite::Connection;
+
+use super::{OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1};
+use crate::owner_store_binding::{
+    is_claimed, release_identity, OwnerStoreBindingErrorV1, OwnerStoreContextV1,
+};
+use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1::{Exclusive, Shared};
+use crate::sqlite::gateway_consent_lease::{ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1};
+use crate::sqlite::owner_store_binding::FAIL_MANAGED_CLOSE;
+use crate::sqlite::SqliteStore;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type Refusal = OwnerStoreCompositionErrorV1;
+
+const MAIN: &str = "store.db";
+const CHILD: &str = ".pigloros-store-namespace-v1";
+const KEPT: &str = "store.db.kept";
+const NO_SETUP: &str = "PRAGMA user_version = 0";
+const LEASE_HELD: Refusal = Refusal::Lease(GatewayConsentLeaseErrorV1::LeaseHeld);
+const UNAVAILABLE: Refusal = Refusal::Store(OwnerStoreBindingErrorV1::Unavailable);
+const QUARANTINED: Refusal = Refusal::Store(OwnerStoreBindingErrorV1::Quarantined);
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    context: Arc<OwnerStoreContextV1>,
+}
+
+fn private_directory() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+fn profile() -> TestResult<GatewayModeProfileRefV1> {
+    Ok(GatewayModeProfileRefV1::try_new(
+        "owner-store-composition-test",
+        [9; 32],
+    )?)
+}
+
+/// Create an ordinary store at `path`, optionally bound, and close it.
+fn create_store(path: &Path, bind: bool) -> TestResult {
+    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+    if bind {
+        store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile()?))?;
+    }
+    Ok(())
+}
+
+/// Create a closed ordinary store at `MAIN`, optionally bound, run `setup` on
+/// it, make it private and install it.
+fn create_installed(directory: &Path, bind: bool, setup: &str) -> TestResult {
+    let path = directory.join(MAIN);
+    create_store(&path, bind)?;
+    Connection::open(&path)?.execute_batch(setup)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    install_owner_store_namespace_v1(directory, MAIN)?;
+    Ok(())
+}
+
+fn fixture(bind: bool, setup: &str) -> TestResult<Fixture> {
+    let directory = private_directory()?;
+    create_installed(directory.path(), bind, setup)?;
+    Ok(Fixture {
+        directory,
+        context: Arc::new(OwnerStoreContextV1::default()),
+    })
+}
+
+fn installed() -> TestResult<Fixture> {
+    fixture(true, NO_SETUP)
+}
+
+fn with_failed_close<T>(action: impl FnOnce() -> T) -> T {
+    FAIL_MANAGED_CLOSE.with(|flag| flag.set(true));
+    let result = action();
+    FAIL_MANAGED_CLOSE.with(|flag| flag.set(false));
+    result
+}
+
+impl Fixture {
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn context(&self) -> Arc<OwnerStoreContextV1> {
+        Arc::clone(&self.context)
+    }
+
+    fn leased(&self) -> Result<OwnerStoreRootGuardV1, Refusal> {
+        OwnerStoreRootGuardV1::lock_leased(self.path(), MAIN)
+    }
+
+    fn lease_free(&self) -> Result<OwnerStoreRootGuardV1, Refusal> {
+        OwnerStoreRootGuardV1::lock_lease_free(self.path(), MAIN, Shared)
+    }
+
+    /// Whether another participant can take the mode lock of `name`
+    /// exclusively right now; the attempt is released again.
+    fn exclusive(&self, name: &str) -> Result<(), Refusal> {
+        OwnerStoreRootGuardV1::lock_lease_free(self.path(), name, Exclusive).map(drop)
+    }
+
+    /// Whether another lease holder can take the lease of `name` right now;
+    /// the attempt is released again.
+    fn lease_again(&self, name: &str) -> Result<(), Refusal> {
+        OwnerStoreRootGuardV1::lock_leased(self.path(), name).map(drop)
+    }
+
+    /// The registry key of the file now at `name`.
+    fn key(&self, name: &str) -> TestResult<[u64; 2]> {
+        let metadata = std::fs::metadata(self.path().join(name))?;
+        Ok([metadata.dev(), metadata.ino()])
+    }
+
+    /// A rename race after the guard's pre-screen: move the main file to
+    /// `KEPT` and install a new bound store at `MAIN`. Returns its key.
+    fn replace_main(&self) -> TestResult<[u64; 2]> {
+        std::fs::rename(self.path().join(MAIN), self.path().join(KEPT))?;
+        create_installed(self.path(), true, NO_SETUP)?;
+        self.key(MAIN)
+    }
+
+    /// The stored lease generations, as text so no row is read as a number.
+    fn stored_generations(&self) -> TestResult<String> {
+        Ok(Connection::open(self.path().join(MAIN))?.query_row(
+            "SELECT coalesce(group_concat(generation), '') FROM gateway_consent_lease",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+#[test]
+fn a_leased_composition_commits_l5_and_retires_both_locks() -> TestResult {
+    let fixture = installed()?;
+    let guard = fixture.leased()?;
+    let key = fixture.key(MAIN)?;
+    let composed = guard.open(fixture.context())?;
+    assert_eq!(
+        composed.generation.map(ConsentLeaseGenerationV1::get),
+        Some(1)
+    );
+    assert_eq!(
+        composed.store.store_file_id(),
+        SubjectStoreFileIdV1::Linux {
+            device: key[0],
+            inode: key[1],
+        }
+    );
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    composed.store.close()?;
+    // The lock witnesses live for the process lifetime, beyond the store.
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert_eq!(fixture.stored_generations()?, "1");
+    Ok(())
+}
+
+#[test]
+fn a_leased_composition_increments_the_stored_generation() -> TestResult {
+    let fixture = fixture(true, "INSERT INTO gateway_consent_lease VALUES (1, 1, 4)")?;
+    let composed = fixture.leased()?.open(fixture.context())?;
+    assert_eq!(
+        composed.generation.map(ConsentLeaseGenerationV1::get),
+        Some(5)
+    );
+    composed.store.close()?;
+    assert_eq!(fixture.stored_generations()?, "5");
+    Ok(())
+}
+
+#[test]
+fn a_lease_free_composition_takes_no_lease_and_commits_nothing() -> TestResult {
+    let fixture = installed()?;
+    let composed = fixture.lease_free()?.open(fixture.context())?;
+    assert_eq!(composed.generation, None);
+    assert_eq!(fixture.lease_again(MAIN), Ok(()));
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    composed.store.close()?;
+    assert_eq!(fixture.stored_generations()?, "");
+    Ok(())
+}
+
+#[test]
+fn an_exclusive_mode_lock_excludes_every_other_participant() -> TestResult {
+    let fixture = installed()?;
+    let composed = OwnerStoreRootGuardV1::lock_lease_free(fixture.path(), MAIN, Exclusive)?
+        .open(fixture.context())?;
+    assert_eq!(fixture.leased().err(), Some(Refusal::StoreLockUnavailable));
+    assert_eq!(
+        fixture.lease_free().err(),
+        Some(Refusal::StoreLockUnavailable)
+    );
+    composed.store.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_failed_pre_screen_is_the_fixed_unavailable_result() -> TestResult {
+    let fixture = installed()?;
+    assert_eq!(
+        OwnerStoreRootGuardV1::lock_leased(fixture.path(), "absent.db").err(),
+        Some(UNAVAILABLE)
+    );
+    std::fs::set_permissions(
+        fixture.path().join(MAIN),
+        std::fs::Permissions::from_mode(0o644),
+    )?;
+    assert_eq!(fixture.lease_free().err(), Some(UNAVAILABLE));
+    Ok(())
+}
+
+#[test]
+fn an_uninstalled_store_refuses_at_the_mode_lock() -> TestResult {
+    let directory = private_directory()?;
+    let path = directory.path().join(MAIN);
+    drop(SqliteStore::open(path.to_str().ok_or("path")?)?);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    assert_eq!(
+        OwnerStoreRootGuardV1::lock_leased(directory.path(), MAIN).err(),
+        Some(Refusal::StoreLockUnavailable)
+    );
+    Ok(())
+}
+
+/// Remove the reserved entry of the coordination child whose name starts
+/// with `prefix`.
+fn remove_entry(fixture: &Fixture, prefix: &str) -> TestResult {
+    let entry = std::fs::read_dir(fixture.path().join(CHILD))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix))
+        })
+        .ok_or("reserved entry missing")?;
+    Ok(std::fs::remove_file(entry)?)
+}
+
+#[test]
+fn a_missing_lease_entry_refuses_and_releases_the_mode_lock() -> TestResult {
+    let fixture = installed()?;
+    remove_entry(&fixture, "gateway-consent-lease.v1.")?;
+    assert_eq!(
+        fixture.leased().err(),
+        Some(Refusal::Lease(GatewayConsentLeaseErrorV1::LeaseUnavailable))
+    );
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_refused_mode_lock_wins_over_a_held_lease() -> TestResult {
+    let fixture = installed()?;
+    let holder = fixture.leased()?;
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    remove_entry(&fixture, "gateway-mode.v1.")?;
+    assert_eq!(
+        fixture.lease_again(MAIN),
+        Err(Refusal::StoreLockUnavailable)
+    );
+    drop(holder);
+    Ok(())
+}
+
+#[test]
+fn a_leased_mismatch_releases_the_lease_then_the_mode_lock() -> TestResult {
+    let fixture = installed()?;
+    let guard = fixture.leased()?;
+    let replaced = fixture.replace_main()?;
+    assert_eq!(
+        guard.open(fixture.context()).err(),
+        Some(Refusal::Lease(
+            GatewayConsentLeaseErrorV1::LeaseIdentityMismatch
+        ))
+    );
+    assert!(!is_claimed(replaced));
+    assert_eq!(fixture.exclusive(KEPT), Ok(()));
+    assert_eq!(fixture.lease_again(KEPT), Ok(()));
+    // Admission is idle again and the replacement is unclaimed.
+    let composed = fixture.leased()?.open(fixture.context())?;
+    assert_eq!(
+        composed.generation.map(ConsentLeaseGenerationV1::get),
+        Some(1)
+    );
+    composed.store.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_lease_free_mismatch_is_the_fixed_unavailable_result() -> TestResult {
+    let fixture = installed()?;
+    let guard = fixture.lease_free()?;
+    fixture.replace_main()?;
+    assert_eq!(guard.open(fixture.context()).err(), Some(UNAVAILABLE));
+    assert_eq!(fixture.exclusive(KEPT), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_mismatch_with_an_unproven_disposal_retains_both_locks() -> TestResult {
+    let fixture = installed()?;
+    let guard = fixture.leased()?;
+    let replaced = fixture.replace_main()?;
+    let opened = with_failed_close(|| guard.open(fixture.context()));
+    assert_eq!(opened.err(), Some(QUARANTINED));
+    assert_eq!(fixture.exclusive(KEPT), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(KEPT), Err(LEASE_HELD));
+    assert!(is_claimed(replaced));
+    // This test's own quarantine took the claim.
+    release_identity(replaced);
+    Ok(())
+}
+
+#[test]
+fn a_lease_free_mismatch_with_an_unproven_disposal_keeps_the_mode_lock() -> TestResult {
+    let fixture = installed()?;
+    let guard = fixture.lease_free()?;
+    let replaced = fixture.replace_main()?;
+    let opened = with_failed_close(|| guard.open(fixture.context()));
+    assert_eq!(opened.err(), Some(QUARANTINED));
+    assert_eq!(fixture.exclusive(KEPT), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(KEPT), Ok(()));
+    release_identity(replaced);
+    Ok(())
+}
+
+#[test]
+fn another_constructor_refusal_releases_both_locks() -> TestResult {
+    let fixture = fixture(false, NO_SETUP)?;
+    assert_eq!(
+        fixture.leased()?.open(fixture.context()).err(),
+        Some(Refusal::Store(OwnerStoreBindingErrorV1::ModeBinding(
+            GatewayModeBindingErrorV1::Unbound
+        )))
+    );
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    assert_eq!(fixture.lease_again(MAIN), Ok(()));
+    Ok(())
+}
+
+const EXHAUSTED: &str = "INSERT INTO gateway_consent_lease VALUES (1, 1, 9223372036854775807)";
+
+#[test]
+fn a_refused_l5_closes_the_store_and_releases_both_locks() -> TestResult {
+    let fixture = fixture(true, EXHAUSTED)?;
+    assert_eq!(
+        fixture.leased()?.open(fixture.context()).err(),
+        Some(Refusal::Lease(
+            GatewayConsentLeaseErrorV1::GenerationExhausted
+        ))
+    );
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    assert_eq!(fixture.lease_again(MAIN), Ok(()));
+    // The proven close released the slot, the claim and admission.
+    let composed = fixture.lease_free()?.open(fixture.context())?;
+    composed.store.close()?;
+    assert_eq!(fixture.stored_generations()?, "9223372036854775807");
+    Ok(())
+}
+
+#[test]
+fn a_refused_l5_with_an_unproven_close_retains_both_locks() -> TestResult {
+    let fixture = fixture(true, EXHAUSTED)?;
+    let key = fixture.key(MAIN)?;
+    let guard = fixture.leased()?;
+    let opened = with_failed_close(|| guard.open(fixture.context()));
+    assert_eq!(opened.err(), Some(QUARANTINED));
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert!(is_claimed(key));
+    release_identity(key);
+    Ok(())
+}
+
+#[test]
+fn every_refusal_has_a_fixed_text() {
+    for (refusal, text) in [
+        (
+            Refusal::StoreLockUnavailable,
+            "protected store mode lock unavailable",
+        ),
+        (LEASE_HELD, "gateway consent lease held"),
+        (QUARANTINED, "protected owner store quarantined"),
+    ] {
+        assert_eq!(refusal.to_string(), text);
+    }
+}

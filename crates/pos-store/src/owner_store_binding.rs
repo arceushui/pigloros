@@ -89,6 +89,13 @@ pub enum OwnerStoreBindingErrorV1 {
     /// refuses owner readiness (ADR-110 E20 LC3). The connection was closed.
     #[error("protected owner store mode binding refused")]
     ModeBinding(GatewayModeBindingErrorV1),
+    /// The proven main identity differs from the root guard's pre-screen key
+    /// (ADR-123 Amendment 1 §5). Managed disposal of the connection was
+    /// proven: witnesses rechecked, connection closed under the interlock and
+    /// the identity claim released. Schema validation and the mode binding
+    /// did not run. It carries no identity, path or count.
+    #[error("protected owner store identity mismatch")]
+    IdentityMismatch,
     /// Closure was unproved or the native identity changed. The native
     /// connection and witnesses stay retained until process exit, the context
     /// is permanently quarantined and the main file's identity is refused by
@@ -862,12 +869,24 @@ mod tests {
                 "protected owner store mode binding refused",
             ),
             (
+                OwnerStoreBindingErrorV1::IdentityMismatch,
+                "protected owner store identity mismatch",
+            ),
+            (
                 OwnerStoreBindingErrorV1::Quarantined,
                 "protected owner store quarantined",
             ),
         ] {
             assert_eq!(error.to_string(), text);
         }
+    }
+
+    #[test]
+    fn the_identity_mismatch_carries_no_payload() {
+        assert_eq!(
+            format!("{:?}", OwnerStoreBindingErrorV1::IdentityMismatch),
+            "IdentityMismatch"
+        );
     }
 
     #[test]

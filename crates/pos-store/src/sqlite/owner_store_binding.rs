@@ -40,15 +40,21 @@
 //! `Unavailable` with disposal: the connection's native owner is uncertain.
 //! This is conservative and reachable only in test-support builds.
 //!
-//! A proven identity that differs from the caller's pre-screen key returns
-//! the fixed `Unavailable` before the schema or mode binding is touched
-//! (ADR-123 §6 fixes plain `Unavailable` only for lease-free writers). The
-//! mapping for a lease holder is undefined here: ADR-137 L5 step 5 requires
-//! `LeaseIdentityMismatch`, but `Unavailable` is also returned for a busy
-//! interlock or transaction, an unsafe or non-WAL file, a schema failure and
-//! a retained identity, so `serve` cannot tell a mismatch from them. An
-//! ADR-123/ADR-137 erratum that adds a distinguishable mismatch signal is
-//! needed before activation in #1438.
+//! The constructor takes the root guard of
+//! [`crate::owner_store_composition`] by reference and reads the pre-screen
+//! key from it; it takes no separate key argument. A proven identity that
+//! differs from that key is checked once, right after the proof and before
+//! the schema or mode binding is touched (ADR-137 L4 step 5). It returns the
+//! payload-free `IdentityMismatch` only after proven disposal, otherwise the
+//! quarantine result `Quarantined`; the composition maps both onto the lease
+//! holders and the lease-free participants (ADR-123 Amendment 1 §5, ADR-137
+//! Amendment 1 change C).
+//!
+//! Schema validation at the qualified open also checks the exact shapes of
+//! the ADR-137 objects that only a writable open creates: the
+//! `gateway_consent_lease` table, the `consent_revocation_journal` table, its
+//! single-`Pending` index and `idx_events_entity_type`. The store is never
+//! initialized, so a store without them fails closed.
 
 use std::fmt;
 #[cfg(not(test))]
@@ -70,6 +76,7 @@ use crate::owner_store_binding::{
     claim_identity, is_claimed, release_identity, OwnerStoreBindingErrorV1, OwnerStoreContextV1,
     OwnerStoreWitnessesV1,
 };
+use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
 
 #[cfg(test)]
@@ -84,7 +91,7 @@ thread_local! {
     /// Test-only seam: the diagnostic's length-limit restore fails.
     static FAIL_LIMIT_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only seam: the managed `Connection::close` fails.
-    static FAIL_MANAGED_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_MANAGED_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only seam: the guarded `COMMIT` or `ROLLBACK` fails.
     static FAIL_TRANSACTION_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only seam: setup panics after the connection opened.
@@ -209,11 +216,12 @@ impl ProtectedStoreFileBindingV1<'_> {
 }
 
 impl QualifiedSqliteStoreV1 {
-    /// Bind the installed store `main_basename` in an explicit private test
-    /// database directory (ADR-123 §4–§6, ADR-110 E20 LC1 step 5).
+    /// Bind the installed store that the root guard `witnesses` pre-screened
+    /// (ADR-123 §4–§6, ADR-110 E20 LC1 step 5).
     ///
-    /// `pre_screen_key` is the main-file candidate the caller pre-screened
-    /// and keyed its in-child Gateway mode lock on. The order is: shared
+    /// `witnesses` holds the pre-screen key, its in-child Gateway mode lock
+    /// and any consent lease; the constructor reads the directory, the main
+    /// basename and the key from it by reference. The order is: shared
     /// admission, the context's native slot, the filesystem interlock,
     /// screening and empty-companion provisioning, the proof that the
     /// interlock's directory and main file are the screened ones, a read-write
@@ -221,27 +229,29 @@ impl QualifiedSqliteStoreV1 {
     /// then one setup `BEGIN IMMEDIATE` holding the native proof, schema
     /// validation (the store is never initialized) and the LC3 mode attach:
     /// `load_mode_binding`, then `attach_mode_binding` to that record's
-    /// profile. The proven identity must equal `pre_screen_key`; that is
-    /// checked right after the proof, before the schema or the mode binding.
+    /// profile. The proven identity must equal the pre-screen key; that is
+    /// checked once, right after the proof, before the schema or the mode
+    /// binding.
     ///
     /// # Errors
     /// Returns `Admission` before any lower lock. A full native slot, an
     /// unavailable interlock, a refused screening or open, a failed check, a
-    /// busy setup transaction, a failed schema validation or an identity that
-    /// differs from `pre_screen_key` return `Unavailable`; an unbound or
-    /// mismatched mode binding returns `ModeBinding`. In those cases the
-    /// connection, if opened, was closed under the interlock after a witness
-    /// recheck. A failed native proof, a failed length-limit restore or an
-    /// unproved close returns `Quarantined`. A main file whose connection a
-    /// quarantined or dropped handle retained, or that a live handle holds, is
-    /// `Unavailable` to every other context in this process before any native
-    /// open, and the live handle is unaffected.
+    /// busy setup transaction or a failed schema validation return
+    /// `Unavailable`; an identity that differs from the pre-screen key
+    /// returns `IdentityMismatch`; an unbound or mismatched mode binding
+    /// returns `ModeBinding`. In those cases the connection, if opened, was
+    /// closed under the interlock after a witness recheck and its identity
+    /// claim released. A failed native proof, a failed length-limit restore
+    /// or an unproved close, also after a mismatch, returns `Quarantined`
+    /// and retains the connection and its witnesses. A main file whose
+    /// connection a quarantined or dropped handle retained, or that a live
+    /// handle holds, is `Unavailable` to every other context in this process
+    /// before any native open, and the live handle is unaffected.
     pub fn open(
         context: Arc<OwnerStoreContextV1>,
-        test_database_directory: &Path,
-        main_basename: &str,
-        pre_screen_key: SubjectStoreFileIdV1,
+        witnesses: &OwnerStoreRootGuardV1,
     ) -> Result<Self, OwnerStoreBindingErrorV1> {
+        let main_basename = witnesses.main_basename();
         let admitted = context
             .admission()
             .try_enter()
@@ -249,9 +259,9 @@ impl QualifiedSqliteStoreV1 {
         let outcome = if context.claim_native_slot() {
             bind(
                 &admitted,
-                test_database_directory,
+                witnesses.directory(),
                 main_basename,
-                pre_screen_key,
+                witnesses.pre_screen_key(),
             )
             .inspect_err(|step| step.release_refused_slot(&context))
         } else {
@@ -488,7 +498,8 @@ fn open_native(path: &Path) -> Option<Retained<SqliteStore>> {
 /// Claim the main file's identity, then configure, prove and attach inside the
 /// setup transaction; dispose of the connection and release the claim on a
 /// proved refusal. A retained connection keeps the claim. The identity check
-/// follows the proof at once.
+/// follows the proof at once; a mismatch is a refusal like any other, so it
+/// is `IdentityMismatch` only after proven disposal and otherwise retains.
 fn bind_native(
     mut store: Retained<SqliteStore>,
     witnesses: OwnerStoreWitnessesV1,
@@ -508,7 +519,7 @@ fn bind_native(
         .and_then(|native_witnesses| {
             let attached = (file_id == pre_screen_key)
                 .then_some(())
-                .ok_or(OwnerStoreBindingErrorV1::Unavailable)
+                .ok_or(OwnerStoreBindingErrorV1::IdentityMismatch)
                 .and_then(|()| {
                     validate_and_attach(&mut ProtectedStoreFileBindingV1 {
                         store: &mut store,
@@ -591,8 +602,9 @@ fn restore_limit(conn: &Connection, saved: i32) -> rusqlite::Result<()> {
         .map(|_| ())
 }
 
-/// Validate the existing schema without initializing it (ADR-123 §4), then
-/// attach the persisted mode binding to its own profile (ADR-110 E20 LC3).
+/// Validate the existing schema without initializing it (ADR-123 §4),
+/// including the ADR-137 objects only a writable open creates, then attach
+/// the persisted mode binding to its own profile (ADR-110 E20 LC3).
 fn validate_and_attach(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
 ) -> Result<(), OwnerStoreBindingErrorV1> {
@@ -601,6 +613,8 @@ fn validate_and_attach(
     binding
         .store()
         .finish_open(false, true)
+        .and_then(|()| binding.store().validate_consent_revocation_journal_schema())
+        .and_then(|()| binding.store().validate_gateway_consent_lease_schema())
         .map_err(|_| OwnerStoreBindingErrorV1::Unavailable)
         .and_then(|()| {
             attach_owner_mode(binding.store())
@@ -786,6 +800,7 @@ mod tests {
     use super::*;
     use crate::owner_store_admission::OwnerStoreAdmissionV1;
     use crate::owner_store_installation::install_owner_store_namespace_v1;
+    use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -798,7 +813,7 @@ mod tests {
     struct Fixture {
         directory: tempfile::TempDir,
         key: SubjectStoreFileIdV1,
-        other_key: SubjectStoreFileIdV1,
+        guard: OwnerStoreRootGuardV1,
         context: Arc<OwnerStoreContextV1>,
     }
 
@@ -808,8 +823,6 @@ mod tests {
         /// not seen as claimed by a later test.
         fn drop(&mut self) {
             super::retained::reclaim();
-            // `other_key` is only a neighbouring inode number; it may be a
-            // concurrent test's real file, so its claim is never released.
             if let SubjectStoreFileIdV1::Linux { device, inode } = self.key {
                 release_identity([device, inode]);
             }
@@ -818,29 +831,36 @@ mod tests {
 
     impl Fixture {
         fn open(&self) -> Result<QualifiedSqliteStoreV1, OwnerStoreBindingErrorV1> {
-            self.open_with(self.key)
+            self.open_with(&self.guard)
         }
 
         fn open_with(
             &self,
-            key: SubjectStoreFileIdV1,
+            guard: &OwnerStoreRootGuardV1,
         ) -> Result<QualifiedSqliteStoreV1, OwnerStoreBindingErrorV1> {
-            QualifiedSqliteStoreV1::open(
-                Arc::clone(&self.context),
-                self.directory.path(),
-                MAIN,
-                key,
-            )
+            QualifiedSqliteStoreV1::open(Arc::clone(&self.context), guard)
         }
 
         /// Open through a brand-new context for the same file.
         fn open_fresh_context(&self) -> Result<QualifiedSqliteStoreV1, OwnerStoreBindingErrorV1> {
-            QualifiedSqliteStoreV1::open(
-                Arc::new(OwnerStoreContextV1::default()),
-                self.directory.path(),
-                MAIN,
-                self.key,
-            )
+            QualifiedSqliteStoreV1::open(Arc::new(OwnerStoreContextV1::default()), &self.guard)
+        }
+
+        /// A fresh lease-free root guard on the file now at the main name.
+        fn lock(&self) -> TestResult<OwnerStoreRootGuardV1> {
+            Ok(lock_lease_free(self.directory.path())?)
+        }
+
+        /// A rename race after the pre-screen: move the main file away and
+        /// install a new store, optionally bound, at its name. Returns the new
+        /// main file's registry key.
+        fn replace_main(&self, bind: bool) -> TestResult<[u64; 2]> {
+            std::fs::rename(self.path(""), self.path(".kept"))?;
+            create_store(self.directory.path(), bind)?;
+            std::fs::set_permissions(self.path(""), std::fs::Permissions::from_mode(0o600))?;
+            install_owner_store_namespace_v1(self.directory.path(), MAIN)?;
+            let metadata = std::fs::metadata(self.path(""))?;
+            Ok([metadata.dev(), metadata.ino()])
         }
 
         fn path(&self, suffix: &str) -> PathBuf {
@@ -881,6 +901,26 @@ mod tests {
             .tempdir()
     }
 
+    fn lock_lease_free(
+        directory: &Path,
+    ) -> Result<OwnerStoreRootGuardV1, crate::owner_store_composition::OwnerStoreCompositionErrorV1>
+    {
+        OwnerStoreRootGuardV1::lock_lease_free(directory, MAIN, OwnerStoreModeLockKindV1::Shared)
+    }
+
+    /// Create an ordinary store at the main name, optionally bound to the
+    /// test profile, and close it.
+    fn create_store(directory: &Path, bind: bool) -> TestResult {
+        let path = directory.join(MAIN);
+        let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+        if bind {
+            store.bind_empty_store_mode(
+                GatewayModeBindingHostV1::new().authorize_bind(profile()?),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Make the closed store private, install it and record its identity.
     fn install(directory: tempfile::TempDir) -> TestResult<Fixture> {
         let path = directory.path().join(MAIN);
@@ -892,10 +932,7 @@ mod tests {
                 device: metadata.dev(),
                 inode: metadata.ino(),
             },
-            other_key: SubjectStoreFileIdV1::Linux {
-                device: metadata.dev(),
-                inode: metadata.ino().wrapping_add(1),
-            },
+            guard: lock_lease_free(directory.path())?,
             directory,
             context: Arc::new(OwnerStoreContextV1::default()),
         })
@@ -904,15 +941,15 @@ mod tests {
     /// An ordinary store, optionally bound to the test profile, installed.
     fn installed(bind: bool) -> TestResult<Fixture> {
         let directory = private_directory()?;
-        {
-            let path = directory.path().join(MAIN);
-            let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
-            if bind {
-                store.bind_empty_store_mode(
-                    GatewayModeBindingHostV1::new().authorize_bind(profile()?),
-                )?;
-            }
-        }
+        create_store(directory.path(), bind)?;
+        install(directory)
+    }
+
+    /// A complete bound store whose `repair` statements ran after it closed.
+    fn installed_repaired(repair: &str) -> TestResult<Fixture> {
+        let directory = private_directory()?;
+        create_store(directory.path(), true)?;
+        Connection::open(directory.path().join(MAIN))?.execute_batch(repair)?;
         install(directory)
     }
 
@@ -1095,29 +1132,74 @@ mod tests {
     }
 
     #[test]
-    fn a_proven_identity_other_than_the_pre_screen_key_is_disposed() -> TestResult {
+    fn a_proven_identity_other_than_the_pre_screen_key_is_a_disposed_mismatch() -> TestResult {
         let fixture = installed(true)?;
+        let replaced = fixture.replace_main(true)?;
         assert_eq!(
-            fixture.open_with(fixture.other_key).err(),
-            Some(OwnerStoreBindingErrorV1::Unavailable)
+            fixture.open().err(),
+            Some(OwnerStoreBindingErrorV1::IdentityMismatch)
         );
-        closed(fixture.open()?)?;
+        // Disposal released the slot and the claim, and admission is idle.
+        assert!(!is_claimed(replaced));
+        assert_eq!(
+            fixture.open().err(),
+            Some(OwnerStoreBindingErrorV1::IdentityMismatch)
+        );
+        let reopened = fixture.open_with(&fixture.lock()?)?;
+        assert_eq!(
+            reopened.store_file_id(),
+            SubjectStoreFileIdV1::Linux {
+                device: replaced[0],
+                inode: replaced[1],
+            }
+        );
+        closed(reopened)?;
         Ok(())
     }
 
     #[test]
     fn the_key_mismatch_is_checked_before_the_mode_binding() -> TestResult {
         let fixture = installed(false)?;
-        assert_eq!(
-            fixture.open_with(fixture.other_key).err(),
-            Some(OwnerStoreBindingErrorV1::Unavailable)
-        );
+        fixture.replace_main(false)?;
         assert_eq!(
             fixture.open().err(),
+            Some(OwnerStoreBindingErrorV1::IdentityMismatch)
+        );
+        assert_eq!(
+            fixture.open_with(&fixture.lock()?).err(),
             Some(OwnerStoreBindingErrorV1::ModeBinding(
                 GatewayModeBindingErrorV1::Unbound
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_qualified_open_validates_the_activation_schema_objects() -> TestResult {
+        for repair in [
+            "DROP TABLE gateway_consent_lease",
+            "DROP TABLE gateway_consent_lease;
+             CREATE TABLE gateway_consent_lease (
+                 singleton INTEGER NOT NULL PRIMARY KEY,
+                 format_version INTEGER NOT NULL,
+                 generation INTEGER NOT NULL)",
+            "DROP TABLE consent_revocation_journal",
+            "DROP INDEX consent_revocation_single_pending",
+            "DROP INDEX idx_events_entity_type",
+        ] {
+            let fixture = installed_repaired(repair)?;
+            assert_eq!(
+                fixture.open().err(),
+                Some(OwnerStoreBindingErrorV1::Unavailable),
+                "{repair}"
+            );
+            assert_eq!(
+                fixture.open().err(),
+                Some(OwnerStoreBindingErrorV1::Unavailable),
+                "{repair}"
+            );
+        }
+        closed(installed_repaired("PRAGMA user_version = 0")?.open()?)?;
         Ok(())
     }
 
@@ -1230,11 +1312,24 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_setup_disposal_retains_and_quarantines() -> TestResult {
+    fn a_mismatch_with_an_unproven_disposal_is_the_quarantine_result() -> TestResult {
         let fixture = installed(true)?;
-        let disposed = with_seam(&FAIL_MANAGED_CLOSE, || fixture.open_with(fixture.other_key));
+        let replaced = fixture.replace_main(true)?;
+        let disposed = with_seam(&FAIL_MANAGED_CLOSE, || fixture.open());
         assert_eq!(disposed.err(), Some(OwnerStoreBindingErrorV1::Quarantined));
+        assert!(is_claimed(replaced));
         assert_eq!(fixture.open().err(), Some(QUARANTINED));
+        assert_eq!(
+            QualifiedSqliteStoreV1::open(
+                Arc::new(OwnerStoreContextV1::default()),
+                &fixture.lock()?
+            )
+            .err(),
+            Some(OwnerStoreBindingErrorV1::Unavailable)
+        );
+        // This test's own quarantine took the claim; forget it so a reused
+        // inode is not refused in a later test.
+        release_identity(replaced);
         Ok(())
     }
 
@@ -1256,13 +1351,7 @@ mod tests {
         );
         let other_context = Arc::new(OwnerStoreContextV1::default());
         assert_eq!(
-            QualifiedSqliteStoreV1::open(
-                Arc::clone(&other_context),
-                fixture.directory.path(),
-                MAIN,
-                fixture.key
-            )
-            .err(),
+            QualifiedSqliteStoreV1::open(Arc::clone(&other_context), &fixture.guard).err(),
             Some(OwnerStoreBindingErrorV1::Unavailable)
         );
         assert!(other_context.claim_native_slot());
@@ -1604,8 +1693,9 @@ mod tests {
         let holder = tempfile::tempdir()?;
         let link = holder.path().join("link");
         std::os::unix::fs::symlink(&real, &link)?;
-        let mut store =
-            QualifiedSqliteStoreV1::open(Arc::clone(&fixture.context), &link, MAIN, fixture.key)?;
+        let through_link =
+            OwnerStoreRootGuardV1::lock_lease_free(&link, MAIN, OwnerStoreModeLockKindV1::Shared)?;
+        let mut store = QualifiedSqliteStoreV1::open(Arc::clone(&fixture.context), &through_link)?;
         let moved = swap_in_decoy(&real)?;
         std::fs::remove_file(&link)?;
         std::os::unix::fs::symlink(&moved, &link)?;

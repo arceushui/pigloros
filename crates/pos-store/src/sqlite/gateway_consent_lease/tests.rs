@@ -9,10 +9,11 @@ use std::path::Path;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
 use super::{
-    acquire_gateway_consent_lease, require_current_consent_lease_generation,
+    acquire_gateway_consent_lease, next_generation, require_current_consent_lease_generation,
     ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1, GatewayConsentLeaseV1,
 };
 use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::owner_store_pre_screen::OwnerStorePreScreenV1;
 use crate::sqlite::SqliteStore;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -76,22 +77,30 @@ impl Fixture {
         self.directory.path()
     }
 
-    fn acquire(&self, store: &SqliteStore) -> Result<GatewayConsentLeaseV1, Refusal> {
-        self.acquire_as(store, self.identity)
+    /// Pre-screen the fixture's main file and take its lease lock.
+    fn acquire(&self) -> Result<GatewayConsentLeaseV1, Box<dyn std::error::Error>> {
+        let pre_screen =
+            OwnerStorePreScreenV1::screen(self.path(), MAIN).ok_or("pre-screen refused")?;
+        Ok(acquire_gateway_consent_lease(&pre_screen)?)
     }
 
-    fn acquire_as(
-        &self,
-        store: &SqliteStore,
-        identity: SubjectStoreFileIdV1,
-    ) -> Result<GatewayConsentLeaseV1, Refusal> {
-        acquire_gateway_consent_lease(store, self.path(), MAIN, identity)
+    /// The lock refusal of a pre-screened acquisition.
+    fn refusal(&self) -> Result<Option<Refusal>, Box<dyn std::error::Error>> {
+        let pre_screen =
+            OwnerStorePreScreenV1::screen(self.path(), MAIN).ok_or("pre-screen refused")?;
+        Ok(acquire_gateway_consent_lease(&pre_screen).err())
     }
+}
 
-    /// The generation a successful acquisition committed, with the lease released.
-    fn generation(&self, store: &SqliteStore) -> Result<u64, Refusal> {
-        self.acquire(store).map(|lease| lease.generation().get())
-    }
+/// Run the L5 decision in one `BEGIN IMMEDIATE`, as the guarded transaction does,
+/// committing on success and rolling back on a refusal.
+fn generation(store: &SqliteStore) -> Result<u64, Refusal> {
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let next = next_generation(&store.conn);
+    store
+        .conn
+        .execute_batch(if next.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    next.map(ConsentLeaseGenerationV1::get)
 }
 
 fn stored(store: &SqliteStore) -> rusqlite::Result<Vec<(i64, i64, i64)>> {
@@ -221,129 +230,98 @@ fn an_incompatible_table_refuses_a_writable_open() -> TestResult {
 }
 
 #[test]
-fn the_first_acquisition_commits_generation_one() -> TestResult {
+fn the_lease_is_keyed_on_the_pre_screen_and_commits_nothing() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let store = store_with_empty_journal()?;
-    let lease = fixture.acquire(&store)?;
-    assert_eq!(lease.generation().get(), 1);
+    let lease = fixture.acquire()?;
     assert_eq!(lease.store_file_id(), fixture.identity);
+    assert!(format!("{lease:?}").contains("GatewayConsentLeaseV1"));
+    Ok(())
+}
+
+#[test]
+fn the_first_generation_is_one() -> TestResult {
+    let store = store_with_empty_journal()?;
+    assert_eq!(generation(&store), Ok(1));
     assert_eq!(stored(&store)?, vec![(1, 1, 1)]);
     assert!(store.conn.is_autocommit());
     Ok(())
 }
 
 #[test]
-fn each_acquisition_after_a_release_increments_the_generation() -> TestResult {
-    let fixture = Fixture::new(true)?;
+fn each_generation_increments_the_stored_one() -> TestResult {
     let store = store_with_empty_journal()?;
-    assert_eq!(fixture.generation(&store), Ok(1));
-    assert_eq!(fixture.generation(&store), Ok(2));
-    assert_eq!(fixture.generation(&store), Ok(3));
+    assert_eq!(generation(&store), Ok(1));
+    assert_eq!(generation(&store), Ok(2));
+    assert_eq!(generation(&store), Ok(3));
     assert_eq!(stored(&store)?, vec![(1, 1, 3)]);
     Ok(())
 }
 
 #[test]
-fn contention_refuses_at_once_and_writes_nothing() -> TestResult {
+fn contention_refuses_at_once_until_the_holder_releases() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let store = store_with_empty_journal()?;
-    let held = fixture.acquire(&store)?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::LeaseHeld));
-    assert_eq!(stored(&store)?, vec![(1, 1, 1)]);
+    let held = fixture.acquire()?;
+    assert_eq!(fixture.refusal()?, Some(Refusal::LeaseHeld));
     drop(held);
-    assert_eq!(fixture.generation(&store), Ok(2));
+    assert_eq!(fixture.refusal()?, None);
     Ok(())
 }
 
 #[test]
 fn a_missing_child_or_entry_refuses_and_creates_nothing() -> TestResult {
-    let store = SqliteStore::open_in_memory()?;
     let bare = Fixture::new(false)?;
-    assert_eq!(bare.generation(&store), Err(Refusal::LeaseUnavailable));
+    assert_eq!(bare.refusal()?, Some(Refusal::LeaseUnavailable));
     assert!(!bare.path().join(CHILD).exists());
 
     let installed = Fixture::new(true)?;
     fs::remove_file(&installed.entry)?;
-    assert_eq!(installed.generation(&store), Err(Refusal::LeaseUnavailable));
+    assert_eq!(installed.refusal()?, Some(Refusal::LeaseUnavailable));
     assert!(!installed.entry.exists());
-    assert_eq!(stored(&store)?, Vec::new());
     Ok(())
 }
 
 #[test]
 fn an_unsafe_entry_is_unavailable_not_held() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let store = SqliteStore::open_in_memory()?;
     fs::set_permissions(&fixture.entry, fs::Permissions::from_mode(0o644))?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::LeaseUnavailable));
+    assert_eq!(fixture.refusal()?, Some(Refusal::LeaseUnavailable));
     Ok(())
 }
 
 #[test]
 fn an_unsafe_entry_locked_elsewhere_is_unavailable_not_held() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let store = store_with_empty_journal()?;
-    let other = fixture.acquire(&store)?;
+    let other = fixture.acquire()?;
     fs::set_permissions(&fixture.entry, fs::Permissions::from_mode(0o644))?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::LeaseUnavailable));
+    assert_eq!(fixture.refusal()?, Some(Refusal::LeaseUnavailable));
     drop(other);
     Ok(())
 }
 
 #[test]
-fn a_failed_pre_screen_is_unavailable() -> TestResult {
+fn the_lease_uses_the_pre_screen_key_not_the_current_path() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let store = SqliteStore::open_in_memory()?;
-    let missing = fixture.path().join("absent");
+    let pre_screen =
+        OwnerStorePreScreenV1::screen(fixture.path(), MAIN).ok_or("pre-screen refused")?;
+    fs::rename(fixture.path().join(MAIN), fixture.path().join("kept.db"))?;
+    create_main(fixture.path())?;
+    let lease = acquire_gateway_consent_lease(&pre_screen)?;
+    assert_eq!(lease.store_file_id(), fixture.identity);
+    let kept =
+        OwnerStorePreScreenV1::screen(fixture.path(), "kept.db").ok_or("pre-screen refused")?;
     assert_eq!(
-        acquire_gateway_consent_lease(&store, &missing, MAIN, fixture.identity).err(),
-        Some(Refusal::LeaseUnavailable)
+        acquire_gateway_consent_lease(&kept).err(),
+        Some(Refusal::LeaseHeld)
     );
-    assert_eq!(
-        acquire_gateway_consent_lease(&store, fixture.path(), "other.db", fixture.identity).err(),
-        Some(Refusal::LeaseUnavailable)
-    );
-    Ok(())
-}
-
-#[test]
-fn a_foreign_identity_releases_the_lease_and_spends_no_generation() -> TestResult {
-    let fixture = Fixture::new(true)?;
-    let store = store_with_empty_journal()?;
-    let SubjectStoreFileIdV1::Linux { device, inode } = fixture.identity else {
-        return Err("not a Linux identity".into());
-    };
-    for foreign in [
-        SubjectStoreFileIdV1::Linux {
-            device: device.wrapping_add(1),
-            inode,
-        },
-        SubjectStoreFileIdV1::Linux {
-            device,
-            inode: inode.wrapping_add(1),
-        },
-        SubjectStoreFileIdV1::Windows {
-            volume_serial: 1,
-            file_index: 1,
-        },
-    ] {
-        assert_eq!(
-            fixture.acquire_as(&store, foreign).err(),
-            Some(Refusal::LeaseIdentityMismatch)
-        );
-    }
-    assert_eq!(stored(&store)?, Vec::new());
-    assert_eq!(fixture.generation(&store), Ok(1));
     Ok(())
 }
 
 #[test]
 fn a_missing_row_with_a_journal_row_is_permanently_missing() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = SqliteStore::open_in_memory()?;
     stub_journal(&store, true)?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::LeaseStateMissing));
-    assert_eq!(fixture.generation(&store), Err(Refusal::LeaseStateMissing));
+    assert_eq!(generation(&store), Err(Refusal::LeaseStateMissing));
+    assert_eq!(generation(&store), Err(Refusal::LeaseStateMissing));
     assert_eq!(stored(&store)?, Vec::new());
     assert!(store.conn.is_autocommit());
     Ok(())
@@ -351,21 +329,19 @@ fn a_missing_row_with_a_journal_row_is_permanently_missing() -> TestResult {
 
 #[test]
 fn a_missing_row_with_an_empty_journal_starts_at_one() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = SqliteStore::open_in_memory()?;
     stub_journal(&store, false)?;
-    assert_eq!(fixture.generation(&store), Ok(1));
+    assert_eq!(generation(&store), Ok(1));
     Ok(())
 }
 
 #[test]
 fn a_missing_row_needs_a_readable_journal() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = SqliteStore::open_in_memory()?;
     store
         .conn
         .execute_batch("DROP TABLE IF EXISTS consent_revocation_journal")?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::StoreUnreadable));
+    assert_eq!(generation(&store), Err(Refusal::StoreUnreadable));
     assert_eq!(stored(&store)?, Vec::new());
     assert!(store.conn.is_autocommit());
     Ok(())
@@ -373,15 +349,14 @@ fn a_missing_row_needs_a_readable_journal() -> TestResult {
 
 #[test]
 fn a_present_row_ignores_the_journal() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = SqliteStore::open_in_memory()?;
     insert_unchecked(&store, "(1, 1, 4)")?;
     stub_journal(&store, true)?;
-    assert_eq!(fixture.generation(&store), Ok(5));
+    assert_eq!(generation(&store), Ok(5));
     store
         .conn
         .execute_batch("DROP TABLE IF EXISTS consent_revocation_journal")?;
-    assert_eq!(fixture.generation(&store), Ok(6));
+    assert_eq!(generation(&store), Ok(6));
     Ok(())
 }
 
@@ -397,11 +372,10 @@ fn anything_but_one_valid_row_is_corrupt() -> TestResult {
         ("(1, 1, 1), (2, 1, 1)", 2),
     ];
     for (values, rows) in cases {
-        let fixture = Fixture::new(true)?;
         let store = SqliteStore::open_in_memory()?;
         insert_unchecked(&store, values)?;
         assert_eq!(
-            fixture.generation(&store),
+            generation(&store),
             Err(Refusal::LeaseStateCorrupt),
             "{values}"
         );
@@ -419,49 +393,21 @@ fn anything_but_one_valid_row_is_corrupt() -> TestResult {
 
 #[test]
 fn an_unreadable_table_is_corrupt() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = SqliteStore::open_in_memory()?;
     store
         .conn
         .execute_batch("DROP TABLE gateway_consent_lease")?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::LeaseStateCorrupt));
+    assert_eq!(generation(&store), Err(Refusal::LeaseStateCorrupt));
     Ok(())
 }
 
 #[test]
 fn the_last_representable_generation_is_the_limit() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = SqliteStore::open_in_memory()?;
     insert_unchecked(&store, &format!("(1, 1, {})", i64::MAX - 1))?;
-    assert_eq!(fixture.generation(&store), Ok(i64::MAX.unsigned_abs()));
-    assert_eq!(
-        fixture.generation(&store),
-        Err(Refusal::GenerationExhausted)
-    );
+    assert_eq!(generation(&store), Ok(i64::MAX.unsigned_abs()));
+    assert_eq!(generation(&store), Err(Refusal::GenerationExhausted));
     assert_eq!(stored(&store)?, vec![(1, 1, i64::MAX)]);
-    Ok(())
-}
-
-#[test]
-fn an_open_transaction_refuses_the_write_transaction() -> TestResult {
-    let fixture = Fixture::new(true)?;
-    let store = SqliteStore::open_in_memory()?;
-    store.conn.execute_batch("BEGIN")?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::StoreUnreadable));
-    store.conn.execute_batch("ROLLBACK")?;
-    assert_eq!(stored(&store)?, Vec::new());
-    Ok(())
-}
-
-#[test]
-fn a_read_only_store_cannot_begin_the_write_transaction() -> TestResult {
-    let fixture = Fixture::new(true)?;
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("lease.sqlite3");
-    let path = path.to_str().ok_or("non-UTF-8 path")?;
-    drop(SqliteStore::open(path)?);
-    let store = SqliteStore::open_read_only(path)?;
-    assert_eq!(fixture.generation(&store), Err(Refusal::StoreUnreadable));
     Ok(())
 }
 
@@ -475,15 +421,12 @@ fn fenced(store: &SqliteStore, expected: u64) -> Result<(), Refusal> {
 
 #[test]
 fn the_fence_accepts_exactly_the_stored_generation() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = store_with_empty_journal()?;
-    let lease = fixture.acquire(&store)?;
-    let current = lease.generation().get();
+    let current = generation(&store)?;
     assert_eq!(fenced(&store, current), Ok(()));
     assert_eq!(fenced(&store, current + 1), Err(Refusal::LeaseFenced));
     assert_eq!(fenced(&store, u64::MAX), Err(Refusal::LeaseFenced));
-    drop(lease);
-    assert_eq!(fixture.generation(&store), Ok(2));
+    assert_eq!(generation(&store), Ok(2));
     assert_eq!(fenced(&store, current), Err(Refusal::LeaseFenced));
     assert_eq!(fenced(&store, 2), Ok(()));
     Ok(())
@@ -491,11 +434,10 @@ fn the_fence_accepts_exactly_the_stored_generation() -> TestResult {
 
 #[test]
 fn the_fence_needs_a_transaction() -> TestResult {
-    let fixture = Fixture::new(true)?;
     let store = store_with_empty_journal()?;
-    let lease = fixture.acquire(&store)?;
+    let current = ConsentLeaseGenerationV1::new(generation(&store)?).ok_or("zero generation")?;
     assert_eq!(
-        require_current_consent_lease_generation(&store.conn, lease.generation()),
+        require_current_consent_lease_generation(&store.conn, current),
         Err(Refusal::NotInTransaction)
     );
     Ok(())
