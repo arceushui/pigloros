@@ -265,19 +265,24 @@ pub(crate) enum SyscallPolicy {
 }
 
 // The guest allow-lists are the data files `guest-syscalls-*.txt` (the requested names; see the
-// implicit readback additions below). Each is the union of the names that a real attempt used in the
-// #444 evidence lane (an audit trace of the launcher, the adapter and systemd's executor, per
-// architecture: the raw `guest-syscall-audit-*.txt` of run 45975880285 of the branch
-// `diag/444-syscalls`, artifacts `qemu-closure-diagnostics-{x86_64,aarch64}-ca2943d9...`, file
-// `guest/daemon/start/audit-syscalls`, resolved to the `guest-syscall-trace-*.txt` names by
-// `derive-guest-syscall-trace.py` against the kernel's own syscall tables), the names an earlier version of the list held, and the native names of systemd's
-// default sets: what systemd's executor needs
-// between applying the filter and starting the launcher, what the static launcher needs (memory,
-// threads, signals, files, time, identity, the release channel's sockets, pidfds and the final
-// descriptor start of the adapter), and what the static evidence adapter needs. They are an
-// allow-list of names, not code. The call families that create threads or processes, `ioctl`,
-// `prctl` and the socket family are unrestricted here only because this is the test-only guest
-// installation: a production SCS1 narrows each of them by argument.
+// implicit readback additions below). Each is exactly the union of four reviewed sets, which the
+// test `the_guest_allow_lists_are_exactly_the_reviewed_sets` enforces in both directions:
+//
+// - the trace: the names a real attempt used in the #444 evidence lane, per architecture. The raw
+//   `guest-syscall-audit-*.txt` is `guest/daemon/start/audit-syscalls` of run 45975880285 of the
+//   branch `diag/444-syscalls`, artifacts
+//   `qemu-closure-diagnostics-x86_64-ca2943d9624dba131da2b7762b1cdd33aba0232c` and
+//   `qemu-closure-diagnostics-aarch64-ca2943d9624dba131da2b7762b1cdd33aba0232c`. It is resolved to
+//   `guest-syscall-trace-*.txt` by `derive-guest-syscall-trace.py` against the kernel's syscall
+//   tables, committed as `syscall-table-*.txt` (sources: `syscall-table-sources.txt`);
+// - systemd's default sets (`guest-syscalls-systemd-default.txt`);
+// - the extras `guest-syscalls-extras-*.txt`, one justification per name (what code path needs it,
+//   or that it is untrimmed pending a lane trial);
+// - the calls of the `terminal-hold` mode.
+//
+// They are an allow-list of names, not code. The call families that create threads or processes,
+// `ioctl`, `prctl` and the socket family are unrestricted here only because this is the test-only
+// guest installation: a production SCS1 narrows each of them by argument.
 const GUEST_SYSCALLS_X86_64: &str = include_str!("guest-syscalls-x86_64.txt");
 const GUEST_SYSCALLS_AARCH64: &str = include_str!("guest-syscalls-aarch64.txt");
 

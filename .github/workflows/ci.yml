@@ -698,6 +698,8 @@ jobs:
           SYSTEMD_SCS1_SYSTEMD_SOURCE: ${{ runner.temp }}/systemd-scs1-source
           SYSTEMD_SCS1_LIBSECCOMP_ARCHIVE: ${{ runner.temp }}/libseccomp-2.6.1.tar.gz
         run: python3 scripts/test_materialize_systemd_scs1.py
+      - name: Re-derive the guest syscall trace from its committed raw audit trace
+        run: python3 scripts/test_derive_guest_syscall_trace.py
       - name: Independently regenerate public fixture records
         run: bash scripts/generate-conformance-fixture-records.sh
       - name: Check the Plugin conformance fixture generator and its outputs

@@ -1,33 +1,112 @@
 """Resolve the syscall numbers of an audit trace to names (ADR-069 R17, #444).
 
-Usage: derive-guest-syscall-trace.py ARCH AUDIT_FILE UNISTD_HEADER > guest-syscall-trace-ARCH.txt
+Two commands, both reproducible from this directory alone:
 
-AUDIT_FILE is `guest/daemon/start/audit-syscalls` of the diagnostics artifact of an evidence-lane
-run whose guest SCS1 allowed every syscall and whose audit rule recorded each syscall number of
-the attempt unit's processes (one line per distinct `<number> <command>`, `guest-syscall-audit-*.txt`
-here). UNISTD_HEADER is the kernel's own table: `/usr/include/x86_64-linux-gnu/asm/unistd_64.h` for
-x86_64, `/usr/include/asm-generic/unistd.h` for aarch64 (which uses the generic table). The `auditctl`
-lines are the audit rule's own process and are left out. The names are printed sorted, one per line.
+    derive-guest-syscall-trace.py table ARCH UNISTD_HEADER > syscall-table-ARCH.txt
+    derive-guest-syscall-trace.py trace ARCH > guest-syscall-trace-ARCH.txt
 
-The check that the allow-lists hold every traced name, and every name the `terminal-hold` mode needs,
-is the `the_guest_allow_lists_cover_the_trace_and_the_terminal_hold` test of
-`apps/pos-sandboxd/tests/provider_process_creation_public.rs`.
+`table` runs once, on the kernel's own syscall table: `unistd_64.h` of x86_64 (`asm/unistd_64.h`
+of linux-libc-dev) or `asm-generic/unistd.h` for aarch64, which uses the generic table. The
+source files are named, with their SHA-256, in `syscall-table-sources.txt`. It prints one
+`<number> <name>` line per call. A number the header names twice (the generic header's
+preprocessor branches, such as 84) is printed with both names joined by `|`, and `trace` refuses a
+traced number that is ambiguous.
+
+`trace` reads `guest-syscall-audit-ARCH.txt` (the raw `guest/daemon/start/audit-syscalls` of an
+evidence-lane run whose guest SCS1 allowed every syscall and whose audit rule recorded each syscall
+number of the attempt unit's processes: one `<number> <command>` line per distinct pair) and
+`syscall-table-ARCH.txt`, and prints the sorted, distinct names. The `auditctl` lines are the audit
+rule's own process and are left out. An empty or malformed line, or a number the table lacks, fails.
+
+The allow-lists are checked against the trace, systemd's default sets, the extras and the
+`terminal-hold` calls by `the_guest_allow_lists_are_exactly_the_reviewed_sets` in
+`apps/pos-sandboxd/tests/provider_process_creation_public.rs`, and the trace files are checked
+against this script by `scripts/test_derive_guest_syscall_trace.py`.
 """
 
+import pathlib
 import re
 import sys
 
-_architecture, audit_file, header = sys.argv[1:4]
-numbers = {}
-pattern = re.compile(r"#\s*define\s+__NR(?:3264)?_(\w+)\s+(?:\(__NR_arch_specific_syscall \+ )?(\d+)")
-for line in open(header):
-    match = pattern.match(line)
-    if match and match.group(1) not in ("syscalls", "arch_specific_syscall"):
-        numbers.setdefault(int(match.group(2)), match.group(1))
-names = set()
-for line in open(audit_file):
-    number, _, command = line.strip().partition(" ")
-    if command == "auditctl":
-        continue
-    names.add(numbers[int(number)])
-print("\n".join(sorted(names)))
+DIRECTORY = pathlib.Path(__file__).resolve().parent
+AUDIT_OWN_COMMAND = "auditctl"
+DEFINE = re.compile(r"^#define\s+__NR(?:3264)?_(\w+)\s+(\d+)\s*$")
+ARCHITECTURES = ("x86_64", "aarch64")
+
+
+def fail(message):
+    """Stop with `message` on standard error and a failing status."""
+    sys.exit(f"derive-guest-syscall-trace: {message}")
+
+
+def read_lines(path):
+    """The lines of the file at `path`."""
+    with open(path, encoding="utf-8") as handle:
+        return handle.read().splitlines()
+
+
+def parse_table(lines):
+    """The `{number: name}` of the `#define __NR_name number` lines; a clash joins the names."""
+    names = {}
+    for line in lines:
+        match = DEFINE.match(line)
+        if match is not None:
+            names.setdefault(int(match.group(2)), set()).add(match.group(1))
+    return {number: "|".join(sorted(found)) for number, found in names.items()}
+
+
+def read_table(path):
+    """The `{number: name}` of a `<number> <name>` table file."""
+    numbers = {}
+    for line in read_lines(path):
+        number, _, name = line.partition(" ")
+        if not number.isdigit() or not name or " " in name:
+            fail(f"{path}: malformed table line {line!r}")
+        numbers[int(number)] = name
+    return numbers
+
+
+def parse_audit(lines):
+    """The `(number, command)` of each `<number> <command>` audit line."""
+    pairs = []
+    for line in lines:
+        number, _, command = line.partition(" ")
+        if not number.isdigit() or not command.strip():
+            fail(f"malformed audit line {line!r}")
+        pairs.append((int(number), command.strip()))
+    return pairs
+
+
+def trace_names(pairs, numbers):
+    """The sorted, distinct names of `pairs`, without the audit rule's own process."""
+    names = set()
+    for number, command in pairs:
+        if command == AUDIT_OWN_COMMAND:
+            continue
+        if number not in numbers:
+            fail(f"syscall number {number} is not in the table")
+        if "|" in numbers[number]:
+            fail(f"syscall number {number} is ambiguous: {numbers[number]}")
+        names.add(numbers[number])
+    return sorted(names)
+
+
+def derive(architecture):
+    """The trace names of `architecture`, from the files of this directory."""
+    pairs = parse_audit(read_lines(DIRECTORY / f"guest-syscall-audit-{architecture}.txt"))
+    return trace_names(pairs, read_table(DIRECTORY / f"syscall-table-{architecture}.txt"))
+
+
+def main(arguments):
+    """Run `table` or `trace`."""
+    if len(arguments) == 3 and arguments[0] == "table" and arguments[1] in ARCHITECTURES:
+        table = parse_table(read_lines(arguments[2]))
+        print("\n".join(f"{number} {table[number]}" for number in sorted(table)))
+    elif len(arguments) == 2 and arguments[0] == "trace" and arguments[1] in ARCHITECTURES:
+        print("\n".join(derive(arguments[1])))
+    else:
+        fail("usage: table ARCH UNISTD_HEADER | trace ARCH")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
