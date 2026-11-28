@@ -4270,7 +4270,7 @@ fn default_action_type() -> String {
 /// Request body for `POST /v1/timelines/:id/signals`.
 #[derive(Debug, Deserialize)]
 pub struct SignalRequest {
-    pub entity_id: String,
+    pub entity_id: EntityId,
     pub dimension: SocietyDimension,
     pub value: f64,
     pub subject: Option<String>,
@@ -8256,7 +8256,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn signal_request_into_signal() {
         let req = SignalRequest {
-            entity_id: EntityId::new().to_string(),
+            entity_id: EntityId::new(),
             dimension: SocietyDimension::Opinion,
             value: 0.5,
             subject: Some("a".into()),

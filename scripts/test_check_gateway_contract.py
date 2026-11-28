@@ -65,7 +65,7 @@ def example(name: str) -> dict:
 DATA_KEYWORDS = {"enum", "const", "default"}
 
 
-def without_annotations(value: object) -> object:
+def without_nonsemantic_contract_metadata(value: object) -> object:
     """`value` without schema annotations and limit-source provenance. The compatibility
     comparison ignores schema annotations, and a description may be updated within v1, while
     `--append-only` keeps the baseline's frozen text. Limit source text does not change a
@@ -73,14 +73,18 @@ def without_annotations(value: object) -> object:
     if isinstance(value, dict):
         is_limit = set(value) == checker.LIMIT_MEMBERS
         return {
-            key: item if key in DATA_KEYWORDS else without_annotations(item)
+            key: (
+                item
+                if key in DATA_KEYWORDS
+                else without_nonsemantic_contract_metadata(item)
+            )
             for key, item in value.items()
             if isinstance(item, dict) or (
                 key not in checker.ANNOTATIONS and not (is_limit and key == "source")
             )
         }
     if isinstance(value, list):
-        return [without_annotations(item) for item in value]
+        return [without_nonsemantic_contract_metadata(item) for item in value]
     return value
 
 
@@ -1095,21 +1099,33 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "does not declare the window"):
             checker.check_compatibility(contract(), baseline=baseline)
 
-    def test_a_fresh_freeze_differs_from_the_baseline_only_in_annotations(self) -> None:
+    def test_fresh_freeze_matches_without_nonsemantic_contract_metadata(self) -> None:
         fresh = checker.freeze(contract(), None)
         baseline = checker.load(checker.BASELINE)
-        self.assertEqual(without_annotations(fresh), without_annotations(baseline))
+        self.assertEqual(
+            without_nonsemantic_contract_metadata(fresh),
+            without_nonsemantic_contract_metadata(baseline),
+        )
         # A property named like an annotation is a schema, never dropped.
         self.assertEqual(
-            without_annotations({"properties": {"description": {"type": "string"}},
-                                 "description": "text", "title": "t"}),
+            without_nonsemantic_contract_metadata(
+                {
+                    "properties": {"description": {"type": "string"}},
+                    "description": "text",
+                    "title": "t",
+                }
+            ),
             {"properties": {"description": {"type": "string"}}},
         )
-        self.assertNotEqual(without_annotations({"type": "string"}),
-                            without_annotations({"type": "integer"}))
+        self.assertNotEqual(
+            without_nonsemantic_contract_metadata({"type": "string"}),
+            without_nonsemantic_contract_metadata({"type": "integer"}),
+        )
         # Data is compared verbatim, annotation-named keys inside it included.
-        self.assertNotEqual(without_annotations({"const": {"description": "a"}}),
-                            without_annotations({"const": {"description": "b"}}))
+        self.assertNotEqual(
+            without_nonsemantic_contract_metadata({"const": {"description": "a"}}),
+            without_nonsemantic_contract_metadata({"const": {"description": "b"}}),
+        )
 
     def test_a_new_problem_code_stays_in_v1_and_freezes(self) -> None:
         document, registry = with_problem_code("quota-exhausted")
@@ -1125,7 +1141,8 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertGreater(checker.check_compatibility(current, baseline=frozen), 0)
         self.assertEqual(checker.freeze(current, frozen), frozen)
         self.assertEqual(
-            without_annotations(checker.freeze(current, None)), without_annotations(frozen)
+            without_nonsemantic_contract_metadata(checker.freeze(current, None)),
+            without_nonsemantic_contract_metadata(frozen),
         )
         # Once frozen, the new code is as permanent as the others.
         with self.assertRaisesRegex(checker.ContractError, "quota-exhausted was removed"):
@@ -1221,7 +1238,8 @@ class CheckGatewayContractTest(unittest.TestCase):
         checker.check_appended(baseline, frozen)
         self.assertGreater(checker.check_compatibility(promoted, baseline=frozen), 0)
         self.assertEqual(
-            without_annotations(checker.freeze(contract(), None)), without_annotations(baseline)
+            without_nonsemantic_contract_metadata(checker.freeze(contract(), None)),
+            without_nonsemantic_contract_metadata(baseline),
         )
         self.assertEqual(checker.freeze(contract(), baseline), baseline)
 
@@ -1380,8 +1398,8 @@ class CheckGatewayContractTest(unittest.TestCase):
             baseline = Path(directory) / "baseline.json"
             checker.write_baseline(contract(), baseline)
             self.assertEqual(
-                without_annotations(checker.load(baseline)),
-                without_annotations(checker.load(checker.BASELINE)),
+                without_nonsemantic_contract_metadata(checker.load(baseline)),
+                without_nonsemantic_contract_metadata(checker.load(checker.BASELINE)),
             )
 
     def test_the_command_line_takes_freeze_or_append_only(self) -> None:

@@ -156,8 +156,8 @@ Related: #ticket · [[related ADR]]
 The Sources section must map links to claims, not be a link dump. Add a
 Redmine journal note with the ADR link, selected option, main trade-off, and
 the decision needed from the user. Do not implement a significant new contract
-until the ADR is accepted, unless the user explicitly authorizes proceeding
-while it is Proposed.
+until the ADR is accepted, unless the project owner explicitly authorizes work
+to proceed while it is Proposed.
 
 ## Pre-flight check
 

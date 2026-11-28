@@ -2039,6 +2039,11 @@ mod main_coverage {
     }
 
     #[test]
+    fn main_handles_test_harness_arguments() {
+        main();
+    }
+
+    #[test]
     fn verify_ok_path_when_manifest_matches_empty_store() {
         // Cover the scoped timeline-head-only verification message.
         // An empty Timeline matches a manifest with the zero head hash.

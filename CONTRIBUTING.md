@@ -66,8 +66,9 @@ hosted required checks.
 
 Before editing, classify the change and identify its public seam. New crates,
 plugins, binaries, durable public APIs, storage or security boundaries,
-protocols and coordinate models require a reviewed architecture decision before
-implementation.
+protocols and coordinate models require an accepted architecture decision
+before implementation, unless the project owner explicitly authorizes work to
+proceed while it is Proposed.
 Tests should exercise public interfaces rather than implementation details.
 
 Use the existing repository commands and policy tools. A one-off script that

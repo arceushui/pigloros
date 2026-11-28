@@ -34,7 +34,7 @@ use axum::{
 use piglor_ledger::{render_html, LedgerView};
 use pos_core::{
     clock::{Seq, WallTime},
-    ActionRejected, CoreError, ErasureReferenceV1,
+    ActionRejected, CoreError, ErasureReferenceV1, TimelineId,
 };
 use pos_plugin_ledger::NewPrediction;
 use pos_runtime::ErasureHostStatusV1;
@@ -657,12 +657,11 @@ async fn post_action(
 
 async fn post_signal(
     State(state): State<AppState>,
-    ContractPath(id): ContractPath<String>,
+    ContractPath(timeline_id): ContractPath<TimelineId>,
     authority: OperationAuthority<AppendSignalOperation>,
     ContractJson(body): ContractJson<SignalRequest>,
 ) -> Result<impl IntoResponse, GatewayError> {
-    let timeline_id = crate::parse_timeline_id(&id)?;
-    let entity_id = crate::parse_entity_id(&body.entity_id)?;
+    let entity_id = body.entity_id;
     let signal = body.into_signal();
     let event =
         authority
