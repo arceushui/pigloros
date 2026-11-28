@@ -8112,9 +8112,6 @@ fn the_driver_rejects_an_unverifiable_authorization_and_defers_an_expired_one() 
     Ok(())
 }
 
-/// lifecycle command, between the pending key-destruction phase and the
-/// tombstone, and between an owner effect with its ELO1 and the
-/// acknowledgement each resume to exactly the bytes of an uninterrupted
 #[test]
 fn every_crash_window_resumes_to_identical_bytes() -> TestResult {
     let (receipt, states) = straight_run(&driver_store()?)?;

@@ -1413,7 +1413,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_compatibility(contract(), baseline=baseline)
 
     def test_every_response_is_declared_no_store(self) -> None:
-        # `Cache-Control: no-store` header, and the baseline freezes it.
         subject = contract()
         header = subject.resolve({"$ref": "#/components/headers/CacheControl"})
         self.assertEqual(

@@ -8,7 +8,6 @@
 //! - Local spawns `pos-ni-g-pub-subject` as a fresh process.
 //! - Replay and Fork drive the subject through the Experiment host.
 //! - Air-Gapped stays the typed non-executed `Unavailable`.
-//! - `NI-ARCHIVE-009` shares the subject; its RVA1 capture is exercised by
 //!
 //! Every executed case must:
 //! - be equal at every surface;

@@ -1,17 +1,3 @@
-//!
-//!
-//!
-//! * enumerate, in counted groups, the full product of the fields that
-//!   interact within one or more rows (including a cross group of service,
-//!   ending, cleanup, cancel and contradiction), checking every point against
-//!   the oracle and the exact fallback condition;
-//! * realize all 1024 candidate sets, with and without a contradiction, and
-//!   check the selected code;
-//! * draw seeded random concrete facts over every field at once, so any
-//!   interaction between groups is checked against the oracle, and require
-//!   every class-preserving change of the concrete values to keep the
-//!   classification.
-
 use std::num::NonZeroU64;
 
 use pos_reference::sandbox_provider_protocol::{
