@@ -191,9 +191,9 @@ fn network_probes_follow_what_listens() -> TestResult {
     let dir = tempfile::tempdir()?;
     let tcp = TcpListener::bind("127.0.0.1:0")?;
     assert!(connect_tcp(&tcp.local_addr()?).is_ok());
-    // Nothing can listen on TCP port 0, and no client's source port is 0, so
-    // Linux refuses this connection every time: no port is freed, reused or
-    // self-connected.
+    // TCP port 0 is an invalid, reserved destination, so Linux refuses the
+    // connection. This proves `connect_tcp` propagates a failed connect as an
+    // error, not that any particular closed port is refused.
     let refused = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
     assert!(connect_tcp(&refused).is_err());
 
