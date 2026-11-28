@@ -64,7 +64,8 @@ pub mod owner_write;
 /// A closed, payload-free refusal of this consumer's key and write operations.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SubjectDataConsumerErrorV1 {
-    /// The nil subject has no ADR-091 subject key owner.
+    /// The nil subject has no ADR-091 subject key owner; this is also the
+    /// answer to a refused bind of a nil subject.
     #[error("subject has no subject key owner")]
     InvalidSubject,
     /// The wrap names a subject other than the keyring's.
@@ -99,7 +100,8 @@ pub enum SubjectDataConsumerErrorV1 {
     /// The combined prepared append failed; no Event was committed and the
     /// reserved counter stays spent. Every cause collapses here without
     /// distinction: a registry that changed since it was loaded, a refused
-    /// encryption or signing authorization, a missing Timeline, erasure
+    /// encryption or signing authorization, a missing Timeline or one the
+    /// generic visibility check refuses for geographic evidence, erasure
     /// containment, a refused encryption or signature, and any insertion or
     /// commit failure of the store.
     #[error("subject data append was refused")]

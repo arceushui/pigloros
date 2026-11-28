@@ -57,7 +57,7 @@ const OPERATION_KEY_CONTEXT: &str = "pigloros/subject-data-append-operation/v1";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SubjectDataOperationIdV1 {
     /// The BLAKE3 key-derivation hash of the subject and the caller's retry
-    /// identity; it is not keyed by the append-MAC key (see [`operation_key`]).
+    /// identity; it is not keyed by the append-MAC key (see `operation_key`).
     pub operation_key: [u8; 32],
     /// The keyed request MAC over the field tag and the plaintext.
     pub request_mac: [u8; 32],
