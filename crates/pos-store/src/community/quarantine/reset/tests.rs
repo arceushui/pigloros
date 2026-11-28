@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use pos_core::community_lifecycle::{
-    CommunityLifecycleErrorV1 as Error, CommunityMetadataPolicyV1, CommunityPassKeyV1,
-    CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1, CommunityQuarantineOutcomeV1,
-    CommunityQuarantineReasonEvidenceV1 as Evidence, CommunityQuarantineReasonV1 as Reason,
-    CommunityReservationInputV1, CommunitySharedCountsV1, COMMUNITY_ERASURE_TARGET_LINE_V1,
+    CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error, CommunityMetadataPolicyV1,
+    CommunityPassKeyV1, CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1,
+    CommunityQuarantineOutcomeV1, CommunityQuarantineReasonEvidenceV1 as Evidence,
+    CommunityQuarantineReasonV1 as Reason, CommunityReservationInputV1, CommunitySharedCountsV1,
+    COMMUNITY_ERASURE_TARGET_LINE_V1,
 };
-use pos_core::{ArtifactDataClassV1, AuthorityTrustRootSealV1, Hash};
+use pos_core::{ArtifactDataClassV1, AuthorityTrustRootSealV1, Hash, ImplementationKeyV1};
 use pos_crypto::plugin_trust::ValidatedPluginManifestProjectionV1;
 
 use super::{
@@ -214,6 +215,55 @@ fn call_evidence(
     Ok((credential(case, claim, setup)?, release_one().projection()?))
 }
 
+/// The quarantine context of `profile` under `policy`.
+fn context_of<'a>(
+    profile: &'a CommunityDurableProfileV1<'a>,
+    policy: &'a CommunityMetadataPolicyV1,
+) -> CommunityQuarantineContextV1<'a> {
+    CommunityQuarantineContextV1 {
+        profile,
+        binding: CommunityDomainBindingV1 {
+            metadata_policy: policy,
+            installed_catalogue_digest: INSTALLED_CATALOGUE,
+            native_profile_digest: NATIVE_PROFILE,
+        },
+    }
+}
+
+/// The trust evidence of `histories` and `projection`.
+fn trust_evidence_of<'a>(
+    histories: &'a (Vec<&'a [u8]>, Vec<&'a [u8]>),
+    projection: &'a ValidatedPluginManifestProjectionV1,
+) -> CommunityResetTrustEvidenceV1<'a> {
+    CommunityResetTrustEvidenceV1 {
+        ptr1_histories: &histories.0,
+        prv1_histories: &histories.1,
+        projection,
+    }
+}
+
+/// The reset call of `claim` under `setup`, for the member `implementation`
+/// whose committed head is `head`, carrying its FAE1 and `trust` evidence.
+fn reset_call_of<'a>(
+    (claim, setup): (&'a Claim, &Setup),
+    (implementation, head): (&'a ImplementationKeyV1, Hash),
+    (credential, trust_evidence): (&'a [u8], CommunityResetTrustEvidenceV1<'a>),
+) -> CommunityQuarantineResetCallV1<'a> {
+    CommunityQuarantineResetCallV1 {
+        credential,
+        administrative_leaf: setup.leaf,
+        timeline: target(),
+        stable_entry: ENTRIES[0],
+        implementation,
+        control_operation_id: claim.control,
+        expected_ledger_digest: claim.ledger,
+        expected_reasons: &claim.reasons,
+        expected_generation: claim.generation,
+        expected_state_head_digest: claim.head.unwrap_or(head),
+        trust_evidence,
+    }
+}
+
 /// Run `run` with the installed composition and the call of `claim` under
 /// `setup`.
 fn with_call<T>(
@@ -232,36 +282,14 @@ fn with_call<T>(
     let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
     let policy = metadata_policy(case, setup)?;
     let (credential, projection) = call_evidence(case, claim, setup)?;
-    let (ptr1, prv1) = histories(&case.material, setup);
-    let call = CommunityQuarantineResetCallV1 {
-        credential: &credential,
-        administrative_leaf: setup.leaf,
-        timeline: target(),
-        stable_entry: ENTRIES[0],
-        implementation: &case.roster.implementation,
-        control_operation_id: claim.control,
-        expected_ledger_digest: claim.ledger,
-        expected_reasons: &claim.reasons,
-        expected_generation: claim.generation,
-        expected_state_head_digest: claim.head.unwrap_or(case.head),
-        trust_evidence: CommunityResetTrustEvidenceV1 {
-            ptr1_histories: &ptr1,
-            prv1_histories: &prv1,
-            projection: &projection,
-        },
-    };
-    let context = CommunityQuarantineContextV1 {
-        profile: &profile,
-        binding: CommunityDomainBindingV1 {
-            metadata_policy: &policy,
-            installed_catalogue_digest: INSTALLED_CATALOGUE,
-            native_profile_digest: NATIVE_PROFILE,
-        },
-    };
+    let histories = histories(&case.material, setup);
+    let trust = trust_evidence_of(&histories, &projection);
+    let member = (&case.roster.implementation, case.head);
+    let call = reset_call_of((claim, setup), member, (&credential, trust));
     let world = &mut case.domain.world;
     Ok(run(
         &mut world.domain,
-        context,
+        context_of(&profile, &policy),
         &mut world.authority,
         &mut case.domain.metadata,
         &call,
