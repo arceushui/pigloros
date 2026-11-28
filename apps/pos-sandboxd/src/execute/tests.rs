@@ -2057,16 +2057,9 @@ async fn an_unreadable_unit_state_leaves_the_cgroup_to_decide() -> TestResult {
     Ok(())
 }
 
-/// Without the unit leaving its main phase and with the cgroup never empty, the watchdog still
-/// ends the attempt: the hold changes nothing for a payload that does not exit.
-#[tokio::test]
-async fn a_unit_that_stays_in_its_main_phase_is_still_ended_by_the_watchdog() -> TestResult {
-    let (scenario, execution) = expired(&[Fault::StateRead]).await?;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert_eq!(scenario.cgroup_kills(), 1);
-    Ok(())
-}
-
+/// A unit that reports its main phase not ended (the fake's default answer) and whose cgroup never
+/// empties is ended by the watchdog alone: the hold changes nothing for a payload that does not
+/// exit.
 #[tokio::test]
 async fn the_watchdog_kills_an_attempt_that_never_empties() -> TestResult {
     let started = Instant::now();

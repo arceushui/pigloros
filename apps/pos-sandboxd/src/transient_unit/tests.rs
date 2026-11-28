@@ -351,6 +351,81 @@ fn verifier_rejects_a_substituted_exec_start() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The `ExecStopPost=` command of `request`.
+fn exec_stop_post(request: &TransientUnitRequest) -> Vec<(String, Vec<String>, bool)> {
+    request
+        .requested_properties()
+        .iter()
+        .filter_map(|property| match property.value() {
+            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            _other => None,
+        })
+        .nth(1)
+        .unwrap_or_default()
+}
+
+/// Any other path, argument vector, ignore-failure flag or command list read back for
+/// `ExecStopPost=` is refused, as for `ExecStart=`: a hold that is not the launcher's own, or that
+/// can change the unit's result, must not pass (ADR-069 R17-E7).
+#[test]
+fn verifier_rejects_a_substituted_exec_stop_post() -> Result<(), Box<dyn Error>> {
+    let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
+    let request = request(LaunchMode::AirGapped)?;
+    let exact = exact_readback(&request, &authority.expected_effective_names);
+    assert_eq!(request.verify_readback(&exact), Ok(()));
+    let commands = exec_stop_post(&request);
+    let mut other_argument = commands.clone();
+    other_argument[0].1[1] = "launch-barrier".to_owned();
+    let mut extra_argument = commands.clone();
+    extra_argument[0].1.push("0".to_owned());
+    let mut other_path = commands.clone();
+    other_path[0].0 = "/usr/bin/elsewhere".to_owned();
+    let mut strict = commands.clone();
+    strict[0].2 = false;
+    let mut twice = commands.clone();
+    twice.extend(commands);
+    for substituted in [
+        other_argument,
+        extra_argument,
+        other_path,
+        strict,
+        twice,
+        Vec::new(),
+    ] {
+        let mut readback = exact.clone();
+        readback[47] = SystemdTransientUnitReadback::new(
+            "ExecStopPost",
+            SystemdTransientUnitReadbackValue::ExecStart(substituted),
+        );
+        assert_eq!(
+            request.verify_readback(&readback),
+            Err(TransientUnitRequestError::ReadbackMismatch)
+        );
+    }
+    Ok(())
+}
+
+/// A stop timeout other than the pinned one, or of another type, is refused.
+#[test]
+fn verifier_rejects_a_substituted_stop_timeout() -> Result<(), Box<dyn Error>> {
+    let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
+    let request = request(LaunchMode::AirGapped)?;
+    let exact = exact_readback(&request, &authority.expected_effective_names);
+    for substituted in [
+        SystemdTransientUnitReadbackValue::U64(90_000_000),
+        SystemdTransientUnitReadbackValue::U64(0),
+        SystemdTransientUnitReadbackValue::U32(60_000_000),
+    ] {
+        let mut readback = exact.clone();
+        readback[48] = SystemdTransientUnitReadback::new("TimeoutStopUSec", substituted);
+        assert_eq!(
+            request.verify_readback(&readback),
+            Err(TransientUnitRequestError::ReadbackMismatch)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn only_list_kinds_clone_without_descriptors() {
     assert!(SystemdTransientUnitValue::RootDirectory(String::new())
