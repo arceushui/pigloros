@@ -10,6 +10,13 @@
 //! The reconciliation exists only in test-support builds until owner
 //! activation (#1438); every other build reports `Ok` without touching the
 //! store, exactly as it never creates the table.
+//!
+//! That `Ok` is fail-open, so this gate must change with the other fence
+//! gates: the `cfg` of `erasure_fence_rows`, `erasure_fence_reconcile` and the
+//! writers in `erasure_fence_writers`, plus their `mod` lines and the schema
+//! call in `sqlite.rs`. Ungating in #1438 removes all of them, this one
+//! included. The `tests` module below fails when any of those gates is
+//! removed or changed alone.
 
 use pos_core::ErasureVerifiedInventoryV1;
 
@@ -36,5 +43,80 @@ impl SqliteStore {
         }
         let _ = inventory;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    /// The one predicate every erasure fence gate must spell identically.
+    macro_rules! gate {
+        ($prefix:literal, $suffix:literal) => {
+            concat!(
+                $prefix,
+                "all(target_os = \"linux\", any(test, feature = \"test-support\"))",
+                $suffix
+            )
+        };
+    }
+
+    #[test]
+    fn the_fence_gates_of_every_module_change_together() {
+        let sources = [
+            (
+                "erasure_fence_ready.rs",
+                include_str!("erasure_fence_ready.rs"),
+                gate!("#[cfg(", ")]\n        if !matches!(self.conn.is_readonly"),
+            ),
+            (
+                "erasure_fence_reconcile.rs",
+                include_str!("erasure_fence_reconcile.rs"),
+                gate!("#![cfg(", ")]\n//! ADR-097 B6 readiness"),
+            ),
+            (
+                "erasure_fence_rows.rs",
+                include_str!("erasure_fence_rows.rs"),
+                gate!("#![cfg(", ")]\n//! ADR-097 B6 durable"),
+            ),
+            (
+                "mirror.rs",
+                include_str!("erasure_fence_writers/mirror.rs"),
+                gate!("#![cfg(", ")]\n//! ADR-097 B6 writers"),
+            ),
+            (
+                "erasure_fence_writers.rs (mod)",
+                include_str!("erasure_fence_writers.rs"),
+                gate!("#[cfg(", ")]\nmod mirror;"),
+            ),
+            (
+                "erasure_fence_writers.rs (call)",
+                include_str!("erasure_fence_writers.rs"),
+                gate!("#[cfg(", ")]\n    mirror::write_erasure_fence_rows"),
+            ),
+            (
+                "sqlite.rs (reconcile mod)",
+                include_str!("../sqlite.rs"),
+                gate!("#[cfg(", ")]\npub mod erasure_fence_reconcile;"),
+            ),
+            (
+                "sqlite.rs (rows mod)",
+                include_str!("../sqlite.rs"),
+                gate!("#[cfg(", ")]\npub mod erasure_fence_rows;"),
+            ),
+            (
+                "sqlite.rs (schema call)",
+                include_str!("../sqlite.rs"),
+                gate!(
+                    "#[cfg(",
+                    ")]\n                    self.prepare_erasure_fence_rows_schema()"
+                ),
+            ),
+        ];
+        for (name, source, needle) in sources {
+            assert!(
+                source.contains(needle),
+                "{name} lost the fence gate {needle:?}"
+            );
+        }
     }
 }
