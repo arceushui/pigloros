@@ -17,6 +17,7 @@
 //! `apps/pos-root-selector` package.
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs,
     path::{Path, PathBuf},
@@ -441,7 +442,10 @@ fn guest_syscall_lists_hold_only_the_expected_process_names() -> TestResult {
     let directory = manifest_root().join("../../crates/pos-reference/src/selector/installation");
     for entry in fs::read_dir(directory)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        if name.starts_with("guest-syscalls-") && !name.starts_with("guest-syscalls-extras-") {
+        if name.starts_with("guest-syscalls-")
+            && !name.starts_with("guest-syscalls-extras-")
+            && !name.starts_with("guest-syscalls-omitted-")
+        {
             assert!(
                 GUEST_SYSCALL_FILES
                     .iter()
@@ -458,49 +462,70 @@ fn guest_syscall_lists_hold_only_the_expected_process_names() -> TestResult {
 /// of the mode that needs another call is a reviewed change to this list.
 const TERMINAL_HOLD_SYSCALLS: [&str; 3] = ["clock_nanosleep", "exit_group", "execve"];
 
-/// The sorted names of a data file, one per line; a line of an extras file is `name # why`, and the
-/// justification must not be empty.
+/// The names of a data file, one per line. A line of a justified file (the extras and the omitted
+/// names) is `name # why`, and the justification is mandatory and not empty there.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn data_names(directory: &Path, file: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut names = Vec::new();
+fn data_names(
+    directory: &Path,
+    file: &str,
+    justified: bool,
+) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    let mut names = BTreeSet::new();
     for line in fs::read_to_string(directory.join(file))?.lines() {
-        let (name, why) = line.split_once(" # ").unwrap_or((line, "-"));
+        let (name, why) = match line.split_once(" # ") {
+            Some((name, why)) => (name, Some(why)),
+            None => (line, None),
+        };
+        assert!(!name.is_empty() && !name.contains(' '), "{file}: {line:?}");
         assert!(
-            !name.is_empty() && !why.trim().is_empty(),
-            "{file}: {line:?}"
+            !justified || why.is_some_and(|why| !why.trim().is_empty()),
+            "{file}: {line:?} has no justification"
         );
-        names.push(name.to_owned());
+        assert!(names.insert(name.to_owned()), "{file}: {name} twice");
     }
     Ok(names)
 }
 
 /// Each guest allow-list is exactly the trace it was derived from (the `guest-syscall-trace-*.txt`
 /// files, which `scripts/test_derive_guest_syscall_trace.py` re-derives from the committed raw
-/// audit trace, run 45975880285 of `diag/444-syscalls`), systemd's default sets, the reviewed
-/// extras (each with its justification) and the calls of the `terminal-hold` mode: nothing grows
-/// beyond them without a reviewed edit, and none of them is missing.
+/// audit trace, run 45975880285 of `diag/444-syscalls`), systemd's default sets less the names the
+/// architecture does not resolve natively (`guest-syscalls-omitted-*.txt`, which systemd adds to the
+/// readback instead), the reviewed extras (each with its justification) and the calls of the
+/// `terminal-hold` mode: nothing grows beyond them without a reviewed edit, and none is missing.
+/// The extras are disjoint from the other sets, so a name cannot hide in two of them.
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn the_guest_allow_lists_are_exactly_the_reviewed_sets() -> TestResult {
     let directory = manifest_root().join("../../crates/pos-reference/src/selector/installation");
+    let default = data_names(&directory, "guest-syscalls-systemd-default.txt", false)?;
     for architecture in ["x86_64", "aarch64"] {
-        let mut expected = data_names(
+        let trace = data_names(
             &directory,
             &format!("guest-syscall-trace-{architecture}.txt"),
+            false,
         )?;
-        expected.extend(data_names(
-            &directory,
-            "guest-syscalls-systemd-default.txt",
-        )?);
-        expected.extend(data_names(
+        let extras = data_names(
             &directory,
             &format!("guest-syscalls-extras-{architecture}.txt"),
-        )?);
+            true,
+        )?;
+        let omitted = data_names(
+            &directory,
+            &format!("guest-syscalls-omitted-{architecture}.txt"),
+            true,
+        )?;
+        assert!(omitted.is_subset(&default), "{architecture}: omitted");
+        let native: BTreeSet<String> = default.difference(&omitted).cloned().collect();
+        let others: BTreeSet<String> = trace.union(&native).cloned().collect();
+        assert!(extras.is_disjoint(&others), "{architecture}: extras");
+        assert!(extras.is_disjoint(&omitted), "{architecture}: extras");
+        let mut expected: BTreeSet<String> = others.union(&extras).cloned().collect();
         expected.extend(TERMINAL_HOLD_SYSCALLS.map(str::to_owned));
-        expected.sort_unstable();
-        expected.dedup();
-        let mut listed = data_names(&directory, &format!("guest-syscalls-{architecture}.txt"))?;
-        listed.sort_unstable();
+        let listed = data_names(
+            &directory,
+            &format!("guest-syscalls-{architecture}.txt"),
+            false,
+        )?;
         assert_eq!(listed, expected, "{architecture}");
     }
     Ok(())

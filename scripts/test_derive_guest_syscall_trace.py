@@ -31,6 +31,18 @@ def read_table_of(text: str) -> dict:
         return DERIVE.read_table(path)
 
 
+def names(file: str, justified: bool = False) -> set:
+    """The distinct names of a data file; a justified file needs `name # why` on every line."""
+    found = []
+    for line in (DIRECTORY / file).read_text().splitlines():
+        name, separator, why = line.partition(" # ")
+        assert name and " " not in name, (file, line)
+        assert not justified or (separator and why.strip()), (file, line)
+        found.append(name)
+    assert len(found) == len(set(found)), file
+    return set(found)
+
+
 class DeriveGuestSyscallTrace(unittest.TestCase):
     def test_the_committed_trace_names_are_the_derivation_of_the_raw_trace(self) -> None:
         for architecture in DERIVE.ARCHITECTURES:
@@ -71,6 +83,28 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
         for line in ["", "12", "12 ", "x launcher", " 12 launcher"]:
             with self.subTest(line=line), self.assertRaises(SystemExit):
                 DERIVE.parse_audit([line])
+
+    def test_trailing_whitespace_of_an_audit_line_is_ignored(self) -> None:
+        parsed = DERIVE.parse_audit(["12 launcher  ", "5 a b "])
+        self.assertEqual(parsed, [(12, "launcher"), (5, "a b")])
+
+    def test_a_table_with_a_number_twice_fails(self) -> None:
+        with self.assertRaises(SystemExit):
+            read_table_of("1 read\n1 write\n")
+
+    def test_the_guest_allow_lists_are_exactly_the_reviewed_sets(self) -> None:
+        """The same arithmetic as the Rust test of that name, so it is pinned without a build."""
+        hold = {"clock_nanosleep", "exit_group", "execve"}
+        default = names("guest-syscalls-systemd-default.txt")
+        for architecture in DERIVE.ARCHITECTURES:
+            trace = names(f"guest-syscall-trace-{architecture}.txt")
+            extras = names(f"guest-syscalls-extras-{architecture}.txt", justified=True)
+            omitted = names(f"guest-syscalls-omitted-{architecture}.txt", justified=True)
+            self.assertLessEqual(omitted, default, architecture)
+            others = trace | (default - omitted)
+            self.assertTrue(extras.isdisjoint(others | omitted), architecture)
+            listed = names(f"guest-syscalls-{architecture}.txt")
+            self.assertEqual(listed, others | extras | hold, architecture)
 
     def test_a_malformed_table_line_fails(self) -> None:
         for line in ["", "12", "12 a b", "x read"]:

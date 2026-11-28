@@ -62,6 +62,8 @@ def read_table(path):
         number, _, name = line.partition(" ")
         if not number.isdigit() or not name or " " in name:
             fail(f"{path}: malformed table line {line!r}")
+        if int(number) in numbers:
+            fail(f"{path}: number {number} twice")
         numbers[int(number)] = name
     return numbers
 
