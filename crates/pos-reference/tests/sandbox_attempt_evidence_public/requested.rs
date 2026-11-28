@@ -561,6 +561,7 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         ("FileDescriptorStoreMax", 3, integer(1)),
         ("TemporaryFileSystem", 7, empty()),
         ("ExecStart", 8, empty()),
+        ("ExecStopPost", 8, empty()),
         ("ExtraFileDescriptors", 9, empty()),
         ("StandardInput", 1, text("null")),
         ("StandardOutput", 1, text("null")),

@@ -357,7 +357,7 @@ fn r9_requested_code(name: &str) -> Option<u8> {
         | "LimitNOFILE" | "LimitFSIZE" => Some(2),
         "FileDescriptorStoreMax" => Some(3),
         "TemporaryFileSystem" => Some(7),
-        "ExecStart" => Some(8),
+        "ExecStart" | "ExecStopPost" => Some(8),
         EXTRA_FILE_DESCRIPTORS => Some(9),
         _ => None,
     }

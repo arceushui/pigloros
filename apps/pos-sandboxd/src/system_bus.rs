@@ -871,6 +871,13 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
     ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
         Self::force_kill(self, unit_name)
     }
+
+    async fn main_ended(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> Result<bool, SystemdTransientUnitTransportError> {
+        self.main_phase_ended(&unit_name).await
+    }
 }
 
 async fn stop_job_with_proxy(
@@ -1127,6 +1134,11 @@ async fn read_last_property(
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
             SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
         }),
+        SystemdDynamicPropertyKind::ExecStopPost => {
+            service.exec_stop_post().await.map(|commands| {
+                SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
+            })
+        }
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await

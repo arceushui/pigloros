@@ -21,6 +21,8 @@ const HOST_SERVICE_DESCRIPTOR_NAME: &str = "piglor-host-service-v1";
 const ELM1_LIMIT_COUNT: usize = 17;
 /// The one launcher-mode argument (`crate::launcher::LAUNCH_BARRIER_MODE`).
 const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
+/// The launcher mode of the `ExecStopPost=` hold (`crate::launcher::TERMINAL_HOLD_MODE`).
+const TERMINAL_HOLD_ARGUMENT: &str = "terminal-hold";
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
 /// The sole writable mount point (ADR-069 section 6).
@@ -355,6 +357,22 @@ impl LauncherInvocation {
     }
 }
 
+impl LauncherInvocation {
+    /// The `ExecStopPost=` value (ADR-069 R17-E7): the same bind-mounted launcher in its
+    /// `terminal-hold` mode, which keeps the unit's cgroup populated until the broker has read it.
+    /// A failure of the hold is ignored, so it never changes the unit's result.
+    fn exec_stop_post() -> Vec<(String, Vec<String>, bool)> {
+        vec![(
+            LAUNCHER_DESTINATION.to_owned(),
+            vec![
+                LAUNCHER_DESTINATION.to_owned(),
+                TERMINAL_HOLD_ARGUMENT.to_owned(),
+            ],
+            true,
+        )]
+    }
+}
+
 fn lower_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
 
@@ -658,14 +676,14 @@ impl SystemdTransientUnitValue {
     }
 }
 
-/// The last dynamic properties: descriptors, the `/work` mount, the command
+/// The last dynamic properties: descriptors, the `/work` mount, the start and stop-post commands
 /// and the three standard descriptors.
 fn tail_properties(
     descriptors: Vec<(OwnedFd, String)>,
     service_limits: &SystemdServiceLimits,
     invocation: &LauncherInvocation,
     stdio: UnitStdio,
-) -> [SystemdTransientUnitProperty; 6] {
+) -> [SystemdTransientUnitProperty; 7] {
     let standard = |kind, descriptor| {
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(kind),
@@ -688,6 +706,10 @@ fn tail_properties(
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStart),
             SystemdTransientUnitValue::ExecStart(invocation.exec_start()),
+        ),
+        SystemdTransientUnitProperty::new(
+            SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
+            SystemdTransientUnitValue::ExecStart(LauncherInvocation::exec_stop_post()),
         ),
         standard(
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
@@ -1023,7 +1045,7 @@ impl TransientUnitRequest {
             ),
         };
         let mut properties =
-            Vec::with_capacity(TransientUnitHardening::requested_properties().len() + 18);
+            Vec::with_capacity(TransientUnitHardening::requested_properties().len() + 19);
         for property in TransientUnitHardening::requested_properties() {
             properties.push(SystemdTransientUnitProperty::new(
                 SystemdTransientUnitPropertyKind::Hardening(*property),

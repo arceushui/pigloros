@@ -205,6 +205,10 @@ mod cases {
         async fn kill(&self, unit: TransientServiceUnitName) -> Result<(), Self::Error> {
             self.act("kill", unit, self.kill).await
         }
+
+        async fn main_ended(&self, _unit: TransientServiceUnitName) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
     }
 
     fn deadlines() -> Result<AttemptShutdownDeadlines, AttemptShutdownError> {
@@ -429,7 +433,8 @@ mod cases {
         let host = fixture.host(Action::Empty, Action::Empty);
         let limits = deadlines()?;
         tokio::time::advance(Duration::from_millis(100)).await;
-        assert_eq!(Instant::now(), limits.grace);
+        assert!(Instant::now() >= limits.grace);
+        assert!(Instant::now() < limits.unit_kill);
         assert!(fixture.bound.stop_processes(&host, limits).await.is_err());
         assert!(host.calls()?.is_empty());
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
