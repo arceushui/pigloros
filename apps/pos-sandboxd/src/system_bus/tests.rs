@@ -33,7 +33,7 @@ const UNRELATED_UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/unrelated_2ese
 const CONTROL_GROUP_PATH: &str = "/system.slice/pigloros-attempt-test.service";
 const ROOT_DIRECTORY: &str = "/run/pigloros/attempt-381/root";
 const ROOT_IMAGE_POLICY: &str = "root=verity+signed";
-const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 51] = [
+const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 52] = [
     ("Type", "s"),
     ("RootDirectory", "s"),
     ("BindReadOnlyPaths", "a(ssbt)"),
@@ -82,6 +82,7 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 51] = [
     ("TemporaryFileSystem", "a(ss)"),
     ("ExecStart", "a(sasb)"),
     ("ExecStopPost", "a(sasb)"),
+    ("TimeoutStopUSec", "t"),
     ("StandardInputFileDescriptor", "h"),
     ("StandardOutputFileDescriptor", "h"),
     ("StandardErrorFileDescriptor", "h"),
@@ -798,6 +799,11 @@ impl RecordingService {
         self.fixed(self.service_limits[6])
     }
 
+    #[zbus(property, name = "TimeoutStopUSec")]
+    fn timeout_stop_u_sec(&self) -> u64 {
+        self.fixed(60_000_000)
+    }
+
     #[zbus(property, name = "FileDescriptorStoreMax")]
     fn file_descriptor_store_max(&self) -> u32 {
         self.fixed(0)
@@ -909,7 +915,7 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
     assert_eq!(verified.unit_name(), &name);
     assert_eq!(verified.job().as_str(), JOB_PATH);
     assert_eq!(verified.unit_path(), UNIT_PATH);
-    assert_eq!(verified.requested_readback().len(), 51);
+    assert_eq!(verified.requested_readback().len(), 52);
     assert_eq!(verified.requested_readback()[0].name(), "Type");
     assert_eq!(
         verified.requested_readback()[44].name(),
@@ -917,9 +923,9 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
     );
     // The descriptor names are read back under the descriptors' own names.
     for (index, name) in [
-        (48, "StandardInputFileDescriptor"),
-        (49, "StandardOutputFileDescriptor"),
-        (50, "StandardErrorFileDescriptor"),
+        (49, "StandardInputFileDescriptor"),
+        (50, "StandardOutputFileDescriptor"),
+        (51, "StandardErrorFileDescriptor"),
     ] {
         assert_eq!(verified.requested_readback()[index].name(), name);
         assert_eq!(

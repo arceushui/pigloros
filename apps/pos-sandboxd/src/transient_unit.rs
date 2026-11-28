@@ -23,6 +23,10 @@ const ELM1_LIMIT_COUNT: usize = 17;
 const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
 /// The launcher mode of the `ExecStopPost=` hold (`crate::launcher::TERMINAL_HOLD_MODE`).
 const TERMINAL_HOLD_ARGUMENT: &str = "terminal-hold";
+/// `TimeoutStopUSec`: twice the hold's own limit (`crate::launcher::TERMINAL_HOLD_LIMIT`, 30 s), so
+/// the hold always ends by itself before systemd's stop timeout would fire, and a stuck or dead
+/// broker never leaves a unit in `stop-post` for systemd's 90 s default (ADR-069 R17-E7).
+const TIMEOUT_STOP_USEC: u64 = 60_000_000;
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
 /// The sole writable mount point (ADR-069 section 6).
@@ -485,7 +489,7 @@ impl TransientUnitLaunchInputs {
 /// An exact D-Bus numeric requested-state value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SystemdTransientUnitNumericValue {
-    /// One exact ELM1-derived D-Bus `t` service limit.
+    /// One exact D-Bus `t` value: an ELM1-derived service limit, or the stop timeout.
     OperatingLimit(u64),
     /// A D-Bus `u` descriptor-store limit.
     FileDescriptorStoreMax(u32),
@@ -683,7 +687,7 @@ fn tail_properties(
     service_limits: &SystemdServiceLimits,
     invocation: &LauncherInvocation,
     stdio: UnitStdio,
-) -> [SystemdTransientUnitProperty; 7] {
+) -> [SystemdTransientUnitProperty; 8] {
     let standard = |kind, descriptor| {
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(kind),
@@ -710,6 +714,12 @@ fn tail_properties(
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
             SystemdTransientUnitValue::ExecStart(LauncherInvocation::exec_stop_post()),
+        ),
+        SystemdTransientUnitProperty::new(
+            SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::TimeoutStopUSec),
+            SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::OperatingLimit(
+                TIMEOUT_STOP_USEC,
+            )),
         ),
         standard(
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
@@ -1045,7 +1055,7 @@ impl TransientUnitRequest {
             ),
         };
         let mut properties =
-            Vec::with_capacity(TransientUnitHardening::requested_properties().len() + 19);
+            Vec::with_capacity(TransientUnitHardening::requested_properties().len() + 20);
         for property in TransientUnitHardening::requested_properties() {
             properties.push(SystemdTransientUnitProperty::new(
                 SystemdTransientUnitPropertyKind::Hardening(*property),
