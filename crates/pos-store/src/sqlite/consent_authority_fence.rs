@@ -59,12 +59,31 @@ pub fn read_in_consent_snapshot<T, E>(
         })
         .map_err(ConsentSnapshotErrorV1::Authority)
         .and_then(|()| {
-            let outcome = fence(&store.conn, authority)
+            let _snapshot = SnapshotGuard {
+                conn: &store.conn,
+                authority,
+            };
+            fence(&store.conn, authority)
                 .map_err(ConsentSnapshotErrorV1::Authority)
-                .and_then(|()| read(&store.conn).map_err(ConsentSnapshotErrorV1::Read));
-            store.conn.execute_batch("ROLLBACK").ok();
-            outcome
+                .and_then(|()| read(&store.conn).map_err(ConsentSnapshotErrorV1::Read))
         })
+}
+
+/// Closes the read snapshot on every exit, including a panic in the read.
+///
+/// A rollback that fails leaves the connection in an unknown state, so the
+/// authority is quarantined rather than left to report `Busy` forever.
+struct SnapshotGuard<'a> {
+    conn: &'a Connection,
+    authority: &'a ConsentAuthority,
+}
+
+impl Drop for SnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if self.conn.execute_batch("ROLLBACK").is_err() {
+            self.authority.quarantine();
+        }
+    }
 }
 
 /// Require the store generation of a leased authority, quarantining on refusal.

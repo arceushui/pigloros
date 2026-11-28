@@ -5,7 +5,8 @@
 //! `Leased` and carries the [`ConsentLeaseGenerationV1`] that the Gateway
 //! consent lease committed; a store then binds only a leased permit. The
 //! authority has the terminal state [`ConsentAuthorityStateV1::Quarantined`],
-//! which nothing resets, and a quarantined authority mints no append permit.
+//! which nothing resets, and a quarantined authority mints no permit through
+//! `serving_append_permit` (the unchecked `append_permit` still does).
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -16,9 +17,11 @@ use crate::consent::{ConsentAppendPermit, ConsentAuthority};
 
 /// A non-zero lease generation, the `G` of ADR-137 L5.
 ///
-/// Production obtains it only from a held Gateway consent lease; the lease
-/// constructor lives in a test-support-gated `pos-store` module until
-/// activation (ADR-137 G2).
+/// The intended source is a held Gateway consent lease, whose constructor
+/// lives in a test-support-gated `pos-store` module until activation
+/// (ADR-137 G2). This is not enforced yet: [`ConsentLeaseGenerationV1::new`]
+/// and `ConsentAuthority::with_origin` are public, so a `Leased` origin can
+/// be forged without a lease until the activation work closes them.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConsentLeaseGenerationV1(NonZeroU64);
 

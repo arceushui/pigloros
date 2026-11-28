@@ -2,6 +2,7 @@
 //! ADR-137 L6, L8, L9: the leased read snapshot and the leased binding.
 
 use std::cell::Cell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use pos_core::{
     ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
@@ -181,5 +182,83 @@ fn the_leased_binding_accepts_the_same_permit_and_refuses_another() -> TestResul
     assert!(store.bind_leased_consent_authority(permit).is_ok());
     let other = leased(5)?.append_permit();
     assert!(store.bind_leased_consent_authority(other).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_panicking_read_still_closes_the_snapshot() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        read_in_consent_snapshot::<u8, &str>(&store, &authority, |_| {
+            resume_unwind(Box::new("read panicked"))
+        })
+        .is_ok()
+    }));
+    assert!(outcome.is_err());
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert_eq!(probe(&store, &authority), (Ok(7), true, true));
+    Ok(())
+}
+
+#[test]
+fn a_rollback_that_fails_quarantines_the_authority() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |conn| {
+        conn.execute_batch("COMMIT")
+            .map(|()| 1)
+            .map_err(|_| "commit failed")
+    });
+    assert_eq!(result, Ok(1));
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn a_stored_value_that_is_not_one_valid_row_fences() -> TestResult {
+    // Stored code 0 is the empty table; stored code -1 is a row the table
+    // checks would normally refuse, so it is arranged in a table without them.
+    let store = SqliteStore::open_in_memory()?;
+    store.conn.execute_batch(
+        "DROP TABLE gateway_consent_lease;
+         CREATE TABLE gateway_consent_lease (singleton, format_version, generation);
+         INSERT INTO gateway_consent_lease VALUES (1, 1, 'not an integer');",
+    )?;
+    let authority = leased(1)?;
+    assert_eq!(
+        probe(&store, &authority).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    store
+        .conn
+        .execute("DELETE FROM gateway_consent_lease", [])?;
+    let empty = leased(1)?;
+    assert_eq!(
+        probe(&store, &empty).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    Ok(())
+}
+
+#[test]
+fn generations_at_the_signed_boundary_compare_exactly() -> TestResult {
+    let store = store_at(i64::MAX)?;
+    let at_max = leased(i64::MAX.unsigned_abs())?;
+    assert_eq!(probe(&store, &at_max), (Ok(7), true, true));
+    for request in [i64::MAX.unsigned_abs() + 1, u64::MAX] {
+        let authority = leased(request)?;
+        assert_eq!(
+            probe(&store, &authority),
+            (
+                Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced)),
+                false,
+                false
+            )
+        );
+        assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    }
     Ok(())
 }
