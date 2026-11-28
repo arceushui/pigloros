@@ -99,6 +99,9 @@ impl SystemdTransientUnitTransport {
         &self,
         unit: &TransientServiceUnitName,
     ) -> TransportResult<bool> {
+        // The proxies are built on every call and not reused: it polls every 10 ms like the cgroup
+        // observation, its measured cost is unknown, and reuse needs a cache on the transport,
+        // whose struct literal many tests build by hand.
         let manager = ManagerProxy::new(&self.connection)
             .await
             .map_err(SystemdTransientUnitTransportError::Proxy)?;
