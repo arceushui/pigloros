@@ -1,0 +1,282 @@
+//! The ADR-142 S1 host export reads, on a real host over a Memory store.
+//!
+//! The expected costs, sequences and payloads are literal values of the
+//! fixtures below; the parent chain hash is read straight from the owned
+//! store, never through the read under test.
+
+use std::time::{Duration, Instant};
+
+use pos_core::{
+    CanonicalBytes, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
+    Event, EventDraft, Hash, Kind, LocalErasureCacheGenerationV1, LocalOwnerEffectV1,
+    LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, Seq, TimelineId, TimelineMeta,
+};
+use pos_store::StoreConfig;
+
+use crate::erasure_host::{ErasureExecutionHostV1, ErasureReadSenderV1};
+use crate::subject_export::{ExportReadBudgetV1, ExportReadErrorV1, ExportTimelineReadV1};
+
+/// The read bytes of one fixture Event: 1 payload byte, 12 type bytes and 64.
+const FIXTURE_COST: u64 = 77;
+
+fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+}
+
+fn host() -> ErasureExecutionHostV1 {
+    ok(ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    ))
+}
+
+fn draft(payload: Vec<u8>) -> EventDraft {
+    EventDraft::new(
+        EntityId::new(),
+        Kind::new("note.fixture"),
+        CanonicalBytes::from_vec(payload),
+    )
+}
+
+/// `count` fixture drafts whose one-byte payloads are `first`, `first + 1`, …
+fn drafts(first: u8, count: u8) -> Vec<EventDraft> {
+    (0..count)
+        .map(|offset| draft(vec![first.wrapping_add(offset)]))
+        .collect()
+}
+
+fn root(host: &mut ErasureExecutionHostV1, events: &[EventDraft]) -> TimelineMeta {
+    let mut commands = ok(host.command_sender());
+    let timeline = ok(commands.create_timeline("export root"));
+    ok(commands.append(timeline.id(), events));
+    timeline.meta
+}
+
+fn fork(
+    host: &mut ErasureExecutionHostV1,
+    parent: TimelineId,
+    at: u64,
+    events: &[EventDraft],
+) -> TimelineMeta {
+    let mut commands = ok(host.command_sender());
+    let timeline = ok(commands.fork_timeline(parent, Seq::from_u64(at), "export fork"));
+    if !events.is_empty() {
+        ok(commands.append(timeline.id(), events));
+    }
+    timeline.meta
+}
+
+fn budget(remaining_read_bytes: u64) -> ExportReadBudgetV1 {
+    ExportReadBudgetV1 {
+        deadline: Instant::now() + Duration::from_mins(1),
+        remaining_read_bytes,
+    }
+}
+
+fn read(
+    host: &mut ErasureExecutionHostV1,
+    meta: &TimelineMeta,
+    local_head: u64,
+    budget: &mut ExportReadBudgetV1,
+) -> Result<ExportTimelineReadV1, ExportReadErrorV1> {
+    ok(host.read_sender()).read_export_timeline_member(meta, local_head, budget)
+}
+
+fn sequences(events: &[Event]) -> Vec<u64> {
+    events.iter().map(|event| event.seq.as_u64()).collect()
+}
+
+fn payloads(events: &[Event]) -> Vec<u8> {
+    events
+        .iter()
+        .flat_map(|event| event.payload.as_slice().to_vec())
+        .collect()
+}
+
+fn stored_chain_hash(host: &mut ErasureExecutionHostV1, timeline: TimelineId, at: u64) -> Hash {
+    ok(host
+        .store
+        .host_store()
+        .chain_hash_at(timeline, Seq::from_u64(at)))
+}
+
+#[test]
+fn a_root_member_reads_its_own_events_and_charges_each_one() {
+    let mut host = host();
+    let meta = root(&mut host, &drafts(1, 3));
+    let mut budget = budget(1_000);
+    let member = ok(read(&mut host, &meta, 3, &mut budget));
+    assert_eq!(sequences(&member.events), [1, 2, 3]);
+    assert_eq!(payloads(&member.events), [1, 2, 3]);
+    assert_eq!(member.parent_fork_hash, None);
+    assert_eq!(budget.remaining_read_bytes, 1_000 - 3 * FIXTURE_COST);
+}
+
+#[test]
+fn a_fork_member_reads_only_its_own_segment_renumbered_from_one() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 3));
+    let child = fork(&mut host, parent.id, 2, &drafts(7, 2));
+    let mut budget = budget(1_000);
+    let member = ok(read(&mut host, &child, 2, &mut budget));
+    assert_eq!(sequences(&member.events), [1, 2]);
+    assert_eq!(payloads(&member.events), [7, 8]);
+    let expected = stored_chain_hash(&mut host, parent.id, 2);
+    assert_eq!(member.parent_fork_hash, Some(expected));
+    assert_ne!(
+        Some(stored_chain_hash(&mut host, parent.id, 3)),
+        Some(expected)
+    );
+    assert_eq!(budget.remaining_read_bytes, 1_000 - 2 * FIXTURE_COST);
+}
+
+#[test]
+fn a_member_of_257_events_reads_in_two_chunks() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 3));
+    let mut events = drafts(0, 255);
+    events.extend(drafts(255, 2));
+    let child = fork(&mut host, parent.id, 3, &events);
+    let mut budget = budget(u64::MAX);
+    let member = ok(read(&mut host, &child, 257, &mut budget));
+    assert_eq!(sequences(&member.events), (1..=257).collect::<Vec<u64>>());
+    let expected: Vec<u8> = (0..=255).chain([0]).collect();
+    assert_eq!(payloads(&member.events), expected);
+    assert_eq!(budget.remaining_read_bytes, u64::MAX - 257 * FIXTURE_COST);
+}
+
+#[test]
+fn a_member_with_head_zero_reads_no_event_but_its_parent_hash() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 2));
+    let child = fork(&mut host, parent.id, 1, &[]);
+    let mut budget = budget(5);
+    let member = ok(read(&mut host, &child, 0, &mut budget));
+    assert!(member.events.is_empty());
+    let expected = stored_chain_hash(&mut host, parent.id, 1);
+    assert_eq!(member.parent_fork_hash, Some(expected));
+    assert_eq!(budget.remaining_read_bytes, 5);
+}
+
+#[test]
+fn a_store_holding_fewer_events_than_the_pinned_head_is_incomplete() {
+    let mut host = host();
+    let meta = root(&mut host, &drafts(1, 3));
+    let mut budget = budget(1_000);
+    assert_eq!(
+        read(&mut host, &meta, 4, &mut budget),
+        Err(ExportReadErrorV1::Incomplete)
+    );
+}
+
+#[test]
+fn the_build_read_bytes_bound_its_reads_exactly() {
+    let mut host = host();
+    let meta = root(&mut host, &drafts(1, 3));
+    let mut exact = budget(3 * FIXTURE_COST);
+    assert_eq!(read(&mut host, &meta, 3, &mut exact).map(|_| ()), Ok(()));
+    assert_eq!(exact.remaining_read_bytes, 0);
+    let mut short = budget(3 * FIXTURE_COST - 1);
+    assert_eq!(
+        read(&mut host, &meta, 3, &mut short),
+        Err(ExportReadErrorV1::ReadBytesExceeded)
+    );
+}
+
+#[test]
+fn a_passed_deadline_stops_the_read() {
+    let mut host = host();
+    let meta = root(&mut host, &drafts(1, 1));
+    let mut budget = ExportReadBudgetV1 {
+        deadline: Instant::now(),
+        remaining_read_bytes: 1_000,
+    };
+    assert_eq!(
+        read(&mut host, &meta, 1, &mut budget),
+        Err(ExportReadErrorV1::DeadlineExceeded)
+    );
+    assert_eq!(budget.remaining_read_bytes, 1_000);
+}
+
+#[test]
+fn a_frozen_member_or_parent_answers_access_frozen() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 2));
+    let child = fork(&mut host, parent.id, 1, &drafts(5, 1));
+    let frozen = Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen));
+    host.freeze_timeline_for_test(child.id);
+    assert_eq!(read(&mut host, &child, 1, &mut budget(1_000)), frozen);
+    let mut host = self::host();
+    let parent = root(&mut host, &drafts(1, 2));
+    let child = fork(&mut host, parent.id, 1, &drafts(5, 1));
+    host.freeze_timeline_for_test(parent.id);
+    assert_eq!(read(&mut host, &child, 1, &mut budget(1_000)), frozen);
+}
+
+#[test]
+fn a_store_read_error_and_a_missing_parent_are_host_errors() {
+    let mut host = host();
+    let meta = root(&mut host, &[draft(vec![0; 262_145])]);
+    let failed = Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AdapterFailure));
+    assert_eq!(read(&mut host, &meta, 1, &mut budget(u64::MAX)), failed);
+    let orphan = TimelineMeta {
+        fork_point: Some((TimelineId::new(), Seq::from_u64(1))),
+        ..meta
+    };
+    let missing = read(&mut host, &orphan, 0, &mut budget(1));
+    assert!(
+        matches!(missing, Err(ExportReadErrorV1::Host(_))),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn the_redaction_generation_starts_at_zero_and_follows_an_elcg1_commit() {
+    let mut host = host();
+    assert_eq!(ok(host.read_sender()).export_redaction_generation(), Ok(0));
+    let reference = |seed: u8| ErasureReferenceV1::from_digest([seed; 32]);
+    let elcg1 = LocalErasureCacheGenerationV1 {
+        request: reference(1),
+        scope_commitment: reference(2),
+        generation: 2,
+    };
+    let binding = LocalOwnerResultBindingV1 {
+        request: reference(1),
+        attempt: reference(3),
+        obligation: reference(4),
+        command: reference(5),
+        owner_ref: reference(6),
+        error: None,
+    };
+    let effect = LocalOwnerEffectV1::CacheGeneration(ok(elcg1.to_canonical_cbor()));
+    let prepared = ok(PreparedLocalOwnerEffectV1::new(effect, binding));
+    ok(host.store.host_store().commit_local_owner_effect(prepared));
+    assert_eq!(ok(host.read_sender()).export_redaction_generation(), Ok(1));
+}
+
+#[test]
+fn a_stale_sender_reads_neither_the_generation_nor_a_chain_hash() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 1));
+    let mut stale = ErasureReadSenderV1 {
+        host: &mut host,
+        generation: ErasureReferenceV1::from_digest([129; 32]),
+    };
+    assert_eq!(
+        stale.export_redaction_generation(),
+        Err(ErasureHostErrorV1::StaleGeneration)
+    );
+    assert_eq!(
+        stale.export_chain_hash_at(parent.id, Seq::from_u64(1)),
+        Err(ErasureHostErrorV1::StaleGeneration)
+    );
+}
+
+#[test]
+fn the_chain_hash_read_returns_the_stored_hash() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 2));
+    let expected = stored_chain_hash(&mut host, parent.id, 1);
+    let read = ok(host.read_sender()).export_chain_hash_at(parent.id, Seq::from_u64(1));
+    assert_eq!(read, Ok(expected));
+}
