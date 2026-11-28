@@ -1488,3 +1488,29 @@ fn the_largest_legal_manifest_round_trips() {
     assert!(bytes.len() > 120_000, "{}", bytes.len());
     assert_eq!(ok(decode_export_manifest_v1(&bytes)), manifest);
 }
+
+/// A list of three stated items whose first item exhausts the reader reads
+/// no second item: without the exhaustion check it would read three.
+#[test]
+fn a_list_reads_no_item_once_its_input_is_exhausted() {
+    let input = [0x83, 0xff, 0x00, 0x00];
+    let mut reader = ExportReaderV1::export_over(&input, input.len());
+    let mut calls = 0_u32;
+    let items = reader.export_list(usize::MAX, |reader| {
+        calls += 1;
+        reader.export_uint()
+    });
+    assert_eq!((calls, items.len()), (1, 1));
+}
+
+/// A 15-byte string read as a 16-byte one exhausts the reader, so the byte
+/// after it is never read.
+#[test]
+fn a_fixed_byte_string_of_the_wrong_length_exhausts_the_reader() {
+    let mut input = vec![0x4f];
+    input.extend_from_slice(&[0x01; 15]);
+    input.push(0x00);
+    let mut reader = ExportReaderV1::export_over(&input, input.len());
+    assert_eq!(reader.export_fixed::<16>(), [0; 16]);
+    assert!(reader.rest.is_empty());
+}
