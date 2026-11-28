@@ -368,8 +368,8 @@ fn open_with_credentials(
         credentials.policy().clone(),
         profile.into_sources(),
     );
-    // D1 on #302: the Local Principal the store records protects every
-    // HTTP route of this Gateway; an unprovisioned store answers them `401`.
+    // Gateway authorization uses the recorded Local Principal. An
+    // unprovisioned store returns `401` for protected routes.
     let (gateway, submitter) = crate::local_principal::load_host_local_principal(&mut host, mode)
         .and_then(|authorization| {
         Gateway::new_with_fork_admission_erasure_host(

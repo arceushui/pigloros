@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
-//! ADR-064 Revision 3, slice 12 (Redmine #608): a factual history run through
-//! the registry becomes a recorded-prefix counterfactual, end to end, on
-//! `MemoryStore` and `SQLite`.
+//! A factual history run through the registry becomes a recorded-prefix
+//! counterfactual on `MemoryStore` and `SQLite`.
 //!
 //! The factual history commits real Ticks, with a verified-prefix Driver, one
 //! empty pass and one resume. A Fork runtime is restored at the head and at
@@ -1375,10 +1374,9 @@ fn check_step_chains<B>(prepared: &Prepared<B>, graph: &ValidatedDependencyGraph
     Ok(())
 }
 
-/// The first step after the resume declares the one history node, which
-/// inputs what its Tick's snapshot node inputs (ADR-064 R6), and the Driver
-/// that reads the verified prefix declares its prefix node; the ingress nodes
-/// are recorded with no input.
+/// The resumed Tick's snapshot node depends on one history node. The first
+/// later step declares that history input, and the Driver that reads the
+/// verified prefix declares its prefix input. Ingress nodes have no inputs.
 fn check_recorded_nodes<B>(
     prepared: &Prepared<B>,
     graph: &ValidatedDependencyGraphV1,

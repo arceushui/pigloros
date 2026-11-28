@@ -74,10 +74,6 @@ const EXECUTION_PROFILE_CONTENT: &[u8] = b"PiglorOS.ExecutionProfile.determinist
 const TRUST_POLICY_CONTENT: &[u8] = b"PiglorOS.TrustPolicySnapshot.wave8-v1";
 const EVALUATOR_CONTENT: &[u8] = include_bytes!("../../../crates/pos-reference/src/lib.rs");
 
-/// Selects how the proof admits its Plugins.
-///
-/// Tests use `GeneratedFixture` to exercise the same pipeline stages as
-/// installed registration, differing only at admission.
 #[derive(Clone, Copy)]
 enum ProofAdmission {
     Installed,

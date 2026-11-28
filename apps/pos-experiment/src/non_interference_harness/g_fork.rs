@@ -248,7 +248,6 @@ struct KindRecordsV1 {
     public: Vec<u8>,
 }
 
-/// Encode exact artifact bytes and the public `[ordinal, size, digest]` rows.
 fn kind_records(export: &ForkArtifactExportV1, kind: ForkArtifactKindV1) -> KindRecordsV1 {
     let artifacts = export
         .artifacts

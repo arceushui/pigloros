@@ -1,9 +1,5 @@
 // This file is `include!`d by the adapter test crates, so rustfmt does not format it; keep it in
 // rustfmt style by hand.
-// Shared public acceptance vectors of the ADR-103 revisions 4, 5 and 7 Plugin registry port:
-// C1, D1-D3, E1-E3, and F1-F2. The including module declares `type Store: Backend` and sees
-// the crate's `fixtures` module, so one body runs the vectors on every adapter and a vector is
-// written once. The file is `include!`d, never a module of its own.
 //
 // Every expected value is stated independently of the registry: digests are recomputed by the
 // shared fixture from the public encodings, and each denial names the exact error variant the

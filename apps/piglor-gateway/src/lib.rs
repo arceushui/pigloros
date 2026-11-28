@@ -166,7 +166,7 @@ fn gateway_output_binding_with_profile<P: Plugin>(
     .map_err(|error| gateway_binding_error(plugin.name(), error))
 }
 
-/// Pre-registered Prediction Ledger entry view (Redmine #58 / OKR KR4.6).
+/// Pre-registered Prediction Ledger entry view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LedgerEntryView {
     pub id: String,
@@ -1237,8 +1237,6 @@ pub struct Gateway {
     authorization_required: bool,
     /// The Local erasure driver's admission hook, bound when its task is spawned.
     local_erasure_wake: Arc<std::sync::OnceLock<local_erasure_composition::LocalErasureTriggerV1>>,
-    /// The Decision Preview installed-profile port, quota and in-flight
-    /// slots (ADR-140).
     decision_previews: decision_preview::DecisionPreviewsV1,
 }
 
@@ -4656,9 +4654,6 @@ mod tests {
         ));
     }
 
-    /// ADR-134 rev 5 M4 and D10: the handle must name the binding the host's
-    /// store records, and Air-Gapped refuses an authorizer that does not read
-    /// its authority from that one bound store.
     #[test]
     fn host_gateway_constructor_refuses_another_store_or_a_storeless_authorizer() {
         use crate::mode_profile::{test_binding, test_bound_host, GatewayModeProfileIdV1};

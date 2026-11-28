@@ -1,6 +1,4 @@
-//! Public-interface tests of the RVA1 run-evidence archive writer (ADR-127,
-//! Redmine #1284). The independent pos-reference reader imports every
-//! archive the writer produces.
+//! Public-interface coverage for the RVA1 run-evidence archive writer and reader.
 
 use std::io::{self, Read};
 
@@ -86,7 +84,7 @@ fn timeline_record(mode: u64, name: Option<&str>, owner: Option<u64>, head: u64)
 }
 
 /// An independent canonical ustar encoder of `(name, data)` in the given
-/// order (ADR-127 section 1).
+/// order.
 fn ustar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for (name, data) in entries {

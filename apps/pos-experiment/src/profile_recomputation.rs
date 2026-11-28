@@ -1,8 +1,8 @@
 //! `ProfileRecomputation` and `CrossProfileConformance` execution through the
 //! Experiment host.
 //!
-//! ADR-062 Revision 8 slice R3 (#1221). [`execute_profile_recomputation_v1`]
-//! is the execution step after [`preflight_verification_v1`] for a
+//! [`execute_profile_recomputation_v1`] is the execution step after
+//! [`preflight_verification_v1`] for a
 //! recomputation: it recomputes the run from the complete frozen closure
 //! under the named EPF1 on a fresh [`Experiment`] host, compares the
 //! recomputed stream with the expected stream through
@@ -67,7 +67,7 @@
 //!    `LiveUnverified` run (or a non-exact claim) is never compared and
 //!    never exact: its `VRR1` keeps its class and claim, records the
 //!    recomputed result digest and is `UnverifiableArtifactsMissing` with
-//!    `ProvenanceMissing` at `replay_claim` (ADR-062 Revision 8, Q4).
+//!    `ProvenanceMissing` at `replay_claim`.
 //!
 //! # EPF1 enforcement
 //!
@@ -86,7 +86,7 @@
 //! It does not enforce `scheduler_driver_order`, `schemas_and_upcasters`,
 //! `capability_ids`, the numeric and architecture rules, or the memory,
 //! fuel, host-call, output, storage and Simulation Time budgets. Until the
-//! Sandbox Provider runs Air-Gapped (Q6), results are Local-relaxation
+//! Sandbox Provider runs Air-Gapped, results are Local-relaxation
 //! engineering evidence.
 //!
 //! # Recomputed stream
@@ -109,7 +109,7 @@
 //! [`RuntimeErrorKindV1`] of a runtime failure, 0 otherwise), never error
 //! text. Its numeric profile digest is 32 zero bytes. The typed failure is
 //! part of the `authoritative_result_digest`. A typed failure the expected
-//! stream also holds verifies as exact (Q4).
+//! stream also holds verifies as exact.
 //!
 //! The store configuration, wall clock and logging are operational: they are
 //! not inputs to the stream, so they cannot change the `VRR1`.
@@ -373,7 +373,7 @@ pub trait RecomputationSubjectV1 {
 ///
 /// `artifact_digest`, composed with the licence
 /// ([`recomputation_closure_digest_v1`]), must be the request's
-/// `artifact_closure_digest` (ADR-062 Revision 8 slice R4).
+/// `artifact_closure_digest`.
 #[derive(Clone, Copy)]
 pub struct RecomputationSubjectMemberV1<'a> {
     /// The frozen subject.

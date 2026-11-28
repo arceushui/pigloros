@@ -831,10 +831,9 @@ pub struct LiveAttemptIdentity {
 }
 
 impl LiveAttemptIdentity {
-    /// Whether the attempt ended with its cleanup proved: its slot is
-    /// `Ended` with the removed intent (ADR-069 R11 §8.5). Only then may the
-    /// live revocation responder acknowledge it as cancelled; any other live
-    /// attempt means no RCA1, and recovery follows (R11 D8).
+    /// Whether cleanup proved that the attempt's slot ended with its intent
+    /// removed. Only then may the live revocation responder acknowledge it as
+    /// cancelled; other live attempts require recovery.
     #[must_use]
     pub const fn cleanup_proved(&self) -> bool {
         self.cleanup_proved
@@ -988,9 +987,7 @@ enum Cleaned {
     /// Cleanup was not proved; the lifecycle is quarantined.
     Unproved,
     /// The attempt ended before anything was committed: TME1
-    /// `cleanup.result = 2`. R9 §4.6.1 names only a withdrawal; the owner
-    /// decision of 2026-11-16 (Redmine #443, journal 22592) also uses it for
-    /// a post-AGR1 input failure.
+    /// `cleanup.result = 2`.
     NothingCommitted,
     /// Cleanup was proved and the intent removed.
     Proved,

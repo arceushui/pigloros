@@ -9,7 +9,6 @@ on the Rust source, private crates, or database.
 | [`problem-types.json`](problem-types.json) | The open RFC 9457 problem-type registry: every failure `code`, its `type` URN, `title` and permitted HTTP statuses. A later v1 revision may add a problem type (rule 5). |
 | [`execution-mode-profiles.json`](execution-mode-profiles.json) | The GMD1 declaration of the two Gateway execution-mode profiles, from which a client recomputes every `mode_profile_digest`. Its closed schema is [`execution-mode-profiles.schema.json`](execution-mode-profiles.schema.json). |
 | [`examples/`](examples/) | Golden request and response pairs, positive and fail-closed, for every operation. |
-| [`compatibility/baseline.json`](compatibility/baseline.json) | The frozen v1 baseline: every served operation, the components it reaches and the problem registry as published. |
 | [`compatibility/examples/`](compatibility/examples/) | The frozen golden examples that stay valid for the whole compatibility window. |
 
 `scripts/check_gateway_contract.py` checks all of them in CI, together with the served responses
@@ -17,6 +16,8 @@ recorded by the gateway-client-conformance fixtures. Those fixtures are also exe
 served routers by `apps/pos-gateway-conformance-adapter`, so a served response they cover cannot
 drift from the description. The golden examples are validated against the description only; the
 Gateway's own router tests cover the unknown-member and API-major negotiation behavior they show.
+The frozen compatibility snapshot is a CI fixture. The files above define the
+client-facing contract.
 
 ## Operations
 
@@ -438,8 +439,8 @@ Only an Event with a Timeline sequence is a commit receipt.
 
 ## Compatibility and version negotiation
 
-The rules below are normative (MUST) for the Gateway and for every client of v1. The frozen
-compatibility baseline and its declared window are in `compatibility/baseline.json`.
+The rules below are normative (MUST) for the Gateway and for every client of v1. The compatibility
+window is enforced by the Gateway contract checks in CI.
 
 1. **Major in the path.** The API major is the first path segment (`/v1/...`). A request under
    any other major (`/v2/...`, `/v01/...`) is `400 unsupported-version` with the request path as
@@ -480,18 +481,18 @@ compatibility baseline and its declared window are in `compatibility/baseline.js
    migration and retirement decision. The comparison is deliberately conservative:
    `oneOf`/`anyOf`/`allOf`/`prefixItems` keep their shape and `pattern`, `format` and `default`
    stay identical even where a change would be harmless.
-6. **Compatibility window.** The served operations frozen in `compatibility/baseline.json` stay
-   supported for the window declared there, and every example under `compatibility/examples/`
-   stays valid for that window, including fail-closed examples. Draft operations join the
-   baseline when they are registered by the Gateway router.
+6. **Compatibility window.** Served operations stay supported for the v1 compatibility window,
+   and every example under `compatibility/examples/` stays valid for that window, including
+   fail-closed examples. Draft operations join the window when they are registered by the Gateway
+   router.
 
 `scripts/check_gateway_contract.py` enforces rules 1, 4 (the declaration), 5 and 6: it compares
-the contract with the frozen baseline (requests must keep accepting what they accepted, responses
-must keep guaranteeing what they guaranteed, a schema reached from both keeps its constraints
-exactly, and new codes are only appended to the `Problem` `code` enumeration) and validates the
-frozen examples, so a breaking change to a v1 schema fails CI. CI runs it with
-`--append-only origin/main`, which also fails when `compatibility/` lost or changed anything
-since the merge base with `main`: a pull request cannot loosen the baseline together with the
+the contract with a frozen compatibility snapshot (requests must keep accepting what they
+accepted, responses must keep guaranteeing what they guaranteed, a schema reached from both keeps
+its constraints exactly, and new codes are only appended to the `Problem` `code` enumeration) and
+validates the frozen examples, so a breaking change to a v1 schema fails CI. CI runs it in
+append-only mode against `origin/main`, which also fails when compatibility data is lost or changed
+since the merge base: a pull request cannot loosen the compatibility boundary together with the
 contract. `servers` and `info.version` are not frozen: a client must not hard-code the server
 URL, and the description's revision label is not part of the wire contract. The golden examples
 `unsupported-version-api-major`, `not-found-unrouted-path`, `unknown-required-schema-event-type`,

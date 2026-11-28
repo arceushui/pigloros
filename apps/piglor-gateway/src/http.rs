@@ -209,7 +209,6 @@ fn finish(routes: Router<AppState>, state: AppState, max_body_bytes: usize) -> R
         .with_state(state)
 }
 
-/// Set `Cache-Control: no-store` on every answer, including failures and redirects.
 fn no_store(mut response: Response) -> std::future::Ready<Response> {
     response
         .headers_mut()
@@ -217,7 +216,6 @@ fn no_store(mut response: Response) -> std::future::Ready<Response> {
     std::future::ready(response)
 }
 
-/// Route cases used by the protected-route behavior test.
 #[cfg(test)]
 const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/ledger/predictions"),
@@ -246,7 +244,6 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/decision-previews/{preview_id}"),
 ];
 
-/// Refuse requests to the protected loopback router before reading their bodies.
 async fn reject_unprovisioned(
     State(state): State<AppState>,
     request: Request,
