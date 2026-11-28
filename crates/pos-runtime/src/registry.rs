@@ -4303,12 +4303,7 @@ impl PluginRegistry {
             .map_err(|reason| {
                 ActionRejectionOriginV1::Registry.action_submission_rejection(reason)
             })?;
-        let raw_draft = approver.approve(proposal).map_err(|reason| {
-            ActionRejectionOriginV1::Approver.action_submission_rejection(reason)
-        })?;
-        let draft = Self::validate_approver_draft(proposal, raw_draft).map_err(|reason| {
-            ActionRejectionOriginV1::ApprovedOutput.action_submission_rejection(reason)
-        })?;
+        let draft = Self::approved_action_draft(proposal, approver)?;
         admission.validate_action(&draft).map_err(|error| {
             ActionRejectionOriginV1::ApprovedOutput.action_submission_rejection(
                 ActionRejected::DomainValidationFailed(format!(
@@ -4317,6 +4312,20 @@ impl PluginRegistry {
             )
         })?;
         Ok(draft)
+    }
+
+    /// The owning approver's draft for `proposal`, tagged `Approver` when the
+    /// approver refuses and `ApprovedOutput` when its draft fails the checks.
+    fn approved_action_draft(
+        proposal: &ProposedAction,
+        approver: &dyn ActionApprover,
+    ) -> Result<EventDraft, ActionSubmissionError> {
+        let raw_draft = approver.approve(proposal).map_err(|reason| {
+            ActionRejectionOriginV1::Approver.action_submission_rejection(reason)
+        })?;
+        Self::validate_approver_draft(proposal, raw_draft).map_err(|reason| {
+            ActionRejectionOriginV1::ApprovedOutput.action_submission_rejection(reason)
+        })
     }
 
     fn action_approver_and_admission(
