@@ -375,10 +375,6 @@ fn one_plugin_identity_is_admitted_once() {
     assert_eq!(candidate.consumers(), vec![distinct, consumer]);
 }
 
-/// Acceptance case 1: a reducer registered outside the catalogue is not
-/// admitted, and the plan fails before any callback. The admitted consumer
-/// comes first in the plan, so an unchanged build counter proves the whole
-/// plan is resolved before any factory is built for the candidate.
 #[test]
 fn effectful_reducer_registered_outside_the_catalogue_is_not_admitted() {
     let counter = Arc::new(AtomicU64::new(0));
@@ -482,11 +478,6 @@ fn live_fold_state(timeline: TimelineId, subject: EntityId, events: &[Event]) ->
     test_ok(projections.state_for_reducer(timeline, plugin.name(), &subject))
 }
 
-/// Acceptance case 14: a candidate folded through the host fold equals
-/// `PluginRegistry::fold_events` on the same range, across every filtering
-/// branch: a host consent-closed marker, a non-revocation consent Event, a
-/// geographic Event, an Event the reducer's `projects_event` rejects, and a
-/// `consent.revoked.v1` for a subject that already holds State.
 #[test]
 fn candidate_fold_matches_the_live_plugin_registry_fold() {
     let timeline = TimelineId::new();

@@ -6144,7 +6144,6 @@ fn sqlite_admitted_fork_is_recovered_after_reopen_and_freeze() -> Result<(), Box
 
 type DeliveryResult = Result<ForkDeliveryExecutionV1, ForkDeliveryJournalErrorV1>;
 
-/// Every adapter capability the revision 9 delivery vectors use.
 trait AdmittedDeliveryStore: AdmittedForkStore + ForkAdmissionDeliveryJournalPortV1 {}
 
 impl<T> AdmittedDeliveryStore for T where T: AdmittedForkStore + ForkAdmissionDeliveryJournalPortV1 {}
@@ -6276,8 +6275,6 @@ fn assert_permit_delivery_rejections<S: AdmittedDeliveryStore>(
     Ok(labels)
 }
 
-/// A11: pre-write refusals, the committed T7 path and T8 recovery through
-/// the permit-bearing delivery method.
 fn assert_permit_delivery_contract<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6388,9 +6385,6 @@ fn permit_bearing_delivery_has_adapter_parity() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// A11 pre-write refusals: a stale session or foreign policy is Corrupt, an
-/// FCC1 for another tuple is Conflict, and an unrepresentable owner fence is
-/// Fenced, all before the write boundary opens.
 fn assert_permit_delivery_refuses_before_writing<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6475,9 +6469,6 @@ impl AdmittedForkFixture {
     }
 }
 
-/// A11 T3 through the delivery journal: a geographic parent, and one that is
-/// also frozen, are `ParentChanged` before any erasure decision; Pending is
-/// deleted and nothing is written.
 fn assert_permit_delivery_hides_invisible_parents<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6526,10 +6517,6 @@ fn permit_bearing_delivery_hides_invisible_parents_on_both_adapters() -> Result<
     Ok(())
 }
 
-/// A11 T4 and T5 through the delivery journal on a store whose production
-/// gate requires topology permits: without a verified inventory the permit
-/// method is a definite containment rejection, a new FCC1 through the
-/// unfenced method is too, and a POC1 through the unfenced method commits.
 fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6580,9 +6567,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     Ok(labels)
 }
 
-/// A11 T4 on the default unbound store and on a poisoned gate: a context
-/// from a gate the store is not bound to, and the unfenced method under a
-/// poisoned gate, are definite containment rejections that delete Pending.
 fn assert_unavailable_gates_reject_deliveries<S: AdmittedDeliveryStore>(
     unbound: &mut S,
     poisoned: &mut S,
@@ -6734,9 +6718,6 @@ fn permit_bearing_delivery_keeps_containment_precedence_on_both_adapters(
     Ok(())
 }
 
-/// A11 T10 (`SQLite` rows): committed corruption precedes `Conflict` and
-/// containment, and a clock rollback precedes containment, through the
-/// delivery journal; both delete Pending and write nothing.
 #[test]
 fn sqlite_permit_delivery_corruption_and_clock_rollback_precede_containment(
 ) -> Result<(), Box<dyn Error>> {
@@ -6790,11 +6771,6 @@ fn sqlite_permit_delivery_corruption_and_clock_rollback_precede_containment(
     Ok(())
 }
 
-/// A11 T11 with a real external write lock: another connection holds
-/// `BEGIN IMMEDIATE` while the delivery runs. Pre-write checks answer
-/// without touching the lock, the write boundary fails definitely with
-/// nothing written and Pending retained, and once the lock is gone the gate
-/// fence has been released: the next transition commits and publishes.
 #[test]
 fn sqlite_permit_delivery_under_an_external_write_lock_releases_the_gate_fence(
 ) -> Result<(), Box<dyn Error>> {

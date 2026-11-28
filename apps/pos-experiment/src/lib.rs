@@ -43,9 +43,8 @@ use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// The composition-root seal of the local experiment host (ADR-129 A5.9, #1374): this crate
-/// is the trusted composition root of its sessions and the only place it is minted. Private to
-/// the crate; it is passed only by reference.
+/// Trust seal minted by the experiment composition root and passed only by
+/// reference within this crate.
 static AUTHORITY_TRUST_ROOT: pos_core::AuthorityTrustRootSealV1 =
     pos_core::AuthorityTrustRootSealV1::for_composition_root();
 
