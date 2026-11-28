@@ -44,7 +44,9 @@ use crate::sqlite::owner_subject_append::{
     append_owner_subject_data, read_owner_key_registry, OwnerAppendAuthorityV1,
     OwnerAppendCallbacksV1, OwnerSubjectAppendRequestV1,
 };
-use crate::sqlite::subject_append_receipts::SubjectAppendMacKeyV1;
+use crate::sqlite::subject_append_receipts::{
+    SubjectAppendMacKeyV1, SubjectAppendReceiptRefusalV1,
+};
 
 /// BLAKE3 key-derivation context of the operation key (ADR-137 A2).
 const OPERATION_KEY_CONTEXT: &str = "pigloros/subject-data-append-operation/v1";
@@ -54,7 +56,8 @@ const OPERATION_KEY_CONTEXT: &str = "pigloros/subject-data-append-operation/v1";
 /// The write API computes both values; an external caller never supplies them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SubjectDataOperationIdV1 {
-    /// The keyed hash of the subject and the caller's retry identity.
+    /// The BLAKE3 key-derivation hash of the subject and the caller's retry
+    /// identity; it is not keyed by the append-MAC key (see [`operation_key`]).
     pub operation_key: [u8; 32],
     /// The keyed request MAC over the field tag and the plaintext.
     pub request_mac: [u8; 32],
@@ -91,7 +94,7 @@ pub struct OwnerSubjectFieldAppendV1<'a> {
 ///
 /// # Errors
 /// Returns [`SubjectDataConsumerErrorV1::InvalidFieldTag`],
-/// `InvalidPlaintext`, `KeyLocked`, `RegistryUnavailable` or `KeyNotActive`
+/// `InvalidSubject`, `InvalidPlaintext`, `KeyLocked`, `RegistryUnavailable` or `KeyNotActive`
 /// before any reservation, `NonceReservationRefused` from the reservation,
 /// and after it `OperationConflict`, `PredecessorChanged`, `AppendRefused`
 /// for every other refusal, or `AppendIndeterminate` when the commit result
@@ -143,8 +146,15 @@ pub fn append_owner_subject_field(
 /// The A2 operation key: BLAKE3 in key-derivation mode over the subject's
 /// sixteen ULID bytes and the 32-byte retry identity.
 ///
-/// It is independent of the append-MAC key, so a retry after the key was
-/// regenerated finds its receipt and answers `OperationConflict`.
+/// It is deliberately not keyed by the append-MAC key, although ADR-137 A2
+/// speaks of a keyed hash like `AppendDedupKey`: the only reading consistent
+/// with `OperationConflict` after the MAC key was regenerated is a key that
+/// does not change with it. A retry after regeneration therefore finds its
+/// receipt (same operation key, different request MAC) and answers
+/// `OperationConflict`, where a MAC-keyed operation key would miss the
+/// receipt and append a second Event. The subject and the retry identity are
+/// not secret from the owner, so the receipt table gains no confidentiality
+/// from a key here.
 #[must_use]
 pub(crate) fn operation_key(subject: EntityId, retry_identity: &[u8; 32]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(OPERATION_KEY_CONTEXT);
@@ -156,7 +166,9 @@ pub(crate) fn operation_key(subject: EntityId, retry_identity: &[u8; 32]) -> [u8
 /// Bind the receipt identity, refusing any tag but the registered one.
 ///
 /// The request MAC checks the SDP1 tag rules first; a tag that passes them
-/// but is not the one registered field is refused the same way.
+/// but is not the one registered field is refused the same way. A keyring
+/// never holds a nil subject, so a refusal of the bind itself can only name
+/// the subject.
 fn bind_request<'a>(
     mac_key: &SubjectAppendMacKeyV1,
     subject: EntityId,
@@ -164,6 +176,9 @@ fn bind_request<'a>(
 ) -> Result<OwnerSubjectAppendRequestV1<'a>, SubjectDataConsumerErrorV1> {
     mac_key
         .request_mac(request.field_tag, request.plaintext)
+        .ok()
+        .filter(|_| request.field_tag == PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG)
+        .ok_or(SubjectDataConsumerErrorV1::InvalidFieldTag)
         .and_then(|request_mac| {
             OwnerSubjectAppendRequestV1::bind(
                 (request.timeline_id, subject),
@@ -174,10 +189,15 @@ fn bind_request<'a>(
                     request_mac,
                 },
             )
+            .map_err(bind_refusal)
         })
-        .ok()
-        .filter(|_| request.field_tag == PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG)
-        .ok_or(SubjectDataConsumerErrorV1::InvalidFieldTag)
+}
+
+/// A refused bind after the tag checks names the subject: the payload-free `InvalidSubject`.
+pub(crate) const fn bind_refusal(
+    _refusal: SubjectAppendReceiptRefusalV1,
+) -> SubjectDataConsumerErrorV1 {
+    SubjectDataConsumerErrorV1::InvalidSubject
 }
 
 fn validated_plaintext(plaintext: &[u8]) -> Result<(), SubjectDataConsumerErrorV1> {

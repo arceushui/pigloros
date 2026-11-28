@@ -9,7 +9,9 @@
 //!    `subject.data.v1` draft is not one, so it has no check here;
 //! 2. the exact-Timeline ADR-097 B6 fence rows
 //!    ([`require_no_erasure_fence_rows`]): a present, unreadable or malformed
-//!    row refuses;
+//!    row refuses; then the generic visibility check of every generic append
+//!    (`ensure_generic_timeline_visibility`): a Timeline, or an ancestor,
+//!    holding geographic evidence refuses as a missing Timeline would;
 //! 3. the signing identity must be the owner-process identity, the
 //!    compiled-in pair `(piglor-owner, TimelineIntegritySigning)` of any
 //!    epoch (ADR-097 B3, ADR-137 Amendment 1 D4);
@@ -66,6 +68,11 @@ use crate::subject_data_consumer::owner_write::{
 use crate::subject_data_consumer::SubjectDataConsumerErrorV1;
 
 /// The owner-process `OwnerIdV1` (ADR-097 B3, ADR-137 Amendment 1 D4).
+///
+/// PR #1550's pos-store constants `OWNER_SIGNING_OWNER_ID` and
+/// `OWNER_SIGNING_ROLE` in `sqlite/subject_key_staging.rs` are the single
+/// source once the two stacks join; this slice cannot depend on them yet, so
+/// a test pins the literal.
 const OWNER_SIGNING_OWNER_ID: &str = "piglor-owner";
 
 /// Every `subject.data.v1` Event of one subject within one Fork segment, newest first.
@@ -206,7 +213,7 @@ fn transaction_result(
     }
 }
 
-/// Gates 2 to 8 inside the guarded transaction.
+/// Gates 2 to 8, with the visibility check, inside the guarded transaction.
 fn run_gates(
     store: &mut SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
@@ -215,6 +222,11 @@ fn run_gates(
 ) -> Result<SubjectDataAppendOutcomeV1, SubjectDataConsumerErrorV1> {
     require_no_erasure_fence_rows(&store.conn, request.timeline)
         .map_err(|_| SubjectDataConsumerErrorV1::AppendRefused)
+        .and_then(|()| {
+            store
+                .ensure_generic_timeline_visibility(request.timeline)
+                .map_err(|_| SubjectDataConsumerErrorV1::AppendRefused)
+        })
         .and_then(|()| require_owner_signing_identity(authority.authorization.signing_identity))
         .and_then(|()| reread_registry(&store.conn, &authority.registry))
         .and_then(|registry| {

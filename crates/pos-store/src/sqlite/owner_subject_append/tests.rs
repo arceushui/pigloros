@@ -32,7 +32,7 @@ use crate::sqlite::subject_append_receipts::{
     purge_expired_subject_append_receipts, SubjectAppendMacKeyV1, APPEND_MAC_KEY_FILE_NAME,
 };
 use crate::subject_data_consumer::owner_write::{
-    append_owner_subject_field, operation_key, OwnerSubjectFieldAppendV1,
+    append_owner_subject_field, bind_refusal, operation_key, OwnerSubjectFieldAppendV1,
 };
 use crate::subject_data_consumer::{
     append_subject_preference_weights, SubjectDataAppendV1, SubjectDataConsumerErrorV1 as Refusal,
@@ -940,4 +940,48 @@ fn the_operation_key_binds_the_subject_and_the_retry_identity() {
     assert_eq!(key, operation_key(SUBJECT, &[1; 32]));
     assert_ne!(key, operation_key(SUBJECT, &[2; 32]));
     assert_ne!(key, operation_key(other, &[1; 32]));
+}
+
+#[test]
+fn a_timeline_holding_geographic_evidence_refuses_and_spends_the_counter() -> TestResult {
+    let mut seed = seed()?;
+    let other = seed.store.create_timeline("other")?.id();
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let timeline = world.timeline;
+    let first = weight_set("first");
+    exec(
+        &mut store,
+        &format!(
+            "INSERT INTO geographic_presence (timeline_id, has_evidence) VALUES ('{timeline}', 1)"
+        ),
+    )?;
+    assert_eq!(
+        world.append(&mut store, &write(timeline, &first, 1, None)),
+        Err(Refusal::AppendRefused)
+    );
+    assert_eq!((world.data_next(), count(&mut store, DATA_EVENTS)?), (2, 0));
+    committed(world.append(&mut store, &write(other, &first, 2, None)))?;
+    closed(store)
+}
+
+#[test]
+fn a_refused_bind_names_the_subject_and_a_nil_subject_cannot_bind() {
+    let operation = SubjectDataOperationIdV1 {
+        operation_key: [1; 32],
+        request_mac: [2; 32],
+    };
+    let nil = EntityId::from_ulid(Ulid::from_bytes([0; 16]));
+    let refusal =
+        OwnerSubjectAppendRequestV1::bind((TimelineId::new(), nil), TAG, None, operation).err();
+    assert_eq!(refusal, Some(SubjectAppendReceiptRefusalV1::InvalidRequest));
+    assert_eq!(
+        bind_refusal(SubjectAppendReceiptRefusalV1::InvalidRequest),
+        Refusal::InvalidSubject
+    );
+}
+
+#[test]
+fn the_owner_signing_owner_id_is_the_compiled_in_literal() {
+    assert_eq!(OWNER_SIGNING_OWNER_ID, "piglor-owner");
 }
