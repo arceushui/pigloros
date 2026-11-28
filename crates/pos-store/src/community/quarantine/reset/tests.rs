@@ -35,8 +35,9 @@ use crate::community::{
     CommunityQuarantineContextV1, MemoryCommunityDomainV1,
 };
 use crate::community_initialization_fixture::{
-    hash, profile_until, target, Fallible, QuarantineCase, Revocation, DATA_LEAF, ENTRIES, EXPIRES,
-    GENERATION, HORIZON, INSTALLED_CATALOGUE, METADATA_LEAF, NATIVE_PROFILE, NOW,
+    hash, metadata_authority, metadata_registry, profile_until, target, Fallible, QuarantineCase,
+    Revocation, DATA_LEAF, ENTRIES, EXPIRES, GENERATION, HORIZON, INSTALLED_CATALOGUE,
+    METADATA_LEAF, NATIVE_PROFILE, NOW,
 };
 use crate::erasure_budget_rows::{community_rows, erasure_row};
 #[cfg(target_os = "linux")]
@@ -74,6 +75,8 @@ struct Setup {
     /// The metadata authority's leaf grant the policy names, if not the
     /// installed one.
     metadata_leaf: Option<Hash>,
+    /// The stable entry the call names.
+    entry: &'static str,
 }
 
 impl Setup {
@@ -84,6 +87,7 @@ impl Setup {
             expires: EXPIRES,
             histories: true,
             metadata_leaf: None,
+            entry: ENTRIES[0],
         }
     }
 
@@ -258,7 +262,7 @@ fn reset_call_of<'a>(
         credential,
         administrative_leaf: setup.leaf,
         timeline: target(),
-        stable_entry: ENTRIES[0],
+        stable_entry: setup.entry,
         implementation,
         control_operation_id: claim.control,
         expected_ledger_digest: claim.ledger,
@@ -1161,5 +1165,59 @@ fn a_reset_that_re_arms_nothing_is_never_refused_for_the_budget() -> TestResult 
     );
     reset(&mut case, &Claim::of_seeded())??;
     assert_eq!(active_pairs(&case), 3);
+    Ok(())
+}
+
+/// A stable entry the key refuses gives an error before any decision, and
+/// the quarantine stays.
+#[test]
+fn a_malformed_stable_entry_refuses_the_reset() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let before = untouched(&case)?;
+    let setup = Setup::standard().with(|s| s.entry = "not an entry!");
+    assert!(reset_with(&mut case, &Claim::of_seeded(), &setup)?.is_err());
+    assert_eq!(untouched(&case)?, before);
+    Ok(())
+}
+
+/// A metadata owner with one wall sample serves the prepare phase but not
+/// the writer's second evaluation: the writer gives 12 and writes nothing.
+#[test]
+fn a_metadata_owner_out_of_samples_refuses_the_writer() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    case.domain.metadata = metadata_authority(&SEAL, metadata_registry(&SEAL)?, 1)?;
+    let before = untouched(&case)?;
+    assert_eq!(
+        reset(&mut case, &Claim::of_seeded())?.err(),
+        Some(Error::EvidenceUnavailable)
+    );
+    assert_eq!(untouched(&case)?, before);
+    Ok(())
+}
+
+/// The CSI1 compare reads the sealed selection, or the bootstrap record's
+/// while none is sealed, and refuses a moved generation or address.
+#[test]
+fn the_selection_compare_falls_back_to_the_bootstrap_record() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let domain = &mut case.domain.world.domain;
+    domain.selection = None;
+    let generation = domain.inventory_generation;
+    let address = domain
+        .bootstrap
+        .as_ref()
+        .ok_or("a bootstrap record")?
+        .selection
+        .address;
+    assert_eq!(domain.selection_unmoved(generation, address), Ok(()));
+    assert_eq!(
+        domain.selection_unmoved(generation, hash(0x99)),
+        Err(Error::EvidenceUnavailable)
+    );
+    domain.bootstrap = None;
+    assert_eq!(
+        domain.selection_unmoved(generation, address),
+        Err(Error::EvidenceUnavailable)
+    );
     Ok(())
 }

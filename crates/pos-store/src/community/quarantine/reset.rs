@@ -520,13 +520,14 @@ impl MemoryCommunityDomainV1 {
         let administrative =
             lifecycle.authorize_administrative(authenticated, self, leaf_grant_id)?;
         let write = self.reset_metadata_write(context, metadata)?;
-        let policy = CommunityStoreDomainV1::plugin_trust_policy(self, lifecycle.trust_scope())?;
-        Ok((
-            administrative.leaf_grant_id(),
-            administrative.authorization_ref(),
-            write,
-            Hash::from_bytes(policy.tps1_digest()),
-        ))
+        CommunityStoreDomainV1::plugin_trust_policy(self, lifecycle.trust_scope()).map(|policy| {
+            (
+                administrative.leaf_grant_id(),
+                administrative.authorization_ref(),
+                write,
+                Hash::from_bytes(policy.tps1_digest()),
+            )
+        })
     }
 
     /// Retain the reset: the successor ledger, the retry index entry, the
