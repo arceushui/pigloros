@@ -1,5 +1,6 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+mod fence_ready;
 #[cfg(target_os = "linux")]
 mod local_lifecycle;
 #[cfg(target_os = "linux")]
@@ -208,6 +209,7 @@ trait ErasureHostStore:
     + ForkReplayAuthorityReadPortV1
     + pos_core::LocalReplicaResidualPortV1
     + pos_core::ErasureAdmissionsPortV1
+    + fence_ready::ErasureFenceReadyPortV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -232,7 +234,8 @@ where
         + ForkEventProvenanceAuthorityPortV1
         + ForkReplayAuthorityReadPortV1
         + pos_core::LocalReplicaResidualPortV1
-        + pos_core::ErasureAdmissionsPortV1,
+        + pos_core::ErasureAdmissionsPortV1
+        + fence_ready::ErasureFenceReadyPortV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -2863,7 +2866,7 @@ impl ErasureExecutionHostV1 {
         self.inventory = None;
         let Ok(inventory) = query
             .verified_inventory_with_limits(limits)
-            .and_then(|inventory| self.verify_current_inventory(inventory, limits))
+            .and_then(|inventory| self.verify_ready_inventory(inventory, limits))
         else {
             self.poison();
             return Err(ErasureHostErrorV1::RecoveryUnavailable);
@@ -7676,6 +7679,15 @@ mod tests {
             state: pos_core::ErasureAdmissionsStateV1,
         ) -> Result<pos_core::ErasureAdmissionsStateV1, CoreError> {
             pos_core::ErasureAdmissionsPortV1::set_erasure_admissions(&mut self.inner, state)
+        }
+    }
+
+    impl super::fence_ready::ErasureFenceReadyPortV1 for FaultStoreV1 {
+        fn reconcile_fence_rows_for_ready(
+            &mut self,
+            _inventory: &ErasureVerifiedInventoryV1,
+        ) -> Result<(), pos_store::sqlite::erasure_fence_ready::ErasureFenceNotReadyV1> {
+            Ok(())
         }
     }
 

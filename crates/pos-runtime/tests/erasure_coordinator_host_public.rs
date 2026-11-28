@@ -43,6 +43,9 @@ use pos_store::StoreConfig;
 #[path = "../../pos-core/tests/support/erasure.rs"]
 pub mod erasure_support;
 
+#[path = "erasure_coordinator_host_public/fence_readiness.rs"]
+mod fence_readiness;
+
 use erasure_support::{
     freeze_evidence_fixture, obligation, persistence_request, persistence_target, reference,
     retry_admission, FreezeEvidenceFixtureInput, RetryAdmissionFixture,
