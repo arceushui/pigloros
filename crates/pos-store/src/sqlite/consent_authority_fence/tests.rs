@@ -218,8 +218,9 @@ fn a_rollback_that_fails_quarantines_the_authority() -> TestResult {
 
 #[test]
 fn a_stored_value_that_is_not_one_valid_row_fences() -> TestResult {
-    // Stored code 0 is the empty table; stored code -1 is a row the table
-    // checks would normally refuse, so it is arranged in a table without them.
+    // The real table's CHECKs refuse a text generation, so this table has none
+    // and holds the text 'not an integer', which READ_GENERATION_SQL maps to -1.
+    // The empty-table case is covered by a_missing_row_quarantines.
     let store = SqliteStore::open_in_memory()?;
     store.conn.execute_batch(
         "DROP TABLE gateway_consent_lease;
@@ -232,14 +233,6 @@ fn a_stored_value_that_is_not_one_valid_row_fences() -> TestResult {
         Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
     );
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
-    store
-        .conn
-        .execute("DELETE FROM gateway_consent_lease", [])?;
-    let empty = leased(1)?;
-    assert_eq!(
-        probe(&store, &empty).0,
-        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
-    );
     Ok(())
 }
 

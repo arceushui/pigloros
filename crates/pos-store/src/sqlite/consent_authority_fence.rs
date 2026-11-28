@@ -35,7 +35,10 @@ pub enum ConsentSnapshotErrorV1<E> {
 ///
 /// A `Leased` authority first re-reads `gateway_consent_lease.generation` and
 /// requires it to equal its own; an `Unshared` authority has no generation and
-/// is not fenced. The snapshot is always closed again and never commits.
+/// is not fenced. The snapshot is always closed again by rolling back; it never
+/// commits. `read` holds the raw connection but MUST NOT end the transaction:
+/// if it does, the snapshot guard's rollback fails and the authority is
+/// quarantined.
 ///
 /// # Errors
 /// Returns [`ConsentAuthorityErrorV1::Quarantined`] for a quarantined
