@@ -27,7 +27,7 @@ use crate::sqlite::consent_revocation_types::{
 };
 use crate::sqlite::gateway_consent_lease::acquire_gateway_consent_lease;
 use crate::sqlite::gateway_consent_lease::ConsentLeaseGenerationV1;
-use crate::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1};
+use crate::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1, SQLITE_BUSY_TIMEOUT};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Outcome = Result<ConsentRevocationAppendV1, Refusal>;
@@ -986,6 +986,10 @@ fn two_revocations_of_one_subject_still_resolve_the_matching_session() -> TestRe
     Ok(())
 }
 
+fn default_busy_timeout_millis() -> Result<i64, Failure> {
+    Ok(i64::try_from(SQLITE_BUSY_TIMEOUT.as_millis())?)
+}
+
 fn busy_timeout_millis(world: &World) -> Result<i64, Failure> {
     world.count("PRAGMA busy_timeout")
 }
@@ -997,7 +1001,7 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
     let path = path.to_str().ok_or("non-UTF-8 path")?;
     let mut world = World::from_store(SqliteStore::open(path)?)?;
     world.grant()?;
-    assert_eq!(busy_timeout_millis(&world)?, 4_000);
+    assert_eq!(busy_timeout_millis(&world)?, default_busy_timeout_millis()?);
     let request = world.request(1);
     let other = rusqlite::Connection::open(path)?;
     other.execute_batch("BEGIN IMMEDIATE")?;
@@ -1014,13 +1018,13 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(exhausted, Err(Refusal::RetryBoundExhausted));
     assert_eq!(slept, millis(&BACKOFF_MILLIS));
-    assert_eq!(busy_timeout_millis(&world)?, 4_000);
+    assert_eq!(busy_timeout_millis(&world)?, default_busy_timeout_millis()?);
 
     other.execute_batch("ROLLBACK")?;
     assert!(matches!(
         world.state_intent(&request, ConsentRevocationPublishedStateV1::Active),
         Ok(ConsentRevocationIntentV1::Recorded { .. })
     ));
-    assert_eq!(busy_timeout_millis(&world)?, 4_000);
+    assert_eq!(busy_timeout_millis(&world)?, default_busy_timeout_millis()?);
     Ok(())
 }

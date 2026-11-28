@@ -211,6 +211,11 @@ impl Drop for ZeroBusyTimeout<'_> {
 ///
 /// The connection busy timeout is zero for the attempt. A `COMMIT` or
 /// `ROLLBACK` that fails leaves the outcome unproved.
+///
+/// The zero timeout also applies to the body and the `COMMIT`. That is harmless
+/// in WAL mode, which ADR-123 requires for every store file these writers
+/// accept. In a rollback-journal database a `COMMIT` waiting on readers would
+/// return `SQLITE_BUSY` at once and map to `Indeterminate`.
 fn run_transaction<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, Refusal>,
