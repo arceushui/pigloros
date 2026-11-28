@@ -111,11 +111,17 @@ mod tests {
                     ")]\n                    self.prepare_erasure_fence_rows_schema()"
                 ),
             ),
+            (
+                "erasure_fence_writers.rs (complement)",
+                include_str!("erasure_fence_writers.rs"),
+                gate!("#[cfg(not(", "))]\n    let _ = conn;"),
+            ),
         ];
         for (name, source, needle) in sources {
             assert!(
                 source.contains(needle),
-                "{name} lost the fence gate {needle:?}"
+                "{name} lost the fence gate {needle:?} (or a comment was inserted \
+                 between the cfg line and the item)"
             );
         }
     }
