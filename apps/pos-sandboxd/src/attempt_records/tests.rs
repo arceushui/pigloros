@@ -884,9 +884,9 @@ fn a_reversed_snapshot_is_code_2() -> TestResult {
     Ok(())
 }
 
-/// A released attempt whose cgroup was removed before its counters could be read records a null
-/// terminal snapshot, which is missing evidence, code 2 (R17-E6): the timeout stop of systemd
-/// (`Result=timeout`) and a payload exit that fails the unit both end this way.
+/// A released attempt whose counters could not be read records a null terminal snapshot, which is
+/// missing evidence, code 2 (ADR-069 R17-E7): the safety net behind the stop-post hold, for
+/// whatever way the unit ended.
 #[test]
 fn a_released_attempt_without_its_terminal_snapshot_is_missing_evidence() -> TestResult {
     for service in [

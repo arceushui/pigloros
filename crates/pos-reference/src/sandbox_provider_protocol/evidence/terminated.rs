@@ -462,8 +462,8 @@ impl TerminationEvidenceFields {
     /// a capture; no launch or barrier failure. A null `adapter-input` is
     /// missing evidence, not a shape error (R10 §4.8), and so is a null
     /// start job (owner reading G1, Redmine #443 journal 22723) and a null
-    /// `terminal` snapshot: the cgroup of the exited unit may be gone before its counters
-    /// can be read (ADR-069 R17-E6), and the classifier selects code 2 for it.
+    /// `terminal` snapshot: the counters may be unreadable even though the stop-post hold keeps
+    /// the cgroup (ADR-069 R17-E7), and the classifier selects code 2 for it.
     const fn released_shape(&self) -> bool {
         self.launch_failure.is_none()
             && matches!(self.start_job, None | Some(StartJobResult::Done))
