@@ -186,29 +186,16 @@ fn file_probes_succeed_where_allowed_and_fail_where_not() -> TestResult {
     Ok(())
 }
 
-/// Whether some freshly closed loopback port refuses a connection. One port
-/// can be taken by a concurrent test's listener, or accept a TCP
-/// self-connection (the client's source port drawn equal to the destination),
-/// so a few fresh ports are tried before the refusal is called missing.
-fn a_closed_port_refuses() -> TestResult<bool> {
-    for _ in 0..5 {
-        let closed = {
-            let listener = TcpListener::bind("127.0.0.1:0")?;
-            listener.local_addr()?
-        };
-        if connect_tcp(&closed).is_err() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 #[test]
 fn network_probes_follow_what_listens() -> TestResult {
     let dir = tempfile::tempdir()?;
     let tcp = TcpListener::bind("127.0.0.1:0")?;
     assert!(connect_tcp(&tcp.local_addr()?).is_ok());
-    assert!(a_closed_port_refuses()?);
+    // Nothing can listen on TCP port 0, and no client's source port is 0, so
+    // Linux refuses this connection every time: no port is freed, reused or
+    // self-connected.
+    let refused = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    assert!(connect_tcp(&refused).is_err());
 
     let socket_path = dir.path().join("bus");
     assert!(connect_unix(&socket_path).is_err());
