@@ -59,6 +59,8 @@ use zeroize::Zeroizing;
 /// The accepted field tag of [`SubjectFieldSelectorV1::PersonaPreferenceWeights`].
 pub const PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG: &str = "persona.preference_weights";
 
+pub mod owner_write;
+
 /// A closed, payload-free refusal of this consumer's key and write operations.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SubjectDataConsumerErrorV1 {
@@ -105,6 +107,25 @@ pub enum SubjectDataConsumerErrorV1 {
     /// The request names another owner or the registry refused it.
     #[error("subject key destruction was refused")]
     DestructionRefused,
+    /// The owner write API refused the `field_tag`: it breaks the SDP1 rules
+    /// (1 to 128 ASCII bytes) or is not a registered field. Raised before any
+    /// nonce reservation and before the transaction (ADR-137 A2 as amended).
+    #[error("subject field tag is invalid")]
+    InvalidFieldTag,
+    /// A receipt for the operation key holds a different request; no
+    /// callback ran and the reserved counter stays spent (ADR-137 A2).
+    #[error("subject data operation conflicts with its receipt")]
+    OperationConflict,
+    /// The latest committed value of the field is not the expected
+    /// predecessor; no callback ran and the reserved counter stays spent
+    /// (ADR-137 A3).
+    #[error("subject field predecessor changed")]
+    PredecessorChanged,
+    /// The commit result is unknown and the owner store context is
+    /// quarantined: restart the owner and retry with the same retry identity
+    /// (ADR-137 A4).
+    #[error("subject data append outcome is indeterminate")]
+    AppendIndeterminate,
 }
 
 /// The unlocked subject roots of one subject, with the pinned owner-process
