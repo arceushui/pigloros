@@ -27,7 +27,10 @@ use pos_core::community_lifecycle::{
 use pos_core::{Hash, TimelineId};
 use zeroize::Zeroizing;
 
-use super::{distinct_members, scope_digest, CommunityObservationSourcesV1};
+use super::{distinct_members, scope_set_digest, CommunityObservationSourcesV1};
+
+/// The canonical rows of the empty scope: the empty array.
+const EMPTY_SCOPE_ROWS: [u8; 1] = [0x80];
 
 /// Inputs of the materialization's CSB1 and CPV1 from the Reserve pipeline.
 #[derive(Clone, Copy)]
@@ -100,7 +103,7 @@ impl CommunityObservationSourcesV1 {
         identity: Hash,
         rows: &[CommunityObservationEventRowV1],
     ) -> Result<(Zeroizing<Vec<u8>>, Hash), Error> {
-        let coverage = self.coverage(rows)?;
+        let coverage = self.coverage(rows);
         let members = distinct_members(&self.scope_rows());
         CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
             store_incarnation,
@@ -144,18 +147,16 @@ impl CommunityObservationSourcesV1 {
     fn coverage(
         &self,
         rows: &[CommunityObservationEventRowV1],
-    ) -> Result<Vec<CommunityScopeCoverageRowV1>, Error> {
+    ) -> Vec<CommunityScopeCoverageRowV1> {
         if let Some((timeline, genesis_chain_hash)) = self.genesis {
             let genesis = CommunityTypedInputRefV1::SourceGenesis {
                 timeline,
                 genesis_chain_hash,
             };
-            return scope_digest(&[]).map(|scope_set_digest| {
-                vec![CommunityScopeCoverageRowV1 {
-                    typed_input_ref_digest: genesis.digest(),
-                    scope_set_digest,
-                }]
-            });
+            return vec![CommunityScopeCoverageRowV1 {
+                typed_input_ref_digest: genesis.digest(),
+                scope_set_digest: scope_set_digest(&EMPTY_SCOPE_ROWS),
+            }];
         }
         let mut coverage: Vec<CommunityScopeCoverageRowV1> = rows
             .iter()
@@ -165,6 +166,6 @@ impl CommunityObservationSourcesV1 {
             })
             .collect();
         coverage.sort_by_key(|row| row.typed_input_ref_digest);
-        Ok(coverage)
+        coverage
     }
 }

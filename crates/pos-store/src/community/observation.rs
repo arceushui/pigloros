@@ -783,16 +783,18 @@ impl CommunityObservationSourcesV1 {
             .iter()
             .map(|timeline| (*timeline, placeholder))
             .collect();
-        let (proof, _, _) = self.proof(&registrations, &authority)?;
-        self.finish(CommunityObservationBindingsV1 {
-            source_proof_digest: proof.digest(),
-            store_incarnation: [0xff; 16],
-            producer_ordinal: u64::MAX,
-            source_registrations: &registrations,
-            scope_binding_digest: placeholder,
-            provenance_digest: placeholder,
-            authority_rows: &authority,
-        })
+        self.proof(&registrations, &authority)
+            .and_then(|(proof, _, _)| {
+                self.finish(CommunityObservationBindingsV1 {
+                    source_proof_digest: proof.digest(),
+                    store_incarnation: [0xff; 16],
+                    producer_ordinal: u64::MAX,
+                    source_registrations: &registrations,
+                    scope_binding_digest: placeholder,
+                    provenance_digest: placeholder,
+                    authority_rows: &authority,
+                })
+            })
     }
 
     /// The R10.3(5) Observation row: `1 + g(r')` nodes, `r' + g(r')` edges

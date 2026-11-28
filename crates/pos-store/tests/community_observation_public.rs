@@ -1352,3 +1352,30 @@ fn finish_refuses_evidence_of_other_registrations() -> TestResult {
     );
     Ok(())
 }
+
+/// The CSB1 and the CPV1 refuse a zero store incarnation and a zero budget
+/// identity.
+#[test]
+fn evidence_records_refuse_zero_identities() -> TestResult {
+    let history = history(3, EVENT_TYPE, None)?;
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(&history, &installed, honest(&history, history.root))??;
+    let registrations = [hash(0xa1), hash(0xa2), hash(0xa3)];
+    let authority = [(history.root, hash(0x90))];
+    let honest = evidence_input(&registrations, &authority);
+    let no_incarnation = CommunityObservationEvidenceInputV1 {
+        store_incarnation: [0; 16],
+        ..honest
+    };
+    let no_budget = CommunityObservationEvidenceInputV1 {
+        budget_identity: Hash::zero(),
+        ..honest
+    };
+    for input in [no_incarnation, no_budget] {
+        assert!(matches!(
+            sources.evidence(input).err(),
+            Some(Error::InvalidBinding)
+        ));
+    }
+    Ok(())
+}
