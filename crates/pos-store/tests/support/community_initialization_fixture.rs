@@ -1068,7 +1068,14 @@ impl Bootstrapped {
         metadata_horizon: u64,
     ) -> Fallible<Self> {
         let (store, harness) = trusted_store(admit)?;
-        Self::over(seal, roster, store, harness, timeline, metadata_horizon)
+        Self::over(
+            seal,
+            roster,
+            store,
+            harness,
+            timeline,
+            (metadata_horizon, EXPIRES),
+        )
     }
 
     /// [`Bootstrapped::new`] over a store whose `release_one` is admitted
@@ -1093,8 +1100,25 @@ impl Bootstrapped {
         roster: &Roster,
         (revocation, origin): (Revocation, bool),
     ) -> Fallible<(Self, Material)> {
+        Self::revoked_expiring(seal, roster, (revocation, origin), EXPIRES)
+    }
+
+    /// [`Bootstrapped::revoked_at`] whose metadata owner's authentication
+    /// expires at `metadata_expires`: the installed NMP1 pins that owner's
+    /// registry binding, which covers the expiry, so it is fixed at
+    /// bootstrap.
+    ///
+    /// # Errors
+    /// Returns the fixture construction or bootstrap error.
+    pub fn revoked_expiring(
+        seal: &'static AuthorityTrustRootSealV1,
+        roster: &Roster,
+        (revocation, origin): (Revocation, bool),
+        metadata_expires: u64,
+    ) -> Fallible<(Self, Material)> {
         let (store, harness, material) = revoked_store(revocation, origin)?;
-        Self::over(seal, roster, store, harness, true, HORIZON).map(|domain| (domain, material))
+        let metadata = (HORIZON, metadata_expires);
+        Self::over(seal, roster, store, harness, true, metadata).map(|domain| (domain, material))
     }
 
     /// [`Bootstrapped::revoked`] by artifact, whose store also holds the
@@ -1110,7 +1134,7 @@ impl Bootstrapped {
         let (mut harness, material) = revoked_harness(Revocation::Artifact, false)?;
         let (env, foreign) = foreign_scope(&mut harness)?;
         let store = std::mem::replace(&mut harness.store, MemoryStore::new());
-        Self::over(seal, roster, store, harness, true, HORIZON)
+        Self::over(seal, roster, store, harness, true, (HORIZON, EXPIRES))
             .map(|domain| (domain, material, env, foreign))
     }
 
@@ -1120,7 +1144,7 @@ impl Bootstrapped {
         mut store: MemoryStore,
         harness: Harness,
         timeline: bool,
-        metadata_horizon: u64,
+        (metadata_horizon, metadata_expires): (u64, u64),
     ) -> Fallible<Self> {
         if timeline {
             store.create_timeline_with_meta(TimelineMeta {
@@ -1133,7 +1157,7 @@ impl Bootstrapped {
         }
         let mono = Arc::new(Mutex::new(ScriptedGuardMonotonicSourceV1::new([])));
         let metadata_grant = metadata_grant(seal, METADATA_LEAF, 4)?;
-        let registry = metadata_registry(seal)?;
+        let registry = metadata_registry_until(seal, metadata_expires)?;
         let mut world = World::with_grants(
             seal,
             store,
@@ -1143,12 +1167,13 @@ impl Bootstrapped {
             Arc::clone(&mono),
         )?;
         let policy = CommunityMetadataPolicyV1::new(CommunityMetadataPolicyInputV1 {
-            metadata_owner_registry_binding: metadata_principal(seal)?.registry_binding_digest(),
+            metadata_owner_registry_binding: metadata_principal_until(seal, metadata_expires)?
+                .registry_binding_digest(),
             metadata_authority_leaf_grant: METADATA_LEAF,
             compiled_schema_catalogue_digest: hash(0x65),
             metadata_not_after_micros: metadata_horizon,
         })?;
-        let mut metadata = metadata_authority(seal, registry, 64)?;
+        let mut metadata = metadata_authority_until(seal, registry, (64, metadata_expires))?;
         let opened = world.domain.open(
             CommunityDomainBindingV1 {
                 metadata_policy: &policy,
@@ -1379,8 +1404,22 @@ impl QuarantineCase {
         seal: &'static AuthorityTrustRootSealV1,
         (revocation, origin): (Revocation, bool),
     ) -> Fallible<Self> {
+        Self::expiring(seal, (revocation, origin), EXPIRES)
+    }
+
+    /// [`QuarantineCase::at`] whose metadata owner's authentication expires
+    /// at `metadata_expires`.
+    ///
+    /// # Errors
+    /// Returns the fixture construction or initialization error.
+    pub fn expiring(
+        seal: &'static AuthorityTrustRootSealV1,
+        (revocation, origin): (Revocation, bool),
+        metadata_expires: u64,
+    ) -> Fallible<Self> {
         let roster = Roster::release_one()?;
-        let (mut domain, material) = Bootstrapped::revoked_at(seal, &roster, (revocation, origin))?;
+        let (mut domain, material) =
+            Bootstrapped::revoked_expiring(seal, &roster, (revocation, origin), metadata_expires)?;
         let rows = roster.rows()?;
         let profile = profile_until(&rows, HORIZON, hash(1), domain.world.catalogue)?;
         let receipt = initialize_target(seal, &mut domain, &roster, &profile)??;

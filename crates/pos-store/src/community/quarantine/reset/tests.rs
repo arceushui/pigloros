@@ -35,9 +35,8 @@ use crate::community::{
     CommunityQuarantineContextV1, MemoryCommunityDomainV1,
 };
 use crate::community_initialization_fixture::{
-    hash, metadata_authority_until, metadata_registry_until, profile_until, target, Fallible,
-    QuarantineCase, Revocation, DATA_LEAF, ENTRIES, EXPIRES, GENERATION, HORIZON,
-    INSTALLED_CATALOGUE, METADATA_LEAF, NATIVE_PROFILE, NOW,
+    hash, profile_until, target, Fallible, QuarantineCase, Revocation, DATA_LEAF, ENTRIES, EXPIRES,
+    GENERATION, HORIZON, INSTALLED_CATALOGUE, METADATA_LEAF, NATIVE_PROFILE, NOW,
 };
 use crate::erasure_budget_rows::{community_rows, erasure_row};
 #[cfg(target_os = "linux")]
@@ -136,7 +135,13 @@ fn member_key(case: &QuarantineCase) -> Fallible<Hash> {
 /// spent. The registry is evaluated at UTC second 0 and Tick 0, the
 /// coordinates a reset evaluates at under the fixture's wall.
 fn seeded(revocation: Revocation) -> Fallible<QuarantineCase> {
-    let mut case = QuarantineCase::at(&SEAL, (revocation, true))?;
+    seeded_expiring(revocation, EXPIRES)
+}
+
+/// [`seeded`] under a metadata owner whose authentication expires at
+/// `metadata_expires`.
+fn seeded_expiring(revocation: Revocation, metadata_expires: u64) -> Fallible<QuarantineCase> {
+    let mut case = QuarantineCase::expiring(&SEAL, (revocation, true), metadata_expires)?;
     let key = member_key(&case)?;
     let domain = &mut case.domain.world.domain;
     domain.quarantine_index.insert(
@@ -788,12 +793,7 @@ fn the_writer_refuses_at_and_after_the_deadline() -> TestResult {
 /// I238: the metadata owner's expiry lowers `B` when it is the earliest.
 #[test]
 fn the_metadata_owners_expiry_lowers_the_deadline() -> TestResult {
-    let mut case = seeded(Revocation::None)?;
-    case.domain.metadata = metadata_authority_until(
-        &SEAL,
-        metadata_registry_until(&SEAL, 20_000_000)?,
-        (64, 20_000_000),
-    )?;
+    let mut case = seeded_expiring(Revocation::None, 20_000_000)?;
     assert_eq!(
         staged(&mut case, &Setup::standard())?
             .authority
