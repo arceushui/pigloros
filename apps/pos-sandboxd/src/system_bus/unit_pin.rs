@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use zbus::proxy::CacheProperties;
 use zbus_systemd::systemd1::{ManagerProxy, UnitProxy};
 
+use super::unit_result::past_main_phase;
 use super::{
     SystemdTransientUnitTransport, SystemdTransientUnitTransportError, SystemdUnitResultError,
     SystemdUnitResultObservation, SystemdVerifiedStart, TransientServiceUnitName,
@@ -28,17 +29,6 @@ use crate::{
 };
 
 const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
-/// The service `SubState`s in which a unit has no main process left to wait for: it is being
-/// stopped and only the `ExecStopPost=` hold may still run (`stop-post`), or it is further along
-/// (ADR-069 R17-E7).
-const MAIN_ENDED_SUB_STATES: [&str; 6] = [
-    "stop-post",
-    "final-sigterm",
-    "final-sigkill",
-    "final-watchdog",
-    "failed",
-    "dead",
-];
 /// How often an unsettled unit's result is read again.
 const SETTLE_POLL: Duration = Duration::from_millis(10);
 
@@ -130,7 +120,7 @@ impl SystemdTransientUnitTransport {
                     source: Box::new(source),
                 },
             )?;
-        Ok(MAIN_ENDED_SUB_STATES.contains(&state.as_str()))
+        Ok(past_main_phase(&state))
     }
 
     /// The terminal evidence of the exited `unit`, before teardown: its
@@ -159,11 +149,16 @@ impl SystemdTransientUnitTransport {
         // Everything the hold kept the cgroup for was read. Ending it lets systemd finish the
         // unit now and not at the hold's own bound. A cgroup that is already gone, or a kill that
         // fails, changes nothing here: the terminal cleanup stops the unit and escalates itself.
-        cgroup.kill_all().ok();
+        if hold_may_run(&service) {
+            cgroup.kill_all().ok();
+        }
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 
     /// The unit's result once it settled, or the last failure at `settle_by`.
+    ///
+    /// A result that is not settled yet, or whose state changed between its two snapshots (the
+    /// unit moved from `deactivating` to `inactive`), is read again.
     async fn settled_result(
         &self,
         started: Option<(&SystemdVerifiedStart, [u8; 16])>,
@@ -173,15 +168,28 @@ impl SystemdTransientUnitTransport {
             return Err(TerminalServiceError::Unstarted);
         };
         let mut read = self.read_unit_result(started, invocation).await;
-        while matches!(read, Err(SystemdUnitResultError::NotSettled { .. }))
-            && !settle_by
-                .saturating_duration_since(Instant::now())
-                .is_zero()
+        while matches!(
+            read,
+            Err(SystemdUnitResultError::NotSettled { .. } | SystemdUnitResultError::StateChanged)
+        ) && !settle_by
+            .saturating_duration_since(Instant::now())
+            .is_zero()
         {
             tokio::time::sleep(SETTLE_POLL).await;
             read = self.read_unit_result(started, invocation).await;
         }
         read.map_err(TerminalServiceError::from)
+    }
+}
+
+/// Whether the `ExecStopPost=` hold may still run, given the unit's result read: the unit is
+/// `deactivating`, or the read failed in a way that says nothing about the unit. A unit that is
+/// `inactive` or `failed` holds nothing, and a unit still in its main phase is not ended here.
+fn hold_may_run(service: &Result<SystemdUnitResultObservation, TerminalServiceError>) -> bool {
+    match service {
+        Ok(observed) => observed.active_state() == "deactivating",
+        Err(TerminalServiceError::Read(SystemdUnitResultError::NotSettled { .. })) => false,
+        Err(_) => true,
     }
 }
 

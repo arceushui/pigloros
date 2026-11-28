@@ -45,6 +45,11 @@ struct Bus {
     sub_state: &'static str,
     /// The read that fails: `"lookup"` for `GetUnit`, `"sub_state"` for the `SubState` property.
     refuse: Option<&'static str>,
+    /// The attempt cgroup's `cgroup.kill`, and what it held when the pin was released and when the
+    /// service result was read: the kill that ends the hold must come after both.
+    kill_file: Option<std::path::PathBuf>,
+    kill_at_unref: Vec<u8>,
+    kill_at_result: Vec<u8>,
 }
 
 type Shared = Arc<Mutex<Bus>>;
@@ -85,6 +90,11 @@ impl Manager {
         let (refused, delay) = {
             let mut bus = self.0.lock().map_err(failed)?;
             bus.calls.push(format!("unref {name}"));
+            bus.kill_at_unref = bus
+                .kill_file
+                .as_ref()
+                .and_then(|file| fs::read(file).ok())
+                .unwrap_or_default();
             (bus.refuse_unref, bus.unref_delay)
         };
         tokio::time::sleep(delay).await;
@@ -141,6 +151,11 @@ impl Service {
     fn result(&self) -> fdo::Result<String> {
         let mut bus = self.0.lock().map_err(failed)?;
         bus.result_reads += 1;
+        bus.kill_at_result = bus
+            .kill_file
+            .as_ref()
+            .and_then(|file| fs::read(file).ok())
+            .unwrap_or_default();
         Ok(bus.result.to_owned())
     }
 
@@ -236,6 +251,7 @@ impl Fixture {
             invocation: INVOCATION,
             result: "success",
             main_exit: (1, 0),
+            kill_file: Some(directory.join("cgroup.kill")),
             ..Bus::default()
         }));
         let (server, client) = peer_connections(|server| {
@@ -605,7 +621,8 @@ async fn an_exited_unit_is_measured_read_and_then_unpinned() -> TestResult {
 }
 
 /// The counters, the result and the pin are taken while the `ExecStopPost=` hold keeps the cgroup,
-/// and only then is the hold ended (ADR-069 R17-E7): the kill is the last thing `conclude` does.
+/// and only then is the hold ended (ADR-069 R17-E7): the kill is the last thing `conclude` does,
+/// so neither the result read nor the release of the pin saw it.
 #[tokio::test]
 async fn the_hold_is_ended_after_the_terminal_evidence_was_read() -> TestResult {
     let fixture = Fixture::new(&["deactivating"]).await?;
@@ -616,7 +633,51 @@ async fn the_hold_is_ended_after_the_terminal_evidence_was_read() -> TestResult 
     assert!(terminal.service().is_ok());
     assert!(terminal.unpinned().is_ok());
     assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
+    let bus = fixture.bus.lock().map_err(|_| "poisoned")?;
+    assert_eq!(bus.kill_at_result, b"0");
+    assert_eq!(bus.kill_at_unref, b"0");
+    drop(bus);
     assert_eq!(fixture.calls()?, [named("unref", fixture.unit())]);
+    Ok(())
+}
+
+/// Only a unit that is `deactivating` holds anything: a finished unit has no hold, a unit still in
+/// its main phase is not ended here, and a read that failed says nothing about the unit, so the
+/// hold is ended.
+#[tokio::test]
+async fn the_hold_is_ended_only_for_a_unit_that_may_still_hold() -> TestResult {
+    for (states, sub_state, refuse, killed) in [
+        (&["inactive"][..], "dead", None, false),
+        (&["failed"][..], "failed", None, false),
+        (&["active"][..], "running", None, false),
+        (&["deactivating"][..], "stop-post", None, true),
+        (&["deactivating"][..], "final-sigterm", None, true),
+        (&["deactivating"][..], "stop-post", Some("sub_state"), true),
+    ] {
+        let fixture = Fixture::new(states).await?;
+        fixture.set(|bus| {
+            bus.sub_state = sub_state;
+            bus.refuse = refuse;
+        })?;
+        fixture.conclude(Some(&fixture.started)).await;
+        let expected: &[u8] = if killed { b"1" } else { b"0" };
+        assert_eq!(
+            fs::read(fixture.directory.join("cgroup.kill"))?,
+            expected,
+            "{states:?} {sub_state} {refuse:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A unit that moves from `deactivating` to `inactive` between the two snapshots of one read is
+/// read again, not reported as a changed state.
+#[tokio::test]
+async fn a_unit_that_finishes_between_the_two_snapshots_is_read_again() -> TestResult {
+    let fixture = Fixture::new(&["deactivating", "inactive"]).await?;
+    fixture.set(|bus| bus.sub_state = "stop-post")?;
+    let terminal = fixture.conclude(Some(&fixture.started)).await;
+    assert!(terminal.service().is_ok());
     Ok(())
 }
 
@@ -624,7 +685,8 @@ async fn the_hold_is_ended_after_the_terminal_evidence_was_read() -> TestResult 
 /// the evidence: the terminal cleanup stops the unit and escalates by itself.
 #[tokio::test]
 async fn a_hold_that_cannot_be_ended_leaves_the_evidence_as_read() -> TestResult {
-    let fixture = Fixture::new(&["inactive"]).await?;
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    fixture.set(|bus| bus.sub_state = "stop-post")?;
     fs::remove_file(fixture.directory.join("cgroup.kill"))?;
     let terminal = fixture.conclude(Some(&fixture.started)).await;
     assert!(terminal.terminal().is_ok());

@@ -21,7 +21,7 @@ const X86_64: &[u8] = include_bytes!(
     "../../../../crates/pos-conformance/vectors/systemd-provider-v260.2/systemd-v260.2-x86_64.scs1.cbor"
 );
 
-const EXPECTED_PROPERTY_NAMES: [&str; 51] = [
+const EXPECTED_PROPERTY_NAMES: [&str; 52] = [
     "Type",
     "RootDirectory",
     "BindReadOnlyPaths",
@@ -70,6 +70,7 @@ const EXPECTED_PROPERTY_NAMES: [&str; 51] = [
     "TemporaryFileSystem",
     "ExecStart",
     "ExecStopPost",
+    "TimeoutStopUSec",
     "StandardInputFileDescriptor",
     "StandardOutputFileDescriptor",
     "StandardErrorFileDescriptor",
@@ -253,6 +254,25 @@ fn exec_stop_post_is_the_terminal_hold_after_exec_start() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// The stop timeout is pinned at twice the hold's own limit, so the hold ends first and a lost
+/// broker never wedges the unit for systemd's default (ADR-069 R17-E7).
+#[test]
+fn the_stop_timeout_is_pinned_above_the_holds_own_limit() -> Result<(), Box<dyn Error>> {
+    let request = request(LaunchMode::AirGapped)?;
+    let property = &request.requested_properties()[48];
+    assert_eq!(property.name(), "TimeoutStopUSec");
+    assert_eq!(property.dbus_signature(), "t");
+    assert!(matches!(
+        property.value(),
+        SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::OperatingLimit(
+            60_000_000
+        ))
+    ));
+    let hold_microseconds = u64::try_from(crate::launcher::TERMINAL_HOLD_LIMIT.as_micros())?;
+    assert!(60_000_000 >= 2 * hold_microseconds);
+    Ok(())
+}
+
 #[test]
 fn exec_start_has_its_dbus_signature_and_the_exact_launcher_command() -> Result<(), Box<dyn Error>>
 {
@@ -323,6 +343,81 @@ fn verifier_rejects_a_substituted_exec_start() -> Result<(), Box<dyn Error>> {
             "ExecStart",
             SystemdTransientUnitReadbackValue::ExecStart(substituted),
         );
+        assert_eq!(
+            request.verify_readback(&readback),
+            Err(TransientUnitRequestError::ReadbackMismatch)
+        );
+    }
+    Ok(())
+}
+
+/// The `ExecStopPost=` command of `request`.
+fn exec_stop_post(request: &TransientUnitRequest) -> Vec<(String, Vec<String>, bool)> {
+    request
+        .requested_properties()
+        .iter()
+        .filter_map(|property| match property.value() {
+            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            _other => None,
+        })
+        .nth(1)
+        .unwrap_or_default()
+}
+
+/// Any other path, argument vector, ignore-failure flag or command list read back for
+/// `ExecStopPost=` is refused, as for `ExecStart=`: a hold that is not the launcher's own, or that
+/// can change the unit's result, must not pass (ADR-069 R17-E7).
+#[test]
+fn verifier_rejects_a_substituted_exec_stop_post() -> Result<(), Box<dyn Error>> {
+    let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
+    let request = request(LaunchMode::AirGapped)?;
+    let exact = exact_readback(&request, &authority.expected_effective_names);
+    assert_eq!(request.verify_readback(&exact), Ok(()));
+    let commands = exec_stop_post(&request);
+    let mut other_argument = commands.clone();
+    other_argument[0].1[1] = "launch-barrier".to_owned();
+    let mut extra_argument = commands.clone();
+    extra_argument[0].1.push("0".to_owned());
+    let mut other_path = commands.clone();
+    other_path[0].0 = "/usr/bin/elsewhere".to_owned();
+    let mut strict = commands.clone();
+    strict[0].2 = false;
+    let mut twice = commands.clone();
+    twice.extend(commands);
+    for substituted in [
+        other_argument,
+        extra_argument,
+        other_path,
+        strict,
+        twice,
+        Vec::new(),
+    ] {
+        let mut readback = exact.clone();
+        readback[47] = SystemdTransientUnitReadback::new(
+            "ExecStopPost",
+            SystemdTransientUnitReadbackValue::ExecStart(substituted),
+        );
+        assert_eq!(
+            request.verify_readback(&readback),
+            Err(TransientUnitRequestError::ReadbackMismatch)
+        );
+    }
+    Ok(())
+}
+
+/// A stop timeout other than the pinned one, or of another type, is refused.
+#[test]
+fn verifier_rejects_a_substituted_stop_timeout() -> Result<(), Box<dyn Error>> {
+    let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
+    let request = request(LaunchMode::AirGapped)?;
+    let exact = exact_readback(&request, &authority.expected_effective_names);
+    for substituted in [
+        SystemdTransientUnitReadbackValue::U64(90_000_000),
+        SystemdTransientUnitReadbackValue::U64(0),
+        SystemdTransientUnitReadbackValue::U32(60_000_000),
+    ] {
+        let mut readback = exact.clone();
+        readback[48] = SystemdTransientUnitReadback::new("TimeoutStopUSec", substituted);
         assert_eq!(
             request.verify_readback(&readback),
             Err(TransientUnitRequestError::ReadbackMismatch)
@@ -933,7 +1028,7 @@ fn property_clone_propagates_value_failure() {
 }
 
 /// Every dynamic kind with the name systemd gives it.
-fn pinned_names() -> [(SystemdDynamicPropertyKind, &'static str); 13] {
+fn pinned_names() -> [(SystemdDynamicPropertyKind, &'static str); 14] {
     [
         (SystemdDynamicPropertyKind::RootDirectory, "RootDirectory"),
         (
@@ -969,6 +1064,10 @@ fn pinned_names() -> [(SystemdDynamicPropertyKind, &'static str); 13] {
         (SystemdDynamicPropertyKind::ExecStart, "ExecStart"),
         (SystemdDynamicPropertyKind::ExecStopPost, "ExecStopPost"),
         (
+            SystemdDynamicPropertyKind::TimeoutStopUSec,
+            "TimeoutStopUSec",
+        ),
+        (
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
             "StandardInputFileDescriptor",
         ),
@@ -997,6 +1096,7 @@ const fn is_dynamic_kind(kind: SystemdDynamicPropertyKind) -> bool {
         | SystemdDynamicPropertyKind::TemporaryFileSystem
         | SystemdDynamicPropertyKind::ExecStart
         | SystemdDynamicPropertyKind::ExecStopPost
+        | SystemdDynamicPropertyKind::TimeoutStopUSec
         | SystemdDynamicPropertyKind::StandardInputFileDescriptor
         | SystemdDynamicPropertyKind::StandardOutputFileDescriptor
         | SystemdDynamicPropertyKind::StandardErrorFileDescriptor => true,
@@ -1227,6 +1327,7 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
             ("TemporaryFileSystem", 7),
             ("ExecStart", 8),
             ("ExecStopPost", 8),
+            ("TimeoutStopUSec", 2),
             ("NoNewPrivileges", 0),
             ("UMask", 3),
         ] {
@@ -1262,7 +1363,7 @@ fn a_start_with_no_requested_properties_is_no_rqe1() -> Result<(), Box<dyn Error
 fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn Error>> {
     let mut request = request(LaunchMode::AirGapped)?;
     let standard = |properties: &[SystemdTransientUnitProperty]| {
-        properties[48..]
+        properties[49..]
             .iter()
             .map(|property| match property.value() {
                 SystemdTransientUnitValue::StandardDescriptor(descriptor) => {
@@ -1273,7 +1374,7 @@ fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn
             .collect::<Vec<_>>()
     };
     assert_eq!(standard(request.requested_properties()), [Some(true); 3]);
-    for property in &request.requested_properties()[48..] {
+    for property in &request.requested_properties()[49..] {
         assert_eq!(property.dbus_signature(), "h");
     }
     let submitted = request.requested_properties_for_submission()?;
@@ -1318,7 +1419,7 @@ fn the_verifier_rejects_any_other_stdio_readback() -> Result<(), Box<dyn Error>>
             );
         }
     }
-    for index in 48..51 {
+    for index in 49..52 {
         let name = exact[index].name().to_owned();
         let mut named = exact.clone();
         named[index] = SystemdTransientUnitReadback::new(
