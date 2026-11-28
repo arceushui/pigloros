@@ -1634,11 +1634,6 @@ pub mod tests {
         Ok((world, parents, authority, composition))
     }
 
-    /// A proven-unaffected parent on a Ready host (closed composition,
-    /// verified-empty inventory) is admitted with code 0; the successor is
-    /// published before the response, so the child is readable over HTTP at
-    /// once, and the journal ends Delivered. An exact retry returns the same
-    /// receipt through FRP1.
     #[tokio::test]
     async fn listener_creates_one_fork_and_retries_its_result_for_the_same_principal() -> TestResult
     {
@@ -1661,9 +1656,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// A parent in a frozen scope is code 5 with zero child, FAR1,
-    /// operation-row or wall-fence change; Pending is deleted atomically, the
-    /// installed inventory generation is unchanged, and the host stays Ready.
     #[tokio::test]
     async fn listener_rejects_a_frozen_parent_without_writes_or_generation_change() -> TestResult {
         let (world, parents, _authority, composition) =
@@ -1803,9 +1795,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// Commit, then freeze the parent, then an exact FAL1 retry returns
-    /// the original receipt through FRP1 with zero writes; a new Fork of the
-    /// now-frozen parent is contained.
     #[tokio::test]
     async fn exact_retry_returns_the_original_receipt_after_the_parent_is_frozen() -> TestResult {
         let (world, parents) = provisioned_world(&["a5 parent", "a5 other"])?;
@@ -1876,9 +1865,6 @@ pub mod tests {
         Ok((world, parents, authority, composition, (gateway, listener)))
     }
 
-    /// A post-commit successor publication failure is code 6 and poisons
-    /// the host; after a restart the exact retry returns the original
-    /// receipt with code 0 and the host is Ready again.
     #[tokio::test]
     async fn publication_failure_is_uncertain_and_recovers_after_restart() -> TestResult {
         let (world, parents, authority, composition, (gateway, listener)) =
@@ -1898,9 +1884,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// With no Ready host a new FCC1 fails closed with code 5 and its
-    /// Pending tuple deleted, a POC1 still commits with code 0, and an exact
-    /// retry of a committed Fork returns code 0 through fence-free FRP1.
     #[tokio::test]
     async fn production_listener_fails_new_forks_closed_without_an_erasure_gate() -> TestResult {
         let (world, parents, _authority, _composition, (gateway, listener)) =
@@ -1992,9 +1975,6 @@ pub mod tests {
         }
     }
 
-    /// An executor saturated before the claim, or between the claim and
-    /// the execute (test gate on the worker), answers code 6 after the
-    /// bounded admission wait; no journal row and no FAC1 remain.
     #[tokio::test]
     async fn saturated_executor_answers_busy_without_journal_rows() -> TestResult {
         let (world, parents) = provisioned_world(&["a7 parent"])?;
@@ -2037,10 +2017,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// A request in flight when shutdown starts completes with its real
-    /// code before the executor drains; the socket is unlinked and executor
-    /// shutdown succeeds. A submission to a closed executor is code 5 with
-    /// zero writes.
     #[tokio::test]
     async fn shutdown_completes_in_flight_requests_and_closed_submissions_are_code_five(
     ) -> TestResult {
@@ -2102,10 +2078,6 @@ pub mod tests {
         rows.collect()
     }
 
-    /// A host that cannot open (a non-empty inventory with the closed
-    /// composition, or an unopenable file), an absent FAH1, and a failed
-    /// journal reconciliation all stop startup before any bind, with no FAO1,
-    /// journal, or topology mutation from the failed step onward.
     #[tokio::test]
     async fn startup_fails_closed_before_any_bind() -> TestResult {
         let closed = ErasureCoordinatorCompositionV1::closed();

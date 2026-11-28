@@ -173,24 +173,23 @@
 //!   invalidation's `first_tick`. A plain invalidation (without dependencies)
 //!   leaves the set empty, and a recorded append may then start it at any
 //!   Tick at or after `first_tick`: the adapter does not require the first
-//!   Tick to be recorded. The coordinator seam (#552) guarantees the first
-//!   Tick's nodes by always using the `_with_dependencies` methods from the
-//!   first Tick. Rows of older generations may be retained or dropped:
+//!   Tick to be recorded. The coordinator guarantees the first Tick's nodes
+//!   by always using the `_with_dependencies` methods from that Tick. Rows of
+//!   older generations may be retained or dropped:
 //!   unobservable, since a read of any non-current generation is
 //!   `MixedForkGeneration`.
-//! - **Stager-asserted record Tick.** Nothing in the store can verify that
-//!   the record Tick is the Tick the drafts commit
-//!   ([`CounterfactualBasisV1`] carries a Seq, not a Tick), so #552 owns the
-//!   correspondence between the record Tick and its drafts.
+//! - **Stager-asserted record Tick.** The coordinator builds the dependency
+//!   record from the same Tick it stages the drafts for. The store cannot
+//!   verify that correspondence because [`CounterfactualBasisV1`] carries a
+//!   Seq, not a Tick.
 //! - **Node Ticks and the parent cut.** Do NOT enforce that provisional Ticks
 //!   lie strictly after the parent cut, and do not check node Ticks against
 //!   the generation's first Tick. A Fork row holds only a (parent, Seq) fork
 //!   point, not a cut Tick, and an adapter cannot know the horizon. A
 //!   conforming root node may carry a Tick BEFORE its record's Tick but lies
 //!   at or after the generation's first Tick; the coordinator guarantees
-//!   this, and adapters accept lower Ticks. The coordinator seam (#552),
-//!   which knows the plan's parent cut and horizon, and `pos-time` enforce
-//!   the `first_tick..=horizon_tick` window.
+//!   this, and adapters accept lower Ticks. The coordinator and `pos-time`
+//!   enforce the `first_tick..=horizon_tick` window.
 //! - **Error mapping.** Map [`CounterfactualDependencyErrorV1`] to the storage
 //!   error with `CounterfactualStoreErrorV1::from`: `InvalidEncoding` for
 //!   encoding and unknown-enum faults, `FieldOutOfBounds` for bounds,

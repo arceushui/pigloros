@@ -13,7 +13,7 @@
 //!    below is made: a Generic Fork through the recording port, an ADR-099
 //!    FAR1-admitted Fork through the classified counterfactual commit under
 //!    an authority the host's [`CounterfactualClassifiedSourceResolverV1`]
-//!    lends (see **ADR-099 classified Forks** below);
+//!    lends;
 //! 3. the authority and consent decision of every Intervention, in plan
 //!    order, through the host [`CounterfactualInterventionAuthorityV1`];
 //! 4. the EPF1 execution-profile and TPS1 trust-policy identities bound by
@@ -42,8 +42,7 @@
 //!     cache/checkpoint eviction set;
 //! 11. the first recomputation Tick and its declared dependencies, staged by
 //!     the [`CounterfactualDeclaringTickStagerV1`] from staged inputs only,
-//!     the declaration validated as the Tick's [`TickDependencyRecordV1`]
-//!     (see **Dependency records** below).
+//!     the declaration validated as the Tick's [`TickDependencyRecordV1`].
 //!
 //! Only then does it make exactly one
 //! [`CounterfactualDependencyRecordingPortV1::commit_counterfactual_invalidation_with_dependencies`]
@@ -387,9 +386,8 @@ impl<'a> CounterfactualTickInputsV1<'a> {
 
 /// One recomputation Tick's Event drafts with its declared dependencies.
 ///
-/// The declaration is host-supplied and unvalidated as a record: the shared
-/// staging seam validates it as the provisional [`TickDependencyRecordV1`] of
-/// the staged Tick (see the module's **Dependency records** decision). The
+/// The host supplies the declaration, and the shared staging seam validates
+/// it as the provisional [`TickDependencyRecordV1`] for the staged Tick. The
 /// nodes must be strictly ascending by position key and the edges in
 /// canonical `IDP1` order, as [`TickDependencyRecordV1::try_new`] requires.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -533,8 +531,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
     /// recomputation Tick, and that Tick's declared dependency record as one
     /// store transaction.
     ///
-    /// See the module documentation for the validation order and the
-    /// **Dependency records** rules.
+    /// See the module documentation for the validation order.
     ///
     /// # Errors
     /// Returns the first closed safe error, including
@@ -1433,8 +1430,8 @@ fn stage_declared_tick(
 /// all lie strictly after `after_tick`.
 ///
 /// The record contract bounds a root node at or before `tick` and every
-/// other node at exactly `tick`; the window below is the seam's own rule
-/// (see the module's **Dependency records** decision).
+/// other node at exactly `tick`; the coordinator requires every node Tick to
+/// be strictly after `after_tick`.
 fn declared_record(
     tick: u64,
     after_tick: u64,
