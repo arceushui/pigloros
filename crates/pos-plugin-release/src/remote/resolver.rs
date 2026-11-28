@@ -168,6 +168,7 @@ mod tests {
                 seconds,
             )),
             reason: ureq::Timeout::Resolve,
+            ..NextTimeout::default()
         }
     }
 
