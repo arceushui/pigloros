@@ -1937,8 +1937,6 @@ fn each_owner_effect_retains_only_its_own_record() -> TestResult {
     Ok(())
 }
 
-/// An ELNEG1 commits only under a binding that carries its command, owner
-/// reference and closed error code, and its ELO1 binds it by its content
 #[test]
 fn a_negative_effect_is_bound_only_by_its_matching_elo1() -> TestResult {
     let effect = negative(ErasureErrorV1::BackupInventoryIncomplete);

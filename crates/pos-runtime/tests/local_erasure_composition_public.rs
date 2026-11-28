@@ -3542,8 +3542,6 @@ fn a_consented_freeze_covers_the_store_target_and_each_export_grantee() -> TestR
         |_| Ok(Vec::new()),
     )?;
     assert_frozen(&mut host, &[owned.owned], owned.other)?;
-    // Role-0 keys and Timeline payloads are private-subject-data targets;
-    // the export to the grantee is one `export-recipient` target, positive
     let grantee = pos_core::recipient_owner_id_from_grantee(other_actor()).map_err(fail)?;
     let mut cells = store_cells()?;
     cells.push((
@@ -8459,11 +8457,6 @@ fn sign_owner_result(
     Ok(answer)
 }
 
-/// `export-recipient` obligation, positive after its recipient-export
-/// withdrawal. The driven request completes, its ELO1 binds `CA(ELXW1)`,
-/// the catalog row and the stored ciphertext are gone, no serving read
-/// returns the export, and the committed bytes read back the same after the
-/// store is closed and reopened.
 #[test]
 fn a_consented_erasure_withdraws_the_grantee_export_positively() -> TestResult {
     let (store, export) = export_store()?;
@@ -9184,10 +9177,6 @@ fn the_projection_never_tells_an_unknown_id_from_another_subjects() -> TestResul
     Ok(())
 }
 
-/// the active attempt, so it rises
-/// with every committed step and never decreases; the acknowledgement
-/// counts are the frozen obligations and the effective positives, per
-/// class.
 #[test]
 fn the_projection_follows_a_driven_request() -> TestResult {
     let store = driver_store()?;
