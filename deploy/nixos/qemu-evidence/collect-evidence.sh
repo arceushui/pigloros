@@ -556,17 +556,34 @@ restore_fb_tunnels
 
 printf 'complete\n' >status
 
-# DIAGNOSTIC (diag branch only): what systemd 260 does with a unit that fails to start when
-# `SuccessExitStatus=` lists the statuses of the unit, for the E6 review: the start job result, the
-# state and the status, for a missing executable (203/EXEC), a namespace failure (226/NAMESPACE) and
-# a payload exit, under the list 1-199 and under 1-255.
-exec_probe() { # NAME LIST COMMAND...
-  local name="$1" list="$2" dir status=0
-  shift 2
-  dir="probes/${name}"
+# DIAGNOSTIC (diag branch only): what systemd 260 does with an `ExecStopPost=` command for each
+# ending of the main process (ADR-069 R17-E7): is the unit in `stop-post`, is its cgroup populated
+# and readable while the command runs, and which `Result` does the unit end with. The stop-post
+# command writes what it sees, then holds for two seconds.
+mkdir probes
+shell=/run/current-system/sw/bin/sh
+cat >probes/stop-post.sh <<'PROBE'
+#!/run/current-system/sw/bin/sh
+out="$1"
+unit="$2"
+{
+  systemctl show -p ActiveState,SubState,Result,ExecMainCode,ExecMainStatus "${unit}.service"
+  cg="/sys/fs/cgroup/system.slice/${unit}.service"
+  for file in cgroup.events cgroup.procs memory.events.local pids.events.local cpu.stat; do
+    printf '== %s\n' "${file}"
+    cat "${cg}/${file}" 2>&1
+  done
+} >"${out}" 2>&1
+sleep 2
+PROBE
+chmod 0755 probes/stop-post.sh
+stop_post_probe() { # NAME [SYSTEMD-RUN PROPERTY...] -- COMMAND...
+  local name="$1" dir status=0
+  shift
+  dir="${PWD}/probes/${name}"
   mkdir -p "${dir}"
-  timeout 40 systemd-run --unit="probe-${name}" --wait --collect \
-    -p Type=exec -p RemainAfterExit=yes -p "SuccessExitStatus=${list}" \
+  timeout 60 systemd-run --unit="probe-${name}" --wait --collect \
+    -p Type=exec -p "ExecStopPost=-${PWD}/probes/stop-post.sh ${dir}/stop-post probe-${name}" \
     "$@" >"${dir}/run-out" 2>"${dir}/run-err" || status=$?
   printf '%s\n' "${status}" >"${dir}/run-status"
   systemctl show "probe-${name}.service" \
@@ -575,31 +592,8 @@ exec_probe() { # NAME LIST COMMAND...
   systemctl stop "probe-${name}.service" >/dev/null 2>&1 || true
   systemctl reset-failed "probe-${name}.service" >/dev/null 2>&1 || true
 }
-mkdir probes
-shell=/run/current-system/sw/bin/sh
-for list in 1-199 1-255; do
-  exec_probe "missing-${list}" "${list}" -- /nonexistent/binary
-  exec_probe "namespace-${list}" "${list}" -p BindReadOnlyPaths=/nonexistent/x:/mnt -- "${shell}" -c 'exit 0'
-  exec_probe "exit7-${list}" "${list}" -- "${shell}" -c 'exit 7'
-  exec_probe "exit203-${list}" "${list}" -- "${shell}" -c 'exit 203'
-  exec_probe "exit0-${list}" "${list}" -- "${shell}" -c 'exit 0'
-done
-# A payload that forks a child that outlives it and exits 0: does the unit stay active (exited)
-# with the child alive in its cgroup (the E6 straggler behaviour)?
-straggler_probe() {
-  local dir=probes/straggler-1-199 status=0
-  mkdir -p "${dir}"
-  timeout 40 systemd-run --unit=probe-straggler --wait --collect \
-    -p Type=exec -p RemainAfterExit=yes -p SuccessExitStatus=1-199 \
-    -- "${shell}" -c 'sleep 300 </dev/null >/dev/null 2>&1 & exit 0' \
-    >"${dir}/run-out" 2>"${dir}/run-err" || status=$?
-  printf '%s\n' "${status}" >"${dir}/run-status"
-  systemctl show probe-straggler.service \
-    -p ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,ControlGroup >"${dir}/show" 2>&1 || true
-  cat /sys/fs/cgroup/system.slice/probe-straggler.service/cgroup.procs >"${dir}/procs" 2>&1 || true
-  journalctl --no-pager --output=short-monotonic -u probe-straggler.service >"${dir}/journal" 2>&1 || true
-  systemctl kill --kill-whom=all probe-straggler.service >/dev/null 2>&1 || true
-  systemctl stop probe-straggler.service >/dev/null 2>&1 || true
-  systemctl reset-failed probe-straggler.service >/dev/null 2>&1 || true
-}
-straggler_probe
+stop_post_probe exit0 -- "${shell}" -c 'exit 0'
+stop_post_probe exit7 -- "${shell}" -c 'exit 7'
+stop_post_probe signal -- "${shell}" -c 'kill -KILL $$'
+stop_post_probe timeout -p RuntimeMaxSec=2 -- "${shell}" -c 'sleep 100'
+stop_post_probe straggler -- "${shell}" -c 'sleep 300 </dev/null >/dev/null 2>&1 & exit 0'
