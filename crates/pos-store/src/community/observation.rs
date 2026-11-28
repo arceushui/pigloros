@@ -209,6 +209,10 @@ pub struct CommunityObservationBindingsV1<'a> {
     pub scope_binding_digest: Hash,
     /// The materialization's CPV1 digest.
     pub provenance_digest: Hash,
+    /// `H(CPE1)` the CSB1 and CPV1 bound as their `input_identity`
+    /// ([`CommunityObservationEvidenceV1::source_proof_digest`]): `finish`
+    /// refuses a CPE1 that hashes to anything else.
+    pub source_proof_digest: Hash,
     /// One `[U, request_digest]` Event-history `read` row per owning
     /// Timeline, sorted by U (R9.5).
     pub authority_rows: &'a [(TimelineId, Hash)],
@@ -756,7 +760,9 @@ impl CommunityObservationSourcesV1 {
             .iter()
             .map(|timeline| (*timeline, placeholder))
             .collect();
+        let (proof, _, _) = self.proof(&registrations, &authority)?;
         self.finish(CommunityObservationBindingsV1 {
+            source_proof_digest: proof.digest(),
             store_incarnation: [0xff; 16],
             producer_ordinal: u64::MAX,
             source_registrations: &registrations,
@@ -887,8 +893,9 @@ impl CommunityObservationSourcesV1 {
     /// Stage 2: mint the CPE1 and the Observation CPN1 with its groups.
     ///
     /// # Errors
-    /// Returns `InvalidBinding` when the registrations do not match the rows
-    /// or the authority rows are not exactly one per owning Timeline, and the
+    /// Returns `InvalidBinding` when the registrations do not match the rows,
+    /// the authority rows are not exactly one per owning Timeline or the CPE1
+    /// does not hash to the `source_proof_digest` the evidence bound, and the
     /// record errors of CPE1, CIB1 and CPN1.
     pub fn finish(
         &self,
@@ -896,6 +903,9 @@ impl CommunityObservationSourcesV1 {
     ) -> Result<CommunityObservationRecordsV1, Error> {
         let (proof, rows, authority) =
             self.proof(bindings.source_registrations, bindings.authority_rows)?;
+        if proof.digest() != bindings.source_proof_digest {
+            return Err(Error::InvalidBinding);
+        }
         let refs = self.input_refs(rows);
         self.nodes(bindings, authority, &refs).map(
             |(input_groups, (observation_node, observation_reference))| {

@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use super::{distinct_members, scope_digest, CommunityObservationSourcesV1};
 
 /// Inputs of the materialization's CSB1 and CPV1 from the Reserve pipeline.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct CommunityObservationEvidenceInputV1<'a> {
     /// The domain's store incarnation.
     pub store_incarnation: [u8; 16],
@@ -66,9 +66,9 @@ impl CommunityObservationSourcesV1 {
     /// the record errors of CPE1, CSB1 and CPV1. A cut holds at most 4096
     /// Events, the CSB1 coverage-row bound, so no admitted cut exceeds it.
     ///
-    /// `finish` must be given the same registrations and authority rows: a
-    /// different value changes `H(CPE1)` away from the `input_identity` both
-    /// records bind.
+    /// `finish` takes the returned `source_proof_digest` and refuses other
+    /// registrations or authority rows: a different value changes `H(CPE1)`
+    /// away from the `input_identity` both records bind.
     pub fn evidence(
         &self,
         input: CommunityObservationEvidenceInputV1<'_>,
