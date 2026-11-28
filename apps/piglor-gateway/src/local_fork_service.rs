@@ -1634,7 +1634,7 @@ pub mod tests {
         Ok((world, parents, authority, composition))
     }
 
-    /// A1: a proven-unaffected parent on a Ready host (closed composition,
+    /// A proven-unaffected parent on a Ready host (closed composition,
     /// verified-empty inventory) is admitted with code 0; the successor is
     /// published before the response, so the child is readable over HTTP at
     /// once, and the journal ends Delivered. An exact retry returns the same
@@ -1661,7 +1661,7 @@ pub mod tests {
         Ok(())
     }
 
-    /// A2: a parent in a frozen scope is code 5 with zero child, FAR1,
+    /// A parent in a frozen scope is code 5 with zero child, FAR1,
     /// operation-row or wall-fence change; Pending is deleted atomically, the
     /// installed inventory generation is unchanged, and the host stays Ready.
     #[tokio::test]
@@ -1692,11 +1692,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// ADR-136 §4a and acceptance test 2 at the socket: a Fork naming the
-    /// recorded Erasure Host Timeline, or the recorded `decision-previews`
-    /// Timeline (ADR-140 P10), as its parent is answered code 4, the answer
-    /// of a parent the store does not hold, before any FAC1 runs. It writes
-    /// nothing, and its retry answers the same bytes.
     #[tokio::test]
     async fn listener_refuses_the_erasure_host_timeline_as_a_fork_parent() -> TestResult {
         let (world, _) = provisioned_world(&[])?;
@@ -1808,7 +1803,7 @@ pub mod tests {
         Ok(())
     }
 
-    /// A5: commit, then freeze the parent, then an exact FAL1 retry returns
+    /// Commit, then freeze the parent, then an exact FAL1 retry returns
     /// the original receipt through FRP1 with zero writes; a new Fork of the
     /// now-frozen parent is contained.
     #[tokio::test]
@@ -1881,7 +1876,7 @@ pub mod tests {
         Ok((world, parents, authority, composition, (gateway, listener)))
     }
 
-    /// A6: a post-commit successor publication failure is code 6 and poisons
+    /// A post-commit successor publication failure is code 6 and poisons
     /// the host; after a restart the exact retry returns the original
     /// receipt with code 0 and the host is Ready again.
     #[tokio::test]
@@ -1903,7 +1898,7 @@ pub mod tests {
         Ok(())
     }
 
-    /// A10: with no Ready host a new FCC1 fails closed with code 5 and its
+    /// With no Ready host a new FCC1 fails closed with code 5 and its
     /// Pending tuple deleted, a POC1 still commits with code 0, and an exact
     /// retry of a committed Fork returns code 0 through fence-free FRP1.
     #[tokio::test]
@@ -1997,7 +1992,7 @@ pub mod tests {
         }
     }
 
-    /// A7: an executor saturated before the claim, or between the claim and
+    /// An executor saturated before the claim, or between the claim and
     /// the execute (test gate on the worker), answers code 6 after the
     /// bounded admission wait; no journal row and no FAC1 remain.
     #[tokio::test]
@@ -2042,7 +2037,7 @@ pub mod tests {
         Ok(())
     }
 
-    /// A8: a request in flight when shutdown starts completes with its real
+    /// A request in flight when shutdown starts completes with its real
     /// code before the executor drains; the socket is unlinked and executor
     /// shutdown succeeds. A submission to a closed executor is code 5 with
     /// zero writes.
@@ -2107,7 +2102,7 @@ pub mod tests {
         rows.collect()
     }
 
-    /// A9: a host that cannot open (a non-empty inventory with the closed
+    /// A host that cannot open (a non-empty inventory with the closed
     /// composition, or an unopenable file), an absent FAH1, and a failed
     /// journal reconciliation all stop startup before any bind, with no FAO1,
     /// journal, or topology mutation from the failed step onward.
@@ -2309,10 +2304,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// ADR-134 §8 on the Fork listener: after another process migrates the
-    /// served store, a Bind through the socket commits nothing and answers
-    /// FARL1 code 8, which fires the stale signal; the serve loop then stops
-    /// on its own, unlinks the socket, and fails.
     #[tokio::test]
     async fn a_cross_process_migration_stops_the_fork_listener() -> TestResult {
         use pos_core::{

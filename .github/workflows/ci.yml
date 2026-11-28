@@ -11,7 +11,7 @@
 #   cargo-crap   — no CRAP regressions; new functions score ≤30
 #   audit        — cargo-audit (CVE advisories)
 #   deny         — cargo-deny (licenses, bans, sources)
-#   notices      — third-party notice bundle from the locked graphs (#545)
+#   notices      — third-party notice bundle from the locked graphs
 #   unsafe       — workspace unsafe_code = "forbid" plus the source-based
 #                  owner-bridge unsafe policy (owner-bridge-policies job)
 #   asan         — address sanitizer on nightly
@@ -871,9 +871,6 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
-  # The third-party notice bundle (#545) from the locked graphs and the
-  # committed third_party/notices texts. The reusable workflow is the one
-  # generator that any future binary release must also call.
   third-party-notices:
     name: third-party-notices
     needs: ci_change_scope
@@ -1964,9 +1961,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The image ships the third-party notice bundle (#798), exactly as
-      # deploy.yml builds it; this job never pushes. The bundle lands in the
-      # build context, where the Dockerfile COPYs it.
       - name: Download the third-party notice bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

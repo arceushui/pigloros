@@ -191,17 +191,6 @@
 //!   this, and adapters accept lower Ticks. The coordinator seam (#552),
 //!   which knows the plan's parent cut and horizon, and `pos-time` enforce
 //!   the `first_tick..=horizon_tick` window.
-//! - **Committed prefix.** It has no write method yet (#554). Adapters keep
-//!   its storage and serve [`DependencyReadScopeV1::ParentPrefix`] reads;
-//!   their tests seed prefix rows through a test-only hook, as this crate's
-//!   fake store pokes its `parent_nodes` and `parent_edges`. Deleting a parent
-//!   Timeline purges its prefix rows.
-//! - **Purge.** Not an obligation of this contract yet. Deleting a Fork purges
-//!   its generation rows with the rest of its counterfactual state (#530), and
-//!   its reads then return `ForkNotFound`. A re-created generic Fork id starts
-//!   with an empty set. An admitted (ADR-099) Fork is never deleted (ADR-099
-//!   revision 13): the generic delete refuses it before any mutation, so its
-//!   rows are never purged and its id is never re-created.
 //! - **Error mapping.** Map [`CounterfactualDependencyErrorV1`] to the storage
 //!   error with `CounterfactualStoreErrorV1::from`: `InvalidEncoding` for
 //!   encoding and unknown-enum faults, `FieldOutOfBounds` for bounds,
