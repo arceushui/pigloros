@@ -16,12 +16,18 @@ const SETTLED_STATES: [&str; 2] = ["inactive", "failed"];
 /// these `SubState`s: its `Result`, `ExecMainCode` and `ExecMainStatus` are final, and the
 /// `ExecStopPost=` hold may still keep its cgroup (ADR-069 R17-E7).
 const DEACTIVATING: &str = "deactivating";
-const MAIN_ENDED_SUB_STATES: [&str; 4] = [
+const STOP_POST_SUB_STATES: [&str; 4] = [
     "stop-post",
     "final-sigterm",
     "final-sigkill",
     "final-watchdog",
 ];
+
+/// Whether a service `SubState` is one in which the unit has no main process left to wait for:
+/// the stop-post states, or a finished unit's (ADR-069 R17-E7).
+pub(super) fn past_main_phase(sub_state: &str) -> bool {
+    STOP_POST_SUB_STATES.contains(&sub_state) || matches!(sub_state, "failed" | "dead")
+}
 
 /// `ExecMainCode` when systemd recorded no main exit, and the `waitid`
 /// `si_code` values it reports for a recorded one.
@@ -286,7 +292,7 @@ impl UnitState {
     fn finished(&self) -> bool {
         SETTLED_STATES.contains(&self.active_state.as_str())
             || (self.active_state == DEACTIVATING
-                && MAIN_ENDED_SUB_STATES.contains(&self.sub_state.as_str()))
+                && STOP_POST_SUB_STATES.contains(&self.sub_state.as_str()))
     }
 
     /// Whether `after` is the same run in the same `ActiveState`; the `SubState` may move on from

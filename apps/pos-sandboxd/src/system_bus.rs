@@ -1139,6 +1139,10 @@ async fn read_last_property(
                 SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
             })
         }
+        SystemdDynamicPropertyKind::TimeoutStopUSec => service
+            .timeout_stop_u_sec()
+            .await
+            .map(SystemdTransientUnitReadbackValue::U64),
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await

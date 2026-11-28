@@ -1694,17 +1694,31 @@ where
 {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let reported = tokio::time::timeout(remaining, host.main_ended(unit.clone())).await;
-        let ended = matches!(reported, Ok(Ok(true)))
-            || cgroup
-                .is_empty()
-                .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?;
+        let ended = processes_gone(host, unit, cgroup, remaining).await?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if ended || remaining.is_zero() {
             return Ok(ended);
         }
         tokio::time::sleep(EMPTY_POLL.min(remaining)).await;
     }
+}
+
+/// Whether the unit has left its main phase (its state read, bounded by `within`) or its cgroup
+/// is empty.
+async fn processes_gone<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    cgroup: &mut H::Cgroup,
+    within: Duration,
+) -> Result<bool, ExecuteError>
+where
+    H: UnitHost + Sync,
+{
+    let reported = tokio::time::timeout(within, host.main_ended(unit.clone())).await;
+    Ok(matches!(reported, Ok(Ok(true)))
+        || cgroup
+            .is_empty()
+            .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?)
 }
 
 /// Terminate the unit after `error`, retaining any bound cgroup.
