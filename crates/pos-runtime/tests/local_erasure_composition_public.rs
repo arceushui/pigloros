@@ -7973,7 +7973,6 @@ fn a_refused_signature_defers_the_step() -> TestResult {
     Ok(())
 }
 
-/// `advance` commits one transition per call, in the order `step` would,
 #[test]
 fn advance_commits_one_transition_per_call_until_idle() -> TestResult {
     for adapter in ADAPTERS {
@@ -8149,8 +8148,6 @@ fn every_crash_window_resumes_to_identical_bytes() -> TestResult {
         )?;
         Ok(())
     })?;
-    // Between an owner effect with its ELO1 and the acknowledgement, and
-    // between a purpose-1 ELS1 and the acknowledgement.
     interrupted(&|host: &mut ErasureExecutionHostV1| {
         for _ in 0..3 {
             driver().step(host, request)?;

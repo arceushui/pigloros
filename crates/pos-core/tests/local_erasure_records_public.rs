@@ -2054,8 +2054,6 @@ fn the_submission_binding_record_round_trips_and_needs_an_epoch() -> TestResult 
     Ok(())
 }
 
-/// A withdrawal effect retains its ELXW1, binds it by its content address,
-/// no other effect carries them.
 #[test]
 fn a_withdrawal_effect_keeps_its_parsed_binding() -> TestResult {
     let record = withdrawal()?;

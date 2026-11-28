@@ -108,8 +108,7 @@
 //! big-endian `u16`, then the sub-code as a big-endian `u16` (the
 //! [`RuntimeErrorKindV1`] of a runtime failure, 0 otherwise), never error
 //! text. Its numeric profile digest is 32 zero bytes. The typed failure is
-//! part of the `authoritative_result_digest`. A typed failure the expected
-//! stream also holds verifies as exact.
+//! part of the `authoritative_result_digest`.
 //!
 //! The store configuration, wall clock and logging are operational: they are
 //! not inputs to the stream, so they cannot change the `VRR1`.
