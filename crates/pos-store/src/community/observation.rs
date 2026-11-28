@@ -753,6 +753,29 @@ impl CommunityObservationSourcesV1 {
         sizes: &CommunityProtectionSizesV1,
         retained: impl Fn(Hash) -> bool,
     ) -> Result<CommunityObservationQuoteV1, Error> {
+        self.placeholder_records().map(|records| {
+            let fresh: Vec<&MintedSource> = self
+                .sources
+                .iter()
+                .filter(|source| !retained(source.digest))
+                .collect();
+            let graph = self.closure_terms(sizes, &records, &fresh);
+            CommunityObservationQuoteV1 {
+                observation: self.observation_row(&records),
+                graph,
+                keys: self.cohort_keys(&fresh),
+                erasure_rows: graph.registrations + 1,
+                scope: self.scope_rows(),
+            }
+        })
+    }
+
+    /// The stage-2 records minted over placeholder bindings at the widest
+    /// producer ordinal, with the real `H(CPE1)` of those inputs.
+    ///
+    /// # Errors
+    /// The record errors of stage 2.
+    fn placeholder_records(&self) -> Result<CommunityObservationRecordsV1, Error> {
         let placeholder = Hash::from_bytes([0xff; 32]);
         let registrations = vec![placeholder; self.sources.len()];
         let authority: Vec<_> = self
@@ -769,21 +792,6 @@ impl CommunityObservationSourcesV1 {
             scope_binding_digest: placeholder,
             provenance_digest: placeholder,
             authority_rows: &authority,
-        })
-        .map(|records| {
-            let fresh: Vec<&MintedSource> = self
-                .sources
-                .iter()
-                .filter(|source| !retained(source.digest))
-                .collect();
-            let graph = self.closure_terms(sizes, &records, &fresh);
-            CommunityObservationQuoteV1 {
-                observation: self.observation_row(&records),
-                graph,
-                keys: self.cohort_keys(&fresh),
-                erasure_rows: graph.registrations + 1,
-                scope: self.scope_rows(),
-            }
         })
     }
 
