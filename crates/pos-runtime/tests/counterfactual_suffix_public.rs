@@ -1,5 +1,3 @@
-//! Public-interface tests for ADR-064 endogenous suffix recomputation after
-//! the first atomic Tick, against both `MemoryStore` and `SqliteStore`.
 #![cfg(target_os = "linux")]
 
 // Shared deliberately with pos-store so both crates exercise the same classified

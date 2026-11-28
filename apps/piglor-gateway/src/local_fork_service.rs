@@ -1,7 +1,3 @@
-//! Process-private lifecycle for the ADR-109 pathname listener and the one
-//! erasure host it shares with the HTTP Gateway (ADR-109 revision 9,
-//! Decision 1 items 7 and 8).
-
 use std::{
     fs,
     future::Future,
@@ -870,9 +866,6 @@ pub mod tests {
         ))
     }
 
-    // The managed Local Fork admission serve mode of ADR-136 acceptance
-    // test 11, shared with the served erasure suite (#1471).
-
     /// The three managed credentials by name, as `serve` loads them.
     ///
     /// FACR1 and FAHK1 are those of this process's service uid under the
@@ -1641,21 +1634,6 @@ pub mod tests {
         Ok((world, parents, authority, composition))
     }
 
-    // ADR-109 revision 9 acceptance vectors A1 to A12 (Gateway part).
-    //
-    // A3 ("parent affected by an active, not yet frozen request") is not
-    // constructible through durable state: an erasure request's included
-    // scope is committed only by its access freeze, and pos-core
-    // `validate_committed_scope_timeline_bindings` rejects included bindings
-    // before it, so every included classification a host recovers is
-    // frozen. The verdict for an affected-but-unfrozen parent is covered
-    // only at gate/context level: pos-core
-    // `admitted_fork_context_binds_one_fcc1_and_its_fenced_parent_verdict`
-    // (ADR-106 r3 T2; see also the #474 note in pos-runtime
-    // `erasure_coordinator_host_public::assert_host_admitted_fork_contract`).
-    // A11 is covered by the pos-store and pos-runtime delivery tests, and
-    // A12 by the unchanged ADR-109 golden tests in `local_fork_listener`.
-
     /// A1: a proven-unaffected parent on a Ready host (closed composition,
     /// verified-empty inventory) is admitted with code 0; the successor is
     /// published before the response, so the child is readable over HTTP at
@@ -2190,8 +2168,6 @@ pub mod tests {
         rusqlite::Connection::open(&world.database)?.query_row(query, [], |row| row.get(0))
     }
 
-    /// ADR-134 §8: provisioning is an offline writer. It refuses an unbound
-    /// store and a store `migrate-mode` holds, and never binds.
     #[test]
     fn provisioning_is_an_offline_writer_of_a_bound_store() -> TestResult {
         let world = unprovisioned_world()?;

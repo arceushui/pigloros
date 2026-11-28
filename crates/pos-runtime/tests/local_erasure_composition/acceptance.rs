@@ -1,12 +1,3 @@
-//! ADR-136 acceptance matrix, slice C6a (#1469): the runtime gaps of
-//! acceptance tests 2 to 6 at the public host seam.
-//!
-//! Every test runs over both `MemoryStore` and `SQLite` unless its doc names
-//! why it cannot: a `SQLite` close and reopen, the recipient-export catalog
-//! that Memory does not have, or the held `SQLite` reader that is the one
-//! transient negative. `docs/erasure/adr-136-acceptance-matrix.md` maps
-//! every ADR-136 bullet to its test.
-
 use super::*;
 
 use pos_core::store::{import_timeline_with_id, TimelineExport};
@@ -231,17 +222,6 @@ fn assert_actor_event_kept(host: &mut ErasureExecutionHostV1, other: TimelineId)
     Ok(())
 }
 
-/// Acceptance test 2 (C1′), on both adapters: the freeze selects exactly
-/// the actor's lineage.
-///
-/// Affected: the actor's root, a Fork of it made on the host for another
-/// root and the actor's Fork of it, an unowned root, imports of another
-/// owner's and of an unowned Timeline, and a host-owned root. The positive
-/// proof holds after a restart (`SQLite`; a Memory store has no close and
-/// reopen). A root the actor creates after the freeze, and its Fork, stay
-/// unaffected for the request. The actor's Event in the other actor's
-/// Timeline stays out of scope, and the receipt discloses the retained
-/// Timeline payloads (ELD1 of `timeline-payload`).
 #[test]
 fn the_c1_partition_freezes_exactly_the_actors_lineage() -> TestResult {
     for adapter in ADAPTERS {
@@ -274,12 +254,6 @@ fn the_c1_partition_freezes_exactly_the_actors_lineage() -> TestResult {
     Ok(())
 }
 
-/// Acceptance test 2, on both adapters: a Fork admitted after the freeze
-/// is the first ERSE1 of the frozen scope.
-///
-/// The runtime host admits it while the scope has no extension yet; the
-/// extension still verifies after a restart (`SQLite`). The Gateway's Fork
-/// admission service is C6b.
 #[test]
 fn a_fork_admitted_after_freeze_is_the_first_extension_of_the_frozen_scope() -> TestResult {
     for adapter in ADAPTERS {
@@ -319,15 +293,6 @@ fn a_fork_admitted_after_freeze_is_the_first_extension_of_the_frozen_scope() -> 
     Ok(())
 }
 
-// Acceptance test 3: key binding and recipient exports (`SQLite` only:
-// Memory has no recipient-export catalog).
-
-/// Acceptance test 3 (`SQLite` only: the recipient-export catalog): the
-/// actor's erasure destroys its own role-0 subject key and no other.
-///
-/// Another subject's role-0 key and the actor's own role-4 recipient key
-/// survive, and the actor still decrypts an export another subject granted
-/// it.
 #[test]
 fn the_actors_recipient_key_survives_its_erasure_and_still_decrypts_a_grant() -> TestResult {
     let store = driver_store()?;
@@ -368,10 +333,6 @@ fn the_actors_recipient_key_survives_its_erasure_and_still_decrypts_a_grant() ->
     Ok(())
 }
 
-/// Acceptance test 3: one negative `export-recipient` obligation per
-/// grantee of an affected Timeline's exports.
-///
-/// `SQLite` only: Memory has no recipient-export catalog.
 #[test]
 fn each_export_grantee_is_one_negative_export_recipient_obligation() -> TestResult {
     let store = driver_store()?;
@@ -419,16 +380,6 @@ fn each_export_grantee_is_one_negative_export_recipient_obligation() -> TestResu
     Ok(())
 }
 
-// Acceptance test 3b: the closure bound at freeze, and test 5: its
-// rejection and the exact retry.
-
-/// Acceptance tests 3b and 5, on both adapters: a closure that outgrows
-/// its bound after submission commits `Rejected(ScopeInvalid)` at freeze.
-///
-/// At exactly 4,096 targets the freeze needs a signature. Past the bound
-/// the ERS1 provenance is the freeze failure `ScopeInvalid` under the
-/// request's ERAZ1. An exact retry of the freeze reproduces it, and it
-/// survives a restart (`SQLite`).
 #[test]
 fn a_closure_that_outgrows_its_bound_commits_scope_invalid_at_freeze() -> TestResult {
     for adapter in ADAPTERS {
@@ -486,13 +437,6 @@ fn a_closure_that_outgrows_its_bound_commits_scope_invalid_at_freeze() -> TestRe
     Ok(())
 }
 
-/// Acceptance test 4: the retry cap ends a transient failure in
-/// `partial-failure`.
-///
-/// `SQLite` only: the held reader is the one transient negative, and a
-/// Memory replica is the permanent one. When attempt 0 and all
-/// `auto_retry_max` retries time out, no further attempt is due, even once
-/// the store is free again and after a restart.
 #[test]
 fn the_retry_cap_ends_a_transient_failure_in_partial_failure() -> TestResult {
     let store = driver_store()?;
@@ -589,8 +533,6 @@ fn reordered_receipt(
     finalized(driven)
 }
 
-/// Acceptance test 4, on both adapters: reordered or duplicated
-/// acknowledgements give the receipt bytes of the driver's own run.
 #[test]
 fn reordered_or_duplicated_acknowledgements_give_identical_receipt_bytes() -> TestResult {
     for adapter in ADAPTERS {
@@ -610,10 +552,6 @@ fn reordered_or_duplicated_acknowledgements_give_identical_receipt_bytes() -> Te
     Ok(())
 }
 
-/// Acceptance test 6: an expired TPS1 refuses a freeze, while a request
-/// frozen before the expiry still verifies, is projected and completes.
-///
-/// `SQLite` only: a new clock needs a close and reopen.
 #[test]
 fn an_expired_tps1_refuses_a_freeze_but_a_frozen_request_still_completes() -> TestResult {
     let mut expired = driver_case()?;
@@ -657,11 +595,6 @@ fn respelled(bytes: &[u8], from: &str, to: &str) -> TestResult<Vec<u8>> {
     Ok(respelled)
 }
 
-/// Acceptance test 6: the erasure key ids round-trip through the TPS1
-/// codec.
-///
-/// They are an `erasure-bundle/` root and an `erasure-signer/<64 hex>`
-/// revocation. Their colon forms are refused on encode and on decode.
 #[test]
 fn erasure_key_ids_round_trip_through_the_tps1_codec() -> TestResult {
     use pos_conformance::TrustPolicySnapshotContractErrorV1::FieldOutOfBounds;

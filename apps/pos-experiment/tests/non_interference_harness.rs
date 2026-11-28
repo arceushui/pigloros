@@ -2,17 +2,6 @@
 // The Local runner tests spawn `/bin/sh` and the probe binary as POSIX processes.
 #![cfg(unix)]
 
-//! Public-interface tests for the ADR-059 non-interference mode harness
-//! (ADR-062 Revision 8 slice N0, #1227).
-//!
-//! The Local runner spawns the `pos-ni-local-probe` binary (or `/bin/sh` for
-//! malformed frames and for processes the runner kills) as a fresh process;
-//! the Replay and Fork runners drive a probe subject through the Experiment
-//! host. Every executed case is signed with the host executor key, published
-//! at its content address and checked by the independent #181 verifier in
-//! `pos-reference`. The probe captures prove the harness, not any ADR-059 row:
-//! they are not inventory evidence.
-
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};

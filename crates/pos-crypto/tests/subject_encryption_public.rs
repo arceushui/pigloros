@@ -1,12 +1,3 @@
-//! ADR-091 and ADR-097 revision 3 (sections 1, 2 and 6) subject key wrap and
-//! subject ciphertext vectors at the public `pos-crypto` seam.
-//!
-//! Every expected byte string is copied from the accepted ADR text. The
-//! values were also recalculated outside this crate (Python `cryptography`
-//! AES-GCM, standard-library HMAC-SHA-256 HKDF, and a reference BLAKE3) before
-//! they were pinned here. The test-side CBOR builders below construct
-//! tampered records independently of the crate's encoder.
-
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
 use pos_core::{
     CorrelationId, EntityId, EventId, KeyIdentityV1, KeyRoleV1, Kind, Seq,

@@ -1,9 +1,3 @@
-//! Public-interface tests for the ADR-064 production frontier source over the
-//! recorded dependency graph: differential against the hand-built `Source`
-//! fixture through a scripted read port, and end to end through the
-//! coordinator against both `MemoryStore` and `SqliteStore`. The composite
-//! source over a seeded prefix and a host-built Fork graph is checked against
-//! the same hand-built `Source` and against the recorded source.
 #![cfg(target_os = "linux")]
 
 use std::cell::RefCell;

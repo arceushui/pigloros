@@ -1,5 +1,3 @@
-//! Public-interface tests for ADR-064 counterfactual admission through the
-//! first atomic Tick Boundary, against both `MemoryStore` and `SqliteStore`.
 #![cfg(target_os = "linux")]
 
 // Shared deliberately with pos-store so both crates exercise the same classified

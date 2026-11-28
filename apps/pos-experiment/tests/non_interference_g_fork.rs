@@ -1,28 +1,5 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-// The ADR-064 counterfactual Fork exists only on Linux.
 #![cfg(target_os = "linux")]
-
-//! Public-interface tests for the G-FORK non-interference capture adapter
-//!
-//! Acceptance criteria, for each variant S, D, W and C in modes L, R and F:
-//!
-//! - Control/canary one-delta proof over the Fork artifacts:
-//!   `every_g_fork_pair_differs_only_in_its_declared_unauthorized_value` and
-//!   `the_unauthorized_value_reaches_the_factual_timeline_and_no_fork_artifact`.
-//! - Raw typed captures go through the #181 normalization:
-//!   `a_raw_g_fork_capture_is_admitted_only_through_the_normalizer`.
-//! - Row-specific equality and first-coordinate order: the matrix test
-//!   requires equality at every surface and one result digest in every mode;
-//!   `a_leaking_capture_diverges_at_the_first_surface_it_reaches` requires the
-//!   #181 comparison to report the first surface a leak reaches.
-//! - No factual-suffix splicing and no unauthorized bytes in Fork artifacts:
-//!   `the_unauthorized_value_reaches_the_factual_timeline_and_no_fork_artifact`.
-//! - One verifier-accepted signed NIA1 per executed case, only those flipped,
-//!   mode A non-executed: the matrix test, with
-//!   `non_interference_evidence.rs` for the verifier and the flips.
-//! - Snapshots and `ReproManifest` are empty surfaces, and no `RCP1` carries a
-//!   Plugin or Projection snapshot digest:
-//!   `the_snapshot_surfaces_are_empty_and_no_checkpoint_holds_a_snapshot`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -516,8 +493,6 @@ fn a_raw_g_fork_capture_is_admitted_only_through_the_normalizer() -> TestResult 
     Ok(())
 }
 
-/// Compare the pair of `fixture` through the #181 framework with a control
-/// capture of the honest subject and a canary capture that `leak` alters.
 fn leaking_case(
     fixture: &NonInterferenceFixturePairV1,
     leak: impl Fn(&[u8], &[u8]) -> Option<NonInterferenceRawCaptureV1>,

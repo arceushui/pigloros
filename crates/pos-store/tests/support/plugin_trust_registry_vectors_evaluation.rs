@@ -1,13 +1,5 @@
 // This file is `include!`d by the adapter test crates, so rustfmt does not format it; keep it in
 // rustfmt style by hand.
-// Shared public acceptance vectors of the ADR-103 revision 5 read-only current-release
-// evaluation: EV1 to EV8 and EV11 (the SQLite-only and in-crate vectors EV9, EV9b, EV10, and
-// EV12 to EV14 live next to the adapters). The including module declares `type Store: Backend`
-// and sees the crate's `fixtures` module, so one body runs the vectors on every adapter.
-//
-// Every expected value is stated independently of the registry: the digests are the fixture
-// constants, and each refusal names the exact error variant the contract assigns it.
-
 use crate::fixtures::{
     activation, bound_store, foreign_operator_signer, release_one, release_two, spec,
     tps1_signed_by, tps_after, Env, Harness, ManifestSpec, Material, Registry, RegistryError, Spec,

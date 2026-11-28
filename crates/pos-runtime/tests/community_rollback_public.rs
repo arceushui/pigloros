@@ -1,12 +1,3 @@
-//! The community release rollback entry at its public seam (ADR-103 revision 7 decision 4.3,
-//! vector R7-T9), on the shared signed-release test world of `pos-plugin-publisher`.
-//!
-//! Every vector installs real signed releases into the world's Memory registry through
-//! `install_community_release_v1`, rolls back through `rollback_community_release_v1`, and
-//! observes the activation Events on the world's Timeline. One vector drives the same rollback
-//! through `CommunityEvaluationWorldV1::rollback` and gates both releases afterwards. The last
-//! tests list the total host error mapping of a failed rollback, one row per variant of both
-//! rollback error enums.
 #![cfg(target_os = "linux")]
 
 use ciborium::Value;

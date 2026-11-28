@@ -3615,9 +3615,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
 
 
 
-# Accepted ADR-069's two-architecture static launcher evidence is a blocking
-# contract. Keep the executable recipe, its graph and its fan-in explicit so
-# changing the producer cannot silently turn acceptance evidence into a no-op.
 STATIC_LAUNCHER_JOB = {'name': 'static-launcher',
  'needs': stages.PREFLIGHT_STAGE_NEEDS,
  'if': stages.PREFLIGHT_STAGE_IF,

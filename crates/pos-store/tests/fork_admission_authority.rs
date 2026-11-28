@@ -34,8 +34,6 @@ use rusqlite::{params, Connection};
 
 const HOST_SEED: [u8; 32] = [7; 32];
 
-/// ADR-106 r3: an admitted Fork needs an available bound erasure gate, so
-/// Fork fixtures bind the open test gate (as `LedgerStore::fork` tests do).
 fn bind_open_gate<S: EventStore>(store: &mut S) -> Result<(), Box<dyn Error>> {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     Ok(())
@@ -3244,8 +3242,6 @@ fn sqlite_fcc1_commits_far1_and_rolls_back_rejected_operations() -> Result<(), B
     assert_fcc1_and_atomic_recovery(&mut SqliteStore::open_in_memory()?)
 }
 
-/// ADR-136 §1: an FCC1 child inherits its parent's owner, read in the
-/// commit's transaction, and the child of an unowned parent stays unowned.
 fn assert_fcc1_child_inherits_the_parent_owner<S>(store: &mut S) -> Result<(), Box<dyn Error>>
 where
     S: ForkAdmissionAuthorityBootstrapPortV1 + ForkAdmissionAuthorityPortV1 + EventStore,
@@ -5354,7 +5350,6 @@ use pos_core::{ErasureGate as _, ErasureVerifiedInventoryQueryV1 as _};
 
 type AdmissionResult = Result<ForkAdmissionOperationResultV1, pos_core::ForkAdmissionErrorV1>;
 
-/// Every adapter capability the revision 3 acceptance vectors use.
 trait AdmittedForkStore:
     EventStore
     + ForkAdmissionAuthorityBootstrapPortV1
@@ -5467,7 +5462,6 @@ impl AdmittedForkFixture {
         Ok(ForkAdmissionHostCommandV1::from_canonical_cbor(&fac1)?)
     }
 
-    /// Execute through the unfenced ADR-106 method.
     fn execute<S: ForkAdmissionAuthorityPortV1>(
         &self,
         store: &mut S,
@@ -5945,7 +5939,6 @@ fn admitted_fork_context_binds_one_fcc1_on_both_adapters() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// T10: under a frozen parent every earlier ADR-106 rule still wins.
 fn assert_containment_precedence_under_a_frozen_parent<S: AdmittedForkStore>(
     store: &mut S,
     unbound_owner: &mut S,
@@ -6183,10 +6176,6 @@ impl AdmittedForkFixture {
         claim_delivery(store, &self.session, tuple, "permit-bearing")
     }
 
-    /// Execute through the ADR-109 r9 permit-bearing delivery method inside
-    /// `gate_pair.0`'s topology transition with a context minted by
-    /// `gate_pair.1` for `target`, then publish the store's verified-empty
-    /// successor inventory after a commit.
     fn deliver_in_transition<S: AdmittedDeliveryStore>(
         &self,
         store: &mut S,
@@ -6256,8 +6245,6 @@ fn delivery_state<S: ForkAdmissionDeliveryJournalPortV1>(
     })
 }
 
-/// ADR-106 r3 T1 and the r9 context-binding vectors through the delivery
-/// journal: every definite rejection deletes Pending and writes nothing.
 fn assert_permit_delivery_rejections<S: AdmittedDeliveryStore>(
     store: &mut S,
     fixture: &AdmittedForkFixture,
@@ -6488,12 +6475,6 @@ impl AdmittedForkFixture {
     }
 }
 
-// ADR-106 r3 T2 (a parent affected by an active request that is not yet
-// frozen) cannot be built through this seam: included scopes exist only once
-// a request's freeze commits them, so a store fixture can only freeze. The
-// verdict is pinned at gate/context level by pos-core
-// `admitted_fork_context_binds_one_fcc1_and_its_fenced_parent_verdict`.
-
 /// A11 T3 through the delivery journal: a geographic parent, and one that is
 /// also frozen, are `ParentChanged` before any erasure decision; Pending is
 /// deleted and nothing is written.
@@ -6672,10 +6653,6 @@ fn permit_requiring_and_unavailable_gates_have_delivery_parity() -> Result<(), B
     Ok(())
 }
 
-/// A11 T10 through the delivery journal: under a frozen parent every earlier
-/// ADR-106 rule still wins, and an exact retry returns the original receipt.
-/// The `SQLite`-only committed-corruption and clock-rollback rows are in
-/// `sqlite_permit_delivery_corruption_and_clock_rollback_precede_containment`.
 fn assert_permit_delivery_precedence<S: AdmittedDeliveryStore>(
     store: &mut S,
     unbound_owner: &mut S,

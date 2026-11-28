@@ -1,8 +1,3 @@
-//! Crate-internal vectors of the `SQLite` Plugin trust policy registry (slice #569): T1-T4, E5,
-//! F3, the `SQLite` clauses of E2, and the partial-floor vector of H1; and the in-crate vectors of
-//! the read-only current-release evaluation (ADR-103 revision 5, slice #580): the `SQLite` rows of
-//! EV2 and EV5, EV9, `EV9b`, and EV10 to EV14. They write raw SQL against the adapter's tables and
-//! drive the durability fault hooks of the parent module.
 // The gate below is also what `scripts/check_plugin_trust_registry_impls.py` reads to treat this
 // file as test code, so it is not redundant.
 #![cfg(any(test, feature = "test-support"))]

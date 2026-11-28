@@ -1,12 +1,3 @@
-//! The production Plugin release rollback entry at the public seam (ADR-103 revision 7,
-//! vector R7-T8).
-//!
-//! Releases are signed and published by the #571 publisher into a real local OCI store, trust
-//! evidence is built from independently encoded PTR1, PRV1, and TPS1 records, and both the
-//! installs and the rollback run against the Memory adapter of the Plugin trust policy registry
-//! through a call-recording spy. Every refusal before the registry is checked against an
-//! observable-state-identical registry, an empty `rollback` log, and an unconsumed trusted wall
-//! source.
 #![cfg(target_os = "linux")]
 
 use pos_conformance::{PluginFloorKindV1, PluginTrustBridgeErrorV1};

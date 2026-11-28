@@ -1,12 +1,5 @@
 // This file is `include!`d by the adapter test crates, so rustfmt does not format it; keep it in
 // rustfmt style by hand.
-// Shared store-level vectors of the ADR-119 composition fallback registry port (slice #663,
-// conformance case 7 at store level). The including module declares `type Store: Backend` and
-// sees the crate's `fixtures` module, so one body runs the vectors on every adapter.
-//
-// Every expected value is stated independently of the registry: payloads are re-encoded with the
-// public `pos-core` codecs, and each refusal names the exact error variant of ADR-119 section 4.3.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fixtures::{

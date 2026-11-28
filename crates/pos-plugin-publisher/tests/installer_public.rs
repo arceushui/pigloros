@@ -1,12 +1,3 @@
-//! The signed Plugin release installer at the public seam (ADR-061 revision 2,
-//! ADR-103 revisions 4, 5 and 7).
-//!
-//! Releases are signed and published by the #571 publisher into a real local
-//! OCI store, trust evidence is built from independently encoded PTR1, PRV1,
-//! and TPS1 records, and admission runs against the Memory adapter of the
-//! Plugin trust policy registry through a call-recording spy. Every refusal
-//! before the registry is checked against an observable-state-identical registry, an
-//! empty `admit` log, and an unconsumed trusted wall source.
 #![cfg(target_os = "linux")]
 
 use std::fs;

@@ -3935,7 +3935,6 @@ fn sqlite_exact_fork_retry_survives_later_request_including_child(
 type AdmissionResult =
     Result<pos_core::ForkAdmissionOperationResultV1, pos_core::ForkAdmissionErrorV1>;
 
-/// Host-side FAC1 and FRP1 signer bound to one opened ADR-106 session.
 struct HostForkAuthority {
     signer: pos_crypto::fork_authentication::ForkHostSigningKeyV1,
     adapter: pos_crypto::fork_authentication::ForkAuthenticationAdapterSigningKeyV1,
@@ -4422,7 +4421,6 @@ type DeliveryResult =
     Result<pos_store::ForkDeliveryExecutionV1, pos_store::ForkDeliveryJournalErrorV1>;
 
 impl HostForkAuthority {
-    /// Claim one fresh ADR-109 delivery tuple of `kind` (1 POC1, 2 FCC1).
     fn claim_delivery(
         &self,
         host: &mut ErasureExecutionHostV1,
@@ -4558,10 +4556,6 @@ fn assert_host_delivery_lifecycle(
     Ok(receipt)
 }
 
-/// ADR-109 r9 A2/A10/A11 through the host: a frozen parent is a definite
-/// rejection that deletes Pending, a POC1 bypasses the transition, a
-/// failed successor publication is `Uncertain` and poisons the host, and a
-/// poisoned host fails new Forks closed while FRP1 still recovers.
 fn assert_host_delivery_contract(config: StoreConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = admitted_fork_host(config)?;
     assert_host_delivery_lifecycle(&mut fixture)?;

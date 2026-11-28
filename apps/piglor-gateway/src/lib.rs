@@ -259,9 +259,6 @@ mod coverage_tests {
         }
     }
 
-    /// ADR-024 Revision 1 audit: `WorldPlugin` and the Gateway action Plugin
-    /// both declare `world.action.v1`, so a composition that installs both
-    /// fails closed on the second claimant and keeps the first.
     #[test]
     fn world_plugin_and_gateway_action_plugin_cannot_share_world_actions() {
         let mut registry = PluginRegistry::new();

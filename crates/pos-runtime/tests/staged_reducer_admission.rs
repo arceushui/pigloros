@@ -55,7 +55,6 @@ fn event(entity: EntityId, event_type: &str, seq: u64) -> Event {
     }
 }
 
-/// Counts every projected Event and rejects one Event type (ADR-090).
 struct CountingReducer;
 
 impl Reducer for CountingReducer {

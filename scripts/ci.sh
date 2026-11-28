@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Local parity with GitHub Actions (Redmine #100 + Trunk Check).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

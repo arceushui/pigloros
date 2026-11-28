@@ -2,26 +2,6 @@
 // The Local runner spawns the G-PUB subject binary as a POSIX process.
 #![cfg(unix)]
 
-//! Public-interface tests for the `NI-ARCHIVE-009` capture adapter over the
-//! RVA1 run-evidence archive (ADR-062 Revision 8 slice N1b, #1284;
-//! ADR-127).
-//!
-//! The matrix test runs every `NI-ARCHIVE-009` coordinate once:
-//! - Local spawns `pos-ni-g-pub-subject` as a fresh process.
-//! - Replay and Fork drive the subject through the Experiment host.
-//! - Air-Gapped stays the typed non-executed `Unavailable`.
-//!
-//! Every executed case must:
-//! - be equal at every surface;
-//! - have the same result digest in every mode;
-//! - match the independently derived expected digest in `execution-matrix.json`
-//!   (the oracle `scripts/generate_non_interference_g_archive_fixtures.py`);
-//! - equal the checked-in NIA1 in every body field except its provenance and
-//!   signature.
-//!
-//! `non_interference_evidence.rs` checks that the verifier accepts the
-//! checked-in NIA1 and that they flip exactly their matrix cases.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

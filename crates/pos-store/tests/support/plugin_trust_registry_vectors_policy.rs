@@ -1,15 +1,5 @@
 // This file is `include!`d by the adapter test crates, so rustfmt does not format it; keep it in
 // rustfmt style by hand.
-// Shared public acceptance vectors of the ADR-103 revisions 4, 5 and 7 Plugin registry port:
-// G1, H1, R1-R6, S1, S2, X1, the retained-record accessors, and the revision 7 release proof
-// vectors R7-T3 to R7-T5. The including module declares
-// `type Store: Backend` and sees the crate's `fixtures` module, so one body runs the vectors on
-// every adapter and a vector is written once. The file is `include!`d, never a module of its own.
-//
-// Every expected value is stated independently of the registry: digests are recomputed by the
-// shared fixture from the public encodings, and each denial names the exact error variant the
-// accepted contract assigns it.
-
 use crate::fixtures::{
     activation, digest, release_one, release_three, release_two, spec, tps_after, Env, Harness,
     ManifestSpec, Material, RegistryError, Spec, TestResult, TpsSpec,

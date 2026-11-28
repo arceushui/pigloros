@@ -281,8 +281,6 @@ fn current_now_secs() -> u64 {
 
 /// Whether an Event type may leave the experiment host.
 ///
-/// A public type is not subject-controlled (ADR-021 Revision 4 Decision 2)
-/// and is not the experiment's own consent-closed marker.
 fn is_public_event_type(event_type: &Kind) -> bool {
     !pos_core::is_subject_controlled_event_type(event_type)
         && event_type.as_str() != EXPERIMENT_CONSENT_CLOSED_EVENT_TYPE
@@ -3472,8 +3470,6 @@ pub mod tests {
     use pos_runtime::{Driver, ObservationView, ProjectionKey, RuntimeError, StepOutput};
     use pos_store::StoreConfig;
 
-    /// ADR-021 Revision 4 Decision 2: the public filter is exactly the shared
-    /// subject-controlled predicate plus the experiment's consent-closed marker.
     #[test]
     fn public_event_types_match_the_shared_subject_controlled_predicate() {
         let table = [
@@ -11514,10 +11510,6 @@ mod fault_injection_tests {
     }
 }
 
-// Test-only. The shared Local erasure signing fixtures and the key-less root
-// store fixture of ADR-136 acceptance test 11 (#1450), which provisions its
-// store through the Gateway (`test-support`); the items are `pub` so this
-// crate may use a subset.
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -11530,10 +11522,6 @@ pub mod signing;
 #[path = "../../piglor-gateway/tests/support/keyless_store.rs"]
 pub mod keyless_store;
 
-/// ADR-136 acceptance test 11 for the experiment root (#1450): its store
-/// open composes the closed authority for a store without an erasure store
-/// identity, recovers a store that holds a Local erasure request from valid
-/// credentials, and refuses missing or invalid ones.
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

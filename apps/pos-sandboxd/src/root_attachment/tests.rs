@@ -877,8 +877,6 @@ fn only_loop_partition_names_name_a_loop_device() {
     }
 }
 
-// Readback verification (ADR-087 §2 step 6)
-
 #[test]
 fn exactly_the_admitted_private_read_only_erofs_root_is_accepted() {
     let expected = expected("0123456789abcdef0123456789abcdef");

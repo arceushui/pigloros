@@ -2602,7 +2602,6 @@ const fn freeze(provenance: ErasureReferenceV1) -> ErasureStateTransitionV1 {
     }
 }
 
-/// One Local target of the bundle's store (decision 1B).
 fn local_target(
     artifact_class: ErasureArtifactClassV1,
     artifact_digest: ErasureReferenceV1,
@@ -3563,11 +3562,6 @@ fn a_consented_freeze_covers_the_store_target_and_each_export_grantee() -> TestR
     )
 }
 
-/// Acceptance test 3b on both adapters: the bound is 4,096 targets per
-///
-/// 4,095 affected Timelines and the store target are admitted; growth to
-/// 4,096 after submission commits `Rejected` at freeze, and a new request
-/// over 4,096 affected Timelines is refused at submit.
 #[test]
 fn the_closure_bound_is_exact_at_submit_and_freeze() -> TestResult {
     for adapter in ADAPTERS {
@@ -3627,9 +3621,6 @@ fn the_closure_bound_is_exact_at_submit_and_freeze() -> TestResult {
     }
     Ok(())
 }
-
-// ARD1 rows bound to an affected Timeline (decision 2A over C1′). The MRM1
-// closure fixture follows `pos-store/tests/artifact_registration_persistence_public.rs`.
 
 use pos_core::{
     extract_adapter_admission_registration_v1, extract_adapter_transcript_registration_v1,
@@ -7678,8 +7669,6 @@ fn a_transient_negative_is_retried_until_it_succeeds() -> TestResult {
     assert_sweep_keeps_committed_evidence(&store)
 }
 
-/// Acceptance test 4: a consented request whose two owners both succeed on
-/// `SQLite` completes in attempt 0 at its reached position.
 #[test]
 fn a_request_whose_every_owner_succeeds_completes() -> TestResult {
     let store = driver_store()?;
@@ -7776,9 +7765,6 @@ fn driven_until(
     Ok((store, steps))
 }
 
-/// Acceptance test 6, signer part: the signer signs a freeze only of an
-/// authorized request and only over the body its snapshot admits, and only
-/// with the key the registry holds for its identity.
 #[test]
 fn the_signer_signs_a_freeze_only_of_an_authorized_request_and_its_body() -> TestResult {
     for adapter in ADAPTERS {
@@ -7814,9 +7800,6 @@ fn the_signer_signs_a_freeze_only_of_an_authorized_request_and_its_body() -> Tes
     Ok(())
 }
 
-/// Acceptance test 6, signer part: an owner result signs only when its
-/// ELO1 binds an effect the dispatched command's own class commits, and
-/// that effect is committed.
 #[test]
 fn the_signer_signs_an_owner_result_only_over_its_class_committed_effect() -> TestResult {
     let request = request_of(1)?;
@@ -7910,8 +7893,6 @@ fn the_signer_signs_an_owner_result_only_over_its_class_committed_effect() -> Te
     Ok(())
 }
 
-/// Acceptance test 6, signer part: only the ERCB1 of the committed record
-/// signs, and an owner result of a closed attempt is not dispatched.
 #[test]
 fn the_signer_signs_only_the_committed_receipt_body() -> TestResult {
     for adapter in ADAPTERS {
@@ -8038,9 +8019,6 @@ fn advance_passes_over_a_request_it_cannot_step() -> TestResult {
     Ok(())
 }
 
-/// Acceptance test 5 through the driver: a submitted request whose ERAZ1
-/// no longer verifies is rejected under a retained ELREJ1, and an expired
-/// TPS1 defers authorization without committing anything.
 #[test]
 fn the_driver_rejects_an_unverifiable_authorization_and_defers_an_expired_one() -> TestResult {
     let store = driver_store()?;
@@ -9334,9 +9312,6 @@ fn export_evaluation(
     )?)
 }
 
-/// Acceptance test 10: before the erasure the export is exact and core
-/// exports the Timeline; after it the evaluator reports the export
-/// unavailable under the receipt's weakened claim, and core refuses it.
 #[test]
 fn an_export_after_the_erasure_reports_its_unavailable_artifact() -> TestResult {
     let store = driver_store()?;

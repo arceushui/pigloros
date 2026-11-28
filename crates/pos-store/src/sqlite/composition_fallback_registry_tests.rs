@@ -1,8 +1,3 @@
-//! Crate-internal vectors of the `SQLite` composition fallback registry (slice #663): the
-//! durability protocol, poison and recovery, a fault at each write, the append-only ledger, the
-//! strict schema, statement failures, and stored rows that diverge from their fold. They write
-//! raw SQL against the adapter's tables and drive the durability fault hooks of the parent
-//! module.
 // The gate below is also what `scripts/check_composition_fallback_registry_impls.py` reads to
 // treat this file as test code, so it is not redundant.
 #![cfg(any(test, feature = "test-support"))]
@@ -520,9 +515,6 @@ fn a_stored_row_that_differs_from_its_fold_is_corrupt_state() -> TestResult {
     Ok(())
 }
 
-/// ADR-119 section 4.6 on `SQLite`, the counterfactual-suffix constraint: the generic guarded
-/// append refuses an ADR-099-admitted Fork, so neither an activation nor a declaration commits
-/// in its suffix and the Fork gets no row or ledger row.
 #[test]
 fn an_admitted_fork_refuses_declarations_and_activations() -> TestResult {
     let (mut h, first) = declared()?;

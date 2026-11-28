@@ -1,6 +1,6 @@
 # PiglorOS CI — quality gates enforced for Rust-affecting changes and pushes to main.
 #
-# Gate policy (Redmine #100):
+# Gate policy:
 #   fmt          — cargo fmt --check (rustfmt)
 #   rustdoc      — cargo doc with rustdoc warnings denied
 #   test         — cargo nextest --all-features in 3 shards + doctests (no ignored
@@ -187,9 +187,6 @@ jobs:
           else
             printf 'conformance=false\n' >> "$GITHUB_OUTPUT"
           fi
-      # The Linux owner U-tier (ADR-110 E20, Redmine #1476) is scoped the same
-      # way as the native Windows lane below: only an explicit 'false' from
-      # successful detection, with no truncated or renamed files, skips it.
       - name: Resolve the owner U-tier scope
         id: owner_uhid
         env:
@@ -841,9 +838,6 @@ jobs:
       - name: Exercise unsupported recipient export decryption boundary
         run: cargo test -p pos-store --test recipient_export_decryption_unsupported_public --locked -- --include-ignored
 
-  # ADR-061 revision 4 compatibility prototype (#539): rebuild the
-  # compatibility Components from source with pinned toolchains and require
-  # the committed fixtures byte for byte.
   plugin-component-fixtures:
     name: plugin-component-fixtures
     needs: ci_change_scope
@@ -925,10 +919,6 @@ jobs:
     permissions:
       contents: read
 
-  # The Linux owner U-tier (ADR-110 E20 LG, Redmine #1476) runs a kernel uhid
-  # virtual FIDO device on a hosted runner, beside every other stage. Only
-  # cargo-crap (which merges its LCOV) and ci-gate depend on it. Pull requests
-  # run it only for Linux-owner changes; every other event always runs it.
   owner-ctap-uhid:
     name: owner-ctap-uhid
     needs: [ci_change_scope]
@@ -981,9 +971,6 @@ jobs:
             python scripts/owner_bridge_windows_cov_ignore.py > "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
           test -s "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
 
-  # The provider binary doubles as the ADR-069 release launcher, which must be a
-  # self-contained static ELF: no PT_INTERP, no dynamic section (owner decision
-  # Q9.10). Build it for both supported architectures and inspect the result.
   static-launcher:
     name: static-launcher
     needs: *preflight-stage-needs
