@@ -41,6 +41,10 @@ struct Bus {
     main_exit: (i32, i32),
     /// How often the service's `Result` was read.
     result_reads: usize,
+    /// The unit's `SubState`.
+    sub_state: &'static str,
+    /// The read that fails: `"lookup"` for `GetUnit`, `"sub_state"` for the `SubState` property.
+    refuse: Option<&'static str>,
 }
 
 type Shared = Arc<Mutex<Bus>>;
@@ -64,6 +68,16 @@ impl Manager {
             Err(fdo::Error::AccessDenied("ref refused".to_owned()))
         } else {
             Ok(())
+        }
+    }
+
+    fn get_unit(&self, name: &str) -> fdo::Result<OwnedObjectPath> {
+        let mut bus = self.0.lock().map_err(failed)?;
+        bus.calls.push(format!("get {name}"));
+        if bus.refuse == Some("lookup") {
+            Err(fdo::Error::Failed("no such unit".to_owned()))
+        } else {
+            OwnedObjectPath::try_from(UNIT_PATH).map_err(failed)
         }
     }
 
@@ -100,6 +114,16 @@ impl Unit {
     #[zbus(property, name = "InvocationID")]
     fn invocation_id(&self) -> fdo::Result<Vec<u8>> {
         Ok(self.0.lock().map_err(failed)?.invocation.to_vec())
+    }
+
+    #[zbus(property, name = "SubState")]
+    fn sub_state(&self) -> fdo::Result<String> {
+        let bus = self.0.lock().map_err(failed)?;
+        if bus.refuse == Some("sub_state") {
+            Err(failed("no SubState"))
+        } else {
+            Ok(bus.sub_state.to_owned())
+        }
     }
 
     #[zbus(property, name = "ActiveEnterTimestampMonotonic")]
@@ -143,7 +167,8 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 
-const CGROUP_SOURCES: [(&str, &[u8]); 8] = [
+const CGROUP_SOURCES: [(&str, &[u8]); 9] = [
+    ("cgroup.kill", b"0"),
     ("memory.events.local", b"low 0\nmax 0\noom_kill 0\n"),
     ("memory.swap.events", b"max 0\nfail 0\n"),
     ("pids.events.local", b"max 0\n"),
@@ -576,6 +601,78 @@ async fn an_exited_unit_is_measured_read_and_then_unpinned() -> TestResult {
     assert_eq!(fixture.bus.lock().map_err(|_| "poisoned")?.result_reads, 1);
     assert!(terminal.unpinned().is_ok());
     assert_eq!(fixture.calls()?, [named("unref", fixture.unit())]);
+    Ok(())
+}
+
+/// The counters, the result and the pin are taken while the `ExecStopPost=` hold keeps the cgroup,
+/// and only then is the hold ended (ADR-069 R17-E7): the kill is the last thing `conclude` does.
+#[tokio::test]
+async fn the_hold_is_ended_after_the_terminal_evidence_was_read() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    fixture.set(|bus| bus.sub_state = "stop-post")?;
+    assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
+    let terminal = fixture.conclude(Some(&fixture.started)).await;
+    assert!(terminal.terminal().is_ok());
+    assert!(terminal.service().is_ok());
+    assert!(terminal.unpinned().is_ok());
+    assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
+    assert_eq!(fixture.calls()?, [named("unref", fixture.unit())]);
+    Ok(())
+}
+
+/// A cgroup that cannot be killed (already gone, or without its control file) changes nothing in
+/// the evidence: the terminal cleanup stops the unit and escalates by itself.
+#[tokio::test]
+async fn a_hold_that_cannot_be_ended_leaves_the_evidence_as_read() -> TestResult {
+    let fixture = Fixture::new(&["inactive"]).await?;
+    fs::remove_file(fixture.directory.join("cgroup.kill"))?;
+    let terminal = fixture.conclude(Some(&fixture.started)).await;
+    assert!(terminal.terminal().is_ok());
+    assert!(terminal.service().is_ok());
+    assert!(terminal.unpinned().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_main_phase_has_ended_from_stop_post_on() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    for (sub_state, ended) in [
+        ("start", false),
+        ("running", false),
+        ("stop", false),
+        ("stop-sigterm", false),
+        ("stop-sigkill", false),
+        ("stop-post", true),
+        ("final-sigterm", true),
+        ("final-sigkill", true),
+        ("final-watchdog", true),
+        ("failed", true),
+        ("dead", true),
+        ("", false),
+    ] {
+        fixture.set(|bus| bus.sub_state = sub_state)?;
+        let read = fixture.transport.main_phase_ended(fixture.unit()).await?;
+        assert_eq!(read, ended, "{sub_state}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_unit_that_cannot_be_looked_up_or_read_has_no_main_phase_answer() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    fixture.set(|bus| bus.refuse = Some("lookup"))?;
+    assert!(matches!(
+        fixture.transport.main_phase_ended(fixture.unit()).await,
+        Err(SystemdTransientUnitTransportError::UnitLookup(_))
+    ));
+    fixture.set(|bus| bus.refuse = Some("sub_state"))?;
+    assert!(matches!(
+        fixture.transport.main_phase_ended(fixture.unit()).await,
+        Err(SystemdTransientUnitTransportError::PropertyReadback {
+            property: "SubState",
+            ..
+        })
+    ));
     Ok(())
 }
 

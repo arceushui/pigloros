@@ -28,6 +28,17 @@ use crate::{
 };
 
 const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
+/// The service `SubState`s in which a unit has no main process left to wait for: it is being
+/// stopped and only the `ExecStopPost=` hold may still run (`stop-post`), or it is further along
+/// (ADR-069 R17-E7).
+const MAIN_ENDED_SUB_STATES: [&str; 6] = [
+    "stop-post",
+    "final-sigterm",
+    "final-sigkill",
+    "final-watchdog",
+    "failed",
+    "dead",
+];
 /// How often an unsettled unit's result is read again.
 const SETTLE_POLL: Duration = Duration::from_millis(10);
 
@@ -90,9 +101,41 @@ impl SystemdTransientUnitTransport {
         ))
     }
 
+    /// Whether the unit's main phase has ended: its `SubState` is `stop-post` or a later one.
+    ///
+    /// The unit is looked up by name through the manager, so a unit that is gone is an error and
+    /// not an answer.
+    pub(crate) async fn main_phase_ended(
+        &self,
+        unit: &TransientServiceUnitName,
+    ) -> TransportResult<bool> {
+        let manager = ManagerProxy::new(&self.connection)
+            .await
+            .map_err(SystemdTransientUnitTransportError::Proxy)?;
+        let path = manager
+            .get_unit(unit.as_str().to_owned())
+            .await
+            .map_err(SystemdTransientUnitTransportError::UnitLookup)?;
+        let state = UnitProxy::builder(&self.connection)
+            .path(path)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(SystemdTransientUnitTransportError::ServiceProxy)?
+            .sub_state()
+            .await
+            .map_err(
+                |source| SystemdTransientUnitTransportError::PropertyReadback {
+                    property: "SubState",
+                    source: Box::new(source),
+                },
+            )?;
+        Ok(MAIN_ENDED_SUB_STATES.contains(&state.as_str()))
+    }
+
     /// The terminal evidence of the exited `unit`, before teardown: its
     /// cgroup counters, its `/work` usage, its settled result and the release
-    /// of its pin, in that order.
+    /// of its pin, in that order; then the `ExecStopPost=` hold is ended.
     ///
     /// `started` is the verified start and the `InvocationID` the frozen
     /// kernel observation recorded, which the result must belong to. It is
@@ -113,6 +156,10 @@ impl SystemdTransientUnitTransport {
         let work_after = work.map(|work| WorkUsage::observe(&work));
         let service = self.settled_result(started, settle_by).await;
         let unpinned = self.unpin(unit).await;
+        // Everything the hold kept the cgroup for was read. Ending it lets systemd finish the
+        // unit now and not at the hold's own bound. A cgroup that is already gone, or a kill that
+        // fails, changes nothing here: the terminal cleanup stops the unit and escalates itself.
+        cgroup.kill_all().ok();
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 
