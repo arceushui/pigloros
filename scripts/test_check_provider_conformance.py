@@ -105,6 +105,91 @@ class TempTestCase(unittest.TestCase):
         return path
 
 
+def case_change(change):
+    """A change to the first case of a manifest."""
+    return lambda manifest: change(manifest["cases"][0])
+
+
+def expect_change(change):
+    """A change to the expectation of the first case of a manifest."""
+    return lambda manifest: change(manifest["cases"][0]["expect"])
+
+
+def broken_manifest_changes() -> dict:
+    """Each way a manifest can be malformed, as a change to a valid one."""
+    return {
+        "version 2": lambda m: m.update(version=2),
+        "no cases": lambda m: m.update(cases=[]),
+        "cases not a list": lambda m: m.update(cases={}),
+        "duplicate id": lambda m: m["cases"][1].update(id=m["cases"][0]["id"]),
+        "case not object": lambda m: m["cases"].append(3),
+        "path id": case_change(lambda c: c.update(id="../escape")),
+        "slash id": case_change(lambda c: c.update(id="a/b")),
+        "unknown driver": case_change(lambda c: c.update(driver="mystery")),
+        "two attempts": case_change(lambda c: c.update(attempts=2)),
+        "bool attempts": case_change(lambda c: c.update(attempts=True)),
+        "no id": case_change(lambda c: c.pop("id")),
+        "no driver": case_change(lambda c: c.pop("driver")),
+        "no expect": case_change(lambda c: c.pop("expect")),
+        "no attempts": case_change(lambda c: c.pop("attempts")),
+        "no arguments": case_change(lambda c: c.pop("arguments")),
+        "expect not object": case_change(lambda c: c.update(expect=[])),
+        **broken_expectation_changes(),
+    }
+
+
+def broken_expectation_changes() -> dict:
+    return {
+        "unknown kind": expect_change(lambda e: e.update(kind="cancelled")),
+        "codes missing": expect_change(lambda e: e.pop("codes")),
+        "string code": expect_change(lambda e: e.update(codes=["5"])),
+        "bool code": expect_change(lambda e: e.update(codes=[True])),
+        "no outcome": expect_change(lambda e: e.pop("outcome")),
+        "empty refusal": expect_change(lambda e: e.update(kind="refused", codes=[])),
+    }
+
+
+def malformed_report_shapes() -> list[list[str]]:
+    """Reports whose first row or row order is wrong."""
+    good = perfect(CASE)
+    return [
+        [],
+        ["something"],
+        ["execute"],
+        ["execute\tmaybe"],
+        ["execute\texecuted\textra"],
+        ["execute\trefused"],
+        ["execute\trefused\t"],
+        ["execute\trefused\ta\tb"],
+        ["execute\trefused\tX", "outcome\tCompleted"],
+        ["execute\tunreportable\tx"],
+        ["execute\tunreportable", "events\t1"],
+        ["outcome\tCompleted"] + good,
+        good[:1] + good[2:],
+        good[:2] + good[3:],
+    ]
+
+
+def malformed_report_rows() -> list[list[str]]:
+    """Reports with one unknown, malformed or repeated evidence row."""
+    good = perfect(CASE)
+    return [
+        good + ["outcome\tCompleted"],
+        good + ["events\t12"],
+        good + [f"agr1\t{AGR1}"],
+        good + ["mystery\t1"],
+        good + ["ready1\tmaybe"],
+        good + ["rqe1\tNOT"],
+        good + ["raw\tagr1\tab"],
+        good + ["raw\tsau1\tx\t" + AGR1],
+        good + ["output\t-1\t" + AGR1],
+        good + [f"raw\tagr1\t{AGR1}", f"raw\tagr1\t{AGR1}"],
+        good + ["outcome\t"],
+        good + ["outcome"],
+        good + [""],
+    ]
+
+
 class ManifestTests(TempTestCase):
     def test_the_vector_has_nineteen_cases_and_twelve_single_execute_cases(self) -> None:
         self.assertEqual(len(MANIFEST["cases"]), 19)
@@ -118,37 +203,7 @@ class ManifestTests(TempTestCase):
         return manifest
 
     def test_a_malformed_manifest_is_refused_with_a_clear_error(self) -> None:
-        def drop(key: str):
-            return lambda m: m["cases"][0].pop(key)
-
-        def expect(change):
-            return lambda m: change(m["cases"][0]["expect"])
-
-        broken = {
-            "version 2": lambda m: m.update(version=2),
-            "no cases": lambda m: m.update(cases=[]),
-            "cases not a list": lambda m: m.update(cases={}),
-            "duplicate id": lambda m: m["cases"][1].update(id=m["cases"][0]["id"]),
-            "path id": lambda m: m["cases"][0].update(id="../escape"),
-            "slash id": lambda m: m["cases"][0].update(id="a/b"),
-            "unknown driver": lambda m: m["cases"][0].update(driver="mystery"),
-            "two attempts": lambda m: m["cases"][0].update(attempts=2),
-            "bool attempts": lambda m: m["cases"][0].update(attempts=True),
-            "no id": drop("id"),
-            "no driver": drop("driver"),
-            "no expect": drop("expect"),
-            "no attempts": drop("attempts"),
-            "no arguments": drop("arguments"),
-            "expect not object": lambda m: m["cases"][0].update(expect=[]),
-            "unknown kind": expect(lambda e: e.update(kind="cancelled")),
-            "codes missing": expect(lambda e: e.pop("codes")),
-            "string code": expect(lambda e: e.update(codes=["5"])),
-            "bool code": expect(lambda e: e.update(codes=[True])),
-            "no outcome": expect(lambda e: e.pop("outcome")),
-            "empty refusal": expect(lambda e: e.update(kind="refused", codes=[])),
-            "case not object": lambda m: m["cases"].append(3),
-        }
-        for name, change in broken.items():
+        for name, change in broken_manifest_changes().items():
             with self.assertRaises(CHECKER.ConformanceError, msg=name):
                 CHECKER.validate_manifest(self.mutated(change))
         with self.assertRaises(CHECKER.ConformanceError):
@@ -325,36 +380,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(CHECKER.parse_report(["execute\tfailed\tx"])["detail"], "x")
 
     def test_a_malformed_report_is_refused_not_misread(self) -> None:
-        good = perfect(CASE)
-        for lines in (
-            [],
-            ["something"],
-            ["execute"],
-            ["execute\tmaybe"],
-            ["execute\texecuted\textra"],
-            ["execute\trefused"],
-            ["execute\trefused\t"],
-            ["execute\trefused\ta\tb"],
-            ["execute\trefused\tX", "outcome\tCompleted"],
-            ["execute\tunreportable\tx"],
-            ["execute\tunreportable", "events\t1"],
-            ["outcome\tCompleted"] + good,
-            good + ["outcome\tCompleted"],
-            good + ["events\t12"],
-            good + [f"agr1\t{AGR1}"],
-            good + ["mystery\t1"],
-            good + ["ready1\tmaybe"],
-            good + ["rqe1\tNOT"],
-            good + ["raw\tagr1\tab"],
-            good + ["raw\tsau1\tx\t" + AGR1],
-            good + ["output\t-1\t" + AGR1],
-            good + [f"raw\tagr1\t{AGR1}", f"raw\tagr1\t{AGR1}"],
-            good[:1] + good[2:],
-            good[:2] + good[3:],
-            good + ["outcome\t"],
-            good + ["outcome"],
-            good + [""],
-        ):
+        for lines in malformed_report_shapes() + malformed_report_rows():
             self.malformed(lines)
 
     def test_events_are_digits_only(self) -> None:
