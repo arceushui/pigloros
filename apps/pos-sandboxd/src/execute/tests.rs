@@ -105,6 +105,11 @@ enum Fault {
     HangStop,
     /// A kill or stop is acknowledged, but the unit's tasks linger.
     Lingering,
+    /// The unit's `ExecStopPost=` hold keeps its cgroup populated after the adapter is done: the
+    /// unit reports its main phase ended, and the cgroup is empty only once the unit is stopped.
+    Hold,
+    /// The unit's state cannot be read.
+    StateRead,
 }
 
 type ExecCommands = Vec<(String, Vec<String>, bool)>;
@@ -307,6 +312,8 @@ struct FakeCgroup {
     empty_after: usize,
     fail_read: bool,
     fail_kill: bool,
+    /// The hold keeps the cgroup populated until a kill or stop ends the unit's tasks.
+    held: bool,
     /// No unit task remains once the stdio adapter finished.
     adapter_done: Arc<AtomicBool>,
     /// No unit task remains once a kill or stop ended them.
@@ -317,8 +324,8 @@ impl FakeCgroup {
     /// Whether no unit task remains at poll `polls`: the adapter finished and
     /// enough polls passed, or a kill or stop ended the tasks.
     fn tasks_gone(&self, polls: usize) -> bool {
-        (polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst))
-            || self.host_ended.load(Ordering::SeqCst)
+        let finished = polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst);
+        (finished && !self.held) || self.host_ended.load(Ordering::SeqCst)
     }
 }
 
@@ -467,6 +474,7 @@ impl UnitHost for FakeHost {
                     empty_after: self.empty_after,
                     fail_read: self.faulty(Fault::ReadCgroup),
                     fail_kill: self.faulty(Fault::KillCgroup),
+                    held: self.faulty(Fault::Hold),
                     adapter_done: Arc::clone(&self.adapter_done),
                     host_ended: Arc::clone(&self.host_ended),
                 })
@@ -516,6 +524,18 @@ impl UnitHost for FakeHost {
             hang_if(hang).await;
             Ok(())
         }
+    }
+
+    fn main_ended(
+        &self,
+        _unit_name: TransientServiceUnitName,
+    ) -> impl Future<Output = Result<bool, Injected>> + Send {
+        let outcome = if self.faulty(Fault::StateRead) {
+            Err(Injected)
+        } else {
+            Ok(self.faulty(Fault::Hold) && self.adapter_done.load(Ordering::SeqCst))
+        };
+        async move { outcome }
     }
 
     fn kill(
@@ -1990,6 +2010,61 @@ async fn expired(
     let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
     let outcome = tokio::time::timeout(Duration::from_secs(10), run).await??;
     Ok((scenario, outcome?))
+}
+
+/// Run an Air-Gapped attempt with a watchdog of `watchdog_ms`, under `faults`, and the time it took.
+async fn watched(
+    faults: &[Fault],
+    watchdog_ms: u64,
+) -> TestResult<(
+    Scenario,
+    AttemptExecution<String, FakeCgroup, u64>,
+    Duration,
+)> {
+    let mut scenario = Scenario::new()?;
+    scenario.host.faults.extend_from_slice(faults);
+    let started = Instant::now();
+    let run = scenario.run_watched(
+        SandboxExecutionMode::AirGapped,
+        ModePlan::AirGapped,
+        watchdog_ms,
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(10), run).await??;
+    Ok((scenario, outcome?, started.elapsed()))
+}
+
+/// The `ExecStopPost=` hold keeps the cgroup populated for as long as the broker has not ended it
+/// (ADR-069 R17-E7), so the attempt ends when the unit reports its main phase ended, long before
+/// the watchdog, and nothing is killed.
+#[tokio::test]
+async fn an_attempt_ends_when_the_unit_leaves_its_main_phase_though_the_hold_populates_the_cgroup(
+) -> TestResult {
+    let (scenario, execution, elapsed) = watched(&[Fault::Hold], 5_000).await?;
+    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert_eq!(scenario.cgroup_kills(), 0);
+    assert!(!scenario.entries().contains(&"kill".to_owned()));
+    Ok(())
+}
+
+/// A unit state that cannot be read leaves the cgroup observation to decide, which it does as it
+/// always did.
+#[tokio::test]
+async fn an_unreadable_unit_state_leaves_the_cgroup_to_decide() -> TestResult {
+    let (scenario, execution, _) = watched(&[Fault::StateRead], 5_000).await?;
+    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    assert_eq!(scenario.cgroup_kills(), 0);
+    Ok(())
+}
+
+/// Without the unit leaving its main phase and with the cgroup never empty, the watchdog still
+/// ends the attempt: the hold changes nothing for a payload that does not exit.
+#[tokio::test]
+async fn a_unit_that_stays_in_its_main_phase_is_still_ended_by_the_watchdog() -> TestResult {
+    let (scenario, execution) = expired(&[Fault::StateRead]).await?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
+    assert_eq!(scenario.cgroup_kills(), 1);
+    Ok(())
 }
 
 #[tokio::test]

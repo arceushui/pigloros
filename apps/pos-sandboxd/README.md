@@ -234,7 +234,10 @@ execution or establish resource absence; intent remains available for recovery.
 
 `ExecStart=` is requested as `a(sasb)`: the bind-mounted launcher at
 `/.pigloros/release-launcher`, `launch-barrier` and one lowercase-hexadecimal
-LPV1 argument, and read back as path, argument vector and ignore-failure flag.
+LPV1 argument, and read back as path, argument vector and ignore-failure flag. `ExecStopPost=` is
+requested the same way: the launcher in its `terminal-hold` mode with the ignore-failure flag set.
+It keeps the unit's cgroup populated, in the unit's `stop-post` state, until the broker has read
+the terminal counters and ends it (ADR-069 R17-E7).
 The provider root image must carry the mount points the unit mounts onto (`/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/var/tmp`, `/work`, `/home`, `/root`) as empty directories, and `/.pigloros/release-launcher` as an empty file: systemd cannot create a bind-mount point in a read-only erofs root, and the unit then fails mount namespacing.
 `ProviderReleaseBarrier` is the production `LaunchBarrier`. Its `prepare`
 operation checks the complete admitted attempt before handing over a descriptor,

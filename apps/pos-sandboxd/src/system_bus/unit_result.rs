@@ -12,11 +12,16 @@ const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
 /// The `ActiveState` values in which systemd has finished with a unit run.
 const SETTLED_STATES: [&str; 2] = ["inactive", "failed"];
-/// A unit with `RemainAfterExit=yes` whose main process exited stays `active` with this
-/// `SubState` until it is stopped (ADR-069 R17-E6), for every payload exit the unit lists as a
-/// success: its run is finished.
-const ACTIVE: &str = "active";
-const EXITED: &str = "exited";
+/// A unit being stopped has run its main process to its end once it is `deactivating` in one of
+/// these `SubState`s: its `Result`, `ExecMainCode` and `ExecMainStatus` are final, and the
+/// `ExecStopPost=` hold may still keep its cgroup (ADR-069 R17-E7).
+const DEACTIVATING: &str = "deactivating";
+const MAIN_ENDED_SUB_STATES: [&str; 4] = [
+    "stop-post",
+    "final-sigterm",
+    "final-sigkill",
+    "final-watchdog",
+];
 
 /// `ExecMainCode` when systemd recorded no main exit, and the `waitid`
 /// `si_code` values it reports for a recorded one.
@@ -210,36 +215,6 @@ impl SystemdUnitOutcome {
     }
 }
 
-/// The `Result` systemd would have reported for `main` without `SuccessExitStatus=`.
-///
-/// The attempt unit lists the exit statuses `1..=199` and every signal as a success (ADR-069
-/// R17-E6), so that a failed main exit leaves the unit `active (exited)` with its cgroup, and
-/// systemd reports `success` whatever the main process did. The broker records the result of its
-/// own rule instead,
-/// which is systemd's `is_clean_exit` for a non-oneshot service: a nonzero exit status is
-/// `exit-code`, a signal other than the clean ones is `signal`, and a dump is `core-dump`. Every
-/// other result, and `success` for a clean exit, is systemd's own.
-fn derived(result: SystemdServiceResult, main: SystemdMainExit) -> SystemdServiceResult {
-    match result {
-        SystemdServiceResult::Success => failed_exit_result(main).unwrap_or(result),
-        other => other,
-    }
-}
-
-/// The result of a main exit that is not a clean one, if it is not.
-fn failed_exit_result(main: SystemdMainExit) -> Option<SystemdServiceResult> {
-    match main {
-        SystemdMainExit::Exited { status } => {
-            (status != 0).then_some(SystemdServiceResult::ExitCode)
-        }
-        SystemdMainExit::Killed { signal } => {
-            (!is_daemon_clean_signal(signal)).then_some(SystemdServiceResult::Signal)
-        }
-        SystemdMainExit::Dumped { .. } => Some(SystemdServiceResult::CoreDump),
-        SystemdMainExit::NotRecorded => None,
-    }
-}
-
 fn is_daemon_clean_signal(signal: u8) -> bool {
     DAEMON_CLEAN_SIGNALS
         .iter()
@@ -266,7 +241,7 @@ pub enum SystemdUnitResultError {
     /// check, so a malformed ID is reported as `InvocationIdMalformed` even
     /// for an unsettled unit. `NotSettled` therefore does not imply that the
     /// ID was well formed or matched.
-    #[error("systemd unit is {active_state:?}, not inactive, failed or active and exited")]
+    #[error("systemd unit is {active_state:?}, not inactive, failed or past its main process")]
     NotSettled { active_state: String },
     /// `ActiveState` or `InvocationID` changed while the result was read.
     #[error("systemd unit state changed while its result was read")]
@@ -306,11 +281,18 @@ struct UnitState {
 }
 
 impl UnitState {
-    /// Whether systemd has finished with the unit's run: it is `inactive` or `failed`, or it is
-    /// `active (exited)` after a successful main exit under `RemainAfterExit=yes`.
+    /// Whether systemd has finished with the unit's main process: it is `inactive` or `failed`, or
+    /// it is `deactivating` in `stop-post` or later, where the `ExecStopPost=` hold may still run.
     fn finished(&self) -> bool {
         SETTLED_STATES.contains(&self.active_state.as_str())
-            || (self.active_state == ACTIVE && self.sub_state == EXITED)
+            || (self.active_state == DEACTIVATING
+                && MAIN_ENDED_SUB_STATES.contains(&self.sub_state.as_str()))
+    }
+
+    /// Whether `after` is the same run in the same `ActiveState`; the `SubState` may move on from
+    /// `stop-post` to `final-sigterm` between two snapshots without changing the result.
+    fn same_run(&self, after: &Self) -> bool {
+        self.active_state == after.active_state && self.invocation_id == after.invocation_id
     }
 
     /// Check, in order: a settled `ActiveState`, an identical state in both
@@ -328,7 +310,7 @@ impl UnitState {
                 active_state: self.active_state,
             });
         }
-        if self != *after {
+        if !self.same_run(after) {
             return Err(SystemdUnitResultError::StateChanged);
         }
         if self.invocation_id != invocation_id {
@@ -371,7 +353,6 @@ impl SystemdUnitResultObservation {
         let result = SystemdServiceResult::parse(result)
             .ok_or_else(|| SystemdUnitResultError::UnknownResult(result.to_owned()))?;
         let main = SystemdMainExit::decode(code, status)?;
-        let result = derived(result, main);
         SystemdUnitOutcome::combine(result, main)
             .map(|outcome| Self {
                 unit_name: started.unit_name.clone(),
@@ -923,61 +904,18 @@ mod tests {
         Ok(())
     }
 
-    /// The attempt unit lists the exit statuses `1..=199` and every signal as a success (ADR-069
-    /// R17-E6), so systemd reports `success` for a main process that failed, was killed or
-    /// dumped core: the result is derived from the main exit by the rule systemd applies without
-    /// the list. A status in `200..=255` is systemd's own: it reports `exit-code` itself, which
-    /// passes through unchanged.
-    #[tokio::test]
-    async fn a_success_with_a_failed_main_exit_is_reported_as_its_derived_result() -> TestResult {
-        let exit_code = |status| SystemdUnitOutcome::ExitCode { status };
-        let clean = |signal| SystemdUnitOutcome::CleanSignal { signal };
-        for (code, status, result, outcome) in [
-            // A failed exit.
-            (CLD_EXITED, 1, "exit-code", exit_code(1)),
-            (CLD_EXITED, 199, "exit-code", exit_code(199)),
-            // A signal, a signal systemd treats as clean, and the file-size ceiling.
-            (CLD_KILLED, 9, "signal", signaled(9, false)),
-            (CLD_KILLED, 3, "signal", signaled(3, false)),
-            (CLD_KILLED, 14, "signal", signaled(14, false)),
-            (CLD_KILLED, 25, "signal", file_size(false)),
-            (CLD_KILLED, 15, "success", clean(15)),
-            (CLD_KILLED, 1, "success", clean(1)),
-            // A dump, whatever the signal.
-            (CLD_DUMPED, 6, "core-dump", signaled(6, true)),
-            (CLD_DUMPED, 15, "core-dump", signaled(15, true)),
-            (CLD_DUMPED, 25, "core-dump", file_size(true)),
-            // A clean exit stays a success.
-            (CLD_EXITED, 0, "success", SystemdUnitOutcome::Success),
-        ] {
-            let observed = read("success", code, status).await??;
-            assert_eq!(observed.result().as_str(), result, "{code} {status}");
-            assert_eq!(observed.outcome(), outcome, "{code} {status}");
-            assert_eq!(observed.main_exit(), main_of(code, u8::try_from(status)?));
-        }
-        let observed = read("exit-code", CLD_EXITED, 203).await??;
-        assert_eq!(observed.result().as_str(), "exit-code");
-        assert_eq!(observed.outcome(), exit_code(203));
-        // No main exit recorded is still a contradiction for a success.
-        assert!(matches!(
-            read("success", CLD_NONE, 0).await?,
-            Err(SystemdUnitResultError::Inconsistent { .. })
-        ));
-        // A result other than `success` is systemd's own, whatever the main exit.
-        for result in ["timeout", "oom-kill", "resources"] {
-            let observed = read(result, CLD_EXITED, 3).await??;
-            assert_eq!(observed.result().as_str(), result);
-        }
-        Ok(())
-    }
-
     #[tokio::test]
     async fn every_contradictory_result_and_main_exit_is_refused() -> TestResult {
-        // `success` with a failed main exit is not a contradiction: it is how systemd reports any
-        // exit of the attempt unit, and `derived` turns it into the result systemd would have
-        // reported (`a_success_with_a_failed_main_exit_is_reported_as_its_derived_result`).
         let cases = [
             ("success", CLD_NONE, 0),
+            ("success", CLD_EXITED, 1),
+            ("success", CLD_KILLED, 3),
+            ("success", CLD_KILLED, 9),
+            ("success", CLD_KILLED, 14),
+            ("success", CLD_KILLED, 16),
+            ("success", CLD_KILLED, 25),
+            ("success", CLD_DUMPED, 15),
+            ("success", CLD_DUMPED, 6),
             ("exit-code", CLD_NONE, 0),
             ("exit-code", CLD_EXITED, 0),
             ("exit-code", CLD_KILLED, 9),
@@ -1074,35 +1012,42 @@ mod tests {
         Ok(())
     }
 
-    /// A unit under `RemainAfterExit=yes` stays `active (exited)` after a main exit: its run is
-    /// finished. Any other `active` unit is still running or being stopped.
+    /// A unit being stopped has run its main process to its end once it is `deactivating` in
+    /// `stop-post` or later (the hold of ADR-069 R17-E7 may still run); any other `deactivating`
+    /// or `active` unit is still running its main process or killing what it left behind.
     #[tokio::test]
-    async fn an_active_unit_that_exited_is_settled() -> TestResult {
-        let unit = UnitFixture::new(vec![("active".to_owned(), INVOCATION.to_vec())])
-            .with_sub_state("exited");
-        let observed =
-            read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await??;
-        assert_eq!(observed.active_state(), "active");
-        assert_eq!(observed.invocation_id(), INVOCATION);
-        for sub_state in ["running", "start", "stop-sigterm", "dead", "failed", ""] {
-            let unit = UnitFixture::new(vec![("active".to_owned(), INVOCATION.to_vec())])
+    async fn a_deactivating_unit_past_its_main_process_is_settled() -> TestResult {
+        for sub_state in [
+            "stop-post",
+            "final-sigterm",
+            "final-sigkill",
+            "final-watchdog",
+        ] {
+            let unit = UnitFixture::new(vec![("deactivating".to_owned(), INVOCATION.to_vec())])
+                .with_sub_state(sub_state);
+            let observed =
+                read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await??;
+            assert_eq!(observed.active_state(), "deactivating", "{sub_state}");
+            assert_eq!(observed.invocation_id(), INVOCATION);
+        }
+        for (state, sub_state) in [
+            ("deactivating", "stop"),
+            ("deactivating", "stop-sigterm"),
+            ("deactivating", "stop-sigkill"),
+            ("deactivating", "dead"),
+            ("deactivating", ""),
+            ("active", "running"),
+            ("active", "stop-post"),
+            ("activating", "stop-post"),
+            ("reloading", "final-sigterm"),
+        ] {
+            let unit = UnitFixture::new(vec![(state.to_owned(), INVOCATION.to_vec())])
                 .with_sub_state(sub_state);
             let observed =
                 read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
             assert!(
                 matches!(&observed, Err(SystemdUnitResultError::NotSettled { .. })),
-                "{sub_state}: {observed:?}"
-            );
-        }
-        // `exited` settles nothing but an `active` unit.
-        for state in ["activating", "deactivating", "reloading", "maintenance"] {
-            let unit = UnitFixture::new(vec![(state.to_owned(), INVOCATION.to_vec())])
-                .with_sub_state("exited");
-            let observed =
-                read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
-            assert!(
-                matches!(&observed, Err(SystemdUnitResultError::NotSettled { .. })),
-                "{state}: {observed:?}"
+                "{state} {sub_state}: {observed:?}"
             );
         }
         Ok(())

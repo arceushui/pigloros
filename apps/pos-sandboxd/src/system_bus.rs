@@ -871,6 +871,13 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
     ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
         Self::force_kill(self, unit_name)
     }
+
+    async fn main_ended(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> Result<bool, SystemdTransientUnitTransportError> {
+        self.main_phase_ended(&unit_name).await
+    }
 }
 
 async fn stop_job_with_proxy(
@@ -1127,6 +1134,11 @@ async fn read_last_property(
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
             SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
         }),
+        SystemdDynamicPropertyKind::ExecStopPost => {
+            service.exec_stop_post().await.map(|commands| {
+                SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
+            })
+        }
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await
@@ -1229,17 +1241,6 @@ async fn read_hardening(
             .await
             .map(SystemdHardeningReadbackValue::StringArray),
         SystemdHardeningProperty::UMask => service.u_mask().await.map(u32_readback),
-        SystemdHardeningProperty::RemainAfterExit => {
-            service.remain_after_exit().await.map(bool_readback)
-        }
-        SystemdHardeningProperty::SuccessExitStatus => {
-            service
-                .success_exit_status()
-                .await
-                .map(|(statuses, signals)| {
-                    SystemdHardeningReadbackValue::ExitStatuses(statuses, signals)
-                })
-        }
         SystemdHardeningProperty::KillMode
         | SystemdHardeningProperty::SendSigKill
         | SystemdHardeningProperty::StandardInput
@@ -1361,7 +1362,6 @@ fn static_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
         SystemdHardeningValue::StringArray(value) => {
             Variant::from(value.iter().map(ToString::to_string).collect::<Vec<_>>())
         }
-        SystemdHardeningValue::EveryExit => Variant::from(SystemdHardeningValue::every_exit()),
     }
 }
 

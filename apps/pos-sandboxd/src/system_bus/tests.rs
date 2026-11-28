@@ -33,7 +33,7 @@ const UNRELATED_UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/unrelated_2ese
 const CONTROL_GROUP_PATH: &str = "/system.slice/pigloros-attempt-test.service";
 const ROOT_DIRECTORY: &str = "/run/pigloros/attempt-381/root";
 const ROOT_IMAGE_POLICY: &str = "root=verity+signed";
-const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 52] = [
+const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 51] = [
     ("Type", "s"),
     ("RootDirectory", "s"),
     ("BindReadOnlyPaths", "a(ssbt)"),
@@ -70,8 +70,6 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 52] = [
     ("StandardInput", "s"),
     ("StandardOutput", "s"),
     ("StandardError", "s"),
-    ("RemainAfterExit", "b"),
-    ("SuccessExitStatus", "(aiai)"),
     ("MemoryMax", "t"),
     ("MemorySwapMax", "t"),
     ("TasksMax", "t"),
@@ -83,6 +81,7 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 52] = [
     ("ExtraFileDescriptors", "a(hs)"),
     ("TemporaryFileSystem", "a(ss)"),
     ("ExecStart", "a(sasb)"),
+    ("ExecStopPost", "a(sasb)"),
     ("StandardInputFileDescriptor", "h"),
     ("StandardOutputFileDescriptor", "h"),
     ("StandardErrorFileDescriptor", "h"),
@@ -460,6 +459,7 @@ struct RecordingService {
     service_limits: [u64; 7],
     temporary_file_system: Vec<(String, String)>,
     exec_start: ExecCommands,
+    exec_stop_post: ExecCommands,
     main_pid: u32,
     invocation_id: Vec<u8>,
     failing_identity: Vec<&'static str>,
@@ -496,6 +496,7 @@ impl RecordingService {
                 "size=1000,nosuid,nodev,noexec".to_owned(),
             )],
             exec_start: expected_exec_start().unwrap_or_default(),
+            exec_stop_post: expected_exec_stop_post().unwrap_or_default(),
             main_pid: 4242,
             invocation_id: vec![0x11; 16],
             failing_identity: Vec::new(),
@@ -727,16 +728,6 @@ impl RecordingService {
         self.fixed(true)
     }
 
-    #[zbus(property, name = "RemainAfterExit")]
-    fn remain_after_exit(&self) -> bool {
-        self.fixed(true)
-    }
-
-    #[zbus(property, name = "SuccessExitStatus")]
-    fn success_exit_status(&self) -> (Vec<i32>, Vec<i32>) {
-        self.fixed(((1..=199).collect(), (1..=64).collect()))
-    }
-
     #[zbus(property, name = "StandardInput")]
     fn standard_input(&self) -> &'static str {
         self.fixed(self.standard_streams[0])
@@ -828,23 +819,13 @@ impl RecordingService {
     #[zbus(property, name = "ExecStart")]
     fn exec_start(&self) -> Vec<ExecStartRecord> {
         self.record_read();
-        self.exec_start
-            .iter()
-            .map(|(path, arguments, ignore)| {
-                (
-                    path.clone(),
-                    arguments.clone(),
-                    *ignore,
-                    1,
-                    2,
-                    3,
-                    4,
-                    5,
-                    6,
-                    7,
-                )
-            })
-            .collect()
+        exec_records(&self.exec_start)
+    }
+
+    #[zbus(property, name = "ExecStopPost")]
+    fn exec_stop_post(&self) -> Vec<ExecStartRecord> {
+        self.record_read();
+        exec_records(&self.exec_stop_post)
     }
 
     #[zbus(property, name = "MainPID")]
@@ -928,17 +909,17 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
     assert_eq!(verified.unit_name(), &name);
     assert_eq!(verified.job().as_str(), JOB_PATH);
     assert_eq!(verified.unit_path(), UNIT_PATH);
-    assert_eq!(verified.requested_readback().len(), 52);
+    assert_eq!(verified.requested_readback().len(), 51);
     assert_eq!(verified.requested_readback()[0].name(), "Type");
     assert_eq!(
-        verified.requested_readback()[46].name(),
+        verified.requested_readback()[44].name(),
         "ExtraFileDescriptors"
     );
     // The descriptor names are read back under the descriptors' own names.
     for (index, name) in [
-        (49, "StandardInputFileDescriptor"),
-        (50, "StandardOutputFileDescriptor"),
-        (51, "StandardErrorFileDescriptor"),
+        (48, "StandardInputFileDescriptor"),
+        (49, "StandardOutputFileDescriptor"),
+        (50, "StandardErrorFileDescriptor"),
     ] {
         assert_eq!(verified.requested_readback()[index].name(), name);
         assert_eq!(
@@ -2018,17 +1999,48 @@ async fn transport(
     Ok((transport, server))
 }
 
-/// The `ExecStart=` command the fixture request asks for.
-fn expected_exec_start() -> Result<ExecCommands, Box<dyn Error>> {
+/// The manager's `a(sasbttttuii)` record of each command, with fixed timestamps and status.
+fn exec_records(commands: &ExecCommands) -> Vec<ExecStartRecord> {
+    commands
+        .iter()
+        .map(|(path, arguments, ignore)| {
+            (
+                path.clone(),
+                arguments.clone(),
+                *ignore,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+            )
+        })
+        .collect()
+}
+
+/// The command lists the fixture request asks for: `ExecStart=`, then `ExecStopPost=`.
+fn expected_commands() -> Result<Vec<ExecCommands>, Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
     Ok(request
         .requested_properties()
         .iter()
-        .find_map(|property| match property.value() {
+        .filter_map(|property| match property.value() {
             SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
             _other => None,
         })
-        .unwrap_or_default())
+        .collect())
+}
+
+/// The `ExecStart=` command the fixture request asks for.
+fn expected_exec_start() -> Result<ExecCommands, Box<dyn Error>> {
+    Ok(expected_commands()?.into_iter().next().unwrap_or_default())
+}
+
+/// The `ExecStopPost=` command the fixture request asks for.
+fn expected_exec_stop_post() -> Result<ExecCommands, Box<dyn Error>> {
+    Ok(expected_commands()?.into_iter().nth(1).unwrap_or_default())
 }
 
 fn expected_system_call_filter() -> Result<Vec<String>, Box<dyn Error>> {
