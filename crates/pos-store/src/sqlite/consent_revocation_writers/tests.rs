@@ -1,25 +1,31 @@
 #![cfg(any(test, feature = "test-support"))]
 //! ADR-137 I2, I3, I4, I6 and I9 over an in-memory and a file store.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pos_core::{
     AppendDedupScope, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1, ConsentRevokedV1,
     EntityId, ErasureContainmentGateV1, EventDraft, EventStore, Kind, Seq, TimelineId,
     EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
+use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
 use super::{
     run_transaction, with_begin_retry, Attempt, ConsentRevocationAppendRequestV1, Refusal,
     BACKOFF_MILLIS,
 };
+use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::sqlite::consent_revocation_checks::revocation_binding;
 use crate::sqlite::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationAbortV1, ConsentRevocationAppendV1,
     ConsentRevocationIntentV1, ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1,
     ConsentRevocationReceiptV1, ConsentRevocationRequestV1 as Request,
 };
+use crate::sqlite::gateway_consent_lease::acquire_gateway_consent_lease;
 use crate::sqlite::gateway_consent_lease::ConsentLeaseGenerationV1;
 use crate::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1};
 
@@ -79,7 +85,50 @@ fn revocation_draft(request: &Request, fence: u64) -> Result<EventDraft, Failure
     ))
 }
 
+/// A private store directory whose lease entry lets the real L5 acquisition run.
+struct LeaseFixture {
+    directory: tempfile::TempDir,
+    identity: SubjectStoreFileIdV1,
+}
+
+impl LeaseFixture {
+    const MAIN: &'static str = "main.db";
+    /// A `SQLite` 3 header in WAL mode, which the installation step requires.
+    const MAIN_BYTES: [u8; 20] = *b"SQLite format 3\0\x10\x00\x02\x02";
+
+    fn new() -> Result<Self, Failure> {
+        let directory = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = directory.path().join(Self::MAIN);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(&Self::MAIN_BYTES)?;
+        install_owner_store_namespace_v1(directory.path(), Self::MAIN)?;
+        let metadata = fs::metadata(&path)?;
+        Ok(Self {
+            directory,
+            identity: SubjectStoreFileIdV1::Linux {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+        })
+    }
+
+    /// Acquire and release the lease through the real L5 transaction; the generation it committed.
+    fn acquire(&self, store: &SqliteStore) -> Result<ConsentLeaseGenerationV1, Failure> {
+        Ok(
+            acquire_gateway_consent_lease(store, self.directory.path(), Self::MAIN, self.identity)?
+                .generation(),
+        )
+    }
+}
+
 struct World {
+    lease: LeaseFixture,
     store: SqliteStore,
     permit: ConsentAppendPermit,
     subject: EntityId,
@@ -98,19 +147,17 @@ impl World {
         let permit = ConsentAuthority::new().append_permit();
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         store.bind_consent_authority(permit)?;
-        store.conn.execute(
-            "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
-             VALUES (1, 1, 1)",
-            [],
-        )?;
+        let lease = LeaseFixture::new()?;
+        let g1 = lease.acquire(&store)?;
         let timeline = store.create_timeline("journal")?.id();
         Ok(Self {
+            lease,
             store,
             permit,
             subject: EntityId::new(),
             grantee: EntityId::new(),
             timeline,
-            g1: generation(1)?,
+            g1,
             g2: generation(2)?,
         })
     }
@@ -545,6 +592,7 @@ fn a_wrong_binding_digest_is_a_moved_coordinate() -> TestResult {
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
+    // Raw SQL: the digest is derived from the row, so no valid sequence stores a wrong one.
     world.store.conn.execute(
         "UPDATE consent_revocation_journal SET binding_digest = zeroblob(32)",
         [],
@@ -590,10 +638,8 @@ fn a_row_of_another_generation_or_a_stale_lease_is_fenced() -> TestResult {
     let (operation_id, fence) = world.intent(&request)?;
     let append = world.append_request(&request, operation_id, fence)?;
     assert_eq!(world.append_as(&append, world.g2), Err(LEASED));
-    world
-        .store
-        .conn
-        .execute("UPDATE gateway_consent_lease SET generation = 2", [])?;
+    // A real second acquisition moves the lease to generation 2; the row stays at 1.
+    assert_eq!(world.lease.acquire(&world.store)?, world.g2);
     assert_eq!(world.append_as(&append, world.g2), Err(LEASED));
     assert_eq!(world.append_as(&append, world.g1), Err(LEASED));
     assert_eq!(world.revoked_events()?, 0);
@@ -680,6 +726,7 @@ fn a_terminal_row_that_contradicts_its_state_is_corrupt() -> TestResult {
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
+    // Raw SQL: the writers only commit a row together with its Event id.
     world.store.conn.execute_batch(
         "PRAGMA ignore_check_constraints = ON;
          UPDATE consent_revocation_journal SET state = 2;
@@ -697,6 +744,7 @@ fn corrupt_column(column: &str) -> Result<Outcome, Box<dyn std::error::Error>> {
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
+    // Raw SQL: the writers only store ULIDs in these columns.
     world.store.conn.execute_batch(&format!(
         "PRAGMA ignore_check_constraints = ON;
          UPDATE consent_revocation_journal SET {column} = 'not-a-ulid';
@@ -790,6 +838,7 @@ fn a_fork_point_beyond_its_parent_is_corrupt() -> TestResult {
         .store
         .fork(world.timeline, Seq::from_u64(1), "child")?
         .id();
+    // Raw SQL: `fork` refuses a fork point beyond the parent head.
     world.store.conn.execute(
         "UPDATE timelines SET fork_seq = 5 WHERE id = ?1",
         [child.to_string()],
@@ -805,6 +854,7 @@ fn an_undecodable_stored_grant_or_revocation_is_corrupt() -> TestResult {
     let first = world.grant()?;
     let request = world.request(first);
     let (operation_id, fence) = world.intent(&request)?;
+    // Raw SQL: the append path only stores canonical grants.
     world
         .store
         .conn
@@ -823,6 +873,7 @@ fn an_undecodable_stored_revocation_is_corrupt() -> TestResult {
     let first = world.grant()?;
     let request = world.request(first);
     assert!(World::committed(&world.revoke(&request)?));
+    // Raw SQL: the append path only stores canonical revocations.
     world.store.conn.execute(
         "UPDATE events SET payload = x'00' WHERE event_type = 'consent.revoked.v1'",
         [],
@@ -837,11 +888,9 @@ fn restamped(world: &World) -> Result<Option<Operation>, Refusal> {
         .restamp_pending_consent_revocation(world.g2, &mut no_sleep)
 }
 
+/// A real second lease acquisition, as a restarted Gateway performs it.
 fn bump_lease(world: &World) -> Result<(), Failure> {
-    world
-        .store
-        .conn
-        .execute("UPDATE gateway_consent_lease SET generation = 2", [])?;
+    assert_eq!(world.lease.acquire(&world.store)?, world.g2);
     Ok(())
 }
 
@@ -891,6 +940,7 @@ fn a_row_from_a_later_generation_is_corrupt() -> TestResult {
     let grant_seq = world.grant()?;
     world.intent(&world.request(grant_seq))?;
     bump_lease(&world)?;
+    // Raw SQL: a row never outruns the stored lease generation.
     world
         .store
         .conn
@@ -903,6 +953,7 @@ fn a_row_from_a_later_generation_is_corrupt() -> TestResult {
 fn a_journal_of_three_rows_is_corrupt() -> TestResult {
     let world = World::new()?;
     bump_lease(&world)?;
+    // Raw SQL: compaction keeps the journal at two rows, so no valid sequence stores three.
     for journal_seq in 1..=3 {
         world.store.conn.execute(
             "INSERT INTO consent_revocation_journal
@@ -913,5 +964,63 @@ fn a_journal_of_three_rows_is_corrupt() -> TestResult {
         )?;
     }
     assert_eq!(restamped(&world), Err(Refusal::Corrupt));
+    Ok(())
+}
+
+#[test]
+fn two_revocations_of_one_subject_still_resolve_the_matching_session() -> TestResult {
+    let mut world = World::new()?;
+    let first = world.grant()?;
+    let other_grantee = EntityId::new();
+    let second = world.grant_to(world.timeline, other_grantee)?;
+    let matching = world.request(first);
+    let other = Request {
+        grantee_id: other_grantee,
+        ..world.request(second)
+    };
+    assert!(World::committed(&world.revoke(&matching)?));
+    assert!(World::committed(&world.revoke(&other)?));
+    assert_eq!(world.revoke(&matching)?, RESOLVED);
+    assert_eq!(world.revoke(&other)?, RESOLVED);
+    assert_eq!(world.revoked_events()?, 2);
+    Ok(())
+}
+
+fn busy_timeout_millis(world: &World) -> Result<i64, Failure> {
+    world.count("PRAGMA busy_timeout")
+}
+
+#[test]
+fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("journal.sqlite3");
+    let path = path.to_str().ok_or("non-UTF-8 path")?;
+    let mut world = World::from_store(SqliteStore::open(path)?)?;
+    world.grant()?;
+    assert_eq!(busy_timeout_millis(&world)?, 4_000);
+    let request = world.request(1);
+    let other = rusqlite::Connection::open(path)?;
+    other.execute_batch("BEGIN IMMEDIATE")?;
+
+    let started = Instant::now();
+    let mut slept = Vec::new();
+    let exhausted = world.store.begin_consent_revocation_intent(
+        &request,
+        world.g1,
+        ConsentRevocationPublishedStateV1::Active,
+        &mut |delay| slept.push(delay),
+    );
+    // Eight waits of the 4 s store timeout would take 32 s; the schedule alone takes no time here.
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(exhausted, Err(Refusal::RetryBoundExhausted));
+    assert_eq!(slept, millis(&BACKOFF_MILLIS));
+    assert_eq!(busy_timeout_millis(&world)?, 4_000);
+
+    other.execute_batch("ROLLBACK")?;
+    assert!(matches!(
+        world.state_intent(&request, ConsentRevocationPublishedStateV1::Active),
+        Ok(ConsentRevocationIntentV1::Recorded { .. })
+    ));
+    assert_eq!(busy_timeout_millis(&world)?, 4_000);
     Ok(())
 }

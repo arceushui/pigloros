@@ -38,7 +38,9 @@ use super::consent_revocation_types::{
 use super::gateway_consent_lease::{
     require_current_consent_lease_generation, ConsentLeaseGenerationV1,
 };
-use super::{parse_entity_id, parse_event_id, parse_timeline_id, ForkChain, SqliteStore};
+use super::{
+    parse_entity_id, parse_event_id, parse_timeline_id, ForkChain, SqliteStore, SQLITE_BUSY_TIMEOUT,
+};
 
 /// `state` of a row whose Event is not yet decided.
 const STATE_PENDING: i64 = 1;
@@ -176,13 +178,44 @@ fn begin_failure(error: &rusqlite::Error) -> Attempt {
     }
 }
 
+/// Holds the connection busy timeout at zero and restores the previous value on drop.
+///
+/// ADR-137 I4 lets the schedule alone govern retries, so a contended
+/// `BEGIN IMMEDIATE` must return `SQLITE_BUSY` at once instead of waiting out
+/// the store's busy timeout.
+struct ZeroBusyTimeout<'a> {
+    conn: &'a Connection,
+    previous: Duration,
+}
+
+impl<'a> ZeroBusyTimeout<'a> {
+    /// Read the current busy timeout, falling back to the store default, and set zero.
+    fn enter(conn: &'a Connection) -> Self {
+        let previous = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0))
+            .map_or(SQLITE_BUSY_TIMEOUT, |millis| {
+                Duration::from_millis(millis.unsigned_abs())
+            });
+        conn.busy_timeout(Duration::ZERO).ok();
+        Self { conn, previous }
+    }
+}
+
+impl Drop for ZeroBusyTimeout<'_> {
+    fn drop(&mut self) {
+        self.conn.busy_timeout(self.previous).ok();
+    }
+}
+
 /// Run `body` in one `BEGIN IMMEDIATE` transaction, committing on `Ok` and rolling back on `Err`.
 ///
-/// A `COMMIT` or `ROLLBACK` that fails leaves the outcome unproved.
+/// The connection busy timeout is zero for the attempt. A `COMMIT` or
+/// `ROLLBACK` that fails leaves the outcome unproved.
 fn run_transaction<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, Refusal>,
 ) -> Result<T, Attempt> {
+    let _immediate = ZeroBusyTimeout::enter(conn);
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|error| begin_failure(&error))
         .and_then(|()| match body(conn) {
