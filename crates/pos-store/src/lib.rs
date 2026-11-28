@@ -110,10 +110,18 @@ pub mod fork_replay;
 pub mod memory;
 #[cfg(any(test, feature = "test-support"))]
 pub mod owner_store_admission;
+#[cfg(all(
+    feature = "sqlite",
+    target_os = "linux",
+    any(test, feature = "test-support")
+))]
+pub mod owner_store_binding;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_store_installation;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_store_interlock;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod owner_store_mode_lock;
 #[cfg(target_os = "linux")]
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]
@@ -121,6 +129,8 @@ pub mod protected_sqlite_namespace;
 pub mod stitch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod subject_data_consumer;
+#[cfg(any(test, feature = "test-support"))]
+pub mod subject_nonce_reservation;
 mod timeline_range;
 pub mod trusted_clock;
 

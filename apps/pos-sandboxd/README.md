@@ -201,9 +201,14 @@ network are ports, so the composition is exercised without systemd.
   namespace, veth pair and nftables firewall for exactly the admitted
   endpoints, in the lowest free slot of the installation's reserved range, and
   reads it all back before it returns; its connector opens each connection
-  from a thread inside the namespace, and dropping it removes the namespace
-  and frees the slot. `FailClosedLocalNetwork` establishes none and refuses
-  every connection.
+  from a thread inside the namespace, and removing it removes the namespace
+  and frees the slot. The provider runtime serves every Local attempt through
+  it, with the admission its issued grant carries. The egress probe of
+  restart reconciliation holds its own port instance over the same range: it
+  runs at step 7, before admission opens, and a probe that faults there closes
+  the runtime, which restarts, so the two instances never hold attempts at the
+  same time. `FailClosedLocalNetwork` (test builds only) establishes none and
+  refuses every connection.
 - Replay: every captured exchange is resolved from the durable capture store
   before launch; a missing or mismatched capture is unavailable and nothing
   starts.
@@ -400,6 +405,20 @@ descriptor and reads its links and main table; any other link, any route off
 `lo` (a blackhole, prohibit or unreachable route counts), or a failed read is
 KOE1 status 2. At the release recheck a transport failure is barrier failure 6
 and a changed namespace is 7.
+
+A Local attempt's KOE1 also carries `network-readback` (ADR-069 R14 section
+3.2): the attempt namespace's nsfs identity (read from the descriptor the
+proxy holds, and checked again through its pin), both namespace ids, the veth
+pair with its addresses and routes, the firewall generation and chains
+(`NFT_MSG_GETGEN` brackets the read, at most three reads), and the attempt's own
+slice of the host table `inet piglor_sandbox` (read under the host change
+lock). The read must verify exactly against what the attempt was installed
+with. A transport failure (a socket error other than a missing object, a
+receive timeout, a failed `setns`, three torn reads, the release deadline) and
+a change (a missing or re-pinned namespace, a mismatch, anything else) are both
+KOE1 status 2 at the first observation; at the release recheck the first is
+barrier failure 6 and the second is 7. A Local attempt is never released
+without its network (`BarrierError::LocalNetworkMissing`).
 
 Host egress (owner decisions of 2026-11-09 and 2026-11-10) is IPv4 only:
 an IPv6 endpoint is admitted only when it is an address of the host itself,

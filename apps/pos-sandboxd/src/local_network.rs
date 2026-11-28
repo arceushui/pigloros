@@ -12,25 +12,29 @@
 //!
 //! The namespace, veth and nftables state behind a real Local network come
 //! from `NamespacedLocalNetwork` (#911), which reaches exactly the admitted
-//! endpoints. [`FailClosedLocalNetwork`] establishes no namespace and refuses
-//! every outbound connection, for a provider that runs no Local network: a
-//! Local attempt that plans an exchange then ends as unavailable rather than
-//! reaching the host network.
+//! endpoints; the provider runtime serves every Local attempt through it.
+//! `FailClosedLocalNetwork` (test builds only) establishes no namespace and
+//! refuses every outbound connection: the port of the tests of the execute
+//! composition that need no network.
 
 use std::error::Error;
 use std::future::{poll_fn, Future};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+#[cfg(test)]
+use std::net::TcpStream;
+use std::net::{Shutdown, SocketAddr};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use pos_reference::sandbox_provider_protocol::{
-    serve_proxy, AdmissionGrant, LocalNetworkAdmission, LocalNetworkSession, LocalProxyBinding,
-    NetworkCaptureStore, NetworkEndpointConnector,
+    serve_proxy, AdmissionGrant, LocalNetworkAdmission, LocalNetworkReadback, LocalNetworkSession,
+    LocalProxyBinding, NetworkCaptureStore, NetworkEndpointConnector,
 };
 use zbus::OwnedFd;
 
@@ -154,10 +158,12 @@ pub trait RemoveNetwork {
 /// The error of [`FailClosedLocalNetwork`], which never fails; it names a
 /// class and no removal, so the port needs no blanket answer for a foreign
 /// error type.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("the fail-closed Local network cannot fail")]
 pub struct FailClosedSetup;
 
+#[cfg(test)]
 impl SetupError for FailClosedSetup {
     fn setup_class(&self) -> SetupClass {
         SetupClass::Creation
@@ -166,6 +172,46 @@ impl SetupError for FailClosedSetup {
     fn removal(&self) -> Option<NetworkRemovalFailure> {
         None
     }
+}
+
+/// Why a Local network readback gave no record (ADR-069 R14 §3.2).
+///
+/// At the first observation either class is KOE1 status 2; at the release
+/// recheck a transport failure is barrier failure 6 and a change is 7.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ReadbackError {
+    /// The kernel could not be asked, or did not answer in time: a socket
+    /// failure, a receive timeout, a failed `setns`, three torn reads or the
+    /// release deadline.
+    #[error("the Local network could not be read back")]
+    Transport,
+    /// The kernel answered, and the state is not the attempt's: a missing or
+    /// re-pinned namespace, an undecodable object, a mismatch.
+    #[error("the Local network reads back as other state")]
+    Changed,
+}
+
+/// The readback of one attempt's established Local network, which the KOE1
+/// `network-readback` field records (ADR-069 R14 §3.1 and §3.2).
+pub trait NetworkReadback {
+    /// Read the namespace, veth pair, addresses, routes and firewall of the
+    /// attempt back and canonicalize them, exactly as the verifier of the
+    /// record expects them.
+    ///
+    /// `deadline` is the attempt's release deadline. Only the host-table
+    /// read checks it, before each of its reads, and fails as
+    /// [`ReadbackError::Transport`] once it has passed. The other steps wait
+    /// at most `RECEIVE_TIMEOUT` (10 s) per netlink datagram, and the host
+    /// read takes the change lock before it checks the deadline, so the
+    /// barrier's own remaining-time check bounds the whole readback.
+    ///
+    /// This port, its `deadline` and its `Sync` bound deviate from ADR-069
+    /// R14 §7, which puts `fn readback(&self)` on the connector (Redmine
+    /// #1488).
+    ///
+    /// # Errors
+    /// Fails as the [`ReadbackError`] class of whatever went wrong.
+    fn readback(&self, deadline: Instant) -> Result<LocalNetworkReadback, ReadbackError>;
 }
 
 /// The Local network port: it establishes one attempt's namespace.
@@ -185,8 +231,14 @@ impl SetupError for FailClosedSetup {
 /// (a cancelled execution), and must not rely on the caller to do it; that
 /// removal is only recorded by the port's own quarantine.
 pub trait LocalNetworkPort {
-    /// The connector that operates inside the established namespace.
-    type Connector: NetworkEndpointConnector + RemoveNetwork + Send + 'static;
+    /// The connector that operates inside the established namespace, reads it
+    /// back for the attempt's KOE1 and removes it.
+    type Connector: NetworkEndpointConnector
+        + NetworkReadback
+        + RemoveNetwork
+        + Send
+        + Sync
+        + 'static;
     /// Why a namespace could not be established or read back.
     type Error: SetupError + Send + Sync + 'static;
 
@@ -204,13 +256,16 @@ pub trait LocalNetworkPort {
     ) -> Result<EstablishedNetwork<Self::Connector>, Self::Error>;
 }
 
-/// The Local network adapter until a real namespace exists.
+/// A Local network port that owns no namespace, for tests of the execute
+/// composition that need none. It exists in test builds only.
 ///
-/// It owns no namespace and its connector refuses every connection, so a
-/// Local attempt can never reach the host network through it.
+/// Its connector refuses every connection and reads back as other state, so a
+/// Local attempt can never reach the host network, or be released, through it.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FailClosedLocalNetwork;
 
+#[cfg(test)]
 impl LocalNetworkPort for FailClosedLocalNetwork {
     type Connector = RefusingConnector;
     type Error = FailClosedSetup;
@@ -225,15 +280,28 @@ impl LocalNetworkPort for FailClosedLocalNetwork {
 }
 
 /// A connector that fails every connection.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub struct RefusingConnector;
 
+#[cfg(test)]
+impl NetworkReadback for RefusingConnector {
+    /// It has no namespace to read back, so a Local attempt over it reads
+    /// back as other state: its KOE1 has status 2 and it is never released
+    /// (ADR-069 R14 §7).
+    fn readback(&self, _deadline: Instant) -> Result<LocalNetworkReadback, ReadbackError> {
+        Err(ReadbackError::Changed)
+    }
+}
+
+#[cfg(test)]
 impl RemoveNetwork for RefusingConnector {
     fn remove(&mut self) -> Result<(), NetworkRemovalFailure> {
         Ok(())
     }
 }
 
+#[cfg(test)]
 impl NetworkEndpointConnector for RefusingConnector {
     fn connect(&mut self, _endpoint: SocketAddr, _timeout: Duration) -> io::Result<TcpStream> {
         Err(io::ErrorKind::PermissionDenied.into())
