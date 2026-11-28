@@ -93,7 +93,6 @@ fn export_of(owner: Option<EntityId>) -> TestResult<TimelineExport> {
     })
 }
 
-/// Import the export of a Timeline `owner` owns, keeping its identity and
 fn import_owned_by(store: &mut dyn SeedStore, owner: Option<EntityId>) -> TestResult<TimelineId> {
     let timeline = import_timeline_with_id(&mut *store, export_of(owner)?)?;
     assert_eq!(timeline.meta.owner, owner);

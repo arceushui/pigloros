@@ -1546,7 +1546,6 @@ fn an_unreadable_activation_is_missing_evidence_once_a_unit_exists() {
     assert!(classification
         .candidates()
         .contains(TerminalCode::CleanupFailed));
-    // A failed start job may leave the activation unset: no `D`, still the
     let failed_start = TerminationFacts {
         progress: AttemptProgressCode::StartedNotReleased,
         start_job: Some(StartJobResult::Failed),

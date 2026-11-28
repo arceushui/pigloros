@@ -3861,7 +3861,6 @@ fn ard1_cells(
         .filter(|row| row.registration().fields().data_class == class)
     {
         let digest = ErasureReferenceV1::from_digest(*row.artifact_digest().as_bytes());
-        // No MRM1 closure record is a report class, so each is an
         cells.push((
             local_target(row.artifact_class(), digest, reference(0))?,
             ErasureInventoryCategoryV1::Artifact,
@@ -4916,7 +4915,6 @@ fn an_attempt_must_be_the_one_its_request_derives() -> TestResult {
             .map_err(fail)?;
     }
     drop(host);
-    // Attempt 0 continues the frozen request, so it is admitted after the
     assert_eq!(
         attempted
             .store
