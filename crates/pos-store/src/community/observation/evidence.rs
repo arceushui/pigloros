@@ -169,3 +169,20 @@ impl CommunityObservationSourcesV1 {
         coverage
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use pos_core::community_lifecycle::CommunityLifecycleErrorV1 as Error;
+
+    use super::super::scope_digest;
+    use super::{scope_set_digest, EMPTY_SCOPE_ROWS};
+
+    /// The constant canonical rows of the empty scope are what the CSM1
+    /// encoder gives for no members.
+    #[test]
+    fn the_empty_scope_rows_are_the_encoders_for_no_members() -> Result<(), Error> {
+        assert_eq!(scope_set_digest(&EMPTY_SCOPE_ROWS), scope_digest(&[])?);
+        Ok(())
+    }
+}

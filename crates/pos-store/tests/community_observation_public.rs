@@ -1354,7 +1354,11 @@ fn finish_refuses_evidence_of_other_registrations() -> TestResult {
 }
 
 /// The CSB1 and the CPV1 refuse a zero store incarnation and a zero budget
-/// identity.
+/// identity. Each input differs from the honest one in one field: the zero
+/// incarnation is refused by the CSB1, which is built first, and the zero
+/// budget identity passes the CSB1 (it carries no budget) and is refused by
+/// the CPV1. Both are `InvalidBinding`, so the refusing record is told by
+/// construction, not by the error.
 #[test]
 fn evidence_records_refuse_zero_identities() -> TestResult {
     let history = history(3, EVENT_TYPE, None)?;
