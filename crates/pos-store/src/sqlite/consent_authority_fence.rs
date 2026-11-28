@@ -1,0 +1,109 @@
+#![cfg(any(test, feature = "test-support"))]
+//! ADR-137 L6, L8, L9: the leased consent authority at the store boundary.
+//!
+//! [`read_in_consent_snapshot`] runs a read, such as a token issuance, inside
+//! one deferred read transaction whose first read is the L6 store fence
+//! ([`require_current_consent_lease_generation`]), so the generation is read in
+//! the same snapshot as the data it guards. A fence refusal quarantines the
+//! authority. A snapshot that cannot start returns `Busy` and leaves the
+//! authority serving. A quarantined authority never reaches the store.
+//!
+//! [`SqliteStore::bind_leased_consent_authority`] is the profile-composition
+//! binding: it accepts only a permit whose origin is `Leased`.
+//!
+//! Everything here stays test-support gated until owner activation (#1438).
+
+use pos_core::{
+    ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
+    CoreError,
+};
+use rusqlite::Connection;
+
+use super::gateway_consent_lease::require_current_consent_lease_generation;
+use super::SqliteStore;
+
+/// Why a read inside the consent snapshot did not produce its value.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ConsentSnapshotErrorV1<E> {
+    /// The authority refused before the read ran.
+    Authority(ConsentAuthorityErrorV1),
+    /// The read ran inside the fenced snapshot and failed.
+    Read(E),
+}
+
+/// Run `read` in a fenced read snapshot of `store` (ADR-137 L6, L9).
+///
+/// A `Leased` authority first re-reads `gateway_consent_lease.generation` and
+/// requires it to equal its own; an `Unshared` authority has no generation and
+/// is not fenced. The snapshot is always closed again and never commits.
+///
+/// # Errors
+/// Returns [`ConsentAuthorityErrorV1::Quarantined`] for a quarantined
+/// authority, [`ConsentAuthorityErrorV1::Busy`] when the snapshot cannot start
+/// (the authority stays serving), and [`ConsentAuthorityErrorV1::LeaseFenced`]
+/// when the generation differs, the row is missing or corrupt, or its read
+/// fails; the authority is then quarantined. A failing `read` is returned as
+/// [`ConsentSnapshotErrorV1::Read`].
+pub fn read_in_consent_snapshot<T, E>(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+    read: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, ConsentSnapshotErrorV1<E>> {
+    authority
+        .require_serving()
+        .and_then(|()| {
+            store
+                .conn
+                .execute_batch("BEGIN")
+                .map_err(|_| ConsentAuthorityErrorV1::Busy)
+        })
+        .map_err(ConsentSnapshotErrorV1::Authority)
+        .and_then(|()| {
+            let outcome = fence(&store.conn, authority)
+                .map_err(ConsentSnapshotErrorV1::Authority)
+                .and_then(|()| read(&store.conn).map_err(ConsentSnapshotErrorV1::Read));
+            store.conn.execute_batch("ROLLBACK").ok();
+            outcome
+        })
+}
+
+/// Require the store generation of a leased authority, quarantining on refusal.
+fn fence(conn: &Connection, authority: &ConsentAuthority) -> Result<(), ConsentAuthorityErrorV1> {
+    authority
+        .origin()
+        .generation()
+        .map_or(Ok(()), |generation| {
+            require_current_consent_lease_generation(conn, generation).map_err(|_| {
+                authority.quarantine();
+                ConsentAuthorityErrorV1::LeaseFenced
+            })
+        })
+}
+
+impl SqliteStore {
+    /// Bind the Gateway consent permit of a profile composition (ADR-137 L8).
+    ///
+    /// Only a permit whose origin is `Leased` is bound; an `Unshared` permit is
+    /// refused with no effect. The binding rules of the plain trait method
+    /// otherwise apply: the same permit again is accepted and a different one
+    /// is refused.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] for an unshared permit, a different
+    /// permit, or when an owner permit is already bound.
+    pub fn bind_leased_consent_authority(
+        &mut self,
+        permit: ConsentAppendPermit,
+    ) -> Result<(), CoreError> {
+        match permit.origin() {
+            ConsentAuthorityOriginV1::Unshared => Err(CoreError::Storage(
+                "profile composition binds only a leased consent permit".to_owned(),
+            )),
+            ConsentAuthorityOriginV1::Leased(_) => self.consent_permits.bind_gateway(permit),
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

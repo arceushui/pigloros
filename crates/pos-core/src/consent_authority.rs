@@ -1,0 +1,245 @@
+//! The consent authority's origin, state and lease generation (ADR-137 L8, L9).
+//!
+//! A [`ConsentAuthority`] is created with an explicit
+//! [`ConsentAuthorityOriginV1`]. In profile composition the origin is
+//! `Leased` and carries the [`ConsentLeaseGenerationV1`] that the Gateway
+//! consent lease committed; a store then binds only a leased permit. The
+//! authority has the terminal state [`ConsentAuthorityStateV1::Quarantined`],
+//! which nothing resets, and a quarantined authority mints no append permit.
+
+use std::fmt;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::consent::{ConsentAppendPermit, ConsentAuthority};
+
+/// A non-zero lease generation, the `G` of ADR-137 L5.
+///
+/// Production obtains it only from a held Gateway consent lease; the lease
+/// constructor lives in a test-support-gated `pos-store` module until
+/// activation (ADR-137 G2).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ConsentLeaseGenerationV1(NonZeroU64);
+
+impl ConsentLeaseGenerationV1 {
+    /// The generation `value`, or `None` for zero.
+    #[must_use]
+    pub const fn new(value: u64) -> Option<Self> {
+        match NonZeroU64::new(value) {
+            Some(generation) => Some(Self(generation)),
+            None => None,
+        }
+    }
+
+    /// The generation `value`, which is never zero.
+    #[must_use]
+    pub const fn from_non_zero(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    /// The generation as an integer, always at least one.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Where a [`ConsentAuthority`] got its authority (ADR-137 L8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentAuthorityOriginV1 {
+    /// No profile: today's single-process V1 Gateway.
+    Unshared,
+    /// Profile composition: the generation of the held Gateway consent lease.
+    Leased(ConsentLeaseGenerationV1),
+}
+
+impl ConsentAuthorityOriginV1 {
+    /// The lease generation, or `None` for an unshared origin.
+    #[must_use]
+    pub const fn generation(self) -> Option<ConsentLeaseGenerationV1> {
+        match self {
+            Self::Unshared => None,
+            Self::Leased(generation) => Some(generation),
+        }
+    }
+}
+
+/// The terminal state of a [`ConsentAuthority`] (ADR-137 L8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentAuthorityStateV1 {
+    /// The authority serves routes, issuance and appends.
+    Serving,
+    /// The authority refuses everything. It has no reset.
+    Quarantined,
+}
+
+/// Why the consent authority refused (ADR-137 L6, L9).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentAuthorityErrorV1 {
+    /// The store's lease generation differs from the authority's, or its row
+    /// is missing or corrupt. The authority is now quarantined.
+    LeaseFenced,
+    /// The read snapshot could not start. The authority stays serving and the
+    /// caller may retry.
+    Busy,
+    /// The authority is quarantined.
+    Quarantined,
+}
+
+impl fmt::Display for ConsentAuthorityErrorV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::LeaseFenced => "consent authority lease fenced",
+            Self::Busy => "consent authority busy",
+            Self::Quarantined => "consent authority quarantined",
+        })
+    }
+}
+
+impl std::error::Error for ConsentAuthorityErrorV1 {}
+
+/// The shared one-way flag behind [`ConsentAuthorityStateV1::Quarantined`].
+///
+/// Clones of an authority share it, and nothing clears it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QuarantineLatch(Arc<AtomicBool>);
+
+impl ConsentAppendPermit {
+    /// The origin of the authority that minted this permit.
+    #[must_use]
+    pub const fn origin(&self) -> ConsentAuthorityOriginV1 {
+        self.origin
+    }
+}
+
+impl ConsentAuthority {
+    /// The origin this authority was created with.
+    #[must_use]
+    pub const fn origin(&self) -> ConsentAuthorityOriginV1 {
+        self.origin
+    }
+
+    /// The authority's state, shared by every clone.
+    #[must_use]
+    pub fn state(&self) -> ConsentAuthorityStateV1 {
+        if self.quarantine.0.load(Ordering::SeqCst) {
+            ConsentAuthorityStateV1::Quarantined
+        } else {
+            ConsentAuthorityStateV1::Serving
+        }
+    }
+
+    /// Move the authority, and every clone, to the terminal quarantined state.
+    pub fn quarantine(&self) {
+        self.quarantine.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Require that the authority is still serving.
+    ///
+    /// # Errors
+    /// Returns [`ConsentAuthorityErrorV1::Quarantined`] once quarantined.
+    pub fn require_serving(&self) -> Result<(), ConsentAuthorityErrorV1> {
+        match self.state() {
+            ConsentAuthorityStateV1::Serving => Ok(()),
+            ConsentAuthorityStateV1::Quarantined => Err(ConsentAuthorityErrorV1::Quarantined),
+        }
+    }
+
+    /// Issue the append permit while the authority is serving.
+    ///
+    /// # Errors
+    /// Returns [`ConsentAuthorityErrorV1::Quarantined`] once quarantined.
+    pub fn serving_append_permit(&self) -> Result<ConsentAppendPermit, ConsentAuthorityErrorV1> {
+        self.require_serving().map(|()| self.append_permit())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn leased(extra: u64) -> ConsentAuthorityOriginV1 {
+        ConsentAuthorityOriginV1::Leased(ConsentLeaseGenerationV1::from_non_zero(
+            NonZeroU64::MIN.saturating_add(extra),
+        ))
+    }
+
+    #[test]
+    fn a_generation_is_never_zero() {
+        assert_eq!(ConsentLeaseGenerationV1::new(0), None);
+        assert_eq!(
+            ConsentLeaseGenerationV1::new(7).map(ConsentLeaseGenerationV1::get),
+            Some(7)
+        );
+        assert_eq!(
+            ConsentLeaseGenerationV1::from_non_zero(NonZeroU64::MIN).get(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_origin_reports_its_generation() {
+        assert_eq!(ConsentAuthorityOriginV1::Unshared.generation(), None);
+        assert_eq!(leased(2).generation(), ConsentLeaseGenerationV1::new(3));
+    }
+
+    #[test]
+    fn the_default_authority_is_unshared_and_serving() {
+        let authority = ConsentAuthority::new();
+        assert_eq!(authority.origin(), ConsentAuthorityOriginV1::Unshared);
+        assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    }
+
+    #[test]
+    fn the_permit_carries_the_authority_origin() {
+        let origin = leased(3);
+        let authority = ConsentAuthority::with_origin(origin);
+        assert_eq!(authority.origin(), origin);
+        assert_eq!(authority.append_permit().origin(), origin);
+        assert_ne!(
+            authority.append_permit(),
+            ConsentAuthority::new().append_permit()
+        );
+    }
+
+    #[test]
+    fn quarantine_is_terminal_and_shared_by_clones() {
+        let authority = ConsentAuthority::new();
+        let clone = authority.clone();
+        assert!(authority.serving_append_permit().is_ok());
+        clone.quarantine();
+        assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+        assert_eq!(
+            authority.serving_append_permit(),
+            Err(ConsentAuthorityErrorV1::Quarantined)
+        );
+        authority.quarantine();
+        assert_eq!(clone.state(), ConsentAuthorityStateV1::Quarantined);
+    }
+
+    #[test]
+    fn a_separate_authority_is_not_quarantined_with_another() {
+        let first = ConsentAuthority::new();
+        let second = ConsentAuthority::new();
+        first.quarantine();
+        assert_eq!(second.state(), ConsentAuthorityStateV1::Serving);
+    }
+
+    #[test]
+    fn refusals_have_fixed_text() {
+        assert_eq!(
+            ConsentAuthorityErrorV1::LeaseFenced.to_string(),
+            "consent authority lease fenced"
+        );
+        assert_eq!(
+            ConsentAuthorityErrorV1::Busy.to_string(),
+            "consent authority busy"
+        );
+        assert_eq!(
+            ConsentAuthorityErrorV1::Quarantined.to_string(),
+            "consent authority quarantined"
+        );
+    }
+}
