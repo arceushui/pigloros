@@ -121,6 +121,32 @@ def _validate_expect(case_id: str, expect: Any) -> None:
         raise ConformanceError(f"case {case_id}: unknown expect kind {kind!r}")
 
 
+def _validate_case(case: Any, seen: set[str]) -> None:
+    _require(isinstance(case, dict), "a manifest case is not an object")
+    for key in ("id", "driver", "attempts", "arguments", "expect"):
+        _require(key in case, f"manifest case {case.get('id')!r} lacks {key}")
+    case_id = case["id"]
+    _require(
+        isinstance(case_id, str) and IDENTIFIER.match(case_id) is not None,
+        f"manifest case id {case_id!r} is not a plain identifier",
+    )
+    _require(case_id not in seen, f"manifest case id {case_id} is not unique")
+    seen.add(case_id)
+    driver = case["driver"]
+    _require(
+        driver == SINGLE_EXECUTE or driver in NOT_RUN_REASONS,
+        f"case {case_id}: unknown driver {driver!r}",
+    )
+    attempts = case["attempts"]
+    _require(type(attempts) is int and attempts >= 1, f"case {case_id}: attempts is not a count")
+    _require(
+        driver != SINGLE_EXECUTE or attempts == 1,
+        f"case {case_id}: a single-execute case is one attempt",
+    )
+    _require(isinstance(case["arguments"], list), f"case {case_id}: arguments not a list")
+    _validate_expect(case_id, case["expect"])
+
+
 def validate_manifest(manifest: Any) -> dict[str, Any]:
     _require(isinstance(manifest, dict), "the provider case manifest is not an object")
     _require(manifest.get("version") == 1, "unsupported provider case manifest")
@@ -128,31 +154,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     _require(isinstance(cases, list) and cases, "the provider case manifest has no cases")
     seen: set[str] = set()
     for case in cases:
-        _require(isinstance(case, dict), "a manifest case is not an object")
-        for key in ("id", "driver", "attempts", "arguments", "expect"):
-            _require(key in case, f"manifest case {case.get('id')!r} lacks {key}")
-        case_id = case["id"]
-        _require(
-            isinstance(case_id, str) and IDENTIFIER.match(case_id) is not None,
-            f"manifest case id {case_id!r} is not a plain identifier",
-        )
-        _require(case_id not in seen, f"manifest case id {case_id} is not unique")
-        seen.add(case_id)
-        driver = case["driver"]
-        _require(
-            driver == SINGLE_EXECUTE or driver in NOT_RUN_REASONS,
-            f"case {case_id}: unknown driver {driver!r}",
-        )
-        attempts = case["attempts"]
-        _require(
-            type(attempts) is int and attempts >= 1, f"case {case_id}: attempts is not a count"
-        )
-        _require(
-            driver != SINGLE_EXECUTE or attempts == 1,
-            f"case {case_id}: a single-execute case is one attempt",
-        )
-        _require(isinstance(case["arguments"], list), f"case {case_id}: arguments not a list")
-        _validate_expect(case_id, case["expect"])
+        _validate_case(case, seen)
     _require(
         any(case["driver"] == SINGLE_EXECUTE for case in cases),
         "the provider case manifest has no single-execute case to judge",
@@ -270,9 +272,14 @@ def parse_report(lines: list[str]) -> dict[str, Any]:
         return {"kind": kind}
     if kind != "executed" or extra:
         raise EvidenceError(f"the execute row {rows[0]!r} is not a known report")
-    report: dict[str, Any] = {"kind": kind}
+    return _executed_report(rows[1:])
+
+
+def _executed_report(rows: list[list[str]]) -> dict[str, Any]:
+    """The facts of the evidence rows that follow an `execute executed` row."""
+    report: dict[str, Any] = {"kind": "executed"}
     seen: set[tuple[Any, ...]] = set()
-    for row in rows[1:]:
+    for row in rows:
         key = _check_row(row)
         if not key:
             raise EvidenceError(f"unknown or malformed report row {row[0]!r}")
@@ -356,7 +363,15 @@ def judge_case(
         leaked = None if leftovers is None else parse_leftovers(leftovers)
     except EvidenceError as error:
         return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
-    expected = case["expect"]
+    return _judge_evidence(verdict, case["expect"], report, leaked)
+
+
+def _judge_evidence(
+    verdict: dict[str, Any],
+    expected: dict[str, Any],
+    report: dict[str, Any],
+    leaked: list[str] | None,
+) -> dict[str, Any]:
     failure = _outcome_failure(expected, report)
     if failure is None and expected["kind"] == "terminal":
         if not DIGEST.match(report.get("agr1", "")):
@@ -496,9 +511,13 @@ def _drivers(value: str) -> frozenset[str]:
 class _Once(argparse.Action):
     """Store the value, refusing a second occurrence of the option."""
 
-    def __call__(  # type: ignore[no-untyped-def]
-        self, parser, namespace, values, option_string=None
-    ):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
         if getattr(namespace, self.dest) is not None:
             parser.error(f"{option_string} may be given only once")
         setattr(namespace, self.dest, values)
