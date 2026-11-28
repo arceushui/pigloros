@@ -453,6 +453,43 @@ fn guest_syscall_lists_hold_only_the_expected_process_names() -> TestResult {
     Ok(())
 }
 
+/// The syscalls the `terminal-hold` mode makes after systemd starts it, beyond what the launcher's
+/// startup makes (which the trace holds): the bounded sleep and the exit (ADR-069 R17-E7). A change
+/// of the mode that needs another call is a reviewed change to this list and to the allow-lists.
+const TERMINAL_HOLD_SYSCALLS: [&str; 3] = ["clock_nanosleep", "exit_group", "execve"];
+
+/// The guest allow-lists hold every syscall name of the audit trace they were derived from (the
+/// `guest-syscall-trace-*.txt` files, resolved from `guest-syscall-audit-*.txt` by
+/// `derive-guest-syscall-trace.py`, run 45975880285 of `diag/444-syscalls`), and the calls of the
+/// `terminal-hold` mode, so that a launcher-mode change cannot silently need a missing syscall.
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn the_guest_allow_lists_cover_the_trace_and_the_terminal_hold() -> TestResult {
+    let directory = manifest_root().join("../../crates/pos-reference/src/selector/installation");
+    for architecture in ["x86_64", "aarch64"] {
+        let names = |file: String| -> Result<Vec<String>, std::io::Error> {
+            Ok(fs::read_to_string(directory.join(file))?
+                .lines()
+                .map(str::to_owned)
+                .collect())
+        };
+        let list = names(format!("guest-syscalls-{architecture}.txt"))?;
+        let trace = names(format!("guest-syscall-trace-{architecture}.txt"))?;
+        assert!(!trace.is_empty(), "{architecture}");
+        for name in trace
+            .iter()
+            .map(String::as_str)
+            .chain(TERMINAL_HOLD_SYSCALLS)
+        {
+            assert!(
+                list.iter().any(|allowed| allowed == name),
+                "{architecture}: the allow-list lacks {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn the_mountfsd_receive_requests_close_on_exec_atomically() -> TestResult {
