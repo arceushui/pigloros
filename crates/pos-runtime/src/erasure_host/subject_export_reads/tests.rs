@@ -183,19 +183,50 @@ fn the_build_read_bytes_bound_its_reads_exactly() {
     );
 }
 
+fn expired_budget(remaining_read_bytes: u64) -> ExportReadBudgetV1 {
+    ExportReadBudgetV1 {
+        deadline: Instant::now(),
+        remaining_read_bytes,
+    }
+}
+
+/// A root reads no parent hash, so only the chunk's own check can stop it:
+/// the chunk is charged before its deadline check.
 #[test]
-fn a_passed_deadline_stops_the_read() {
+fn a_passed_deadline_stops_a_root_after_its_first_chunk() {
     let mut host = host();
     let meta = root(&mut host, &drafts(1, 1));
-    let mut budget = ExportReadBudgetV1 {
-        deadline: Instant::now(),
-        remaining_read_bytes: 1_000,
-    };
+    let mut budget = expired_budget(1_000);
     assert_eq!(
         read(&mut host, &meta, 1, &mut budget),
         Err(ExportReadErrorV1::DeadlineExceeded)
     );
+    assert_eq!(budget.remaining_read_bytes, 1_000 - FIXTURE_COST);
+    let mut empty = expired_budget(1_000);
+    assert_eq!(read(&mut host, &meta, 0, &mut empty).map(|_| ()), Ok(()));
+}
+
+/// A Fork of head 0 reads no chunk, so only the parent-hash check stops it.
+#[test]
+fn a_passed_deadline_stops_a_fork_after_its_parent_hash() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 2));
+    let child = fork(&mut host, parent.id, 1, &[]);
+    let mut budget = expired_budget(1_000);
+    assert_eq!(
+        read(&mut host, &child, 0, &mut budget),
+        Err(ExportReadErrorV1::DeadlineExceeded)
+    );
     assert_eq!(budget.remaining_read_bytes, 1_000);
+}
+
+#[test]
+fn the_chain_hash_read_of_a_frozen_parent_is_refused_by_the_store_fence() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 2));
+    host.freeze_timeline_for_test(parent.id);
+    let read = ok(host.read_sender()).export_chain_hash_at(parent.id, Seq::from_u64(1));
+    assert_eq!(read, Err(ErasureHostErrorV1::AccessFrozen));
 }
 
 #[test]

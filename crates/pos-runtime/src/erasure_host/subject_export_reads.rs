@@ -26,19 +26,35 @@ use crate::subject_export::{
     EXPORT_READ_EVENT_OVERHEAD_V1,
 };
 
-/// The local sequences one chunk spans after its first: 256 Events in all.
-const CHUNK_SPAN: u64 = 255;
+/// The local sequences one chunk spans after its first.
+const CHUNK_SPAN: u64 = EXPORT_READ_CHUNK_EVENTS_V1 as u64 - 1;
 
-/// The `listEvents` per-call bounds for one chunk of 256 Events: 256 KiB
-/// payloads, 64 KiB Event types, 64 Fork links, a total of 256 × 320 KiB
-/// that the chunk cannot reach, and the 5-second store elapsed bound.
+/// The largest stored payload one chunk admits.
+const CHUNK_PAYLOAD_BYTES: usize = 262_144;
+/// The largest stored Event type one chunk admits.
+const CHUNK_EVENT_TYPE_BYTES: usize = 65_536;
+/// The most Fork links one chunk read traverses.
+const CHUNK_FORK_DEPTH: usize = 64;
+/// The store's elapsed bound for one chunk read, in microseconds.
+const CHUNK_ELAPSED_MICROS: u64 = 5_000_000;
+
+/// The `listEvents` per-call bounds for one chunk (ADR-142 P28).
+///
+/// The total is the chunk's Event count times the largest payload and type,
+/// so the call's own total is never reached; the elapsed bound is the large
+/// store constant, never the build's remaining time.
+///
+/// The four values are the Gateway's `MAX_EVENT_PAYLOAD_BYTES`,
+/// `MAX_EVENT_TYPE_BYTES`, `MAX_FORK_DEPTH` and `MAX_EVENTS_READ_TIME_MICROS`
+/// (`apps/piglor-gateway/src/lib.rs`), which this crate cannot depend on.
+/// S2, the first Gateway caller, must assert that they are equal.
 const CHUNK_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes_and_elapsed(
-    262_144,
-    65_536,
-    64,
+    CHUNK_PAYLOAD_BYTES,
+    CHUNK_EVENT_TYPE_BYTES,
+    CHUNK_FORK_DEPTH,
     EXPORT_READ_CHUNK_EVENTS_V1,
-    83_886_080,
-    5_000_000,
+    EXPORT_READ_CHUNK_EVENTS_V1 * (CHUNK_PAYLOAD_BYTES + CHUNK_EVENT_TYPE_BYTES),
+    CHUNK_ELAPSED_MICROS,
 );
 
 impl ErasureReadSenderV1<'_> {
@@ -58,8 +74,11 @@ impl ErasureReadSenderV1<'_> {
 
     /// The chain hash of `parent` at `fork_seq`, field 7 of a Fork's `EXE1`.
     ///
-    /// It opens no fence of its own: a build calls it inside the child's
+    /// It opens no host fence of its own: a build calls it inside the child's
     /// `Export` ancestry fence, whose ancestry includes `parent` (ADR-142 P10).
+    /// The store adapters' `chain_hash_at` still opens its own `Export` read
+    /// fence on `parent`, so a frozen parent is refused also when this is
+    /// called outside any host fence.
     ///
     /// # Errors
     /// A payload-free host error for a stale sender or a failed store read.
@@ -79,9 +98,10 @@ impl ErasureReadSenderV1<'_> {
     /// Read one `events` member's own segment up to `local_head` (ADR-142 P10).
     ///
     /// The read runs inside `meta`'s `Export` ancestry fence. For a Fork it
-    /// first reads the parent's chain hash at the Fork point; a member with
-    /// `local_head` 0 reads no Event. The Events come back with local
-    /// sequences from 1.
+    /// first reads the parent's chain hash at the Fork point and then checks
+    /// the deadline; every chunk is charged and then checks the deadline. A
+    /// member with `local_head` 0 reads no Event, so a root of head 0 checks
+    /// nothing. The Events come back with local sequences from 1.
     ///
     /// # Errors
     /// [`ExportReadErrorV1::Host`] when the fence or a store read refuses,
@@ -141,12 +161,14 @@ impl ErasureReadSenderV1<'_> {
         fork_point: Option<(TimelineId, Seq)>,
         budget: &ExportReadBudgetV1,
     ) -> Result<Option<Hash>, ExportReadErrorV1> {
-        let hash = fork_point
-            .map(|(parent, fork_seq)| self.export_chain_hash_at(parent, fork_seq))
+        fork_point
+            .map(|(parent, fork_seq)| {
+                let hash = self
+                    .export_chain_hash_at(parent, fork_seq)
+                    .map_err(ExportReadErrorV1::Host);
+                hash.and_then(|hash| check_export_deadline(budget).map(|()| hash))
+            })
             .transpose()
-            .map_err(ExportReadErrorV1::Host)?;
-        check_export_deadline(budget)?;
-        Ok(hash)
     }
 }
 

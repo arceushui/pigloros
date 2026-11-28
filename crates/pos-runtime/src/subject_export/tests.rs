@@ -394,8 +394,11 @@ fn check_descendant(record: &Record) {
 
 fn check_revision(record: &Record, member: &ExportRevisionMemberV1) {
     let bytes = unhex(&record.bytes);
-    assert_eq!(ok(encode_export_revision_member_v1(member)), bytes);
-    assert_eq!(&ok(decode_export_revision_member_v1(&bytes)), member);
+    assert_eq!(ok(encode_export_revision_member_v1(member, actor())), bytes);
+    assert_eq!(
+        &ok(decode_export_revision_member_v1(&bytes, actor())),
+        member
+    );
     assert_eq!(hex(&export_member_digest_v1(&bytes)), record.digest);
     let source = ExportDataSourceV1::Revision(member.key);
     assert_eq!(Some(hex(&export_member_ref_v1(source))), record.member_ref);
@@ -505,39 +508,97 @@ fn subject_export_v1_vectors_are_frozen() {
     check_receipt_digests(&corpus.digests);
 }
 
+/// The ADR-142 P13 class, state and claim codes, as literal pairs.
 #[test]
-fn the_code_tables_follow_adr_142_p13() {
-    assert_eq!(EXPORT_CLASSES_V1.map(export_class_code_v1), [0, 1, 2]);
-    assert_eq!(export_class_code_v1(SubjectExportClassV1::Revisions), 2);
+fn the_member_codes_follow_adr_142_p13() {
+    use ArtifactRedactionStateV1 as State;
+    use ErasureReplayClaimV1 as Claim;
+    use SubjectExportClassV1 as Class;
+    let classes = [
+        (Class::ReproManifest, 0_u64),
+        (Class::Events, 1),
+        (Class::Revisions, 2),
+    ];
     assert_eq!(
-        export_state_code_v1(ArtifactRedactionStateV1::EvidenceMissing),
-        3
+        classes.map(|(class, _)| export_class_code_v1(class)),
+        classes.map(|(_, code)| code)
+    );
+    let states = [
+        (State::None, 0_u64),
+        (State::RedactedViews, 1),
+        (State::StructuralOnly, 2),
+        (State::EvidenceMissing, 3),
+    ];
+    assert_eq!(
+        states.map(|(state, _)| export_state_code_v1(state)),
+        states.map(|(_, code)| code)
+    );
+    let claims = [
+        (Claim::Exact, 0_u64),
+        (Claim::ExactAuthoritativeWithRedactedViews, 1),
+        (Claim::StructuralOnly, 2),
+        (Claim::UnverifiableArtifactsMissing, 3),
+        (Claim::IncompatibleProfile, 4),
+    ];
+    assert_eq!(
+        claims.map(|(claim, _)| export_claim_code_v1(claim)),
+        claims.map(|(_, code)| code)
     );
     assert_eq!(
-        EXPORT_MEMBER_STATES_V1.map(export_state_code_v1),
-        [0, 1, 2, 3]
-    );
-    assert_eq!(
-        export_claim_code_v1(ErasureReplayClaimV1::IncompatibleProfile),
-        4
-    );
-    assert_eq!(
-        EXPORT_REPLAY_CLAIMS_V1.map(export_claim_code_v1),
-        [0, 1, 2, 3, 4]
-    );
-    assert_eq!(
-        EXPORT_ARTIFACT_CLASSES_V1[4],
-        ErasureArtifactClassV1::Export
-    );
-    assert_eq!(
-        EXPORT_TRANSITION_RULES_V1[2],
-        ArtifactTransitionRuleV1::RetainStructure
-    );
-    assert_eq!(EXPORT_ARTIFACT_STATES_V1[11], ArtifactStateV1::Invalidated);
-    assert_eq!(EXPORT_OPTIONALITIES_V1[1], ArtifactOptionalityV1::Optional);
-    assert_eq!(
-        EXPORT_CLASSES_V1.map(export_class_name_v1),
+        [Class::ReproManifest, Class::Events, Class::Revisions].map(export_class_name_v1),
         ["repro-manifest", "events", "revisions"]
+    );
+}
+
+/// The evaluator-row tables, in `pos-core` declaration order (ADR-142 P13).
+#[test]
+fn the_evaluator_tables_follow_pos_core_declaration_order() {
+    use ArtifactStateV1 as State;
+    use ErasureArtifactClassV1 as Artifact;
+    assert_eq!(
+        EXPORT_ARTIFACT_CLASSES_V1,
+        [
+            Artifact::TimelineReplay,
+            Artifact::ReproManifest,
+            Artifact::CausalTrace,
+            Artifact::CalibrationReport,
+            Artifact::Export,
+            Artifact::ForkOrSnapshot,
+            Artifact::ConformanceReport,
+        ]
+    );
+    assert_eq!(
+        EXPORT_TRANSITION_RULES_V1,
+        [
+            ArtifactTransitionRuleV1::PreserveExact,
+            ArtifactTransitionRuleV1::RedactViews,
+            ArtifactTransitionRuleV1::RetainStructure,
+            ArtifactTransitionRuleV1::Remove,
+        ]
+    );
+    assert_eq!(
+        EXPORT_ARTIFACT_STATES_V1,
+        [
+            State::Retained,
+            State::TransitionApplied,
+            State::MissingParentCut,
+            State::MissingFrozenInput,
+            State::MissingKey,
+            State::MissingSchema,
+            State::MissingPlugin,
+            State::MissingModel,
+            State::MissingRuntime,
+            State::MissingRequiredOutput,
+            State::Erased,
+            State::Invalidated,
+        ]
+    );
+    assert_eq!(
+        EXPORT_OPTIONALITIES_V1,
+        [
+            ArtifactOptionalityV1::Required,
+            ArtifactOptionalityV1::Optional
+        ]
     );
 }
 
@@ -781,7 +842,7 @@ fn every_record_is_closed() {
     assert_closed(
         &bytes_of("exr1-present"),
         MAX_EXPORT_MEMBER_BYTES_V1,
-        &|bytes| decode_export_revision_member_v1(bytes).map(|_| ()),
+        &|bytes| decode_export_revision_member_v1(bytes, actor()).map(|_| ()),
     );
     assert_closed(
         &bytes_of("exm1-members"),
@@ -1081,10 +1142,10 @@ fn a_revision_member_is_bounded_and_keeps_its_content_fields_together() {
         present.content = vec![0; MAX_EXPORT_MEMBER_BYTES_V1];
     }
     assert_eq!(
-        encode_export_revision_member_v1(&large).map(|_| ()),
+        encode_export_revision_member_v1(&large, actor()).map(|_| ()),
         INVALID
     );
-    let decode = |bytes: Vec<u8>| decode_export_revision_member_v1(&bytes).map(|_| ());
+    let decode = |bytes: Vec<u8>| decode_export_revision_member_v1(&bytes, actor()).map(|_| ());
     let present = bytes_of("exr1-present");
     assert_eq!(decode(with_field(&present, 7, Cbor::Null)), CORRUPT);
     assert_eq!(
@@ -1101,6 +1162,22 @@ fn a_revision_member_is_bounded_and_keeps_its_content_fields_together() {
         Cbor::Integer(3.into()),
     ]);
     assert_eq!(decode(with_field(&present, 8, bad_mode)), CORRUPT);
+}
+
+/// An `EXR1` never carries another subject's revision, as `EXE1` never
+/// keeps another subject's row.
+#[test]
+fn a_revision_member_never_names_another_subject() {
+    let foreign = ExportRevisionMemberV1 {
+        subject: other(),
+        ..present_revision()
+    };
+    assert_eq!(
+        encode_export_revision_member_v1(&foreign, actor()).map(|_| ()),
+        INVALID
+    );
+    let decoded = decode_export_revision_member_v1(&bytes_of("exr1-present"), other());
+    assert_eq!(decoded.map(|_| ()), CORRUPT);
 }
 
 fn manifest_with(edit: impl FnOnce(&mut ExportManifestV1)) -> Result<(), SubjectExportErrorV1> {
@@ -1307,4 +1384,107 @@ fn a_degraded_export_never_claims_exact() {
         }
     }
     assert_eq!(export_lifecycle_v1(&[]), SubjectExportLifecycleV1::Exported);
+}
+
+/// An `EXE1` header of an actor-owned root with no head, then `rows_head`.
+fn events_header(rows_head: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x89, 0x64];
+    bytes.extend_from_slice(b"EXE1");
+    bytes.extend_from_slice(&[0x01, 0x50]);
+    bytes.extend_from_slice(&[0x23; 16]);
+    bytes.push(0x50);
+    bytes.extend_from_slice(&[0x0a; 16]);
+    bytes.extend_from_slice(&[0xf6, 0xf6, 0x00, 0xf6]);
+    bytes.extend_from_slice(rows_head);
+    bytes
+}
+
+/// A list stops reading once its input is exhausted, whatever its count.
+#[test]
+fn a_row_list_stops_when_its_input_is_exhausted() {
+    let decode = |bytes: &[u8]| decode_export_events_member_v1(bytes, actor()).map(|_| ());
+    let mut short = events_header(&[0x83]);
+    short.extend_from_slice(&[0, 0, 0]);
+    assert_eq!(decode(&short), CORRUPT);
+    let mut stated = events_header(&[0x9a, 0x00, 0x7f, 0xff, 0x00]);
+    stated.resize(MAX_EXPORT_MEMBER_BYTES_V1, 0);
+    assert_eq!(decode(&stated), CORRUPT);
+}
+
+#[test]
+fn a_fixed_byte_string_of_the_wrong_length_is_corrupt() {
+    let short = with_field(&bytes_of("exq1-claim"), 2, Cbor::Bytes(vec![0x01; 15]));
+    assert_eq!(decode_export_claim_v1(&short).map(|_| ()), CORRUPT);
+}
+
+fn largest_epochs() -> Vec<NonZeroU64> {
+    (0..64)
+        .map(|offset| nonzero(u64::MAX - 63 + offset))
+        .collect()
+}
+
+fn largest_key(index: u128) -> GatewayRevisionKeyV1 {
+    GatewayRevisionKeyV1::new(
+        GatewayRevisionKindV1::OptionSpec,
+        index.to_be_bytes(),
+        NonZeroU64::MAX,
+    )
+}
+
+/// The largest legal `EXQ1`, about 30.4 KB, is not refused by its decoder.
+#[test]
+fn the_largest_legal_claim_round_trips() {
+    let revisions = (1..=1_023)
+        .map(|index| ExportClaimRevisionV1 {
+            key: largest_key(index),
+            available_at_creation: true,
+        })
+        .collect();
+    let claim = ExportClaimV1 {
+        include: ExportIncludeV1 {
+            events: false,
+            revisions: true,
+        },
+        produced_under_epochs: largest_epochs(),
+        timelines: Vec::new(),
+        revisions,
+        ..claim_fixture()
+    };
+    let bytes = ok(encode_export_claim_v1(&claim));
+    assert!(bytes.len() > 30_000, "{}", bytes.len());
+    assert_eq!(ok(decode_export_claim_v1(&bytes)), claim);
+}
+
+/// The largest legal `EXM1`, about 122 KB, is not refused by its decoder.
+#[test]
+fn the_largest_legal_manifest_round_trips() {
+    let profile = ok(GatewayModeProfileRefV1::try_new(
+        &"a".repeat(64),
+        [0xff; 32],
+    ));
+    let produced_under = largest_epochs()
+        .into_iter()
+        .map(|epoch| GatewayModeBindingRecordV1::new(profile.clone(), epoch))
+        .collect();
+    let content = ExportMemberContentV1 {
+        digest: [0xff; 32],
+        byte_size: cbor::length(MAX_EXPORT_MEMBER_BYTES_V1),
+    };
+    let members = (1..=1_023)
+        .map(|index| {
+            row(
+                ExportDataSourceV1::Revision(largest_key(index)),
+                SubjectExportMemberFactV1::RevisionPresent,
+                Some(content),
+            )
+        })
+        .collect();
+    let manifest = ExportManifestV1 {
+        produced_under,
+        members,
+        ..empty_manifest()
+    };
+    let bytes = ok(encode_export_manifest_v1(&manifest));
+    assert!(bytes.len() > 120_000, "{}", bytes.len());
+    assert_eq!(ok(decode_export_manifest_v1(&bytes)), manifest);
 }

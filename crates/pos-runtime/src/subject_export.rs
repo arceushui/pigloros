@@ -295,7 +295,8 @@ pub struct ExportClaimV1 {
     pub consent_ref: EventId,
     /// That consent's ADR-039 consent ID.
     pub consent_digest: [u8; 32],
-    /// The GMP1 digest of the binding the claim commits under.
+    /// The digest of the Gateway execution-mode profile of the binding the
+    /// claim commits under.
     pub mode_profile_digest: [u8; 32],
     /// The distinct exported binding epochs, ascending, at most 64.
     pub produced_under_epochs: Vec<NonZeroU64>,
@@ -487,7 +488,10 @@ pub struct ExportProvenanceInputV1<'a> {
 }
 
 /// The read totals and deadline of one export build (ADR-142 P28).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// It is deliberately not `Copy`: a silent copy would lose the charges made
+/// to it. Pass it by mutable reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportReadBudgetV1 {
     /// The instant the build's time budget ends.
     pub deadline: Instant,
@@ -853,12 +857,14 @@ impl From<&GatewayRevisionStateV1> for ExportRevisionMemberV1 {
     }
 }
 
-/// The `EXR1` bytes of one revision member (ADR-142 P11).
+/// The `EXR1` bytes of one revision member of `actor`'s export (ADR-142 P11).
 ///
 /// # Errors
-/// [`SubjectExportErrorV1::Invalid`] when the bytes would pass 8 MiB.
+/// [`SubjectExportErrorV1::Invalid`] when the revision's subject is not
+/// `actor`, or the bytes would pass 8 MiB.
 pub fn encode_export_revision_member_v1(
     member: &ExportRevisionMemberV1,
+    actor: EntityId,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
     let mut out = Vec::new();
     cbor::array(&mut out, REVISION_FIELDS);
@@ -876,23 +882,24 @@ pub fn encode_export_revision_member_v1(
     write_export_optional(&mut out, present, |out, present| {
         write_export_mode(out, &present.mode);
     });
-    (out.len() <= MAX_EXPORT_MEMBER_BYTES_V1)
+    (member.subject == actor && out.len() <= MAX_EXPORT_MEMBER_BYTES_V1)
         .then_some(out)
         .ok_or(SubjectExportErrorV1::Invalid)
 }
 
-/// Read an `EXR1` member back.
+/// Read an `EXR1` member of `actor`'s export back.
 ///
 /// # Errors
-/// [`SubjectExportErrorV1::Corrupt`] for bytes over 8 MiB, or bytes that do
-/// not decode to a member with exactly these bytes; fields 6 to 8 are null
-/// together or present together.
+/// [`SubjectExportErrorV1::Corrupt`] for bytes over 8 MiB, a subject that is
+/// not `actor`, or bytes that do not decode to a member with exactly these
+/// bytes; fields 6 to 8 are null together or present together.
 pub fn decode_export_revision_member_v1(
     member_bytes: &[u8],
+    actor: EntityId,
 ) -> Result<ExportRevisionMemberV1, SubjectExportErrorV1> {
     let mut reader = ExportReaderV1::export_over(member_bytes, MAX_EXPORT_MEMBER_BYTES_V1);
     let member = read_export_revision_member(&mut reader);
-    let encoded = encode_export_revision_member_v1(&member);
+    let encoded = encode_export_revision_member_v1(&member, actor);
     export_accepts(member, member_bytes, encoded)
 }
 
@@ -998,6 +1005,12 @@ pub fn export_lifecycle_v1(
     }
 }
 
+/// The position of `value` in its code table.
+///
+/// Every table lists every variant of its enum, so `value` is always found
+/// and the `u64::MAX` default is never answered. It is an eagerly built
+/// argument of `map_or`, not a branch, so it adds no region; the code tests
+/// pin each variant's code by literal pairs.
 fn export_table_code<T: Copy + PartialEq>(table: &[T], value: T) -> u64 {
     table
         .iter()
@@ -1104,6 +1117,12 @@ fn export_row_is_valid(row: &ExportManifestRowV1, include: ExportIncludeV1) -> b
     .all(std::convert::identity)
 }
 
+/// The state and claim of one member, evaluated alone.
+///
+/// The evaluator refuses only an empty input, more than 4,096 inputs or a
+/// duplicate identity, none of which one input can be, so the
+/// `UNEVALUATED` default is never answered. Like the default of
+/// `export_table_code` it is an eager `map_or` argument, not a branch.
 fn export_member_evaluation(input: ArtifactClaimInputV1) -> ExportMemberEvaluationV1 {
     ReplayClaimEvaluatorV1::evaluate(ErasureReplayClaimV1::Exact, &[input]).map_or(
         UNEVALUATED,
@@ -1638,10 +1657,13 @@ fn read_export_source(reader: &mut ExportReaderV1<'_>, class_code: u64) -> Expor
 
 /// A reader of the definite-length CBOR items the records use.
 ///
-/// It never fails on its own: a malformed item reads as a default, and the
-/// decoder refuses the record because the default does not re-encode to the
-/// input bytes. Every length and count is bounded by the remaining input,
-/// so no read allocates or loops past the input.
+/// A malformed item reads as a default, and the decoder refuses the record
+/// because the default does not re-encode to the input bytes. A malformed
+/// head, an over-bound length or count, and a byte string of the wrong
+/// fixed length also exhaust the reader. Every length and count is bounded
+/// by the remaining input, and a list stops reading once the input is
+/// exhausted, so each list item consumes at least one input byte: no list
+/// allocates more items than the input holds bytes.
 struct ExportReaderV1<'a> {
     rest: &'a [u8],
 }
@@ -1673,12 +1695,16 @@ impl<'a> ExportReaderV1<'a> {
         NonZeroU64::new(self.export_uint()).unwrap_or(NonZeroU64::MIN)
     }
 
-    /// The next length of major type `major`, or 0 when it passes `maximum`
-    /// or the remaining input.
+    /// The next length of major type `major`, or 0 with the reader exhausted
+    /// when it passes `maximum` or the remaining input.
     fn export_length(&mut self, major: u8, maximum: usize) -> usize {
         let length = usize::try_from(self.export_head(major));
         let bound = maximum.min(self.rest.len());
-        length.ok().filter(|length| *length <= bound).unwrap_or(0)
+        let length = length.ok().filter(|length| *length <= bound);
+        if length.is_none() {
+            self.rest = &[];
+        }
+        length.unwrap_or(0)
     }
 
     fn export_count(&mut self, maximum: usize) -> usize {
@@ -1697,8 +1723,13 @@ impl<'a> ExportReaderV1<'a> {
         self.export_take(CBOR_BYTES, usize::MAX)
     }
 
+    /// A byte string of exactly `N` bytes, or zeros with the reader exhausted.
     fn export_fixed<const N: usize>(&mut self) -> [u8; N] {
-        <[u8; N]>::try_from(self.export_take(CBOR_BYTES, N)).unwrap_or([0; N])
+        let fixed = <[u8; N]>::try_from(self.export_take(CBOR_BYTES, N));
+        if fixed.is_err() {
+            self.rest = &[];
+        }
+        fixed.unwrap_or([0; N])
     }
 
     fn export_text(&mut self) -> &'a str {
@@ -1726,9 +1757,19 @@ impl<'a> ExportReaderV1<'a> {
         (!self.export_null()).then(|| read(self))
     }
 
+    /// At most `count` items, reading none once the input is exhausted.
+    ///
+    /// The vector grows with the items read, never with the stated count.
     fn export_list<T>(&mut self, maximum: usize, mut read: impl FnMut(&mut Self) -> T) -> Vec<T> {
         let count = self.export_count(maximum);
-        (0..count).map(|_| read(self)).collect()
+        let mut items = Vec::new();
+        for _ in 0..count {
+            if self.rest.is_empty() {
+                break;
+            }
+            items.push(read(self));
+        }
+        items
     }
 }
 
