@@ -670,9 +670,15 @@ pub(super) mod cases {
             AttemptCgroupEmptyBasis::Deleted
         );
         let name = fixture.unit.as_str().to_owned();
+        // A deleted cgroup does not mean an inactive unit, so the stop is still requested (ADR-069
+        // R17-E7) before the failed state is reset and the absence is read.
         assert_eq!(
             fixture.state.lock().map_err(|_| "poisoned fixture")?.calls,
-            vec![Call::Reset(name.clone(), None), Call::Get(name)]
+            vec![
+                Call::Stop(name.clone(), "replace".to_owned()),
+                Call::Reset(name.clone(), None),
+                Call::Get(name)
+            ]
         );
         Ok(())
     }
