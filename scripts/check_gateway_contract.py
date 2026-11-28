@@ -112,14 +112,9 @@ BASELINE = COMPATIBILITY / "baseline.json"
 FROZEN_EXAMPLES = COMPATIBILITY / "examples"
 MODE_PROFILES = CONTRACT / "execution-mode-profiles.json"
 MODE_PROFILES_SCHEMA = CONTRACT / "execution-mode-profiles.schema.json"
-# Each declared profile's rotation chain stores the BLAKE3 digest of every canonical record,
-# oldest first. Each revision names its predecessor as `previous_mode_profile_digest`, and the
-# last entry is the current head. The Gateway build recomputes the head from the declaration.
-# A new revision appends its digest and golden tests; no entry is removed.
 MODE_PROFILE_ROTATION_CHAINS = {
     "gateway-mode-air-gapped-v1": (
         "455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5",
-        # Revision 2.0.0 adds air-gapped-no-route and live-air-gapped-v1.
         "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb",
     ),
     "gateway-mode-local-v1": (

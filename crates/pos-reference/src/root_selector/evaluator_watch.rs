@@ -1,5 +1,3 @@
-//! Watching the evaluator connection while its provider attempt runs,
-//! including SCQ1 when the evaluator drops after AGR1.
 //!
 //! The evaluator socket is idle during an execute: the request was read in
 //! full, and the evaluator waits for the reply. A peer that closed its end

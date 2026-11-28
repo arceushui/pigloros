@@ -1,5 +1,3 @@
-//! Public composition tests for `ErasureCoordinatorCompositionV1::local`
-//! bundle verification.
 #![cfg(target_os = "linux")]
 
 use std::sync::Arc;
@@ -393,9 +391,6 @@ fn a_bundle_for_another_policy_or_executor_is_a_mismatch() -> TestResult {
     Ok(())
 }
 
-/// The bundle must list its store's Erasure Host Timeline among
-/// `host_timelines`, with or without a composed executor; other host Timelines
-/// beside it do not matter.
 #[test]
 fn a_bundle_without_its_erasure_host_timeline_is_a_mismatch() -> TestResult {
     let mut store = provisioned_store()?;
@@ -431,8 +426,6 @@ fn a_bundle_without_its_erasure_host_timeline_is_a_mismatch() -> TestResult {
     Ok(())
 }
 
-/// The pinned executor binding is `CA("ELEXV1", [executor_id, version])` of
-/// exactly these values.
 #[test]
 fn the_executor_binding_is_the_pinned_executor_version_digest() -> TestResult {
     assert_eq!(
@@ -895,8 +888,6 @@ fn the_compiled_policy_carries_the_owner_constants() -> TestResult {
     Ok(())
 }
 
-/// The 48-row expected classification table, as
-/// `[artifact_class, data_class, category, ack_class]` codes, written
 /// independently of the compiled constant.
 const OWNER_CLASSIFICATION: &str = "\
     0,0,0,artifact-store 0,0,0,client-cache-signal 0,0,0,timeline-payload \
@@ -959,8 +950,6 @@ fn the_classification_is_exactly_the_owner_table() {
     }
     assert_eq!(permitted, 48);
 }
-
-// `LocalErasureAuthorityV1` admission and `submit_local_erasure` behavior.
 
 use pos_core::{
     local_erasure_body_digest_v1, local_erasure_id_v1, local_erasure_request_v1,
@@ -2492,8 +2481,6 @@ fn destruction_goes_only_to_an_owner_the_bundle_names() -> TestResult {
     Ok(())
 }
 
-// Freeze and Fork scope extension at the public seams.
-
 use pos_core::erasure::target_closure_digest;
 use pos_core::{
     destruction_command_reference, ErasureObligationInputV1, ErasureObligationSetInputV1,
@@ -2548,12 +2535,10 @@ fn owned_roots_on(
     Ok(roots)
 }
 
-/// The actor's role-0 subject key at `epoch`.
 fn subject_key(epoch: u64) -> TestResult<KeyIdentityV1> {
     subject_key_of(actor(), epoch)
 }
 
-/// The role-0 subject key of `subject` at `epoch`.
 fn subject_key_of(subject: EntityId, epoch: u64) -> TestResult<KeyIdentityV1> {
     let owner = pos_crypto::subject_key::subject_owner_id(subject).map_err(fail)?;
     Ok(KeyIdentityV1::from_parts(
@@ -3317,8 +3302,6 @@ fn service_admitted_fork(
     }
 }
 
-/// A Fork admitted by the service for its own principal inherits its
-/// parent's owner, so erasure freezes it by owner.
 ///
 /// The parent is a listed host Timeline, which the freeze leaves out, so no
 /// `fork_point` lineage reaches the child: only its owner, the actor, does.
@@ -3561,7 +3544,6 @@ fn a_consented_freeze_covers_the_store_target_and_each_export_grantee() -> TestR
     assert_frozen(&mut host, &[owned.owned], owned.other)?;
     // Role-0 keys and Timeline payloads are private-subject-data targets;
     // the export to the grantee is one `export-recipient` target, positive
-    // after the withdrawal in `a_consented_erasure_withdraws_the_grantee_export_positively`.
     let grantee = pos_core::recipient_owner_id_from_grantee(other_actor()).map_err(fail)?;
     let mut cells = store_cells()?;
     cells.push((
@@ -3584,7 +3566,6 @@ fn a_consented_freeze_covers_the_store_target_and_each_export_grantee() -> TestR
 }
 
 /// Acceptance test 3b on both adapters: the bound is 4,096 targets per
-/// category, and the store target counts toward it.
 ///
 /// 4,095 affected Timelines and the store target are admitted; growth to
 /// 4,096 after submission commits `Rejected` at freeze, and a new request
@@ -3665,8 +3646,6 @@ use pos_core::{
     WorldRecordingReceiptV1, WorldReplayHandleInputV1, WorldReplayHandleV1,
 };
 
-// This fixture isolates the store's transactional port. Its verifier checks
-// the TimelineReplay class and canonical WCR1 encoding only.
 struct TestOnlyStructuralOwnerVerifier {
     recording_data_class: ArtifactDataClassV1,
     recording_keys: Vec<pos_core::ArtifactKeyDependencyV1>,
@@ -3872,8 +3851,6 @@ fn commit_bound_closure(
     Ok(())
 }
 
-/// Build cells for each bound ARD1 row of `class`: its artifact-store target
-/// and the Key and Backup targets of each role-7 dependency.
 fn ard1_cells(
     store: &LocalStore,
     timeline: TimelineId,
@@ -3887,7 +3864,6 @@ fn ard1_cells(
     {
         let digest = ErasureReferenceV1::from_digest(*row.artifact_digest().as_bytes());
         // No MRM1 closure record is a report class, so each is an
-        // `artifact-store` cell.
         cells.push((
             local_target(row.artifact_class(), digest, reference(0))?,
             ErasureInventoryCategoryV1::Artifact,
@@ -4018,8 +3994,6 @@ impl LocalStore {
     }
 }
 
-/// Register keys of `role` and `epochs` under the actor's subject owner on
-/// `store`.
 fn register_subject_owner_keys_on(
     store: &mut (impl EventStore + ?Sized),
     role: KeyRoleV1,
@@ -4319,7 +4293,6 @@ fn receipt_input(
     }
 }
 
-/// A frozen private request for `actor()` with its first admitted attempt.
 struct Attempted {
     store: LocalStore,
     owned: TimelineId,
@@ -4946,7 +4919,6 @@ fn an_attempt_must_be_the_one_its_request_derives() -> TestResult {
     }
     drop(host);
     // Attempt 0 continues the frozen request, so it is admitted after the
-    // bundle expires.
     assert_eq!(
         attempted
             .store
@@ -5173,7 +5145,6 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
 }
 
 impl Attempted {
-    /// Run attempt 0 to a partial failure and return its receipt and
     /// unresolved obligations.
     fn partially_failed(&self) -> TestResult<(ErasureReceiptV1, Vec<ErasureObligationV1>)> {
         let payload = local_erasure_timeline_payload_v1(self.owned)?;
@@ -5768,10 +5739,6 @@ fn attempt_0_is_refused_once_its_bundle_is_revoked_and_rotated() -> TestResult {
     );
     Ok(())
 }
-
-// Recovery applies the same admission checks to retained evidence. A lenient
-// probe simulates a host that skipped admission and committed the evidence;
-// the Local authority then refuses to recover the store.
 
 /// The number of evidence refusals each recovery test runs: a forged
 /// ELS1, the wrong signer key, purpose confusion and a stale body.
@@ -7440,9 +7407,6 @@ fn acknowledged_classes(steps: &[LocalErasureStepV1]) -> TestResult<Vec<&'static
     Ok(classes)
 }
 
-/// Assert that every inventory row carries the replay claim derived by
-/// `ReplayClaimEvaluatorV1`, and that `CA(ELD1)` appears only on backup and
-/// Timeline-payload rows.
 fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
     let rows = receipt.inventories();
     let positives = receipt
@@ -7603,8 +7567,6 @@ fn memory_and_sqlite_differ_only_in_the_local_replica_row() -> TestResult {
     Ok(())
 }
 
-/// Check the positions and pins of `admission`, attempt `ordinal` after
-/// `source`.
 fn assert_attempt(
     step: &LocalErasureStepV1,
     ordinal: u64,
@@ -8016,7 +7978,6 @@ fn a_refused_signature_defers_the_step() -> TestResult {
 }
 
 /// `advance` commits one transition per call, in the order `step` would,
-/// and answers `Idle` once nothing is due.
 #[test]
 fn advance_commits_one_transition_per_call_until_idle() -> TestResult {
     for adapter in ADAPTERS {
@@ -8151,11 +8112,9 @@ fn the_driver_rejects_an_unverifiable_authorization_and_defers_an_expired_one() 
     Ok(())
 }
 
-/// A crash after the ERQ1 CAS, between an ELS1 and its
 /// lifecycle command, between the pending key-destruction phase and the
 /// tombstone, and between an owner effect with its ELO1 and the
 /// acknowledgement each resume to exactly the bytes of an uninterrupted
-/// run. A duplicated acknowledgement resumes to the same bytes.
 #[test]
 fn every_crash_window_resumes_to_identical_bytes() -> TestResult {
     let (receipt, states) = straight_run(&driver_store()?)?;
@@ -8302,9 +8261,6 @@ fn an_overflowing_sweep_is_skipped() -> TestResult {
     Ok(())
 }
 
-// The `export-recipient` owner withdraws the grantee's publication at the
-// host seam.
-
 use pos_core::LocalErasureRecipientExportWithdrawalV1;
 use pos_store::sqlite::{RecipientExportPublicationErrorV1, RecipientKeyOwnerV1};
 
@@ -8353,7 +8309,6 @@ impl PublishedExport {
 
 impl LocalStore {
     /// Compose `case` and recover a host over the store with `custody`
-    /// attached at composition, as the recipient export service does.
     fn custody_host(
         &self,
         case: &Case,
@@ -8507,7 +8462,6 @@ fn sign_owner_result(
     Ok(answer)
 }
 
-/// The grantee's publication of an affected Timeline is one
 /// `export-recipient` obligation, positive after its recipient-export
 /// withdrawal. The driven request completes, its ELO1 binds `CA(ELXW1)`,
 /// the catalog row and the stored ciphertext are gone, no serving read
@@ -8570,9 +8524,6 @@ fn a_consented_erasure_withdraws_the_grantee_export_positively() -> TestResult {
     Ok(())
 }
 
-/// Replaying a committed positive ELO1 writes the same bytes, including
-/// after a restart without custody. Once acknowledged, the executor does not
-/// dispatch the command again.
 #[test]
 fn a_replay_after_a_committed_withdrawal_commits_the_same_owner_result() -> TestResult {
     let (store, export, _) = dispatched_export_store()?;
@@ -8610,10 +8561,6 @@ fn a_replay_after_a_committed_withdrawal_commits_the_same_owner_result() -> Test
     Ok(())
 }
 
-/// Without custody, the withdrawal returns a negative result and keeps the
-/// export retracted. A host restarted with custody replays the unacknowledged
-/// command, commits a positive owner result for the same attempt, and
-/// completes the request.
 #[test]
 fn an_unacknowledged_negative_re_executes_and_turns_positive_with_custody() -> TestResult {
     let (store, export, command) = dispatched_export_store()?;
@@ -8648,10 +8595,6 @@ fn an_unacknowledged_negative_re_executes_and_turns_positive_with_custody() -> T
     Ok(())
 }
 
-/// A target without a publication, a publication outside the request's
-/// Timeline scope, and a malformed catalog row each resolve to nothing.
-/// The command returns the permanent negative `ArtifactDeletionFailed` and
-/// deletes nothing.
 #[test]
 fn an_unresolvable_export_target_is_a_permanent_negative() -> TestResult {
     let outside = TimelineId::new().to_string();
@@ -8673,9 +8616,6 @@ fn an_unresolvable_export_target_is_a_permanent_negative() -> TestResult {
     Ok(())
 }
 
-/// Crashes after T1, after the unlink, or after T2 leave the export retracted
-/// and unavailable. Replay completes the withdrawal with the same ELXW1 and
-/// ELO1 bytes as an uninterrupted run.
 ///
 /// Before T2 the owner step must still run, and it accepts an absent name
 /// only through the captured directory's custody (§5): a replay on a host
@@ -8728,9 +8668,6 @@ fn a_crash_inside_a_withdrawal_completes_with_identical_bytes() -> TestResult {
     Ok(())
 }
 
-/// The signer accepts the committed positive ELO1. It rejects an ELO1 for
-/// another attempt and rejects ELXW1 bytes that mismatch the recorded target,
-/// Timeline scope, or address.
 #[test]
 fn the_signer_signs_a_withdrawal_only_bound_to_its_recorded_disposition() -> TestResult {
     let (store, export, command) = dispatched_export_store()?;
@@ -8804,10 +8741,6 @@ fn the_signer_signs_a_withdrawal_only_bound_to_its_recorded_disposition() -> Tes
     Ok(())
 }
 
-/// A withdrawal first committed by another request binds that request's
-/// command. A later positive ELO1 for the same disposition signs. If the
-/// first ELO1 belongs to this command but its ELXW1 names another command,
-/// signing fails.
 #[test]
 fn the_signer_checks_the_command_only_of_the_first_committed_owner_result() -> TestResult {
     let foreign = LocalOwnerResultBindingV1 {
@@ -8867,8 +8800,6 @@ fn the_signer_checks_the_command_only_of_the_first_committed_owner_result() -> T
     Ok(())
 }
 
-/// While the row is only retracted, no positive ELO1 signs, even one
-/// retained with its ELXW1. The executor's committed negative result signs.
 #[test]
 fn the_signer_refuses_a_positive_owner_result_of_a_retracted_row() -> TestResult {
     let (store, export, command) = dispatched_export_store()?;
@@ -8904,7 +8835,6 @@ fn the_signer_refuses_a_positive_owner_result_of_a_retracted_row() -> TestResult
 /// `export-recipient` command: another class's dispatched command is a
 /// conflict on `SQLite` and on Memory alike, and nothing is withdrawn.
 /// Memory holds no publication, so it dispatches no `export-recipient`
-/// command.
 #[test]
 fn only_an_export_recipient_command_withdraws() -> TestResult {
     let (store, export, _) = dispatched_export_store()?;
@@ -8959,10 +8889,6 @@ fn signer_rotation(
     )
 }
 
-/// A routine role-2 key change is refused while any request pins a bundle.
-/// A compromise rotation requires installed TPS1 to revoke the old signer and
-/// each pinned bundle's root or signer.
-/// Re-requesting the current registered key is a no-op.
 #[test]
 fn a_new_signer_key_waits_for_every_pin_unless_the_tps1_revokes_it() -> TestResult {
     let new_key = rotated_signer().verifying_key().to_bytes();
@@ -9261,7 +9187,6 @@ fn the_projection_never_tells_an_unknown_id_from_another_subjects() -> TestResul
     Ok(())
 }
 
-/// The projection generation is the ERS1 ordinal times 2^16 plus the acknowledgements of
 /// the active attempt, so it rises
 /// with every committed step and never decreases; the acknowledgement
 /// counts are the frozen obligations and the effective positives, per
@@ -9346,10 +9271,8 @@ fn the_projection_follows_a_driven_request() -> TestResult {
     Ok(())
 }
 
-/// The store's redaction generation is 0 until the first ELCG1 commits, never decreases while a request is
 /// driven, and rises again with the next request's ELCG1; every projection
 /// reads the same store-wide value. Each ELCG1 still carries its own
-/// request's attempt position.
 #[test]
 fn the_redaction_generation_rises_across_requests() -> TestResult {
     let store = driver_store()?;
@@ -9517,8 +9440,6 @@ impl LocalStore {
     }
 }
 
-/// A closed admissions record refuses a fresh submission on both adapters.
-/// The Memory store is closed before its host owns it.
 #[test]
 fn a_closed_record_refuses_a_fresh_submission() -> TestResult {
     for adapter in ADAPTERS {
@@ -9539,10 +9460,6 @@ fn a_closed_record_refuses_a_fresh_submission() -> TestResult {
     Ok(())
 }
 
-/// With a closed `SQLite` admissions record reopened behind the host, an exact
-/// replay returns its state. The same key with another body conflicts. A
-/// fresh request is refused before subject checks and retains nothing;
-/// reopening the record allows subject checks again.
 #[test]
 fn a_closed_record_answers_the_exact_replay_and_retains_nothing() -> TestResult {
     let store = LocalStore::new(&GrantShape::standard())?;
@@ -9580,9 +9497,6 @@ fn a_closed_record_answers_the_exact_replay_and_retains_nothing() -> TestResult 
     Ok(())
 }
 
-/// A request admitted before the `SQLite` record closed survives the startup
-/// sweep and completes on a host restarted while the record is closed. The
-/// host still refuses a fresh request for the released subject.
 #[test]
 fn an_admitted_request_freezes_and_completes_while_admissions_are_closed() -> TestResult {
     let store = driver_store()?;
@@ -9609,8 +9523,6 @@ fn an_admitted_request_freezes_and_completes_while_admissions_are_closed() -> Te
     Ok(())
 }
 
-/// An unreadable `SQLite` record fails closed for a fresh request as
-/// `AdapterFailure` and retains nothing. An exact replay is still answered.
 #[test]
 fn an_unreadable_record_fails_closed_for_a_fresh_submission_only() -> TestResult {
     let store = LocalStore::new(&GrantShape::standard())?;

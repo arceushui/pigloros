@@ -1,5 +1,4 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! Staged Reducer admission and fresh per-candidate builds.
 
 use pos_core::community_lifecycle::MAX_STAGED_CALLBACK_BOUND_V1;
 use pos_core::staged_install::ProjectionSourceV1;

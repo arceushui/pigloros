@@ -20,7 +20,6 @@ use crate::control_framing;
 use crate::sandbox_provider_protocol::AuthenticatedRevocationAcknowledgement;
 use crate::selector::runtime_lifecycle::{CgroupPath, ProviderLifecyclePort};
 
-/// The peer's start-to-readiness bound.
 const PEER_START_TO_READINESS_BOUND: Duration = Duration::from_secs(5);
 const EXCHANGE_BOUND: Duration = Duration::from_millis(100);
 /// The forced cleanup's absolute bound, from the end of the exchange.

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-//! `piglor-gateway` — a local-first gateway with an HTTP interface.
 //!
 //! JSON HTTP envelope; CBOR payloads into [`pos_core::store::EventStore`]. The production serve
 //! composition ([`local_principal::local_gateway`]) requires host-bound Principal authorization
@@ -1235,7 +1234,6 @@ pub struct Gateway {
     /// Whether protected operations need [`Self::authorization`] (always set
     /// with it), so a composition without its authorizer fails closed.
     authorization_required: bool,
-    /// The Local erasure driver's admission hook, bound when its task is spawned.
     local_erasure_wake: Arc<std::sync::OnceLock<local_erasure_composition::LocalErasureTriggerV1>>,
     decision_previews: decision_preview::DecisionPreviewsV1,
 }

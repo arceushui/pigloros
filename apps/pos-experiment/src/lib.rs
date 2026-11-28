@@ -2,7 +2,6 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
-//! Experiment host and conformance tooling for `PiglorOS`.
 //!
 //! An [`Experiment`] composes plugins and runs them through a closed tick loop,
 //! driving drivers, validating event types, appending to the store, and folding

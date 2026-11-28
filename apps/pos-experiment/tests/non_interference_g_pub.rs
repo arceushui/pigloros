@@ -9,7 +9,6 @@
 //! - Replay and Fork drive the subject through the Experiment host.
 //! - Air-Gapped stays the typed non-executed `Unavailable`.
 //! - `NI-ARCHIVE-009` shares the subject; its RVA1 capture is exercised by
-//!   `non_interference_g_archive.rs`.
 //!
 //! Every executed case must:
 //! - be equal at every surface;

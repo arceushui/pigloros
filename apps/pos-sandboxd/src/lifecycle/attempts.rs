@@ -49,13 +49,6 @@
 //! lifecycle was quarantined, so no grant can use the freed reservation. An
 //! attempt that ended before it started releases its input at once.
 //!
-//! The ownership table and its tombstones live in memory for this runtime
-//! only. A restarted provider forgets them. This is safe because the selector
-//! issues a fresh, nonzero `AttemptId` for every attempt and fences the
-//! previous runtime with SIR1 before opening a new one. A stale grant of a
-//! reconciled attempt cannot then be replayed into the new runtime, and
-//! restart reconciliation removes every attempt the previous runtime left
-//! behind.
 //!
 //! The attempt steps are ports, so the composition is exercised without
 //! systemd, mountfsd or a kernel mount; production composes

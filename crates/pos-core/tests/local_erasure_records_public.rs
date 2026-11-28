@@ -1,6 +1,3 @@
-//! Public local-erasure record tests for round trips, content addresses,
-//! canonical-only decoders, and record validation.
-
 use ciborium::value::Value;
 use pos_core::{
     local_erasure_bundle_signing_message_v1, local_erasure_coordinator_v1,
@@ -1573,7 +1570,6 @@ const REPLICA_PURGE: LocalErasureReplicaPurgeV1 = LocalErasureReplicaPurgeV1 {
     replica_id: reference(48),
 };
 
-/// One ELXW1 recipient-export withdrawal.
 fn withdrawal() -> Result<LocalErasureRecipientExportWithdrawalV1, Box<dyn std::error::Error>> {
     Ok(LocalErasureRecipientExportWithdrawalV1 {
         request: reference(52),
@@ -1911,7 +1907,6 @@ fn each_owner_effect_retains_only_its_own_record() -> TestResult {
         assert_eq!(prepared.owner_result().tag(), "ELO1");
         assert!(prepared.key_tombstone().is_none());
         assert!(prepared.existing_tombstone().is_none());
-        // Only ELCG1 raises the store's redaction generation.
         assert_eq!(
             prepared.raises_redaction_generation(),
             tag == "ELCG1",
@@ -1944,7 +1939,6 @@ fn each_owner_effect_retains_only_its_own_record() -> TestResult {
 
 /// An ELNEG1 commits only under a binding that carries its command, owner
 /// reference and closed error code, and its ELO1 binds it by its content
-/// address. Any other binding is refused.
 #[test]
 fn a_negative_effect_is_bound_only_by_its_matching_elo1() -> TestResult {
     let effect = negative(ErasureErrorV1::BackupInventoryIncomplete);
@@ -2002,8 +1996,6 @@ fn a_negative_effect_is_bound_only_by_its_matching_elo1() -> TestResult {
     Ok(())
 }
 
-/// The ELADM1 binding round-trips, preserves its golden bytes and address,
-/// and rejects an epoch of zero on both encode and decode.
 #[test]
 fn the_submission_binding_record_round_trips_and_needs_an_epoch() -> TestResult {
     let admission = LocalErasureAdmissionV1 {
@@ -2065,7 +2057,6 @@ fn the_submission_binding_record_round_trips_and_needs_an_epoch() -> TestResult 
 }
 
 /// A withdrawal effect retains its ELXW1, binds it by its content address,
-/// and keeps its parsed fields for the adapter's row checks;
 /// no other effect carries them.
 #[test]
 fn a_withdrawal_effect_keeps_its_parsed_binding() -> TestResult {

@@ -1,14 +1,9 @@
-//! Domain fallback composition: candidate facts, validation and triggers.
 //!
-//! This module holds the `pos-runtime` seams for domain fallback composition:
 //!
 //! - the facts-only community registration path. It registers a candidate in
 //!   a scratch [`PluginRegistry`] behind a [`FallbackDriverShellV1`], a stub
-//!   Driver that is never stepped, so no handle and no worker exist;
 //! - the derivation and enforcement of [`RequiredPluginV1`] from IMK1;
 //! - the scratch validation of a candidate against the primary, rules 1-7;
-//! - the trigger-eligibility classifier;
-//! - runtime declaration of an eligible fallback.
 
 use std::collections::BTreeSet;
 use std::time::Duration;

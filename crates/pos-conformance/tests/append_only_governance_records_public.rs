@@ -1,8 +1,4 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! ADR-062 Revision 8 slice G3 (#1238): the seven append-only governance records (CWV1, CCF1,
-//! CCR1, CIA1, CWD1, CRT1, CPR1) through their public codecs and validators, with the owner
-//! decisions of wiki `ADR-062_R8_Governance_Records` (2026-11-06).
-//!
 //! Every fixture is a small in-memory record; nothing here materializes an archive. The file
 //! name sorts this suite before the slow `bundle_contract_*` suites, so mutants of the
 //! governance modules are killed early in the bounded diff-mutation test phase. The record

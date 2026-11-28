@@ -52,12 +52,8 @@ def problem_code(baseline: dict) -> dict:
 UNROUTED_PATHS = Path(__file__).resolve().parent / "data/gateway_unrouted_paths.json"
 TIMELINES = "/v1/timelines"
 EVENTS = "/v1/timelines/{timeline_id}/events"
-# A Draft creation that answers `201`, in a family that remains Draft.
-# Keep its Draft subject now that Decision Preview routes are served.
 PREVIEW_ACTIONS = "/v1/decision-previews/{preview_id}/actions"
-# A Draft admission that answers `202`.
 ENSEMBLES = "/v1/decision-previews/{preview_id}/ensembles"
-# A Draft read that answers an enveloped resource.
 PREVIEW_EVIDENCE = "/v1/decision-previews/{preview_id}/evidence"
 
 
@@ -623,7 +619,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         rejected(lambda d: d["profiles"][0].update(registration_profile_id="live-local-v1"))
         rejected(lambda d: d["profiles"][1].update(registration_profile_id=None))
         rejected(lambda d: d["profiles"][1].update(startup_predicates=["linux"]))
-        # Registration identity is required in both modes. The no-route predicate is Air-Gapped only.
         rejected(lambda d: d["profiles"][0].update(registration_profile_id=None))
         rejected(lambda d: d["profiles"][0].update(
             startup_predicates=d["profiles"][0]["startup_predicates"][:5]))
@@ -720,7 +715,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertTrue(subject.schema_errors({**committed, "state": state}, schema))
         for state in ("committed", "projected", "complete", "exported", "degraded"):
             self.assertTrue(subject.schema_errors({**admitted, "state": state}, schema))
-        # `failure` is an object exactly when the preview failed.
         code = {"code": "input-deleted"}
         self.assertTrue(subject.schema_errors({**failed, "failure": None}, schema))
         self.assertTrue(subject.schema_errors({**admitted, "failure": code}, schema))
@@ -1419,7 +1413,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_compatibility(contract(), baseline=baseline)
 
     def test_every_response_is_declared_no_store(self) -> None:
-        # Every operation response and the shared problem response require the same
         # `Cache-Control: no-store` header, and the baseline freezes it.
         subject = contract()
         header = subject.resolve({"$ref": "#/components/headers/CacheControl"})
@@ -1442,7 +1435,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assert_breaking(document, "a required response header became optional")
 
     def test_the_redaction_generation_is_an_optional_erasure_member(self) -> None:
-        # An `Erasure` may carry this member as a non-negative integer.
         subject = contract()
         operation = self.operation(subject, "GET", "/v1/me/erasures/x")
         body = example("client-cache-erasure-redacted")["response"]["body"]

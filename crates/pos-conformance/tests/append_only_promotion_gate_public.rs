@@ -1,6 +1,4 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! Public contract tests for the CHS1 per-profile history chain and the
-//! Candidate -> Stable promotion gate.
 //!
 //! Every fixture is a small synthetic in-memory record built here; nothing materializes an
 //! archive, and the two "implementations" of the positive test are test data, not a claim. The

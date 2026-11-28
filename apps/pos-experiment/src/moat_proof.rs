@@ -1,8 +1,6 @@
-//! Parameterized conformance proof kernel.
 //!
 //! The kernel composes the existing Tick Boundary host with the versioned
 //! World plugin and two deliberately small, swappable proof Plugins. It is an
-//! engineering evaluator for the user-parameterized fixture contract.
 
 use crate::{Experiment, ExperimentConfig, ExperimentError, ExperimentSession, StopCondition};
 use pos_conformance::{

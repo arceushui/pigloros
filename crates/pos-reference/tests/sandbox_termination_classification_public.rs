@@ -1,13 +1,5 @@
-//! Public terminal-classifier coverage for stdin and launch failures.
 //!
-//! An independent oracle checks candidate ordering, completion conditions,
-//! and numeric result codes.
 //!
-//! The full Cartesian product of coded and null dimensions has about 2 x 10^9
-//! points. The tests cover it by decomposition. The classifier selects
-//! `select(contradiction, candidates, completed)`. Each candidate row reads a
-//! few fields, and selection reads the candidate set, contradiction, and
-//! `Completed` conditions. The tests therefore:
 //!
 //! * enumerate, in counted groups, the full product of the fields that
 //!   interact within one or more rows (including a cross group of service,
@@ -34,7 +26,6 @@ use pos_reference::sandbox_provider_protocol::{
 const GRACE: u64 = 1_000_000_000;
 /// `SIGXFSZ` on `x86_64` and `aarch64`.
 const SIGXFSZ: u8 = 25;
-/// Every terminal code in classifier precedence order.
 const CODES: [TerminalCode; 10] = [
     TerminalCode::Cancelled,
     TerminalCode::CleanupFailed,
@@ -190,7 +181,6 @@ const CAPTURES: [Option<OutputCaptureFacts>; 5] = [
     Some(capture(true, true)),
 ];
 const OUTPUT_TRANSFERS: [Option<bool>; 3] = [None, Some(true), Some(false)];
-/// `adapter-input` null, complete, or incomplete.
 const FEEDS: [Option<bool>; 3] = [None, Some(true), Some(false)];
 const BOOLS: [bool; 2] = [false, true];
 
@@ -272,8 +262,6 @@ const fn unstarted() -> TerminationFacts {
     }
 }
 
-// Independent oracle for the classifier's numeric result codes.
-
 #[derive(Debug, Eq, PartialEq)]
 struct Expected {
     contradiction: Option<u8>,
@@ -349,7 +337,6 @@ const fn counter_values(counters: &CgroupCounters) -> [u64; 6] {
     ]
 }
 
-/// Required evidence is missing for the current progress state, including
 /// `adapter-input` at progress 2.
 const fn oracle_missing(facts: &TerminationFacts) -> bool {
     let progress = facts.progress as u8;
@@ -371,10 +358,6 @@ const fn oracle_missing(facts: &TerminationFacts) -> bool {
         || oracle_unit_evidence_missing(facts)
 }
 
-/// `baseline` is present only when `unit` is present, and `terminal` is
-/// present only when `baseline` is present. An unreadable
-/// `ActiveEnterTimestampMonotonic` is missing evidence. Read `D` once the
-/// start job is done.
 const fn oracle_unit_evidence_missing(facts: &TerminationFacts) -> bool {
     let done = matches!(facts.start_job, Some(StartJobResult::Done));
     let has_unit = facts.unit.is_some();
@@ -398,7 +381,6 @@ fn oracle_watchdog_reached(facts: &TerminationFacts) -> bool {
 fn oracle_code_two(facts: &TerminationFacts, contradiction: Option<u8>) -> bool {
     let result = code_of(facts.service, |service| service.result as u8);
     let ending = code_of(facts.ending, |ending| ending as u8);
-    // A zero or absent `D` has no deadline to time out before.
     let enforcement = (in_set(ending, &[1, 2, 6, 7]) && result != Some(3))
         || (result == Some(3)
             && facts.terminal.is_some()
@@ -490,7 +472,6 @@ fn oracle_candidates(facts: &TerminationFacts, contradiction: Option<u8>) -> [bo
     ]
 }
 
-/// The six conditions for the `Completed` result.
 fn oracle_completed(facts: &TerminationFacts) -> bool {
     facts.progress as u8 == 2
         && code_of(facts.start_job, |job| job as u8) == Some(0)
@@ -704,8 +685,6 @@ fn every_lifecycle_code_and_status_is_placed_exactly_once() {
     let (points, fallbacks) = lifecycle(&LAUNCH);
     assert_eq!(points, 3 * 9 * 7 * 14 * 3 * 3 * 4 * 3);
     assert!(fallbacks > 0);
-    // The final two launch failures are candidates at every point, so they
-    // add no fallback point.
     let (r10_points, r10_fallbacks) = lifecycle(&LAUNCH[..7]);
     assert_eq!(r10_points, 3 * 7 * 7 * 14 * 3 * 3 * 4 * 3);
     assert_eq!(fallbacks, r10_fallbacks);
@@ -1156,8 +1135,6 @@ fn random_concrete_facts_classify_as_the_oracle_and_only_by_their_class() {
     }
 }
 
-// Named outcomes and focused classifier examples.
-
 #[test]
 fn tme1_a_is_completed() {
     let classification = completed().classify();
@@ -1584,7 +1561,6 @@ fn an_unreadable_activation_is_missing_evidence_once_a_unit_exists() {
         .candidates()
         .contains(TerminalCode::CleanupFailed));
     // A failed start job may leave the activation unset: no `D`, still the
-    // protocol failure applies, with no missing evidence.
     let failed_start = TerminationFacts {
         progress: AttemptProgressCode::StartedNotReleased,
         start_job: Some(StartJobResult::Failed),
@@ -1610,9 +1586,6 @@ fn an_unreadable_activation_is_missing_evidence_once_a_unit_exists() {
     assert_eq!(revoked.classify().code(), Some(TerminalCode::Cancelled));
 }
 
-// A zero `watchdog-deadline` is missing evidence only after a completed start
-// job with `unit` present. Otherwise it selects no code and is not an
-// enforcement disagreement.
 #[test]
 fn a_zero_watchdog_deadline_is_missing_evidence_only_after_a_done_start_with_a_unit() {
     let started = |start_job| TerminationFacts {
@@ -1800,7 +1773,6 @@ fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
         ),
         (launch(LaunchFailure::StdioChannelFailed), vec![9], false),
         (launch(LaunchFailure::AdmissionClosed), vec![2], true),
-        // TME1-G and TME1-H.
         (launch(LaunchFailure::NetworkSetupFailed), vec![9], false),
         (launch(LaunchFailure::ReplayUnavailable), vec![10], false),
     ] {

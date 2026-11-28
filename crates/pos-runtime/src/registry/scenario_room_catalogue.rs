@@ -1,5 +1,3 @@
-//! Plugin registrations available for use in a Scenario Room.
-
 use pos_core::Plugin;
 
 use super::catalogue::{first_broken_link, HostCatalogueEntryV1, InstalledPluginFactoryV1};
