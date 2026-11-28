@@ -1,0 +1,166 @@
+//! The materialization's own CSB1 and CPV1 (ADR-129 revision 9, R9.7
+//! "Bindings"; owner decision of 2026-11-28 on #560, an R9.7 erratum
+//! candidate).
+//!
+//! They are `Control` records of identity `M_id` over `input_identity` =
+//! `H(CPE1)`:
+//!
+//! - the CSB1 coverage rows are one `[typed input ref digest, scope set
+//!   digest]` per Observation input (the CES1 refs, or the one
+//!   `SourceGenesis` ref of an empty cut), and its scope members are the
+//!   materialization's distinct scope rows;
+//! - the CPV1 source roots are those same typed input refs, its rule bundle
+//!   the CDP1 `execution_profile_digest` and its budget identity the pass's
+//!   CBQ1 digest, for a materialization has no CBQ1 of its own.
+//!
+//! The Observation CPN1 carries the two digests, so the pipeline calls
+//! [`CommunityObservationSourcesV1::evidence`] before
+//! [`CommunityObservationSourcesV1::finish`].
+
+use pos_core::community_lifecycle::{
+    CommunityArtifactOperationV1, CommunityLifecycleErrorV1 as Error,
+    CommunityObservationEventRowV1, CommunityOriginalProvenanceInputV1,
+    CommunityOriginalProvenanceV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
+    CommunityScopeCoverageRowV1, CommunityScopeCoverageRowsV1, CommunityScopeMembersV1,
+    CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
+};
+use pos_core::{Hash, TimelineId};
+use zeroize::Zeroizing;
+
+use super::{distinct_members, scope_digest, CommunityObservationSourcesV1};
+
+/// Inputs of the materialization's CSB1 and CPV1 from the Reserve pipeline.
+#[derive(Clone, Copy)]
+pub struct CommunityObservationEvidenceInputV1<'a> {
+    /// The domain's store incarnation.
+    pub store_incarnation: [u8; 16],
+    /// The CES1 ARD1 registration address of each row, in row order.
+    pub source_registrations: &'a [Hash],
+    /// One `[U, request_digest]` Event-history `read` row per owning
+    /// Timeline, sorted by U (R9.5).
+    pub authority_rows: &'a [(TimelineId, Hash)],
+    /// The pass's CBQ1 digest.
+    pub budget_identity: Hash,
+}
+
+/// The materialization's CSB1 and CPV1 with their digests.
+pub struct CommunityObservationEvidenceV1 {
+    /// Canonical CSB1.
+    pub scope_binding: Zeroizing<Vec<u8>>,
+    /// `H(CSB1)`, the Observation CPN1's `scope_binding_digest`.
+    pub scope_binding_digest: Hash,
+    /// Canonical CPV1.
+    pub provenance: Zeroizing<Vec<u8>>,
+    /// `H(CPV1)`, the Observation CPN1's `provenance_digest`.
+    pub provenance_digest: Hash,
+    /// `H(CPE1)`, the `input_identity` of both records and of the CAU1.
+    pub source_proof_digest: Hash,
+}
+
+impl CommunityObservationSourcesV1 {
+    /// Stage 1.5: mint the CSB1 and CPV1 the Observation CPN1 binds.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` when the registrations do not match the rows
+    /// or the authority rows are not exactly one per owning Timeline, and
+    /// the record errors of CPE1, CSB1 and CPV1 (`BoundsExceeded` over 4096
+    /// coverage rows).
+    pub fn evidence(
+        &self,
+        input: CommunityObservationEvidenceInputV1<'_>,
+    ) -> Result<CommunityObservationEvidenceV1, Error> {
+        let (proof, rows, _) = self.proof(input.source_registrations, input.authority_rows)?;
+        let identity = proof.digest();
+        let (scope_binding, scope_binding_digest) =
+            self.scope_binding(input.store_incarnation, identity, &rows)?;
+        let refs = self.input_refs(rows);
+        let provenance = self.provenance(input, identity, (&refs, scope_binding_digest))?;
+        Ok(CommunityObservationEvidenceV1 {
+            scope_binding,
+            scope_binding_digest,
+            provenance: provenance.0,
+            provenance_digest: provenance.1,
+            source_proof_digest: identity,
+        })
+    }
+
+    /// The `Control` operation of this materialization: `M_id`.
+    const fn control(&self) -> CommunityArtifactOperationV1 {
+        CommunityArtifactOperationV1::Control(self.operation_id)
+    }
+
+    /// The CSB1 over the rows' refs, with each CES1 input's own scope set.
+    fn scope_binding(
+        &self,
+        store_incarnation: [u8; 16],
+        identity: Hash,
+        rows: &[CommunityObservationEventRowV1],
+    ) -> Result<(Zeroizing<Vec<u8>>, Hash), Error> {
+        let coverage = self.coverage(rows)?;
+        let members = distinct_members(&self.scope_rows());
+        CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
+            store_incarnation,
+            timeline: self.timeline,
+            generation: self.generation,
+            operation: self.control(),
+            input_identity: identity,
+            coverage_rows: CommunityScopeCoverageRowsV1::from_rows(&coverage),
+            scope_members: CommunityScopeMembersV1::from_members(&members),
+            policy_revision: self.policy_revision,
+            evidence_not_after_micros: self.evidence_not_after_micros,
+        })
+        .map(|scope| (scope.to_canonical_cbor(), scope.digest()))
+    }
+
+    /// The CPV1 over `refs` bound to the CSB1 digest.
+    fn provenance(
+        &self,
+        input: CommunityObservationEvidenceInputV1<'_>,
+        identity: Hash,
+        (refs, scope_binding_digest): (&[CommunityTypedInputRefV1<'_>], Hash),
+    ) -> Result<(Zeroizing<Vec<u8>>, Hash), Error> {
+        CommunityOriginalProvenanceV1::new(CommunityOriginalProvenanceInputV1 {
+            store_incarnation: input.store_incarnation,
+            timeline: self.timeline,
+            generation: self.generation,
+            operation: self.control(),
+            input_identity: identity,
+            scope_binding_digest,
+            source_root_refs: CommunityTypedInputRefsV1::from_references(refs),
+            rule_bundle_digest: self.rule_bundle_digest,
+            budget_identity: input.budget_identity,
+            evidence_not_after_micros: self.evidence_not_after_micros,
+        })
+        .map(|provenance| (provenance.to_canonical_cbor(), provenance.digest()))
+    }
+
+    /// One coverage row per input ref, strictly ascending by ref digest: a
+    /// CES1 ref covers its source's one scope row, the `SourceGenesis` ref
+    /// of an empty cut covers the empty scope.
+    fn coverage(
+        &self,
+        rows: &[CommunityObservationEventRowV1],
+    ) -> Result<Vec<CommunityScopeCoverageRowV1>, Error> {
+        if let Some((timeline, genesis_chain_hash)) = self.genesis {
+            let genesis = CommunityTypedInputRefV1::SourceGenesis {
+                timeline,
+                genesis_chain_hash,
+            };
+            return scope_digest(&[]).map(|scope_set_digest| {
+                vec![CommunityScopeCoverageRowV1 {
+                    typed_input_ref_digest: genesis.digest(),
+                    scope_set_digest,
+                }]
+            });
+        }
+        let mut coverage: Vec<CommunityScopeCoverageRowV1> = rows
+            .iter()
+            .map(|row| CommunityScopeCoverageRowV1 {
+                typed_input_ref_digest: row.source.typed_ref().digest(),
+                scope_set_digest: row.source.source_scope_binding_digest,
+            })
+            .collect();
+        coverage.sort_by_key(|row| row.typed_input_ref_digest);
+        Ok(coverage)
+    }
+}

@@ -39,9 +39,9 @@ use pos_core::community_lifecycle::{
     CommunityNativeNodeV1, CommunityObservationEventRowV1, CommunityObservationSourceInputV1,
     CommunityObservationSourceV1, CommunityObservationValueInputV1, CommunityObservationValueV1,
     CommunityPassGraphTermsV1, CommunityPassObservationV1, CommunityPassTermsV1,
-    CommunityProtectionSizesV1, CommunityReducerBindingV1, CommunityScopeMemberV1,
-    CommunityScopeMembersV1, CommunitySourceCatalogueV1, CommunityTypedInputRefV1,
-    CommunityTypedInputRefsV1, COMMUNITY_FOLD_BUDGET_MICROS_V1,
+    CommunityProducerBindingV1, CommunityProtectionSizesV1, CommunityReducerBindingV1,
+    CommunityScopeMemberV1, CommunityScopeMembersV1, CommunitySourceCatalogueV1,
+    CommunityTypedInputRefV1, CommunityTypedInputRefsV1, COMMUNITY_FOLD_BUDGET_MICROS_V1,
     COMMUNITY_NATIVE_EVENT_EXTRACTOR_RULE_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
     MAX_COMMUNITY_OBSERVATION_EVENTS_V1, MAX_COMMUNITY_RECORDED_CONSUMERS_V1,
     MAX_COMMUNITY_SOURCE_RULE_TEXT_BYTES_V1, MAX_STAGED_CALLBACK_BOUND_V1,
@@ -55,6 +55,9 @@ use zeroize::Zeroizing;
 
 use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
+
+mod evidence;
+pub use evidence::{CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1};
 
 /// One prefix Event as the publisher folded it (R9.6).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,6 +174,10 @@ pub struct CommunityObservationSourcesV1 {
     observation_value: Zeroizing<Vec<u8>>,
     observation_value_digest: Hash,
     evidence_not_after_micros: u64,
+    /// The CDP1 `source_catalogue_digest`, the CSB1 `policy_revision`.
+    policy_revision: Hash,
+    /// The CDP1 `execution_profile_digest`, the CPV1 `rule_bundle_digest`.
+    rule_bundle_digest: Hash,
 }
 
 /// The materialization's share of a pass quote (ADR-129 revisions 10 and
@@ -213,6 +220,13 @@ type MintedGroup = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
 /// One minted CPN1: its canonical bytes and reference.
 type MintedNode = (Zeroizing<Vec<u8>>, CommunityNativeNodeReferenceV1);
 
+/// One minted CPE1 with its rows and its `authority_request_digest`.
+type MintedProof = (
+    CommunityObservationSourceV1,
+    Vec<CommunityObservationEventRowV1>,
+    Hash,
+);
+
 /// Stage-2 output: the CPE1 and the Observation CPN1 with its groups.
 pub struct CommunityObservationRecordsV1 {
     /// Canonical CPE1.
@@ -225,6 +239,21 @@ pub struct CommunityObservationRecordsV1 {
     pub observation_node: Zeroizing<Vec<u8>>,
     /// The Observation CPN1 reference.
     pub observation_reference: CommunityNativeNodeReferenceV1,
+}
+
+impl CommunityObservationRecordsV1 {
+    /// The CMI1 producer of the COV1: `[0, Observation CPN1 ref]` (R9.7).
+    #[must_use]
+    pub const fn value_producer(&self) -> CommunityProducerBindingV1 {
+        CommunityProducerBindingV1::Native(self.observation_reference)
+    }
+
+    /// The CMI1 producer of the CPE1 and of each newly minted CES1:
+    /// `[1, H(CPE1)]` (R9.7).
+    #[must_use]
+    pub const fn control_producer(&self) -> CommunityProducerBindingV1 {
+        CommunityProducerBindingV1::Control(self.source_proof_digest)
+    }
 }
 
 /// Stage 1: re-check the cut and mint its CES1s and COV1.
@@ -567,6 +596,13 @@ impl Shared<'_> {
 
 /// `H("ScopeSet", preferred array of the sorted, distinct rows)` (§3).
 fn scope_digest(members: &[CommunityScopeMemberV1]) -> Result<Hash, Error> {
+    CommunityScopeMembersV1::from_members(&distinct_members(members))
+        .to_canonical_cbor()
+        .map(|rows| scope_set_digest(&rows))
+}
+
+/// The sorted, distinct scope rows of `members` (CSM1 row order).
+fn distinct_members(members: &[CommunityScopeMemberV1]) -> Vec<CommunityScopeMemberV1> {
     let mut members = members.to_vec();
     let key = |member: &CommunityScopeMemberV1| {
         (
@@ -578,9 +614,7 @@ fn scope_digest(members: &[CommunityScopeMemberV1]) -> Result<Hash, Error> {
     };
     members.sort_by_key(key);
     members.dedup_by_key(|member| key(member));
-    CommunityScopeMembersV1::from_members(&members)
-        .to_canonical_cbor()
-        .map(|rows| scope_set_digest(&rows))
+    members
 }
 
 /// Mint one CES1 per Event and the COV1 under `M_id`.
@@ -646,6 +680,11 @@ fn mint_sources(
                         observation_value: value.to_canonical_cbor(),
                         observation_value_digest: value.digest(),
                         evidence_not_after_micros: horizon,
+                        policy_revision: installation.profile.as_input().source_catalogue_digest,
+                        rule_bundle_digest: installation
+                            .profile
+                            .as_input()
+                            .execution_profile_digest,
                     })
                 })
         })
@@ -855,19 +894,46 @@ impl CommunityObservationSourcesV1 {
         &self,
         bindings: CommunityObservationBindingsV1<'_>,
     ) -> Result<CommunityObservationRecordsV1, Error> {
-        let covered = bindings
-            .authority_rows
+        let (proof, rows, authority) =
+            self.proof(bindings.source_registrations, bindings.authority_rows)?;
+        let refs = self.input_refs(rows);
+        self.nodes(bindings, authority, &refs).map(
+            |(input_groups, (observation_node, observation_reference))| {
+                CommunityObservationRecordsV1 {
+                    source_proof: proof.to_canonical_cbor(),
+                    source_proof_digest: proof.digest(),
+                    input_groups,
+                    observation_node,
+                    observation_reference,
+                }
+            },
+        )
+    }
+
+    /// The CPE1 over `registrations` and `authority_rows`, with its rows and
+    /// its `authority_request_digest`.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` when the registrations do not match the rows
+    /// or the authority rows are not exactly one per owning Timeline, and
+    /// the CPE1 record errors.
+    fn proof(
+        &self,
+        registrations: &[Hash],
+        authority_rows: &[(TimelineId, Hash)],
+    ) -> Result<MintedProof, Error> {
+        let covered = authority_rows
             .iter()
             .map(|(timeline, _)| *timeline)
             .eq(self.owning_timelines.iter().copied());
-        if !covered || bindings.source_registrations.len() != self.sources.len() {
+        if !covered || registrations.len() != self.sources.len() {
             return Err(Error::InvalidBinding);
         }
-        let authority = community_event_source_authority_digest_v1(bindings.authority_rows)?;
+        let authority = community_event_source_authority_digest_v1(authority_rows)?;
         let rows: Vec<CommunityObservationEventRowV1> = self
             .sources
             .iter()
-            .zip(bindings.source_registrations)
+            .zip(registrations)
             .map(|(source, registration)| CommunityObservationEventRowV1 {
                 logical_seq: source.logical_seq,
                 event_id: source.event_id,
@@ -880,30 +946,19 @@ impl CommunityObservationSourcesV1 {
                 },
             })
             .collect();
-        let refs = self.input_refs(rows.clone());
-        let proof = CommunityObservationSourceV1::new(CommunityObservationSourceInputV1 {
+        CommunityObservationSourceV1::new(CommunityObservationSourceInputV1 {
             operation_id: self.operation_id,
             timeline: self.timeline,
             generation: self.generation,
             through_seq: self.through_seq,
-            event_rows: rows,
+            event_rows: rows.clone(),
             reducer_policy_bindings: self.consumers.clone(),
             observation_value_digest: self.observation_value_digest,
             scope_union_digest: self.scope_union_digest,
             authority_request_digest: authority,
             evidence_not_after_micros: self.evidence_not_after_micros,
-        })?;
-        self.nodes(bindings, authority, &refs).map(
-            |(input_groups, (observation_node, observation_reference))| {
-                CommunityObservationRecordsV1 {
-                    source_proof: proof.to_canonical_cbor(),
-                    source_proof_digest: proof.digest(),
-                    input_groups,
-                    observation_node,
-                    observation_reference,
-                }
-            },
-        )
+        })
+        .map(|proof| (proof, rows, authority))
     }
 
     /// The Observation's Event-source inputs in canonical order: one mode-2

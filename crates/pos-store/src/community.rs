@@ -71,6 +71,7 @@ pub use native_graph::{
 pub use observation::{
     prepare_community_observation_v1, CommunityObservationBindingsV1,
     CommunityObservationConsumerV1, CommunityObservationEventV1,
+    CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
     CommunityObservationMaterializationV1, CommunityObservationPassV1, CommunityObservationQuoteV1,
     CommunityObservationRecordsV1, CommunityObservationSourcesV1,
