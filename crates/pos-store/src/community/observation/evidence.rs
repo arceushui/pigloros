@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use super::{distinct_members, scope_digest, CommunityObservationSourcesV1};
 
 /// Inputs of the materialization's CSB1 and CPV1 from the Reserve pipeline.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct CommunityObservationEvidenceInputV1<'a> {
     /// The domain's store incarnation.
     pub store_incarnation: [u8; 16],
@@ -63,8 +63,12 @@ impl CommunityObservationSourcesV1 {
     /// # Errors
     /// Returns `InvalidBinding` when the registrations do not match the rows
     /// or the authority rows are not exactly one per owning Timeline, and
-    /// the record errors of CPE1, CSB1 and CPV1 (`BoundsExceeded` over 4096
-    /// coverage rows).
+    /// the record errors of CPE1, CSB1 and CPV1. A cut holds at most 4096
+    /// Events, the CSB1 coverage-row bound, so no admitted cut exceeds it.
+    ///
+    /// `finish` must be given the same registrations and authority rows: a
+    /// different value changes `H(CPE1)` away from the `input_identity` both
+    /// records bind.
     pub fn evidence(
         &self,
         input: CommunityObservationEvidenceInputV1<'_>,

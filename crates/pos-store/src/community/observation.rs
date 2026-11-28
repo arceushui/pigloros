@@ -922,30 +922,9 @@ impl CommunityObservationSourcesV1 {
         registrations: &[Hash],
         authority_rows: &[(TimelineId, Hash)],
     ) -> Result<MintedProof, Error> {
-        let covered = authority_rows
-            .iter()
-            .map(|(timeline, _)| *timeline)
-            .eq(self.owning_timelines.iter().copied());
-        if !covered || registrations.len() != self.sources.len() {
-            return Err(Error::InvalidBinding);
-        }
+        self.check_cut(registrations, authority_rows)?;
         let authority = community_event_source_authority_digest_v1(authority_rows)?;
-        let rows: Vec<CommunityObservationEventRowV1> = self
-            .sources
-            .iter()
-            .zip(registrations)
-            .map(|(source, registration)| CommunityObservationEventRowV1 {
-                logical_seq: source.logical_seq,
-                event_id: source.event_id,
-                payload_hash: source.payload_hash,
-                source: CommunityEventSourceRefV1 {
-                    owner_reference: self.owner_reference,
-                    artifact_digest: source.digest,
-                    registration_address: *registration,
-                    source_scope_binding_digest: source.scope_binding_digest,
-                },
-            })
-            .collect();
+        let rows = self.event_rows(registrations);
         CommunityObservationSourceV1::new(CommunityObservationSourceInputV1 {
             operation_id: self.operation_id,
             timeline: self.timeline,
@@ -959,6 +938,45 @@ impl CommunityObservationSourcesV1 {
             evidence_not_after_micros: self.evidence_not_after_micros,
         })
         .map(|proof| (proof, rows, authority))
+    }
+
+    /// One registration per row and one authority row per owning Timeline.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` otherwise.
+    fn check_cut(
+        &self,
+        registrations: &[Hash],
+        authority_rows: &[(TimelineId, Hash)],
+    ) -> Result<(), Error> {
+        let covered = authority_rows
+            .iter()
+            .map(|(timeline, _)| *timeline)
+            .eq(self.owning_timelines.iter().copied());
+        if covered && registrations.len() == self.sources.len() {
+            Ok(())
+        } else {
+            Err(Error::InvalidBinding)
+        }
+    }
+
+    /// The CPE1 rows over `registrations`, one per source, in row order.
+    fn event_rows(&self, registrations: &[Hash]) -> Vec<CommunityObservationEventRowV1> {
+        self.sources
+            .iter()
+            .zip(registrations)
+            .map(|(source, registration)| CommunityObservationEventRowV1 {
+                logical_seq: source.logical_seq,
+                event_id: source.event_id,
+                payload_hash: source.payload_hash,
+                source: CommunityEventSourceRefV1 {
+                    owner_reference: self.owner_reference,
+                    artifact_digest: source.digest,
+                    registration_address: *registration,
+                    source_scope_binding_digest: source.scope_binding_digest,
+                },
+            })
+            .collect()
     }
 
     /// The Observation's Event-source inputs in canonical order: one mode-2

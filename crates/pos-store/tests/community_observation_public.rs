@@ -15,17 +15,14 @@ use std::time::Duration;
 use ciborium::Value;
 use pos_core::community_lifecycle::{
     community_catalogue_owner_reference_v1, community_observation_materialization_id_v1,
-    ArtifactRefV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
-    CommunityDurableProfileV1, CommunityEventSourceV1, CommunityInputIndexV1,
-    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1, CommunityNativeNodeV1,
-    CommunityObservationSourceV1, CommunityObservationValueV1, CommunityPassGraphTermsV1,
+    ArtifactRefV1, CommunityArtifactOperationV1, CommunityDurableBackendV1,
+    CommunityDurableProfileInputV1, CommunityDurableProfileV1, CommunityEventSourceV1,
+    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1,
+    CommunityNativeNodeV1, CommunityObservationSourceV1, CommunityObservationValueV1,
+    CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1, CommunityProducerBindingV1,
     CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
-    CommunityReducerBindingV1, CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
-    CommunityTypedInputRefV1,
-};
-use pos_core::community_lifecycle::{
-    CommunityArtifactOperationV1, CommunityOriginalProvenanceV1, CommunityProducerBindingV1,
-    CommunityScopeBindingV1,
+    CommunityReducerBindingV1, CommunityScopeBindingV1, CommunitySourceCatalogueV1,
+    CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -156,6 +153,9 @@ struct History {
     cut: u64,
     events: Vec<Event>,
     chain: Vec<Hash>,
+    /// The child's whole logical prefix, its own Events included (empty
+    /// without child Events).
+    stitched: Vec<Event>,
 }
 
 impl History {
@@ -170,11 +170,8 @@ impl History {
     }
 }
 
-fn history(events: usize, event_type: &str, fork_at: Option<u64>) -> Fallible<History> {
-    let mut store = MemoryStore::new();
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let root = store.create_timeline("root")?.id();
-    let drafts: Vec<EventDraft> = (0..events)
+fn drafts_of(count: usize, event_type: &str) -> Vec<EventDraft> {
+    (0..count)
         .map(|index| {
             EventDraft::new(
                 EntityId::new(),
@@ -182,13 +179,44 @@ fn history(events: usize, event_type: &str, fork_at: Option<u64>) -> Fallible<Hi
                 CanonicalBytes::from_vec(vec![u8::try_from(index % 251).unwrap_or(0)]),
             )
         })
-        .collect();
+        .collect()
+}
+
+fn history(events: usize, event_type: &str, fork_at: Option<u64>) -> Fallible<History> {
+    grown_history(events, event_type, (fork_at, 0))
+}
+
+/// A root of `events` Events, a child forked at `fork_at` and the Events
+/// the child commits itself.
+fn grown_history(
+    events: usize,
+    event_type: &str,
+    (fork_at, child_events): (Option<u64>, usize),
+) -> Fallible<History> {
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let root = store.create_timeline("root")?.id();
+    let drafts = drafts_of(events, event_type);
     if !drafts.is_empty() {
         store.append(root, &drafts)?;
     }
     let child = match fork_at {
         Some(at) => Some(store.fork(root, Seq::from_u64(at), "child")?.id()),
         None => None,
+    };
+    let stitched = match child {
+        Some(child) if child_events > 0 => {
+            store.append(child, &drafts_of(child_events, event_type))?;
+            let head = store.logical_head(child)?;
+            store.read(
+                child,
+                SeqRange {
+                    from: Seq::from_u64(1),
+                    to: Some(head),
+                },
+            )?
+        }
+        _ => Vec::new(),
     };
     let head = store.logical_head(root)?;
     let stored = if head.as_u64() == 0 {
@@ -216,6 +244,7 @@ fn history(events: usize, event_type: &str, fork_at: Option<u64>) -> Fallible<Hi
         cut: fork_at.unwrap_or(0),
         events: stored,
         chain,
+        stitched,
     })
 }
 
@@ -264,6 +293,29 @@ fn honest(history: &History, timeline: TimelineId) -> CommunityObservationMateri
         },
         observation_bytes: Zeroizing::new(OBSERVATION.to_vec()),
     }
+}
+
+/// The publisher's input for a child that owns Events after its fork point:
+/// the root owns the inherited prefix, the child the rest.
+fn honest_stitched(history: &History) -> Fallible<CommunityObservationMaterializationInputV1> {
+    let child = history.child.ok_or("a child")?;
+    let mut input = honest(history, child);
+    input.through_seq = history.stitched.len() as u64;
+    input.events = history
+        .stitched
+        .iter()
+        .map(|event| CommunityObservationEventV1 {
+            owning_timeline: if event.seq.as_u64() <= history.cut {
+                history.root
+            } else {
+                child
+            },
+            logical_seq: event.seq.as_u64(),
+            event_id: event.id.inner().to_bytes(),
+            payload_hash: event.payload_hash,
+        })
+        .collect();
+    Ok(input)
 }
 
 const fn pass() -> CommunityObservationPassV1 {
@@ -791,6 +843,7 @@ fn single(event_type: &str, payload: usize) -> Fallible<History> {
         cut: 0,
         events,
         chain: Vec::new(),
+        stitched: Vec::new(),
     })
 }
 
@@ -843,6 +896,7 @@ fn history_reads_are_bounded_by_the_owner_read_bounds_and_fork_depth() -> TestRe
         cut: 0,
         events: Vec::new(),
         chain: Vec::new(),
+        stitched: Vec::new(),
     };
     assert!(prepare(&deep, &installed, honest(&deep, chain[64]))?.is_ok());
     assert_eq!(
@@ -1152,6 +1206,15 @@ fn an_empty_cut_covers_its_genesis_input_with_the_empty_scope() -> TestResult {
         .iter()
         .collect::<Result<_, _>>()?;
     assert!(roots == [genesis]);
+    assert_eq!(cpv.as_input().budget_identity, hash(0x66));
+    let records = sources.finish(bound(&evidence, &[], &authority))?;
+    assert_eq!(records.source_proof_digest, evidence.source_proof_digest);
+    let node = CommunityNativeNodeV1::from_canonical_cbor(&records.observation_node)?;
+    let CommunityInputIndexV1::Direct(inputs) = node.as_input().input_index else {
+        return Err("direct".into());
+    };
+    let inputs: Vec<_> = inputs.iter().collect::<Result<_, _>>()?;
+    assert!(inputs == [genesis]);
     Ok(())
 }
 
@@ -1167,9 +1230,15 @@ fn evidence_inputs_that_do_not_match_the_cut_are_refused() -> TestResult {
     assert!(sources
         .evidence(evidence_input(&registrations, &authority))
         .is_ok());
+    let wrong_owner = [(TimelineId::new(), hash(0x90))];
+    let extra = [authority[0], (TimelineId::new(), hash(0x91))];
+    let long = [hash(0xa1), hash(0xa2), hash(0xa3), hash(0xa4)];
     for (registrations, authority) in [
         (&registrations[1..], &authority[..]),
         (&registrations[..], &authority[..0]),
+        (&registrations[..], &wrong_owner[..]),
+        (&registrations[..], &extra[..]),
+        (&long[..], &authority[..]),
     ] {
         assert!(matches!(
             sources
@@ -1178,5 +1247,90 @@ fn evidence_inputs_that_do_not_match_the_cut_are_refused() -> TestResult {
             Some(Error::InvalidBinding)
         ));
     }
+    Ok(())
+}
+
+/// A child that commits Events after its fork point has two owning
+/// Timelines: each input is covered by its own owner's scope set (not the
+/// union), the scope members are the distinct rows in CSM1 order, and both
+/// owners' authority rows are accepted.
+#[test]
+fn a_child_with_its_own_events_covers_each_input_by_its_owner() -> TestResult {
+    let history = grown_history(3, EVENT_TYPE, (Some(2), 2))?;
+    let (root, child) = (history.root, history.child.ok_or("a child")?);
+    let installed = Installed::new(vec![RULE])?;
+    let catalogue = installed.catalogue()?;
+    let members = installed.members()?;
+    let profile = profile(&members, catalogue.digest())?;
+    let sources = prepare(&history, &installed, honest_stitched(&history)?)??;
+    let mut owners = vec![root, child];
+    owners.sort_by_key(|timeline| id(*timeline));
+    assert_eq!(sources.owning_timelines(), owners.as_slice());
+    let registrations = [hash(0xa1), hash(0xa2), hash(0xa3), hash(0xa4)];
+    let authority: Vec<_> = owners.iter().map(|owner| (*owner, hash(0x90))).collect();
+    let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
+    let records = sources.finish(bound(&evidence, &registrations, &authority))?;
+    let proof = CommunityObservationSourceV1::from_canonical_cbor(&records.source_proof)?;
+    let root_row = scope_row(hash(0x71), root, child, &profile)?;
+    let child_row = scope_row(hash(0x70), child, child, &profile)?;
+    let (root_scope, child_scope) = (
+        scope_set(vec![root_row.clone()])?,
+        scope_set(vec![child_row.clone()])?,
+    );
+    assert_ne!(root_scope, child_scope);
+    let mut expected: Vec<_> = proof
+        .as_input()
+        .event_rows
+        .iter()
+        .map(|row| {
+            (
+                row.source.typed_ref().digest(),
+                row.source.source_scope_binding_digest,
+            )
+        })
+        .collect();
+    expected.sort();
+    let scopes: Vec<_> = expected.iter().map(|(_, scope)| *scope).collect();
+    assert!(scopes.contains(&root_scope) && scopes.contains(&child_scope));
+    assert_eq!(
+        scopes.iter().filter(|scope| **scope == root_scope).count(),
+        2
+    );
+    let csb = CommunityScopeBindingV1::from_canonical_cbor(&evidence.scope_binding)?;
+    let rows: Vec<_> = csb
+        .as_input()
+        .coverage_rows
+        .iter()
+        .map(|row| row.map(|row| (row.typed_input_ref_digest, row.scope_set_digest)))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(rows, expected);
+    // CSM1 row order: the child's row (scope reference 0x70) before the
+    // root's (0x71), each once although the root owns two inputs.
+    let union = scope_set(vec![child_row, root_row])?;
+    let members = csb.as_input().scope_members.to_canonical_cbor()?;
+    assert_eq!(adr_h("ScopeSet", &members), union);
+    assert_eq!(proof.as_input().scope_union_digest, union);
+    Ok(())
+}
+
+/// `finish` is not bound to the evidence by type: other registrations give
+/// another `H(CPE1)` than the `input_identity` the CSB1 and CPV1 bind, so the
+/// pipeline must pass the same inputs to both.
+#[test]
+fn finish_over_other_registrations_leaves_the_evidence_identity_behind() -> TestResult {
+    let history = history(3, EVENT_TYPE, None)?;
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(&history, &installed, honest(&history, history.root))??;
+    let authority = [(history.root, hash(0x90))];
+    let same = [hash(0xa1), hash(0xa2), hash(0xa3)];
+    let other = [hash(0xb1), hash(0xb2), hash(0xb3)];
+    let evidence = sources.evidence(evidence_input(&same, &authority))?;
+    let digest = |registrations: &[Hash]| -> Fallible<Hash> {
+        Ok(sources
+            .finish(bindings(registrations, &authority))?
+            .source_proof_digest)
+    };
+    assert_eq!(digest(&same)?, evidence.source_proof_digest);
+    assert_ne!(digest(&other)?, evidence.source_proof_digest);
     Ok(())
 }
