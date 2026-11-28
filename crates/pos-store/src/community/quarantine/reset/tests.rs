@@ -1180,8 +1180,9 @@ fn a_malformed_stable_entry_refuses_the_reset() -> TestResult {
     Ok(())
 }
 
-/// A metadata owner with one wall sample serves the prepare phase but not
-/// the writer's second evaluation: the writer gives 12 and writes nothing.
+/// A metadata owner with one wall sample cannot serve both the prepare
+/// phase's decision and the writer's second evaluation: the reset gives 12
+/// and writes nothing.
 #[test]
 fn a_metadata_owner_out_of_samples_refuses_the_writer() -> TestResult {
     let mut case = seeded(Revocation::None)?;
@@ -1219,5 +1220,19 @@ fn the_selection_compare_falls_back_to_the_bootstrap_record() -> TestResult {
         domain.selection_unmoved(generation, address),
         Err(Error::EvidenceUnavailable)
     );
+    Ok(())
+}
+
+/// R16.7 step 7: the writer reads the registry's retained TPS1 again; a
+/// registry that no longer answers gives 12 and writes nothing.
+#[test]
+fn a_registry_that_stops_answering_refuses_the_writer() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let before = untouched(&case)?;
+    let result = reset_between(&mut case, |domain, _| {
+        domain.store.forget_plugin_trust_scopes_for_test();
+    })?;
+    assert_eq!(result.err(), Some(Error::EvidenceUnavailable));
+    assert_eq!(untouched(&case)?, before);
     Ok(())
 }
