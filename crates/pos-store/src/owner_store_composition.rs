@@ -10,7 +10,7 @@
 //! 2. the in-child Gateway mode lock on that key;
 //! 3. for a lease holder (`serve`, Local Principal provisioning), the ADR-137
 //!    L3 consent lease lock on that key;
-//! 4. the full ADR-123 setup in [`QualifiedSqliteStoreV1::open`], which takes
+//! 4. the full ADR-123 setup in `QualifiedSqliteStoreV1::open`, which takes
 //!    the guard by reference and reads the key from it;
 //! 5. the constructor's one identity check. On its `IdentityMismatch`, which
 //!    follows proven disposal, a lease holder gets `LeaseIdentityMismatch`
@@ -28,9 +28,13 @@
 //!
 //! Every step is nonblocking and the first refusal is the result: no later
 //! step runs. Locks are released only in reverse order of acquisition, only
-//! when no connection was opened or after proven disposal. Everything here
-//! stays test-support gated until owner activation (#1438).
+//! when no connection was opened or after proven disposal. A panic that
+//! unwinds out of step 4, step 5, L5 or the managed close retires every lock
+//! witness before the unwind resumes, because the constructor keeps an
+//! opened connection while it unwinds (ADR-123 §6). Everything here stays
+//! test-support gated until owner activation (#1438).
 
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -50,6 +54,21 @@ use crate::sqlite::gateway_consent_lease::{
 /// §6; ADR-137 L3). A guard moved here is never dropped, so its locks are
 /// released only by process exit.
 static RETIREMENT_SLOT: Mutex<Vec<OwnerStoreRootGuardV1>> = Mutex::new(Vec::new());
+
+/// What [`OwnerStoreRootGuardV1::open`] does with the guard after steps 4, 5
+/// and L5 returned.
+enum DispositionV1 {
+    /// No connection stays open: dropping the guard releases its locks.
+    Release,
+    /// A connection stays open or was quarantined: the guard is retired.
+    Retire,
+}
+
+/// The guard's disposition and the composition result.
+type ConcludedV1 = (
+    DispositionV1,
+    Result<OwnerStoreCompositionV1, OwnerStoreCompositionErrorV1>,
+);
 
 /// Why a composition step refused. Every variant is payload-free beyond the
 /// closed refusal of the step that failed.
@@ -143,12 +162,28 @@ impl OwnerStoreRootGuardV1 {
     /// was closed; the guard's locks are then released, the lease first. The
     /// quarantine result `Store(Quarantined)`, from the constructor or from an
     /// unproven close after a refused L5, retains every lock witness.
+    ///
+    /// # Panics
+    /// Resumes a panic of steps 4, 5, L5 or the managed close after the
+    /// guard was retired, so the unwind releases no lock.
     pub fn open(
         self,
         context: Arc<OwnerStoreContextV1>,
     ) -> Result<OwnerStoreCompositionV1, OwnerStoreCompositionErrorV1> {
-        let opened = QualifiedSqliteStoreV1::open(context, &self);
-        self.conclude(opened)
+        let concluded = catch_unwind(AssertUnwindSafe(|| {
+            self.conclude(QualifiedSqliteStoreV1::open(context, &self))
+        }));
+        match concluded {
+            Ok((DispositionV1::Release, result)) => result,
+            Ok((DispositionV1::Retire, result)) => {
+                retire(self);
+                result
+            }
+            Err(unwind) => {
+                retire(self);
+                resume_unwind(unwind)
+            }
+        }
     }
 
     /// The single pre-screen key of this guard.
@@ -191,28 +226,28 @@ impl OwnerStoreRootGuardV1 {
             })
     }
 
-    /// Map the constructor's result. Dropping `self` releases the locks; the
+    /// Map the constructor's result. A refusal releases the locks; the
     /// quarantine result retires them instead.
     fn conclude(
-        self,
+        &self,
         opened: Result<QualifiedSqliteStoreV1, OwnerStoreBindingErrorV1>,
-    ) -> Result<OwnerStoreCompositionV1, OwnerStoreCompositionErrorV1> {
+    ) -> ConcludedV1 {
         match opened {
             Ok(store) => self.commit(store),
-            Err(OwnerStoreBindingErrorV1::Quarantined) => {
-                retire(self);
-                Err(OwnerStoreCompositionErrorV1::Store(
-                    OwnerStoreBindingErrorV1::Quarantined,
-                ))
+            Err(OwnerStoreBindingErrorV1::Quarantined) => quarantined(),
+            Err(OwnerStoreBindingErrorV1::IdentityMismatch) => {
+                (DispositionV1::Release, Err(self.mismatch()))
             }
-            Err(OwnerStoreBindingErrorV1::IdentityMismatch) => Err(self.mismatch()),
-            Err(error) => Err(OwnerStoreCompositionErrorV1::Store(error)),
+            Err(error) => (
+                DispositionV1::Release,
+                Err(OwnerStoreCompositionErrorV1::Store(error)),
+            ),
         }
     }
 
-    /// The L4 step-5 result after proven disposal; dropping `self` then
-    /// releases the lease and then the mode lock.
-    fn mismatch(self) -> OwnerStoreCompositionErrorV1 {
+    /// The L4 step-5 result after proven disposal; the guard then releases
+    /// the lease and then the mode lock.
+    const fn mismatch(&self) -> OwnerStoreCompositionErrorV1 {
         if self.lease.is_some() {
             OwnerStoreCompositionErrorV1::Lease(GatewayConsentLeaseErrorV1::LeaseIdentityMismatch)
         } else {
@@ -222,16 +257,13 @@ impl OwnerStoreRootGuardV1 {
 
     /// Commit any L5 generation, then retire the locks for the process
     /// lifetime; a refusal disposes of the store first.
-    fn commit(
-        self,
-        mut store: QualifiedSqliteStoreV1,
-    ) -> Result<OwnerStoreCompositionV1, OwnerStoreCompositionErrorV1> {
+    fn commit(&self, mut store: QualifiedSqliteStoreV1) -> ConcludedV1 {
         match self.generation(&mut store) {
-            Ok(generation) => {
-                retire(self);
-                Ok(OwnerStoreCompositionV1 { store, generation })
-            }
-            Err(error) => Err(self.dispose(store, error)),
+            Ok(generation) => (
+                DispositionV1::Retire,
+                Ok(OwnerStoreCompositionV1 { store, generation }),
+            ),
+            Err(error) => dispose(store, error),
         }
     }
 
@@ -251,22 +283,27 @@ impl OwnerStoreRootGuardV1 {
                 })
         })
     }
+}
 
-    /// Close the store by managed disposal. A proven close returns `error`
-    /// and drops `self`, releasing the locks; otherwise the locks are retired
-    /// and the quarantine result is returned.
-    fn dispose(
-        self,
-        store: QualifiedSqliteStoreV1,
-        error: OwnerStoreCompositionErrorV1,
-    ) -> OwnerStoreCompositionErrorV1 {
-        if store.close().is_ok() {
-            error
-        } else {
-            retire(self);
-            OwnerStoreCompositionErrorV1::Store(OwnerStoreBindingErrorV1::Quarantined)
-        }
+/// Close the store by managed disposal. A proven close returns `error` and
+/// releases the locks; otherwise the locks are retired and the quarantine
+/// result is returned.
+fn dispose(store: QualifiedSqliteStoreV1, error: OwnerStoreCompositionErrorV1) -> ConcludedV1 {
+    if store.close().is_ok() {
+        (DispositionV1::Release, Err(error))
+    } else {
+        quarantined()
     }
+}
+
+/// The quarantine result, which retires every lock witness.
+const fn quarantined() -> ConcludedV1 {
+    (
+        DispositionV1::Retire,
+        Err(OwnerStoreCompositionErrorV1::Store(
+            OwnerStoreBindingErrorV1::Quarantined,
+        )),
+    )
 }
 
 /// L4 step 3 for a lease holder; nothing for a lease-free participant.

@@ -1,7 +1,7 @@
 #![cfg(any(test, feature = "test-support"))]
 //! ADR-123 §4–§6 qualified owner-store binding (Redmine #1547).
 //!
-//! [`QualifiedSqliteStoreV1::open`] is the owner's qualified constructor. Under
+//! `QualifiedSqliteStoreV1::open` is the owner's qualified constructor. Under
 //! shared ADR-121 admission and the ADR-123 filesystem interlock it screens
 //! every existing main/WAL/SHM entry, provisions missing companions as empty
 //! private files, opens the installed main file read-write without following

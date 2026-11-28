@@ -3,9 +3,11 @@
 //! signal, quarantine retention and L5 (ADR-137 G3 L rules, ADR-123 Amendment
 //! 1 hosted cases).
 
+use std::cell::Cell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::thread::LocalKey;
 
 use pos_core::{
     GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
@@ -21,7 +23,7 @@ use crate::owner_store_binding::{
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1::{Exclusive, Shared};
 use crate::sqlite::gateway_consent_lease::{ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1};
-use crate::sqlite::owner_store_binding::FAIL_MANAGED_CLOSE;
+use crate::sqlite::owner_store_binding::{FAIL_MANAGED_CLOSE, PANIC_DISPOSE, PANIC_SETUP};
 use crate::sqlite::SqliteStore;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -90,6 +92,17 @@ fn with_failed_close<T>(action: impl FnOnce() -> T) -> T {
     FAIL_MANAGED_CLOSE.with(|flag| flag.set(true));
     let result = action();
     FAIL_MANAGED_CLOSE.with(|flag| flag.set(false));
+    result
+}
+
+/// Run `action` with the panic `seam` set, catching the unwind it causes.
+fn with_panic<T>(
+    seam: &'static LocalKey<Cell<bool>>,
+    action: impl FnOnce() -> T,
+) -> std::thread::Result<T> {
+    seam.with(|flag| flag.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
+    seam.with(|flag| flag.set(false));
     result
 }
 
@@ -386,6 +399,36 @@ fn a_refused_l5_with_an_unproven_close_retains_both_locks() -> TestResult {
     assert_eq!(opened.err(), Some(QUARANTINED));
     assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
     assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert!(is_claimed(key));
+    release_identity(key);
+    Ok(())
+}
+
+#[test]
+fn a_panic_during_setup_retires_both_locks_and_keeps_the_connection() -> TestResult {
+    let fixture = installed()?;
+    let key = fixture.key(MAIN)?;
+    let guard = fixture.leased()?;
+    assert!(with_panic(&PANIC_SETUP, || guard.open(fixture.context())).is_err());
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    // The unwound constructor kept the connection open: its WAL remains and
+    // the file stays claimed.
+    assert!(fixture.path().join("store.db-wal").exists());
+    assert!(is_claimed(key));
+    release_identity(key);
+    Ok(())
+}
+
+#[test]
+fn a_panic_during_the_close_after_a_refused_l5_retires_both_locks() -> TestResult {
+    let fixture = fixture(true, EXHAUSTED)?;
+    let key = fixture.key(MAIN)?;
+    let guard = fixture.leased()?;
+    assert!(with_panic(&PANIC_DISPOSE, || guard.open(fixture.context())).is_err());
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert!(fixture.path().join("store.db-wal").exists());
     assert!(is_claimed(key));
     release_identity(key);
     Ok(())

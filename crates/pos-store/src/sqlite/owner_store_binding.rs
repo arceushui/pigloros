@@ -95,9 +95,9 @@ thread_local! {
     /// Test-only seam: the guarded `COMMIT` or `ROLLBACK` fails.
     static FAIL_TRANSACTION_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only seam: setup panics after the connection opened.
-    static PANIC_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static PANIC_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only seam: managed disposal panics before the connection closes.
-    static PANIC_DISPOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static PANIC_DISPOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only seam: runs once after the interlock, before the screening.
     static AFTER_INTERLOCK: HookSlot =
         const { std::cell::RefCell::new(None) };
@@ -247,7 +247,10 @@ impl QualifiedSqliteStoreV1 {
     /// connection a quarantined or dropped handle retained, or that a live
     /// handle holds, is `Unavailable` to every other context in this process
     /// before any native open, and the live handle is unaffected.
-    pub fn open(
+    ///
+    /// Only the composition module calls it, so the caller's root guard
+    /// outlives every connection it opens (ADR-137 Amendment 1 L4).
+    pub(crate) fn open(
         context: Arc<OwnerStoreContextV1>,
         witnesses: &OwnerStoreRootGuardV1,
     ) -> Result<Self, OwnerStoreBindingErrorV1> {
@@ -1145,7 +1148,8 @@ mod tests {
             fixture.open().err(),
             Some(OwnerStoreBindingErrorV1::IdentityMismatch)
         );
-        let reopened = fixture.open_with(&fixture.lock()?)?;
+        let guard = fixture.lock()?;
+        let reopened = fixture.open_with(&guard)?;
         assert_eq!(
             reopened.store_file_id(),
             SubjectStoreFileIdV1::Linux {
@@ -1165,8 +1169,9 @@ mod tests {
             fixture.open().err(),
             Some(OwnerStoreBindingErrorV1::IdentityMismatch)
         );
+        let guard = fixture.lock()?;
         assert_eq!(
-            fixture.open_with(&fixture.lock()?).err(),
+            fixture.open_with(&guard).err(),
             Some(OwnerStoreBindingErrorV1::ModeBinding(
                 GatewayModeBindingErrorV1::Unbound
             ))
