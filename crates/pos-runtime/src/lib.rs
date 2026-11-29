@@ -47,6 +47,7 @@ pub mod scheduled_admission_host;
 pub mod scheduler;
 pub mod schema;
 pub mod staged_executor;
+pub mod subject_export;
 pub mod trusted_clock;
 pub mod world_profile;
 pub mod world_replay;
@@ -163,6 +164,31 @@ pub use staged_executor::{
     GUARD_RELEASE_LATE_SIGNAL, MAX_STAGED_INPUT_BYTES_V1, MEASURED_PREPARE_BOUND_V1,
     MEASURED_TEARDOWN_BOUND_V1, STAGED_ACCOUNTING_PASS_BOUND_V1, STAGED_FOLD_DEADLINE_V1,
     STAGED_FOLD_WORKER_NAME_V1, STAGED_HANDOFF_DEADLINE_V1,
+};
+pub use subject_export::{
+    decode_export_claim_v1, decode_export_events_member_v1, decode_export_manifest_v1,
+    decode_export_revision_member_v1, encode_export_claim_v1, encode_export_events_member_v1,
+    encode_export_manifest_v1, encode_export_revision_member_v1, evaluate_export_manifest_v1,
+    export_claim_code_v1, export_claim_entity_v1, export_claim_input_v1, export_class_code_v1,
+    export_class_name_v1, export_cut_digest_v1, export_event_rows_v1,
+    export_idempotency_key_digest_v1, export_lifecycle_v1, export_manifest_digest_v1,
+    export_manifest_ref_v1, export_member_digest_v1, export_member_ref_v1, export_member_state_v1,
+    export_owner_ref_v1, export_state_code_v1, subject_export_claim_key_v1,
+    subject_export_provenance_digest_v1, subject_export_request_digest_v1, ExportClaimRevisionV1,
+    ExportClaimTimelineV1, ExportClaimV1, ExportDataSourceV1, ExportEvaluationV1,
+    ExportEvaluatorRowV1, ExportEventRowV1, ExportEventsMemberV1, ExportForkPointV1,
+    ExportIncludeV1, ExportKeptEventV1, ExportManifestRowV1, ExportManifestV1,
+    ExportMemberContentV1, ExportMemberEvaluationV1, ExportProvenanceInputV1, ExportReadBudgetV1,
+    ExportReadErrorV1, ExportRevisionContentV1, ExportRevisionMemberV1, ExportSignedContextV1,
+    ExportTimelineReadV1, ExportWithheldReasonV1, SubjectExportClassV1, SubjectExportErrorV1,
+    SubjectExportLifecycleV1, SubjectExportMemberFactV1, EXPORT_ARTIFACT_CLASSES_V1,
+    EXPORT_ARTIFACT_STATES_V1, EXPORT_CLASSES_V1, EXPORT_MEMBER_FACTS_V1, EXPORT_MEMBER_STATES_V1,
+    EXPORT_OPTIONALITIES_V1, EXPORT_READ_CHUNK_EVENTS_V1, EXPORT_READ_EVENT_OVERHEAD_V1,
+    EXPORT_REPLAY_CLAIMS_V1, EXPORT_TRANSITION_RULES_V1, MAX_EXPORT_BYTES_V1,
+    MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MANIFEST_BYTES_V1,
+    MAX_EXPORT_MEMBERS_V1, MAX_EXPORT_MEMBER_BYTES_V1, MAX_EXPORT_MODE_PROFILES_V1,
+    MAX_EXPORT_READ_BYTES_V1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    SUBJECT_EXPORT_REQUEST_SCHEMA_VERSION_V1,
 };
 pub use trusted_clock::handoff;
 pub use world_profile::HostWorldProfileV1;
