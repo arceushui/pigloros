@@ -2570,6 +2570,76 @@ fn a_fork_childs_batch_holds_both_owners_ces1s_under_their_own_keys() -> TestRes
 /// A scalar edit of a CES1's fields.
 type SourceFieldEdit = for<'a> fn(&mut CommunityEventSourceInputV1<'a>);
 
+/// A CES1 ref naming `record` as owned by `owner` under `scope`.
+const fn ces_ref(
+    record: &CommunityProtectedRecordV1,
+    (owner, scope): (Hash, Hash),
+) -> CommunityTypedInputRefV1<'static> {
+    CommunityTypedInputRefV1::Artifact {
+        owner_reference: owner,
+        artifact_class: ErasureArtifactClassV1::TimelineReplay,
+        artifact_digest: record.registration().fields().artifact_digest,
+        registration_address: record.registration().address(),
+        source_scope_binding_digest: scope,
+    }
+}
+
+/// The first CES1 of `minted` with `edit` applied, protected again under
+/// `key`, and the ref the Observation CPN1 must hold for it.
+fn reprotect_ces1(
+    key: &mut CommunityArtifactProtectorV1,
+    honest_bytes: &[u8],
+    edit: SourceFieldEdit,
+) -> Fallible<(
+    CommunityProtectedRecordV1,
+    CommunityTypedInputRefV1<'static>,
+)> {
+    let honest = CommunityEventSourceV1::from_canonical_cbor(honest_bytes)?;
+    let mut fields = honest.as_input().clone();
+    edit(&mut fields);
+    let forged = CommunityEventSourceV1::new(fields)?;
+    let record = protect_record(key, &forged.to_canonical_cbor(), (hash(0x78), &[]))?;
+    let owner_and_scope = (
+        forged.as_input().owner_reference,
+        forged.as_input().source_scope_binding_digest,
+    );
+    let reference = ces_ref(&record, owner_and_scope);
+    Ok((record, reference))
+}
+
+/// The key of a CES1 ref in the CPN1's canonical order.
+const fn ref_order(reference: &CommunityTypedInputRefV1<'_>) -> (Hash, Hash) {
+    match reference {
+        CommunityTypedInputRefV1::Artifact {
+            artifact_digest,
+            registration_address,
+            ..
+        } => (*artifact_digest, *registration_address),
+        _ => (Hash::zero(), Hash::zero()),
+    }
+}
+
+/// The Observation CPN1 plaintext of `node_bytes` with its first CES1 ref
+/// replaced by `reference`.
+fn node_bytes_over(
+    node_bytes: &[u8],
+    reference: CommunityTypedInputRefV1<'_>,
+) -> Fallible<Vec<u8>> {
+    let node = CommunityNativeNodeV1::from_canonical_cbor(node_bytes)?;
+    let CommunityInputIndexV1::Direct(inputs) = node.as_input().input_index else {
+        return Err("direct".into());
+    };
+    let mut refs: Vec<_> = inputs.iter().collect::<Result<_, _>>()?;
+    refs[0] = reference;
+    refs.sort_by_key(ref_order);
+    let mut input = *node.as_input();
+    input.input_index =
+        CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&refs));
+    Ok(CommunityNativeNodeV1::new(input)?
+        .to_canonical_cbor()
+        .to_vec())
+}
+
 /// `minted` with its first CES1 replaced by one `edit`ed, and its Observation
 /// CPN1 rebuilt over that CES1's own ref, so that every binding between the
 /// records is re-derived and only what `edit` changed can differ.
@@ -2577,45 +2647,10 @@ fn forged_first_ces1(
     minted: &mut Minted,
     edit: SourceFieldEdit,
 ) -> Fallible<(CommunityProtectedRecordV1, CommunityProtectedRecordV1)> {
-    let honest_bytes = minted.ces_bytes[0].clone();
-    let honest = CommunityEventSourceV1::from_canonical_cbor(&honest_bytes)?;
-    let mut fields = honest.as_input().clone();
-    edit(&mut fields);
-    let forged = CommunityEventSourceV1::new(fields)?;
-    let record = protect_record(
-        &mut minted.ces_key,
-        &forged.to_canonical_cbor(),
-        (hash(0x78), &[]),
-    )?;
-    let node_bytes = minted.node_bytes.clone();
-    let node = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
-    let CommunityInputIndexV1::Direct(inputs) = node.as_input().input_index else {
-        return Err("direct".into());
-    };
-    let mut refs: Vec<_> = inputs.iter().collect::<Result<_, _>>()?;
-    let forged_ref = CommunityTypedInputRefV1::Artifact {
-        owner_reference: forged.as_input().owner_reference,
-        artifact_class: ErasureArtifactClassV1::TimelineReplay,
-        artifact_digest: record.registration().fields().artifact_digest,
-        registration_address: record.registration().address(),
-        source_scope_binding_digest: forged.as_input().source_scope_binding_digest,
-    };
-    refs[0] = forged_ref;
-    let key = |reference: &CommunityTypedInputRefV1<'_>| match reference {
-        CommunityTypedInputRefV1::Artifact {
-            artifact_digest,
-            registration_address,
-            ..
-        } => (*artifact_digest, *registration_address),
-        _ => (Hash::zero(), Hash::zero()),
-    };
-    refs.sort_by_key(key);
-    let mut input = *node.as_input();
-    input.input_index =
-        CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&refs));
+    let (record, reference) = reprotect_ces1(&mut minted.ces_key, &minted.ces_bytes[0], edit)?;
+    let bytes = node_bytes_over(&minted.node_bytes, reference)?;
     let mut children = vec![&minted.cov, &record];
     children.extend(minted.ces[1..].iter());
-    let bytes = CommunityNativeNodeV1::new(input)?.to_canonical_cbor();
     let rebuilt = protect_record(
         &mut minted.union_key,
         &bytes,
@@ -2647,6 +2682,36 @@ fn the_observation_extractor_binds_a_ces1_to_its_owner_and_horizon_alone() -> Te
         records[0] = &ces;
         records[5] = &node;
         assert_eq!(extract_batch(&minted, &records, &[]), verdict);
+    }
+    Ok(())
+}
+
+/// A retained CES1 of another owner is refused, with the CPN1's ref and the
+/// retained entry both naming that owner so that only the owner differs; the
+/// derived owner is admitted.
+#[test]
+fn a_retained_source_must_be_of_the_batchs_catalogue_owner() -> TestResult {
+    let mut minted = mint_batch()?;
+    let derived = community_catalogue_owner_reference_v1(minted.root, GENERATION)?;
+    for (owner, verdict) in [(derived, Ok(5)), (hash(0x66), Err(Error::InvalidBinding))] {
+        let first = &minted.ces[0];
+        let reference = ces_ref(first, (owner, minted.scope));
+        let bytes = node_bytes_over(&minted.node_bytes, reference)?;
+        let mut children = vec![&minted.cov];
+        children.extend(minted.ces.iter());
+        let node = protect_record(
+            &mut minted.union_key,
+            &bytes,
+            (minted.provenance, &children),
+        )?;
+        let retained = CommunityRetainedSourceV1 {
+            owner_reference: owner,
+            ..retained_source(&minted, &minted.ces[0])?
+        };
+        let mut records = whole(&minted);
+        records.remove(0);
+        records[4] = &node;
+        assert_eq!(extract_batch(&minted, &records, &[retained]), verdict);
     }
     Ok(())
 }

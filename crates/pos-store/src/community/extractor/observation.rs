@@ -28,9 +28,13 @@
 //! Only a CPN1 carries the CAR1 host provenance in its own fields, so only a
 //! CPN1's `provenance_digest` is compared with it; the other records bind
 //! the materialization through their own fields. A CES1's `owner_reference`
-//! is the catalogue owner of the batch's own `(T, G)` (a fork child's
-//! parent-owned CES1 too: the pass's `(T, G)` owns every source it mints),
-//! and its horizon is its header's.
+//! is the catalogue owner of the batch's own `(T, G)`, and so is a retained
+//! CES1's. That relies on the minting rule that every CES1 of a pass has owner
+//! `catalogue_owner(input.timeline, pass.generation)`, a fork child's
+//! parent-owned CES1s included (they sit under two cohort KEYS, one per
+//! owning Timeline, not under two owners); a minting change that gave a
+//! parent-owned CES1 the parent's owner would fail the fork-child test. A
+//! CES1's horizon is its header's.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -214,6 +218,21 @@ fn check_inputs(
     if keys
         .iter()
         .all(|key| key.key_intent().as_input().parent_operation == parent)
+    {
+        check_retained(input)
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// A retained CES1 is of this generation's catalogue owner, like every
+/// CES1 the batch itself holds.
+fn check_retained(input: &CommunityObservationBatchInputV1<'_>) -> Result<(), Error> {
+    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
+    if input
+        .retained_sources
+        .iter()
+        .all(|retained| retained.owner_reference == owner)
     {
         Ok(())
     } else {
