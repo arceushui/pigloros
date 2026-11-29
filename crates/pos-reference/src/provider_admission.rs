@@ -906,6 +906,23 @@ pub mod tests {
     }
 
     #[test]
+    fn provider_control_limit_accepts_sixteen_mib_and_rejects_one_more() -> TestResult {
+        const SIXTEEN_MIB: usize = 16_777_216;
+        let bytes = vec![0xA5; SIXTEEN_MIB];
+        let artifact = crate::selector::installation::tests::held_artifact(0, [9; 32], &bytes)?;
+        let accepted = artifact.read_control(CONTROL_LIMIT)?;
+        assert_eq!(accepted.len(), SIXTEEN_MIB);
+        assert!(accepted.iter().all(|byte| *byte == 0xA5));
+        drop(accepted);
+        drop(bytes);
+
+        let too_large = vec![0xA5; SIXTEEN_MIB + 1];
+        let artifact = crate::selector::installation::tests::held_artifact(0, [9; 32], &too_large)?;
+        assert!(artifact.read_control(CONTROL_LIMIT).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn independent_snapshot_retains_image_and_immutable_authority() -> TestResult {
         let request = request_fixture()?;
         let snapshot = ProviderImageSnapshot::from_installation(

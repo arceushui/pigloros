@@ -2025,7 +2025,7 @@ mod main_coverage {
             .to_str()
             .test_ok()
             .to_owned();
-        let manifest_path = directory.path().join("verify-manifest.json");
+        let manifest_path = directory.path().join("verify.json");
         let mut store = open_store(StoreConfig::Sqlite {
             path: database_path,
         })
