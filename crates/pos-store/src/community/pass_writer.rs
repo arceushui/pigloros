@@ -300,7 +300,9 @@ impl MemoryCommunityDomainV1 {
     /// and the byte-equal bound-content compare of R8.1(7) is the call
     /// layer's.
     ///
-    /// Then `EvidenceUnavailable` for a Timeline with no pass state;
+    /// Then `Conflict` when a minted materialization's `M_id` is already used
+    /// in T's Control namespace; `EvidenceUnavailable` for a Timeline with no
+    /// pass state;
     /// `InvalidBinding` when T was initialized under another profile than
     /// the request names; and in the step-5j order `EvidenceUnavailable` for
     /// a reused reference no Reserve minted and for a Logical Head or chain
@@ -667,7 +669,8 @@ impl MemoryCommunityDomainV1 {
     ///
     /// # Errors
     /// Returns `Conflict` when the reservation identity is recorded already,
-    /// resolved or not, or when the ordinals staged are no longer the next
+    /// resolved or not, when a minted materialization's `M_id` is already used
+    /// in T's Control namespace, or when the ordinals staged are no longer the next
     /// ones (another burn or pass moved them), `PassUnresolved` (7) when
     /// another reservation of T is pending, and `EvidenceUnavailable` when
     /// the Timeline has no pass state; the domain is unchanged.
@@ -727,7 +730,10 @@ impl MemoryCommunityDomainV1 {
         identity: Option<[u8; 16]>,
     ) -> Result<(), Error> {
         match identity {
-            Some(identity) if self.quarantine_controls.contains_key(&(timeline, identity)) => {
+            Some(identity)
+                if self.quarantine_controls.contains_key(&(timeline, identity))
+                    || self.materialization_ids.contains(&(timeline, identity)) =>
+            {
                 Err(Error::Conflict)
             }
             _ => Ok(()),

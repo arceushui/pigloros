@@ -253,6 +253,7 @@ impl CommunityStoreDomainV1 for MemoryCommunityDomainV1 {
         #[cfg(target_os = "linux")]
         {
             self.quarantine_controls.contains_key(&(timeline, identity))
+                || self.materialization_ids.contains(&(timeline, identity))
         }
         #[cfg(not(target_os = "linux"))]
         {
