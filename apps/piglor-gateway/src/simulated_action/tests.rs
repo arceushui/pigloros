@@ -597,8 +597,8 @@ async fn a_misshapen_factual_timeline_is_the_internal_failure_arm() -> TestResul
     Ok(())
 }
 
-/// The value of `result`; a fixture failure ends the test, so the tests of
-/// ADR-141 C2's second review round keep one path each.
+/// The value of `result`; a fixture failure ends the test with its Debug
+/// text (these tests end with an explicit shutdown, so they cannot use `?`).
 fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
 }
@@ -664,6 +664,17 @@ async fn acting_must(directory: &tempfile::TempDir) -> Served {
     must(acting(directory).await)
 }
 
+/// Each of `attempts` was refused by the approver and opened its factual
+/// Timeline.
+fn assert_rejected_and_opened(attempts: &[(EventId, String, bool)]) {
+    for (index, (_, refusal, opened)) in attempts.iter().enumerate() {
+        assert!(
+            refusal.starts_with("Gateway(ActionRejectedBy") && *opened,
+            "{index} {refusal}"
+        );
+    }
+}
+
 /// ADR-141 P36 and D18: a Principal's previews hold at most sixteen factual
 /// Timelines, each opened by a first attempt even when the approver
 /// refused it; another Principal's do not count, a frozen one still does,
@@ -677,11 +688,9 @@ async fn the_seventeenth_factual_timeline_is_refused() {
     for index in 0..MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
         attempts.push(first_attempt(&served, index).await);
     }
-    assert!(attempts.iter().all(|(_, refusal, opened)| {
-        refusal.starts_with("Gateway(ActionRejectedBy") && *opened
-    }));
+    assert_rejected_and_opened(&attempts);
     freeze_factual(&served.gateway, attempts[0].0).await;
-    let (_, refusal, opened) = first_attempt(&served, 16).await;
+    let (_, refusal, opened) = first_attempt(&served, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL).await;
     assert_eq!(refusal, "FactualTimelineLimit");
     assert!(!opened);
     must(served.gateway.shutdown().await);

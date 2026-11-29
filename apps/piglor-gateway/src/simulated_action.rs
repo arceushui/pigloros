@@ -224,7 +224,7 @@ pub enum SimulatedActionErrorV1 {
     /// Its `NotFound` answers an unknown, foreign or not-`committed`
     /// preview alike (D5); its internal-failure arm also answers a
     /// misshapen factual Timeline and an undecodable claim (P15). The C3
-    /// route maps it by delegating to the Decision Preview route's
+    /// route will map it by delegating to the Decision Preview route's
     /// `preview_problem`, with no arms of its own.
     Preview(DecisionPreviewErrorV1),
     /// No World action catalogue is installed for the bound mode (D4).
