@@ -1575,9 +1575,9 @@ def assert_codeql_preparation_contract(workflow: dict) -> None:
     if job["timeout-minutes"] != 30 or len(steps) != 5:
         raise AssertionError("retain the analysis deadline and complete step inventory")
     if steps[3:] != [
-        {"uses": "github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370",
+        {"uses": "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"languages": "rust", "build-mode": "none"}},
-        {"uses": "github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370",
+        {"uses": "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"category": "/language:rust"}},
     ]:
         raise AssertionError("retain the unchanged full CodeQL initialization and analysis")
