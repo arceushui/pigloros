@@ -21,13 +21,14 @@ use pos_core::community_lifecycle::{
     CommunityDurableProfileV1, CommunityEventSourceInputV1, CommunityEventSourceV1,
     CommunityInputGroupInputV1, CommunityInputGroupV1, CommunityInputIndexV1,
     CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityNativeNodeInputV1,
-    CommunityNativeNodeKindV1, CommunityNativeNodeReferencesV1, CommunityNativeNodeV1,
-    CommunityObjectBindingV1, CommunityObservationSourceInputV1, CommunityObservationSourceV1,
-    CommunityObservationValueInputV1, CommunityObservationValueV1, CommunityOriginalProvenanceV1,
-    CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
-    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
-    CommunityReducerBindingV1, CommunityScopeBindingV1, CommunitySourceCatalogueV1,
-    CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
+    CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1, CommunityNativeNodeReferencesV1,
+    CommunityNativeNodeV1, CommunityObjectBindingV1, CommunityObservationSourceInputV1,
+    CommunityObservationSourceV1, CommunityObservationValueInputV1, CommunityObservationValueV1,
+    CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1, CommunityProducerBindingV1,
+    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
+    CommunityRecordKindsV1, CommunityReducerBindingV1, CommunityScopeBindingV1,
+    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
+    CommunityTypedInputRefsV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -1920,13 +1921,10 @@ fn whole(minted: &Minted) -> Vec<&CommunityProtectedRecordV1> {
 }
 
 /// The CES1 `record` of `minted` as a retained source.
-fn retained_source(
-    minted: &Minted,
-    record: &CommunityProtectedRecordV1,
-) -> Fallible<CommunityRetainedSourceV1> {
+fn retained_source(minted: &Minted, index: usize) -> Fallible<CommunityRetainedSourceV1> {
     Ok(CommunityRetainedSourceV1 {
-        digest: record.registration().fields().artifact_digest,
-        edge: edge_of(record),
+        digest: adr_h("CES1", &minted.ces_bytes[index]),
+        edge: edge_of(&minted.ces[index]),
         owner_reference: community_catalogue_owner_reference_v1(minted.root, GENERATION)?,
         source_scope_binding_digest: minted.scope,
     })
@@ -1943,7 +1941,7 @@ fn a_whole_materialization_is_admitted_by_the_observation_extractor() -> TestRes
     let minted = mint_batch()?;
     assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(6));
     // The first CES1 is retained: not republished, still listed.
-    let retained = [retained_source(&minted, &minted.ces[0])?];
+    let retained = [retained_source(&minted, 0)?];
     let mut without: Vec<_> = whole(&minted);
     without.remove(0);
     assert_eq!(extract_batch(&minted, &without, &retained), Ok(5));
@@ -1967,7 +1965,7 @@ fn a_retained_source_must_be_the_record_the_ref_names() -> TestResult {
     let minted = mint_batch()?;
     let mut without: Vec<_> = whole(&minted);
     without.remove(0);
-    let honest = retained_source(&minted, &minted.ces[0])?;
+    let honest = retained_source(&minted, 0)?;
     let forged = [
         CommunityRetainedSourceV1 {
             edge: edge(honest.edge.artifact_digest, hash(0x12)),
@@ -2207,6 +2205,26 @@ fn the_control_form_refuses_observation_records() -> TestResult {
     Ok(())
 }
 
+/// The CES1 child edges an `InputIndex` CPN1's own typed inputs name.
+fn leaf_edges(node_bytes: &[u8]) -> Fallible<Vec<ArtifactChildEdgeV1>> {
+    let node = CommunityNativeNodeV1::from_canonical_cbor(node_bytes)?;
+    let CommunityInputIndexV1::Direct(inputs) = node.as_input().input_index else {
+        return Err("direct".into());
+    };
+    let refs: Vec<_> = inputs.iter().collect::<Result<_, _>>()?;
+    Ok(refs
+        .iter()
+        .filter_map(|reference| match reference {
+            CommunityTypedInputRefV1::Artifact {
+                artifact_digest,
+                registration_address,
+                ..
+            } => Some(edge(*artifact_digest, *registration_address)),
+            _ => None,
+        })
+        .collect())
+}
+
 /// A 300-Event cut's materialization: its COV1, CPE1, the two CIB1 groups,
 /// the two `InputIndex` CPN1s and the Observation CPN1 protected, with every
 /// CES1 retained.
@@ -2260,17 +2278,15 @@ fn grouped_fixture() -> Fallible<Grouped> {
     let proof = protect_record(&mut key, &records.source_proof, (provenance, &[]))?;
     let mut bundles = Vec::new();
     let mut nodes = Vec::new();
-    for (index, (group, node)) in records.input_groups.iter().enumerate() {
+    for (group, node) in &records.input_groups {
         let bundle = protect_kind(
             &mut key,
             CommunityArtifactKindV1::BoundedRecordBundle,
             group,
             (provenance, Vec::new()),
         )?;
-        let leaves = retained[index * 256..300.min(index * 256 + 256)]
-            .iter()
-            .map(|source| source.edge);
-        let edges = leaves.chain([edge_of(&bundle)]).collect();
+        let mut edges = leaf_edges(node)?;
+        edges.push(edge_of(&bundle));
         let kind = CommunityArtifactKindV1::ExecutionProvenance;
         nodes.push(protect_kind(&mut key, kind, node, (provenance, edges))?);
         bundles.push(bundle);
@@ -2357,8 +2373,8 @@ fn forged_first_group(
     let mut input = *node.as_input();
     input.content.logical_digest = group.digest();
     let node = CommunityNativeNodeV1::new(input)?;
-    let leaves = grouped.retained[..256].iter().map(|source| source.edge);
-    let edges = leaves.chain([edge_of(&bundle)]).collect();
+    let mut edges = leaf_edges(&grouped.groups[0].1)?;
+    edges.push(edge_of(&bundle));
     let kind = CommunityArtifactKindV1::ExecutionProvenance;
     let node_record = protect_kind(
         &mut grouped.key,
@@ -2500,7 +2516,13 @@ fn the_observation_extractor_binds_each_field_of_the_observation_cpn1() -> TestR
         let node = protect_node(&mut minted, input)?;
         assert_eq!(with_node(&minted, &node), Err(Error::InvalidBinding));
     }
-    let foreign = [CommunityTypedInputRefV1::Native(honest.reference())];
+    let earlier = CommunityNativeNodeReferenceV1 {
+        producer_ordinal: honest.as_input().producer_ordinal - 1,
+        node_ordinal: 0,
+        node_digest: hash(0x21),
+        ..honest.reference()
+    };
+    let foreign = [CommunityTypedInputRefV1::Native(earlier)];
     let mut input = *honest.as_input();
     input.input_index =
         CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&foreign));
@@ -2710,12 +2732,12 @@ type SourceFieldEdit = for<'a> fn(&mut CommunityEventSourceInputV1<'a>);
 /// A CES1 ref naming `record` as owned by `owner` under `scope`.
 const fn ces_ref(
     record: &CommunityProtectedRecordV1,
-    (owner, scope): (Hash, Hash),
+    (logical, owner, scope): (Hash, Hash, Hash),
 ) -> CommunityTypedInputRefV1<'static> {
     CommunityTypedInputRefV1::Artifact {
         owner_reference: owner,
         artifact_class: ErasureArtifactClassV1::TimelineReplay,
-        artifact_digest: record.registration().fields().artifact_digest,
+        artifact_digest: logical,
         registration_address: record.registration().address(),
         source_scope_binding_digest: scope,
     }
@@ -2736,11 +2758,12 @@ fn reprotect_ces1(
     edit(&mut fields);
     let forged = CommunityEventSourceV1::new(fields)?;
     let record = protect_record(key, &forged.to_canonical_cbor(), (hash(0x78), &[]))?;
-    let owner_and_scope = (
+    let facts = (
+        forged.digest(),
         forged.as_input().owner_reference,
         forged.as_input().source_scope_binding_digest,
     );
-    let reference = ces_ref(&record, owner_and_scope);
+    let reference = ces_ref(&record, facts);
     Ok((record, reference))
 }
 
@@ -2832,7 +2855,8 @@ fn a_retained_source_must_be_of_the_batchs_catalogue_owner() -> TestResult {
     let derived = community_catalogue_owner_reference_v1(minted.root, GENERATION)?;
     for (owner, verdict) in [(derived, Ok(5)), (hash(0x66), Err(Error::InvalidBinding))] {
         let first = &minted.ces[0];
-        let reference = ces_ref(first, (owner, minted.scope));
+        let logical = adr_h("CES1", &minted.ces_bytes[0]);
+        let reference = ces_ref(first, (logical, owner, minted.scope));
         let bytes = node_bytes_over(&minted.node_bytes, reference)?;
         let mut children = vec![&minted.cov];
         children.extend(minted.ces.iter());
@@ -2843,7 +2867,7 @@ fn a_retained_source_must_be_of_the_batchs_catalogue_owner() -> TestResult {
         )?;
         let retained = CommunityRetainedSourceV1 {
             owner_reference: owner,
-            ..retained_source(&minted, &minted.ces[0])?
+            ..retained_source(&minted, 0)?
         };
         let mut records = whole(&minted);
         records.remove(0);
