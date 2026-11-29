@@ -19,8 +19,9 @@ use pos_core::community_lifecycle::{
     CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
     CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
     CommunityDurableProfileV1, CommunityEventSourceInputV1, CommunityEventSourceV1,
-    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1,
-    CommunityNativeNodeInputV1, CommunityNativeNodeKindV1, CommunityNativeNodeV1,
+    CommunityInputGroupInputV1, CommunityInputGroupV1, CommunityInputIndexV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityNativeNodeInputV1,
+    CommunityNativeNodeKindV1, CommunityNativeNodeReferencesV1, CommunityNativeNodeV1,
     CommunityObjectBindingV1, CommunityObservationSourceInputV1, CommunityObservationSourceV1,
     CommunityObservationValueInputV1, CommunityObservationValueV1, CommunityOriginalProvenanceV1,
     CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
@@ -1907,7 +1908,10 @@ fn retained_source(
 
 /// R9.7 (erratum items 10-12): one materialization's records are admitted as
 /// one batch, and a CES1 an earlier materialization holds is listed as a
-/// child without being republished.
+/// child without being republished. The second-materialization reuse case is
+/// covered through this retained path: a second real materialization over the
+/// same history cannot be built, because the store's Logical Head must equal
+/// the cut's `through_seq`, so a retained CES1 stands for one minted earlier.
 #[test]
 fn a_whole_materialization_is_admitted_by_the_observation_extractor() -> TestResult {
     let minted = mint_batch()?;
@@ -2177,11 +2181,23 @@ fn the_control_form_refuses_observation_records() -> TestResult {
     Ok(())
 }
 
-/// A cut of more than 256 Events names its CES1s through `InputIndex` CPN1s
-/// and CIB1 groups; the CES1s are retained, so only the groups, their nodes,
-/// the COV1, the CPE1 and the Observation CPN1 are in the batch.
-#[test]
-fn a_grouped_cut_is_admitted_with_its_groups_and_retained_sources() -> TestResult {
+/// A 300-Event cut's materialization: its COV1, CPE1, the two CIB1 groups,
+/// the two `InputIndex` CPN1s and the Observation CPN1 protected, with every
+/// CES1 retained.
+struct Grouped {
+    expect: Expect,
+    key: CommunityArtifactProtectorV1,
+    retained: Vec<CommunityRetainedSourceV1>,
+    /// `[cov, proof, bundle0, bundle1, node0, node1, observation]`.
+    batch: Vec<CommunityProtectedRecordV1>,
+    /// The plaintexts of each group and its `InputIndex` CPN1, and of the
+    /// Observation CPN1.
+    groups: Vec<(Vec<u8>, Vec<u8>)>,
+    observation_bytes: Vec<u8>,
+    provenance: Hash,
+}
+
+fn grouped_fixture() -> Fallible<Grouped> {
     let history = history(300, EVENT_TYPE, None)?;
     let root = history.root;
     let installed = Installed::new(vec![RULE])?;
@@ -2216,8 +2232,8 @@ fn a_grouped_cut_is_admitted_with_its_groups_and_retained_sources() -> TestResul
     let provenance = evidence.provenance_digest;
     let cov = protect_cov(&mut key, sources.observation_value(), provenance)?;
     let proof = protect_record(&mut key, &records.source_proof, (provenance, &[]))?;
-    let mut batch = vec![cov, proof];
-    let mut group_nodes = Vec::new();
+    let mut bundles = Vec::new();
+    let mut nodes = Vec::new();
     for (index, (group, node)) in records.input_groups.iter().enumerate() {
         let bundle = protect_kind(
             &mut key,
@@ -2229,44 +2245,165 @@ fn a_grouped_cut_is_admitted_with_its_groups_and_retained_sources() -> TestResul
             .iter()
             .map(|source| source.edge);
         let edges = leaves.chain([edge_of(&bundle)]).collect();
-        let node = protect_kind(
-            &mut key,
-            CommunityArtifactKindV1::ExecutionProvenance,
-            node,
-            (provenance, edges),
-        )?;
-        batch.extend([bundle]);
-        group_nodes.push(node);
+        let kind = CommunityArtifactKindV1::ExecutionProvenance;
+        nodes.push(protect_kind(&mut key, kind, node, (provenance, edges))?);
+        bundles.push(bundle);
     }
-    let mut edges: Vec<_> = group_nodes.iter().map(edge_of).collect();
-    edges.push(edge_of(&batch[0]));
+    let mut edges: Vec<_> = nodes.iter().map(edge_of).collect();
+    edges.push(edge_of(&cov));
     let observation = protect_kind(
         &mut key,
         CommunityArtifactKindV1::ExecutionProvenance,
         &records.observation_node,
         (provenance, edges),
     )?;
-    batch.extend(group_nodes);
+    let mut batch = vec![cov, proof];
+    batch.extend(bundles);
+    batch.extend(nodes);
     batch.push(observation);
-    let expect = Expect {
-        root,
-        operation_id,
-        cover,
-        authority: authority_digest(&authority)?,
-    };
-    let refs: Vec<_> = batch.iter().collect();
-    let groups = records.input_groups.len();
-    assert_eq!(
-        extract_under(expect, (&refs, &retained), &[&key]),
-        Ok(2 + 2 * groups + 1)
-    );
+    Ok(Grouped {
+        expect: Expect {
+            root,
+            operation_id,
+            cover,
+            authority: authority_digest(&authority)?,
+        },
+        key,
+        retained,
+        batch,
+        groups: records
+            .input_groups
+            .iter()
+            .map(|(group, node)| (group.to_vec(), node.to_vec()))
+            .collect(),
+        observation_bytes: records.observation_node.to_vec(),
+        provenance,
+    })
+}
+
+/// The verdict over `grouped`'s batch with `swap` replacing the records at
+/// the given indices.
+fn grouped_verdict(
+    grouped: &Grouped,
+    swap: &[(usize, &CommunityProtectedRecordV1)],
+) -> Result<usize, Error> {
+    let mut refs: Vec<_> = grouped.batch.iter().collect();
+    for (index, record) in swap {
+        refs[*index] = record;
+    }
+    extract_under(grouped.expect, (&refs, &grouped.retained), &[&grouped.key])
+}
+
+/// A cut of more than 256 Events names its CES1s through `InputIndex` CPN1s
+/// and CIB1 groups; the CES1s are retained, so only the groups, their nodes,
+/// the COV1, the CPE1 and the Observation CPN1 are in the batch.
+#[test]
+fn a_grouped_cut_is_admitted_with_its_groups_and_retained_sources() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    assert_eq!(grouped_verdict(&grouped, &[]), Ok(7));
     // A leaf ref naming another registration address is refused.
-    let mut forged = retained;
-    forged[7].edge.registration_address = hash(0x15);
-    assert_eq!(
-        extract_under(expect, (&refs, &forged), &[&key]),
-        Err(Error::InvalidBinding)
-    );
+    grouped.retained[7].edge.registration_address = hash(0x15);
+    assert_eq!(grouped_verdict(&grouped, &[]), Err(Error::InvalidBinding));
+    Ok(())
+}
+
+/// A scalar edit of a CIB1 group's fields.
+type GroupEdit = for<'a> fn(&mut CommunityInputGroupInputV1<'a>);
+
+/// `grouped`'s first group edited, its `InputIndex` CPN1 and the Observation
+/// CPN1 rebuilt over it: `(bundle0, node0, observation)`.
+fn forged_first_group(
+    grouped: &mut Grouped,
+    edit: GroupEdit,
+) -> Fallible<[CommunityProtectedRecordV1; 3]> {
+    let group = CommunityInputGroupV1::from_canonical_cbor(&grouped.groups[0].0)?;
+    let mut fields = *group.as_input();
+    edit(&mut fields);
+    let group = CommunityInputGroupV1::new(fields)?;
+    let provenance = grouped.provenance;
+    let bundle = protect_kind(
+        &mut grouped.key,
+        CommunityArtifactKindV1::BoundedRecordBundle,
+        &group.to_canonical_cbor(),
+        (provenance, Vec::new()),
+    )?;
+    let node = CommunityNativeNodeV1::from_canonical_cbor(&grouped.groups[0].1)?;
+    let mut input = *node.as_input();
+    input.content.logical_digest = group.digest();
+    let node = CommunityNativeNodeV1::new(input)?;
+    let leaves = grouped.retained[..256].iter().map(|source| source.edge);
+    let edges = leaves.chain([edge_of(&bundle)]).collect();
+    let kind = CommunityArtifactKindV1::ExecutionProvenance;
+    let node_record = protect_kind(
+        &mut grouped.key,
+        kind,
+        &node.to_canonical_cbor(),
+        (provenance, edges),
+    )?;
+    let second = CommunityNativeNodeV1::from_canonical_cbor(&grouped.groups[1].1)?;
+    let observation = CommunityNativeNodeV1::from_canonical_cbor(&grouped.observation_bytes)?;
+    let mut input = *observation.as_input();
+    let references = [node.reference(), second.reference()];
+    input.input_index = CommunityInputIndexV1::Grouped {
+        groups: CommunityNativeNodeReferencesV1::from_references(&references),
+        total_leaf_count: 300,
+    };
+    let edges = vec![
+        edge_of(&node_record),
+        edge_of(&grouped.batch[5]),
+        edge_of(&grouped.batch[0]),
+    ];
+    let observation = protect_kind(
+        &mut grouped.key,
+        kind,
+        &CommunityNativeNodeV1::new(input)?.to_canonical_cbor(),
+        (provenance, edges),
+    )?;
+    Ok([bundle, node_record, observation])
+}
+
+/// The CIB1 group binds the Timeline and generation of the batch, each alone:
+/// its `InputIndex` CPN1 and the Observation CPN1 are rebuilt over the
+/// changed group, and an unchanged group rebuilt the same way is admitted.
+#[test]
+fn the_observation_extractor_binds_each_field_of_a_cib1_group() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let edits: [(GroupEdit, Result<usize, Error>); 3] = [
+        (|_| {}, Ok(7)),
+        (
+            |fields| fields.timeline = TimelineId::new(),
+            Err(Error::InvalidBinding),
+        ),
+        (
+            |fields| fields.generation = [0xee; 16],
+            Err(Error::InvalidBinding),
+        ),
+    ];
+    for (edit, verdict) in edits {
+        let [bundle, node, observation] = forged_first_group(&mut grouped, edit)?;
+        let swap = [(2, &bundle), (4, &node), (6, &observation)];
+        assert_eq!(grouped_verdict(&grouped, &swap), verdict);
+    }
+    Ok(())
+}
+
+/// An Observation CPN1 with no inputs lists only its COV1, and is admitted
+/// without any CES1.
+#[test]
+fn an_observation_cpn1_with_an_empty_input_index_lists_only_its_cov1() -> TestResult {
+    let mut minted = mint_batch()?;
+    let node_bytes = minted.node_bytes.clone();
+    let honest = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
+    let mut input = *honest.as_input();
+    input.input_index = CommunityInputIndexV1::Empty;
+    let bytes = CommunityNativeNodeV1::new(input)?.to_canonical_cbor();
+    let node = protect_record(
+        &mut minted.union_key,
+        &bytes,
+        (minted.provenance, &[&minted.cov]),
+    )?;
+    let records = [&minted.cov, &minted.proof, &node];
+    assert_eq!(extract_batch(&minted, &records, &[]), Ok(3));
     Ok(())
 }
 
