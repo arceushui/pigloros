@@ -15,11 +15,18 @@
 //!
 //! The Observation CPN1 carries the two digests, so the pipeline calls
 //! [`CommunityObservationSourcesV1::evidence`] before
-//! [`CommunityObservationSourcesV1::finish`].
+//! [`CommunityObservationSourcesV1::finish`], whose bindings carry the
+//! evidence's `source_proof_digest`.
+//!
+//! The materialization's own CAU1 is `Control`, identity `M_id`, over the
+//! same `H(CPE1)`; its decision rows are the pass's R9.5 `read` rows and
+//! execute rows, and its object bindings are the COW1 addresses of its
+//! records, sorted ascending ([`CommunityObservationSourcesV1::authority`]).
 
 use pos_core::community_lifecycle::{
-    CommunityArtifactOperationV1, CommunityLifecycleErrorV1 as Error,
-    CommunityObservationEventRowV1, CommunityOriginalProvenanceInputV1,
+    CommunityArtifactOperationV1, CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1,
+    CommunityClockBoundV1, CommunityDecisionRowV1, CommunityLifecycleErrorV1 as Error,
+    CommunityObjectBindingV1, CommunityObservationEventRowV1, CommunityOriginalProvenanceInputV1,
     CommunityOriginalProvenanceV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
     CommunityScopeCoverageRowV1, CommunityScopeCoverageRowsV1, CommunityScopeMembersV1,
     CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
@@ -44,6 +51,36 @@ pub struct CommunityObservationEvidenceInputV1<'a> {
     pub authority_rows: &'a [(TimelineId, Hash)],
     /// The pass's CBQ1 digest.
     pub budget_identity: Hash,
+}
+
+/// What the materialization's CAU1 reads from the Reserve pipeline.
+///
+/// The view is the Reserve's own: the materialization commits in the
+/// Reserve's transaction under its guard, so it reads the one current view.
+#[derive(Clone, Copy)]
+pub struct CommunityObservationAuthorityInputV1<'a> {
+    /// The domain's store incarnation.
+    pub store_incarnation: [u8; 16],
+    /// The COW1 objects of the materialization's records, in any order.
+    pub objects: &'a [CommunityObjectBindingV1],
+    /// The inventory generation the verifier read.
+    pub inventory_generation: u64,
+    /// `H(CAV1)` of the current view the verifier read.
+    pub current_premise_digest: Hash,
+    /// The R9.5 `read` rows and the pass's execute rows, in any order.
+    pub decision_rows: &'a [CommunityDecisionRowV1],
+    /// The installed member recipient's identity digest.
+    pub recipient_identity_digest: Hash,
+    /// The call's trusted-clock reservation and decision bound.
+    pub clock_bound: CommunityClockBoundV1,
+}
+
+/// The materialization's CAU1 with its digest.
+pub struct CommunityObservationAuthorityV1 {
+    /// Canonical CAU1.
+    pub evidence: Zeroizing<Vec<u8>>,
+    /// `H(CAU1)`, the digest the COA1 attestations bind.
+    pub evidence_digest: Hash,
 }
 
 /// The materialization's CSB1 and CPV1 with their digests.
@@ -88,6 +125,44 @@ impl CommunityObservationSourcesV1 {
             provenance: provenance.0,
             provenance_digest: provenance.1,
             source_proof_digest: identity,
+        })
+    }
+
+    /// The CAU1 of this materialization, over the `H(CPE1)` of `evidence`.
+    ///
+    /// Its objects and decision rows are sorted here, so the caller's order
+    /// does not matter; a repeated row is refused.
+    ///
+    /// # Errors
+    /// Returns `BoundsExceeded` for more than 2048 objects, or no or more
+    /// than 2048 decision rows, and `InvalidBinding` for a repeated or zero
+    /// row or identity, and the CAU1 record errors.
+    pub fn authority(
+        &self,
+        evidence: &CommunityObservationEvidenceV1,
+        input: CommunityObservationAuthorityInputV1<'_>,
+    ) -> Result<CommunityObservationAuthorityV1, Error> {
+        let mut object_bindings = input.objects.to_vec();
+        object_bindings.sort();
+        let mut decision_rows = input.decision_rows.to_vec();
+        decision_rows.sort();
+        CommunityAuthorityEvidenceV1::new(CommunityAuthorityEvidenceInputV1 {
+            store_incarnation: input.store_incarnation,
+            timeline: self.timeline,
+            generation: self.generation,
+            operation: self.control(),
+            input_identity: evidence.source_proof_digest,
+            object_bindings,
+            inventory_generation: input.inventory_generation,
+            current_premise_digest: input.current_premise_digest,
+            decision_rows,
+            recipient_identity_digest: input.recipient_identity_digest,
+            clock_bound: input.clock_bound,
+            evidence_not_after_micros: self.evidence_not_after_micros,
+        })
+        .map(|authority| CommunityObservationAuthorityV1 {
+            evidence: authority.to_canonical_cbor(),
+            evidence_digest: authority.digest(),
         })
     }
 

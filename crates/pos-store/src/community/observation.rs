@@ -57,7 +57,10 @@ use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
 mod evidence;
-pub use evidence::{CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1};
+pub use evidence::{
+    CommunityObservationAuthorityInputV1, CommunityObservationAuthorityV1,
+    CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
+};
 
 /// One prefix Event as the publisher folded it (R9.6).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
