@@ -13,6 +13,7 @@ use pos_core::{
 };
 use pos_store::StoreConfig;
 
+use super::{check_export_deadline_at, CHUNK_BOUNDS, CHUNK_SPAN};
 use crate::erasure_host::{ErasureExecutionHostV1, ErasureReadSenderV1};
 use crate::subject_export::{ExportReadBudgetV1, ExportReadErrorV1, ExportTimelineReadV1};
 
@@ -310,4 +311,37 @@ fn the_chain_hash_read_returns_the_stored_hash() {
     let expected = stored_chain_hash(&mut host, parent.id, 1);
     let read = ok(host.read_sender()).export_chain_hash_at(parent.id, Seq::from_u64(1));
     assert_eq!(read, Ok(expected));
+}
+
+/// The per-call chunk bounds are the literal `listEvents` values, and the
+/// call's total is 256 × (256 KiB + 64 KiB).
+#[test]
+fn the_chunk_bounds_are_the_list_events_bounds() {
+    assert_eq!(CHUNK_BOUNDS.max_payload_bytes(), 262_144);
+    assert_eq!(CHUNK_BOUNDS.max_event_type_bytes(), 65_536);
+    assert_eq!(CHUNK_BOUNDS.max_fork_depth(), 64);
+    assert_eq!(CHUNK_BOUNDS.max_events(), 256);
+    assert_eq!(CHUNK_BOUNDS.max_total_bytes(), 83_886_080);
+    assert_eq!(CHUNK_BOUNDS.max_elapsed_micros(), 5_000_000);
+    assert_eq!(CHUNK_SPAN, 255);
+}
+
+/// The deadline has passed at the deadline itself, not one instant before.
+#[test]
+fn the_deadline_passes_at_the_deadline_itself() {
+    let budget = budget(0);
+    let earlier = ok(budget
+        .deadline
+        .checked_sub(Duration::from_millis(1))
+        .ok_or("no earlier instant"));
+    let later = budget.deadline + Duration::from_millis(1);
+    assert_eq!(check_export_deadline_at(&budget, earlier), Ok(()));
+    assert_eq!(
+        check_export_deadline_at(&budget, budget.deadline),
+        Err(ExportReadErrorV1::DeadlineExceeded)
+    );
+    assert_eq!(
+        check_export_deadline_at(&budget, later),
+        Err(ExportReadErrorV1::DeadlineExceeded)
+    );
 }

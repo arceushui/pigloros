@@ -1514,3 +1514,54 @@ fn a_fixed_byte_string_of_the_wrong_length_exhausts_the_reader() {
     assert_eq!(reader.export_fixed::<16>(), [0; 16]);
     assert!(reader.rest.is_empty());
 }
+
+/// Every bound and record constant of the module, against its literal value.
+#[test]
+fn the_export_constants_have_their_adr_142_values() {
+    assert_eq!(SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1, "export.request.v1");
+    assert_eq!(SUBJECT_EXPORT_REQUEST_SCHEMA_VERSION_V1, 1);
+    assert_eq!(MAX_EXPORT_CLAIM_BYTES_V1, 32_768);
+    assert_eq!(MAX_EXPORT_MEMBERS_V1, 1_024);
+    assert_eq!(MAX_EXPORT_DATA_MEMBERS_V1, 1_023);
+    assert_eq!(MAX_EXPORT_MEMBER_BYTES_V1, 8_388_608);
+    assert_eq!(MAX_EXPORT_BYTES_V1, 8_388_608);
+    assert_eq!(MAX_EXPORT_READ_BYTES_V1, 8_388_608);
+    assert_eq!(EXPORT_READ_EVENT_OVERHEAD_V1, 64);
+    assert_eq!(MAX_EXPORT_MANIFEST_BYTES_V1, 262_144);
+    assert_eq!(MAX_EXPORT_MODE_PROFILES_V1, 64);
+    assert_eq!(EXPORT_READ_CHUNK_EVENTS_V1, 256);
+}
+
+const NO_CLASS: ExportIncludeV1 = ExportIncludeV1 {
+    events: false,
+    revisions: false,
+};
+
+/// A claim that includes no class is refused even with an empty cut, so
+/// only the include rule refuses it.
+#[test]
+fn a_claim_including_no_class_is_refused() {
+    let empty = |claim: &mut ExportClaimV1| {
+        claim.include = NO_CLASS;
+        claim.timelines.clear();
+        claim.revisions.clear();
+    };
+    assert_eq!(claim_with(empty), INVALID);
+    let mut bytes = bytes_of("exq1-claim");
+    for index in [4, 9, 10] {
+        bytes = with_field(&bytes, index, Cbor::Array(Vec::new()));
+    }
+    assert_eq!(decode_export_claim_v1(&bytes).map(|_| ()), CORRUPT);
+}
+
+/// A manifest that includes no class is refused even without members.
+#[test]
+fn a_manifest_including_no_class_is_refused() {
+    let manifest = ExportManifestV1 {
+        include: NO_CLASS,
+        ..empty_manifest()
+    };
+    assert_eq!(encode_export_manifest_v1(&manifest).map(|_| ()), INVALID);
+    let bytes = with_field(&bytes_of("exm1-empty"), 5, Cbor::Array(Vec::new()));
+    assert_eq!(decode_export_manifest_v1(&bytes).map(|_| ()), CORRUPT);
+}

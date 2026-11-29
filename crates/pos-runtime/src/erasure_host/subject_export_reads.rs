@@ -200,7 +200,15 @@ fn export_read_cost(event: &Event) -> u64 {
 }
 
 fn check_export_deadline(budget: &ExportReadBudgetV1) -> Result<(), ExportReadErrorV1> {
-    (Instant::now() < budget.deadline)
+    check_export_deadline_at(budget, Instant::now())
+}
+
+/// The deadline check at instant `now`: the deadline itself has passed.
+fn check_export_deadline_at(
+    budget: &ExportReadBudgetV1,
+    now: Instant,
+) -> Result<(), ExportReadErrorV1> {
+    (now < budget.deadline)
         .then_some(())
         .ok_or(ExportReadErrorV1::DeadlineExceeded)
 }
