@@ -135,8 +135,8 @@ fn every_field_changes_the_digest() -> TestResult {
 #[test]
 fn refs_sort_by_class_then_digest_then_address() -> TestResult {
     let by_class = [
-        entry(Class::TimelineReplay, 9, 9, true),
         entry(Class::ReproManifest, 1, 1, true),
+        entry(Class::TimelineReplay, 9, 9, true),
     ];
     let by_digest = [
         entry(Class::Export, 2, 1, true),
