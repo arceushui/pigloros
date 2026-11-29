@@ -49,6 +49,17 @@ async fn acting(directory: &tempfile::TempDir) -> TestResult<Served> {
 /// A `committed` preview of the fixture actor, admitted under `key`.
 async fn committed(served: &Served, key: &str) -> TestResult<EventId> {
     let request = seed(served).await?;
+    committed_of(served, key, request).await
+}
+
+/// A `committed` preview of the fixture actor of `request`, admitted under
+/// `key`; previews of one request under other keys share its inputs, so
+/// they take no further root Timeline for a room.
+async fn committed_of(
+    served: &Served,
+    key: &str,
+    request: PreviewRequestV1,
+) -> TestResult<EventId> {
     let gateway = seam(&served.gateway);
     let receipt = gateway
         .create_decision_preview(
@@ -612,7 +623,15 @@ async fn a_misshapen_factual_timeline_is_the_internal_failure_arm() -> TestResul
 /// The value of `result`; a fixture failure ends the test with its Debug
 /// text (these tests end with an explicit shutdown, so they cannot use `?`).
 fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    result.unwrap_or_else(|error| {
+        use std::io::Write as _;
+        // `resume_unwind` skips the panic hook, so the text is written first.
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "fixture failure: {error:?}"
+        ));
+        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+    })
 }
 
 /// A request on `preview_id` whose action the World approver refuses.
@@ -624,8 +643,13 @@ fn rejected_request(preview_id: EventId, key: &str) -> TestResult<Request> {
 
 /// A refused first attempt on a fresh `committed` preview numbered `index`:
 /// the preview, the refusal and whether it opened the factual Timeline.
-async fn first_attempt(served: &Served, index: usize) -> (EventId, String, bool) {
-    let preview_id = must(committed(served, &format!("p-{index}")).await);
+async fn first_attempt(
+    served: &Served,
+    request: &PreviewRequestV1,
+    index: usize,
+) -> (EventId, String, bool) {
+    let key = format!("p-{index}");
+    let preview_id = must(committed_of(served, &key, request.clone()).await);
     let first = must(rejected_request(preview_id, "a-1"));
     let refusal = refused(served.gateway.submit_simulated_action(first).await);
     let opened = must(factual(&served.gateway, preview_id).await).is_some();
@@ -653,8 +677,7 @@ async fn freeze_factual(gateway: &Gateway, preview_id: EventId) {
 
 /// A `computed` preview of another Principal whose factual Timeline the
 /// store records, which the acting Principal's ceiling must not count.
-async fn foreign_factual(served: &Served) {
-    let request = must(seed(served).await);
+async fn foreign_factual(served: &Served, request: PreviewRequestV1) {
     let consent = served.consent;
     let owner = must(actor());
     on_host_must(&served.gateway, move |host| {
@@ -695,14 +718,18 @@ fn assert_rejected_and_opened(attempts: &[(EventId, String, bool)]) {
 async fn the_seventeenth_factual_timeline_is_refused() {
     let directory = must(tempfile::tempdir());
     let served = acting_must(&directory).await;
-    foreign_factual(&served).await;
+    // One request for every preview: each seed takes a root Timeline for
+    // its room, and the room fixture admits at most 16 roots.
+    let request = must(seed(&served).await);
+    foreign_factual(&served, request.clone()).await;
     let mut attempts = Vec::new();
     for index in 0..MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
-        attempts.push(first_attempt(&served, index).await);
+        attempts.push(first_attempt(&served, &request, index).await);
     }
     assert_rejected_and_opened(&attempts);
     freeze_factual(&served.gateway, attempts[0].0).await;
-    let (_, refusal, opened) = first_attempt(&served, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL).await;
+    let (_, refusal, opened) =
+        first_attempt(&served, &request, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL).await;
     assert_eq!(refusal, "FactualTimelineLimit");
     assert!(!opened);
     must(served.gateway.shutdown().await);
