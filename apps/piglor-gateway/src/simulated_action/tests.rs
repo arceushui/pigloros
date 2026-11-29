@@ -101,10 +101,22 @@ fn admitted<T>(result: Result<T, SimulatedActionErrorV1>) -> Result<T, String> {
 }
 
 /// The metadata of the factual Timeline of `preview_id`, if recorded.
+///
+/// The inventory is asked first, as the Gateway does: the erasure read
+/// fence cannot classify a Timeline the store does not record, so a
+/// metadata read of one is refused, not answered `None`.
 async fn factual(gateway: &Gateway, preview_id: EventId) -> TestResult<Option<pos_core::Timeline>> {
+    let timeline = factual_timeline_id(preview_id);
     on_host(gateway, move |host| {
+        let recorded = host
+            .command_sender()
+            .and_then(|mut commands| commands.records_timeline(timeline))
+            .map_err(|error| format!("{error:?}"))?;
+        if !recorded {
+            return Ok(None);
+        }
         host.read_sender()
-            .and_then(|mut reads| reads.timeline(factual_timeline_id(preview_id)))
+            .and_then(|mut reads| reads.timeline(timeline))
             .map_err(|error| format!("{error:?}"))
     })
     .await
