@@ -5,20 +5,24 @@
 //! or an older store would, and reopens the host through the public recovery
 //! entry.
 
+#[cfg(target_os = "linux")]
 use super::{
-    create_persisted_frozen_fork, open_read_only_with_authority, open_with_authority, reference,
-    remove_sqlite_store_files, test_stage, TestAuthority,
+    create_persisted_frozen_fork, open_read_only_with_authority, remove_sqlite_store_files,
 };
-use pos_core::{
-    ErasureHostErrorV1, ErasureLifecycleV1, TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
-};
-use pos_runtime::{ErasureExecutionHostV1, ErasureHostStatusV1};
-use pos_store::{sqlite::erasure_fence_ready::ErasureFenceReadyV1, StoreConfig};
+use super::{open_with_authority, reference, test_stage, TestAuthority};
+use pos_core::ERASURE_MAX_INVENTORY_REQUESTS;
+#[cfg(target_os = "linux")]
+use pos_core::{ErasureHostErrorV1, ErasureLifecycleV1, TimelineId};
+#[cfg(target_os = "linux")]
+use pos_runtime::ErasureExecutionHostV1;
+use pos_runtime::{ErasureFenceReadyV1, ErasureHostStatusV1};
+use pos_store::StoreConfig;
 use std::sync::Arc;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Every stored row as `(timeline_id, lifecycle_code)` SQL text.
+#[cfg(target_os = "linux")]
 fn rows(path: &str) -> rusqlite::Result<Vec<(String, String)>> {
     let connection = rusqlite::Connection::open(path)?;
     let mut statement = connection.prepare(
@@ -28,10 +32,12 @@ fn rows(path: &str) -> rusqlite::Result<Vec<(String, String)>> {
     stored.collect()
 }
 
+#[cfg(target_os = "linux")]
 fn exec(path: &str, sql: &str) -> rusqlite::Result<()> {
     rusqlite::Connection::open(path)?.execute_batch(sql)
 }
 
+#[cfg(target_os = "linux")]
 fn reopen(
     path: &str,
     authority: &Arc<TestAuthority>,
@@ -46,6 +52,7 @@ fn reopen(
     )
 }
 
+#[cfg(target_os = "linux")]
 fn store_path() -> (std::path::PathBuf, String) {
     let path =
         std::env::temp_dir().join(format!("pigloros-fence-ready-{}.sqlite", TimelineId::new()));
@@ -53,6 +60,7 @@ fn store_path() -> (std::path::PathBuf, String) {
     (path, text)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_missing_fence_row_is_repaired_before_the_host_is_ready() -> TestResult {
     let (path, path_text) = store_path();
@@ -86,6 +94,7 @@ fn a_missing_fence_row_is_repaired_before_the_host_is_ready() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_refused_reconciliation_keeps_the_host_not_ready() -> TestResult {
     let (path, path_text) = store_path();
@@ -113,6 +122,7 @@ fn a_refused_reconciliation_keeps_the_host_not_ready() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_read_only_host_is_ready_having_skipped_the_reconciliation() -> TestResult {
     let (path, path_text) = store_path();
