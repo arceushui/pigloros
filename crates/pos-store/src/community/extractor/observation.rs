@@ -7,9 +7,10 @@
 //! - the CES1s it mints (purpose 0 / kind 3), each under its own source
 //!   scope binding as scope cover, because the CSB1 names each CES1 by a ref
 //!   that contains its registration address;
-//! - the COV1, the CPE1, the Observation CPN1 and the `InputIndex` CPN1s
-//!   (purpose 0 / kind 3) and the CIB1 groups (kind 7), under the
-//!   materialization's CSB1 as scope cover.
+//! - the CPE1, the Observation CPN1 and the `InputIndex` CPN1s (purpose 0 /
+//!   kind 3), the COV1 (kind 2, `PreparedInvocation`, as the annex says) and
+//!   the CIB1 groups (kind 7), under the materialization's CSB1 as scope
+//!   cover.
 //!
 //! Every key the caller supplies has the materialization as its parent
 //! operation (`Control(M_id)`); a record's own `header.operation` is its
@@ -264,16 +265,21 @@ fn read_record(
     })
 }
 
+/// The COW1 record kind of a family (erratum item 11, annex §1, §4): the
+/// COV1 is kind 2, a CIB1 kind 7 and every other record kind 3.
+const fn family_kind(magic: [u8; 4]) -> CommunityArtifactKindV1 {
+    match &magic {
+        b"COV1" => CommunityArtifactKindV1::PreparedInvocation,
+        b"CIB1" => CommunityArtifactKindV1::BoundedRecordBundle,
+        _ => CommunityArtifactKindV1::ExecutionProvenance,
+    }
+}
+
 /// The header is purpose 0, the family's kind and the family's cover.
 fn check_header(authenticated: &Authenticated, magic: [u8; 4], cover: Hash) -> Result<(), Error> {
     let header = &authenticated.header;
-    let kind = if magic == *b"CIB1" {
-        CommunityArtifactKindV1::BoundedRecordBundle
-    } else {
-        CommunityArtifactKindV1::ExecutionProvenance
-    };
     if header.purpose == CommunityArtifactPurposeV1::ExecutionState
-        && header.record_kind == kind
+        && header.record_kind == family_kind(magic)
         && header.scope_cover_digest == cover
     {
         Ok(())
