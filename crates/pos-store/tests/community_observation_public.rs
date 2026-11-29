@@ -15,29 +15,36 @@ use std::time::Duration;
 use ciborium::Value;
 use pos_core::community_lifecycle::{
     community_catalogue_owner_reference_v1, community_observation_materialization_id_v1,
-    ArtifactRefV1, CommunityArtifactOperationV1, CommunityAuthorityEvidenceV1,
-    CommunityClockBoundV1, CommunityDecisionRowV1, CommunityDurableBackendV1,
-    CommunityDurableProfileInputV1, CommunityDurableProfileV1, CommunityEventSourceV1,
-    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1,
+    ArtifactRefV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
+    CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
+    CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
+    CommunityDurableProfileV1, CommunityEventSourceV1, CommunityInputIndexV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityNativeNodeKindV1,
     CommunityNativeNodeV1, CommunityObjectBindingV1, CommunityObservationSourceV1,
     CommunityObservationValueV1, CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1,
     CommunityProducerBindingV1, CommunityProfileMemberV1, CommunityProfileRetentionV1,
-    CommunityProtectionSizesV1, CommunityReducerBindingV1, CommunityScopeBindingV1,
-    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
+    CommunityProtectionSizesV1, CommunityRecordKindsV1, CommunityReducerBindingV1,
+    CommunityScopeBindingV1, CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
+    CommunityTypedInputRefV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
-    AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureContainmentGateV1, Event,
-    EventDraft, Hash, Hasher, ImplementationKeyV1, Kind, Seq, TimelineId,
+    ArtifactChildEdgeV1, AuthorityTrustRootSealV1, CanonicalBytes, EntityId,
+    ErasureArtifactClassV1, ErasureContainmentGateV1, Event, EventDraft, Hash, Hasher,
+    ImplementationKeyV1, Kind, Seq, TimelineId,
 };
 use pos_crypto::chain::Blake3Hasher;
 use pos_store::community::{
-    prepare_community_observation_v1, CommunityObservationAuthorityInputV1,
+    prepare_community_artifact_batch_v1, prepare_community_observation_v1,
+    CommunityArtifactBatchFormV1, CommunityArtifactProtectorV1, CommunityArtifactRecordInputV1,
+    CommunityObservationAuthorityInputV1, CommunityObservationBatchInputV1,
     CommunityObservationBindingsV1, CommunityObservationConsumerV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
     CommunityObservationMaterializationV1, CommunityObservationPassV1,
-    CommunityObservationRecordsV1, CommunityObservationSourcesV1, MemoryCommunityDomainV1,
+    CommunityObservationRecordsV1, CommunityObservationSourcesV1, CommunityProtectedRecordV1,
+    CommunityProtectionCohortV1, CommunityRecordEvidenceV1, CommunityRetainedSourceV1,
+    MemoryCommunityDomainV1,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::MemoryTrustedClockAuthorityV1;
@@ -1593,5 +1600,332 @@ fn the_materialization_cau1_refuses_evidence_of_another_cut() -> TestResult {
             Some(Error::InvalidBinding)
         );
     }
+    Ok(())
+}
+
+/// The COB1 commitment every record of the batch tests binds.
+const COB: Hash = Hash::from_bytes([0x77; 32]);
+
+/// A protected materialization of three Events: the CES1s under their own
+/// scope cover and every other record under the CSB1.
+struct Minted {
+    ces_key: CommunityArtifactProtectorV1,
+    union_key: CommunityArtifactProtectorV1,
+    ces: Vec<CommunityProtectedRecordV1>,
+    cov: CommunityProtectedRecordV1,
+    proof: CommunityProtectedRecordV1,
+    node: CommunityProtectedRecordV1,
+    cover: Hash,
+    scope: Hash,
+    authority: Hash,
+    operation_id: [u8; 16],
+    root: TimelineId,
+    /// The plaintexts of the COV1 and the Observation CPN1, for protecting
+    /// variants of them.
+    cov_bytes: Vec<u8>,
+    node_bytes: Vec<u8>,
+    ces_bytes: Vec<Vec<u8>>,
+}
+
+fn cohort_key(
+    root: TimelineId,
+    operation_id: [u8; 16],
+    (cover, scope): (Hash, Hash),
+) -> Fallible<CommunityArtifactProtectorV1> {
+    Ok(CommunityArtifactProtectorV1::provision(
+        &SEAL,
+        CommunityProtectionCohortV1 {
+            parent_operation: CommunityArtifactOperationV1::Control(operation_id),
+            timeline: root,
+            generation: GENERATION,
+            purpose: CommunityArtifactPurposeV1::ExecutionState,
+            scope_set_digest: scope,
+            scope_cover_digest: cover,
+            evidence_not_after_micros: HORIZON,
+            allowed_record_kinds: CommunityRecordKindsV1::empty()
+                .with(CommunityArtifactKindV1::ExecutionProvenance)
+                .with(CommunityArtifactKindV1::BoundedRecordBundle)
+                .with(CommunityArtifactKindV1::ClassificationProof),
+            member_slots: CommunityMemberSlotsV1::empty(),
+            authority_request_digest: hash(0x44),
+        },
+    )?)
+}
+
+fn child_edges(children: &[&CommunityProtectedRecordV1]) -> Vec<ArtifactChildEdgeV1> {
+    let mut edges: Vec<_> = children
+        .iter()
+        .map(|child| ArtifactChildEdgeV1 {
+            artifact_class: ErasureArtifactClassV1::TimelineReplay,
+            artifact_digest: child.registration().fields().artifact_digest,
+            registration_address: child.registration().address(),
+            required: true,
+        })
+        .collect();
+    edges.sort_by_key(|edge| (edge.artifact_digest, edge.registration_address));
+    edges
+}
+
+fn protect_record(
+    key: &mut CommunityArtifactProtectorV1,
+    plaintext: &[u8],
+    (provenance, children): (Hash, &[&CommunityProtectedRecordV1]),
+) -> Fallible<CommunityProtectedRecordV1> {
+    Ok(key.protect(
+        CommunityArtifactKindV1::ExecutionProvenance,
+        plaintext,
+        CommunityRecordEvidenceV1 {
+            owner_binding_digest: COB,
+            host_provenance_digest: provenance,
+            children: &child_edges(children),
+        },
+    )?)
+}
+
+fn mint_batch() -> Fallible<Minted> {
+    let history = history(3, EVENT_TYPE, None)?;
+    let root = history.root;
+    let installed = Installed::new(vec![RULE])?;
+    let members = installed.members()?;
+    let catalogue = installed.catalogue()?;
+    let profile = profile(&members, catalogue.digest())?;
+    let sources = prepare(&history, &installed, honest(&history, root))??;
+    let scope = scope_set(vec![scope_row(hash(0x70), root, root, &profile)?])?;
+    let operation_id = sources.operation_id();
+    let mut ces_key = cohort_key(root, operation_id, (scope, scope))?;
+    let ces = sources
+        .event_sources()
+        .map(|bytes| protect_record(&mut ces_key, bytes, (hash(0x78), &[])))
+        .collect::<Fallible<Vec<_>>>()?;
+    let registrations: Vec<Hash> = ces
+        .iter()
+        .map(|record| record.registration().address())
+        .collect();
+    let authority = [(root, hash(0x90))];
+    let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
+    let records = sources.finish(bound(&evidence, &registrations, &authority))?;
+    let cover = evidence.scope_binding_digest;
+    let mut union_key = cohort_key(root, operation_id, (cover, scope))?;
+    let provenance = evidence.provenance_digest;
+    let cov = protect_record(
+        &mut union_key,
+        sources.observation_value(),
+        (provenance, &[]),
+    )?;
+    let proof = protect_record(&mut union_key, &records.source_proof, (provenance, &[]))?;
+    let mut children = vec![&cov];
+    children.extend(ces.iter());
+    let node = protect_record(
+        &mut union_key,
+        &records.observation_node,
+        (provenance, &children),
+    )?;
+    Ok(Minted {
+        ces_key,
+        union_key,
+        ces,
+        cov,
+        proof,
+        node,
+        cover,
+        scope,
+        authority: authority_digest(&authority)?,
+        operation_id,
+        root,
+        cov_bytes: sources.observation_value().to_vec(),
+        node_bytes: records.observation_node.to_vec(),
+        ces_bytes: sources.event_sources().map(<[u8]>::to_vec).collect(),
+    })
+}
+
+/// The extractor's verdict over `records` of `minted`, with the heads equal
+/// and `retained` listed.
+fn extract_batch(
+    minted: &Minted,
+    records: &[&CommunityProtectedRecordV1],
+    retained: &[CommunityRetainedSourceV1],
+) -> Result<usize, Error> {
+    let inputs: Vec<_> = records
+        .iter()
+        .map(|record| CommunityArtifactRecordInputV1 {
+            object: record.object(),
+            registration: record.registration(),
+        })
+        .collect();
+    let input = CommunityObservationBatchInputV1 {
+        store_incarnation: INCARNATION,
+        timeline: minted.root,
+        generation: GENERATION,
+        operation_id: minted.operation_id,
+        owner_binding_digest: COB,
+        scope_cover_digest: minted.cover,
+        authority_request_digest: minted.authority,
+        records: &inputs,
+        retained_sources: retained,
+        current_head: hash(0x10),
+        expected_head: hash(0x10),
+    };
+    prepare_community_artifact_batch_v1(
+        &SEAL,
+        CommunityArtifactBatchFormV1::Observation(input),
+        &[&minted.ces_key, &minted.union_key],
+    )
+    .map(|batch| batch.records().len())
+}
+
+fn whole(minted: &Minted) -> Vec<&CommunityProtectedRecordV1> {
+    let mut records: Vec<_> = minted.ces.iter().collect();
+    records.extend([&minted.cov, &minted.proof, &minted.node]);
+    records
+}
+
+/// R9.7 (erratum items 10-12): one materialization's records are admitted as
+/// one batch, and a CES1 an earlier materialization holds is listed as a
+/// child without being republished.
+#[test]
+fn a_whole_materialization_is_admitted_by_the_observation_extractor() -> TestResult {
+    let minted = mint_batch()?;
+    assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(6));
+    // The first CES1 is retained: not republished, still listed.
+    let first = &minted.ces[0];
+    let retained = [CommunityRetainedSourceV1 {
+        digest: first.registration().fields().artifact_digest,
+        edge: child_edges(&[first])[0],
+    }];
+    let mut without: Vec<_> = whole(&minted);
+    without.remove(0);
+    assert_eq!(extract_batch(&minted, &without, &retained), Ok(5));
+    // Without it listed, the Observation CPN1's child cannot be resolved.
+    assert_eq!(
+        extract_batch(&minted, &without, &[]),
+        Err(Error::InvalidBinding)
+    );
+    // A retained CES1 that the batch also holds is ambiguous.
+    assert_eq!(
+        extract_batch(&minted, &whole(&minted), &retained),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// A stale head, no key and a record of the wrong set or family are refused.
+#[test]
+fn the_observation_extractor_refuses_a_stale_head_a_missing_key_and_a_bad_set() -> TestResult {
+    let minted = mint_batch()?;
+    let all = whole(&minted);
+    let without = |skip: usize| -> Vec<_> {
+        all.iter()
+            .enumerate()
+            .filter(|(index, _)| *index != skip)
+            .map(|(_, record)| *record)
+            .collect()
+    };
+    // The COV1 (index 3), the CPE1 (4) and the Observation CPN1 (5) are each
+    // required; a CES1 (0) is a child of the node.
+    for skip in [3, 4, 5, 0] {
+        assert_eq!(
+            extract_batch(&minted, &without(skip), &[]),
+            Err(Error::InvalidBinding)
+        );
+    }
+    // A repeated record.
+    let mut twice = whole(&minted);
+    twice.push(&minted.cov);
+    assert_eq!(
+        extract_batch(&minted, &twice, &[]),
+        Err(Error::InvalidBinding)
+    );
+    // No record at all.
+    assert_eq!(extract_batch(&minted, &[], &[]), Err(Error::InvalidBinding));
+    // A head that is not the Reserve's predecessor head.
+    let inputs: Vec<_> = all
+        .iter()
+        .map(|record| CommunityArtifactRecordInputV1 {
+            object: record.object(),
+            registration: record.registration(),
+        })
+        .collect();
+    let stale = CommunityObservationBatchInputV1 {
+        store_incarnation: INCARNATION,
+        timeline: minted.root,
+        generation: GENERATION,
+        operation_id: minted.operation_id,
+        owner_binding_digest: COB,
+        scope_cover_digest: minted.cover,
+        authority_request_digest: minted.authority,
+        records: &inputs,
+        retained_sources: &[],
+        current_head: hash(0x10),
+        expected_head: hash(0x11),
+    };
+    let form = CommunityArtifactBatchFormV1::Observation(stale);
+    assert_eq!(
+        prepare_community_artifact_batch_v1(&SEAL, form, &[&minted.ces_key, &minted.union_key])
+            .err(),
+        Some(Error::StaleFrontier)
+    );
+    // Without the keys no record authenticates.
+    assert_eq!(
+        prepare_community_artifact_batch_v1(&SEAL, form, &[]).err(),
+        Some(Error::EvidenceUnavailable)
+    );
+    Ok(())
+}
+
+/// Every record binds the batch's facts: a CES1 under the CSB1 cover, a COV1
+/// under the CES1 cover, an Observation CPN1 over the wrong children and a
+/// COV1 under another owner binding are refused.
+#[test]
+fn the_observation_extractor_binds_each_record_to_its_cover_children_and_owner() -> TestResult {
+    let mut minted = mint_batch()?;
+    let provenance = hash(0x78);
+    let cov_in_ces_cover =
+        protect_record(&mut minted.ces_key, &minted.cov_bytes, (provenance, &[]))?;
+    let mut wrong_cover = whole(&minted);
+    wrong_cover[3] = &cov_in_ces_cover;
+    assert_eq!(
+        extract_batch(&minted, &wrong_cover, &[]),
+        Err(Error::InvalidBinding)
+    );
+    let node_without_children = protect_record(
+        &mut minted.union_key,
+        &minted.node_bytes,
+        (provenance, &[&minted.cov]),
+    )?;
+    let mut wrong_children = whole(&minted);
+    wrong_children[5] = &node_without_children;
+    assert_eq!(
+        extract_batch(&minted, &wrong_children, &[]),
+        Err(Error::InvalidBinding)
+    );
+    let other_owner = minted.union_key.protect(
+        CommunityArtifactKindV1::ExecutionProvenance,
+        &minted.cov_bytes,
+        CommunityRecordEvidenceV1 {
+            owner_binding_digest: hash(0x79),
+            host_provenance_digest: provenance,
+            children: &[],
+        },
+    )?;
+    let mut wrong_owner = whole(&minted);
+    wrong_owner[3] = &other_owner;
+    assert_eq!(
+        extract_batch(&minted, &wrong_owner, &[]),
+        Err(Error::InvalidBinding)
+    );
+    // The cycle: a CES1 under the CSB1 cover is refused, because the CSB1
+    // cannot contain a ref to a COW1 that contains the CSB1's digest.
+    let ces_in_csb1_cover = protect_record(
+        &mut minted.union_key,
+        &minted.ces_bytes[0],
+        (provenance, &[]),
+    )?;
+    let mut cycle = whole(&minted);
+    cycle[0] = &ces_in_csb1_cover;
+    assert_eq!(
+        extract_batch(&minted, &cycle, &[]),
+        Err(Error::InvalidBinding)
+    );
+    assert_ne!(minted.scope, minted.cover);
     Ok(())
 }
