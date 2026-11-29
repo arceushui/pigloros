@@ -253,6 +253,19 @@ mod cases {
         Ok(())
     }
 
+    /// A present cgroup that is already empty is stopped and then observed again, not answered with
+    /// the observation taken before the stop: the stop here removes it, and the evidence is that.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_present_cgroup_is_observed_again_after_its_stop() -> TestResult {
+        let mut fixture = Fixture::new(2)?;
+        fs::write(fixture.directory.join("cgroup.events"), b"populated 0\n")?;
+        let host = fixture.host(Action::Delete, Action::Fail);
+        let empty = fixture.bound.stop_processes(&host, deadlines()?).await?;
+        assert_eq!(empty.basis(), AttemptCgroupEmptyBasis::Deleted);
+        assert_eq!(host.calls()?.len(), 1);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn grace_allows_independent_empty_observation_after_stop_error() -> TestResult {
         let mut fixture = Fixture::new(3)?;

@@ -1131,18 +1131,9 @@ async fn read_last_property(
     kind: SystemdDynamicPropertyKind,
 ) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
     match kind {
-        SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
-            SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
-        }),
-        SystemdDynamicPropertyKind::ExecStopPost => {
-            service.exec_stop_post().await.map(|commands| {
-                SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
-            })
-        }
-        SystemdDynamicPropertyKind::TimeoutStopUSec => service
-            .timeout_stop_u_sec()
-            .await
-            .map(SystemdTransientUnitReadbackValue::U64),
+        SystemdDynamicPropertyKind::ExecStart
+        | SystemdDynamicPropertyKind::ExecStopPost
+        | SystemdDynamicPropertyKind::TimeoutStopUSec => read_command_property(service, kind).await,
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await
@@ -1155,6 +1146,27 @@ async fn read_last_property(
             .standard_error_file_descriptor_name()
             .await
             .map(SystemdTransientUnitReadbackValue::String),
+    }
+}
+
+/// The start and stop commands, as the manager's command records, and the stop timeout.
+async fn read_command_property(
+    service: &ServiceProxy<'_>,
+    kind: SystemdDynamicPropertyKind,
+) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
+    match kind {
+        SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
+            SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
+        }),
+        SystemdDynamicPropertyKind::ExecStopPost => {
+            service.exec_stop_post().await.map(|commands| {
+                SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
+            })
+        }
+        _ => service
+            .timeout_stop_u_sec()
+            .await
+            .map(SystemdTransientUnitReadbackValue::U64),
     }
 }
 

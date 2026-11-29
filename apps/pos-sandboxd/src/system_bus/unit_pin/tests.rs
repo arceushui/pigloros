@@ -719,6 +719,19 @@ async fn the_main_phase_has_ended_from_stop_post_on() -> TestResult {
     Ok(())
 }
 
+/// The host port answers with the unit's main phase, not a fixed value.
+#[tokio::test]
+async fn the_host_port_reports_the_main_phase_of_the_unit() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    for (sub_state, ended) in [("running", false), ("stop-post", true)] {
+        fixture.set(|bus| bus.sub_state = sub_state)?;
+        let reported =
+            crate::UnitHost::main_ended(&fixture.transport, fixture.unit().clone()).await?;
+        assert_eq!(reported, ended, "{sub_state}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_unit_that_cannot_be_looked_up_or_read_has_no_main_phase_answer() -> TestResult {
     let fixture = Fixture::new(&["deactivating"]).await?;

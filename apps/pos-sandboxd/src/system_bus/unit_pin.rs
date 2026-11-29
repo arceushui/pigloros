@@ -152,9 +152,7 @@ impl SystemdTransientUnitTransport {
         // Everything the hold kept the cgroup for was read. Ending it lets systemd finish the
         // unit now and not at the hold's own bound. A cgroup that is already gone, or a kill that
         // fails, changes nothing here: the terminal cleanup stops the unit and escalates itself.
-        if hold_may_run(&service) {
-            cgroup.kill_all().ok();
-        }
+        end_hold(cgroup, &service);
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 
@@ -182,6 +180,16 @@ impl SystemdTransientUnitTransport {
             read = self.read_unit_result(started, invocation).await;
         }
         read.map_err(TerminalServiceError::from)
+    }
+}
+
+/// End the `ExecStopPost=` hold of `cgroup` when the result read says it may still run.
+fn end_hold(
+    cgroup: &BoundAttemptCgroup,
+    service: &Result<SystemdUnitResultObservation, TerminalServiceError>,
+) {
+    if hold_may_run(service) {
+        cgroup.kill_all().ok();
     }
 }
 
