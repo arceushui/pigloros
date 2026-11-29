@@ -9373,6 +9373,8 @@ mod acceptance;
 #[cfg(target_os = "linux")]
 #[path = "local_erasure_composition/community_budget.rs"]
 mod community_budget;
+#[path = "local_erasure_composition/owned_root_with_id.rs"]
+mod owned_root_with_id;
 
 use pos_core::{ErasureAdmissionsPortV1, ErasureAdmissionsStateV1};
 

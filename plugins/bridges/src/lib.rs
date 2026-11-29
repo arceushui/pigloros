@@ -418,12 +418,24 @@ mod tests {
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn owntracks_decoder_rejects_invalid_envelopes() {
-        let oversized = vec![b'x'; MAX_OWNTRACKS_BODY_BYTES + 1];
+    fn owntracks_decoder_enforces_the_64_kib_body_limit() {
+        let mut maximum = br#"{"_type":"location","lat":0,"lon":0,"tst":0}"#.to_vec();
+        maximum.resize(65_536, b' ');
+        assert!(matches!(
+            decode_owntracks_location(&maximum),
+            Ok(OwnTracksDecoded::Location(_))
+        ));
+
+        let oversized = vec![b' '; 65_537];
         assert_eq!(
             decode_owntracks_location(&oversized),
             Err(OwnTracksDecodeError::BodyTooLarge)
         );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn owntracks_decoder_rejects_invalid_envelopes() {
         assert_eq!(
             decode_owntracks_location(b"{"),
             Err(OwnTracksDecodeError::MalformedJson)

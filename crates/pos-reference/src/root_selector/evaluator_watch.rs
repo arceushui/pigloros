@@ -87,8 +87,10 @@ impl InFlightAttempt {
     }
 }
 
-fn is_gone(revents: PollFlags) -> bool {
-    revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+const fn is_gone(revents: PollFlags) -> bool {
+    revents.contains(PollFlags::HUP)
+        || revents.contains(PollFlags::ERR)
+        || revents.contains(PollFlags::NVAL)
 }
 
 /// Whether `evaluator` closed its end entirely before `wake` became ready or
