@@ -14,7 +14,11 @@
 //!   action through the #319 host admission (step 10, P14).
 //!
 //! The Decision Preview read derives the preview's factual Timeline and its
-//! last action with `preview_actions` (P20).
+//! last action with `preview_actions` (P20). Its backwards scan follows
+//! ADR-141 erratum P20/§7 (owner-approved 2026-11-29): the store cannot skip
+//! an oversized Event, so the scan reads chunks of four Events under the
+//! Gateway-wide payload and type caps and checks its 1 MiB and 1 s budgets
+//! between chunks, reading at most about 2.3 MiB.
 
 use std::{
     sync::{Arc, Mutex, PoisonError},
@@ -212,6 +216,9 @@ fn checked_attempt(
         &events,
         (commit.preview_id, commit.principal_id, actor),
     )?;
+    // The shape check runs before the decision is re-authorized inside the
+    // fence; it reveals nothing beyond the preview lookup, which already
+    // proved the caller's own committed preview.
     let recorded = recorded_factual(host, context.timeline, actor)?;
     retained_action(host, context, recorded).map(|retained| {
         retained.map_or(SimulatedAttemptV1::Fresh { events, recorded }, |action| {
@@ -621,7 +628,8 @@ impl ActionScanV1 {
 }
 
 /// The read bounds of one last-action chunk: every Event a Gateway route
-/// writes fits them, so no chunk is refused for one oversized Event.
+/// writes fits them, so no chunk is refused for one oversized Event
+/// (ADR-141 erratum P20/§7 (owner-approved 2026-11-29)).
 const fn last_action_bounds() -> EventReadBounds {
     EventReadBounds::new(
         MAX_EVENT_PAYLOAD_BYTES,

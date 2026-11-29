@@ -318,6 +318,17 @@ async fn an_action_commits_on_its_factual_timeline_and_retries() -> TestResult {
     )?;
     assert!(retried.retried);
     assert_eq!(retried.receipt, first.receipt);
+    // The commit and its exact retry are each audited.
+    let audited = served
+        .gateway
+        .authorization
+        .as_ref()
+        .ok_or("the Principal is provisioned")?
+        .audits()
+        .iter()
+        .filter(|audit| audit.event_id() == Some(first.receipt.event_id))
+        .count();
+    assert_eq!(audited, 2);
     for (tick, observed) in [(2, 0), (1, 1)] {
         assert_eq!(
             refused(
@@ -586,30 +597,174 @@ async fn a_misshapen_factual_timeline_is_the_internal_failure_arm() -> TestResul
     Ok(())
 }
 
+/// The value of `result`; a fixture failure ends the test, so the tests of
+/// ADR-141 C2's second review round keep one path each.
+fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+}
+
+/// A request on `preview_id` whose action the World approver refuses.
+fn rejected_request(preview_id: EventId, key: &str) -> TestResult<Request> {
+    let mut rejected = request(preview_id, key, 1, 0)?;
+    rejected.proposal = proposal_of(actor()?, 1, 9)?;
+    Ok(rejected)
+}
+
+/// A refused first attempt on a fresh `committed` preview numbered `index`:
+/// the preview, the refusal and whether it opened the factual Timeline.
+async fn first_attempt(served: &Served, index: usize) -> (EventId, String, bool) {
+    let preview_id = must(committed(served, &format!("p-{index}")).await);
+    let first = must(rejected_request(preview_id, "a-1"));
+    let refusal = refused(served.gateway.submit_simulated_action(first).await);
+    let opened = must(factual(&served.gateway, preview_id).await).is_some();
+    (preview_id, refusal, opened)
+}
+
+/// Run `operation` on the Gateway's host, ending the test on a failure.
+async fn on_host_must<T: Send + 'static>(
+    gateway: &Gateway,
+    operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, String> + Send + 'static,
+) -> T {
+    must(on_host(gateway, operation).await)
+}
+
+/// Freeze the factual Timeline of `preview_id`, as an erasure of its owner
+/// does.
+async fn freeze_factual(gateway: &Gateway, preview_id: EventId) {
+    let timeline = factual_timeline_id(preview_id);
+    on_host_must(gateway, move |host| {
+        host.freeze_timeline_for_test(timeline);
+        Ok(())
+    })
+    .await;
+}
+
+/// A `computed` preview of another Principal whose factual Timeline the
+/// store records, which the acting Principal's ceiling must not count.
+async fn foreign_factual(served: &Served) {
+    let request = must(seed(served).await);
+    let consent = served.consent;
+    let owner = must(actor());
+    on_host_must(&served.gateway, move |host| {
+        let computed = Some(PreviewOutcomeV1::Computed);
+        let preview_id = claimed(host, (&request, "f-1", [9; 16]), consent, computed)?;
+        host.command_sender()
+            .and_then(|mut commands| {
+                let timeline = factual_timeline_id(preview_id);
+                commands.create_owned_root_with_id(timeline, FACTUAL_TIMELINE_NAME, owner)
+            })
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await;
+}
+
+/// The acting Gateway of a fresh store at `directory`.
+async fn acting_must(directory: &tempfile::TempDir) -> Served {
+    must(acting(directory).await)
+}
+
 /// ADR-141 P36 and D18: a Principal's previews hold at most sixteen factual
 /// Timelines, each opened by a first attempt even when the approver
-/// refused it; the seventeenth is refused for good and nothing is opened.
+/// refused it; another Principal's do not count, a frozen one still does,
+/// and the seventeenth is refused for good and nothing is opened.
 #[tokio::test]
-async fn the_seventeenth_factual_timeline_is_refused() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    for index in 0..=MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
-        let preview_id = committed(&served, &format!("p-{index}")).await?;
-        let mut first = request(preview_id, "a-1", 1, 0)?;
-        first.proposal = proposal_of(actor()?, 1, 9)?;
-        let refusal = refused(served.gateway.submit_simulated_action(first).await);
-        let opened = factual(&served.gateway, preview_id).await?.is_some();
-        if index < MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
-            assert!(refusal.starts_with("Gateway(ActionRejectedBy"), "{refusal}");
-            assert!(opened, "{index}");
-        } else {
-            assert_eq!(refusal, "FactualTimelineLimit");
-            assert!(!opened);
-        }
+async fn the_seventeenth_factual_timeline_is_refused() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    foreign_factual(&served).await;
+    let mut attempts = Vec::new();
+    for index in 0..MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
+        attempts.push(first_attempt(&served, index).await);
     }
-    served.gateway.shutdown().await?;
+    assert!(attempts.iter().all(|(_, refusal, opened)| {
+        refusal.starts_with("Gateway(ActionRejectedBy") && *opened
+    }));
+    freeze_factual(&served.gateway, attempts[0].0).await;
+    let (_, refusal, opened) = first_attempt(&served, 16).await;
+    assert_eq!(refusal, "FactualTimelineLimit");
+    assert!(!opened);
+    must(served.gateway.shutdown().await);
     drop(served);
-    Ok(())
+}
+
+/// ADR-141 P15: a claim on the `decision-previews` Timeline that does not
+/// decode is the internal-failure arm of the per-Principal ceiling, and
+/// nothing is opened.
+#[tokio::test]
+async fn an_undecodable_claim_is_the_internal_failure_arm() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = must(committed(&served, "p-1").await);
+    on_host_must(&served.gateway, |host| {
+        raw(
+            host,
+            EntityId::new(),
+            PREVIEW_REQUEST_EVENT_TYPE_V1,
+            vec![0xff],
+        )
+        .map(drop)
+    })
+    .await;
+    let attempt = must(request(preview_id, "a-1", 1, 0));
+    let refusal = refused(served.gateway.submit_simulated_action(attempt).await);
+    assert_eq!(refusal, "Preview(Internal)");
+    assert!(must(factual(&served.gateway, preview_id).await).is_none());
+    must(served.gateway.shutdown().await);
+    drop(served);
+}
+
+/// ADR-141 §3: a frozen factual Timeline refuses an exact retry as
+/// deleted, never with its receipt, and the preview read withholds its last
+/// action as deleted while still naming the Timeline.
+#[tokio::test]
+async fn a_frozen_factual_timeline_refuses_retries_and_withholds_its_action() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = must(committed(&served, "p-1").await);
+    let attempt = must(request(preview_id, "a-1", 1, 0));
+    must(admitted(
+        served
+            .gateway
+            .submit_simulated_action(attempt.clone())
+            .await,
+    ));
+    freeze_factual(&served.gateway, preview_id).await;
+    let retry = served.gateway.submit_simulated_action(attempt).await;
+    assert!(
+        matches!(
+            retry,
+            Err(SimulatedActionErrorV1::Gateway(GatewayError::Store(
+                pos_core::CoreError::ErasureAccessFrozen
+            )))
+        ),
+        "{retry:?}"
+    );
+    let preview = must(read(&served.gateway, preview_id).await);
+    let timeline_id = factual_timeline_id(preview_id);
+    assert_eq!(preview.actions.factual_timeline_id, Some(timeline_id));
+    assert_eq!(preview.actions.last_action, LastSimulatedActionV1::Deleted);
+    must(served.gateway.shutdown().await);
+    drop(served);
+}
+
+/// ADR-141 §3: the factual Timeline's actions are bounded by the Gateway's
+/// `events_per_timeline`.
+#[tokio::test]
+async fn the_event_ceiling_bounds_a_factual_timeline() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = must(committed(&served, "p-1").await);
+    let mut bounded = served.gateway.clone();
+    bounded.limits.max_events_per_timeline = 1;
+    let first = must(request(preview_id, "a-1", 1, 0));
+    must(admitted(bounded.submit_simulated_action(first).await));
+    let second = must(request(preview_id, "a-2", 2, 1));
+    let refusal = refused(bounded.submit_simulated_action(second).await);
+    drop(bounded);
+    assert_eq!(refusal, "Gateway(EventLimitReached { maximum: 1 })");
+    must(served.gateway.shutdown().await);
+    drop(served);
 }
 
 /// ADR-141 P8: a factual Timeline counts against the root ceiling, so at

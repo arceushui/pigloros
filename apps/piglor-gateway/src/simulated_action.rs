@@ -223,7 +223,9 @@ pub enum SimulatedActionErrorV1 {
     ///
     /// Its `NotFound` answers an unknown, foreign or not-`committed`
     /// preview alike (D5); its internal-failure arm also answers a
-    /// misshapen factual Timeline (P15).
+    /// misshapen factual Timeline and an undecodable claim (P15). The C3
+    /// route maps it by delegating to the Decision Preview route's
+    /// `preview_problem`, with no arms of its own.
     Preview(DecisionPreviewErrorV1),
     /// No World action catalogue is installed for the bound mode (D4).
     IncompatibleProfile,
@@ -423,8 +425,13 @@ impl Gateway {
             .decision_preview(move |host| Ok(operation(host)))
             .await
             .map_err(|error| SimulatedCommitErrorV1::Action(ActionCommandError::Executor(error)))
-            .and_then(|outcome| outcome.map_err(SimulatedCommitErrorV1::from))
-            .and_then(|outcome| outcome)
+            .and_then(|outcome| {
+                // Only a test store without an erasure host answers the
+                // outer preview error; a host answers the operation's own.
+                outcome
+                    .map_err(SimulatedCommitErrorV1::from)
+                    .and_then(std::convert::identity)
+            })
     }
 
     /// The answer to one store command: an authorization failure is
@@ -502,15 +509,15 @@ pub mod test_seam {
             consent: ConsentAuthority,
             gate: Arc<dyn ErasureGate>,
         ) -> Result<Option<Arc<PluginRegistry>>, pos_runtime::RuntimeError> {
-            crate::fixture_action_registry_for_profile(
-                bodies.iter().copied(),
-                Some(consent),
-                registration_profile_id,
+            crate::bind_action_registry_erasure_gate(
+                crate::fixture_action_registry_for_profile(
+                    bodies.iter().copied(),
+                    Some(consent),
+                    registration_profile_id,
+                ),
+                gate,
             )
-            .map(|mut registry| {
-                registry.bind_erasure_gate(gate);
-                Some(Arc::new(registry))
-            })
+            .map(Some)
         }
     }
 

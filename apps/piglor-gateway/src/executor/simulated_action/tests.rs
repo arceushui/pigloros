@@ -271,3 +271,78 @@ fn an_unidentifiable_attempt_is_a_host_contract_failure() {
         ))
     ));
 }
+
+/// The Events of `factual`, read back as the scan reads them.
+fn events_of(host: &mut ErasureExecutionHostV1, factual: TimelineId) -> TestResult<Vec<Event>> {
+    Ok(host
+        .read_sender()?
+        .read_bounded(factual, SeqRange::all(), last_action_bounds())?)
+}
+
+/// P20: the scan counts each Event's payload and type bytes, added.
+#[test]
+fn a_chunk_counts_its_payload_and_type_bytes() -> TestResult {
+    let mut host = host()?;
+    let actor = EntityId::new();
+    let signal = "society.signal.v1";
+    let factual = factual_of(&mut host, actor, &[(signal, actor, 8), (signal, actor, 5)])?;
+    let events = events_of(&mut host, factual)?;
+    let mut scan = ActionScanV1 {
+        factual,
+        actor,
+        end: 2,
+        bytes: 3,
+    };
+    assert_eq!(scan.found(&host, &events), None);
+    assert_eq!(scan.bytes, 3 + 8 + 17 + 5 + 17);
+    Ok(())
+}
+
+/// P20: a chunk that reads exactly the byte budget lets the scan go on to
+/// the action behind it; one byte more withholds it.
+#[test]
+fn the_byte_budget_ends_a_scan_only_once_exceeded() -> TestResult {
+    let mut host = host()?;
+    let actor = EntityId::new();
+    let signal = "society.signal.v1";
+    // Four signals of 262,127 payload bytes and 17 type bytes are 1 MiB.
+    for (extra, expected) in [(0, "1"), (1, "Unavailable")] {
+        let events = [
+            (EVENT_TYPE_ACTION, actor, 8),
+            (signal, actor, 262_127),
+            (signal, actor, 262_127),
+            (signal, actor, 262_127),
+            (signal, actor, 262_127 + extra),
+        ];
+        let factual = factual_of(&mut host, actor, &events)?;
+        let outcome = last(&mut host, factual, actor, Duration::ZERO)?;
+        assert_eq!(found_seq(&outcome), expected, "{extra}");
+    }
+    Ok(())
+}
+
+/// A frozen factual Timeline is withheld as deleted, whether the scan
+/// finds it frozen at its start or between chunks.
+#[test]
+fn a_frozen_factual_timeline_is_withheld_as_deleted() -> TestResult {
+    let mut host = host()?;
+    let actor = EntityId::new();
+    let factual = factual_of(&mut host, actor, &[(EVENT_TYPE_ACTION, actor, 8)])?;
+    host.freeze_timeline_for_test(factual);
+    assert_eq!(
+        last(&mut host, factual, actor, Duration::ZERO)?,
+        LastSimulatedActionV1::Deleted
+    );
+    let mut scan = ActionScanV1 {
+        factual,
+        actor,
+        end: 1,
+        bytes: 0,
+    };
+    assert_eq!(
+        scan.scan_chunk(&mut host, Duration::ZERO)
+            .map_err(|error| format!("{error:?}"))?,
+        Some(LastSimulatedActionV1::Deleted)
+    );
+    Ok(())
+}
