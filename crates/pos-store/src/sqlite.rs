@@ -192,8 +192,6 @@ pub(crate) mod owner_store_binding;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_subject_field_read;
 mod pipeline_admission;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub mod subject_key_staging;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux
 // builds expose no Plugin admission surface.
 #[cfg(target_os = "linux")]
@@ -207,6 +205,8 @@ mod registry_durability;
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_key_deletion;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod subject_key_staging;
 
 use fork_code_two_read::{
     sqlite_retained_key_evidence, sqlite_validated_admission, sqlite_validated_graph,
