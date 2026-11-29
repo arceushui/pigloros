@@ -18,10 +18,10 @@ use pos_core::community_lifecycle::{
     ArtifactRefV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
     CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
-    CommunityDurableProfileV1, CommunityEventSourceV1, CommunityInputIndexV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityNativeNodeInputV1,
-    CommunityNativeNodeKindV1, CommunityNativeNodeV1, CommunityObjectBindingV1,
-    CommunityObservationSourceInputV1, CommunityObservationSourceV1,
+    CommunityDurableProfileV1, CommunityEventSourceInputV1, CommunityEventSourceV1,
+    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1,
+    CommunityNativeNodeInputV1, CommunityNativeNodeKindV1, CommunityNativeNodeV1,
+    CommunityObjectBindingV1, CommunityObservationSourceInputV1, CommunityObservationSourceV1,
     CommunityObservationValueInputV1, CommunityObservationValueV1, CommunityOriginalProvenanceV1,
     CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
     CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
@@ -1665,6 +1665,7 @@ struct Minted {
     /// variants of them.
     cov_bytes: Vec<u8>,
     node_bytes: Vec<u8>,
+    ces_bytes: Vec<Vec<u8>>,
     proof_bytes: Vec<u8>,
     /// The CAR1 host provenance of the CPN1s: the evidence's CPV1 digest.
     provenance: Hash,
@@ -1826,6 +1827,7 @@ fn mint_with(events: usize, ces_cover: Option<Hash>) -> Fallible<Minted> {
         root,
         cov_bytes: sources.observation_value().to_vec(),
         node_bytes: records.observation_node.to_vec(),
+        ces_bytes: sources.event_sources().map(<[u8]>::to_vec).collect(),
         proof_bytes: records.source_proof.to_vec(),
         provenance,
     })
@@ -2525,5 +2527,89 @@ fn a_fork_childs_batch_holds_both_owners_ces1s_under_their_own_keys() -> TestRes
         extract_under(expect, (&records, &[]), &refs),
         Err(Error::InvalidBinding)
     );
+    Ok(())
+}
+
+/// A scalar edit of a CES1's fields.
+type SourceFieldEdit = for<'a> fn(&mut CommunityEventSourceInputV1<'a>);
+
+/// `minted` with its first CES1 replaced by one `edit`ed, and its Observation
+/// CPN1 rebuilt over that CES1's own ref, so that every binding between the
+/// records is re-derived and only what `edit` changed can differ.
+fn forged_first_ces1(
+    minted: &mut Minted,
+    edit: SourceFieldEdit,
+) -> Fallible<(CommunityProtectedRecordV1, CommunityProtectedRecordV1)> {
+    let honest_bytes = minted.ces_bytes[0].clone();
+    let honest = CommunityEventSourceV1::from_canonical_cbor(&honest_bytes)?;
+    let mut fields = honest.as_input().clone();
+    edit(&mut fields);
+    let forged = CommunityEventSourceV1::new(fields)?;
+    let record = protect_record(
+        &mut minted.ces_key,
+        &forged.to_canonical_cbor(),
+        (hash(0x78), &[]),
+    )?;
+    let node_bytes = minted.node_bytes.clone();
+    let node = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
+    let CommunityInputIndexV1::Direct(inputs) = node.as_input().input_index else {
+        return Err("direct".into());
+    };
+    let mut refs: Vec<_> = inputs.iter().collect::<Result<_, _>>()?;
+    let forged_ref = CommunityTypedInputRefV1::Artifact {
+        owner_reference: forged.as_input().owner_reference,
+        artifact_class: ErasureArtifactClassV1::TimelineReplay,
+        artifact_digest: record.registration().fields().artifact_digest,
+        registration_address: record.registration().address(),
+        source_scope_binding_digest: forged.as_input().source_scope_binding_digest,
+    };
+    refs[0] = forged_ref;
+    let key = |reference: &CommunityTypedInputRefV1<'_>| match reference {
+        CommunityTypedInputRefV1::Artifact {
+            artifact_digest,
+            registration_address,
+            ..
+        } => (*artifact_digest, *registration_address),
+        _ => (Hash::zero(), Hash::zero()),
+    };
+    refs.sort_by_key(key);
+    let mut input = *node.as_input();
+    input.input_index =
+        CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&refs));
+    let mut children = vec![&minted.cov, &record];
+    children.extend(minted.ces[1..].iter());
+    let bytes = CommunityNativeNodeV1::new(input)?.to_canonical_cbor();
+    let rebuilt = protect_record(
+        &mut minted.union_key,
+        &bytes,
+        (minted.provenance, &children),
+    )?;
+    Ok((record, rebuilt))
+}
+
+/// A CES1 of another owner, or of another horizon than its header, is
+/// refused with the CPN1 rebuilt over it, so that only that field differs;
+/// an edit that changes neither is admitted, proving the rest consistent.
+#[test]
+fn the_observation_extractor_binds_a_ces1_to_its_owner_and_horizon_alone() -> TestResult {
+    let mut minted = mint_batch()?;
+    let edits: [(SourceFieldEdit, Result<usize, Error>); 3] = [
+        (|_| {}, Ok(6)),
+        (
+            |fields| fields.owner_reference = hash(0x66),
+            Err(Error::InvalidBinding),
+        ),
+        (
+            |fields| fields.evidence_not_after_micros = HORIZON - 1,
+            Err(Error::InvalidBinding),
+        ),
+    ];
+    for (edit, verdict) in edits {
+        let (ces, node) = forged_first_ces1(&mut minted, edit)?;
+        let mut records = whole(&minted);
+        records[0] = &ces;
+        records[5] = &node;
+        assert_eq!(extract_batch(&minted, &records, &[]), verdict);
+    }
     Ok(())
 }

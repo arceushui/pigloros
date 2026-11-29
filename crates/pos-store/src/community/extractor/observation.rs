@@ -26,16 +26,19 @@
 //!
 //! Only a CPN1 carries the CAR1 host provenance in its own fields, so only a
 //! CPN1's `provenance_digest` is compared with it; the other records bind
-//! the materialization through their own fields.
+//! the materialization through their own fields. A CES1's `owner_reference`
+//! is the catalogue owner of the batch's own `(T, G)` (a fork child's
+//! parent-owned CES1 too: the pass's `(T, G)` owns every source it mints),
+//! and its horizon is its header's.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use pos_core::community_lifecycle::{
-    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
-    CommunityEventSourceV1, CommunityInputGroupV1, CommunityInputIndexV1,
-    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeInputV1, CommunityNativeNodeKindV1,
-    CommunityNativeNodeV1, CommunityObservationSourceV1, CommunityObservationValueV1,
-    CommunityTypedInputRefV1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
+    community_catalogue_owner_reference_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
+    CommunityArtifactPurposeV1, CommunityEventSourceV1, CommunityInputGroupV1,
+    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeInputV1,
+    CommunityNativeNodeKindV1, CommunityNativeNodeV1, CommunityObservationSourceV1,
+    CommunityObservationValueV1, CommunityTypedInputRefV1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
 use pos_core::{ArtifactChildEdgeV1, ErasureArtifactClassV1, Hash, TimelineId};
 
@@ -279,16 +282,22 @@ fn check_header(authenticated: &Authenticated, magic: [u8; 4], cover: Hash) -> R
     }
 }
 
-/// A CES1 under its own source scope as cover. Its owner reference and
-/// scope are bound by the Observation CPN1's ref to it (and a retained one
-/// by the ref the same way); its other fields by its digest, which that ref
-/// and the CPE1 rows name.
+/// A CES1 of this generation's catalogue owner (a fork child's parent-owned
+/// CES1 carries the child's owner, as its Timeline is the owning one), with
+/// the horizon of its header, under its own source scope as cover. The
+/// Observation CPN1's ref to it must then name this very owner and scope.
 fn read_source(
     authenticated: &Authenticated,
-    _input: &CommunityObservationBatchInputV1<'_>,
+    input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<Facts, Error> {
     let source = CommunityEventSourceV1::from_canonical_cbor(&authenticated.plaintext)?;
     let fields = source.as_input();
+    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
+    if fields.owner_reference != owner
+        || fields.evidence_not_after_micros != authenticated.header.evidence_not_after_micros
+    {
+        return Err(Error::InvalidBinding);
+    }
     Ok(Facts {
         source: Some((fields.owner_reference, fields.source_scope_binding_digest)),
         ..Facts::plain(source.digest(), fields.source_scope_binding_digest)
