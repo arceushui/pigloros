@@ -1675,6 +1675,7 @@ fn cohort_key(
     root: TimelineId,
     operation_id: [u8; 16],
     (cover, scope): (Hash, Hash),
+    kinds: &[CommunityArtifactKindV1],
 ) -> Fallible<CommunityArtifactProtectorV1> {
     Ok(CommunityArtifactProtectorV1::provision(
         &SEAL,
@@ -1686,15 +1687,25 @@ fn cohort_key(
             scope_set_digest: scope,
             scope_cover_digest: cover,
             evidence_not_after_micros: HORIZON,
-            allowed_record_kinds: CommunityRecordKindsV1::empty()
-                .with(CommunityArtifactKindV1::ExecutionProvenance)
-                .with(CommunityArtifactKindV1::BoundedRecordBundle)
-                .with(CommunityArtifactKindV1::ClassificationProof),
+            allowed_record_kinds: kinds.iter().fold(
+                CommunityRecordKindsV1::empty().with(CommunityArtifactKindV1::ClassificationProof),
+                |allowed, kind| allowed.with(*kind),
+            ),
             member_slots: CommunityMemberSlotsV1::empty(),
             authority_request_digest: hash(0x44),
         },
     )?)
 }
+
+/// The kinds a CES1 cohort key allows.
+const CES_KINDS: [CommunityArtifactKindV1; 1] = [CommunityArtifactKindV1::ExecutionProvenance];
+
+/// The kinds the union key allows: the COV1's, the others' and the CIB1's.
+const UNION_KINDS: [CommunityArtifactKindV1; 3] = [
+    CommunityArtifactKindV1::PreparedInvocation,
+    CommunityArtifactKindV1::ExecutionProvenance,
+    CommunityArtifactKindV1::BoundedRecordBundle,
+];
 
 /// The `TimelineReplay` child edge of a CES1 or record, by identity.
 const fn edge(digest: Hash, address: Hash) -> ArtifactChildEdgeV1 {
@@ -1734,6 +1745,20 @@ fn protect_kind(
             children: &sorted(edges),
         },
     )?)
+}
+
+/// A COV1 as its record kind, 2.
+fn protect_cov(
+    key: &mut CommunityArtifactProtectorV1,
+    plaintext: &[u8],
+    provenance: Hash,
+) -> Fallible<CommunityProtectedRecordV1> {
+    protect_kind(
+        key,
+        CommunityArtifactKindV1::PreparedInvocation,
+        plaintext,
+        (provenance, Vec::new()),
+    )
 }
 
 fn protect_record(
@@ -1785,7 +1810,12 @@ fn mint_with(events: usize, ces_cover: Option<Hash>) -> Fallible<Minted> {
     let sources = prepare(&history, &installed, honest(&history, root))??;
     let scope = scope_set(vec![scope_row(hash(0x70), root, root, &profile)?])?;
     let operation_id = sources.operation_id();
-    let mut ces_key = cohort_key(root, operation_id, (ces_cover.unwrap_or(scope), scope))?;
+    let mut ces_key = cohort_key(
+        root,
+        operation_id,
+        (ces_cover.unwrap_or(scope), scope),
+        &CES_KINDS,
+    )?;
     let ces = sources
         .event_sources()
         .map(|bytes| protect_record(&mut ces_key, bytes, (hash(0x78), &[])))
@@ -1798,13 +1828,9 @@ fn mint_with(events: usize, ces_cover: Option<Hash>) -> Fallible<Minted> {
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
     let records = sources.finish(bound(&evidence, &registrations, &authority))?;
     let cover = evidence.scope_binding_digest;
-    let mut union_key = cohort_key(root, operation_id, (cover, scope))?;
+    let mut union_key = cohort_key(root, operation_id, (cover, scope), &UNION_KINDS)?;
     let provenance = evidence.provenance_digest;
-    let cov = protect_record(
-        &mut union_key,
-        sources.observation_value(),
-        (provenance, &[]),
-    )?;
+    let cov = protect_cov(&mut union_key, sources.observation_value(), provenance)?;
     let proof = protect_record(&mut union_key, &records.source_proof, (provenance, &[]))?;
     let mut children = vec![&cov];
     children.extend(ces.iter());
@@ -2020,7 +2046,12 @@ fn the_observation_extractor_refuses_a_stale_head_a_bad_key_and_a_bad_set() -> T
         extract_under(minted.expect(), (&all, &[]), &[]),
         Err(Error::EvidenceUnavailable)
     );
-    let stranger = cohort_key(minted.root, [0x31; 16], (minted.cover, minted.scope))?;
+    let stranger = cohort_key(
+        minted.root,
+        [0x31; 16],
+        (minted.cover, minted.scope),
+        &UNION_KINDS,
+    )?;
     assert_eq!(
         extract_under(
             minted.expect(),
@@ -2070,21 +2101,28 @@ fn the_observation_extractor_binds_each_record_to_its_cover_kind_children_and_ow
 {
     let mut minted = mint_batch()?;
     let provenance = hash(0x78);
-    let cov_in_ces_cover =
-        protect_record(&mut minted.ces_key, &minted.cov_bytes, (provenance, &[]))?;
+    let mut cover_key = cohort_key(
+        minted.root,
+        minted.operation_id,
+        (minted.scope, minted.scope),
+        &UNION_KINDS,
+    )?;
+    let cov_in_ces_cover = protect_cov(&mut cover_key, &minted.cov_bytes, provenance)?;
     let cov_as_bundle = protect_kind(
         &mut minted.union_key,
         CommunityArtifactKindV1::BoundedRecordBundle,
         &minted.cov_bytes,
         (provenance, Vec::new()),
     )?;
+    let cov_as_provenance =
+        protect_record(&mut minted.union_key, &minted.cov_bytes, (provenance, &[]))?;
     let node_without_children = protect_record(
         &mut minted.union_key,
         &minted.node_bytes,
         (provenance, &[&minted.cov]),
     )?;
     let other_owner = minted.union_key.protect(
-        CommunityArtifactKindV1::ExecutionProvenance,
+        CommunityArtifactKindV1::PreparedInvocation,
         &minted.cov_bytes,
         CommunityRecordEvidenceV1 {
             owner_binding_digest: hash(0x79),
@@ -2096,13 +2134,15 @@ fn the_observation_extractor_binds_each_record_to_its_cover_kind_children_and_ow
     for (index, variant) in [
         (3, &cov_in_ces_cover),
         (3, &cov_as_bundle),
+        (3, &cov_as_provenance),
         (5, &node_without_children),
         (3, &other_owner),
     ] {
         let mut records = whole(&minted);
         records[index] = variant;
+        let keys = [&minted.ces_key, &minted.union_key, &cover_key];
         assert_eq!(
-            extract_batch(&minted, &records, &[]),
+            extract_under(minted.expect(), (&records, &[]), &keys),
             Err(Error::InvalidBinding)
         );
     }
@@ -2198,9 +2238,9 @@ fn a_grouped_cut_is_admitted_with_its_groups_and_retained_sources() -> TestResul
         .collect();
     let operation_id = sources.operation_id();
     let cover = evidence.scope_binding_digest;
-    let mut key = cohort_key(root, operation_id, (cover, scope))?;
+    let mut key = cohort_key(root, operation_id, (cover, scope), &UNION_KINDS)?;
     let provenance = evidence.provenance_digest;
-    let cov = protect_record(&mut key, sources.observation_value(), (provenance, &[]))?;
+    let cov = protect_cov(&mut key, sources.observation_value(), provenance)?;
     let proof = protect_record(&mut key, &records.source_proof, (provenance, &[]))?;
     let mut batch = vec![cov, proof];
     let mut group_nodes = Vec::new();
@@ -2383,10 +2423,10 @@ fn the_observation_extractor_binds_each_field_of_the_cov1() -> TestResult {
         let mut value = *honest.as_input();
         edit(&mut value);
         let value = CommunityObservationValueV1::new(value)?;
-        let cov = protect_record(
+        let cov = protect_cov(
             &mut minted.union_key,
             &value.to_canonical_cbor(),
-            (minted.provenance, &[]),
+            minted.provenance,
         )?;
         let mut input = *node.as_input();
         input.content.logical_digest = value.digest();
@@ -2463,8 +2503,8 @@ fn mint_forked(wrong: bool) -> Fallible<Forked> {
     let root_scope = scope_set(vec![scope_row(hash(0x71), root, child, &profile)?])?;
     let child_scope = scope_set(vec![scope_row(hash(0x70), child, child, &profile)?])?;
     let operation_id = sources.operation_id();
-    let mut root_key = cohort_key(child, operation_id, (root_scope, root_scope))?;
-    let mut child_key = cohort_key(child, operation_id, (child_scope, child_scope))?;
+    let mut root_key = cohort_key(child, operation_id, (root_scope, root_scope), &CES_KINDS)?;
+    let mut child_key = cohort_key(child, operation_id, (child_scope, child_scope), &CES_KINDS)?;
     let mut batch = Vec::new();
     for (index, bytes) in sources.event_sources().enumerate() {
         let key = if index >= 2 && !(wrong && index == 2) {
@@ -2487,13 +2527,10 @@ fn mint_forked(wrong: bool) -> Fallible<Forked> {
         child,
         operation_id,
         (evidence.scope_binding_digest, root_scope),
+        &UNION_KINDS,
     )?;
     let provenance = evidence.provenance_digest;
-    let cov = protect_record(
-        &mut union_key,
-        sources.observation_value(),
-        (provenance, &[]),
-    )?;
+    let cov = protect_cov(&mut union_key, sources.observation_value(), provenance)?;
     let proof = protect_record(&mut union_key, &records.source_proof, (provenance, &[]))?;
     let mut children = vec![&cov];
     children.extend(batch.iter());
