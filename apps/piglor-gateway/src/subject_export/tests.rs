@@ -79,6 +79,7 @@ fn provision(export_permitted: bool) -> TestResult<LocalPrincipalProvisionV1> {
         [
             GatewayOperationV1::CREATE_DECISION_PREVIEW,
             GatewayOperationV1::CREATE_TIMELINE,
+            GatewayOperationV1::READ_EVENTS,
             GatewayOperationV1::READ_SESSION,
             GatewayOperationV1::REVOKE_CONSENT,
         ],
