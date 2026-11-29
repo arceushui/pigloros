@@ -155,8 +155,9 @@ pub(crate) fn lookup_simulated_preview(
     host: &mut ErasureExecutionHostV1,
     preview: (EventId, [u8; 16], EntityId),
 ) -> CommitResult<EntityId> {
-    let events = scan(host)?.events;
-    committed_preview(host, &events, preview).map_err(SimulatedCommitErrorV1::from)
+    scan(host)
+        .and_then(|scan| committed_preview(host, &scan.events, preview))
+        .map_err(SimulatedCommitErrorV1::from)
 }
 
 /// The commit command of step 10.
@@ -195,11 +196,11 @@ fn committed_preview(
     (preview_id, principal_id, actor): (EventId, [u8; 16], EntityId),
 ) -> PreviewResult<EntityId> {
     let claimed = owned_claim(events, preview_id, principal_id, actor)?;
-    if preview_is_committed(host, &claimed)? {
-        Ok(claimed.claim.consent_ref)
-    } else {
-        Err(DecisionPreviewErrorV1::NotFound)
-    }
+    preview_is_committed(host, &claimed).and_then(|committed| {
+        committed
+            .then_some(claimed.claim.consent_ref)
+            .ok_or(DecisionPreviewErrorV1::NotFound)
+    })
 }
 
 /// Steps 10.1 and 10.2: the preview again, then the factual Timeline and
@@ -210,21 +211,23 @@ fn checked_attempt(
     context: &ActionCommandContext<'_>,
 ) -> CommitResult<SimulatedAttemptV1> {
     let actor = commit.proposal.actor_entity_id;
-    let events = scan(host)?.events;
-    committed_preview(
-        host,
-        &events,
-        (commit.preview_id, commit.principal_id, actor),
-    )?;
-    // The shape check runs before the decision is re-authorized inside the
-    // fence; it reveals nothing beyond the preview lookup, which already
-    // proved the caller's own committed preview.
-    let recorded = recorded_factual(host, context.timeline, actor)?;
-    retained_action(host, context, recorded).map(|retained| {
-        retained.map_or(SimulatedAttemptV1::Fresh { events, recorded }, |action| {
-            SimulatedAttemptV1::Retained(Box::new(action))
+    let preview = (commit.preview_id, commit.principal_id, actor);
+    scan(host)
+        .and_then(|scan| committed_preview(host, &scan.events, preview).map(|_| scan.events))
+        .map_err(SimulatedCommitErrorV1::from)
+        // The shape check runs before the decision is re-authorized inside
+        // the fence; it reveals nothing beyond the preview lookup, which
+        // already proved the caller's own committed preview.
+        .and_then(|events| {
+            recorded_factual(host, context.timeline, actor).map(|recorded| (events, recorded))
         })
-    })
+        .and_then(|(events, recorded)| {
+            retained_action(host, context, recorded).map(|retained| {
+                retained.map_or(SimulatedAttemptV1::Fresh { events, recorded }, |action| {
+                    SimulatedAttemptV1::Retained(Box::new(action))
+                })
+            })
+        })
 }
 
 /// Whether the store records the factual Timeline `factual`; a recorded
@@ -234,20 +237,39 @@ fn recorded_factual(
     factual: TimelineId,
     actor: EntityId,
 ) -> CommitResult<bool> {
-    let recorded = host
-        .command_sender()
+    host.command_sender()
         .and_then(|mut commands| commands.records_timeline(factual))
-        .map_err(host_action_error)?;
-    if !recorded {
-        return Ok(false);
-    }
-    let timeline = host
-        .read_sender()
+        .map_err(commit_host_error)
+        .and_then(|recorded| {
+            if recorded {
+                shaped_factual(host, factual, actor)
+            } else {
+                Ok(false)
+            }
+        })
+}
+
+/// The metadata of the recorded factual Timeline `factual` has the shape
+/// the commit command creates; a frozen one is refused as deleted.
+fn shaped_factual(
+    host: &mut ErasureExecutionHostV1,
+    factual: TimelineId,
+    actor: EntityId,
+) -> CommitResult<bool> {
+    host.read_sender()
         .and_then(|mut reads| reads.timeline(factual))
-        .map_err(host_action_error)?;
-    factual_shape(timeline.as_ref(), actor)
-        .map(|_| true)
-        .map_err(SimulatedCommitErrorV1::from)
+        .map_err(commit_host_error)
+        .and_then(|timeline| {
+            factual_shape(timeline.as_ref(), actor)
+                .map(|_| true)
+                .map_err(SimulatedCommitErrorV1::from)
+        })
+}
+
+/// A host refusal on the factual Timeline, answered as the #319 admission
+/// answers it (a frozen Timeline is `403 deleted`).
+fn commit_host_error(error: ErasureHostErrorV1) -> SimulatedCommitErrorV1 {
+    SimulatedCommitErrorV1::Action(host_action_error(error))
 }
 
 /// The head of a recorded factual Timeline whose owner is `actor`, whose
@@ -279,15 +301,17 @@ fn retained_action(
         return first_observation(context.attempt);
     }
     let key = action_attempt_key(context.decision, context.timeline, context.attempt);
-    let attempt_id =
-        action_attempt_id(key, context.proposal, context.attempt).map_err(host_contract_error)?;
     let dedup_key = AppendDedupKey::from_keyed_hash(*key.as_bytes());
-    with_host_action_fence(host, context.timeline, |sender| {
-        reauthorize_action(context.authorization, context.decision)
-            .and_then(|_| lookup_receipt(sender, context.timeline, (dedup_key, attempt_id)))
-    })
-    .map(|retained| retained.inspect(|action| audit_retry(context, action)))
-    .map_err(SimulatedCommitErrorV1::Action)
+    action_attempt_id(key, context.proposal, context.attempt)
+        .map_err(host_contract_error)
+        .and_then(|attempt_id| {
+            with_host_action_fence(host, context.timeline, |sender| {
+                reauthorize_action(context.authorization, context.decision)
+                    .and_then(|_| lookup_receipt(sender, context.timeline, (dedup_key, attempt_id)))
+            })
+        })
+        .map(|retained| retained.inspect(|action| audit_retry(context, action)))
+        .map_err(SimulatedCommitErrorV1::Action)
 }
 
 /// The host-contract failure of an attempt the host cannot identify.
@@ -320,12 +344,25 @@ fn lookup_receipt(
     timeline: TimelineId,
     (key, attempt_id): (AppendDedupKey, PipelineAttemptIdV1),
 ) -> Result<Option<AdmittedAction>, ActionCommandError> {
-    let lookup = sender
-        .with_scheduled_admission(|ports| ports.lookup_pipeline_receipt(timeline, key, attempt_id))
-        .map_err(host_action_error)?
-        .map_err(|error| {
-            ActionCommandError::Admission(HumanActionAdmissionErrorV1::Store(error))
-        })?;
+    sender
+        .with_scheduled_admission(|ports| {
+            ports
+                .lookup_pipeline_receipt(timeline, key, attempt_id)
+                .map_err(HumanActionAdmissionErrorV1::Store)
+                .map_err(ActionCommandError::Admission)
+        })
+        .map_err(host_action_error)
+        .and_then(std::convert::identity)
+        .and_then(|lookup| retained_receipt_lookup(sender, timeline, lookup))
+}
+
+/// The answer of one receipt lookup: a retained receipt is the committed
+/// action of an exact retry, a key another request holds a conflict.
+fn retained_receipt_lookup(
+    sender: &mut ErasureCommandSenderV1<'_>,
+    timeline: TimelineId,
+    lookup: PipelineReceiptLookupV1,
+) -> Result<Option<AdmittedAction>, ActionCommandError> {
     match lookup {
         PipelineReceiptLookupV1::Absent => Ok(None),
         PipelineReceiptLookupV1::Retained(receipt) => {
@@ -403,7 +440,7 @@ fn open_factual(
             )
         })
         .map(drop)
-        .map_err(|error| SimulatedCommitErrorV1::Action(host_action_error(error)))
+        .map_err(commit_host_error)
 }
 
 /// The factual Timelines the store records for the previews of
@@ -435,7 +472,7 @@ fn holds_factual(
     }
     host.command_sender()
         .and_then(|mut commands| commands.records_timeline(factual_timeline_id(claim.id)))
-        .map_err(|error| SimulatedCommitErrorV1::Action(host_action_error(error)))
+        .map_err(commit_host_error)
 }
 
 /// The root ceiling of P8: the client roots, host Timelines left out, must
@@ -444,18 +481,23 @@ fn require_factual_root_headroom(
     host: &mut ErasureExecutionHostV1,
     limits: &SimulatedLimitsV1,
 ) -> CommitResult<()> {
-    let roots = host
-        .read_sender()
+    host.read_sender()
         .and_then(|mut reads| {
             reads.client_root_timeline_count_bounded(limits.max_roots, &limits.host_roots)
         })
-        .map_err(host_action_error)?;
-    if roots < limits.max_roots {
+        .map_err(commit_host_error)
+        .and_then(|roots| root_headroom(roots, limits.max_roots))
+}
+
+/// Room for one more root when `roots` client roots are held under the
+/// ceiling `max_roots`.
+const fn root_headroom(roots: usize, max_roots: usize) -> CommitResult<()> {
+    if roots < max_roots {
         Ok(())
     } else {
         Err(SimulatedCommitErrorV1::Refused(
             SimulatedActionErrorV1::Gateway(GatewayError::TimelineLimitReached {
-                maximum: limits.max_roots,
+                maximum: max_roots,
             }),
         ))
     }
@@ -499,19 +541,21 @@ pub(super) fn preview_actions(
     actor: EntityId,
 ) -> PreviewResult<DecisionPreviewActionsV1> {
     let factual = factual_timeline_id(preview_id);
-    let recorded = host
-        .command_sender()
-        .and_then(|mut commands| commands.records_timeline(factual))?;
-    let last_action = if recorded {
-        let started = Instant::now();
-        last_simulated_action(host, factual, actor, &mut || started.elapsed())?
-    } else {
-        LastSimulatedActionV1::Absent
-    };
-    Ok(DecisionPreviewActionsV1 {
-        factual_timeline_id: recorded.then_some(factual),
-        last_action,
-    })
+    host.command_sender()
+        .and_then(|mut commands| commands.records_timeline(factual))
+        .map_err(DecisionPreviewErrorV1::from)
+        .and_then(|recorded| {
+            let last = if recorded {
+                let started = Instant::now();
+                last_simulated_action(host, factual, actor, &mut || started.elapsed())
+            } else {
+                Ok(LastSimulatedActionV1::Absent)
+            };
+            last.map(|last_action| DecisionPreviewActionsV1 {
+                factual_timeline_id: recorded.then_some(factual),
+                last_action,
+            })
+        })
 }
 
 /// The last action of `actor` on the recorded factual Timeline `factual`.
@@ -529,18 +573,31 @@ fn last_simulated_action(
     let read = host
         .read_sender()
         .and_then(|mut reads| reads.timeline(factual));
-    let Some(timeline) = unfrozen(read)? else {
-        return Ok(LastSimulatedActionV1::Deleted);
-    };
+    unfrozen(read).and_then(|timeline| {
+        timeline.map_or(Ok(LastSimulatedActionV1::Deleted), |timeline| {
+            let shaped = factual_shape(timeline.as_ref(), actor);
+            shaped.and_then(|head| scan_backwards(host, (factual, actor), head, elapsed))
+        })
+    })
+}
+
+/// Scan the factual Timeline `factual` of `actor` back from `head`.
+fn scan_backwards(
+    host: &mut ErasureExecutionHostV1,
+    (factual, actor): (TimelineId, EntityId),
+    head: Seq,
+    elapsed: &mut dyn FnMut() -> Duration,
+) -> PreviewResult<LastSimulatedActionV1> {
     let mut scan = ActionScanV1 {
         factual,
         actor,
-        end: factual_shape(timeline.as_ref(), actor)?.as_u64(),
+        end: head.as_u64(),
         bytes: 0,
     };
     loop {
-        if let Some(found) = scan.scan_chunk(host, elapsed())? {
-            return Ok(found);
+        match scan.scan_chunk(host, elapsed()) {
+            Ok(None) => {}
+            ended => return ended.map(|found| found.unwrap_or(LastSimulatedActionV1::Absent)),
         }
     }
 }
@@ -582,13 +639,12 @@ impl ActionScanV1 {
         let read = host
             .read_sender()
             .and_then(|mut reads| reads.read_bounded(self.factual, range, last_action_bounds()));
-        let chunk = unfrozen(read)?;
-        Ok(
+        unfrozen(read).map(|chunk| {
             chunk.map_or(Some(LastSimulatedActionV1::Deleted), |events| {
                 self.end = from - 1;
                 self.found(host, &events)
-            }),
-        )
+            })
+        })
     }
 
     /// The end of a scan before its next chunk: the Timeline is exhausted,
