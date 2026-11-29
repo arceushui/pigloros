@@ -251,7 +251,19 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: &CommunityQuarantineResetCallV1<'_>,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
-        match self.prepare_reset(context, lifecycle, metadata, call)? {
+        let prepared = self.prepare_reset(context, lifecycle, metadata, call)?;
+        self.finish_reset(context, lifecycle, metadata, prepared)
+    }
+
+    /// The original receipt of a retry, or the writer over a staged reset.
+    fn finish_reset(
+        &mut self,
+        context: CommunityQuarantineContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        prepared: ResetPreparedV1,
+    ) -> Result<CommunityQuarantineReceiptV1, Error> {
+        match prepared {
             ResetPreparedV1::Original(receipt) => Ok(receipt),
             ResetPreparedV1::Staged(staged, authenticated) => {
                 self.commit_reset(context, lifecycle, metadata, (*staged, authenticated))
