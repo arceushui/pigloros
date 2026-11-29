@@ -503,12 +503,12 @@ async fn read_unit_state(
 /// The state of one unit snapshot.
 fn unit_state_of(mut unit: PropertySnapshot) -> Result<UnitState, SystemdUnitResultError> {
     let active_state = take(&mut unit, "ActiveState")?;
-    let sub_state = take(&mut unit, "SubState")?;
     let raw: Vec<u8> = take(&mut unit, "InvocationID")?;
+    let invocation_id = invocation_id(&raw)?;
     Ok(UnitState {
         active_state,
-        sub_state,
-        invocation_id: invocation_id(&raw)?,
+        sub_state: take(&mut unit, "SubState")?,
+        invocation_id,
     })
 }
 

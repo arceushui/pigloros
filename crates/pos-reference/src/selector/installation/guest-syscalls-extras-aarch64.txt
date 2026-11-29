@@ -40,7 +40,7 @@ recvmsg # launcher barrier receives ReleaseV1 on the release channel; not in the
 rt_sigprocmask # Rust std thread and signal setup of the static launcher and adapter; untrimmed pending lane trial (in systemd @default on some architectures)
 sendmsg # launcher barrier sends ReadyV1 with SCM_CREDENTIALS on the release channel; not in the trace
 sendto # send(2) of the release channel on libc; untrimmed pending lane trial (sendmsg is the traced-by-code path)
-setsockopt # untrimmed pending lane trial: the launcher sets no socket option
+setsockopt # the launcher sets SO_PASSCRED on the release channel so that ReadyV1 carries SCM_CREDENTIALS; observed: without it the launcher dies with SIGSYS, audit syscall=54 on x86_64 and syscall=208 on aarch64, diag run 46175759284
 shutdown # untrimmed pending lane trial: the launcher closes the release channel instead of shutting it down
 socket # untrimmed pending lane trial: the launcher adopts inherited sockets; the Local proxy and adapter may create one
 socketpair # untrimmed pending lane trial: the launcher adopts inherited sockets; Local mode creates them in the provider, not the unit
