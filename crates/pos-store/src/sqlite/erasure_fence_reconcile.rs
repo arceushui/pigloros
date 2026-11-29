@@ -40,7 +40,7 @@
 //! itself, this module stays test-support gated until owner activation
 //! (#1438); ungating removes the `cfg` gates of all three fence modules and
 //! the calls in `sqlite.rs` together, and the gate of
-//! `erasure_fence_ready.rs`: that entry reports `Ok` without reconciling when
+//! `erasure_fence_ready.rs`: that entry reports `Skipped` without reconciling when
 //! its gate is closed, so forgetting it would leave the host Ready unchecked.
 
 use std::collections::{BTreeMap, BTreeSet};

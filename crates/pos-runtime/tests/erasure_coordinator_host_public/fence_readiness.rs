@@ -6,14 +6,14 @@
 //! entry.
 
 use super::{
-    create_persisted_frozen_fork, open_with_authority, reference, remove_sqlite_store_files,
-    test_stage, TestAuthority,
+    create_persisted_frozen_fork, open_read_only_with_authority, open_with_authority, reference,
+    remove_sqlite_store_files, test_stage, TestAuthority,
 };
 use pos_core::{
     ErasureHostErrorV1, ErasureLifecycleV1, TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
 };
 use pos_runtime::{ErasureExecutionHostV1, ErasureHostStatusV1};
-use pos_store::StoreConfig;
+use pos_store::{sqlite::erasure_fence_ready::ErasureFenceReadyV1, StoreConfig};
 use std::sync::Arc;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -66,6 +66,10 @@ fn a_missing_fence_row_is_repaired_before_the_host_is_ready() -> TestResult {
         reopen(&path_text, &authority),
     )?;
     assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    assert_eq!(
+        host.fence_readiness(),
+        Some(ErasureFenceReadyV1::Reconciled)
+    );
 
     let frozen = (ErasureLifecycleV1::AccessFrozen as u8).to_string();
     let expected = {
@@ -106,5 +110,49 @@ fn a_refused_reconciliation_keeps_the_host_not_ready() -> TestResult {
     ));
     assert_eq!(rows(&path_text)?, before);
     remove_sqlite_store_files(path, &path_text)?;
+    Ok(())
+}
+
+#[test]
+fn a_read_only_host_is_ready_having_skipped_the_reconciliation() -> TestResult {
+    let (path, path_text) = store_path();
+    let authority = Arc::new(TestAuthority::default());
+    create_persisted_frozen_fork(&path_text, &authority)?;
+    exec(&path_text, "DELETE FROM erasure_fence_rows;")?;
+
+    let host = test_stage(
+        "open read-only with a missing fence row",
+        open_read_only_with_authority(
+            &path_text,
+            authority,
+            reference(30),
+            ERASURE_MAX_INVENTORY_REQUESTS,
+        ),
+    )?;
+    assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    assert_eq!(host.fence_readiness(), Some(ErasureFenceReadyV1::Skipped));
+    assert!(rows(&path_text)?.is_empty());
+    drop(host);
+    remove_sqlite_store_files(path, &path_text)?;
+    Ok(())
+}
+
+#[test]
+fn a_memory_host_is_ready_without_a_fence_table() -> TestResult {
+    let authority = Arc::new(TestAuthority::default());
+    let host = test_stage(
+        "open a memory host",
+        open_with_authority(
+            StoreConfig::Memory,
+            authority,
+            reference(30),
+            ERASURE_MAX_INVENTORY_REQUESTS,
+        ),
+    )?;
+    assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    assert_eq!(
+        host.fence_readiness(),
+        Some(ErasureFenceReadyV1::NoFenceTable)
+    );
     Ok(())
 }

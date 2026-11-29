@@ -7,7 +7,10 @@ use pos_core::{
     ErasureVerifiedInventoryQueryV1, ErasureVerifiedInventoryV1, TimelineId,
     ERASURE_MAX_INVENTORY_REQUESTS,
 };
-use pos_store::sqlite::{erasure_fence_ready::ErasureFenceNotReadyV1, SqliteStore};
+use pos_store::sqlite::{
+    erasure_fence_ready::{ErasureFenceNotReadyV1, ErasureFenceReadyV1},
+    SqliteStore,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -60,7 +63,7 @@ fn a_writable_handle_reconciles_a_consistent_table() -> TestResult {
     let inventory = empty_inventory(&mut store)?;
     assert_eq!(
         store.reconcile_erasure_fence_rows_for_ready(&inventory),
-        Ok(())
+        Ok(ErasureFenceReadyV1::Reconciled)
     );
     assert_eq!(row_count(&path)?, 0);
     Ok(())
@@ -89,7 +92,7 @@ fn a_read_only_handle_is_ready_without_reconciling() -> TestResult {
     let inventory = empty_inventory(&mut store)?;
     assert_eq!(
         store.reconcile_erasure_fence_rows_for_ready(&inventory),
-        Ok(())
+        Ok(ErasureFenceReadyV1::Skipped)
     );
     assert_eq!(row_count(&path)?, 1);
     Ok(())

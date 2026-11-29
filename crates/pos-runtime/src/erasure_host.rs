@@ -2037,6 +2037,7 @@ pub struct ErasureExecutionHostV1 {
     inventory: Option<Arc<ErasureVerifiedInventoryV1>>,
     recovery_limits: ErasureRecoveryLimitsV1,
     state: HostStateV1,
+    fence_readiness: Option<pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1>,
     #[cfg(test)]
     fail_inventory_publication: bool,
 }
@@ -2059,6 +2060,7 @@ impl ErasureExecutionHostV1 {
         self.authorization_cache = AuthorizationCacheV1::new();
         self.state = HostStateV1::Poisoned;
         self.inventory = None;
+        self.fence_readiness = None;
     }
 
     /// The authorization cache's hit, miss and eviction counts since the host
@@ -2120,6 +2122,7 @@ impl ErasureExecutionHostV1 {
             inventory: None,
             recovery_limits: ErasureRecoveryLimitsV1::compiled_maximum(),
             state: HostStateV1::Closed,
+            fence_readiness: None,
             #[cfg(test)]
             fail_inventory_publication: false,
         })
@@ -7686,8 +7689,11 @@ mod tests {
         fn reconcile_fence_rows_for_ready(
             &mut self,
             _inventory: &ErasureVerifiedInventoryV1,
-        ) -> Result<(), pos_store::sqlite::erasure_fence_ready::ErasureFenceNotReadyV1> {
-            Ok(())
+        ) -> Result<
+            pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1,
+            pos_store::sqlite::erasure_fence_ready::ErasureFenceNotReadyV1,
+        > {
+            Ok(pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1::NoFenceTable)
         }
     }
 
@@ -11531,6 +11537,27 @@ mod tests {
             Err(ErasureHostErrorV1::RecoveryUnavailable)
         );
         assert_eq!(host.state, HostStateV1::Poisoned);
+        assert_eq!(host.fence_readiness(), None);
+    }
+
+    #[test]
+    fn a_poisoned_host_forgets_its_fence_readiness() {
+        let mut host =
+            ErasureExecutionHostV1::new_closed(Box::new(MemoryStore::new().without_erasure_gate()))
+                .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        assert_eq!(host.fence_readiness(), None);
+        let snapshot = ErasurePersistenceInventorySnapshotV1::new(Vec::new(), Vec::new(), 4)
+            .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        let inventory = verified_empty_inventory(snapshot, 4)
+            .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        let mut query = SingleUseVerifiedInventoryQueryV1(Some(inventory));
+        assert!(host.install_inventory(&mut query, 4).is_ok());
+        assert_eq!(
+            host.fence_readiness(),
+            Some(pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1::NoFenceTable)
+        );
+        host.poison();
+        assert_eq!(host.fence_readiness(), None);
     }
 
     #[test]

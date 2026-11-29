@@ -2,7 +2,7 @@
 
 use super::ErasureExecutionHostV1;
 use pos_core::{ErasureErrorV1, ErasureRecoveryLimitsV1, ErasureVerifiedInventoryV1};
-use pos_store::sqlite::erasure_fence_ready::ErasureFenceNotReadyV1;
+use pos_store::sqlite::erasure_fence_ready::{ErasureFenceNotReadyV1, ErasureFenceReadyV1};
 
 /// The store side of the readiness reconciliation.
 pub(super) trait ErasureFenceReadyPortV1 {
@@ -10,14 +10,14 @@ pub(super) trait ErasureFenceReadyPortV1 {
     fn reconcile_fence_rows_for_ready(
         &mut self,
         inventory: &ErasureVerifiedInventoryV1,
-    ) -> Result<(), ErasureFenceNotReadyV1>;
+    ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1>;
 }
 
 impl ErasureFenceReadyPortV1 for pos_store::sqlite::SqliteStore {
     fn reconcile_fence_rows_for_ready(
         &mut self,
         inventory: &ErasureVerifiedInventoryV1,
-    ) -> Result<(), ErasureFenceNotReadyV1> {
+    ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1> {
         self.reconcile_erasure_fence_rows_for_ready(inventory)
     }
 }
@@ -27,8 +27,8 @@ impl ErasureFenceReadyPortV1 for pos_store::memory::MemoryStore {
     fn reconcile_fence_rows_for_ready(
         &mut self,
         _inventory: &ErasureVerifiedInventoryV1,
-    ) -> Result<(), ErasureFenceNotReadyV1> {
-        Ok(())
+    ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1> {
+        Ok(ErasureFenceReadyV1::NoFenceTable)
     }
 }
 
@@ -47,7 +47,17 @@ impl ErasureExecutionHostV1 {
         self.store
             .host_store()
             .reconcile_fence_rows_for_ready(&inventory)
-            .map(|()| inventory)
+            .map(|ready| {
+                self.fence_readiness = Some(ready);
+                inventory
+            })
             .map_err(|ErasureFenceNotReadyV1| ErasureErrorV1::ProvenanceMissing)
+    }
+
+    /// What the last successful readiness reconciliation did, or `None` while
+    /// the host is closed or poisoned.
+    #[must_use]
+    pub const fn fence_readiness(&self) -> Option<ErasureFenceReadyV1> {
+        self.fence_readiness
     }
 }

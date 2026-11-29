@@ -7,11 +7,14 @@
 //! contradict a row: it never writes the table, and its schema never creates
 //! it, so it is Ready without reconciling.
 //!
-//! The reconciliation exists only in test-support builds until owner
-//! activation (#1438); every other build reports `Ok` without touching the
-//! store, exactly as it never creates the table.
+//! The entry reports what it did as an [`ErasureFenceReadyV1`]: `Reconciled`
+//! after a repair, `Skipped` when it did not reconcile.
 //!
-//! That `Ok` is fail-open, so this gate must change with the other fence
+//! The reconciliation exists only in test-support builds until owner
+//! activation (#1438); every other build reports `Skipped` without touching
+//! the store, exactly as it never creates the table.
+//!
+//! That `Skipped` is fail-open, so this gate must change with the other fence
 //! gates: the `cfg` of `erasure_fence_rows`, `erasure_fence_reconcile` and the
 //! writers in `erasure_fence_writers`, plus their `mod` lines and the schema
 //! call in `sqlite.rs`. Ungating in #1438 removes all of them, this one
@@ -26,6 +29,20 @@ use super::SqliteStore;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ErasureFenceNotReadyV1;
 
+/// What the readiness entry did before the host became Ready.
+///
+/// It has no `Default`: every outcome is a decision a caller can observe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErasureFenceReadyV1 {
+    /// A writable handle reconciled the fence rows to the verified inventory.
+    Reconciled,
+    /// The handle did not reconcile: it is read-only, or this build has no
+    /// fence table.
+    Skipped,
+    /// The adapter has no fence rows at all.
+    NoFenceTable,
+}
+
 impl SqliteStore {
     /// Reconcile the fence rows before Ready; a refusal means not Ready.
     ///
@@ -35,14 +52,16 @@ impl SqliteStore {
     pub fn reconcile_erasure_fence_rows_for_ready(
         &mut self,
         inventory: &ErasureVerifiedInventoryV1,
-    ) -> Result<(), ErasureFenceNotReadyV1> {
+    ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1> {
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         if !matches!(self.conn.is_readonly("main"), Ok(true)) {
-            self.reconcile_erasure_fence_rows(inventory)
-                .map_err(|_| ErasureFenceNotReadyV1)?;
+            return self
+                .reconcile_erasure_fence_rows(inventory)
+                .map(|()| ErasureFenceReadyV1::Reconciled)
+                .map_err(|_| ErasureFenceNotReadyV1);
         }
         let _ = inventory;
-        Ok(())
+        Ok(ErasureFenceReadyV1::Skipped)
     }
 }
 
