@@ -73,6 +73,11 @@ pub struct CommunityObservationAuthorityInputV1<'a> {
     pub recipient_identity_digest: Hash,
     /// The call's trusted-clock reservation and decision bound.
     pub clock_bound: CommunityClockBoundV1,
+    /// The registrations `evidence` was built over: `authority` recomputes
+    /// `H(CPE1)` from them and refuses evidence of another cut.
+    pub source_registrations: &'a [Hash],
+    /// The authority rows `evidence` was built over.
+    pub authority_rows: &'a [(TimelineId, Hash)],
 }
 
 /// The materialization's CAU1 with its digest.
@@ -131,19 +136,25 @@ impl CommunityObservationSourcesV1 {
     /// The CAU1 of this materialization, over the `H(CPE1)` of `evidence`.
     ///
     /// Its objects and decision rows are sorted here, so the caller's order
-    /// does not matter; a repeated row is refused.
+    /// does not matter; a repeated row or a repeated object address is
+    /// refused.
     ///
     /// # Errors
     /// Returns `BoundsExceeded` for more than 2048 objects, or no or more
-    /// than 2048 decision rows, and `InvalidBinding` for a repeated or zero
-    /// row or identity, and the CAU1 record errors.
+    /// than 2048 decision rows, and `InvalidBinding` for evidence that is
+    /// not this cut's (its `H(CPE1)` differs from the one the input's
+    /// registrations and authority rows give), a repeated or zero row or
+    /// identity, a repeated object address, and the CAU1 record errors.
     pub fn authority(
         &self,
         evidence: &CommunityObservationEvidenceV1,
         input: CommunityObservationAuthorityInputV1<'_>,
     ) -> Result<CommunityObservationAuthorityV1, Error> {
-        let mut object_bindings = input.objects.to_vec();
-        object_bindings.sort();
+        let (proof, _, _) = self.proof(input.source_registrations, input.authority_rows)?;
+        if proof.digest() != evidence.source_proof_digest {
+            return Err(Error::InvalidBinding);
+        }
+        let object_bindings = distinct_objects(input.objects)?;
         let mut decision_rows = input.decision_rows.to_vec();
         decision_rows.sort();
         CommunityAuthorityEvidenceV1::new(CommunityAuthorityEvidenceInputV1 {
@@ -243,6 +254,21 @@ impl CommunityObservationSourcesV1 {
         coverage.sort_by_key(|row| row.typed_input_ref_digest);
         coverage
     }
+}
+
+/// The COW1 objects sorted ascending, each address once.
+fn distinct_objects(
+    objects: &[CommunityObjectBindingV1],
+) -> Result<Vec<CommunityObjectBindingV1>, Error> {
+    let mut sorted = objects.to_vec();
+    sorted.sort();
+    if sorted
+        .windows(2)
+        .any(|pair| pair[0].object_address == pair[1].object_address)
+    {
+        return Err(Error::InvalidBinding);
+    }
+    Ok(sorted)
 }
 
 #[cfg(test)]

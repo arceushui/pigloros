@@ -1405,9 +1405,14 @@ const fn decision_row(byte: u8, authority_timeline: TimelineId) -> CommunityDeci
     }
 }
 
+/// The registrations and authority rows the evidence of these tests was
+/// built over.
+type Cut<'a> = (&'a [Hash], &'a [(TimelineId, Hash)]);
+
 const fn authority_input<'a>(
     objects: &'a [CommunityObjectBindingV1],
     rows: &'a [CommunityDecisionRowV1],
+    (source_registrations, authority_rows): Cut<'a>,
 ) -> CommunityObservationAuthorityInputV1<'a> {
     CommunityObservationAuthorityInputV1 {
         store_incarnation: INCARNATION,
@@ -1421,6 +1426,8 @@ const fn authority_input<'a>(
             reservation_sample_micros: 500,
             decision_bound_micros: 600,
         },
+        source_registrations,
+        authority_rows,
     }
 }
 
@@ -1437,7 +1444,10 @@ fn the_materialization_cau1_is_a_control_record_over_its_cpe1() -> TestResult {
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
     let objects = [object(3), object(1), object(2)];
     let rows = [decision_row(2, history.root), decision_row(1, history.root)];
-    let minted = sources.authority(&evidence, authority_input(&objects, &rows))?;
+    let minted = sources.authority(
+        &evidence,
+        authority_input(&objects, &rows, (&registrations, &authority)),
+    )?;
     let cau = CommunityAuthorityEvidenceV1::from_canonical_cbor(&minted.evidence)?;
     let fields = cau.as_input();
     assert_eq!(fields.store_incarnation, INCARNATION);
@@ -1462,40 +1472,117 @@ fn the_materialization_cau1_is_a_control_record_over_its_cpe1() -> TestResult {
     Ok(())
 }
 
-/// A repeated decision row, no decision row and more than 2048 objects
-/// cannot be bound.
-#[test]
-fn the_materialization_cau1_refuses_repeated_empty_and_oversized_rows() -> TestResult {
+/// The three-Event materialization of the CAU1 refusal tests.
+struct AuthorityCase {
+    sources: CommunityObservationSourcesV1,
+    evidence: CommunityObservationEvidenceV1,
+    registrations: [Hash; 3],
+    authority: [(TimelineId, Hash); 1],
+    root: TimelineId,
+}
+
+fn authority_case() -> Fallible<AuthorityCase> {
     let history = history(3, EVENT_TYPE, None)?;
     let installed = Installed::new(vec![RULE])?;
     let sources = prepare(&history, &installed, honest(&history, history.root))??;
     let registrations = [hash(0xa1), hash(0xa2), hash(0xa3)];
     let authority = [(history.root, hash(0x90))];
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
-    let row = decision_row(1, history.root);
+    Ok(AuthorityCase {
+        sources,
+        evidence,
+        registrations,
+        authority,
+        root: history.root,
+    })
+}
+
+/// The CAU1 of `case` over `objects` and `rows`.
+fn authority_error(
+    case: &AuthorityCase,
+    objects: &[CommunityObjectBindingV1],
+    rows: &[CommunityDecisionRowV1],
+) -> Option<Error> {
+    let cut = (&case.registrations[..], &case.authority[..]);
+    case.sources
+        .authority(&case.evidence, authority_input(objects, rows, cut))
+        .err()
+}
+
+/// A repeated or zero decision row, no decision row, more than 2048 decision
+/// rows, a repeated or zero object and more than 2048 objects cannot be
+/// bound; exactly 2048 objects and 2048 rows can.
+#[test]
+fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> TestResult {
+    let case = authority_case()?;
+    let row = decision_row(1, case.root);
     let objects = [object(1)];
     let address = |index: u16| {
         let mut bytes = [1_u8; 32];
         bytes[..2].copy_from_slice(&index.to_be_bytes());
         Hash::from_bytes(bytes)
     };
-    let many: Vec<_> = (0..=2048_u16)
-        .map(|index| CommunityObjectBindingV1 {
-            object_address: address(index),
+    let many = |count: u16| -> Vec<_> {
+        (0..count)
+            .map(|index| CommunityObjectBindingV1 {
+                object_address: address(index),
+                ..object(1)
+            })
+            .collect()
+    };
+    let rows = |count: u16| -> Vec<_> {
+        (0..count)
+            .map(|index| CommunityDecisionRowV1 {
+                decision_digest: address(index),
+                ..row
+            })
+            .collect()
+    };
+    let same_address = [
+        object(1),
+        CommunityObjectBindingV1 {
+            artifact_digest: hash(0x71),
             ..object(1)
-        })
-        .collect();
-    for (objects, rows, expected) in [
-        (&objects[..], &[row, row][..], Error::InvalidBinding),
-        (&objects[..], &[][..], Error::BoundsExceeded),
-        (&many[..], &[row][..], Error::BoundsExceeded),
+        },
+    ];
+    let zero_object = [CommunityObjectBindingV1 {
+        registration_address: Hash::zero(),
+        ..object(1)
+    }];
+    let zero_row = CommunityDecisionRowV1 {
+        leaf_grant_id: Hash::zero(),
+        ..row
+    };
+    assert_eq!(authority_error(&case, &many(2048), &[row]), None);
+    assert_eq!(authority_error(&case, &objects, &rows(2048)), None);
+    for (objects, decisions, expected) in [
+        (&objects[..], vec![row, row], Error::InvalidBinding),
+        (&objects[..], vec![zero_row], Error::InvalidBinding),
+        (&objects[..], Vec::new(), Error::BoundsExceeded),
+        (&objects[..], rows(2049), Error::BoundsExceeded),
+        (&same_address[..], vec![row], Error::InvalidBinding),
+        (&zero_object[..], vec![row], Error::InvalidBinding),
+        (&many(2049)[..], vec![row], Error::BoundsExceeded),
     ] {
-        assert_eq!(
-            sources
-                .authority(&evidence, authority_input(objects, rows))
-                .err(),
-            Some(expected)
-        );
+        assert_eq!(authority_error(&case, objects, &decisions), Some(expected));
     }
+    Ok(())
+}
+
+/// Evidence of another cut is refused: the CAU1 recomputes `H(CPE1)` from the
+/// registrations and authority rows it is given.
+#[test]
+fn the_materialization_cau1_refuses_evidence_of_another_cut() -> TestResult {
+    let case = authority_case()?;
+    let other = [hash(0xb1), hash(0xb2), hash(0xb3)];
+    let objects = [object(1)];
+    let rows = [decision_row(1, case.root)];
+    let cut = (&other[..], &case.authority[..]);
+    assert_eq!(
+        case.sources
+            .authority(&case.evidence, authority_input(&objects, &rows, cut))
+            .err(),
+        Some(Error::InvalidBinding)
+    );
     Ok(())
 }
