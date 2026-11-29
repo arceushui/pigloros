@@ -1553,6 +1553,8 @@ fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> Tes
         leaf_grant_id: Hash::zero(),
         ..row
     };
+    let mut repeated = many(2048);
+    repeated.push(repeated[0]);
     assert_eq!(authority_error(&case, &many(2048), &[row]), None);
     assert_eq!(authority_error(&case, &objects, &rows(2048)), None);
     for (objects, decisions, expected) in [
@@ -1563,6 +1565,7 @@ fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> Tes
         (&same_address[..], vec![row], Error::InvalidBinding),
         (&zero_object[..], vec![row], Error::InvalidBinding),
         (&many(2049)[..], vec![row], Error::BoundsExceeded),
+        (&repeated[..], vec![row], Error::InvalidBinding),
     ] {
         assert_eq!(authority_error(&case, objects, &decisions), Some(expected));
     }
@@ -1570,19 +1573,25 @@ fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> Tes
 }
 
 /// Evidence of another cut is refused: the CAU1 recomputes `H(CPE1)` from the
-/// registrations and authority rows it is given.
+/// registrations and authority rows it is given, so other registrations or a
+/// tampered authority row give another digest.
 #[test]
 fn the_materialization_cau1_refuses_evidence_of_another_cut() -> TestResult {
     let case = authority_case()?;
     let other = [hash(0xb1), hash(0xb2), hash(0xb3)];
+    let tampered = [(case.root, hash(0x91))];
     let objects = [object(1)];
     let rows = [decision_row(1, case.root)];
-    let cut = (&other[..], &case.authority[..]);
-    assert_eq!(
-        case.sources
-            .authority(&case.evidence, authority_input(&objects, &rows, cut))
-            .err(),
-        Some(Error::InvalidBinding)
-    );
+    for cut in [
+        (&other[..], &case.authority[..]),
+        (&case.registrations[..], &tampered[..]),
+    ] {
+        assert_eq!(
+            case.sources
+                .authority(&case.evidence, authority_input(&objects, &rows, cut))
+                .err(),
+            Some(Error::InvalidBinding)
+        );
+    }
     Ok(())
 }

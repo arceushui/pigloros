@@ -140,11 +140,14 @@ impl CommunityObservationSourcesV1 {
     /// refused.
     ///
     /// # Errors
-    /// Returns `BoundsExceeded` for more than 2048 objects, or no or more
-    /// than 2048 decision rows, and `InvalidBinding` for evidence that is
-    /// not this cut's (its `H(CPE1)` differs from the one the input's
-    /// registrations and authority rows give), a repeated or zero row or
-    /// identity, a repeated object address, and the CAU1 record errors.
+    /// The checks run in this order, and the first failing one answers:
+    /// `InvalidBinding` for evidence that is not this cut's (its `H(CPE1)`
+    /// differs from the one the input's registrations and authority rows
+    /// give), or a repeated object address; then the CAU1 record's own
+    /// refusals, `BoundsExceeded` for more than 2048 objects, no decision
+    /// row or more than 2048 of them, and `InvalidBinding` for a zero or
+    /// repeated row or identity. So 2049 objects holding a repeated address
+    /// give `InvalidBinding`, and 2049 distinct ones `BoundsExceeded`.
     pub fn authority(
         &self,
         evidence: &CommunityObservationEvidenceV1,
@@ -155,14 +158,33 @@ impl CommunityObservationSourcesV1 {
             return Err(Error::InvalidBinding);
         }
         let object_bindings = distinct_objects(input.objects)?;
+        CommunityAuthorityEvidenceV1::new(self.authority_fields(
+            evidence.source_proof_digest,
+            input,
+            object_bindings,
+        ))
+        .map(|authority| CommunityObservationAuthorityV1 {
+            evidence: authority.to_canonical_cbor(),
+            evidence_digest: authority.digest(),
+        })
+    }
+
+    /// The CAU1 fields over `identity`, with `object_bindings` already
+    /// sorted and the decision rows sorted here.
+    fn authority_fields(
+        &self,
+        identity: Hash,
+        input: CommunityObservationAuthorityInputV1<'_>,
+        object_bindings: Vec<CommunityObjectBindingV1>,
+    ) -> CommunityAuthorityEvidenceInputV1 {
         let mut decision_rows = input.decision_rows.to_vec();
         decision_rows.sort();
-        CommunityAuthorityEvidenceV1::new(CommunityAuthorityEvidenceInputV1 {
+        CommunityAuthorityEvidenceInputV1 {
             store_incarnation: input.store_incarnation,
             timeline: self.timeline,
             generation: self.generation,
             operation: self.control(),
-            input_identity: evidence.source_proof_digest,
+            input_identity: identity,
             object_bindings,
             inventory_generation: input.inventory_generation,
             current_premise_digest: input.current_premise_digest,
@@ -170,11 +192,7 @@ impl CommunityObservationSourcesV1 {
             recipient_identity_digest: input.recipient_identity_digest,
             clock_bound: input.clock_bound,
             evidence_not_after_micros: self.evidence_not_after_micros,
-        })
-        .map(|authority| CommunityObservationAuthorityV1 {
-            evidence: authority.to_canonical_cbor(),
-            evidence_digest: authority.digest(),
-        })
+        }
     }
 
     /// The `Control` operation of this materialization: `M_id`.
