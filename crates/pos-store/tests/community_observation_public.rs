@@ -1723,6 +1723,16 @@ fn protect_kind(
     )?)
 }
 
+/// A CES1 protected with its own logical digest as CAR1 provenance
+/// (erratum item 14).
+fn protect_ces(
+    key: &mut CommunityArtifactProtectorV1,
+    plaintext: &[u8],
+) -> Fallible<CommunityProtectedRecordV1> {
+    let provenance = CommunityEventSourceV1::from_canonical_cbor(plaintext)?.digest();
+    protect_record(key, plaintext, (provenance, &[]))
+}
+
 /// A COV1 as its record kind, 2.
 fn protect_cov(
     key: &mut CommunityArtifactProtectorV1,
@@ -1794,7 +1804,7 @@ fn mint_with(events: usize, ces_cover: Option<Hash>) -> Fallible<Minted> {
     )?;
     let ces = sources
         .event_sources()
-        .map(|bytes| protect_record(&mut ces_key, bytes, (hash(0x78), &[])))
+        .map(|bytes| protect_ces(&mut ces_key, bytes))
         .collect::<Fallible<Vec<_>>>()?;
     let registrations: Vec<Hash> = ces
         .iter()
@@ -2645,7 +2655,7 @@ fn mint_forked(wrong: bool) -> Fallible<Forked> {
         } else {
             &mut root_key
         };
-        batch.push(protect_record(key, bytes, (hash(0x78), &[]))?);
+        batch.push(protect_ces(key, bytes)?);
     }
     let registrations: Vec<Hash> = batch
         .iter()
@@ -2731,7 +2741,7 @@ fn reprotect_ces1(
     let mut fields = honest.as_input().clone();
     edit(&mut fields);
     let forged = CommunityEventSourceV1::new(fields)?;
-    let record = protect_record(key, &forged.to_canonical_cbor(), (hash(0x78), &[]))?;
+    let record = protect_ces(key, &forged.to_canonical_cbor())?;
     let facts = (
         forged.digest(),
         forged.as_input().owner_reference,
@@ -2774,23 +2784,33 @@ fn node_bytes_over(
         .to_vec())
 }
 
+/// The Observation CPN1 of `minted` rebuilt over `record` as its first CES1
+/// under `reference`, so that every binding between the records is
+/// re-derived.
+fn node_over(
+    minted: &mut Minted,
+    record: &CommunityProtectedRecordV1,
+    reference: CommunityTypedInputRefV1<'static>,
+) -> Fallible<CommunityProtectedRecordV1> {
+    let bytes = node_bytes_over(&minted.node_bytes, reference)?;
+    let mut children = vec![&minted.cov, record];
+    children.extend(minted.ces[1..].iter());
+    protect_record(
+        &mut minted.union_key,
+        &bytes,
+        (minted.provenance, &children),
+    )
+}
+
 /// `minted` with its first CES1 replaced by one `edit`ed, and its Observation
-/// CPN1 rebuilt over that CES1's own ref, so that every binding between the
-/// records is re-derived and only what `edit` changed can differ.
+/// CPN1 rebuilt over that CES1's own ref, so that only what `edit` changed
+/// can differ.
 fn forged_first_ces1(
     minted: &mut Minted,
     edit: SourceFieldEdit,
 ) -> Fallible<(CommunityProtectedRecordV1, CommunityProtectedRecordV1)> {
     let (record, reference) = reprotect_ces1(&mut minted.ces_key, &minted.ces_bytes[0], edit)?;
-    let bytes = node_bytes_over(&minted.node_bytes, reference)?;
-    let mut children = vec![&minted.cov, &record];
-    children.extend(minted.ces[1..].iter());
-    let rebuilt = protect_record(
-        &mut minted.union_key,
-        &bytes,
-        (minted.provenance, &children),
-    )?;
-    Ok((record, rebuilt))
+    node_over(minted, &record, reference).map(|rebuilt| (record, rebuilt))
 }
 
 /// A CES1 of another owner, or of another horizon than its header, is
@@ -2812,6 +2832,32 @@ fn the_observation_extractor_binds_a_ces1_to_its_owner_and_horizon_alone() -> Te
     ];
     for (edit, verdict) in edits {
         let (ces, node) = forged_first_ces1(&mut minted, edit)?;
+        let mut records = whole(&minted);
+        records[0] = &ces;
+        records[5] = &node;
+        assert_eq!(extract_batch(&minted, &records, &[]), verdict);
+    }
+    Ok(())
+}
+
+/// A CES1 whose CAR1 provenance is not its own logical digest is refused,
+/// with the CPN1 rebuilt over it so that only the provenance differs: the
+/// materialization's CPV1 (the other records' provenance) and a stray digest
+/// are refused, its own digest is admitted.
+#[test]
+fn the_observation_extractor_binds_a_ces1_to_its_own_digest_as_provenance() -> TestResult {
+    let mut minted = mint_batch()?;
+    let own = adr_h("CES1", &minted.ces_bytes[0]);
+    let owner = community_catalogue_owner_reference_v1(minted.root, GENERATION)?;
+    let cases = [
+        (own, Ok(6)),
+        (minted.provenance, Err(Error::InvalidBinding)),
+        (hash(0x78), Err(Error::InvalidBinding)),
+    ];
+    for (provenance, verdict) in cases {
+        let ces = protect_record(&mut minted.ces_key, &minted.ces_bytes[0], (provenance, &[]))?;
+        let reference = ces_ref(&ces, (own, owner, minted.scope));
+        let node = node_over(&mut minted, &ces, reference)?;
         let mut records = whole(&minted);
         records[0] = &ces;
         records[5] = &node;

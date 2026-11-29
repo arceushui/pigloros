@@ -309,24 +309,40 @@ fn check_header(authenticated: &Authenticated, magic: [u8; 4], cover: Hash) -> R
 
 /// A CES1 of this generation's catalogue owner (a fork child's parent-owned
 /// CES1 carries the child's owner, as its Timeline is the owning one), with
-/// the horizon of its header, under its own source scope as cover. The
-/// Observation CPN1's ref to it must then name this very owner and scope.
+/// the horizon of its header, its own logical digest as CAR1 provenance
+/// (erratum item 14) and its own source scope as cover. The Observation
+/// CPN1's ref to it must then name this very owner and scope.
 fn read_source(
     authenticated: &Authenticated,
     input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<Facts, Error> {
     let source = CommunityEventSourceV1::from_canonical_cbor(&authenticated.plaintext)?;
+    check_source(&source, authenticated, input)?;
     let fields = source.as_input();
-    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
-    if fields.owner_reference != owner
-        || fields.evidence_not_after_micros != authenticated.header.evidence_not_after_micros
-    {
-        return Err(Error::InvalidBinding);
-    }
     Ok(Facts {
         source: Some((fields.owner_reference, fields.source_scope_binding_digest)),
         ..Facts::plain(source.digest(), fields.source_scope_binding_digest)
     })
+}
+
+/// The CES1's owner, header horizon and CAR1 provenance. A CES1's provenance
+/// is its own digest because the materialization's CPV1 commits to the CSB1,
+/// which holds the CES1 registration addresses, so it would be a cycle.
+fn check_source(
+    source: &CommunityEventSourceV1<'_>,
+    authenticated: &Authenticated,
+    input: &CommunityObservationBatchInputV1<'_>,
+) -> Result<(), Error> {
+    let fields = source.as_input();
+    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
+    if fields.owner_reference == owner
+        && fields.evidence_not_after_micros == authenticated.header.evidence_not_after_micros
+        && authenticated.provenance == source.digest()
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
 }
 
 /// The COV1 of this materialization.
