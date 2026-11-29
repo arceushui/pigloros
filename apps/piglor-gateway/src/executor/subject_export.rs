@@ -371,8 +371,12 @@ pub(crate) fn read_subject_export_page(
 ) -> ExportResult<SubjectExportPageV1> {
     let (stored, generation, start) = export_page_origin(host, read)?;
     let rebuilt = rebuild_subject_export(host, &stored, limits, now)?;
-    export_claim_binding(host, &stored)
-        .map(|mode| export_page(&stored, generation, start, &rebuilt, mode))
+    export_claim_binding(
+        host.gateway_mode_binding(),
+        stored.seq,
+        stored.claim.mode_profile_digest,
+    )
+    .map(|mode| export_page(&stored, generation, start, &rebuilt, mode))
 }
 
 /// The consent reference of the export `read` names, when `read.index` is
@@ -551,7 +555,7 @@ fn build_export_claim(
         })
         .map_err(|error| export_admission_failure(error, limits));
     let (built, produced_under_epochs) = admitted?;
-    export_binding_digest(host).map(|mode_profile_digest| ExportClaimV1 {
+    export_binding_digest(host.gateway_mode_binding()).map(|mode_profile_digest| ExportClaimV1 {
         principal_id: commit.principal_id,
         actor_entity_id: commit.actor,
         include: commit.include,
@@ -906,8 +910,8 @@ fn export_binding_failure(error: GatewayModeBindingErrorV1) -> SubjectExportFail
 
 /// The GMP1 digest of the store's current binding (`EXQ1` field 7); an
 /// unbound store has no binding to commit under, a stale one.
-fn export_binding_digest(host: &mut ErasureExecutionHostV1) -> ExportResult<[u8; 32]> {
-    host.gateway_mode_binding()
+fn export_binding_digest(binding: &dyn GatewayModeBindingPortV1) -> ExportResult<[u8; 32]> {
+    binding
         .load_mode_binding()
         .map_err(export_binding_failure)
         .and_then(|record| {
@@ -1107,7 +1111,10 @@ fn rebuild_subject_export(
     let mut budget = export_budget(limits, now);
     let members = rebuild_export_members(host, &stored.claim, &mut budget, limits)
         .map_err(|error| export_rebuild_failure(error, limits))?;
-    let produced_under = export_produced_under(host, &stored.claim.produced_under_epochs)?;
+    let produced_under = export_produced_under(
+        host.gateway_mode_binding(),
+        &stored.claim.produced_under_epochs,
+    )?;
     let manifest = ExportManifestV1 {
         export_id: stored.export_id,
         principal_id: stored.claim.principal_id,
@@ -1166,8 +1173,13 @@ fn pinned_timeline_member(
     if !pinned.available_at_creation {
         return Ok(frozen_export_member(pinned.timeline_id));
     }
-    host.read_sender()
-        .and_then(|mut reads| reads.timeline(pinned.timeline_id))
+    let recorded = host
+        .read_sender()
+        .and_then(|mut reads| reads.timeline(pinned.timeline_id));
+    if recorded == Err(ErasureHostErrorV1::AccessFrozen) {
+        return Ok(frozen_export_member(pinned.timeline_id));
+    }
+    recorded
         .map_err(ExportBuildErrorV1::Host)
         .and_then(|timeline| timeline.ok_or(ExportBuildErrorV1::Internal))
         .and_then(|timeline| {
@@ -1286,10 +1298,10 @@ fn export_data_member_bytes(
 
 /// Resolve each stored epoch through the binding history (section 6).
 fn export_produced_under(
-    host: &mut ErasureExecutionHostV1,
+    binding: &dyn GatewayModeBindingPortV1,
     epochs: &[NonZeroU64],
 ) -> ExportResult<Vec<GatewayModeBindingRecordV1>> {
-    host.gateway_mode_binding()
+    binding
         .load_mode_binding_history()
         .map_err(export_binding_failure)
         .and_then(|history| {
@@ -1311,15 +1323,16 @@ fn export_binding_of_epoch(
         .map(|entry| entry.record().clone())
 }
 
-/// The binding the claim's commit evidence records; its digest must be the
-/// claim's field 7 (P35, the fourth cause of P32).
+/// The binding the commit evidence of the claim at `seq` records; its digest
+/// must be the claim's field 7, `mode_profile_digest` (P35, the fourth cause
+/// of P32).
 fn export_claim_binding(
-    host: &mut ErasureExecutionHostV1,
-    stored: &StoredExportV1,
+    binding: &dyn GatewayModeBindingPortV1,
+    seq: Seq,
+    mode_profile_digest: [u8; 32],
 ) -> ExportResult<GatewayModeBindingRecordV1> {
-    let binding: &dyn GatewayModeBindingPortV1 = host.gateway_mode_binding();
     binding
-        .load_commit_epoch(subject_exports_timeline(), stored.seq)
+        .load_commit_epoch(subject_exports_timeline(), seq)
         .and_then(|epoch| {
             binding
                 .load_mode_binding_history()
@@ -1328,9 +1341,7 @@ fn export_claim_binding(
         .map_err(export_binding_failure)
         .and_then(|record| {
             record
-                .filter(|record| {
-                    record.profile().profile_digest() == stored.claim.mode_profile_digest
-                })
+                .filter(|record| record.profile().profile_digest() == mode_profile_digest)
                 .ok_or(SubjectExportFailureV1::Internal)
         })
 }

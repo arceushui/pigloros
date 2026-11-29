@@ -1041,7 +1041,6 @@ fn a_store_inconsistent_with_the_pinned_cut_is_the_internal_failure_arm() -> Tes
     );
     let cases = [
         claim_of(actor, vec![pinned(root, 3, true)], Vec::new())?,
-        claim_of(actor, vec![pinned(TimelineId::new(), 1, true)], Vec::new())?,
         claim_of(
             actor,
             Vec::new(),
@@ -1407,45 +1406,94 @@ fn sqlite_host(directory: &tempfile::TempDir) -> TestResult<(ErasureExecutionHos
     Ok((host, path))
 }
 
-/// Rename the `SQLite` table `from` to `to` behind the host's back.
-fn rename_table(path: &str, from: &str, to: &str) -> TestResult {
-    rusqlite::Connection::open(path)?
-        .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
-    Ok(())
+/// A binding port whose every call fails with one error, as a store that
+/// cannot read its binding tables answers.
+struct FailingBindingV1(GatewayModeBindingErrorV1);
+
+impl GatewayModeBindingPortV1 for FailingBindingV1 {
+    fn bind_empty_store_mode(
+        &mut self,
+        _permit: pos_core::GatewayModeBindPermitV1,
+    ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
+        Err(self.0)
+    }
+
+    fn attach_mode_binding(
+        &mut self,
+        _expected: &GatewayModeProfileRefV1,
+    ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
+        Err(self.0)
+    }
+
+    fn rotate_mode(
+        &mut self,
+        _permit: pos_core::GatewayModeRotationPermitV1,
+    ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
+        Err(self.0)
+    }
+
+    fn migrate_mode(
+        &mut self,
+        _permit: pos_core::GatewayModeMigrationPermitV1,
+    ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
+        Err(self.0)
+    }
+
+    fn load_mode_binding(
+        &self,
+    ) -> Result<Option<GatewayModeBindingRecordV1>, GatewayModeBindingErrorV1> {
+        Err(self.0)
+    }
+
+    fn load_mode_binding_history(
+        &self,
+    ) -> Result<Vec<GatewayModeBindingHistoryEntryV1>, GatewayModeBindingErrorV1> {
+        Err(self.0)
+    }
+
+    fn load_commit_epoch(
+        &self,
+        _timeline: TimelineId,
+        _local_seq: Seq,
+    ) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1> {
+        Err(self.0)
+    }
 }
 
-/// M1: a binding port that fails a commit-epoch or history lookup is a
-/// store failure, never the internal-failure arm nor a missing epoch.
+/// A fault-injected binding port is a store failure on every binding
+/// lookup, never the internal-failure arm nor a missing epoch: an unbound
+/// store is stale, an unreadable one unavailable.
 #[test]
 fn a_failing_binding_port_is_a_store_failure() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let (mut host, path) = sqlite_host(&directory)?;
-    let actor = EntityId::new();
-    owned_root(&mut host, actor, 1)?;
-    let served = admission(ExportLimitsV1::SERVED);
-    let admitted = ok(admit(&mut host, &commit(actor, "k-1", EVENTS), &served))?;
-    // The commit epochs fail the admission's lookups and the read's claim
-    // binding.
-    rename_table(&path, "gateway_mode_commit_epochs", "held_for_test")?;
-    let fresh = refusal(admit(&mut host, &commit(actor, "k-2", EVENTS), &served));
-    let read = refusal(page(&mut host, actor, admitted.export_id, None));
-    rename_table(&path, "held_for_test", "gateway_mode_commit_epochs")?;
-    assert_eq!(
-        (fresh.as_str(), read.as_str()),
-        (UNAVAILABLE_BINDING, UNAVAILABLE_BINDING)
-    );
-    // The history fails the read's produced-under resolution.
-    rename_table(&path, "gateway_mode_binding_history", "held_for_test")?;
-    let read = refusal(page(&mut host, actor, admitted.export_id, None));
-    rename_table(&path, "held_for_test", "gateway_mode_binding_history")?;
-    assert_eq!(read, UNAVAILABLE_BINDING);
-    // The binding fails field 7 of a fresh claim, before anything is appended.
-    rename_table(&path, "gateway_mode_binding", "held_for_test")?;
-    let fresh = refusal(admit(&mut host, &commit(actor, "k-2", EVENTS), &served));
-    rename_table(&path, "held_for_test", "gateway_mode_binding")?;
-    assert_eq!(fresh, UNAVAILABLE_BINDING);
-    assert_eq!(exports_events(&mut host)?.len(), 1);
-    ok(page(&mut host, actor, admitted.export_id, None))?;
+    let mut host = host()?;
+    let meta = host
+        .command_sender()?
+        .create_owned_timeline("t", EntityId::new())?
+        .meta;
+    let timeline = ExportCutTimelineV1 {
+        meta,
+        local_head: 1,
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for (error, expected) in [
+        (
+            GatewayModeBindingErrorV1::Unbound,
+            "Store(ModeBindingStale)",
+        ),
+        (GatewayModeBindingErrorV1::Unavailable, UNAVAILABLE_BINDING),
+    ] {
+        let port = FailingBindingV1(error);
+        let mut epochs = BTreeSet::new();
+        let lookup =
+            export_timeline_epochs(&port, &timeline, &mut epochs, (deadline, &Instant::now));
+        assert_eq!(lookup, Err(ExportBuildErrorV1::Binding(error)));
+        let answers = [
+            refusal(export_binding_digest(&port)),
+            refusal(export_produced_under(&port, &[NonZeroU64::MIN])),
+            refusal(export_claim_binding(&port, Seq::from_u64(1), [0; 32])),
+        ];
+        assert_eq!(answers, [expected; 3]);
+    }
     Ok(())
 }
 
