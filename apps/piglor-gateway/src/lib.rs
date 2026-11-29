@@ -65,6 +65,9 @@ pub mod scenario_room;
 pub mod startup;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod store_installation;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+pub mod subject_export;
 
 pub use authorization::{
     AirGappedAuthenticationAdapter, DenialEvidenceBatch, DenialEvidenceReceipt,
@@ -1243,6 +1246,8 @@ pub struct Gateway {
     /// The Decision Preview installed-profile port, quota and in-flight
     /// slots (ADR-140).
     decision_previews: decision_preview::DecisionPreviewsV1,
+    /// The Subject Export limits, quota and build slot (ADR-142).
+    subject_exports: subject_export::SubjectExportsV1,
 }
 
 /// Whether a composition protects its operations, and with which authorizer.
@@ -1746,6 +1751,13 @@ pub enum GatewayError {
     /// A bounded Event read exceeded its synchronous store time budget.
     #[error("event read exceeded maximum elapsed time of {maximum_micros} microseconds")]
     EventReadTimeExceeded { maximum_micros: u64 },
+    /// A Subject Export build passed one of its size bounds (ADR-142 P30).
+    ///
+    /// The build's own running totals, its member count or its epoch count
+    /// passed `maximum`; the refusal is permanent, because a pinned cut only
+    /// grows.
+    #[error("subject export exceeds its bound of {maximum}")]
+    ExportBuildTooLarge { maximum: u64 },
     /// The deprecated aggregate-style read would silently truncate Events.
     #[error("compatibility read exceeds its bounded page of {maximum} events")]
     CompatibilityReadTruncated { maximum: usize },
@@ -2332,6 +2344,7 @@ impl Gateway {
             authorization_required,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2367,6 +2380,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2626,6 +2640,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2679,6 +2694,7 @@ impl Gateway {
             authorization_required: true,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2717,6 +2733,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2756,6 +2773,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2796,6 +2814,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2830,6 +2849,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3950,6 +3970,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
     }
 
@@ -3968,6 +3989,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
     }
 
@@ -3995,6 +4017,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
     }
 }
@@ -8064,6 +8087,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         };
         assert!(matches!(
             fail_create.create_timeline("x", None).await,
@@ -8085,6 +8109,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         };
         assert!(matches!(
             fail_list.create_timeline("x", None).await,
@@ -8132,6 +8157,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         };
         assert!(matches!(
             missing
@@ -8177,6 +8203,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
         }
     }
 

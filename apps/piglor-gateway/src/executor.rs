@@ -84,6 +84,7 @@ macro_rules! submit {
 pub mod decision_preview;
 pub mod erasure;
 pub mod scenario_room;
+pub mod subject_export;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
