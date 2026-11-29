@@ -163,24 +163,9 @@ impl GatewayActionAdmission<'_> {
         &self,
         security_revisions: PipelineSecurityRevisionsV1,
     ) -> Result<HumanActionAdmissionV1, PipelineContractErrorV1> {
-        let principal = self.decision.principal();
-        let caller_key = self
-            .attempt
-            .idempotency_key
-            .unwrap_or_else(fresh_caller_key);
-        let key = keyed(
-            b"idempotency",
-            &[
-                principal.principal_id(),
-                principal.trust_domain().as_bytes(),
-                &self.timeline.inner().to_bytes(),
-                caller_key.as_bytes(),
-            ],
-        );
+        let key = action_attempt_key(self.decision, self.timeline, self.attempt);
         let observed_through = self.attempt.observed_through.unwrap_or(self.logical_head);
-        let mut attempt = [0_u8; 16];
-        attempt.copy_from_slice(&self.request_fingerprint(key).as_bytes()[..16]);
-        PipelineAttemptIdV1::try_new(attempt)
+        action_attempt_id(key, self.proposal, self.attempt)
             .and_then(|attempt_id| {
                 PipelineObservationAnchorV1::try_new(
                     self.timeline,
@@ -219,29 +204,71 @@ impl GatewayActionAdmission<'_> {
                 })
             })
     }
+}
 
-    /// Fingerprint the exact request under its idempotency key.
-    ///
-    /// The caller's cursor enters as supplied, not as resolved, so an exact
-    /// retry without a cursor stays the same attempt after the head moves.
-    fn request_fingerprint(&self, key: Hash) -> Hash {
-        let cursor = self.attempt.observed_through.map_or([0_u8; 9], |seq| {
-            let mut bytes = [1_u8; 9];
-            bytes[1..].copy_from_slice(&seq.as_u64().to_be_bytes());
-            bytes
-        });
-        keyed(
-            b"attempt",
-            &[
-                key.as_bytes(),
-                &self.proposal.actor_entity_id.inner().to_bytes(),
-                self.proposal.event_type.as_str().as_bytes(),
-                self.proposal.capability.as_str().as_bytes(),
-                self.proposal.payload.as_slice(),
-                &cursor,
-            ],
-        )
-    }
+/// The idempotency key of one action request on `timeline`.
+///
+/// It is derived from the decision's Principal, its trust domain, the
+/// Timeline and the caller's key, so a retry by another Principal never
+/// shares it. A simulated action derives it with the admission (ADR-141
+/// P14), so its receipt lookup and its admission use the same key.
+pub(super) fn action_attempt_key(
+    decision: &GatewayAuthorizationDecision,
+    timeline: TimelineId,
+    attempt: ActionAttemptRequest,
+) -> Hash {
+    let principal = decision.principal();
+    let caller_key = attempt.idempotency_key.unwrap_or_else(fresh_caller_key);
+    keyed(
+        b"idempotency",
+        &[
+            principal.principal_id(),
+            principal.trust_domain().as_bytes(),
+            &timeline.inner().to_bytes(),
+            caller_key.as_bytes(),
+        ],
+    )
+}
+
+/// The attempt ID of the exact request `proposal` under the key `key`.
+///
+/// # Errors
+/// The contract refusal of an attempt ID the fingerprint cannot form.
+pub(super) fn action_attempt_id(
+    key: Hash,
+    proposal: &ProposedAction,
+    attempt: ActionAttemptRequest,
+) -> Result<PipelineAttemptIdV1, PipelineContractErrorV1> {
+    let mut attempt_id = [0_u8; 16];
+    attempt_id.copy_from_slice(&request_fingerprint(key, proposal, attempt).as_bytes()[..16]);
+    PipelineAttemptIdV1::try_new(attempt_id)
+}
+
+/// Fingerprint the exact request under its idempotency key.
+///
+/// The caller's cursor enters as supplied, not as resolved, so an exact
+/// retry without a cursor stays the same attempt after the head moves.
+fn request_fingerprint(
+    key: Hash,
+    proposal: &ProposedAction,
+    attempt: ActionAttemptRequest,
+) -> Hash {
+    let cursor = attempt.observed_through.map_or([0_u8; 9], |seq| {
+        let mut bytes = [1_u8; 9];
+        bytes[1..].copy_from_slice(&seq.as_u64().to_be_bytes());
+        bytes
+    });
+    keyed(
+        b"attempt",
+        &[
+            key.as_bytes(),
+            &proposal.actor_entity_id.inner().to_bytes(),
+            proposal.event_type.as_str().as_bytes(),
+            proposal.capability.as_str().as_bytes(),
+            proposal.payload.as_slice(),
+            &cursor,
+        ],
+    )
 }
 
 /// Persist the authority chain the decision was decided on, its root chain or

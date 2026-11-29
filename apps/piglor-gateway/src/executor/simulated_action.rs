@@ -1,0 +1,638 @@
+//! The simulated-action store commands (ADR-141, Redmine #306).
+//!
+//! Every simulated action of one Decision Preview commits on the preview's
+//! factual Timeline: a root whose identity is derived from the preview ID,
+//! owned by the preview's actor and created by the first fresh attempt
+//! (ADR-141 P5, P6). Each `pub(crate)` function runs inside one store
+//! command on the store worker:
+//!
+//! - `lookup_simulated_preview` finds the actor's `committed` preview and
+//!   its consent reference (P13 steps 7 and 8);
+//! - `commit_simulated_action` re-runs that lookup, finds an exact retry
+//!   inside the factual Timeline's erasure fence, counts a fresh attempt,
+//!   opens the factual Timeline under its two ceilings, and admits the
+//!   action through the #319 host admission (step 10, P14).
+//!
+//! The Decision Preview read derives the preview's factual Timeline and its
+//! last action with `preview_actions` (P20).
+
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use pos_core::{
+    store::{EventReadBounds, SeqRange},
+    AppendDedupKey, EntityId, ErasureHostErrorV1, Event, EventId, PipelineAttemptIdV1,
+    PipelineContractErrorV1, PipelineReceiptLookupV1, Seq, Timeline, TimelineId,
+};
+use pos_runtime::{
+    ErasureCommandSenderV1, ErasureExecutionHostV1, HumanActionAdmissionErrorV1, PluginRegistry,
+    PreviewClaimV1,
+};
+
+use crate::{
+    decision_preview::DecisionPreviewErrorV1,
+    event_cursor,
+    simulated_action::{
+        factual_timeline_id, DecisionPreviewActionsV1, LastSimulatedActionV1,
+        SimulatedActionErrorV1, SimulatedActionOutcomeV1, SimulatedActionReceiptV1,
+        FACTUAL_TIMELINE_NAME, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
+    },
+    AdmittedAction, GatewayError, EVENT_TYPE_ACTION, MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES,
+};
+
+use super::{
+    action_admission::{action_attempt_id, action_attempt_key},
+    admit_host_action, committed_receipt_action,
+    decision_preview::{is_claim, owned_claim, preview_is_committed, scan, PreviewQuotaV1},
+    host_action_error, reauthorize_action, with_host_action_fence, ActionAttemptRequest,
+    ActionCommandContext, ActionCommandError, AuthorizedActionContext,
+};
+
+/// The most Events one backwards chunk of the last-action scan reads.
+const LAST_ACTION_CHUNK_EVENTS: usize = 4;
+/// The sequences a chunk spans beyond its highest one.
+const LAST_ACTION_CHUNK_SPAN: u64 = 3;
+/// The most payload and type bytes one last-action scan reads (P20).
+const LAST_ACTION_SCAN_BYTES: usize = 1024 * 1024;
+/// The most time one last-action scan takes (P20).
+const LAST_ACTION_SCAN_TIME: Duration = Duration::from_secs(1);
+
+type PreviewResult<T> = Result<T, DecisionPreviewErrorV1>;
+
+/// Why a commit command answered no receipt.
+#[derive(Debug)]
+pub(crate) enum SimulatedCommitErrorV1 {
+    /// A typed refusal of ADR-141 section 5.
+    Refused(SimulatedActionErrorV1),
+    /// A failure of the #319 admission sequence; an authorization failure
+    /// is answered only after the permit is released.
+    Action(ActionCommandError),
+}
+
+impl From<DecisionPreviewErrorV1> for SimulatedCommitErrorV1 {
+    fn from(error: DecisionPreviewErrorV1) -> Self {
+        Self::Refused(SimulatedActionErrorV1::Preview(error))
+    }
+}
+
+impl From<ActionCommandError> for SimulatedCommitErrorV1 {
+    fn from(error: ActionCommandError) -> Self {
+        Self::Action(error)
+    }
+}
+
+type CommitResult<T> = Result<T, SimulatedCommitErrorV1>;
+
+/// The ceilings and quota a fresh attempt is admitted against.
+pub(crate) struct SimulatedLimitsV1 {
+    /// The owned-Event ceiling of a Timeline (`events_per_timeline`).
+    pub(crate) max_events: u64,
+    /// The client root-Timeline ceiling (`root_timelines`, P8).
+    pub(crate) max_roots: usize,
+    /// The host Timelines the root ceiling leaves out.
+    pub(crate) host_roots: Vec<TimelineId>,
+    /// The per-minute quota of fresh attempts (P21).
+    pub(crate) quota: Arc<Mutex<PreviewQuotaV1>>,
+}
+
+/// One commit command (ADR-141 P14).
+pub(crate) struct SimulatedCommitV1 {
+    /// The preview the action is admitted against.
+    pub(crate) preview_id: EventId,
+    /// The acting Principal.
+    pub(crate) principal_id: [u8; 16],
+    /// The installed World action registry.
+    pub(crate) registry: Arc<PluginRegistry>,
+    /// The encoded proposal; its actor is the acting entity.
+    pub(crate) proposal: pos_core::ProposedAction,
+    /// The authorizer, the action decision and the Event bus.
+    pub(crate) authorized: AuthorizedActionContext,
+    /// The caller's key and the bound `observed_seq`.
+    pub(crate) attempt: ActionAttemptRequest,
+    /// The ceilings and quota of a fresh attempt.
+    pub(crate) limits: SimulatedLimitsV1,
+}
+
+impl SimulatedCommitV1 {
+    /// The #319 admission context of this command on its factual Timeline.
+    fn admission_context(&self) -> ActionCommandContext<'_> {
+        ActionCommandContext {
+            timeline: factual_timeline_id(self.preview_id),
+            registry: self.registry.as_ref(),
+            proposal: &self.proposal,
+            authorization: self.authorized.authorization.as_ref(),
+            decision: &self.authorized.decision,
+            bus: &self.authorized.bus,
+            attempt: self.attempt,
+            maximum: self.limits.max_events,
+        }
+    }
+}
+
+/// What the receipt lookup of step 10.2 found.
+enum SimulatedAttemptV1 {
+    /// The retained receipt of an exact retry.
+    Retained(Box<AdmittedAction>),
+    /// A fresh attempt: the `decision-previews` Events and whether the
+    /// factual Timeline is recorded.
+    Fresh { events: Vec<Event>, recorded: bool },
+}
+
+/// The consent reference of the `committed` preview `preview_id` of
+/// `principal_id` acting as `actor` (P13 steps 7 and 8).
+///
+/// # Errors
+/// [`DecisionPreviewErrorV1::NotFound`] for an unknown, foreign or
+/// not-`committed` preview alike, the internal-failure arm for a corrupt
+/// payload, and the store failures of the reads.
+pub(crate) fn lookup_simulated_preview(
+    host: &mut ErasureExecutionHostV1,
+    preview: (EventId, [u8; 16], EntityId),
+) -> CommitResult<EntityId> {
+    let events = scan(host)?.events;
+    committed_preview(host, &events, preview).map_err(SimulatedCommitErrorV1::from)
+}
+
+/// The commit command of step 10.
+///
+/// # Errors
+/// The refusals of steps 10.1 to 10.5 and the failures of the #319
+/// admission; none commits an Event, though a refused first attempt keeps
+/// the factual Timeline it opened (D18).
+pub(crate) fn commit_simulated_action(
+    host: &mut ErasureExecutionHostV1,
+    commit: &SimulatedCommitV1,
+    now: Instant,
+) -> CommitResult<SimulatedActionOutcomeV1> {
+    let context = commit.admission_context();
+    let (action, retried) = match checked_attempt(host, commit, &context)? {
+        SimulatedAttemptV1::Retained(action) => (*action, true),
+        SimulatedAttemptV1::Fresh { events, recorded } => {
+            let fresh = FreshAttemptV1 {
+                events: &events,
+                recorded,
+                now,
+            };
+            (fresh_action(host, commit, &context, &fresh)?, false)
+        }
+    };
+    Ok(SimulatedActionOutcomeV1 {
+        receipt: simulated_receipt(host, context.timeline, action.event()),
+        retried,
+    })
+}
+
+/// The `committed` check of step 8 among the `decision-previews` Events.
+fn committed_preview(
+    host: &mut ErasureExecutionHostV1,
+    events: &[Event],
+    (preview_id, principal_id, actor): (EventId, [u8; 16], EntityId),
+) -> PreviewResult<EntityId> {
+    let claimed = owned_claim(events, preview_id, principal_id, actor)?;
+    if preview_is_committed(host, &claimed)? {
+        Ok(claimed.claim.consent_ref)
+    } else {
+        Err(DecisionPreviewErrorV1::NotFound)
+    }
+}
+
+/// Steps 10.1 and 10.2: the preview again, then the factual Timeline and
+/// the receipt lookup inside its erasure fence.
+fn checked_attempt(
+    host: &mut ErasureExecutionHostV1,
+    commit: &SimulatedCommitV1,
+    context: &ActionCommandContext<'_>,
+) -> CommitResult<SimulatedAttemptV1> {
+    let actor = commit.proposal.actor_entity_id;
+    let events = scan(host)?.events;
+    committed_preview(
+        host,
+        &events,
+        (commit.preview_id, commit.principal_id, actor),
+    )?;
+    let recorded = recorded_factual(host, context.timeline, actor)?;
+    retained_action(host, context, recorded).map(|retained| {
+        retained.map_or(SimulatedAttemptV1::Fresh { events, recorded }, |action| {
+            SimulatedAttemptV1::Retained(Box::new(action))
+        })
+    })
+}
+
+/// Whether the store records the factual Timeline `factual`; a recorded
+/// one must have the shape the commit command creates (P15).
+fn recorded_factual(
+    host: &mut ErasureExecutionHostV1,
+    factual: TimelineId,
+    actor: EntityId,
+) -> CommitResult<bool> {
+    let recorded = host
+        .command_sender()
+        .and_then(|mut commands| commands.records_timeline(factual))
+        .map_err(host_action_error)?;
+    if !recorded {
+        return Ok(false);
+    }
+    let timeline = host
+        .read_sender()
+        .and_then(|mut reads| reads.timeline(factual))
+        .map_err(host_action_error)?;
+    factual_shape(timeline.as_ref(), actor)
+        .map(|_| true)
+        .map_err(SimulatedCommitErrorV1::from)
+}
+
+/// The head of a recorded factual Timeline whose owner is `actor`, whose
+/// name is the factual name and which is no Fork; any other recorded
+/// Timeline under the derived identity is the internal-failure arm (P15).
+fn factual_shape(timeline: Option<&Timeline>, actor: EntityId) -> PreviewResult<Seq> {
+    timeline
+        .filter(|timeline| {
+            timeline.meta.owner == Some(actor)
+                && timeline.meta.name.as_deref() == Some(FACTUAL_TIMELINE_NAME)
+                && timeline.meta.fork_point.is_none()
+        })
+        .map(|timeline| timeline.head)
+        .ok_or(DecisionPreviewErrorV1::Internal)
+}
+
+/// Step 10.2: the retained receipt of an exact retry, looked up inside the
+/// factual Timeline's erasure fence after the decision is re-authorized,
+/// so a retry on a frozen Timeline is refused, never answered.
+///
+/// An absent factual Timeline holds no receipt: its first attempt must
+/// observe sequence 0, else the observation is stale.
+fn retained_action(
+    host: &mut ErasureExecutionHostV1,
+    context: &ActionCommandContext<'_>,
+    recorded: bool,
+) -> CommitResult<Option<AdmittedAction>> {
+    if !recorded {
+        return first_observation(context.attempt);
+    }
+    let key = action_attempt_key(context.decision, context.timeline, context.attempt);
+    let attempt_id =
+        action_attempt_id(key, context.proposal, context.attempt).map_err(host_contract_error)?;
+    let dedup_key = AppendDedupKey::from_keyed_hash(*key.as_bytes());
+    with_host_action_fence(host, context.timeline, |sender| {
+        reauthorize_action(context.authorization, context.decision)
+            .and_then(|_| lookup_receipt(sender, context.timeline, (dedup_key, attempt_id)))
+    })
+    .map(|retained| retained.inspect(|action| audit_retry(context, action)))
+    .map_err(SimulatedCommitErrorV1::Action)
+}
+
+/// The host-contract failure of an attempt the host cannot identify.
+const fn host_contract_error(error: PipelineContractErrorV1) -> ActionCommandError {
+    ActionCommandError::Admission(HumanActionAdmissionErrorV1::HostContract(error))
+}
+
+/// Audit an exact retry again, as the #319 admission audits a recovered
+/// duplicate; its Event was announced when it committed.
+fn audit_retry(context: &ActionCommandContext<'_>, action: &AdmittedAction) {
+    let audit = context.decision.audit().with_event_id(action.event().id);
+    context.authorization.record_audit_synchronously(audit);
+}
+
+/// The answer of an absent factual Timeline: a fresh attempt when its
+/// request observed sequence 0, else a stale observation.
+fn first_observation(attempt: ActionAttemptRequest) -> CommitResult<Option<AdmittedAction>> {
+    if attempt.observed_through == Some(Seq::ZERO) {
+        Ok(None)
+    } else {
+        Err(SimulatedCommitErrorV1::Refused(
+            SimulatedActionErrorV1::Gateway(GatewayError::ActionObservationStale),
+        ))
+    }
+}
+
+/// The receipt the store retains for the attempt `(key, attempt_id)`.
+fn lookup_receipt(
+    sender: &mut ErasureCommandSenderV1<'_>,
+    timeline: TimelineId,
+    (key, attempt_id): (AppendDedupKey, PipelineAttemptIdV1),
+) -> Result<Option<AdmittedAction>, ActionCommandError> {
+    let lookup = sender
+        .with_scheduled_admission(|ports| ports.lookup_pipeline_receipt(timeline, key, attempt_id))
+        .map_err(host_action_error)?
+        .map_err(|error| {
+            ActionCommandError::Admission(HumanActionAdmissionErrorV1::Store(error))
+        })?;
+    match lookup {
+        PipelineReceiptLookupV1::Absent => Ok(None),
+        PipelineReceiptLookupV1::Retained(receipt) => {
+            committed_receipt_action(sender, timeline, &receipt, true).map(Some)
+        }
+        PipelineReceiptLookupV1::Conflict => Err(ActionCommandError::Admission(
+            HumanActionAdmissionErrorV1::IdempotencyConflict,
+        )),
+    }
+}
+
+/// A fresh attempt as step 10.2 left it.
+struct FreshAttemptV1<'a> {
+    events: &'a [Event],
+    recorded: bool,
+    now: Instant,
+}
+
+/// Steps 10.3 to 10.5 of a fresh attempt: count it, open the factual
+/// Timeline when it is absent, then admit the action.
+fn fresh_action(
+    host: &mut ErasureExecutionHostV1,
+    commit: &SimulatedCommitV1,
+    context: &ActionCommandContext<'_>,
+    fresh: &FreshAttemptV1<'_>,
+) -> CommitResult<AdmittedAction> {
+    count_attempt(&commit.limits.quota, commit.principal_id, fresh.now)?;
+    if !fresh.recorded {
+        open_factual(host, commit, fresh.events, context.timeline)?;
+    }
+    admit_host_action(host, context)
+        .map(|(action, _)| action)
+        .map_err(SimulatedCommitErrorV1::Action)
+}
+
+/// Step 10.3: count one fresh attempt of `principal_id` at `now`, unless
+/// its window's attempts are used.
+fn count_attempt(
+    quota: &Mutex<PreviewQuotaV1>,
+    principal_id: [u8; 16],
+    now: Instant,
+) -> CommitResult<()> {
+    let mut windows = quota.lock().unwrap_or_else(PoisonError::into_inner);
+    let checked = windows.check(principal_id, now);
+    if checked.is_ok() {
+        windows.count(principal_id, now);
+    }
+    drop(windows);
+    checked.map_err(|retry_after| {
+        SimulatedCommitErrorV1::Refused(SimulatedActionErrorV1::QuotaExceeded { retry_after })
+    })
+}
+
+/// Step 10.4: the per-Principal ceiling, the root ceiling, then the
+/// creation of the factual Timeline, owned by the actor (P36, P8, P6).
+fn open_factual(
+    host: &mut ErasureExecutionHostV1,
+    commit: &SimulatedCommitV1,
+    events: &[Event],
+    factual: TimelineId,
+) -> CommitResult<()> {
+    let held = factual_timelines_of(host, events, commit.principal_id)?;
+    if held >= MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
+        return Err(SimulatedCommitErrorV1::Refused(
+            SimulatedActionErrorV1::FactualTimelineLimit,
+        ));
+    }
+    require_factual_root_headroom(host, &commit.limits)?;
+    host.command_sender()
+        .and_then(|mut commands| {
+            commands.create_owned_root_with_id(
+                factual,
+                FACTUAL_TIMELINE_NAME,
+                commit.proposal.actor_entity_id,
+            )
+        })
+        .map(drop)
+        .map_err(|error| SimulatedCommitErrorV1::Action(host_action_error(error)))
+}
+
+/// The factual Timelines the store records for the previews of
+/// `principal_id`; an erased one stays recorded and still counts (P36).
+fn factual_timelines_of(
+    host: &mut ErasureExecutionHostV1,
+    events: &[Event],
+    principal_id: [u8; 16],
+) -> CommitResult<usize> {
+    events
+        .iter()
+        .filter(|event| is_claim(event))
+        .try_fold(0, |held, claim| {
+            holds_factual(host, claim, principal_id).map(|holds| held + usize::from(holds))
+        })
+}
+
+/// Whether the claim Event `claim` is a preview of `principal_id` whose
+/// factual Timeline the store records.
+fn holds_factual(
+    host: &mut ErasureExecutionHostV1,
+    claim: &Event,
+    principal_id: [u8; 16],
+) -> CommitResult<bool> {
+    let stored = PreviewClaimV1::from_payload(claim.payload.as_slice())
+        .map_err(|_| DecisionPreviewErrorV1::Internal)?;
+    if stored.principal_id != principal_id {
+        return Ok(false);
+    }
+    host.command_sender()
+        .and_then(|mut commands| commands.records_timeline(factual_timeline_id(claim.id)))
+        .map_err(|error| SimulatedCommitErrorV1::Action(host_action_error(error)))
+}
+
+/// The root ceiling of P8: the client roots, host Timelines left out, must
+/// leave room for one more.
+fn require_factual_root_headroom(
+    host: &mut ErasureExecutionHostV1,
+    limits: &SimulatedLimitsV1,
+) -> CommitResult<()> {
+    let roots = host
+        .read_sender()
+        .and_then(|mut reads| {
+            reads.client_root_timeline_count_bounded(limits.max_roots, &limits.host_roots)
+        })
+        .map_err(host_action_error)?;
+    if roots < limits.max_roots {
+        Ok(())
+    } else {
+        Err(SimulatedCommitErrorV1::Refused(
+            SimulatedActionErrorV1::Gateway(GatewayError::TimelineLimitReached {
+                maximum: limits.max_roots,
+            }),
+        ))
+    }
+}
+
+/// The receipt of the Event `event` on the factual Timeline `factual`,
+/// its `next_cursor` under the current inventory generation (P17, D21).
+fn simulated_receipt(
+    host: &ErasureExecutionHostV1,
+    factual: TimelineId,
+    event: &Event,
+) -> SimulatedActionReceiptV1 {
+    let next_cursor = host
+        .containment_gate()
+        .inventory_generation()
+        .ok()
+        .map(|generation| {
+            event_cursor(
+                generation,
+                &factual.to_string(),
+                event.seq.as_u64().saturating_add(1),
+            )
+        });
+    SimulatedActionReceiptV1 {
+        timeline_id: factual,
+        event_id: event.id,
+        seq: event.seq,
+        next_cursor,
+    }
+}
+
+/// The factual Timeline and the last action of the preview `preview_id` of
+/// `actor`, derived on read (P20, D18).
+///
+/// # Errors
+/// The internal-failure arm for a misshapen factual Timeline, and the
+/// store failures of the reads.
+pub(super) fn preview_actions(
+    host: &mut ErasureExecutionHostV1,
+    preview_id: EventId,
+    actor: EntityId,
+) -> PreviewResult<DecisionPreviewActionsV1> {
+    let factual = factual_timeline_id(preview_id);
+    let recorded = host
+        .command_sender()
+        .and_then(|mut commands| commands.records_timeline(factual))?;
+    let last_action = if recorded {
+        let started = Instant::now();
+        last_simulated_action(host, factual, actor, &mut || started.elapsed())?
+    } else {
+        LastSimulatedActionV1::Absent
+    };
+    Ok(DecisionPreviewActionsV1 {
+        factual_timeline_id: recorded.then_some(factual),
+        last_action,
+    })
+}
+
+/// The last action of `actor` on the recorded factual Timeline `factual`.
+///
+/// The Timeline is scanned from its head backwards in chunks until an
+/// action of `actor` is found, the Timeline is exhausted, or the scan read
+/// more than its byte budget or took more than its time budget, as
+/// `elapsed` reports it. A frozen Timeline is withheld as deleted.
+fn last_simulated_action(
+    host: &mut ErasureExecutionHostV1,
+    factual: TimelineId,
+    actor: EntityId,
+    elapsed: &mut dyn FnMut() -> Duration,
+) -> PreviewResult<LastSimulatedActionV1> {
+    let read = host
+        .read_sender()
+        .and_then(|mut reads| reads.timeline(factual));
+    let Some(timeline) = unfrozen(read)? else {
+        return Ok(LastSimulatedActionV1::Deleted);
+    };
+    let mut scan = ActionScanV1 {
+        factual,
+        actor,
+        end: factual_shape(timeline.as_ref(), actor)?.as_u64(),
+        bytes: 0,
+    };
+    loop {
+        if let Some(found) = scan.scan_chunk(host, elapsed())? {
+            return Ok(found);
+        }
+    }
+}
+
+/// `result`, with a frozen Timeline as `None`.
+fn unfrozen<T>(result: Result<T, ErasureHostErrorV1>) -> PreviewResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(ErasureHostErrorV1::AccessFrozen) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// One backwards last-action scan of a factual Timeline.
+struct ActionScanV1 {
+    factual: TimelineId,
+    actor: EntityId,
+    /// The highest sequence not yet read; 0 once the Timeline is exhausted.
+    end: u64,
+    /// The payload and type bytes read so far.
+    bytes: usize,
+}
+
+impl ActionScanV1 {
+    /// Read the next chunk after `elapsed` of scanning; `Some` ends the scan.
+    fn scan_chunk(
+        &mut self,
+        host: &mut ErasureExecutionHostV1,
+        elapsed: Duration,
+    ) -> PreviewResult<Option<LastSimulatedActionV1>> {
+        if let Some(ended) = self.scan_ended(elapsed) {
+            return Ok(Some(ended));
+        }
+        let from = self.end.saturating_sub(LAST_ACTION_CHUNK_SPAN).max(1);
+        let range = SeqRange {
+            from: Seq::from_u64(from),
+            to: Some(Seq::from_u64(self.end)),
+        };
+        let read = host
+            .read_sender()
+            .and_then(|mut reads| reads.read_bounded(self.factual, range, last_action_bounds()));
+        let chunk = unfrozen(read)?;
+        Ok(
+            chunk.map_or(Some(LastSimulatedActionV1::Deleted), |events| {
+                self.end = from - 1;
+                self.found(host, &events)
+            }),
+        )
+    }
+
+    /// The end of a scan before its next chunk: the Timeline is exhausted,
+    /// or a budget is spent.
+    fn scan_ended(&self, elapsed: Duration) -> Option<LastSimulatedActionV1> {
+        if self.end == 0 {
+            Some(LastSimulatedActionV1::Absent)
+        } else if self.bytes > LAST_ACTION_SCAN_BYTES || elapsed > LAST_ACTION_SCAN_TIME {
+            Some(LastSimulatedActionV1::Unavailable)
+        } else {
+            None
+        }
+    }
+
+    /// Count the bytes of `events`, then the receipt of the highest action
+    /// of the actor among them.
+    fn found(
+        &mut self,
+        host: &ErasureExecutionHostV1,
+        events: &[Event],
+    ) -> Option<LastSimulatedActionV1> {
+        let read: usize = events
+            .iter()
+            .map(|event| event.payload.as_slice().len() + event.event_type.as_str().len())
+            .sum();
+        self.bytes = self.bytes.saturating_add(read);
+        events
+            .iter()
+            .rev()
+            .find(|event| {
+                event.event_type.as_str() == EVENT_TYPE_ACTION && event.entity == self.actor
+            })
+            .map(|event| {
+                LastSimulatedActionV1::Receipt(simulated_receipt(host, self.factual, event))
+            })
+    }
+}
+
+/// The read bounds of one last-action chunk: every Event a Gateway route
+/// writes fits them, so no chunk is refused for one oversized Event.
+const fn last_action_bounds() -> EventReadBounds {
+    EventReadBounds::new(
+        MAX_EVENT_PAYLOAD_BYTES,
+        MAX_EVENT_TYPE_BYTES,
+        0,
+        LAST_ACTION_CHUNK_EVENTS,
+    )
+}
+
+// Public so the Gateway-level tests share its fixtures, as
+// `decision_preview::tests` does.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod tests;

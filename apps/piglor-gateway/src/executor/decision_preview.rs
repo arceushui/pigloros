@@ -60,6 +60,7 @@ use crate::{
 use super::{
     await_command_result, host_error_to_core,
     scenario_room::{descriptor_of, revision_at, room_revisions, RoomStoreErrorV1},
+    simulated_action::preview_actions,
     CommandLifecycle, ExecutorState, ExecutorStore, StoreExecutor, StoreExecutorError,
     WorkerCommandV1,
 };
@@ -91,13 +92,29 @@ impl From<ErasureHostErrorV1> for DecisionPreviewErrorV1 {
 ///
 /// It is held in memory and checked and counted only inside the commit
 /// command, so the count is exact. Exact retries and refused requests are
-/// not counted.
-#[derive(Debug, Default)]
+/// not counted. A simulated action keeps its own quota of this shape with
+/// its own maximum (ADR-141 P21).
+#[derive(Debug)]
 pub(crate) struct PreviewQuotaV1 {
+    maximum: u32,
     windows: HashMap<[u8; 16], (Instant, u32)>,
 }
 
+impl Default for PreviewQuotaV1 {
+    fn default() -> Self {
+        Self::with_maximum(MAX_ADMISSIONS_PER_MINUTE)
+    }
+}
+
 impl PreviewQuotaV1 {
+    /// An empty quota of `maximum` counts per Principal and window.
+    pub(crate) fn with_maximum(maximum: u32) -> Self {
+        Self {
+            maximum,
+            windows: HashMap::new(),
+        }
+    }
+
     /// The window of `principal_id` at `now`, opened afresh once it closed.
     fn window(&mut self, principal_id: [u8; 16], now: Instant) -> &mut (Instant, u32) {
         let window = self.windows.entry(principal_id).or_insert((now, 0));
@@ -111,9 +128,9 @@ impl PreviewQuotaV1 {
     ///
     /// # Errors
     /// The time left in the window once its claims are used.
-    fn check(&mut self, principal_id: [u8; 16], now: Instant) -> Result<(), Duration> {
+    pub(crate) fn check(&mut self, principal_id: [u8; 16], now: Instant) -> Result<(), Duration> {
         let (opened, count) = *self.window(principal_id, now);
-        if count < MAX_ADMISSIONS_PER_MINUTE {
+        if count < self.maximum {
             Ok(())
         } else {
             Err((opened + QUOTA_WINDOW).saturating_duration_since(now))
@@ -121,7 +138,7 @@ impl PreviewQuotaV1 {
     }
 
     /// Count one committed claim of `principal_id` at `now`.
-    fn count(&mut self, principal_id: [u8; 16], now: Instant) {
+    pub(crate) fn count(&mut self, principal_id: [u8; 16], now: Instant) {
         self.window(principal_id, now).1 += 1;
     }
 }
@@ -204,9 +221,9 @@ pub(crate) struct PreviewReadV1 {
 
 /// The `decision-previews` Timeline: whether the store records it and its
 /// Events.
-struct PreviewScanV1 {
+pub(super) struct PreviewScanV1 {
     recorded: bool,
-    events: Vec<Event>,
+    pub(super) events: Vec<Event>,
 }
 
 /// One boxed Decision Preview operation on the erasure host.
@@ -333,18 +350,52 @@ pub(crate) fn read_preview(
     actor: EntityId,
 ) -> PreviewResult<PreviewReadV1> {
     let scan = scan(host)?;
-    let claim = scan
-        .events
-        .iter()
-        .find(|event| is_claim(event) && event.id == preview_id)
-        .ok_or(DecisionPreviewErrorV1::NotFound)?;
-    let claimed = claimed_at(&scan.events, claim)?;
-    if claimed.claim.principal_id != principal_id || claimed.claim.actor_entity_id != actor {
-        return Err(DecisionPreviewErrorV1::NotFound);
-    }
+    let claimed = owned_claim(&scan.events, preview_id, principal_id, actor)?;
     Ok(PreviewReadV1 {
         consent_ref: claimed.claim.consent_ref,
         view: preview_view(host, claimed),
+    })
+}
+
+/// The claim `preview_id` among `events` when `principal_id` acting as
+/// `actor` owns it; a simulated action finds its preview with it (ADR-141
+/// P13 step 8).
+///
+/// # Errors
+/// [`DecisionPreviewErrorV1::NotFound`] for no such claim or a claim of
+/// another Principal or actor, and the internal-failure arm for a corrupt
+/// payload.
+pub(super) fn owned_claim(
+    events: &[Event],
+    preview_id: EventId,
+    principal_id: [u8; 16],
+    actor: EntityId,
+) -> PreviewResult<ClaimedPreviewV1> {
+    let claim = events
+        .iter()
+        .find(|event| is_claim(event) && event.id == preview_id)
+        .ok_or(DecisionPreviewErrorV1::NotFound)?;
+    claimed_at(events, claim).and_then(|claimed| {
+        if claimed.claim.principal_id == principal_id && claimed.claim.actor_entity_id == actor {
+            Ok(claimed)
+        } else {
+            Err(DecisionPreviewErrorV1::NotFound)
+        }
+    })
+}
+
+/// Whether the claimed preview is `committed` (ADR-141 D5): its result is
+/// `computed` and every bound input is still readable.
+///
+/// # Errors
+/// The internal-failure arm and the store failures of the input reads.
+pub(super) fn preview_is_committed(
+    host: &mut ErasureExecutionHostV1,
+    claimed: &ClaimedPreviewV1,
+) -> PreviewResult<bool> {
+    claimed.result.as_ref().map_or(Ok(false), |result| {
+        result_state(host, &claimed.claim, result)
+            .map(|state| matches!(state, DecisionPreviewStateV1::Committed { .. }))
     })
 }
 
@@ -361,7 +412,7 @@ const fn read_bounds() -> EventReadBounds {
 
 /// Read the `decision-previews` Timeline by its identity; a store that does
 /// not record it holds no preview.
-fn scan(host: &mut ErasureExecutionHostV1) -> PreviewResult<PreviewScanV1> {
+pub(super) fn scan(host: &mut ErasureExecutionHostV1) -> PreviewResult<PreviewScanV1> {
     let timeline = decision_previews_timeline();
     let recorded = host
         .command_sender()
@@ -375,7 +426,7 @@ fn scan(host: &mut ErasureExecutionHostV1) -> PreviewResult<PreviewScanV1> {
     Ok(PreviewScanV1 { recorded, events })
 }
 
-fn is_claim(event: &Event) -> bool {
+pub(super) fn is_claim(event: &Event) -> bool {
     event.event_type.as_str() == PREVIEW_REQUEST_EVENT_TYPE_V1
 }
 
@@ -752,18 +803,7 @@ fn open_previews_timeline(host: &mut ErasureExecutionHostV1) -> PreviewResult<()
             )
         })
         .map(drop)
-        .map_err(topology_error)
-}
-
-/// The refusal of the topology change that opens the Timeline: under an
-/// active erasure request without the composed authority it is the
-/// non-retryable P30 answer, any other host error a store failure.
-fn topology_error(error: ErasureHostErrorV1) -> DecisionPreviewErrorV1 {
-    if matches!(error, ErasureHostErrorV1::AuthorizationDenied) {
-        DecisionPreviewErrorV1::TopologyUnavailable
-    } else {
-        error.into()
-    }
+        .map_err(DecisionPreviewErrorV1::from)
 }
 
 /// Append one Event to the `decision-previews` Timeline under its ceiling.
@@ -820,12 +860,14 @@ fn preview_view(
         Some(result) => result_state(host, &claimed.claim, result)?,
     };
     let provenance_digest = provenance_digest(&claimed, &mode_profile);
-    Ok(DecisionPreviewV1 {
+    let actions = preview_actions(host, claimed.preview_id, claimed.claim.actor_entity_id);
+    actions.map(|actions| DecisionPreviewV1 {
         preview_id: claimed.preview_id,
         claim: claimed.claim,
         mode_profile,
         provenance_digest,
         state,
+        actions,
     })
 }
 
