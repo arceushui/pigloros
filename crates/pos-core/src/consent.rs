@@ -1,7 +1,7 @@
-//! Consent, revocation, and key-lifecycle CBOR codecs (ADR-039).
+//! Consent, revocation, and key-lifecycle CBOR codecs.
 //!
 //! Owns event types `"consent.granted.v1"` and `"consent.revoked.v1"`.
-//! These event types are **Gateway-only** per ADR-024 section 2 - no Plugin may
+//! These event types are **Gateway-only**; no Plugin may
 //! propose or observe consent events directly.
 
 use std::{
@@ -21,10 +21,10 @@ use crate::{
     ids::{EntityId, TimelineId},
 };
 
-/// Versioned event type for consent grants (ADR-039).
+/// Versioned event type for consent grants.
 pub const EVENT_TYPE_CONSENT_GRANTED_V1: &str = "consent.granted.v1";
 
-/// Versioned event type for consent revocations (ADR-039).
+/// Versioned event type for consent revocations.
 pub const EVENT_TYPE_CONSENT_REVOKED_V1: &str = "consent.revoked.v1";
 
 /// Host-owned lifecycle marker used when a non-Gateway host closes consent.
@@ -105,7 +105,7 @@ pub enum ConsentError {
     GeoResolutionNotPermitted,
     #[error("consent grant does not permit the requested retention period")]
     RetentionNotPermitted,
-    /// `consent.*` event types are Gateway-only per ADR-024 section 2.
+    /// `consent.*` event types are Gateway-only.
     #[error("consent.* event types are Gateway-only and cannot be accessed by plugins")]
     ConsentEventsForbidden,
 }
@@ -128,7 +128,7 @@ pub fn required_modality_for_event(event_type: &Kind) -> u8 {
 
 /// Returns whether an Event type needs a subject's consent before a caller
 /// may write or observe it: a type with a consent modality, a Timeline Fork
-/// request or a retention record (ADR-039).
+/// request or a retention record.
 ///
 /// This is the one shared predicate for consent-sensitive Event types. The
 /// Gateway-only `consent.*` types are reserved separately by
@@ -145,8 +145,7 @@ pub fn is_consent_sensitive_event_type(event_type: &Kind) -> bool {
 /// A subject-controlled type is consent-sensitive
 /// ([`is_consent_sensitive_event_type`]) or a Gateway-owned `consent.*` type
 /// ([`is_consent_event_type`]). The Gateway's Event-read filter and the
-/// runtime's Driver visibility share this one predicate (ADR-021 Revision 4
-/// Decision 2).
+/// runtime's Driver visibility share this one predicate.
 #[must_use]
 pub fn is_subject_controlled_event_type(event_type: &Kind) -> bool {
     is_consent_sensitive_event_type(event_type) || is_consent_event_type(event_type)
@@ -287,7 +286,7 @@ fn decode_tstr_max(val: &Value, max: usize) -> Result<String, ConsentCodecError>
     }
 }
 
-/// A consent grant event (ADR-039, `consent.granted.v1`).
+/// A `consent.granted.v1` event.
 ///
 /// Array (12 elements):
 /// `[magic_bstr4="CGV1", version_u8=1, subject_id_bstr16, grantee_id_bstr16,
@@ -305,7 +304,7 @@ pub struct ConsentGrantedV1 {
     pub purpose: String,
     /// Bitmask of the documented modality constants.
     pub modalities: u8,
-    /// 0 = no floor, 1 = 0.1-degree (ADR-026 floor).
+    /// 0 = no floor, 1 = 0.1-degree.
     pub min_geo_resolution: u8,
     pub fork_permitted: bool,
     pub export_permitted: bool,
@@ -443,7 +442,7 @@ fn decode_grant_retention(items: &[Value]) -> Result<GrantRetention, ConsentCode
     })
 }
 
-/// A consent revocation event (ADR-039, `consent.revoked.v1`).
+/// A `consent.revoked.v1` event.
 ///
 /// Array (6 elements):
 /// `[magic_bstr4="CRV1", version_u8=1, subject_id_bstr16, grantee_id_bstr16,
@@ -530,7 +529,7 @@ impl ConsentRevokedV1 {
 /// Callers must present this token before emitting event drafts or reading
 /// sensitive Projection fields for a human-subject entity. Per-step check:
 /// `token.fence_seq > current_timeline_head` and the durable grant policy is
-/// rechecked at the operation's current time (ADR-039 section 3).
+/// rechecked at the operation's current time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentCapabilityToken {
     authority_id: u64,
@@ -706,15 +705,14 @@ pub struct ConsentRevocationReservation {
     completed: bool,
 }
 
-/// Opaque capability of the owner process to append `consent.granted.v2`
-/// (ADR-137 L8).
+/// Opaque capability of the owner process to append `consent.granted.v2`.
 ///
 /// It is minted once at the owner composition root from fresh randomness and
 /// is not derived from a [`ConsentAuthority`] or the Gateway consent lease.
 /// The root binds it with
 /// [`EventStore::bind_owner_consent_v2_permit`](crate::EventStore::bind_owner_consent_v2_permit)
-/// before any consumer gets a handle. Only the test-support
-/// `mint_owner_consent_v2_permit` mints it until activation (ADR-137 G2).
+/// before any consumer gets a handle. Until activation, only the test-support
+/// `mint_owner_consent_v2_permit` can mint it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct OwnerConsentV2PermitV1 {
     nonce: [u8; 32],
@@ -1268,7 +1266,7 @@ impl ConsentAuthority {
     }
 }
 
-/// Plugin seam for consent enforcement (ADR-039).
+/// Plugin seam for consent enforcement.
 ///
 /// Equivalent to `GeoLocationAdmissionStore` - prevents plugins from
 /// accessing sensitive event types without a valid, non-revoked consent grant.
@@ -1279,7 +1277,7 @@ pub trait ConsentGate: Send + Sync {
     /// corresponding modality bit in the grant.
     ///
     /// Returns [`ConsentError::ConsentEventsForbidden`] for `consent.*` event
-    /// types (Gateway-only per ADR-024 section 2).
+    /// types, which are Gateway-only.
     ///
     /// Returns [`ConsentError::Revoked`] if `token.fence_seq <= timeline_head`.
     /// Returns [`ConsentError::ModalityNotGranted`] when a known event family
@@ -1438,8 +1436,8 @@ pub trait ConsentGate: Send + Sync {
 ///
 /// Key destruction is an expected consequence of consent revocation. Replay
 /// therefore returns [`FieldStateV1::RedactedDestroyed`] instead of failing or
-/// manufacturing a value. The sentinel composes with ADR-060 claim
-/// degradation rules: it can only remove evidence, never strengthen it.
+/// manufacturing a value. The sentinel can only remove evidence, never
+/// strengthen it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldStateV1 {
     /// The protected field remains available as canonical bytes.
@@ -1650,7 +1648,7 @@ impl ConsentGate for ConsentAuthority {
 }
 
 /// Listener implemented by `ProjectionRegistry` to invalidate caches on
-/// revocation (ADR-039 section 5).
+/// revocation.
 ///
 /// On folding a `consent.revoked.v1` event the registry must immediately
 /// flush all projection cache entries scoped to `subject_id`.

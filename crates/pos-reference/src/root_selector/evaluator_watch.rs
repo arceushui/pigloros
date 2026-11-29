@@ -1,4 +1,3 @@
-//!
 //! The evaluator socket is idle during an execute: the request was read in
 //! full, and the evaluator waits for the reply. A peer that closed its end
 //! entirely raises `POLLHUP` on this end; a peer that only shut down its write
@@ -87,10 +86,10 @@ impl InFlightAttempt {
     }
 }
 
-const fn is_gone(revents: PollFlags) -> bool {
-    revents.contains(PollFlags::HUP)
-        || revents.contains(PollFlags::ERR)
-        || revents.contains(PollFlags::NVAL)
+fn is_gone(revents: PollFlags) -> bool {
+    [PollFlags::HUP, PollFlags::ERR, PollFlags::NVAL]
+        .iter()
+        .any(|flag| revents.contains(*flag))
 }
 
 /// Whether `evaluator` closed its end entirely before `wake` became ready or

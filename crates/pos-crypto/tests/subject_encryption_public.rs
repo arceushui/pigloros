@@ -237,7 +237,6 @@ fn transplanted(
     SubjectKeyWrapV1::from_bytes(&bytes)
 }
 
-/// The 13 golden SKW1 items, built from the ADR inputs alone.
 fn wrap_items() -> Vec<Vec<u8>> {
     vec![
         bstr(b"SKW1"),
@@ -332,7 +331,6 @@ fn released(
         .map(|plaintext| plaintext.len())
 }
 
-/// The 16 golden consent SDC1 items, built from the ADR inputs alone.
 fn consent_items() -> Vec<Vec<u8>> {
     vec![
         bstr(b"SDC1"),

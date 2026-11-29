@@ -91,8 +91,8 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   hold is `403 consent-invalid` and a revoked one `403 revoked`, checked under the operation's
   permit, so a revocation takes effect from the next room operation. The check precedes the
   Idempotency-Key lookup, so even an exact retry after the consent was revoked is `403 revoked`:
-  a revoked consent stops all protected work on the room, replays included. Under decision 2a the
-  consent need not match the room's purpose or data categories. A room's Timeline is an ordinary
+  a revoked consent stops all protected work on the room, replays included. The consent need not
+  match the room's purpose or data categories. A room's Timeline is an ordinary
   root Timeline: it shares the root-Timeline
   ceiling and its `room.revision.v1` and `room.request.v1` Events are readable through
   `GET /v1/timelines/{timeline_id}/events` with the `timeline.events.read` grant.

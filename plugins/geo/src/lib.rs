@@ -5,7 +5,7 @@
 //! `pos-plugin-geo` — degree-grid spatial cloaking utilities.
 //!
 //! Provides spatial cloaking: exact lat/lng → discretized grid cell. Geographic
-//! evidence is core-owned under ADR-034: this crate neither admits nor owns
+//! evidence is core-owned: this crate neither admits nor owns
 //! `geo.location` or `geo.cell` at runtime. Its legacy [`GeoPlugin`] descriptor
 //! is retained only for compatibility with stored V1 payload tooling;
 //! `PluginRegistry` rejects its reserved capability.
@@ -107,7 +107,7 @@ pub struct CloakedPoint {
     resolution: f64,
 }
 
-/// A cloaked cell known to use the ADR-026 V1 0.1-degree grid.
+/// A cloaked cell on the V1 0.1-degree grid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct V1CloakedPoint(CloakedPoint);
 
@@ -162,7 +162,7 @@ impl SourceTimeBucket {
 pub struct CompactLocationSchemaVersion(u8);
 
 impl CompactLocationSchemaVersion {
-    /// The schema used by the ADR-026 V1 compact location payload.
+    /// The schema used by the V1 compact location payload.
     pub const V1: Self = Self(1);
 
     /// Return the encoded schema version.
@@ -178,7 +178,7 @@ impl CompactLocationSchemaVersion {
 pub struct CompactLocationPolicyVersion(u8);
 
 impl CompactLocationPolicyVersion {
-    /// The ADR-026 V1 policy: 0.1-degree cells and 15-minute source-time buckets.
+    /// The V1 policy: 0.1-degree cells and 15-minute source-time buckets.
     pub const V1: Self = Self(1);
 
     /// Return the encoded policy version.
@@ -190,7 +190,7 @@ impl CompactLocationPolicyVersion {
 
 /// Bounded flags that qualify how to interpret a compact observation.
 ///
-/// ADR-026 V1 permits only [`Self::NONE`], encoded as zero, meaning that no
+/// V1 permits only [`Self::NONE`], encoded as zero, meaning that no
 /// additional condition qualifies the minimized observation. Nonzero values
 /// and telemetry-derived flags are not part of V1; later versions must add a
 /// specifically documented flag before they can be constructed.
@@ -235,7 +235,7 @@ impl CompactLocationMetadata {
         }
     }
 
-    /// Create ADR-026 V1 metadata for one 15-minute source-time bucket.
+    /// Create V1 metadata for one 15-minute source-time bucket.
     #[must_use]
     pub const fn v1(source_time_bucket: SourceTimeBucket) -> Self {
         Self::new(
@@ -327,7 +327,7 @@ impl CloakedPoint {
     }
 }
 
-/// The fixed ADR-026 V1 0.1-degree spatial cloaker.
+/// The fixed V1 0.1-degree spatial cloaker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct V1SpatialCloaker;
 

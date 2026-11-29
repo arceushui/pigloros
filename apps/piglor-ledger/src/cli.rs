@@ -1,6 +1,5 @@
 //! CLI parsing, source translation, and subcommand dispatch for
-//! `piglor-ledger keygen|destroy-key|predict|resolve|export|build|verify`
-//! (ADR-017 Decision 4).
+//! `piglor-ledger keygen|destroy-key|predict|resolve|export|build|verify`.
 //!
 //! All dispatch is testable through [`run`] using `&[String]` args — the
 //! binary in `src/main.rs` is just `run(&env::args().collect())`.
@@ -161,7 +160,7 @@ fn recover_pending_ledger_key(
 }
 
 /// Open the source as a `Box<dyn LedgerStore>`. Store tier requires
-/// `--key` pointing at a hex-encoded Ed25519 secret key (ADR-017 Decision 5b).
+/// `--key` pointing at a hex-encoded Ed25519 secret key.
 ///
 /// # Errors
 /// Returns [`CliError::BadSource`] for tier mismatches, plus adapter open

@@ -101,9 +101,10 @@ pub struct ManagedLocalForkAdmissionV1<'a> {
     pub local_erasure_trust_state: Option<&'a Path>,
 }
 
-/// The decoded managed credentials of `deployment`, read with the Local
-/// erasure credentials alongside under `--require-local-erasure`, and its
-/// erasure composition: the Local one then, else the closed one.
+/// Read the managed Fork-admission credentials and select the erasure
+/// composition. Load Local erasure credentials and select the Local authority
+/// when `--require-local-erasure` is configured; otherwise select the closed
+/// authority.
 fn managed_credentials_and_erasure(
     deployment: &ManagedLocalForkAdmissionV1<'_>,
 ) -> Result<(LocalForkAdmissionCredentialsV1, LocalErasureServeV1), ServeError> {
@@ -300,7 +301,7 @@ fn provision_with_credentials(
 /// and the FCP1 classifier profile) with
 /// [`load_local_fork_admission_credentials`] before the database opens, then
 /// recovers the host with its erasure composition and binds it to its
-/// execution mode with [`crate::mode_profile::bind_gateway_mode_v1`); this
+/// execution mode with [`crate::mode_profile::bind_gateway_mode_v1`]; this
 /// function runs the read-only FCP1 preflight and then the FAO1
 /// open proof on the host's own adapter, reconciles the journal there, moves
 /// the host and the Fork-admission slot, which alone holds the session's
@@ -2200,8 +2201,6 @@ pub mod tests {
         .await
     }
 
-    /// Step 1 and step 3: missing credentials fail before the database is
-    /// opened, and an uninitialized or unequal FAH1 fails before any bind.
     #[tokio::test]
     async fn serve_rejects_missing_credentials_and_uninitialized_or_mismatched_authority(
     ) -> TestResult {
@@ -2335,8 +2334,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// Step 6: a TCP or Unix bind failure stops the executor and leaves no
-    /// socket.
     #[tokio::test]
     async fn bind_failures_stop_what_was_started() -> TestResult {
         let (world, _) = provisioned_world(&[])?;

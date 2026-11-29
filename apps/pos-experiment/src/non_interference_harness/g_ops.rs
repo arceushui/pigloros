@@ -45,7 +45,7 @@
 //! The authoritative and public facets are the same closed records, built
 //! only from the subject run, the host's closed categories and counts, and
 //! the row's declared bounds; they are byte-exact. Each operational facet is
-//! the raw typed capture of the row's #181 profile: the run's own
+//! the raw typed capture of the row's profile: the run's own
 //! wall-clock durations, paths, metering, global counters, log messages,
 //! coordinates and file names are kept only as its `excluded_sensitive`
 //! bytes, which the normalizer removes. Any other normalization is refused.
@@ -239,7 +239,7 @@ pub fn g_ops_permitted_input_v1(fixture_id: &str, variant: NonInterferenceVarian
 /// differ only in their unauthorized value.
 ///
 /// # Errors
-/// Returns the #181 admission error of an invalid coordinate.
+/// Returns an admission error when the coordinate is invalid.
 pub fn g_ops_fixture_v1(
     fixture_id: &str,
     variant: NonInterferenceVariantV1,

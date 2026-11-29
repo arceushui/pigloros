@@ -368,9 +368,9 @@ pub struct RunResult {
     pub timeline_id: pos_core::ids::TimelineId,
     /// Session tick boundaries this run completed.
     ///
-    /// A presentation-only counter of the session's own loop: it is not the
-    /// factual Tick of ADR-064 Revision 3. A factual Tick is recorded only by
-    /// an admitted nonempty pass, so the two counts need not agree. Nothing
+    /// A presentation-only counter of the session's own loop. It need not
+    /// match factual Ticks, which are recorded only by admitted nonempty
+    /// passes. Nothing
     /// derives a dependency coordinate, a Fork cut, or a counterfactual plan
     /// Tick from this counter.
     pub ticks: u64,
@@ -754,8 +754,8 @@ struct CapturedRange {
     timeline: Timeline,
 }
 
-/// The ordinary-Fork registry factory. It receives the parent's effective composition at the
-/// Fork cut and must register exactly that composition (ADR-119 section 4.6).
+/// The ordinary-Fork registry factory receives the parent's effective
+/// composition at the Fork cut and must register exactly that composition.
 type ForkRegistryFactory =
     Arc<dyn Fn(&pos_runtime::PluginComposition) -> ForkRegistryResult + Send + Sync>;
 /// What one call of the ordinary-Fork registry factory returns.
@@ -800,9 +800,8 @@ pub enum ExperimentError {
     },
 }
 
-/// Compose a fresh Driver registry for the experiment host, which has no
-/// Participants: every Driver is explicitly non-participant (ADR-021
-/// Revision 3), and a participant-bound Driver is rejected here.
+/// Compose a fresh Driver registry for the experiment host with only
+/// non-participant Drivers; reject any participant-bound Driver.
 fn compose_non_participant(
     mut registry: PluginRegistry,
 ) -> Result<PluginRegistry, pos_runtime::RuntimeError> {
@@ -1410,9 +1409,8 @@ impl Experiment {
         Self::with_registry(config, PluginRegistry::new(), PluginExecutionModeV1::Local)
     }
 
-    /// A host in the Air-Gapped Execution Mode: its registry refuses the
-    /// operations the ADR-024 Air-Gapped composition mode excludes (local
-    /// manifest admission and local Adapters), and the host records every
+    /// An Air-Gapped host: its registry refuses local manifest admission and
+    /// local Adapters, and the host records every
     /// refusal ([`Self::refused_mode_gated_operation`]). It claims no network
     /// or process isolation.
     #[must_use]
@@ -1458,10 +1456,9 @@ impl Experiment {
     ///
     /// The factory receives the parent session's effective composition at the
     /// Fork cut and must register exactly that composition, with the same
-    /// Plugin identities. Before any ADR-119 entry swap this is the composition
-    /// at start; after a swap it names the current tenure's implementation and
-    /// its run-local `PluginId` (ADR-119 section 4.6, the ADR-033 section 2 and
-    /// ADR-035 amendments). Fork creation hydrates fresh projections from
+    /// Plugin identities. Before an entry swap, this is the composition at
+    /// start; after a swap, it identifies the current implementation and its
+    /// run-local `PluginId`. Fork creation hydrates fresh projections from
     /// inherited Timeline history and stages durable Driver state from
     /// host-filtered, sequence-bounded recovery evidence before the child can
     /// step.
@@ -1657,7 +1654,7 @@ impl Experiment {
     ///
     /// This is the production composition seam for decorators such as bounded,
     /// fault-reporting, or observability adapters. The adapter must expose the
-    /// ADR-021 scheduled-admission ports of the same store, because every
+    /// scheduled-admission ports of the same store, because every
     /// nonempty scheduled pass commits only through its admitted-batch port.
     /// Because the supplied adapter cannot be reconstructed from
     /// [`ExperimentConfig::store_config`], results from this session do not
@@ -2150,7 +2147,7 @@ impl ExperimentSession {
 
     /// Submit one external action through the owning Plugin's authority seam.
     ///
-    /// The local session host admits the action on the ADR-021
+    /// The local session host admits the action through the
     /// `HumanProposedAction` path: the owning `ActionApprover` result stays
     /// tentative until the store compares the complete admission basis and
     /// commits it at the current completed Tick Boundary. Callers cannot
@@ -2305,7 +2302,7 @@ impl ExperimentSession {
     /// replaces it, and an attempt that commits nothing leaves it unchanged.
     /// The evidence is tagged
     /// [`ScheduledObservationProfileV1::NonParticipant`](pos_core::ScheduledObservationProfileV1::NonParticipant):
-    /// an experiment session never claims ADR-059 participant authority.
+    /// an experiment session never claims Participant authority.
     #[must_use]
     pub const fn last_pipeline_evidence(&self) -> Option<&pos_core::PipelineCommitEvidenceV1> {
         self.pipeline_evidence.as_ref()
@@ -2326,7 +2323,7 @@ impl ExperimentSession {
     }
 
     /// Evaluate the most recent committed attempt with one registered
-    /// evaluator under the host-owned ADR-060 claim evaluation.
+    /// evaluator under the host-owned claim evaluation.
     ///
     /// Event-only evaluation reads only the public Events of the committed
     /// range and may run as soon as it committed, even after a failed fold.
@@ -2846,7 +2843,7 @@ impl ExperimentSession {
         })
     }
 
-    /// Fork the active Timeline at its most recently completed tick boundary.
+    /// Fork the active Timeline at its most recently completed Tick boundary.
     ///
     /// The child shares the live store, owns a fresh runtime registry, hydrates
     /// projections from inherited Timeline history, restores only durable
@@ -2855,15 +2852,14 @@ impl ExperimentSession {
     ///
     /// This is an ordinary Fork: its cut is the parent's head. The fresh
     /// registry comes from the factory, which receives the session's effective
-    /// composition at the cut, the current tenure of every ADR-119 entry
-    /// included, and must register exactly that composition (ADR-119 section
-    /// 4.6).
+    /// composition at the cut and must register exactly that composition,
+    /// including each entry's current implementation.
     ///
     /// The live registry's composition is the session's effective composition
     /// and its sole source of truth: no copy is kept, and every entry swap
-    /// changes it in place. A live registry that diverges from the effective
-    /// composition derived from the Events is the ADR-119 section 4.7 host
-    /// fault, raised by the composition boundary, not here.
+    /// changes it in place. The composition boundary reports a host fault if
+    /// the live registry differs from the effective composition derived from
+    /// Events.
     ///
     /// A session bound with [`Self::with_protected_token`] must still hold a
     /// live token whose `fork_permitted` flag is set at this exact Timeline
@@ -2906,8 +2902,8 @@ impl ExperimentSession {
             .fork_registry_factory
             .as_ref()
             .ok_or(ExperimentError::MissingForkRegistryFactory)?;
-        // The live registry runs the effective composition (ADR-119 section 4.7): it is the
-        // composition at start until an entry swap, and the current tenure's after one.
+        // The live registry tracks the effective composition: it is the
+        // composition at start until an entry swap, then the current one.
         let composition = self.registry.composition();
         let mut registry = factory(&composition)
             .map_err(ExperimentError::from)
@@ -6530,8 +6526,8 @@ pub mod tests {
         plugins.map(|plugin| plugin.id).collect()
     }
 
-    /// A started session of `primary` that forks with `factory`, whose entry was then swapped
-    /// to `candidate` through the ADR-119 registry seams.
+    /// A started `primary` session that uses `factory` to fork after its entry
+    /// has been swapped to `candidate`.
     fn swapped_session<F>(
         primary: CompositionPluginSpec,
         candidate: CompositionPluginSpec,
@@ -6558,9 +6554,9 @@ pub mod tests {
         session
     }
 
-    /// ADR-119 case 10 for an ordinary Fork: after an entry swap the factory receives the
-    /// session's effective composition, so the child composes the candidate under its
-    /// run-local `PluginId`; a factory that rebuilds the composition at start is refused.
+    /// After an entry swap, an ordinary Fork gives the factory the session's
+    /// effective composition, so the child uses the candidate's run-local
+    /// `PluginId`. A factory that rebuilds the starting composition is refused.
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn ordinary_fork_after_an_entry_swap_reuses_the_candidate_identity() {

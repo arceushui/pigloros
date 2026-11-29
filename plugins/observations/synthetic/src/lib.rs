@@ -76,8 +76,6 @@ impl Plugin for SyntheticObsPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `SyntheticReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for SyntheticObsPlugin {
     type Configuration = ();
     type Plugin = Self;

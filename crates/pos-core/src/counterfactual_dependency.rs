@@ -1,4 +1,4 @@
-//! ADR-064 counterfactual dependency record contract and read port.
+//! Counterfactual dependency record contract and read port.
 //!
 //! The counterfactual coordinator derives the closed dependency graph from the
 //! committed edges of a parent Timeline prefix and from the provisional edges
@@ -438,9 +438,8 @@ fn valid_owner(owner_id: &str) -> bool {
 /// schema_id, artifact_digest]`.
 ///
 /// The derived order compares the fields in that order, with the owner as
-/// UTF-8 bytes. It is the ADR-064 node order of `pos-time`, which orders
-/// nodes by [`Self::position_key`] and so never needs the schema or digest to
-/// break a tie.
+/// UTF-8 bytes. This matches `pos-time`, which orders nodes by
+/// [`Self::position_key`] and never uses the schema or digest to break a tie.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DependencyNodeCoordinateV1 {
     tick: u64,

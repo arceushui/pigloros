@@ -8,9 +8,8 @@
 //!   Timeline export ([`export_timeline_own`]) and the EAI1 attempt the
 //!   evaluator streams to a public subject adapter.
 //!
-//! `NI-ARCHIVE-009` (slice N1b, #1284) uses the same subject, seam and
-//! denied sibling; its RVA1 run-evidence archive capture (ADR-127) is in
-//! [`super::g_archive`].
+//! The archive capture uses the same subject, seam and denied sibling. Its
+//! RVA1 run-evidence archive is in [`super::g_archive`].
 //!
 //! # Subject
 //!
@@ -50,10 +49,10 @@
 //! `wall_time`, `origin`, signatures and signature identities are declared
 //! operational and are not captured; a test pins that the subject emits no
 //! signature. A `causation_id` outside the captured stream refuses the
-//! capture. The payload hash, the schema version and the Timeline name and
-//! head are captured byte-exact, the Timeline mode as its ADR-127 code and the
-//! owner as ordinal 0 or null. The Event record is the ADR-127 section 2
-//! record. The seam import re-appends each Event's
+//! capture. The payload hash, schema version, Timeline name and head are
+//! captured byte-exact. The mode is represented by a numeric code and the
+//! owner by ordinal 0 or null. The export record contains the mode, name,
+//! owner, head and Event stream. The seam import re-appends each Event's
 //! entity, type, payload and correlation; its schema version, causation and
 //! payload hash are read back from the seam. Every other byte stays exact.
 //! Response lengths are exact, since a ULID's text always has the same width.
@@ -113,8 +112,7 @@ use crate::{Experiment, ExperimentConfig, StopCondition};
 pub const G_PUB_PUBLIC_FIXTURE_ID_V1: &str = "NI-PUBLIC-006";
 /// The evaluator-input row.
 pub const G_PUB_EVAL_FIXTURE_ID_V1: &str = "NI-EVAL-007";
-/// The run-evidence archive row (slice N1b, #1284; ADR-127), captured by
-/// [`super::g_archive`].
+/// The run-evidence archive fixture, captured by [`super::g_archive`].
 pub const G_PUB_ARCHIVE_FIXTURE_ID_V1: &str = "NI-ARCHIVE-009";
 /// The G-PUB rows in matrix order.
 pub const G_PUB_FIXTURE_IDS_V1: [&str; 3] = [
@@ -166,7 +164,7 @@ pub fn g_pub_permitted_input_v1(fixture_id: &str, variant: NonInterferenceVarian
 /// members differ only in their unauthorized value.
 ///
 /// # Errors
-/// Returns the #181 admission error of an invalid coordinate.
+/// Returns an admission error when the coordinate is invalid.
 pub fn g_pub_fixture_v1(
     fixture_id: &str,
     variant: NonInterferenceVariantV1,
@@ -435,8 +433,8 @@ fn live_events(experiment: Experiment) -> Result<Vec<Event>, NonInterferenceNonE
 }
 
 /// The position-relative export: its Event stream and the export record
-/// `[mode code, name or null, owner ordinal or null, head, stream]`, the
-/// ADR-127 `timeline.cbor` record followed by the stream.
+/// `[mode code, name or null, owner ordinal or null, head, stream]`, followed
+/// by the Event stream.
 fn export_record(export: &TimelineExport) -> Option<(Value, Value)> {
     let meta = &export.timeline.meta;
     event_stream(&export.events, meta.owner).map(|stream| {
@@ -451,7 +449,7 @@ fn export_record(export: &TimelineExport) -> Option<(Value, Value)> {
     })
 }
 
-/// The closed ADR-127 Timeline mode code.
+/// The numeric code for a Timeline mode in the export record.
 const fn timeline_mode_code(mode: TimelineMode) -> u64 {
     match mode {
         TimelineMode::Historical => 0,

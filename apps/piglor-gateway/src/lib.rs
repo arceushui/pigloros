@@ -135,8 +135,7 @@ fn gateway_binding_error(
     }
 }
 
-/// Bind `plugin` to the installed EPF1 its test's bound Local mode selects
-/// (ADR-134 §7, field 9).
+/// Bind `plugin` to the installed EPF1 selected by its test's bound Local mode.
 #[cfg(test)]
 fn gateway_output_binding<P: Plugin>(
     plugin: &P,
@@ -1426,8 +1425,8 @@ fn fixture_action_registry_builder(
 ///
 /// The action registry is the fixture registration of the reviewed Gateway
 /// entry, and `authorization` is whatever the test pins: this composition is
-/// never a source of production authority (ADR-108). Production composes its
-/// authorizer only through [`Gateway::require_authorization`] (#1361).
+/// never a source of production authority. Production composes its authorizer
+/// only through [`Gateway::require_authorization`].
 ///
 /// # Errors
 /// Returns an error when the store, fixture registry, or Gateway cannot be built.
@@ -1764,16 +1763,16 @@ pub enum GatewayError {
     #[error("OwnTracks owner-key file is unavailable")]
     OwnTracksOwnerKeyUnavailable,
     /// Rejections that carry no registry origin: the Gateway's own route and
-    /// payload checks, and the not-admitted and contract families (ADR-057).
+    /// payload checks, and the not-admitted and contract families.
     #[error(transparent)]
     ActionRejected(#[from] ActionRejected),
     /// The action registry, the owning approver or the approved-output check
-    /// refused a proposed action (ADR-141 §2).
+    /// refused a proposed action.
     #[error("{reason}")]
     ActionRejectedBy {
         /// Who refused the action.
         origin: ActionRejectionOriginV1,
-        /// The closed ADR-057 rejection.
+        /// The action rejection.
         reason: ActionRejected,
     },
     /// Human action submission requires an authenticated action principal.
@@ -2388,11 +2387,10 @@ impl Gateway {
 
     /// Construct an unprotected Gateway for an in-process test harness.
     ///
-    /// Every operation is served without a Principal decision. It exists for
-    /// the gateway-client-conformance `open` composition and the
-    /// non-interference harnesses only; no binary path composes it (a
-    /// structure test checks this), and production composes
-    /// [`local_principal::local_gateway`].
+    /// Every operation is served without a Principal decision. The
+    /// gateway-client-conformance adapter and non-interference harnesses use
+    /// it for their open composition. The Gateway's production binaries
+    /// compose [`local_principal::local_gateway`] instead.
     ///
     /// # Errors
     /// Returns a store error if the recovered host cannot be bound.
@@ -2410,7 +2408,7 @@ impl Gateway {
     ///
     /// Every protected operation requires `authorization`; without it (an
     /// unprovisioned host) each answers `401`. Actions also need an
-    /// installed World action catalogue (#461).
+    /// installed World action catalogue.
     ///
     /// # Errors
     /// Returns a store error if the recovered host cannot be bound.
@@ -2453,12 +2451,11 @@ impl Gateway {
     ///
     /// The host remains the exclusive owner of the [`pos_core::store::EventStore`]; the action
     /// registry receives only the same read-only containment gate used by the
-    /// host command stream. Provider authentication and ADR-059 authorization
-    /// therefore cannot enable a proposed action outside ADR-060 containment.
+    /// host command stream. Provider authentication and Gateway authorization
+    /// therefore cannot enable a proposed action outside host containment.
     ///
-    /// The bound execution mode `mode` selects the registration profile
-    /// (ADR-134 §7) and enters the execution-profile security revision of
-    /// every admission (§6).
+    /// The bound execution mode `mode` selects the registration profile and
+    /// enters every admission's execution-profile security revision.
     ///
     /// # Errors
     /// Returns [`CoreError::ModeBindingStale`] when the host's store is not
@@ -2536,8 +2533,8 @@ impl Gateway {
     }
 
     /// Construct the local Fork-admission Gateway: its executor owns the one
-    /// recovered erasure host of the store together with the private
-    /// ADR-109 revision 9 Fork-admission slot.
+    /// recovered erasure host of the store together with its private
+    /// Fork-admission slot.
     ///
     /// The returned submitter is the only handle that can submit the
     /// Fork-admission commands; the Gateway and its HTTP routes never hold
@@ -2841,7 +2838,7 @@ impl Gateway {
     ///
     /// The host reads the authoritative logical head while holding the same
     /// per-Timeline lock used by grant and revocation writes. The token is
-    /// checked against that head and the grant's ADR-026 geographic floor
+    /// checked against that head and the grant's geographic resolution floor
     /// before the dedicated geographic store capability is invoked.
     ///
     /// # Errors
@@ -2991,7 +2988,7 @@ impl Gateway {
 
     /// Create a root Timeline, owned by `owner` when one is given.
     ///
-    /// The owner is recorded at creation (ADR-136 §1). It is only ever the
+    /// The owner is recorded at creation. It is only ever the
     /// actor a decision admitted ([`operation::AdmittedActorV1`]): a
     /// protected composition passes it, and an unprotected one creates an
     /// unowned root. Forks, imported child
@@ -3026,7 +3023,7 @@ impl Gateway {
         self.store.host_timelines()
     }
 
-    /// `timeline`, unless it is a host Timeline (#309, ADR-136 §4a): only
+    /// `timeline`, unless it is a host Timeline: only
     /// the host's own seams read or append one, so a client append, read or
     /// action naming it is `404 not-found-or-unavailable`, exactly as for a
     /// Timeline the store does not hold.
@@ -3103,7 +3100,7 @@ impl Gateway {
     }
 
     /// Append one Gateway-owned consent revocation at its durable fence,
-    /// recording `key` as the revocation Event's correlation identity (#309).
+    /// recording `key` as the revocation Event's correlation identity.
     ///
     /// # Errors
     /// Returns a closed Timeline, fence, or bounded append error.
@@ -3503,7 +3500,7 @@ impl Gateway {
     }
 
     /// Submit one human action through Principal authorization and atomic
-    /// host admission (ADR-021 / #319).
+    /// host admission.
     ///
     /// The authenticated Principal is authorized before the owning Plugin's
     /// `ActionApprover` runs. Inside one store command the Gateway rechecks
@@ -4840,8 +4837,8 @@ mod tests {
         Gateway::new(open_store(StoreConfig::Memory).test_ok())
     }
 
-    /// No client append, through any seam, reaches a host Timeline
-    /// (ADR-136 §4a): an action naming one is refused before the store.
+    /// No client append, through any seam, reaches a host Timeline; an action
+    /// naming one is refused before the store.
     #[tokio::test]
     async fn an_action_append_never_reaches_a_host_timeline() {
         let gateway = memory_gw();

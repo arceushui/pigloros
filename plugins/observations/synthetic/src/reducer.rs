@@ -1,11 +1,5 @@
-//! Admitted staged Reducer of the Synthetic Observation Plugin (ADR-113 §7).
-//!
-//! This module is the effect-free boundary checked by this crate's
-//! `clippy.toml`: the `forbid` header below re-raises the disallowed
-//! method, type and macro lists and the print, debug and exit lints, so no
-//! item in this module can allow or expect any of them. Crate helpers it
-//! calls from outside this module are covered by review, not by this
-//! `forbid` boundary (ADR-113 §7).
+//! This module is the effect-free reducer boundary. Its `forbid` attributes
+//! reapply the restricted-operation lints for every item in the module.
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

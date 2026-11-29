@@ -143,7 +143,6 @@ LIMIT_ORIGINS = {"code", "adr", "new"}
 LIMIT_KEYWORDS = {"maxItems", "maxLength", "maximum", "maxProperties"}
 SERVED_API_MAJOR = "1"
 API_MAJOR = re.compile(r"^/v([0-9]+)(?:/|$)")
-# The compatibility window of the frozen v1 baseline (Wave 9 specification section 11).
 WINDOW = {
     "opens": "Wave 9 acceptance",
     "supported_through": "Wave 10",

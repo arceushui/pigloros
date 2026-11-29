@@ -16,7 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/owner-bridge-windows.yml"
 HOST_QUIESCE_COMMAND = r"""# On hosted runners StorSvc, background indexers/telemetry and Windows
 # Defender scanning fresh WebView2 User Data Folders under TEMP contend
-# with timed native fixtures and BrowserProcessExited cleanup (#1468).
+# with timed native fixtures and BrowserProcessExited cleanup.
 # Deadlines stay fixed; the host is quiet.
 $ErrorActionPreference = 'Stop'
 foreach ($name in @('StorSvc', 'WSearch', 'SysMain', 'DiagTrack')) {

@@ -31,24 +31,24 @@ pub use reducer::WorldReducer;
 /// The entity kind string for world bodies.
 pub const ENTITY_KIND: &str = "world-body";
 
-/// Versioned event type for world actions (ADR-047 v1).
+/// Versioned event type for world actions.
 pub const EVENT_TYPE_ACTION_V1: &str = "world.action.v1";
 
-/// Versioned event type for world observations (ADR-047 v1).
+/// Versioned event type for world observations.
 pub const EVENT_TYPE_OBSERVATION_V1: &str = "world.observation.v1";
 
-/// Versioned event type for world configuration (ADR-047 v1).
+/// Versioned event type for world configuration.
 pub const EVENT_TYPE_CONFIG_V1: &str = "world.config.v1";
 
 const MAGIC_WAC1: &[u8; 4] = b"WAC1";
 const MAGIC_WOB1: &[u8; 4] = b"WOB1";
 const MAGIC_WCF1: &[u8; 4] = b"WCF1";
 const VERSION_V1: u8 = 1;
-/// Maximum total payload for a `world.action.v1` event (ADR-047).
+/// Maximum total payload for a `world.action.v1` event.
 pub const MAX_ACTION_BYTES: usize = 4_096;
-/// Maximum bytes for a sensor value in `world.observation.v1` (ADR-047).
+/// Maximum bytes for a sensor value in `world.observation.v1`.
 pub const MAX_SENSOR_VALUE_BYTES: usize = 512;
-/// Minimum sensor quantization in millimetres (ADR-047 section3, ADR-026 privacy floor).
+/// Minimum sensor quantization in millimetres.
 pub const SENSOR_MIN_RESOLUTION_MM: u16 = 100;
 /// The only valid `coord_convention` value in v1 (right-handed Y-up metres).
 pub const COORD_CONVENTION_RIGHT_HANDED_Y_UP: u8 = 0;
@@ -58,7 +58,7 @@ pub const ACTION_SCOPE_SINGLE_BODY: u8 = 0;
 const ACTION_KIND_IMPULSE: &str = "impulse";
 const ACTION_KIND_TARGET_VELOCITY: &str = "target_velocity";
 
-/// The set of allowed actuator action kinds in v1 (ADR-047 section1).
+/// The set of allowed actuator action kinds in v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionKindV1 {
     Impulse,
@@ -82,7 +82,7 @@ impl ActionKindV1 {
     }
 }
 
-/// Sensor kinds emitted in `world.observation.v1` (ADR-047 section 4, first slice).
+/// Sensor kinds emitted in `world.observation.v1`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SensorKindV1 {
@@ -390,7 +390,7 @@ fn decode_tstr(val: &ciborium::Value) -> Result<String, WorldCodecError> {
     }
 }
 
-/// A versioned world action command (ADR-047, `world.action.v1`).
+/// A versioned `world.action.v1` command.
 ///
 /// Array (9 elements):
 /// `[magic_bstr4, version_u8=1, actor_id_bstr16, body_id_bstr16,
@@ -481,7 +481,7 @@ impl WorldActionV1 {
     }
 }
 
-/// A versioned world body observation (ADR-047 v3, `world.observation.v1`).
+/// A versioned `world.observation.v1` body observation.
 ///
 /// Array (20 elements):
 /// `[magic_bstr4, version_u8, body_id_bstr16, tick_u64, step_index_u64,
@@ -664,7 +664,7 @@ impl WorldObservationV1 {
     }
 }
 
-/// Pinned world configuration (ADR-047 v3, `world.config.v1`).
+/// Pinned `world.config.v1` configuration.
 ///
 /// Array (14 elements):
 /// `[magic_bstr4, version_u8=1, timestep_u32_micros, coord_convention_u8,
@@ -966,7 +966,7 @@ pub struct WorldPlugin {
     catalogue_version: u32,
     #[expect(
         clippy::disallowed_types,
-        reason = "ADR-113 §7: the reducer-module type list applies only inside `reducer.rs`; \
+        reason = "the reducer-module type list applies only inside `reducer.rs`; \
                   body membership tests need no iteration order"
     )]
     known_bodies: std::collections::HashSet<EntityId>,
@@ -983,7 +983,7 @@ impl WorldPlugin {
     #[must_use]
     #[expect(
         clippy::disallowed_types,
-        reason = "ADR-113 §7: the reducer-module type list applies only inside `reducer.rs`; \
+        reason = "the reducer-module type list applies only inside `reducer.rs`; \
                   body membership tests need no iteration order"
     )]
     pub fn new() -> Self {
@@ -1051,7 +1051,7 @@ impl Plugin for WorldPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
+// Reviewed staged Reducer catalogue factory: every protected
 // candidate builds a fresh `WorldReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for WorldPlugin {
     type Configuration = ();
@@ -1861,7 +1861,7 @@ impl Driver for WorldDriver {
     fn event_subscriptions(&self) -> &[Kind] {
         #[expect(
             clippy::disallowed_types,
-            reason = "ADR-113 §7 applies in reducer.rs only"
+            reason = "the reducer-module type list applies only inside `reducer.rs`"
         )]
         static SUBSCRIPTIONS: std::sync::OnceLock<Vec<Kind>> = std::sync::OnceLock::new();
         SUBSCRIPTIONS.get_or_init(|| {
@@ -1967,7 +1967,7 @@ impl Driver for WorldDriver {
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[expect(
     clippy::disallowed_types,
-    reason = "ADR-113 §7 applies in reducer.rs only"
+    reason = "the reducer-module type list applies only inside `reducer.rs`"
 )]
 mod tests {
 

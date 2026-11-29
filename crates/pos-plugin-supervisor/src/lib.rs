@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
-//! Community Plugin worker supervisor (ADR-061 revision 4, #542).
+//! Community Plugin worker supervisor.
 //!
 //! The supervisor runs every community Plugin Component invocation in one
-//! fresh worker subprocess that it launches directly: the revision 4 decision
-//! 1 Local relaxation. The core never loads a Component in-process, and this
-//! crate does not link the Wasmtime runtime; only the worker program does.
+//! fresh worker subprocess that it launches directly. The core never loads a
+//! Component in-process, and this crate does not link the Wasmtime runtime;
+//! only the worker program does.
 //!
-//! What the relaxation provides:
+//! Each invocation runs with:
 //! - a dedicated worker process per invocation, inside the Wasmtime sandbox;
 //! - a cleared environment and no inherited descriptor other than the two IPC
 //!   pipes ([`launch`], [`worker_process`]);
@@ -17,9 +17,9 @@
 //! - bounded, length-prefixed canonical CBOR IPC ([`frame`], [`ipc`]);
 //! - a wall-time watchdog that kills the worker ([`supervisor`]).
 //!
-//! What it deliberately omits: a denied network namespace and job-level
-//! (cgroup) CPU, memory and output ceilings. This crate adds no namespace,
-//! cgroup or seccomp layer of its own (ADR-072). A worker compromised through
+//! This crate does not provide a denied network namespace or job-level
+//! (cgroup) CPU, memory and output ceilings. It adds no namespace, cgroup or
+//! seccomp layer. A worker compromised through
 //! a Wasmtime defect is therefore not network-denied.
 //!
 //! Results from this Local execution boundary are engineering evidence only.
@@ -35,20 +35,21 @@
 //!
 //! The [`adapter`] module adapts the supervisor to pos-runtime's
 //! `Driver` trait, so a community Plugin's output commits atomically through
-//! the scheduled-pass pipeline (#543).
+//! the scheduled-pass pipeline.
 //!
 //! The [`CommunityMemberV1`] wraps a Driver's handle for pos-runtime's `CommunityPluginHostV1`,
-//! which sequences each host pass (#584).
+//! which sequences each host pass.
 //!
-//! The [`fallback`] module is the ADR-119 composition boundary transaction: the host-level
-//! orchestration that activates an owner-declared fallback at a Tick Boundary (#667).
+//! The [`fallback`] module activates an owner-declared fallback at a Tick
+//! Boundary.
 //!
-//! The [`host_composition`] module holds the ADR-133 community lifecycle facade,
-//! [`CommunityLifecycleHostV1`], which coordinates the sealed Store domain and its installed
-//! metadata authority.
+//! The [`host_composition`] module holds the community lifecycle facade,
+//! [`CommunityLifecycleHostV1`], which coordinates the sealed Store domain
+//! and its installed metadata authority.
 //!
-//! [`CommunityPluginSubjectOutcomeV1`] is the stable per-Plugin outcome record of a host pass
-//! for the #194 subject adapter, which owns the EAI1/EAO1 wire code (#585). See the README.
+//! [`CommunityPluginSubjectOutcomeV1`] is the stable per-Plugin outcome record
+//! of a host pass for the subject adapter, which owns the EAI1/EAO1 wire code.
+//! See the README.
 //!
 //! Launching a worker has one process-wide effect: see
 //! [`CommunityPluginSupervisorV1`].

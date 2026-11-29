@@ -83,8 +83,8 @@ Policy, enforced over every ``.rs`` file under every workspace member (except
   relative with no ``..`` component.
 * Sources are read with ``utf-8-sig`` so a byte-order mark, which rustc
   accepts, does not defeat the leading-attribute checks.
-* The shim manifest repeats the workspace lint tables except for the four
-  ADR-approved entries. Other members configure no ``unsafe_code`` lint.
+* The shim manifest may differ only in the four checked lint entries. Other
+  members may not configure ``unsafe_code``.
 * A shim ``build.rs`` is rejected outright, and the ffi module must be
   ``src/ffi/mod.rs`` (``src/ffi.rs`` is rejected) so that ``src/ffi/`` holds
   every unsafe file.
@@ -427,7 +427,7 @@ def _function_spans(code: str) -> tuple[tuple[str, int, int], ...]:
     return tuple(spans)
 
 
-# ADR-132's exclusive creator is a deliberately narrow native capability.
+# The ledger creator is the only native capability admitted by this policy.
 # Compare its executable tokens, not comments or an operation-name inventory.
 LEDGER_CREATOR_BODY = r'''
 {

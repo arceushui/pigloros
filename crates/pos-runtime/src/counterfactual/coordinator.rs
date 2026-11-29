@@ -1,4 +1,4 @@
-//! ADR-064 counterfactual admission through the first atomic Tick Boundary.
+//! Counterfactual admission through the first atomic Tick boundary.
 //!
 //! [`CounterfactualCoordinatorV1`] is the core `CounterfactualCoordinator`
 //! admission slice. It exclusively owns the Event Store that holds the
@@ -10,10 +10,9 @@
 //! 1. the CFP1 [`CounterfactualPlanV1`] (bounds, Interventions, descriptors,
 //!    and plan digest);
 //! 2. the host-declared Fork append authority, which selects how the commit
-//!    below is made: a Generic Fork through the recording port, an ADR-099
-//!    FAR1-admitted Fork through the classified counterfactual commit under
-//!    an authority the host's [`CounterfactualClassifiedSourceResolverV1`]
-//!    lends;
+//!    below is made: a Generic Fork through the recording port, or a
+//!    classified Fork through the classified commit under authority lent by
+//!    the host's [`CounterfactualClassifiedSourceResolverV1`];
 //! 3. the authority and consent decision of every Intervention, in plan
 //!    order, through the host [`CounterfactualInterventionAuthorityV1`];
 //! 4. the EPF1 execution-profile and TPS1 trust-policy identities bound by
@@ -40,9 +39,9 @@
 //! 9. the frontier's dependency-graph digest against the persisted basis;
 //! 10. the `SIV1` invalidation built here, with its invalid-artifact index and
 //!     cache/checkpoint eviction set;
-//! 11. the first recomputation Tick and its declared dependencies, staged by
-//!     the [`CounterfactualDeclaringTickStagerV1`] from staged inputs only,
-//!     the declaration validated as the Tick's [`TickDependencyRecordV1`].
+//! 11. the first recomputation Tick and its dependencies, staged by the
+//!     [`CounterfactualDeclaringTickStagerV1`] from staged inputs only and
+//!     validated here as the Tick's [`TickDependencyRecordV1`].
 //!
 //! Only then does it make exactly one
 //! [`CounterfactualDependencyRecordingPortV1::commit_counterfactual_invalidation_with_dependencies`]
@@ -202,7 +201,7 @@ pub enum CounterfactualAdmissionErrorV1 {
     /// The counterfactual store rejected or failed the operation.
     #[error("counterfactual store operation failed")]
     Store(#[source] CounterfactualStoreErrorV1),
-    /// The host's resolver or the store rejected the ADR-099 provenance of a
+    /// The host's resolver or the store rejected the provenance of a
     /// classified commit; nothing was committed.
     #[error("counterfactual classified provenance was rejected")]
     ClassifiedProvenance(#[source] ClassifiedProvenanceErrorV1),
@@ -241,9 +240,8 @@ pub struct CounterfactualPendingCommitV1 {
 pub enum CounterfactualForkAppendAuthorityV1 {
     /// An ordinary Fork whose Events are appended through the generic path.
     Generic,
-    /// An ADR-099 FAR1-admitted Fork: appends go through the classified
-    /// counterfactual commit with a resolver-supplied authority (ADR-099
-    /// revision 12).
+    /// A host-classified Fork: appends go through the classified
+    /// counterfactual commit with resolver-supplied authority.
     ClassifiedAdmission,
 }
 
@@ -309,7 +307,7 @@ pub trait CounterfactualInterventionAuthorityV1 {
 pub struct CounterfactualProvisionalOutputV1 {
     /// Exact producer node coordinate of the output.
     pub node: DependencyNodeV1,
-    /// Closed ADR-064 class of the output.
+    /// Closed class assigned to the output.
     pub class: DependencyClassV1,
 }
 
@@ -1180,7 +1178,7 @@ fn digest_set(digests: impl Iterator<Item = [u8; 32]>) -> Vec<Hash> {
 /// the staging, the parent cut check, and the two commit calls, so every
 /// check and the commit outcome mapping are shared. [`RecordingSeamV1`]
 /// commits a Generic Fork through the recording port and [`ClassifiedSeamV1`]
-/// an ADR-099 classified Fork through the classified port.
+/// a classified Fork through the classified port.
 pub(crate) trait TickSeamV1<S> {
     /// What a staged Tick carries besides its drafts.
     type Record;
@@ -1277,7 +1275,7 @@ where
     }
 }
 
-/// The seam of an ADR-099 classified Fork: the recording seam's staging and
+/// The seam of a classified Fork: the recording seam's staging and
 /// parent cut check, with every commit made through the classified port under
 /// the authority `resolver` lends for that one call.
 pub(crate) struct ClassifiedSeamV1<'a, T, R> {
@@ -1360,8 +1358,7 @@ where
     }
 }
 
-/// ADR-099 revision 12 domain of one classified counterfactual Tick's
-/// operation base.
+/// Domain tag for one classified counterfactual Tick's operation base.
 const OPERATION_BASE_DOMAIN: &[u8] = b"pigloros/counterfactual-tick-operation/v1";
 
 /// The operation base of the Tick `tick` committed in `generation` under the

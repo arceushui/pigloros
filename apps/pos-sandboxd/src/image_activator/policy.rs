@@ -11,13 +11,13 @@
 //! `image_policy_to_string()` never emits those forms, so an honest effective
 //! policy is unaffected.
 //!
-//! Accepted ADR-087 Part A.1 effective-policy amendment: v260.2 mountfsd
+//! systemd v260.2 mountfsd
 //! returns `image_policy_intersect(default, request)`, and neither default
 //! carries filesystem flags, so the effective policy loses them. The returned
 //! policy is therefore accepted when it is equivalent to the request, or to
 //! the request with only its filesystem flags removed, and to nothing else.
 
-/// The ADR-087 requested policy: a signed EROFS root and nothing else.
+/// A signed EROFS root without other requested partitions.
 pub(super) const REQUESTED: &str = "root=signed+erofs:=absent";
 
 /// `partition_designator_table` order from `src/shared/gpt.c`.

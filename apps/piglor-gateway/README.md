@@ -19,7 +19,7 @@ EPF1, so a fresh `createDecisionPreview` returns `409 incompatible-profile`; exa
 reads of existing previews remain available. When configured, the loopback router also registers
 the OwnTracks ingress route, which uses its paired enrollment credential instead of the Local
 Principal. The Gateway v1 contract labels each operation as served or draft. The non-loopback
-listener exposes only the public Prediction Ledger routes.
+listener exposes the spectator surface: `GET /`, `/health`, `/ledger` and `/v1/ledger`.
 
 ## Run
 
@@ -350,10 +350,10 @@ has served is bound to its execution mode, and only Gateway processes write a bo
 [`pos-experiment` demo guide](../pos-experiment/README.md).
 
 Binding a non-loopback address (with `--network-grant public-read-only`) serves only the public
-Prediction Ledger routes:
-`/`, `/ledger`, `/health`, and `/v1/ledger`. Timeline polling and all mutation
-routes are absent from that public surface. The loopback listener adds those operations behind
-the Local Principal authorization boundary.
+Prediction Ledger routes: `GET /`, `GET /health`, `GET /ledger` and
+`GET /v1/ledger`. Timeline polling and all mutation routes are absent from that
+public surface. The loopback listener adds those operations behind the Local
+Principal authorization boundary.
 Bind `127.0.0.1` to use the complete local Gateway API. The Compose default
 publishes the container only on the host loopback interface; an intentional
 public Ledger deployment may publish the container port because its
@@ -446,7 +446,7 @@ Poll and append responses return:
 
 ```
 HTTP (axum) → Gateway → EventStore (Memory | SQLite)
-                      → broadcast bus (WebSocket follow-up)
+                      → in-process event notifications
 ```
 
 This crate is a **store façade**, not a full `pos-runtime` host. Poll returns Events already appended to a bundled memory or SQLite store, including imported Events. Count, payload, metadata, Fork-depth, and response bounds apply regardless of Event origin. Custom `EventStore` adapters must implement the bounded-read and bounded root-count capabilities; safe defaults refuse Gateway operations instead of falling back to allocating reads or lists. When a `GatewayAuthorization` is configured, timeline reads require the host-provided actor context and are rechecked under the same authority fence used by action admission; no adapter credential or bearer value enters the Timeline.

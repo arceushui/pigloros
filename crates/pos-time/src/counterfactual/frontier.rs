@@ -1,4 +1,4 @@
-//! Pure deterministic derivation of the ADR-064 `RCF1` recomputation
+//! Pure deterministic derivation of the `RCF1` recomputation
 //! frontier.
 //!
 //! [`derive_recomputation_frontier_v1`] takes a CFP1 [`CounterfactualPlanV1`]
@@ -13,7 +13,7 @@
 //! artifact, persists anything, evicts anything, executes a Tick, or calls a
 //! Plugin.
 //!
-//! Derivation follows ADR-064 "Frontier derivation":
+//! Derivation:
 //!
 //! 1. the seed nodes are the `InterventionAssigned` nodes of the plan's
 //!    ordered Interventions, each at its effective Tick Boundary;
@@ -29,7 +29,7 @@
 //!    complete-suffix rule recomputes every endogenous artifact from the
 //!    global frontier through the horizon regardless of reachability.
 //!
-//! Contract decisions where ADR-064 is silent:
+//! Additional derivation rules:
 //!
 //! - The seeds are exactly the plan's Intervention nodes. A node whose
 //!   classification or canonical request digest changes because of a target
@@ -42,7 +42,7 @@
 //!   which are exactly the endogenous suffix claim, but they are not
 //!   silently kept: [`affected_presentation_outputs_v1`] returns the
 //!   presentation outputs that consume an affected node, directly or through
-//!   other presentation outputs, and Fork admission (#338) quarantines them
+//!   other presentation outputs, and Fork admission quarantines them
 //!   through the invalid-artifact index. Node
 //!   coordinates and artifact digests are one-to-one in a validated graph, so
 //!   visiting a coordinate once visits its digest once.
@@ -73,9 +73,9 @@
 //!   `Frontier(FieldOutOfBounds)`; that is the defined failure, not a panic or
 //!   a truncated frontier.
 //!
-//! ADR gap: `RCF1` field 5 names a dependency-graph digest, but no canonical
-//! graph encoding exists. [`dependency_graph_digest_v1`] defines a minimal
-//! deterministic one: BLAKE3 over `PiglorOS.CounterfactualDependencyGraph.v1`,
+//! Canonical graph digest: `RCF1` field 5 names a dependency-graph digest.
+//! [`dependency_graph_digest_v1`] defines its deterministic encoding: BLAKE3
+//! over `PiglorOS.CounterfactualDependencyGraph.v1`,
 //! a zero byte, the plan digest, the big-endian `u64` node count, every node
 //! frame in canonical node order, the big-endian `u64` edge count, and the
 //! canonical IDP1 digest of every edge in canonical edge order. A node frame
@@ -146,7 +146,7 @@ pub fn derive_recomputation_frontier_v1(
 /// affected node of [`derive_recomputation_frontier_v1`], directly or
 /// through other presentation outputs. For a graph with missing edges, whose
 /// frontier falls back to the full suffix from the cut, they are every
-/// `Provisional` presentation output. Fork admission (#338) quarantines them
+/// `Provisional` presentation output. Fork admission quarantines them
 /// through the invalid-artifact index; `RCF1` does not list them, because its
 /// affected nodes are the endogenous suffix claim.
 #[must_use]
@@ -222,7 +222,7 @@ fn unsealed_frontier(
     let fallback = !graph.is_complete();
     // The plan has at least one Intervention and the graph one node for each,
     // so `affected` is never empty; its lowest node is the lowest owner
-    // frontier (ADR-064 derivation step 5).
+    // frontier.
     let earliest = &affected[0].node;
     // The applied policy: `FullSuffixFromCut` only when the fallback is taken.
     let (global_frontier_tick, global_frontier_scheduler_position, unknown_edge_policy) =

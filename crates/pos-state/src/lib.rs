@@ -11,7 +11,7 @@
 //! - [`ProtectedProjectionProviderV1`] and [`DetachedProjectionCandidateV1`]:
 //!   private protected projection candidates folded by the live fold step.
 //! - [`ProjectionFoldV1`] and [`fold_projection_page_v1`]: the on-demand
-//!   Projection fold of a committed Timeline prefix (ADR-141 §9).
+//!   Projection fold of a committed Timeline prefix.
 //!
 //! No I/O, no async.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
@@ -869,10 +869,9 @@ impl ProjectionRegistry {
 
     /// Forget revoked subjects after a failed protected Replay or Compare.
     ///
-    /// This is the failure-path exception authorized by ADR-093 Revision 4
-    /// (ADR-113 §6): the host collects only subject IDs from the verified
-    /// Event range inside the guard and applies them here after release. It
-    /// removes cached State only; it is not a Projection publication.
+    /// The host collects subject IDs from the verified Event range while the
+    /// guard is held, then applies them here after release. This removes
+    /// cached State only; it does not publish a Projection.
     pub fn forget_revoked_subjects(&mut self, subjects: &RevokedSubjectsV1) {
         for subject in subjects.subjects() {
             self.forget_subject(subject);
@@ -880,7 +879,7 @@ impl ProjectionRegistry {
     }
 
     /// Check a staged protected projection against this registry and
-    /// prepare its install, before ADR-112's final trusted sample.
+    /// prepare its install before the host's final trusted-time sample.
     ///
     /// The registry must have a host-bound erasure gate, the staged source
     /// must be bound at that gate's current inventory generation, and every
@@ -1143,7 +1142,7 @@ impl AuthorizedObservationV1 {
             .map(|()| &self.snapshot)
     }
 
-    /// Release one snapshot artifact only when ADR-060 still permits authoritative use.
+    /// Release a snapshot artifact only when the evaluation permits authoritative use.
     ///
     /// # Errors
     /// Returns [`AuthorityErrorV1::SourceUnavailable`] when the artifact is

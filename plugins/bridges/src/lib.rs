@@ -215,7 +215,7 @@ impl Plugin for BridgePlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
+// Reviewed staged Reducer catalogue factory: every protected
 // candidate builds a fresh `BridgeReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for BridgePlugin {
     type Configuration = ();

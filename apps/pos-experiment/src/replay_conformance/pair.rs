@@ -1,5 +1,4 @@
-//! Paired Local and Air-Gapped executions of one case (ADR-062 Revision 8
-//! slice R5, #1224).
+//! Paired Local and Air-Gapped executions of one case.
 //!
 //! The evaluator delivers one attempt per Execution Mode from the Local and
 //! the Air-Gapped bundle of the same fixture. [`pair_report()`] runs both

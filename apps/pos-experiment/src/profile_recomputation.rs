@@ -20,8 +20,8 @@
 //!    evidence, so the refusal is its own `ClosureIncomplete` at
 //!    `artifact_closure` (as for `RecordedReplay`).
 //! 2. The preflight; its first error becomes the result's first error. The
-//!    closure members bind the request's `artifact_closure_digest` (slice R4,
-//!    #1222): when the composition of the subject's artifact digest and the
+//!    closure members bind the request's `artifact_closure_digest`: when the
+//!    composition of the subject's artifact digest and the
 //!    licence ([`recomputation_closure_digest_v1`]) is not that digest, the
 //!    closure is refused at `artifact_closure` with `DigestMismatch`
 //!    (`InvalidManifest`), after any earlier preflight coordinate.
@@ -29,7 +29,7 @@
 //!    for a single run, `CrossProfileConformance` for each leg of a
 //!    cross-profile run. Any other class is `IncompatibleProfile` at
 //!    `profile_class`.
-//! 4. The host's checks of the request against the named EPF1 (#1266), each
+//! 4. The host checks the request against the named EPF1, each
 //!    `IncompatibleProfile` with `ProfileUnsupported` at `execution_profile`:
 //!    - a cross-profile leg must name its own EPF1 (`deterministic-local-v1`
 //!      or `deterministic-air-gapped-v1`) and its manifest must be in its

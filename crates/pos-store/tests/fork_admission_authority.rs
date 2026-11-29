@@ -5599,7 +5599,6 @@ fn sqlite_store_at_with(
     Ok((SqliteStore::open_with_options(&path, options)?, path))
 }
 
-/// T1, T7, T8: permit-method containment, publication and exact recovery.
 fn assert_admitted_fork_transition_contract<S: AdmittedForkStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -5685,8 +5684,6 @@ fn admitted_fork_transition_contract_has_adapter_parity() -> Result<(), Box<dyn 
     Ok(())
 }
 
-/// T3: an absent, geographic, or geographic-and-frozen parent is the same
-/// `ParentChanged` on both methods, before any erasure decision.
 fn assert_parent_visibility_precedes_containment<S: AdmittedForkStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -5731,8 +5728,6 @@ fn invisible_parents_are_parent_changed_on_both_adapters() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// T4 and T5: without an available bound gate the unfenced method only
-/// returns exact committed results or `ErasureContainmentUnavailable`.
 fn assert_unfenced_forks_fail_closed_without_an_available_gate<S: AdmittedForkStore>(
     mut stores: impl FnMut(&str) -> Result<S, Box<dyn Error>>,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -5758,20 +5753,17 @@ fn assert_unfenced_forks_fail_closed_without_an_available_gate<S: AdmittedForkSt
     Ok(labels)
 }
 
-/// T4, T5 and T6 on a store whose production gate requires topology permits.
 fn assert_permit_requiring_store_contract<S: AdmittedForkStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let parent = store.create_timeline("r3-permit-parent")?;
     let gate = Arc::new(ErasureContainmentGateV1::new_fail_closed());
     store.bind_erasure_gate(Arc::clone(&gate))?;
-    // T5: POC1 through the unfenced method still commits.
     let fixture = AdmittedForkFixture::open(store, 241, true)?;
     let gate_pair = (gate.as_ref(), gate.as_ref());
     let command = fixture.fork(store, 242, parent.id(), "r3-permit-child", u64::MAX)?;
     let target = (Hash::from_bytes([242; 32]), parent.id());
     let mut labels = Vec::new();
-    // T4: no verified inventory is installed yet.
     let (result, published) = fixture.in_transition(store, gate_pair, target, &command);
     assert!(!published);
     labels.push(admission_label(&result));
@@ -5780,10 +5772,8 @@ fn assert_permit_requiring_store_contract<S: AdmittedForkStore>(
         Arc::new(inventory),
         pos_core::ErasureRecoveryLimitsV1::from_maximum_requests(4)?,
     )?;
-    // T5: an absent FCC1 through the unfenced method writes nothing.
     labels.push(admission_label(&fixture.execute(store, &command)));
     labels.push(admission_label(&fixture.recover(store, 242)?));
-    // T6: POC1 through the permit method is not a topology mutation.
     let principal = principal_command(
         store,
         &fixture.host,
@@ -5799,7 +5789,6 @@ fn assert_permit_requiring_store_contract<S: AdmittedForkStore>(
     let (result, published) = fixture.in_transition(store, gate_pair, target, &command);
     assert!(published);
     labels.push(admission_label(&result));
-    // T5: the committed FCC1 is still exactly recoverable without a permit.
     labels.push(admission_label(&fixture.execute(store, &command)));
     let later = fixture.fork(store, 244, parent.id(), "r3-permit-later", u64::MAX)?;
     labels.push(admission_label(&fixture.execute(store, &later)));
@@ -5871,7 +5860,6 @@ fn permit_requiring_stores_admit_forks_only_inside_a_verified_transition(
     Ok(())
 }
 
-/// T6: the context must bind this FCC1, this gate and a bound store.
 fn assert_context_binds_this_fcc1<S: AdmittedForkStore>(
     store: &mut S,
     unbound: &mut S,
@@ -6060,8 +6048,6 @@ fn sqlite_committed_corruption_and_clock_rollback_precede_containment() -> Resul
     Ok(())
 }
 
-/// T11: a busy write lock is reported without a partial graph, the gate
-/// fence is released, and the next transition admits the Fork.
 #[test]
 fn sqlite_admitted_fork_under_an_external_write_lock_releases_the_gate_fence(
 ) -> Result<(), Box<dyn Error>> {
@@ -6104,7 +6090,6 @@ fn sqlite_admitted_fork_under_an_external_write_lock_releases_the_gate_fence(
     Ok(())
 }
 
-/// T12: a committed admitted Fork survives close, reopen and a later freeze.
 #[test]
 fn sqlite_admitted_fork_is_recovered_after_reopen_and_freeze() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
@@ -6254,13 +6239,11 @@ fn assert_permit_delivery_rejections<S: AdmittedDeliveryStore>(
     let absent = TimelineId::new();
     let mut labels = Vec::new();
     for (operation, parent, target) in [
-        // T1: a frozen parent is contained.
         (162, frozen, (Hash::from_bytes([162; 32]), frozen)),
         // The context was minted for another operation.
         (163, open, (Hash::from_bytes([200; 32]), open)),
         // The context was minted for another parent.
         (164, open, (Hash::from_bytes([164; 32]), frozen)),
-        // T3: an absent parent is ParentChanged before any erasure decision.
         (167, absent, (Hash::from_bytes([167; 32]), absent)),
     ] {
         let claim = fixture.claim_delivery(store, fork, operation)?;
@@ -6310,8 +6293,6 @@ fn assert_permit_delivery_contract<S: AdmittedDeliveryStore>(
     labels.push(delivery_state(store, &fixture.session, owner)?);
     store.cancel_pending_fork_delivery(&fixture.session, owner)?;
 
-    // T7: a proven-unaffected parent commits, Pending becomes Uncertain in
-    // the same transaction, and the successor is published first.
     let claim = fixture.claim_delivery(store, pos_core::ForkAdmissionOperationKindV1::Fork, 166)?;
     let admitted = fixture.fork(store, 166, open, "r9-admitted-child", u64::MAX)?;
     let target = (Hash::from_bytes([166; 32]), open);
@@ -6345,7 +6326,6 @@ fn assert_permit_delivery_contract<S: AdmittedDeliveryStore>(
     assert!(!fenced.published);
     labels.push(delivery_label(&fenced.result));
 
-    // T8: after a later freeze FRP1 still returns the original receipt.
     gate.freeze_timeline_for_test(open);
     labels.push(admission_label(&fixture.recover(store, 166)?));
     Ok(labels)
@@ -6527,7 +6507,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     let fork = pos_core::ForkAdmissionOperationKindV1::Fork;
     let mut labels = Vec::new();
 
-    // T4: no verified inventory is installed.
     let claim = fixture.claim_delivery(store, fork, 190)?;
     let command = fixture.fork(store, 190, parent, "r9-permit-child", u64::MAX)?;
     let target = (Hash::from_bytes([190; 32]), parent);
@@ -6536,7 +6515,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     labels.push(delivery_label(&delivered.result));
     labels.push(delivery_state(store, &fixture.session, claim)?);
 
-    // T5: an absent FCC1 through the unfenced method writes nothing.
     let claim = fixture.claim_delivery(store, fork, 190)?;
     labels.push(delivery_label(
         &fixture.deliver_unfenced(store, claim, &command),
@@ -6544,7 +6522,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     labels.push(delivery_state(store, &fixture.session, claim)?);
     labels.push(admission_label(&fixture.recover(store, 190)?));
 
-    // T5: a POC1 through the unfenced method commits.
     let owner = fixture.claim_delivery(
         store,
         pos_core::ForkAdmissionOperationKindV1::PrincipalOwner,

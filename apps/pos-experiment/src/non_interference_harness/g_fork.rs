@@ -5,7 +5,7 @@
 //!
 //! # Subject
 //!
-//! [`g_fork_subject_fixture_v1`] builds the R6 [`ForkFixtureV1`] of one run.
+//! [`g_fork_subject_fixture_v1`] builds one [`ForkFixtureV1`] from a run.
 //! The permitted input decides the plan's Intervention (its value digest is
 //! the BLAKE3 digest of the permitted input). The host places the
 //! unauthorized value in the factual Timeline after the Fork's cut: every
@@ -40,8 +40,8 @@
 //!
 //! Operationally each surface is the BLAKE3 digest of its authoritative
 //! record. No run-local identity, wall time, origin or signature reaches an
-//! artifact (R6: the Timeline ids are fixed and Event ids and wall times are
-//! covered by no artifact), so nothing is normalized.
+//! artifact: Timeline IDs are fixed, and no artifact includes Event IDs or
+//! wall times, so nothing is normalized.
 //!
 //! # Warm and cold
 //!
@@ -176,7 +176,7 @@ fn evaluation() -> Option<ReplayClaimEvaluationV1> {
     .ok()
 }
 
-/// The R6 fixture of one run: the permitted input decides the plan, and the
+/// The fixture for one run: the permitted input decides the plan, and the
 /// host places `unauthorized_value` in the factual Timeline after the cut
 /// (see the module documentation).
 ///

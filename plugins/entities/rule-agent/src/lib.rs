@@ -101,8 +101,6 @@ impl Plugin for RuleAgentPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `RuleAgentReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for RuleAgentPlugin {
     type Configuration = ();
     type Plugin = Self;

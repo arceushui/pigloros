@@ -745,10 +745,6 @@ fn the_policy_facts_follow_the_retained_policy_after_an_adoption() -> TestResult
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV15: the evaluation under the scope's own retained anchor and TPS1
-// ---------------------------------------------------------------------------
-
 /// Evaluate `manifest` under the retained anchor and TPS1 of the harness scope.
 fn retained(
     h: &Harness<Store>,

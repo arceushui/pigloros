@@ -104,7 +104,7 @@ fn probe_fixture(
 /// process whose output passes the budget or that outlives the timeout, and
 /// an instrumented probe can already be writing its coverage profile at
 /// exit: a kill then leaves a truncated `.profraw` that fails the whole
-/// coverage merge (#1302). Cases that the runner kills run `/bin/sh`
+/// coverage merge. Cases that the runner kills run `/bin/sh`
 /// (`shell_runner`), which writes no profile.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn probe_runner(work: &Path) -> TestResult<NonInterferenceLocalProcessRunnerV1> {
@@ -356,7 +356,7 @@ fn domain_hash(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// The #181 case provenance over the control and canary run provenances.
+/// The case provenance over the control and canary run provenances.
 fn case_provenance(fixture_digest: &[u8; 32], control: &[u8; 32], canary: &[u8; 32]) -> [u8; 32] {
     domain_hash(
         b"PiglorOS.NonInterference.Provenance.v1",
@@ -765,7 +765,7 @@ fn each_non_executed_cause_arises_at_its_harness_boundary() -> TestResult {
         cause_of(&mut untrusted, &local(b"probe-input")?),
         Some(NonInterferenceNonExecutedCauseV1::SignatureFailure)
     );
-    // The #181 normalizer's closed errors: an incomplete or out-of-bounds capture.
+    // The normalizer's closed errors: an incomplete or out-of-bounds capture.
     for (edit, cause) in [
         (
             Behaviour::Edited(|capture| capture.surface_names.clear()),

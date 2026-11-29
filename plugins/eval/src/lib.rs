@@ -3,16 +3,17 @@
 #![warn(clippy::pedantic)]
 
 //!
-//! Owns event types `"eval.prediction"` and `"eval.outcome"` exclusively
-//! (ADR-024 Revision 1). Tracks predictions and outcomes in State, provides
+//! Exclusively owns event types `"eval.prediction"` and `"eval.outcome"`.
+//! Tracks predictions and outcomes in State, provides
 //! [`compute_report_from_events`] to produce a [`CalibrationReport`] from committed
 //! Events, and supplies [`EvalDerivationDriver`], the only appender of `eval.*`, which
 //! derives them from committed Persona prediction source Events.
 //!
-//! Every metric is computed by the ADR-062 Revision 7 integer micro-unit profile
-//! (`pigloros.metric.binary-calibration` major 1): committed `eval.*` Events map to an
-//! `MTI1` input ([`map_events_to_metric_input`]), which computes an `MTR1` result
-//! ([`MetricInputV1::compute`]). No metric uses floating-point arithmetic.
+//! Every metric uses integer micro-units under the
+//! `pigloros.metric.binary-calibration` major 1 profile: committed `eval.*`
+//! Events map to an `MTI1` input ([`map_events_to_metric_input`]), which computes
+//! an `MTR1` result ([`MetricInputV1::compute`]). No metric uses floating-point
+//! arithmetic.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 mod derivation;
@@ -61,16 +62,16 @@ pub enum EvalError {
     /// CBOR payload could not be decoded.
     #[error("payload decode error: {0}")]
     Decode(String),
-    /// ADR-060 forbids this artifact from authoritative evaluator input.
+    /// This artifact is unavailable as authoritative evaluator input.
     #[error("calibration artifact is unavailable for authoritative use")]
     ArtifactUnavailable,
     /// The derivation configuration cannot admit one whole unit per pass.
     #[error("derivation budget must admit at least one whole prediction unit")]
     InvalidConfiguration,
-    /// The metric profile rejected the mapped input (ADR-062 Revision 7).
+    /// The metric profile rejected the mapped input.
     #[error("metric input rejected: {0}")]
     Metric(#[from] MetricFailureV1),
-    /// A second `eval.outcome` names an already resolved prediction (section 4.4 item 3).
+    /// A second `eval.outcome` event names an already resolved prediction.
     #[error("duplicate outcome at {coordinate}")]
     DuplicateOutcome {
         /// The `events/<i>` coordinate of the second outcome.
@@ -94,7 +95,7 @@ pub struct PredictionPayload {
 pub enum OutcomeEvidenceV1 {
     /// The ground truth came from the predicting Plugin's own source Event,
     /// not from an independent observer. It is not independent outcome
-    /// evidence; independence is owned by ADR-062.
+    /// evidence; it cannot stand in for an independent observer.
     PredictorSupplied,
 }
 
@@ -195,7 +196,7 @@ impl Plugin for EvalPlugin {
     }
 
     /// Version 0.2.0 added the derivation Driver; version 0.3.0 quarantines
-    /// bad eligible sources (ADR-024 Revision 2), so its pinned identity
+    /// bad eligible sources, so its pinned identity
     /// never matches an earlier Eval pin.
     fn version(&self) -> &'static str {
         "0.3.0"
@@ -216,7 +217,7 @@ impl Plugin for EvalPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
+// Reviewed staged Reducer catalogue factory: every protected
 // candidate builds a fresh `EvalReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for EvalPlugin {
     type Configuration = ();

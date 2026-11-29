@@ -98,7 +98,7 @@ impl SocietyDimension {
         }
     }
 
-    /// All dimensions in ADR-011 / #71 scope order.
+    /// All signal dimensions in their declared order.
     #[must_use]
     pub const fn all() -> [Self; 5] {
         [
@@ -180,7 +180,7 @@ impl Plugin for SocietyPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
+// Reviewed staged Reducer catalogue factory: every protected
 // candidate builds a fresh `SocietyReducer` here and keeps only the reducer.
 #[cfg(feature = "installed-factory")]
 impl pos_runtime::InstalledPluginFactoryV1 for SocietyPlugin {

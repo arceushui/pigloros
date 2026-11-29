@@ -888,7 +888,6 @@ fn the_compiled_policy_carries_the_owner_constants() -> TestResult {
     Ok(())
 }
 
-/// independently of the compiled constant.
 const OWNER_CLASSIFICATION: &str = "\
     0,0,0,artifact-store 0,0,0,client-cache-signal 0,0,0,timeline-payload \
     0,0,1,key-registry 0,0,2,local-replica 0,0,3,local-backup-inventory \
@@ -5132,7 +5131,6 @@ fn a_complete_receipt_issues_signed_at_its_reached_position() -> TestResult {
 }
 
 impl Attempted {
-    /// unresolved obligations.
     fn partially_failed(&self) -> TestResult<(ErasureReceiptV1, Vec<ErasureObligationV1>)> {
         let payload = local_erasure_timeline_payload_v1(self.owned)?;
         let negative = |obligation: &ErasureObligationV1| {
@@ -6587,7 +6585,6 @@ fn the_local_replica_runs_last_and_a_held_store_is_a_transient_negative() -> Tes
         replica.destruction.category,
         ErasureInventoryCategoryV1::Replica
     );
-    // F1: the purge waits for every other owner of the attempt.
     for (index, other) in others.iter().enumerate() {
         assert_eq!(
             executor().execute(replica, &mut host),
@@ -7616,9 +7613,6 @@ fn held_reader(store: &LocalStore) -> TestResult<rusqlite::Connection> {
     Ok(reader)
 }
 
-/// Drive `count` attempts of request 1 while a reader holds the store, so
-/// every one's replica purge times out: each attempt runs at its §6
-/// positions and ends in a partial failure exactly at its deadline.
 fn held_attempts(
     store: &LocalStore,
     host: &mut ErasureExecutionHostV1,
@@ -8579,14 +8573,16 @@ fn an_unresolvable_export_target_is_a_permanent_negative() -> TestResult {
     Ok(())
 }
 
-///
-/// Before T2 the owner step must still run, and it accepts an absent name
-/// only through the captured directory's custody (§5): a replay on a host
-/// restarted without that custody is negative until custody is attached.
-/// After T2 the file work is done, so the replay completes without custody.
+/// Before ciphertext deletion, the owner step still needs the captured
+/// directory's custody: replay without that custody fails until it is
+/// attached. After deletion is recorded, replay completes without custody.
 #[test]
 fn a_crash_inside_a_withdrawal_completes_with_identical_bytes() -> TestResult {
-    for crash in ["after T1", "after the unlink", "after T2"] {
+    for crash in [
+        "after withdrawal record",
+        "after the unlink",
+        "after ciphertext deletion",
+    ] {
         let (store, export, command) = dispatched_export_store()?;
         {
             let mut sqlite = store.sqlite()?;
@@ -8595,13 +8591,13 @@ fn a_crash_inside_a_withdrawal_completes_with_identical_bytes() -> TestResult {
             if crash == "after the unlink" {
                 std::fs::remove_file(export.final_path())?;
             }
-            if crash == "after T2" {
+            if crash == "after ciphertext deletion" {
                 sqlite.delete_recipient_export_ciphertext(export.export_id)?;
             }
         }
         assert!(export.unavailable(&store)?, "{crash}");
         let without_custody = replayed_export(&mut store.host(&driver_case()?, 4_096)?)?;
-        let result = if crash == "after T2" {
+        let result = if crash == "after ciphertext deletion" {
             without_custody
         } else {
             assert_eq!(
@@ -8794,10 +8790,6 @@ fn the_signer_refuses_a_positive_owner_result_of_a_retracted_row() -> TestResult
     Ok(())
 }
 
-/// `withdraw_recipient_export_for_erasure` serves only a dispatched
-/// `export-recipient` command: another class's dispatched command is a
-/// conflict on `SQLite` and on Memory alike, and nothing is withdrawn.
-/// Memory holds no publication, so it dispatches no `export-recipient`
 #[test]
 fn only_an_export_recipient_command_withdraws() -> TestResult {
     let (store, export, _) = dispatched_export_store()?;
@@ -9230,8 +9222,6 @@ fn the_projection_follows_a_driven_request() -> TestResult {
     Ok(())
 }
 
-/// driven, and rises again with the next request's ELCG1; every projection
-/// reads the same store-wide value. Each ELCG1 still carries its own
 #[test]
 fn the_redaction_generation_rises_across_requests() -> TestResult {
     let store = driver_store()?;

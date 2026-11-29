@@ -81,7 +81,6 @@ fn timeline_record(mode: u64, name: Option<&str>, owner: Option<u64>, head: u64)
     ])
 }
 
-/// An independent canonical ustar encoder of `(name, data)` in the given
 fn ustar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for (name, data) in entries {

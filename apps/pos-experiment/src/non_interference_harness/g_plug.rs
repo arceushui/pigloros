@@ -56,8 +56,7 @@
 //! surface as the closed record "migrate-state refused" with the count of
 //! answered migrate-state requests (zero). The migration-only canary is a
 //! separate pair ([`g_plug_migration_canary_v1`]) that is non-executed
-//! `Unsupported` ([`execute_g_plug_migration_canary_v1`]) until PMF1 v2
-//! (#621).
+//! `Unsupported` ([`execute_g_plug_migration_canary_v1`]) until PMF1 v2.
 //!
 //! # Warm and cold
 //!
@@ -196,7 +195,7 @@ pub fn g_plug_permitted_input_v1(fixture_id: &str, variant: NonInterferenceVaria
 /// members differ only in their unauthorized value.
 ///
 /// # Errors
-/// Returns the #181 admission error of an invalid coordinate.
+/// Returns an admission error when the coordinate is invalid.
 pub fn g_plug_fixture_v1(
     fixture_id: &str,
     variant: NonInterferenceVariantV1,
@@ -215,7 +214,7 @@ pub fn g_plug_fixture_v1(
 /// The `NI-STATE-003` migration-only canary pair of one coordinate.
 ///
 /// # Errors
-/// Returns the #181 admission error of an invalid coordinate.
+/// Returns an admission error when the coordinate is invalid.
 pub fn g_plug_migration_canary_v1(
     variant: NonInterferenceVariantV1,
     mode: ExecutionModeV1,
@@ -233,7 +232,7 @@ pub fn g_plug_migration_canary_v1(
 /// The migration-only canary on a V1 host, which never has an NIA1.
 ///
 /// There is no migrate-state call, so an admitted pair is non-executed
-/// `Unsupported` (scoped to PMF1 v2, #621) and an invalid one `Missing`.
+/// `Unsupported` under PMF1 v2 and an invalid one `Missing`.
 #[must_use]
 pub fn execute_g_plug_migration_canary_v1(
     fixture: &NonInterferenceFixturePairV1,
@@ -1191,8 +1190,7 @@ impl ContextV1<'_> {
         encode(&Value::Array(self.rebuilt.outputs.clone()))
     }
 
-    /// Each row's surfaces in ADR-059 order. The authoritative and public
-    /// facets are the same record.
+    /// The authoritative and public facets are the same record.
     fn surfaces(&self) -> SurfacesV1 {
         let (authoritative, operational) = match self.row {
             RowV1::Tool => self.tool(),

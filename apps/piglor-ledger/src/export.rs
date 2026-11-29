@@ -1,5 +1,5 @@
 //! `piglor-ledger export` — produces a tamper-evident manifest of the
-//! current source state for offline verification (ADR-017 Decision 5).
+//! current source state for offline verification.
 //!
 //! TOML tier: entries + per-file BLAKE3 of raw file bytes (`b3sum`-compatible).
 //! Store tier: entries + signed event records (payload + signature hex).

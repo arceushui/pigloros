@@ -1,5 +1,4 @@
-//! `piglor-ledger verify` — recomputes tamper-evidence for the current
-//! source (ADR-017 Decision 5).
+//! `piglor-ledger verify` — recomputes tamper evidence for the current source.
 //!
 //! TOML tier: recomputes the b3sum-compatible BLAKE3 of each file's raw
 //! bytes and optionally compares against a previously-written [`ExportManifest`].

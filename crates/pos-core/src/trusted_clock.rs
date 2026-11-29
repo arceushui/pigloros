@@ -1,4 +1,4 @@
-//! ADR-112 trusted-clock protected-use fence.
+//! Trusted-clock fence for protected use.
 //!
 //! A protected Replay or `ReproManifest` release first commits a durable
 //! reservation sample `t_r` with `synchronous=FULL`, decides against the bound
@@ -13,8 +13,8 @@
 //! rejects implementations outside `pos-store`, `pos-runtime` and `test-support`
 //! fixtures.
 //!
-//! [`PluginTrustWallSourceV1`] is the narrower sealed wall source of the Plugin trust paths
-//! (ADR-061 revision 8). Every [`TrustedWallSourceV1`] satisfies it, and so does the
+//! [`PluginTrustWallSourceV1`] is the narrower sealed wall source for Plugin trust decisions.
+//! Every [`TrustedWallSourceV1`] satisfies it, and so does the
 //! feature-gated fixture source; the fence functions here keep [`TrustedWallSourceV1`].
 //!
 //! The handoff token cannot be constructed outside this module:
@@ -133,7 +133,7 @@ const PRINCIPAL_DIGEST_DOMAIN: &[u8] = b"pigloros.trusted-clock.operator-princip
 
 /// Seal shared with [`crate::staged_install`] and
 /// [`crate::manifest_owner_link_verifier`], whose handoff targets must be
-/// declared beside it (ADR-113 §2).
+/// declared beside it.
 pub(crate) mod sealed {
     pub trait Sealed {}
 }
@@ -373,11 +373,11 @@ pub trait TrustedWallSourceV1: sealed::Sealed + Send {
     fn sample(&mut self) -> Result<WallTime, TrustedClockErrorV1>;
 }
 
-/// Sealed wall source accepted by the Plugin trust paths (ADR-061 revision 8 decision 4).
+/// Sealed wall source accepted by Plugin trust decisions.
 ///
 /// Every [`TrustedWallSourceV1`] satisfies it through one blanket implementation. The
 /// feature-gated fixture source implements it without implementing
-/// [`TrustedWallSourceV1`], so the ADR-112 fence functions never accept it.
+/// [`TrustedWallSourceV1`], so fence functions that require that trait reject it.
 ///
 /// The trait is sealed, so no other crate can implement it:
 ///
@@ -433,8 +433,8 @@ impl FixtureEvaluationInstantV1 {
 
 /// Wall source that returns one fixture instant at every sample.
 ///
-/// It satisfies [`PluginTrustWallSourceV1`] only. It is not a [`TrustedWallSourceV1`], so the
-/// ADR-112 fence functions reject it:
+/// It satisfies [`PluginTrustWallSourceV1`] only. It is not a
+/// [`TrustedWallSourceV1`], so fence functions requiring that trait reject it:
 ///
 /// ```compile_fail,E0277
 /// use pos_core::trusted_clock::{
@@ -1130,7 +1130,7 @@ enum ReserveStepV1 {
 /// [`TrustedClockErrorV1::Rollback`] before the lock is requested.
 ///
 /// # Errors
-/// Returns the ADR-112 fail-closed outcome. Nothing changes except a committed
+/// Returns the fail-closed outcome. Nothing changes except a committed
 /// overrun latch for a pending flag of this identity.
 pub fn reserve_trusted_clock(
     store: &mut dyn TrustedClockStorePortV1,

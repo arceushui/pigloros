@@ -1,4 +1,4 @@
-//! Zero-JS static HTML renderer (ADR-017 Decision 3, Decision 7).
+//! Zero-JavaScript static HTML renderer.
 //!
 //! Hand-rolled escaping — no template engine — and byte-deterministic
 //! output for a given [`LedgerView`]. The page is self-contained (no
@@ -41,7 +41,7 @@ fn fmt_brier(p: f64) -> String {
 /// Render the HTML page for a [`LedgerView`].
 ///
 /// `pubkey_hex` is printed in the footer when `Some`; `None` produces a
-/// note that the demo tier carries no signatures (ADR-017 Decision 5b).
+/// note that the demo tier carries no signatures.
 #[must_use]
 pub fn render_html(view: &LedgerView, pubkey_hex: Option<&str>) -> String {
     let mut s = String::with_capacity(2048);
@@ -74,7 +74,7 @@ pub fn render_html(view: &LedgerView, pubkey_hex: Option<&str>) -> String {
     s.push_str("<main>\n");
     s.push_str("<h1>Prediction Ledger</h1>\n");
 
-    // Headline (ADR-017 Decision 7): counts always; mean Brier only when
+    // The headline always shows counts; mean Brier appears only when
     // n_resolved >= 1, otherwise the explicit "no Brier Score yet" copy.
     s.push_str("<p class=\"headline\">");
     let _format_result = write!(

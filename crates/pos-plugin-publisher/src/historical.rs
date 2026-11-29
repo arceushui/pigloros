@@ -1,4 +1,4 @@
-//! Retained historical verification of one Plugin release (ADR-061 revision 2).
+//! Retained historical verification of one Plugin release.
 //!
 //! A release signed before its key was rotated or destroyed must stay
 //! verifiable: the registry retains the public key forever. This module
@@ -7,7 +7,7 @@
 //!
 //! 1. [`ReleaseSignatureMathV1`]: whether field 26 is a valid signature by the
 //!    registry's retained public key over the exact 32 raw release-digest
-//!    bytes under the ADR-065 role preimage `(owner, role 3, epoch)`.
+//!    bytes for the registry's retained `(owner, role 3, epoch)` key.
 //! 2. [`SigningKeyStateV1`]: what the key registry says about that identity.
 //! 3. [`CurrentAdmissionV1`]: always `NotEvaluated`. The verifier never
 //!    consults trust policy, revocation, the release's validity interval, or
@@ -120,13 +120,13 @@ impl HistoricalReleaseVerificationV1 {
 /// bytes. The retained public key is the one the registry keeps for
 /// `(owner, PluginReleaseSigning, epoch)`, including after rotation and
 /// destruction. The signed payload is the exact 32 raw release-digest bytes
-/// under the ADR-065 role-bound preimage. No trust policy, revocation record,
-/// validity interval or clock is consulted, so the report carries
+/// with the registry's role-bound verification. No trust policy, revocation
+/// record, validity interval or clock is consulted, so the report carries
 /// [`CurrentAdmissionV1::NotEvaluated`].
 ///
 /// # Errors
-/// Returns the strict decode, closure or digest failure of the closure; the
-/// installer (#573) must treat it as fail-closed. A bad signature or an
+/// Returns the strict decode, closure or digest failure of the closure. A
+/// caller must treat it as fail-closed. A bad signature or an
 /// absent key is a report, not an error.
 pub fn verify_plugin_release_historical_v1(
     bundle: &VerifiedReleaseBundleV1,
