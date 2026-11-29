@@ -401,7 +401,7 @@ impl SystemdUnitResultObservation {
         &self.unit_path
     }
 
-    /// Return the settled `ActiveState`: `inactive` or `failed`.
+    /// Return the observed `ActiveState`: `inactive`, `failed`, or `deactivating`.
     #[must_use]
     pub fn active_state(&self) -> &str {
         &self.state.active_state

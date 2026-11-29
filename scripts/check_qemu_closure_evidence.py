@@ -228,11 +228,11 @@ RUNTIME_STOPPED = re.compile(
 EXECUTE_DIGESTS = ("rqe1", "koe1", "tme1", "agr1")
 EXECUTE_RAW = ("agr1", "spr1", "spy1")
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
-# PID 1's lines for a unit other than the runtime. "Deactivated successfully" is what systemd
-# v260.5 says for Result=success: the only source of the unit result that R9's table, "to be
-# confirmed against v260.2", needs.
+# PID 1's line for a PiglorOS attempt unit (`pigloros-attempt-<32-hex>.service`). "Deactivated
+# successfully" is what systemd v260.5 says for Result=success: the only source of the unit result
+# that R9's table, "to be confirmed against v260.2", needs.
 ATTEMPT_DEACTIVATED = re.compile(
-    r"^\[[^\]]+\] \S+ systemd\[1\]: (?!piglor-sandbox-runtime\.service)\S+\.service: "
+    r"^\[[^\]]+\] \S+ systemd\[1\]: pigloros-attempt-[0-9a-f]{32}\.service: "
     r"Deactivated successfully\.$", re.M)
 PROVIDER_BINARY_PATH = re.compile(r"/var/lib/pigloros/sandbox/providers/[0-9a-f]{64}")
 RUNTIME_UNIT_PROPERTIES = {
@@ -1450,11 +1450,20 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
         value = seen.get(key, [""])
         if len(value) != 1 or not HEX_DIGEST.fullmatch(value[0]) or value[0] == "0" * 64:
             raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
-    if not any(key[:2] == ("raw", "sau1") for key in seen) or ("events",) not in seen:
+    sau1_keys = [key for key in seen if key[:2] == ("raw", "sau1")]
+    if not sau1_keys:
+        raise EvidenceError(f"the {name} execute report names no SAU1 record or no events")
+    for key in sau1_keys:
+        value = seen[key]
+        if (len(key) != 3 or not key[2].isdigit() or len(value) != 1
+                or not HEX_DIGEST.fullmatch(value[0]) or value[0] == "0" * 64):
+            raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
+    events = seen.get(("events",))
+    if events is None or len(events) != 1 or not events[0]:
         raise EvidenceError(f"the {name} execute report names no SAU1 record or no events")
     if not ATTEMPT_DEACTIVATED.search(evidence.text(f"{base}/attempt-journal")):
         raise EvidenceError(f"the {name} attempt unit has no Deactivated successfully line from systemd[1]")
-    return {"outcome": "Completed", "events": seen[("events",)][0]}
+    return {"outcome": "Completed", "events": events[0]}
 
 
 def check_daemon_case(evidence: Evidence, name: str) -> dict:

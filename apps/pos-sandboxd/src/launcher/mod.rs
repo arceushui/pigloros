@@ -90,7 +90,7 @@ pub const TERMINAL_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_s
 /// | 73 | the adapter exec failed |
 /// | 74 | the adapter's ELF header could not be read |
 /// | 75 | the adapter is not a 64-bit little-endian ELF executable for this architecture |
-/// | 100 + n | the adapter could not be opened beneath the root, with OS error number n (at most 27) |
+/// | 100 + n | the adapter could not be opened beneath the root, with OS error number n (at most 127; statuses 100..=227) |
 #[must_use]
 pub fn failure_status(error: &LauncherError) -> u8 {
     match error {

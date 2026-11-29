@@ -1405,23 +1405,6 @@ esac
         self.assertIn("error: unsupported URI", result.stderr)
 
 
-# The mount points that the attempt unit's properties (apps/pos-sandboxd/src/hardening.rs and
-# transient_unit.rs) mount onto in the provider root image. systemd cannot create a mount point in
-# the read-only erofs root, so the evidence image must hold each one.
-ROOT_MOUNT_POINTS = {
-    "dev": "PrivateDevices, PrivateIPC, ProtectKernelLogs (/dev/kmsg)",
-    "proc": "PrivatePIDs, ProtectProc, ProcSubset, ProtectKernelTunables (/proc/sys)",
-    "sys": "ProtectKernelTunables, ProtectControlGroups (/sys/fs/cgroup)",
-    "run": "ProtectSystem, ProtectHome (/run/user)",
-    "tmp": "the unit-private /tmp",
-    "var/tmp": "the unit-private /var/tmp",
-    "work": "TemporaryFileSystem /work (ELM1 WorkBytes)",
-    "home": "ProtectHome",
-    "root": "ProtectHome",
-    ".pigloros/release-launcher": "the bind-mounted launcher (LAUNCHER_DESTINATION)",
-}
-
-
 # Every property of apps/pos-sandboxd/src/hardening.rs, with the mount points of the provider root
 # image it needs, or () for a property that mounts nothing onto the root. A new property fails the
 # test below until someone classifies it here.

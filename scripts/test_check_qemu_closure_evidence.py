@@ -575,7 +575,10 @@ EXECUTE_REPORT = ("execute\texecuted\noutcome\tCompleted\nevents\t1,2,3\nready1\
                   "release1\tpresent\n" + f"rqe1\t{D1}\nkoe1\t{D2}\ntme1\t{D3}\nagr1\t{D1}\n"
                   + f"raw\tagr1\t{D2}\nraw\tspr1\t{D3}\nraw\tspy1\t{D1}\nraw\tsau1\t0\t{D2}\n"
                   + f"raw\tsau1\t1\t{D3}\noutput\t6\t{D1}\n")
-ATTEMPT_JOURNAL = (f"[ 110.0] {HOST} systemd[1]: piglor-attempt-0.service: Deactivated successfully.\n")
+ATTEMPT_JOURNAL = (
+    f"[ 110.0] {HOST} systemd[1]: "
+    "pigloros-attempt-0123456789abcdef0123456789abcdef.service: Deactivated successfully.\n"
+)
 
 
 def daemon_files() -> dict[str, bytes | str]:
@@ -1640,7 +1643,11 @@ class EvidenceTests(unittest.TestCase):
               for key, digest in (("agr1", D2), ("spr1", D3), ("spy1", D1))],
             (edit("raw\tspy1\t" + D1 + "\n", ""), "no nonzero digest for raw spy1"),
             (edit(f"raw\tsau1\t0\t{D2}\nraw\tsau1\t1\t{D3}\n", ""), "no SAU1 record"),
+            (edit(f"raw\tsau1\t0\t{D2}", f"raw\tsau1\tbad\t{D2}"), "no nonzero digest for raw sau1 bad"),
+            (edit(f"raw\tsau1\t0\t{D2}", f"raw\tsau1\t0\t{zero}"), "no nonzero digest for raw sau1 0"),
             (edit("events\t1,2,3\n", ""), "no SAU1 record or no events"),
+            (edit("events\t1,2,3", "events\t"), "no SAU1 record or no events"),
+            (edit("events\t1,2,3", "events\t1,2,3\textra"), "no SAU1 record or no events"),
             # An `agr1` line is not satisfied by `raw agr1` alone, nor the other way round.
             (edit(f"agr1\t{D1}\nraw", "raw"), "no nonzero digest for agr1"),
             (lambda f: f.update({report: EXECUTE_REPORT + "outcome\tCompleted\n"}), "malformed or repeated"),
@@ -1653,6 +1660,9 @@ class EvidenceTests(unittest.TestCase):
             (lambda f: f.update({report: EXECUTE_REPORT + "stray\n"}), "malformed or repeated"),
             (lambda f: f.update({journal: ""}), "no Deactivated successfully"),
             (lambda f: f.update({journal: DEACTIVATED}), "no Deactivated successfully"),
+            (lambda f: f.update({
+                journal: f"[ 110.0] {HOST} systemd[1]: systemd-sysctl.service: Deactivated successfully.\n"
+            }), "no Deactivated successfully"),
             (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("successfully", "with result")}),
              "no Deactivated successfully"),
             (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("systemd[1]", "other[7]")}),
