@@ -352,6 +352,7 @@ fn lookup_receipt(
                 .map_err(ActionCommandError::Admission)
         })
         .map_err(host_action_error)
+        // Flatten the host's refusal and the lookup's own failure into one.
         .and_then(std::convert::identity)
         .and_then(|lookup| retained_receipt_lookup(sender, timeline, lookup))
 }
@@ -595,9 +596,10 @@ fn scan_backwards(
         bytes: 0,
     };
     loop {
-        match scan.scan_chunk(host, elapsed()) {
-            Ok(None) => {}
-            ended => return ended.map(|found| found.unwrap_or(LastSimulatedActionV1::Absent)),
+        // `Ok(None)` reads the next chunk; an answer or a failure ends the
+        // scan.
+        if let Some(ended) = scan.scan_chunk(host, elapsed()).transpose() {
+            return ended;
         }
     }
 }
