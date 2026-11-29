@@ -247,7 +247,9 @@ def _check_row(row: list[str]) -> tuple[Any, ...]:
         return (name,)
     if name in ("rqe1", "koe1", "tme1") and len(fields) == 1 and HEX.match(fields[0]):
         return (name,)
-    if name in ("outcome", "events", "agr1") and len(fields) == 1:
+    if name == "outcome" and len(fields) == 1 and fields[0]:
+        return (name,)
+    if name in ("events", "agr1") and len(fields) == 1:
         return (name,)
     if name == "output" and len(fields) == 2 and fields[0].isascii() and fields[0].isdigit():
         return (name,) if DIGEST.match(fields[1]) else ()
@@ -465,7 +467,7 @@ def _judge_entry(case: dict[str, Any], root_fd: int) -> dict[str, Any]:
     try:
         files = _read_case(root_fd, case["id"])
     except EvidenceError as error:
-        return _failed({"id": case["id"]}, "malformed_evidence", str(error))
+        return _failed({"id": case["id"]}, "malformed_evidence", str(error)[:SHOWN_LIMIT])
     verdict = judge_case(case, files["execute-report"], files["leftovers"])
     if files["timings"] is None:
         return verdict
@@ -473,8 +475,8 @@ def _judge_entry(case: dict[str, Any], root_fd: int) -> dict[str, Any]:
         verdict["timings"] = parse_timings(files["timings"])
     except EvidenceError as error:
         if verdict["status"] != "failed":
-            return _failed({"id": case["id"]}, "malformed_evidence", str(error))
-        verdict["note"] = "; ".join(filter(None, [verdict.get("note"), str(error)]))
+            return _failed({"id": case["id"]}, "malformed_evidence", str(error)[:SHOWN_LIMIT])
+        verdict["note"] = "; ".join(filter(None, [verdict.get("note"), str(error)[:SHOWN_LIMIT]]))
     return verdict
 
 

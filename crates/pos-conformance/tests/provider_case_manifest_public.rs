@@ -2,9 +2,9 @@
 //! vector is exactly what the code states, byte for byte, and it names every
 //! case once.
 //!
-//! After a deliberate change of the cases, rewrite the vector with
-//! `cargo test -p pos-conformance --test provider_case_manifest_public --
-//! --ignored regenerate`, and review the diff.
+//! After a deliberate change of the cases, update
+//! `tests/vectors/provider-cases-v1.json` from `case_manifest_v1()`
+//! pretty-printed with a trailing newline, and review the diff.
 
 use pos_conformance::{case_manifest_v1, ProviderConformanceCase};
 use serde_json::Value;
@@ -24,17 +24,6 @@ fn the_committed_vector_is_what_the_code_states() -> TestResult {
     let committed: Value = serde_json::from_str(COMMITTED)?;
     assert_eq!(committed, case_manifest_v1());
     assert_eq!(COMMITTED, vector_text()?);
-    Ok(())
-}
-
-#[test]
-#[ignore = "rewrites the committed vector; run it by name after a deliberate change"]
-fn regenerate_the_committed_vector() -> TestResult {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/vectors/provider-cases-v1.json"
-    );
-    std::fs::write(path, vector_text()?)?;
     Ok(())
 }
 
