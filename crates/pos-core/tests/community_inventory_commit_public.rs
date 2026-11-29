@@ -219,3 +219,44 @@ fn the_digest_is_the_cpc1_inventory_field() -> TestResult {
     assert_eq!(commit.to_canonical_cbor().as_slice(), rebuilt.as_slice());
     Ok(())
 }
+
+#[test]
+fn errors_follow_identity_then_overflow_then_order() {
+    let unsorted = [
+        entry(Class::Export, 2, 1, true),
+        entry(Class::Export, 1, 1, true),
+    ];
+    assert_eq!(actual(u64::MAX, &unsorted), Err(Error::BoundsExceeded));
+    let zero = TimelineId::from_ulid(ulid::Ulid::from_bytes([0; 16]));
+    assert_eq!(
+        inventory_digest(zero, generation(), u64::MAX, &unsorted, &[]),
+        Err(Error::InvalidBinding)
+    );
+    assert_eq!(
+        inventory_digest(timeline(), generation(), u64::MAX, &unsorted, &[hash(1)]),
+        Err(Error::InvalidBinding)
+    );
+}
+
+/// Counts at and beyond the one-byte array header (24) and the two-byte
+/// one (256). Artifact classes are the closed codes 0 to 6, so a class code
+/// never leaves the one-byte form.
+#[test]
+fn long_ref_lists_use_wider_array_headers() -> TestResult {
+    for count in [23_u16, 24, 255, 256] {
+        let refs: Vec<Ref> = (0..count)
+            .map(|index| {
+                let mut digest = [0; 32];
+                digest[..2].copy_from_slice(&index.to_be_bytes());
+                Ref {
+                    artifact_class: Class::Export,
+                    artifact_digest: Hash::from_bytes(digest),
+                    registration_address: hash(1),
+                    required: true,
+                }
+            })
+            .collect();
+        assert_eq!(actual(7, &refs)?, expected(7, &refs)?);
+    }
+    Ok(())
+}

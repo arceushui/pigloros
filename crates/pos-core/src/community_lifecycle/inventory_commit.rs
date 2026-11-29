@@ -47,9 +47,10 @@ impl CommunityInventoryRefV1 {
 /// only so that a nonempty list is refused.
 ///
 /// # Errors
-/// Returns `InvalidBinding` for a zero Timeline or generation, unsorted or
-/// duplicate refs, or a nonempty disposition list; `BoundsExceeded` when
-/// `prior + 1` overflows.
+/// Returns `InvalidBinding` for a zero Timeline or generation or a nonempty
+/// disposition list; then `BoundsExceeded` when `prior + 1` overflows; then
+/// `InvalidBinding` for unsorted or duplicate refs. The first failing check
+/// in that order wins.
 pub fn community_inventory_commit_digest_v1(
     timeline: TimelineId,
     generation: [u8; 16],
