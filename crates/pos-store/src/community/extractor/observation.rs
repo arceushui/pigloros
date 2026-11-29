@@ -31,9 +31,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pos_core::community_lifecycle::{
-    community_catalogue_owner_reference_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
-    CommunityArtifactPurposeV1, CommunityEventSourceV1, CommunityInputGroupV1,
-    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1,
+    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
+    CommunityEventSourceV1, CommunityInputGroupV1, CommunityInputIndexV1,
+    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeInputV1, CommunityNativeNodeKindV1,
     CommunityNativeNodeV1, CommunityObservationSourceV1, CommunityObservationValueV1,
     CommunityTypedInputRefV1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
@@ -102,6 +102,8 @@ struct SourceRef {
 enum Child {
     /// A record named by its family and logical digest.
     Plain([u8; 4], Hash),
+    /// A group `InputIndex` CPN1, which is not the Observation CPN1.
+    Group(Hash),
     /// A CES1 named by its whole ref.
     Source(SourceRef),
 }
@@ -143,9 +145,18 @@ struct Known {
     index: Option<usize>,
     edge: ArtifactChildEdgeV1,
     source: Option<(Hash, Hash)>,
+    observation: bool,
 }
 
 impl Known {
+    /// A batch record, or a retained CES1 that is `TimelineReplay` and
+    /// required.
+    fn replayable(&self) -> bool {
+        self.index.is_some()
+            || (self.edge.artifact_class == ErasureArtifactClassV1::TimelineReplay
+                && self.edge.required)
+    }
+
     /// Whether this is the record a CES1 ref names.
     fn is(&self, reference: &SourceRef) -> bool {
         self.edge.registration_address == reference.address
@@ -268,20 +279,16 @@ fn check_header(authenticated: &Authenticated, magic: [u8; 4], cover: Hash) -> R
     }
 }
 
-/// A CES1 of this generation's catalogue owner, with the horizon of its
-/// header, under its own source scope as cover.
+/// A CES1 under its own source scope as cover. Its owner reference and
+/// scope are bound by the Observation CPN1's ref to it (and a retained one
+/// by the ref the same way); its other fields by its digest, which that ref
+/// and the CPE1 rows name.
 fn read_source(
     authenticated: &Authenticated,
-    input: &CommunityObservationBatchInputV1<'_>,
+    _input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<Facts, Error> {
     let source = CommunityEventSourceV1::from_canonical_cbor(&authenticated.plaintext)?;
     let fields = source.as_input();
-    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
-    if fields.owner_reference != owner
-        || fields.evidence_not_after_micros != authenticated.header.evidence_not_after_micros
-    {
-        return Err(Error::InvalidBinding);
-    }
     Ok(Facts {
         source: Some((fields.owner_reference, fields.source_scope_binding_digest)),
         ..Facts::plain(source.digest(), fields.source_scope_binding_digest)
@@ -360,35 +367,56 @@ fn check_node(
     input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<bool, Error> {
     let fields = node.as_input();
-    let header = &authenticated.header;
+    // An `InputIndex` node's content is fixed to CIB1 by the codec.
     let (observation, content) = match fields.kind {
         CommunityNativeNodeKindV1::Observation => (true, *b"COV1"),
-        CommunityNativeNodeKindV1::InputIndex => (false, *b"CIB1"),
+        CommunityNativeNodeKindV1::InputIndex => (false, fields.content.record_magic),
         _ => return Err(Error::InvalidBinding),
     };
-    let facts = (
-        fields.content.record_magic,
-        fields.store_incarnation,
-        (fields.timeline, fields.generation),
-        fields.scope_binding_digest,
-        fields.authorization_digest,
-        fields.provenance_digest,
-        fields.evidence_not_after_micros,
-    );
-    let required = (
-        content,
-        input.store_incarnation,
-        (header.timeline, header.generation),
-        input.scope_cover_digest,
-        input.authority_request_digest,
-        authenticated.provenance,
-        header.evidence_not_after_micros,
-    );
-    if facts == required {
+    if node_binding(fields) == required_binding(authenticated, input, content) {
         Ok(observation)
     } else {
         Err(Error::InvalidBinding)
     }
+}
+
+/// What a node binds: its content family, store, Timeline and generation,
+/// cover, authority, provenance and horizon.
+type NodeBinding = ([u8; 4], [u8; 16], (TimelineId, [u8; 16]), [Hash; 3], u64);
+
+/// The binding the CPN1's own fields give.
+const fn node_binding(fields: &CommunityNativeNodeInputV1<'_>) -> NodeBinding {
+    (
+        fields.content.record_magic,
+        fields.store_incarnation,
+        (fields.timeline, fields.generation),
+        [
+            fields.scope_binding_digest,
+            fields.authorization_digest,
+            fields.provenance_digest,
+        ],
+        fields.evidence_not_after_micros,
+    )
+}
+
+/// The binding the batch requires of a CPN1 over `content`.
+const fn required_binding(
+    authenticated: &Authenticated,
+    input: &CommunityObservationBatchInputV1<'_>,
+    content: [u8; 4],
+) -> NodeBinding {
+    let header = &authenticated.header;
+    (
+        content,
+        input.store_incarnation,
+        (header.timeline, header.generation),
+        [
+            input.scope_cover_digest,
+            input.authority_request_digest,
+            authenticated.provenance,
+        ],
+        header.evidence_not_after_micros,
+    )
 }
 
 /// The logical children a node's inputs name: each CES1 ref, each group
@@ -404,7 +432,7 @@ fn input_children(index: CommunityInputIndexV1<'_>) -> Result<Vec<Child>, Error>
         CommunityInputIndexV1::Grouped { groups, .. } => Ok(groups
             .iter()
             .flatten()
-            .map(|group| Child::Plain(*b"CPN1", group.node_digest))
+            .map(|group| Child::Group(group.node_digest))
             .collect()),
         CommunityInputIndexV1::Empty => Ok(Vec::new()),
     }
@@ -437,15 +465,26 @@ const fn ref_child(input: CommunityTypedInputRefV1<'_>) -> Result<Option<Child>,
 /// closure: a missing one leaves a child unresolved or no root, a second one
 /// is unreachable).
 fn check_set(read: &[Read], input: &CommunityObservationBatchInputV1<'_>) -> Result<(), Error> {
-    if read.iter().filter(|read| read.magic == *b"CPE1").count() != 1 {
-        return Err(Error::InvalidBinding);
-    }
+    check_roles(read)?;
     let known = known_records(read, input)?;
     let edges = read
         .iter()
         .map(|read| resolve_record(read, &known))
         .collect::<Result<Vec<_>, Error>>()?;
     check_closure(read, &edges)
+}
+
+/// Exactly one COV1, one CPE1 and one Observation CPN1: a second Observation
+/// node could otherwise be listed as a group child, making a second COV1 and
+/// node reachable.
+fn check_roles(read: &[Read]) -> Result<(), Error> {
+    let once = |family: [u8; 4]| read.iter().filter(|read| read.magic == family).count() == 1;
+    let observations = read.iter().filter(|read| read.facts.observation).count();
+    if once(*b"COV1") && once(*b"CPE1") && observations == 1 {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
 }
 
 /// Every batch record and retained CES1 by `(family, logical digest)`; an
@@ -456,15 +495,32 @@ fn known_records(
     input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<BTreeMap<([u8; 4], Hash), Known>, Error> {
     let mut known = BTreeMap::new();
-    let batch = read.iter().enumerate().map(|(index, read)| {
+    for (identity, record) in batch_known(read).chain(retained_known(input)) {
+        if !record.replayable() || known.insert(identity, record).is_some() {
+            return Err(Error::InvalidBinding);
+        }
+    }
+    Ok(known)
+}
+
+/// Each batch record by identity.
+fn batch_known(read: &[Read]) -> impl Iterator<Item = (([u8; 4], Hash), Known)> + '_ {
+    read.iter().enumerate().map(|(index, read)| {
         let known = Known {
             index: Some(index),
             edge: edge_of(&read.record),
             source: read.facts.source,
+            observation: read.facts.observation,
         };
         ((read.magic, read.facts.logical), known)
-    });
-    let retained = input.retained_sources.iter().map(|retained| {
+    })
+}
+
+/// Each retained CES1 by identity.
+fn retained_known<'a>(
+    input: &'a CommunityObservationBatchInputV1<'a>,
+) -> impl Iterator<Item = (([u8; 4], Hash), Known)> + 'a {
+    input.retained_sources.iter().map(|retained| {
         let known = Known {
             index: None,
             edge: retained.edge,
@@ -472,18 +528,10 @@ fn known_records(
                 retained.owner_reference,
                 retained.source_scope_binding_digest,
             )),
+            observation: false,
         };
         ((*b"CES1", retained.digest), known)
-    });
-    for (identity, record) in batch.chain(retained) {
-        let replay = record.index.is_some()
-            || (record.edge.artifact_class == ErasureArtifactClassV1::TimelineReplay
-                && record.edge.required);
-        if !replay || known.insert(identity, record).is_some() {
-            return Err(Error::InvalidBinding);
-        }
-    }
-    Ok(known)
+    })
 }
 
 /// The batch indices of one record's children, which its ARD1 lists
@@ -511,6 +559,10 @@ fn resolve_record(
 fn resolve_child(child: &Child, known: &BTreeMap<([u8; 4], Hash), Known>) -> Result<Known, Error> {
     let found = match child {
         Child::Plain(magic, digest) => known.get(&(*magic, *digest)).copied(),
+        Child::Group(digest) => known
+            .get(&(*b"CPN1", *digest))
+            .copied()
+            .filter(|known| !known.observation),
         Child::Source(reference) => known
             .get(&(*b"CES1", reference.digest))
             .copied()

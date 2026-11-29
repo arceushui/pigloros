@@ -19,13 +19,14 @@ use pos_core::community_lifecycle::{
     CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
     CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
     CommunityDurableProfileV1, CommunityEventSourceV1, CommunityInputIndexV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityNativeNodeKindV1,
-    CommunityNativeNodeV1, CommunityObjectBindingV1, CommunityObservationSourceV1,
-    CommunityObservationValueV1, CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1,
-    CommunityProducerBindingV1, CommunityProfileMemberV1, CommunityProfileRetentionV1,
-    CommunityProtectionSizesV1, CommunityRecordKindsV1, CommunityReducerBindingV1,
-    CommunityScopeBindingV1, CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
-    CommunityTypedInputRefV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityNativeNodeInputV1,
+    CommunityNativeNodeKindV1, CommunityNativeNodeV1, CommunityObjectBindingV1,
+    CommunityObservationSourceInputV1, CommunityObservationSourceV1,
+    CommunityObservationValueInputV1, CommunityObservationValueV1, CommunityOriginalProvenanceV1,
+    CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
+    CommunityReducerBindingV1, CommunityScopeBindingV1, CommunitySourceCatalogueV1,
+    CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -1634,6 +1635,9 @@ struct Minted {
     /// variants of them.
     cov_bytes: Vec<u8>,
     node_bytes: Vec<u8>,
+    proof_bytes: Vec<u8>,
+    /// The CAR1 host provenance of the CPN1s: the evidence's CPV1 digest.
+    provenance: Hash,
 }
 
 fn cohort_key(
@@ -1735,13 +1739,13 @@ impl Minted {
 }
 
 fn mint_batch() -> Fallible<Minted> {
-    mint_with_ces_cover(None)
+    mint_with(3, None)
 }
 
-/// A minted materialization whose CES1 key covers with `ces_cover` instead
-/// of the CES1's own scope.
-fn mint_with_ces_cover(ces_cover: Option<Hash>) -> Fallible<Minted> {
-    let history = history(3, EVENT_TYPE, None)?;
+/// A minted materialization of `events` Events whose CES1 key covers with
+/// `ces_cover` instead of the CES1's own scope.
+fn mint_with(events: usize, ces_cover: Option<Hash>) -> Fallible<Minted> {
+    let history = history(events, EVENT_TYPE, None)?;
     let root = history.root;
     let installed = Installed::new(vec![RULE])?;
     let members = installed.members()?;
@@ -1792,6 +1796,8 @@ fn mint_with_ces_cover(ces_cover: Option<Hash>) -> Fallible<Minted> {
         root,
         cov_bytes: sources.observation_value().to_vec(),
         node_bytes: records.observation_node.to_vec(),
+        proof_bytes: records.source_proof.to_vec(),
+        provenance,
     })
 }
 
@@ -2071,19 +2077,34 @@ fn the_observation_extractor_binds_each_record_to_its_cover_kind_children_and_ow
     Ok(())
 }
 
-/// A record too short to name its family, an unknown family and a known
-/// family over a malformed plain record are refused.
+/// A record too short to name its family and an unknown family are refused
+/// with `InvalidBinding` beside a complete materialization, and a known
+/// family over a malformed plain record is refused too.
 #[test]
 fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> TestResult {
     let mut minted = mint_batch()?;
     let provenance = hash(0x78);
     let samples: [&[u8]; 3] = [b"abc", b"\x82\x44ABCDEF", b"\x82\x44COV1garbage"];
+    let mut strays = Vec::new();
     for sample in samples {
-        let stray = protect_record(&mut minted.union_key, sample, (provenance, &[]))?;
-        let mut records = whole(&minted);
-        records[3] = &stray;
-        assert!(extract_batch(&minted, &records, &[]).is_err());
+        strays.push(protect_record(
+            &mut minted.union_key,
+            sample,
+            (provenance, &[]),
+        )?);
     }
+    let verdicts: Vec<_> = strays
+        .iter()
+        .map(|stray| {
+            let mut records = whole(&minted);
+            records.push(stray);
+            extract_batch(&minted, &records, &[])
+        })
+        .collect();
+    assert_eq!(verdicts[0], Err(Error::InvalidBinding));
+    assert_eq!(verdicts[1], Err(Error::InvalidBinding));
+    assert!(verdicts[2].is_err());
+    assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(6));
     Ok(())
 }
 
@@ -2208,12 +2229,271 @@ fn a_grouped_cut_is_admitted_with_its_groups_and_retained_sources() -> TestResul
 /// names the very record that was protected), so only the cover differs.
 #[test]
 fn a_ces1_under_another_cover_is_refused_by_the_cover_alone() -> TestResult {
-    let minted = mint_with_ces_cover(Some(hash(0x5a)))?;
+    let minted = mint_with(3, Some(hash(0x5a)))?;
     assert_eq!(
         extract_batch(&minted, &whole(&minted), &[]),
         Err(Error::InvalidBinding)
     );
     let honest = mint_batch()?;
     assert_eq!(extract_batch(&honest, &whole(&honest), &[]), Ok(6));
+    Ok(())
+}
+
+/// A scalar edit of a CPN1's fields.
+type NodeEdit = for<'a> fn(&mut CommunityNativeNodeInputV1<'a>);
+
+/// The honest Observation CPN1 of `minted` with `input` instead of its
+/// fields, over the same COV1 and CES1 children.
+fn protect_node(
+    minted: &mut Minted,
+    input: CommunityNativeNodeInputV1<'_>,
+) -> Fallible<CommunityProtectedRecordV1> {
+    let bytes = CommunityNativeNodeV1::new(input)?.to_canonical_cbor();
+    let mut children = vec![&minted.cov];
+    children.extend(minted.ces.iter());
+    protect_record(
+        &mut minted.union_key,
+        &bytes,
+        (minted.provenance, &children),
+    )
+}
+
+/// `minted` with its Observation CPN1 (index 5) replaced by `node`.
+fn with_node(minted: &Minted, node: &CommunityProtectedRecordV1) -> Result<usize, Error> {
+    let mut records = whole(minted);
+    records[5] = node;
+    extract_batch(minted, &records, &[])
+}
+
+/// Each single field of the Observation CPN1 that the batch binds, a
+/// content family that is not the COV1, an unknown node kind, a typed input
+/// that is not a CES1 and an empty input index are refused, one at a time.
+#[test]
+fn the_observation_extractor_binds_each_field_of_the_observation_cpn1() -> TestResult {
+    let mut minted = mint_batch()?;
+    let node_bytes = minted.node_bytes.clone();
+    let honest = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
+    let edits: [NodeEdit; 10] = [
+        |input| input.store_incarnation = [0x0b; 16],
+        |input| input.timeline = TimelineId::new(),
+        |input| input.generation = [0xee; 16],
+        |input| input.scope_binding_digest = hash(0x61),
+        |input| input.authorization_digest = hash(0x62),
+        |input| input.provenance_digest = hash(0x63),
+        |input| input.evidence_not_after_micros = HORIZON - 1,
+        |input| input.content.record_magic = *b"CIB1",
+        |input| input.kind = CommunityNativeNodeKindV1::HostProgress,
+        |input| input.input_index = CommunityInputIndexV1::Empty,
+    ];
+    for edit in edits {
+        let mut input = *honest.as_input();
+        edit(&mut input);
+        let node = protect_node(&mut minted, input)?;
+        assert_eq!(with_node(&minted, &node), Err(Error::InvalidBinding));
+    }
+    let foreign = [CommunityTypedInputRefV1::Native(honest.reference())];
+    let mut input = *honest.as_input();
+    input.input_index =
+        CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&foreign));
+    let node = protect_node(&mut minted, input)?;
+    assert_eq!(with_node(&minted, &node), Err(Error::InvalidBinding));
+    Ok(())
+}
+
+/// A scalar edit of a CPE1's fields.
+type SourceEdit = fn(&mut CommunityObservationSourceInputV1);
+
+/// A scalar edit of a COV1's fields.
+type ValueEdit = for<'a> fn(&mut CommunityObservationValueInputV1<'a>);
+
+/// The CPE1 binds the Timeline, generation, `M_id` and authority of the
+/// batch, each alone (no record names it, so only its own checks can refuse).
+#[test]
+fn the_observation_extractor_binds_each_field_of_the_cpe1() -> TestResult {
+    let mut minted = mint_batch()?;
+    let proof_bytes = minted.proof_bytes.clone();
+    let proof = CommunityObservationSourceV1::from_canonical_cbor(&proof_bytes)?;
+    let edits: [SourceEdit; 4] = [
+        |input| input.timeline = TimelineId::new(),
+        |input| input.generation = [0xee; 16],
+        |input| input.operation_id = [0x42; 16],
+        |input| input.authority_request_digest = hash(0x64),
+    ];
+    for edit in edits {
+        let mut input = proof.as_input().clone();
+        edit(&mut input);
+        let bytes = CommunityObservationSourceV1::new(input)?.to_canonical_cbor();
+        let record = protect_record(&mut minted.union_key, &bytes, (minted.provenance, &[]))?;
+        let mut records = whole(&minted);
+        records[4] = &record;
+        assert_eq!(
+            extract_batch(&minted, &records, &[]),
+            Err(Error::InvalidBinding)
+        );
+    }
+    Ok(())
+}
+
+/// The COV1 binds the Timeline, generation and `M_id`, each alone: the CPN1
+/// is rebuilt over the changed COV1, so only the COV1's own check refuses.
+#[test]
+fn the_observation_extractor_binds_each_field_of_the_cov1() -> TestResult {
+    let mut minted = mint_batch()?;
+    let (cov_bytes, node_bytes) = (minted.cov_bytes.clone(), minted.node_bytes.clone());
+    let honest = CommunityObservationValueV1::from_canonical_cbor(&cov_bytes)?;
+    let node = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
+    let edits: [ValueEdit; 3] = [
+        |input| input.timeline = TimelineId::new(),
+        |input| input.generation = [0xee; 16],
+        |input| input.operation_id = [0x42; 16],
+    ];
+    for edit in edits {
+        let mut value = *honest.as_input();
+        edit(&mut value);
+        let value = CommunityObservationValueV1::new(value)?;
+        let cov = protect_record(
+            &mut minted.union_key,
+            &value.to_canonical_cbor(),
+            (minted.provenance, &[]),
+        )?;
+        let mut input = *node.as_input();
+        input.content.logical_digest = value.digest();
+        let mut children = vec![&cov];
+        children.extend(minted.ces.iter());
+        let bytes = CommunityNativeNodeV1::new(input)?.to_canonical_cbor();
+        let rebuilt = protect_record(
+            &mut minted.union_key,
+            &bytes,
+            (minted.provenance, &children),
+        )?;
+        let mut records = whole(&minted);
+        records[3] = &cov;
+        records[5] = &rebuilt;
+        assert_eq!(
+            extract_batch(&minted, &records, &[]),
+            Err(Error::InvalidBinding)
+        );
+    }
+    Ok(())
+}
+
+/// A second Observation CPN1, in either order, is refused: a materialization
+/// has exactly one (a second COV1 is only reachable through a grouped node,
+/// which this fixture cannot build).
+#[test]
+fn the_observation_extractor_refuses_a_second_observation_or_cov1() -> TestResult {
+    let mut minted = mint_batch()?;
+    let node_bytes = minted.node_bytes.clone();
+    let honest = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
+    let mut input = *honest.as_input();
+    input.node_ordinal += 1;
+    let second = protect_node(&mut minted, input)?;
+    let mut after = whole(&minted);
+    after.push(&second);
+    let mut before = whole(&minted);
+    before.insert(0, &second);
+    for records in [after, before] {
+        assert_eq!(
+            extract_batch(&minted, &records, &[]),
+            Err(Error::InvalidBinding)
+        );
+    }
+    Ok(())
+}
+
+/// An empty cut (no CES1, the `SourceGenesis` input) is admitted.
+#[test]
+fn an_empty_cut_is_admitted_by_the_observation_extractor() -> TestResult {
+    let minted = mint_with(0, None)?;
+    assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(3));
+    Ok(())
+}
+
+/// A fork child's batch: the CES1s owned by the parent and by the child sit
+/// under two per-owner cohort keys, each under its owner's source scope; a
+/// child-owned CES1 under the parent's key is refused. `wrong` protects the
+/// third CES1 (the first the child owns) under the parent's key.
+/// A fork child's expectation, its records and its three cohort keys.
+type Forked = (
+    Expect,
+    Vec<CommunityProtectedRecordV1>,
+    [CommunityArtifactProtectorV1; 3],
+);
+
+fn mint_forked(wrong: bool) -> Fallible<Forked> {
+    let history = grown_history(3, EVENT_TYPE, (Some(2), 2))?;
+    let (root, child) = (history.root, history.child.ok_or("a child")?);
+    let installed = Installed::new(vec![RULE])?;
+    let members = installed.members()?;
+    let catalogue = installed.catalogue()?;
+    let profile = profile(&members, catalogue.digest())?;
+    let sources = prepare(&history, &installed, honest_stitched(&history)?)??;
+    let root_scope = scope_set(vec![scope_row(hash(0x71), root, child, &profile)?])?;
+    let child_scope = scope_set(vec![scope_row(hash(0x70), child, child, &profile)?])?;
+    let operation_id = sources.operation_id();
+    let mut root_key = cohort_key(child, operation_id, (root_scope, root_scope))?;
+    let mut child_key = cohort_key(child, operation_id, (child_scope, child_scope))?;
+    let mut batch = Vec::new();
+    for (index, bytes) in sources.event_sources().enumerate() {
+        let key = if index >= 2 && !(wrong && index == 2) {
+            &mut child_key
+        } else {
+            &mut root_key
+        };
+        batch.push(protect_record(key, bytes, (hash(0x78), &[]))?);
+    }
+    let registrations: Vec<Hash> = batch
+        .iter()
+        .map(|record| record.registration().address())
+        .collect();
+    let mut owners = [root, child];
+    owners.sort_by_key(|owner| id(*owner));
+    let authority: Vec<_> = owners.iter().map(|owner| (*owner, hash(0x90))).collect();
+    let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
+    let records = sources.finish(bound(&evidence, &registrations, &authority))?;
+    let mut union_key = cohort_key(
+        child,
+        operation_id,
+        (evidence.scope_binding_digest, root_scope),
+    )?;
+    let provenance = evidence.provenance_digest;
+    let cov = protect_record(
+        &mut union_key,
+        sources.observation_value(),
+        (provenance, &[]),
+    )?;
+    let proof = protect_record(&mut union_key, &records.source_proof, (provenance, &[]))?;
+    let mut children = vec![&cov];
+    children.extend(batch.iter());
+    let node = protect_record(
+        &mut union_key,
+        &records.observation_node,
+        (provenance, &children),
+    )?;
+    batch.extend([cov, proof, node]);
+    let expect = Expect {
+        root: child,
+        operation_id,
+        cover: evidence.scope_binding_digest,
+        authority: authority_digest(&authority)?,
+    };
+    Ok((expect, batch, [root_key, child_key, union_key]))
+}
+
+/// R9.10 and erratum item 11: a fork child's CES1s are of two owning
+/// Timelines, each under its own per-owner cohort key and scope cover.
+#[test]
+fn a_fork_childs_batch_holds_both_owners_ces1s_under_their_own_keys() -> TestResult {
+    let (expect, batch, keys) = mint_forked(false)?;
+    let records: Vec<_> = batch.iter().collect();
+    let refs: Vec<_> = keys.iter().collect();
+    assert_eq!(extract_under(expect, (&records, &[]), &refs), Ok(7));
+    let (expect, batch, keys) = mint_forked(true)?;
+    let records: Vec<_> = batch.iter().collect();
+    let refs: Vec<_> = keys.iter().collect();
+    assert_eq!(
+        extract_under(expect, (&records, &[]), &refs),
+        Err(Error::InvalidBinding)
+    );
     Ok(())
 }
