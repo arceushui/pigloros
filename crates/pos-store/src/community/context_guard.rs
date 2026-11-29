@@ -29,13 +29,20 @@ pub(super) struct ContextGuardV1 {
 }
 
 impl ContextGuardV1 {
+    /// Claim the active flag first, then read the latch. A latching call
+    /// stores the latch before it drops its token, so a claim that wins after
+    /// that drop always sees the latch (all accesses are `SeqCst`); reading
+    /// the latch before the claim would miss it.
     fn enter(&self) -> Result<ContextCallV1<'_>, Error> {
-        if self.latched.load(Ordering::SeqCst) {
-            Err(Error::ContextClosed)
-        } else if self.active.swap(true, Ordering::SeqCst) {
-            Err(Error::OperationActive)
-        } else {
-            Ok(ContextCallV1 { guard: self })
+        let was_active = self.active.swap(true, Ordering::SeqCst);
+        match (self.latched.load(Ordering::SeqCst), was_active) {
+            (true, true) => Err(Error::ContextClosed),
+            (true, false) => {
+                self.active.store(false, Ordering::SeqCst);
+                Err(Error::ContextClosed)
+            }
+            (false, true) => Err(Error::OperationActive),
+            (false, false) => Ok(ContextCallV1 { guard: self }),
         }
     }
 }

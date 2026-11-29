@@ -70,3 +70,15 @@ fn a_latch_closes_only_its_own_context() -> Result<(), Error> {
     assert!(open.enter_context().is_ok());
     Ok(())
 }
+
+#[test]
+fn a_call_that_claims_a_latched_idle_context_gives_17_and_leaves_it_idle() -> Result<(), Error> {
+    let domain = domain()?;
+    let call = domain.enter_context()?;
+    call.latch();
+    drop(call);
+    for _ in 0..3 {
+        assert_eq!(domain.enter_context().err(), Some(Error::ContextClosed));
+    }
+    Ok(())
+}
