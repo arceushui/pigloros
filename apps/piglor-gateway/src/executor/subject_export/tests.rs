@@ -36,6 +36,9 @@ const BOTH: ExportIncludeV1 = ExportIncludeV1 {
     events: true,
     revisions: true,
 };
+/// The answer of a binding port that cannot be read.
+const UNAVAILABLE_BINDING: &str =
+    "Store(Storage(\"gateway execution-mode binding is unavailable\"))";
 /// The golden GMP1 digests `scripts/check_gateway_contract.py` pins.
 const LOCAL_DIGEST: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 const AIR_GAPPED_DIGEST: &str = "455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5";
@@ -803,7 +806,7 @@ fn revisions_and_an_unbound_store_are_refused() -> TestResult {
     let mut unbound = unbound_host()?;
     assert_eq!(
         refusal(admit(&mut unbound, &commit(actor, "k-1", EVENTS), &served)),
-        "ModeUnavailable"
+        "Store(ModeBindingStale)"
     );
     Ok(())
 }
@@ -1260,6 +1263,26 @@ fn every_build_error_maps_to_its_answer() {
             "Gateway(EventReadTimeExceeded { maximum_micros: 7 })",
             "Gateway(EventReadTimeExceeded { maximum_micros: 7 })",
         ),
+        (
+            ExportBuildErrorV1::Binding(GatewayModeBindingErrorV1::Unbound),
+            "Store(ModeBindingStale)",
+            "Store(ModeBindingStale)",
+        ),
+        (
+            ExportBuildErrorV1::Binding(GatewayModeBindingErrorV1::Mismatch),
+            "Store(ModeBindingStale)",
+            "Store(ModeBindingStale)",
+        ),
+        (
+            ExportBuildErrorV1::Binding(GatewayModeBindingErrorV1::Unavailable),
+            UNAVAILABLE_BINDING,
+            UNAVAILABLE_BINDING,
+        ),
+        (
+            ExportBuildErrorV1::Binding(GatewayModeBindingErrorV1::InvalidRecord),
+            UNAVAILABLE_BINDING,
+            UNAVAILABLE_BINDING,
+        ),
     ];
     for (error, admitted, read) in cases {
         assert_eq!(
@@ -1322,4 +1345,132 @@ fn the_served_limits_are_the_adr_values() {
     assert_eq!(crate::MAX_FORK_DEPTH, 64);
     assert_eq!(crate::MAX_EVENTS_READ_TIME_MICROS, 5_000_000);
     assert_eq!(EXPORT_READ_CHUNK_EVENTS_V1, 256);
+    assert_eq!((EXPORT_EPOCH_CHUNK, EXPORT_EPOCH_SPAN), (256, 255));
+}
+
+/// P28 step 7.5: the commit-epoch lookups check the build's deadline after
+/// every 256 lookups, so an overrun is at most one chunk.
+#[test]
+fn the_epoch_lookups_check_the_deadline_after_every_chunk() -> TestResult {
+    let mut host = host()?;
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 0)?;
+    for byte in 0..257_u16 {
+        append(&mut host, root, actor, "note", byte.to_be_bytes().to_vec())?;
+    }
+    let meta = host.read_sender()?.timeline(root)?.ok_or("the root")?.meta;
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let calls = std::cell::Cell::new(0);
+    let clock = || {
+        calls.set(calls.get() + 1);
+        now
+    };
+    let binding: &dyn GatewayModeBindingPortV1 = host.gateway_mode_binding();
+    for (local_head, checks) in [(0, 0), (256, 1), (257, 2)] {
+        calls.set(0);
+        let timeline = ExportCutTimelineV1 {
+            meta: meta.clone(),
+            local_head,
+        };
+        let mut epochs = BTreeSet::new();
+        let looked_up = export_timeline_epochs(binding, &timeline, &mut epochs, (deadline, &clock));
+        assert_eq!(looked_up, Ok(()));
+        assert_eq!(calls.get(), checks, "head {local_head}");
+        assert_eq!(epochs.len(), usize::from(local_head > 0));
+    }
+    // A clock at the deadline stops the lookups after the first chunk.
+    let timeline = ExportCutTimelineV1 {
+        meta,
+        local_head: 257,
+    };
+    let late = || deadline;
+    let mut epochs = BTreeSet::new();
+    let stopped = export_timeline_epochs(binding, &timeline, &mut epochs, (deadline, &late));
+    assert_eq!(stopped, Err(ExportBuildErrorV1::DeadlineExceeded));
+    Ok(())
+}
+
+/// A bound `SQLite` host in `directory`, and its store path.
+fn sqlite_host(directory: &tempfile::TempDir) -> TestResult<(ErasureExecutionHostV1, String)> {
+    let path = directory
+        .path()
+        .join("exports.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")?
+        .to_owned();
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path: path.clone() },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
+    Ok((host, path))
+}
+
+/// Rename the `SQLite` table `from` to `to` behind the host's back.
+fn rename_table(path: &str, from: &str, to: &str) -> TestResult {
+    rusqlite::Connection::open(path)?
+        .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+    Ok(())
+}
+
+/// M1: a binding port that fails a commit-epoch or history lookup is a
+/// store failure, never the internal-failure arm nor a missing epoch.
+#[test]
+fn a_failing_binding_port_is_a_store_failure() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (mut host, path) = sqlite_host(&directory)?;
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 1)?;
+    let served = admission(ExportLimitsV1::SERVED);
+    let admitted = ok(admit(&mut host, &commit(actor, "k-1", EVENTS), &served))?;
+    // The commit epochs fail the admission's lookups and the read's claim
+    // binding.
+    rename_table(&path, "gateway_mode_commit_epochs", "held_for_test")?;
+    let fresh = refusal(admit(&mut host, &commit(actor, "k-2", EVENTS), &served));
+    let read = refusal(page(&mut host, actor, admitted.export_id, None));
+    rename_table(&path, "held_for_test", "gateway_mode_commit_epochs")?;
+    assert_eq!(
+        (fresh.as_str(), read.as_str()),
+        (UNAVAILABLE_BINDING, UNAVAILABLE_BINDING)
+    );
+    // The history fails the read's produced-under resolution.
+    rename_table(&path, "gateway_mode_binding_history", "held_for_test")?;
+    let read = refusal(page(&mut host, actor, admitted.export_id, None));
+    rename_table(&path, "held_for_test", "gateway_mode_binding_history")?;
+    assert_eq!(read, UNAVAILABLE_BINDING);
+    // The binding fails field 7 of a fresh claim, before anything is appended.
+    rename_table(&path, "gateway_mode_binding", "held_for_test")?;
+    let fresh = refusal(admit(&mut host, &commit(actor, "k-2", EVENTS), &served));
+    rename_table(&path, "held_for_test", "gateway_mode_binding")?;
+    assert_eq!(fresh, UNAVAILABLE_BINDING);
+    assert_eq!(exports_events(&mut host)?.len(), 1);
+    ok(page(&mut host, actor, admitted.export_id, None))?;
+    Ok(())
+}
+
+/// ADR-142 Known gaps: an export of about 8 MiB of reads fits its 2-second
+/// build budget on the `SQLite` store, with the served limits.
+#[test]
+fn an_export_of_eight_mebibytes_fits_its_build_budget() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (mut host, _) = sqlite_host(&directory)?;
+    let actor = EntityId::new();
+    let root = host
+        .command_sender()?
+        .create_owned_timeline("t", actor)?
+        .id();
+    for _ in 0..31 {
+        append(&mut host, root, actor, "note", vec![1; 256 * 1024])?;
+    }
+    let started = Instant::now();
+    let admitted = ok(admit(
+        &mut host,
+        &commit(actor, "k-1", EVENTS),
+        &admission(ExportLimitsV1::SERVED),
+    ))?;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(admitted.claim.timelines, [pinned(root, 31, true)]);
+    ok(page(&mut host, actor, admitted.export_id, None))?;
+    Ok(())
 }

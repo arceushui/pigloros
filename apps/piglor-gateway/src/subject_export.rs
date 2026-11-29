@@ -91,8 +91,6 @@ pub enum SubjectExportFailureV1 {
     /// ADR-142 P6 assigns `gateway_revisions_of_subject` to #1574, which has
     /// not landed; until it does, no revision can be pinned.
     RevisionsUnavailable,
-    /// The store is not bound to an execution mode.
-    ModeUnavailable,
     /// The store is inconsistent: the closed internal-failure arm (P32).
     Internal,
     /// The store refused or failed the operation.
@@ -416,7 +414,9 @@ impl Gateway {
     /// The decision must be bound to a consent grant whose subject is the
     /// acting entity, which the pinned consents still hold with
     /// `export_permitted`; anything else is `ConsentMissing`. A revoked
-    /// consent is `RevokedAtFence`.
+    /// consent never reaches this check: the decision itself answers it
+    /// `403 revoked`, and the permit's commit fence keeps any revocation from
+    /// committing until the permit is released.
     fn export_create_consent(
         &self,
         permit: &GatewayOperationPermitV1,
@@ -426,17 +426,10 @@ impl Gateway {
             .decision()
             .and_then(|decision| export_covering_grant(decision.request(), actor))
             .ok_or(EXPORT_CONSENT_MISSING)?;
-        let consent = self
-            .consent_granted_at(permit, grant.grant_position())
+        self.consent_granted_at(permit, grant.grant_position())
             .filter(GatewayConsentV1::export_permitted)
-            .ok_or(EXPORT_CONSENT_MISSING)?;
-        if consent.revocation().is_some() {
-            return Err((
-                AuthorizationOutcomeV1::RevokedAtFence,
-                AuthorityErrorV1::RevokedAtFence,
-            ));
-        }
-        Ok((consent.consent_ref(), *grant.consent_id().as_bytes()))
+            .map(|consent| (consent.consent_ref(), *grant.consent_id().as_bytes()))
+            .ok_or(EXPORT_CONSENT_MISSING)
     }
 
     /// Release `permit`, then record and answer the consent `refusal` as an

@@ -36,10 +36,10 @@ use std::{
 
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    ArtifactRedactionStateV1, CanonicalBytes, EntityId, ErasureHostErrorV1, Event, EventDraft,
-    EventId, GatewayModeBindingHistoryEntryV1, GatewayModeBindingPortV1,
-    GatewayModeBindingRecordV1, GatewayRevisionKeyV1, Kind, Seq, Timeline, TimelineId,
-    TimelineMeta,
+    ArtifactRedactionStateV1, CanonicalBytes, CoreError, EntityId, ErasureHostErrorV1, Event,
+    EventDraft, EventId, GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1,
+    GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayRevisionKeyV1, Kind, Seq,
+    Timeline, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -79,6 +79,10 @@ const EXPORT_QUOTA_WINDOW: Duration = Duration::from_mins(1);
 const EXPORT_PAGE_ITEMS: usize = 100;
 /// The most withheld entries one page carries (`withheld_members`, P45).
 const EXPORT_WITHHELD_MEMBERS: usize = 64;
+/// The commit-epoch lookups between two deadline checks: one read chunk.
+const EXPORT_EPOCH_CHUNK: usize = 256;
+/// The local sequences one epoch chunk spans after its first.
+const EXPORT_EPOCH_SPAN: u64 = 255;
 
 type ExportResult<T> = Result<T, SubjectExportFailureV1>;
 
@@ -262,6 +266,8 @@ enum ExportBuildErrorV1 {
     TooLarge { maximum: u64 },
     /// The build's own deadline passed.
     DeadlineExceeded,
+    /// The binding port failed a commit-epoch lookup.
+    Binding(GatewayModeBindingErrorV1),
 }
 
 type BuildResult<T> = Result<T, ExportBuildErrorV1>;
@@ -509,7 +515,7 @@ fn claim_subject_export(
         .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
     require_export_headroom(&scan.events, limits.exports)?;
     let claim = build_export_claim(host, commit, admission, now)?;
-    let event = append_export_claim(host, scan.recorded, commit, &claim, limits)?;
+    let event = append_export_claim(host, scan.recorded, commit, &claim)?;
     quota.count_export_claim(commit.principal_id, now);
     drop(quota);
     Ok(AdmittedExportV1 {
@@ -840,8 +846,12 @@ fn export_produced_under_epochs(
         .zip(built)
         .filter(|(_, member)| member.row.fact != SubjectExportMemberFactV1::TimelineFrozen)
         .try_for_each(|(timeline, _)| {
-            export_timeline_epochs(binding, timeline, &mut epochs)
-                .and_then(|()| export_deadline_check(budget.deadline, Instant::now()))
+            export_timeline_epochs(
+                binding,
+                timeline,
+                &mut epochs,
+                (budget.deadline, &Instant::now),
+            )
         })?;
     epochs.extend(built.iter().filter_map(|member| member.epoch));
     let epochs: Vec<NonZeroU64> = epochs.into_iter().collect();
@@ -855,27 +865,56 @@ fn export_produced_under_epochs(
 }
 
 /// Add the commit epoch of every local sequence of `timeline` to `epochs`.
+///
+/// The lookups run in chunks of 256 sequences, and the build's deadline is
+/// checked with `clock` after each chunk, so a deadline overrun is at most
+/// one chunk (P28 step 7.5).
 fn export_timeline_epochs(
     binding: &dyn GatewayModeBindingPortV1,
     timeline: &ExportCutTimelineV1,
     epochs: &mut BTreeSet<NonZeroU64>,
+    (deadline, clock): (Instant, &dyn Fn() -> Instant),
 ) -> BuildResult<()> {
     (1..=timeline.local_head)
-        .map(|seq| binding.load_commit_epoch(timeline.meta.id, Seq::from_u64(seq)))
-        .collect::<Result<Vec<Option<NonZeroU64>>, _>>()
-        .ok()
-        .ok_or(ExportBuildErrorV1::Internal)
-        .map(|found| epochs.extend(found.into_iter().flatten()))
+        .step_by(EXPORT_EPOCH_CHUNK)
+        .try_for_each(|first| {
+            let last = timeline
+                .local_head
+                .min(first.saturating_add(EXPORT_EPOCH_SPAN));
+            (first..=last)
+                .try_for_each(|seq| {
+                    binding
+                        .load_commit_epoch(timeline.meta.id, Seq::from_u64(seq))
+                        .map(|found| epochs.extend(found))
+                        .map_err(ExportBuildErrorV1::Binding)
+                })
+                .and_then(|()| export_deadline_check(deadline, clock()))
+        })
 }
 
-/// The GMP1 digest of the store's current binding (`EXQ1` field 7).
+/// A failure of the binding port: an unbound or rebound store makes the
+/// command's binding stale, the retryable `503` (ADR-142 section 7 step
+/// 10); any other failure is an unavailable store.
+fn export_binding_failure(error: GatewayModeBindingErrorV1) -> SubjectExportFailureV1 {
+    SubjectExportFailureV1::Store(match error {
+        GatewayModeBindingErrorV1::Unbound | GatewayModeBindingErrorV1::Mismatch => {
+            CoreError::ModeBindingStale
+        }
+        _ => CoreError::Storage("gateway execution-mode binding is unavailable".to_owned()),
+    })
+}
+
+/// The GMP1 digest of the store's current binding (`EXQ1` field 7); an
+/// unbound store has no binding to commit under, a stale one.
 fn export_binding_digest(host: &mut ErasureExecutionHostV1) -> ExportResult<[u8; 32]> {
     host.gateway_mode_binding()
         .load_mode_binding()
-        .ok()
-        .flatten()
-        .map(|record| record.profile().profile_digest())
-        .ok_or(SubjectExportFailureV1::ModeUnavailable)
+        .map_err(export_binding_failure)
+        .and_then(|record| {
+            record
+                .map(|record| record.profile().profile_digest())
+                .ok_or(SubjectExportFailureV1::Store(CoreError::ModeBindingStale))
+        })
 }
 
 /// The `EXQ1` field 9 of a built cut: each Timeline, its head and whether
@@ -911,6 +950,7 @@ fn export_admission_failure(
                 maximum_micros: limits.export_budget_micros(),
             })
         }
+        ExportBuildErrorV1::Binding(error) => export_binding_failure(error),
     }
 }
 
@@ -928,13 +968,13 @@ fn export_rebuild_failure(
 }
 
 /// Open the `exports` Timeline, unless the store records it (P21), and
-/// append the claim under the ceiling.
+/// append the claim; the commit command checked the ceiling before the
+/// build.
 fn append_export_claim(
     host: &mut ErasureExecutionHostV1,
     recorded: bool,
     commit: &ExportCommitV1,
     claim: &ExportClaimV1,
-    limits: &ExportLimitsV1,
 ) -> ExportResult<Event> {
     encode_export_claim_v1(claim)
         .ok()
@@ -948,18 +988,15 @@ fn append_export_claim(
             );
             host.command_sender()
                 .and_then(|mut commands| {
-                    commands.append_bounded(
-                        subject_exports_timeline(),
-                        std::slice::from_ref(&draft),
-                        subject_export_bound(limits.exports),
-                    )
+                    commands.append(subject_exports_timeline(), std::slice::from_ref(&draft))
                 })
                 .map_err(SubjectExportFailureV1::from)
         })
         .and_then(|appended| {
             appended
-                .and_then(|events| events.into_iter().next())
-                .ok_or(SubjectExportFailureV1::StoreFull)
+                .into_iter()
+                .next()
+                .ok_or(SubjectExportFailureV1::Internal)
         })
 }
 
@@ -1254,14 +1291,14 @@ fn export_produced_under(
 ) -> ExportResult<Vec<GatewayModeBindingRecordV1>> {
     host.gateway_mode_binding()
         .load_mode_binding_history()
-        .ok()
+        .map_err(export_binding_failure)
         .and_then(|history| {
             epochs
                 .iter()
                 .map(|epoch| export_binding_of_epoch(&history, *epoch))
-                .collect()
+                .collect::<Option<Vec<_>>>()
+                .ok_or(SubjectExportFailureV1::Internal)
         })
-        .ok_or(SubjectExportFailureV1::Internal)
 }
 
 fn export_binding_of_epoch(
@@ -1283,12 +1320,19 @@ fn export_claim_binding(
     let binding: &dyn GatewayModeBindingPortV1 = host.gateway_mode_binding();
     binding
         .load_commit_epoch(subject_exports_timeline(), stored.seq)
-        .ok()
-        .flatten()
-        .zip(binding.load_mode_binding_history().ok())
-        .and_then(|(epoch, history)| export_binding_of_epoch(&history, epoch))
-        .filter(|record| record.profile().profile_digest() == stored.claim.mode_profile_digest)
-        .ok_or(SubjectExportFailureV1::Internal)
+        .and_then(|epoch| {
+            binding
+                .load_mode_binding_history()
+                .map(|history| epoch.and_then(|epoch| export_binding_of_epoch(&history, epoch)))
+        })
+        .map_err(export_binding_failure)
+        .and_then(|record| {
+            record
+                .filter(|record| {
+                    record.profile().profile_digest() == stored.claim.mode_profile_digest
+                })
+                .ok_or(SubjectExportFailureV1::Internal)
+        })
 }
 
 /// The class of a data member.
