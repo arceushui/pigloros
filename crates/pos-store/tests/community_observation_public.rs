@@ -1574,7 +1574,9 @@ fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> Tes
 
 /// Evidence of another cut is refused: the CAU1 recomputes `H(CPE1)` from the
 /// registrations and authority rows it is given, so other registrations or a
-/// tampered authority row give another digest.
+/// tampered authority row give another digest, and a cut that does not match
+/// the materialization (a short registration list, no authority row) cannot
+/// be rebuilt at all.
 #[test]
 fn the_materialization_cau1_refuses_evidence_of_another_cut() -> TestResult {
     let case = authority_case()?;
@@ -1585,6 +1587,8 @@ fn the_materialization_cau1_refuses_evidence_of_another_cut() -> TestResult {
     for cut in [
         (&other[..], &case.authority[..]),
         (&case.registrations[..], &tampered[..]),
+        (&case.registrations[1..], &case.authority[..]),
+        (&case.registrations[..], &case.authority[..0]),
     ] {
         assert_eq!(
             case.sources
