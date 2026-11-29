@@ -38,7 +38,7 @@ fn a_retry_at_the_cqo1_horizon_gives_13() -> TestResult {
         prior_ledger_digest: None,
         selected_ledger_digest: receipt.selected_ledger_digest(),
         disposition: Disposition::Applied,
-        evidence_not_after_micros: 1,
+        evidence_not_after_micros: crate::community_initialization_fixture::NOW,
     })?;
     retained(&mut case)?.receipt.outcome = expired.to_canonical_cbor();
     assert_eq!(

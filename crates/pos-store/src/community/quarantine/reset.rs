@@ -6,8 +6,10 @@
 //! empty active set to a member's ledger, or returns the original outcome
 //! of a retry. It runs, in the R16.7 order:
 //!
-//! 1. the shape (3): the CQK1 and the derived `community.quarantine.reset.v1`
-//!    request, which refuses a zero Timeline or control identity;
+//! 1. the shape (3): the CQK1, the `expected_reasons` set (at most 4
+//!    strictly ascending reasons with nonzero evidence digests) and the
+//!    derived `community.quarantine.reset.v1` request, which refuses a zero
+//!    Timeline or control identity;
 //! 2. the authority (12): the FAE1 with its one trusted-clock reservation
 //!    `t_r`, the administrative decision and a fresh metadata `write`
 //!    decision. The bound is `B = min(t_r + 32 s, FAE1 expiry, metadata
@@ -228,8 +230,9 @@ impl MemoryCommunityDomainV1 {
     /// ```
     ///
     /// # Errors
-    /// In the R16.7 order: `InvalidBinding` for an invalid CQK1, a zero
-    /// Timeline or control identity and a CDP1 other than the generation's;
+    /// In the R16.7 order: `InvalidBinding` for an invalid CQK1, an invalid
+    /// `expected_reasons` set, a zero Timeline or control identity and a CDP1
+    /// other than the generation's;
     /// `EvidenceUnavailable` for every authority failure, a release the
     /// registry does not currently admit (a revoked one stays denied), a
     /// CQK1 with no CMB1 in the generation or whose PMF1 is not the

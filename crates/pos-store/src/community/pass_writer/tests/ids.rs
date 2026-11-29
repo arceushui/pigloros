@@ -78,3 +78,32 @@ fn a_control_committed_before_the_apply_conflicts() -> TestResult {
     assert!(domain.materialization_ids.is_empty());
     Ok(())
 }
+
+/// R16.9(4): a committed materialization's `M_id` in T's Control namespace
+/// also conflicts at both the stage and the apply.
+#[test]
+fn a_materialization_id_collision_conflicts_at_stage_and_apply() -> TestResult {
+    let mut at_stage = domain()?;
+    at_stage
+        .materialization_ids
+        .insert((id(1), m_id(OPERATION)?));
+    let before = snapshot(&at_stage)?;
+    assert_eq!(
+        at_stage.stage_reserve(input()?).err(),
+        Some(Error::Conflict)
+    );
+    assert_eq!(snapshot(&at_stage)?, before);
+
+    let mut at_apply = domain()?;
+    let staged = at_apply.stage_reserve(input()?)?;
+    at_apply
+        .materialization_ids
+        .insert((id(1), m_id(OPERATION)?));
+    let before = snapshot(&at_apply)?;
+    assert_eq!(
+        at_apply.apply_reserve(&SEAL, staged).err(),
+        Some(Error::Conflict)
+    );
+    assert_eq!(snapshot(&at_apply)?, before);
+    Ok(())
+}
