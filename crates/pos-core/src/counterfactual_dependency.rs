@@ -1,4 +1,4 @@
-//! ADR-064 counterfactual dependency record contract and read port.
+//! Counterfactual dependency record contract and read port.
 //!
 //! The counterfactual coordinator derives the closed dependency graph from the
 //! committed edges of a parent Timeline prefix and from the provisional edges
@@ -47,7 +47,7 @@
 //! proves that every conformance-encoded edge is accepted here with the
 //! extracted coordinates.
 //!
-//! # ADR gap decisions
+//! # Contract details
 //!
 //! - **Per-parent-Timeline committed prefix.** Nodes and edges whose origin is
 //!   [`RecordedNodeOriginV1::Committed`] belong to the inherited parent
@@ -64,8 +64,7 @@
 //!   holds the nodes of one origin and is recorded at one Tick, so a record
 //!   is either a parent-prefix record or a Fork-generation record, never
 //!   both. The Fork write methods accept only provisional records;
-//!   recording committed parent rows is the factual-Tick producer's write
-//!   (see Deferred).
+//!   recording committed parent rows is the factual-Tick producer's write.
 //! - **Root nodes ride the first Tick record at or after their effective
 //!   Tick.** `pos-time` requires one `InterventionAssigned` node per plan
 //!   intervention at the intervention's effective Tick, and frozen and
@@ -174,35 +173,23 @@
 //!   invalidation's `first_tick`. A plain invalidation (without dependencies)
 //!   leaves the set empty, and a recorded append may then start it at any
 //!   Tick at or after `first_tick`: the adapter does not require the first
-//!   Tick to be recorded. The coordinator seam (#552) guarantees the first
-//!   Tick's nodes by always using the `_with_dependencies` methods from the
-//!   first Tick. Rows of older generations may be retained or dropped:
+//!   Tick to be recorded. The coordinator guarantees the first Tick's nodes
+//!   by always using the `_with_dependencies` methods from that Tick. Rows of
+//!   older generations may be retained or dropped:
 //!   unobservable, since a read of any non-current generation is
 //!   `MixedForkGeneration`.
-//! - **Stager-asserted record Tick.** Nothing in the store can verify that
-//!   the record Tick is the Tick the drafts commit
-//!   ([`CounterfactualBasisV1`] carries a Seq, not a Tick), so #552 owns the
-//!   correspondence between the record Tick and its drafts.
+//! - **Stager-asserted record Tick.** The coordinator builds the dependency
+//!   record from the same Tick it stages the drafts for. The store cannot
+//!   verify that correspondence because [`CounterfactualBasisV1`] carries a
+//!   Seq, not a Tick.
 //! - **Node Ticks and the parent cut.** Do NOT enforce that provisional Ticks
 //!   lie strictly after the parent cut, and do not check node Ticks against
 //!   the generation's first Tick. A Fork row holds only a (parent, Seq) fork
 //!   point, not a cut Tick, and an adapter cannot know the horizon. A
 //!   conforming root node may carry a Tick BEFORE its record's Tick but lies
 //!   at or after the generation's first Tick; the coordinator guarantees
-//!   this, and adapters accept lower Ticks. The coordinator seam (#552),
-//!   which knows the plan's parent cut and horizon, and `pos-time` enforce
-//!   the `first_tick..=horizon_tick` window.
-//! - **Committed prefix.** It has no write method yet (#554). Adapters keep
-//!   its storage and serve [`DependencyReadScopeV1::ParentPrefix`] reads;
-//!   their tests seed prefix rows through a test-only hook, as this crate's
-//!   fake store pokes its `parent_nodes` and `parent_edges`. Deleting a parent
-//!   Timeline purges its prefix rows.
-//! - **Purge.** Not an obligation of this contract yet. Deleting a Fork purges
-//!   its generation rows with the rest of its counterfactual state (#530), and
-//!   its reads then return `ForkNotFound`. A re-created generic Fork id starts
-//!   with an empty set. An admitted (ADR-099) Fork is never deleted (ADR-099
-//!   revision 13): the generic delete refuses it before any mutation, so its
-//!   rows are never purged and its id is never re-created.
+//!   this, and adapters accept lower Ticks. The coordinator and `pos-time`
+//!   enforce the `first_tick..=horizon_tick` window.
 //! - **Error mapping.** Map [`CounterfactualDependencyErrorV1`] to the storage
 //!   error with `CounterfactualStoreErrorV1::from`: `InvalidEncoding` for
 //!   encoding and unknown-enum faults, `FieldOutOfBounds` for bounds,
@@ -224,20 +211,6 @@
 //!   Ticks above `i64::MAX` (`SQLite` does: `FieldOutOfBounds` or
 //!   `BindingMismatch` before any fence or Fork lookup) and treat a
 //!   parent-prefix `through_tick` above `i64::MAX` as every row.
-//! - **Test model.** The `pos-core` fake store of the public contract test is
-//!   the reference model. Adapters mirror these obligations in their own test
-//!   suites, which add storage-, erasure-, and failure-specific tests. Each
-//!   adapter (Redmine #550 Memory, #551 `SQLite`) tags its tests with the
-//!   checklist ids C1 to C13 defined in Redmine #550 (C14, the schema
-//!   validation, is `SQLite` only).
-//!
-//! # Deferred
-//!
-//! - #550 through #553: the Memory and `SQLite` adapters of these traits, the
-//!   coordinator wiring, and the frontier source that reads them.
-//! - #554: the factual-Tick producer that records `Committed` parent-prefix
-//!   rows, which will add its own parallel write method.
-
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
@@ -465,9 +438,8 @@ fn valid_owner(owner_id: &str) -> bool {
 /// schema_id, artifact_digest]`.
 ///
 /// The derived order compares the fields in that order, with the owner as
-/// UTF-8 bytes. It is the ADR-064 node order of `pos-time`, which orders
-/// nodes by [`Self::position_key`] and so never needs the schema or digest to
-/// break a tie.
+/// UTF-8 bytes. This matches `pos-time`, which orders nodes by
+/// [`Self::position_key`] and never uses the schema or digest to break a tie.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DependencyNodeCoordinateV1 {
     tick: u64,

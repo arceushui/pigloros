@@ -21,6 +21,10 @@ Its job:
    For CI/tool integrations, inspect the pinned released executable's help and
    representative output. Treat default-branch documentation as forward-looking
    unless it is explicitly versioned for the selected release.
+   For handle-shaped identifiers or filenames, trace parsing and canonicalization
+   through the final OS call, returned identity API, and companion-file naming.
+   Distinguish adopting an existing handle from converting its name to text and
+   reopening it.
 4. Write the findings to a single Markdown file, citing each claim's source.
 5. Save it where the repo already keeps such notes; match the existing
    convention, and if there is none, put it somewhere sensible and say where.

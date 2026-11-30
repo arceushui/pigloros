@@ -1,13 +1,5 @@
 // This file is `include!`d by the adapter test crates, so rustfmt does not format it; keep it in
 // rustfmt style by hand.
-// Shared public acceptance vectors of the ADR-103 revision 5 read-only current-release
-// evaluation: EV1 to EV8 and EV11 (the SQLite-only and in-crate vectors EV9, EV9b, EV10, and
-// EV12 to EV14 live next to the adapters). The including module declares `type Store: Backend`
-// and sees the crate's `fixtures` module, so one body runs the vectors on every adapter.
-//
-// Every expected value is stated independently of the registry: the digests are the fixture
-// constants, and each refusal names the exact error variant the contract assigns it.
-
 use crate::fixtures::{
     activation, bound_store, foreign_operator_signer, release_one, release_two, spec,
     tps1_signed_by, tps_after, Env, Harness, ManifestSpec, Material, Registry, RegistryError, Spec,
@@ -40,10 +32,6 @@ fn admitted() -> TestResult<Harness<Store>> {
     h.admit(&genesis, &release_one(), 1)??;
     Ok(h)
 }
-
-// ---------------------------------------------------------------------------
-// EV1: the facts, and nothing written
-// ---------------------------------------------------------------------------
 
 #[test]
 fn an_evaluation_reports_the_retained_facts_and_changes_nothing() -> TestResult {
@@ -87,10 +75,6 @@ fn an_evaluation_reports_the_retained_facts_and_changes_nothing() -> TestResult 
     assert_eq!(h.evaluate(&later, &one)??, evaluation);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV2: the precedence table (public rows)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn an_unprovisioned_scope_is_missing_state_before_anything_else() -> TestResult {
@@ -327,10 +311,6 @@ fn a_forked_floor_precedes_the_active_pointer_check() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV3: the UTC floor is read, never raised
-// ---------------------------------------------------------------------------
-
 #[test]
 fn the_utc_floor_is_enforced_but_never_raised_by_an_evaluation() -> TestResult {
     let h = admitted()?;
@@ -353,10 +333,6 @@ fn the_utc_floor_is_enforced_but_never_raised_by_an_evaluation() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV4: the evidence is bound to the call's coordinates
-// ---------------------------------------------------------------------------
-
 #[test]
 fn evidence_built_at_other_coordinates_than_the_call_is_refused() -> TestResult {
     let h = admitted()?;
@@ -374,10 +350,6 @@ fn evidence_built_at_other_coordinates_than_the_call_is_refused() -> TestResult 
     assert_eq!(h.snapshot(&[&one])?, before);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV5: active-pointer equality
-// ---------------------------------------------------------------------------
 
 #[test]
 fn only_the_active_release_of_a_plugin_id_evaluates() -> TestResult {
@@ -418,10 +390,6 @@ fn only_the_active_release_of_a_plugin_id_evaluates() -> TestResult {
     h.assert_evaluate_denied(&genesis, &other_plugin, RegistryError::ReleaseNotActive)?;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV6: denials
-// ---------------------------------------------------------------------------
 
 #[test]
 fn an_adopted_revocation_refuses_the_release_although_its_receipt_is_unchanged() -> TestResult {
@@ -544,10 +512,6 @@ fn an_expired_unknown_or_ungranted_release_is_refused_without_any_adoption() -> 
     )?;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV7: policy adoption
-// ---------------------------------------------------------------------------
 
 #[test]
 fn a_valid_successor_policy_is_refused_until_it_is_adopted() -> TestResult {
@@ -673,10 +637,6 @@ fn the_bridge_reports_expiry_then_root_then_revocation_mappings() -> TestResult 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV8: scope isolation and the anchor
-// ---------------------------------------------------------------------------
-
 /// Evaluate `manifest` in the scope of `env`, which may differ from the harness scope.
 fn evaluate_in(
     h: &Harness<Store>,
@@ -754,10 +714,6 @@ fn every_anchor_field_is_compared() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV11: the policy facts come from the retained policy, not the decision
-// ---------------------------------------------------------------------------
-
 #[test]
 fn the_policy_facts_follow_the_retained_policy_after_an_adoption() -> TestResult {
     let mut h = admitted()?;
@@ -788,10 +744,6 @@ fn the_policy_facts_follow_the_retained_policy_after_an_adoption() -> TestResult
     assert_eq!(evaluation.tick(), 7);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV15: the evaluation under the scope's own retained anchor and TPS1
-// ---------------------------------------------------------------------------
 
 /// Evaluate `manifest` under the retained anchor and TPS1 of the harness scope.
 fn retained(
