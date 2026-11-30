@@ -1,5 +1,3 @@
-//! The sign, assemble, self-check, publish sequence.
-
 use pos_core::{
     KeyIdentityV1, KeyRegistryErrorV1, KeyRegistrySigningPortV1, KeyRoleV1, PublicKey, Signature,
 };
@@ -222,13 +220,10 @@ pub fn publish_plugin_release_v1<R: KeyRegistrySigningPortV1>(
     publish_signed_plugin_release_v1(draft, &signature, &public_key, store)
 }
 
-/// `(draft owner, PluginReleaseSigning, epoch)`.
 const fn signing_identity(unsigned: &UnsignedPluginReleaseV1, epoch: u64) -> KeyIdentityV1 {
     KeyIdentityV1::from_parts(unsigned.owner(), KeyRoleV1::PluginReleaseSigning, epoch)
 }
 
-/// Build the closure of `pmf1` and the draft's artifacts, then decode it
-/// strictly so the draft, its descriptors and the closure agree.
 fn assemble(
     draft: &PluginReleaseDraftV1<'_>,
     pmf1: &[u8],
@@ -253,7 +248,6 @@ fn assemble(
         provenance: draft.provenance.bytes,
         sbom: draft.sbom.bytes,
         licences: draft.licences.iter().map(|item| item.bytes).collect(),
-        // PMF1 V1 field 16 must be empty, so a V1 release has no migration fixtures.
         migration_fixtures: Vec::new(),
     })?;
     ValidatedPluginManifestProjectionV1::from_verified_bundle(&bundle).map(drop)?;
