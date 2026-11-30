@@ -514,14 +514,8 @@ fn read_node(
         bundle: content.logical_digest,
         leaves: inputs.clone(),
     });
-    // A grouped Observation CPN1 lists its groups, whose leaves `observes`
-    // reads through each group's `InputIndex` CPN1.
-    let direct = if observation && matches!(fields.input_index, CommunityInputIndexV1::Direct(_)) {
-        inputs.clone()
-    } else {
-        Vec::new()
-    };
     let mut children = vec![Child::Plain(content.record_magic, content.logical_digest)];
+    let direct = direct_inputs(fields.input_index, observation, &inputs);
     children.extend(inputs);
     Ok(Facts {
         children,
@@ -533,6 +527,21 @@ fn read_node(
         inputs: direct,
         ..Facts::plain(node.reference().node_digest, input.scope_cover_digest)
     })
+}
+
+/// The direct inputs of an Observation CPN1: its `inputs` when the index is
+/// `Direct`. A grouped one lists its groups, whose leaves `observes` reads
+/// through each group's `InputIndex` CPN1.
+fn direct_inputs(
+    index: CommunityInputIndexV1<'_>,
+    observation: bool,
+    inputs: &[Child],
+) -> Vec<Child> {
+    if observation && matches!(index, CommunityInputIndexV1::Direct(_)) {
+        inputs.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// An `InputIndex` CPN1 has the consumer's Endogenous class and no
