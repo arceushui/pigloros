@@ -2059,17 +2059,13 @@ async fn watched(
     Ok((scenario, outcome?, started.elapsed()))
 }
 
-/// The `ExecStopPost=` hold keeps the cgroup populated for as long as the broker has not ended it
-/// so the attempt ends when the unit reports its main phase ended, long before the watchdog, and
-/// nothing is killed.
+/// A populated cgroup cannot produce the `CgroupEmpty` ending; the watchdog must end it instead.
 #[tokio::test]
-async fn an_attempt_ends_when_the_unit_leaves_its_main_phase_though_the_hold_populates_the_cgroup(
-) -> TestResult {
-    let (scenario, execution, elapsed) = watched(&[Fault::Hold], 5_000).await?;
-    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
-    assert_eq!(scenario.cgroup_kills(), 0);
-    assert!(!scenario.entries().contains(&"kill".to_owned()));
+async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
+    let (scenario, execution, _) = watched(&[Fault::Hold], 100).await?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
+    assert!(scenario.cgroup_kills() > 0);
+    assert!(scenario.entries().contains(&"kill".to_owned()));
     Ok(())
 }
 
