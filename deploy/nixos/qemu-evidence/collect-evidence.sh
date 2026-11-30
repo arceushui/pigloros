@@ -125,10 +125,24 @@ settled_devices() { # FILE
   done
 }
 
+# Write to FILE the devices that are not in the snapshot BEFORE, once there are none, for at most
+# DEVICE_POLLS seconds: a device a case leaked is not the next case's leak.
+settled_new_devices() { # BEFORE FILE
+  for _ in $(seq "${DEVICE_POLLS}"); do
+    devices | awk -v before="$1" 'BEGIN { while ((getline line < before) > 0) seen[line] } !($0 in seen)' \
+      >"$2"
+    if [[ ! -s $2 ]]; then
+      return 0
+    fi
+    sleep 1
+  done
+}
+
 # The provider's runtime root, and the guest-tmpfs FIFO that holds the stager.
 RUNTIME_ROOT=/run/pigloros
 STAGE_FIFO=/run/piglor-evidence-stage
 MOUNTINFO=/proc/self/mountinfo
+DEVICE_POLLS=60
 # How many half-seconds the stager gets to report that it staged: 600 s, because staging
 # verifies the image and the first MountImage under aarch64 TCG has taken over 60 s; a case
 # that never reports costs this much of the job's 345 minutes. The most bytes of one evidence
@@ -298,8 +312,21 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
 
 # The mount points of the runtime root itself and of everything below it, not of a sibling that
 # only shares its prefix.
+# mountinfo writes a space, tab, newline and backslash of a path as \040, \011, \012 and \134.
 runtime_mounts() {
-  awk -v root="${RUNTIME_ROOT}" '$5 == root || index($5, root "/") == 1 { print $5 }' "${MOUNTINFO}"
+  awk -v root="${RUNTIME_ROOT}" '
+    function unescape(text,   out) {
+      while (match(text, /\\[0-7][0-7][0-7]/)) {
+        out = out substr(text, 1, RSTART - 1) \
+          sprintf("%c", substr(text, RSTART + 1, 1) * 64 + substr(text, RSTART + 2, 1) * 8 \
+            + substr(text, RSTART + 3, 1))
+        text = substr(text, RSTART + RLENGTH)
+      }
+      return out text
+    }
+    { path = unescape($5) }
+    path == root || index(path, root "/") == 1 { print path }
+  ' "${MOUNTINFO}"
 }
 
 # Stop every attempt unit that is still loaded, then detach every mount under the runtime root,
@@ -307,23 +334,32 @@ runtime_mounts() {
 # names, starts clean. What the provider leaked is already on record in `leftovers`.
 release_runtime_mounts() {
   local mount
-  systemctl stop 'pigloros-attempt-*' 2>/dev/null || true
+  timeout 30 systemctl stop 'pigloros-attempt-*' 2>/dev/null || true
+  systemctl reset-failed 'pigloros-attempt-*' 2>/dev/null || true
   while read -r mount; do
     umount --lazy -- "${mount}" || true
   done < <(runtime_mounts | sort -r)
+}
+
+# Remove the runtime root after the case. A mount that is still there makes the removal fail,
+# which is never a reason to stop the collector: provider_case skips a case whose root is left.
+clear_runtime_root() {
+  release_runtime_mounts
+  rm -rf --one-file-system "${RUNTIME_ROOT}" || true
 }
 
 # The resources the case left behind, written to FILE as the judge reads them
 # (scripts/check_provider_conformance.py): the row `clean`, or one
 # `leak<TAB>KIND<TAB>DETAIL` row each for a loop or device-mapper device or a
 # mount under the runtime root (mount), a loaded attempt unit (unit) and an
-# attempt cgroup (cgroup). Called once the runtime is stopped and unstaged.
-record_leftovers() { # FILE
+# attempt cgroup (cgroup). Called once the runtime is stopped and unstaged. Devices are those
+# that are not in the snapshot DEVICES_BEFORE taken when the case began.
+record_leftovers() { # FILE DEVICES_BEFORE
   local devices found walk
   devices="$(mktemp)"
   found="$(mktemp)"
   walk="$(mktemp)"
-  settled_devices "${devices}"
+  settled_new_devices "$2" "${devices}"
   # A directory that vanishes during the walk makes find exit non-zero after it printed what it
   # found: those rows are still leaks. A walk that fails before it printed anything proves no
   # absence, so it is recorded as a leak the judge fails, never as `clean`.
@@ -332,7 +368,7 @@ record_leftovers() { # FILE
   {
     # A blank line names no resource, and a row without a detail is malformed to the judge.
     awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
-    runtime_mounts | awk 'NF { print "leak\tmount\t" $0 }'
+    runtime_mounts | awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }'
     systemctl list-units --all --plain --no-legend --no-pager 'pigloros-attempt-*' \
       | awk 'NF { print "leak\tunit\t" $1 }'
     awk 'NF { print "leak\tcgroup\t" $0 }' "${walk}"
@@ -353,6 +389,14 @@ cap_evidence() { # FILE
   mv -- "$1.cap" "$1"
 }
 
+# A case that cannot start because the runtime root is still there: no report (the judge fails
+# it as no evidence), and a leak row that says why.
+skip_provider_case() { # DIR
+  printf 'the runtime root %s could not be removed after the previous case: case skipped\n' \
+    "${RUNTIME_ROOT}" >"$1/execute-stderr"
+  printf 'leak\tmount\truntime-root-not-removed\n' >"$1/leftovers"
+}
+
 # One single-execute case of the provider conformance suite: stage the
 # installation with the case's own ceilings as the attempt limits and its
 # arguments for the adapter, start the composed runtime as the staged binary,
@@ -362,13 +406,20 @@ cap_evidence() { # FILE
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT...
   local ceilings=("${@:2:5}") arguments=("${@:7}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start
+  local status=0 execute=0 start before
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
     return 1
   fi
   mkdir -p "${dir}"
+  # provision_runtime is a plain mkdir: a root the last case left would stop the collector.
+  if [[ -e ${RUNTIME_ROOT} ]]; then
+    skip_provider_case "${dir}"
+    return 0
+  fi
+  before="$(mktemp)"
+  devices >"${before}"
   provision_runtime
   # The control FIFO lives on the guest's tmpfs, not on the 9p evidence share.
   mkfifo -m 0600 "${fifo}"
@@ -412,12 +463,9 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   cap_evidence "${dir}/execute-stderr"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
   rm -- "${fifo}"
-  record_leftovers "${dir}/leftovers"
-  rm -rf -- "${exports}" "${report}"
-  # A mount that is still there makes the removal fail, and the next case could not provision its
-  # runtime root: detach it first (it is on record), and never stop the collector over it.
-  release_runtime_mounts
-  rm -rf --one-file-system "${RUNTIME_ROOT}" || true
+  record_leftovers "${dir}/leftovers" "${before}"
+  rm -rf -- "${exports}" "${report}" "${before}"
+  clear_runtime_root
 }
 
 # One raw MountImage call with the provider's exact parameters, so that the

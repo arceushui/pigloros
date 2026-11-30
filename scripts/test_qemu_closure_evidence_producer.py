@@ -577,7 +577,7 @@ class ProducerShellTests(unittest.TestCase):
             f'images="{images}"; spi1="{self.base}/spi1"; launcher="{self.base}/launcher"',
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
             f"STAGE_POLLS={polls}",
-            'settled_devices() { : >"$1"; }',
+            "devices() { :; }; DEVICE_POLLS=1",
             f'cd "{out}"; mkdir -p provider-cases',
             f"provider_case {case_id} 67108864 64 30000 1048576 16777216 work-area-exhaustion 33554432",
         ]
@@ -691,8 +691,8 @@ class ProducerShellTests(unittest.TestCase):
         self.shell.stub("find", 'echo "system.slice/pigloros-attempt-0123.service"')
         out = self.base / "leftovers"
         script = "\n".join([
-            f'RUNTIME_ROOT="/proc"; settled_devices() {{ cp "{devices}" "$1"; }}',
-            f'record_leftovers "{out}"',
+            f'RUNTIME_ROOT="/proc"; devices() {{ cat "{devices}"; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
         ])
         self.shell.out(script, COLLECTOR)
         rows = out.read_text().splitlines()
@@ -712,8 +712,8 @@ class ProducerShellTests(unittest.TestCase):
         self.shell.stub("find", 'printf "\\n\\n"')
         out = self.base / "leftovers"
         script = "\n".join([
-            f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ cp "{devices}" "$1"; }}',
-            f'record_leftovers "{out}"',
+            f'RUNTIME_ROOT="{self.base}/none"; devices() {{ cat "{devices}"; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
         ])
         self.shell.out(script, COLLECTOR)
         self.assertEqual(out.read_text(), "clean\n")
@@ -729,8 +729,8 @@ class ProducerShellTests(unittest.TestCase):
         self.shell.stub("find", 'echo "system.slice/pigloros-attempt-7.service"\nexit 1')
         out = self.base / "leftovers"
         script = "\n".join([
-            f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ : >"$1"; }}',
-            f'record_leftovers "{out}"',
+            f'RUNTIME_ROOT="{self.base}/none"; devices() {{ :; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
             'echo reached',
         ])
         self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
@@ -742,8 +742,8 @@ class ProducerShellTests(unittest.TestCase):
         self.shell.stub("systemctl", "")
         out = self.base / "leftovers"
         script = "\n".join([
-            f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ : >"$1"; }}',
-            f'record_leftovers "{out}"',
+            f'RUNTIME_ROOT="{self.base}/none"; devices() {{ :; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
             'echo reached',
         ])
         # find fails at once (an unreadable /sys/fs/cgroup), or exits 127 as a missing find does.
@@ -769,7 +769,7 @@ class ProducerShellTests(unittest.TestCase):
         out = self.base / "leftovers"
 
         def rows(root: str) -> list[str]:
-            script = f'RUNTIME_ROOT="{root}"; settled_devices() {{ : >"$1"; }}\nrecord_leftovers "{out}"'
+            script = f'RUNTIME_ROOT="{root}"; devices() {{ :; }}; DEVICE_POLLS=1\nrecord_leftovers "{out}" /dev/null'
             self.shell.out(script, COLLECTOR)
             return out.read_text().splitlines()
 
@@ -806,6 +806,72 @@ class ProducerShellTests(unittest.TestCase):
         # The attempt units a case leaves loaded are stopped, so the next case can reuse their names.
         self.assertIn("systemctl stop pigloros-attempt-*", (self.base / "calls").read_text())
 
+    def test_mountinfo_escapes_are_decoded_before_a_mount_is_recorded_or_detached(self):
+        root = self.base / "run pigloros"
+        (self.base / "mountinfo").write_text(
+            f"1 2 0:3 / {str(root).replace(' ', chr(92) + '040')}/a\\134b rw - tmpfs tmpfs rw\n"
+            f"1 2 0:3 / {str(root).replace(' ', chr(92) + '040')}/t\\011t rw - tmpfs tmpfs rw\n")
+        script = "\n".join([
+            f'RUNTIME_ROOT="{root}"; MOUNTINFO="{self.base}/mountinfo"',
+            "runtime_mounts",
+        ])
+        self.assertEqual(self.shell.out(script, COLLECTOR).split("\n")[:2],
+                         [f"{root}/a\\b", f"{root}/t\tt"])
+        # A tab in a path becomes a space in the row, so that the row keeps its three fields.
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", "")
+        out = self.base / "leftovers"
+        script += "\n" + "\n".join(["devices() { :; }; DEVICE_POLLS=1", f'record_leftovers "{out}" /dev/null'])
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text().splitlines(),
+                         [f"leak\tmount\t{root}/a\\b", f"leak\tmount\t{root}/t t"])
+
+    def test_the_stop_of_the_attempt_units_is_bounded_and_their_failed_state_is_cleared(self):
+        calls = self.base / "calls"
+        (self.base / "mountinfo").write_text("")
+        self.shell.stub("timeout", f'printf "timeout %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", f'printf "systemctl %s\\n" "$*" >>"{calls}"')
+        self.shell.out(f'MOUNTINFO="{self.base}/mountinfo"; release_runtime_mounts', COLLECTOR)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "timeout 30 systemctl stop pigloros-attempt-*", "systemctl reset-failed pigloros-attempt-*"])
+
+    def test_a_runtime_root_that_stays_skips_the_next_case_visibly_and_the_collector_goes_on(self):
+        import check_provider_conformance as judge
+        out = self.base / "out"
+        self.shell.stub("rm", 'for a in "$@"; do [[ $a == --one-file-system ]] && exit 1; done\nexec /bin/rm "$@"')
+        script = self.provider_case_script(out)
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        skipped = out / "provider-cases" / "second"
+        # No report, so the judge fails the case as no evidence; the leak row says why.
+        self.assertEqual({path.name for path in skipped.iterdir()}, {"execute-stderr", "leftovers"})
+        self.assertIn("could not be removed", (skipped / "execute-stderr").read_text())
+        self.assertEqual(
+            judge.parse_leftovers((skipped / "leftovers").read_text().splitlines()),
+            ["mount: runtime-root-not-removed"])
+        stages = [line for line in (self.base / "calls").read_text().splitlines()
+                  if line.startswith("pos-sandboxd-conformance stage")]
+        self.assertEqual(len(stages), 1)
+
+    def test_a_device_one_case_leaks_is_not_the_next_cases_leak(self):
+        out = self.base / "out"
+        devfile = self.base / "devfile"
+        script = self.provider_case_script(out)
+        script = script.replace("devices() { :; }", f'devices() {{ cat "{devfile}" 2>/dev/null || true; }}')
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        # The first case's execute leaks a loop device, which then stays for the rest of the run.
+        self.shell.stub(
+            "pos-sandboxd-conformance",
+            'if [[ $1 == execute ]]; then\n'
+            f'  printf "loop\\tloop7\\t/img\\t/img\\t7:7\\t-\\n" >"{devfile}"\n'
+            '  printf "execute\\texecuted\\n"\n  exit 0\nfi\n'
+            f'printf "staged\\t{self.base}/installed\\n"\ncat >/dev/null\nexit 0')
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        first = (out / "provider-cases" / "work-area-exhaustion" / "leftovers").read_text()
+        second = (out / "provider-cases" / "second" / "leftovers").read_text()
+        self.assertEqual(first, "leak\tmount\tloop loop7 /img /img 7:7 -\n")
+        self.assertEqual(second, "clean\n")
+
     def test_a_runtime_root_that_cannot_be_removed_does_not_stop_the_collector(self):
         out = self.base / "out"
         # A mount a killed stager left makes the removal fail; the leak is in `leftovers`.
@@ -820,7 +886,7 @@ class ProducerShellTests(unittest.TestCase):
         self.shell.stub("systemctl", "")
         self.shell.stub("find", 'for i in $(seq 20000); do echo "pigloros-attempt-$i"; done')
         out = self.base / "leftovers"
-        script = f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ : >"$1"; }}\nrecord_leftovers "{out}"'
+        script = f'RUNTIME_ROOT="{self.base}/none"; devices() {{ :; }}; DEVICE_POLLS=1\nrecord_leftovers "{out}" /dev/null'
         self.shell.out(script, COLLECTOR)
         self.assertLess(out.stat().st_size, judge.MAX_EVIDENCE_BYTES)
         rows = out.read_text().splitlines()
