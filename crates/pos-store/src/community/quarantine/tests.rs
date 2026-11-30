@@ -35,6 +35,8 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 
 type TestResult = Fallible<()>;
 
+mod limits;
+
 /// The staged commit of a new `SetReason` for `claim` under the default
 /// profile.
 fn staged(case: &mut QuarantineCase, claim: Claim<'_>) -> Fallible<StagedSetReasonV1> {
@@ -83,6 +85,10 @@ fn set_reason(
 
 const fn domain(case: &QuarantineCase) -> &MemoryCommunityDomainV1 {
     &case.domain.world.domain
+}
+
+const fn domain_mut(case: &mut QuarantineCase) -> &mut MemoryCommunityDomainV1 {
+    &mut case.domain.world.domain
 }
 
 /// The plaintext of each sealed record of the `SetReason` `control`.

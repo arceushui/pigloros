@@ -1,17 +1,5 @@
-//! ADR-119 explicit domain fallback: candidate facts, validation and triggers.
-//!
-//! This module holds the `pos-runtime` seams of ADR-119 section 7 slice 3:
-//!
-//! - the facts-only community registration path. It registers a candidate in
-//!   a scratch [`PluginRegistry`] behind a [`FallbackDriverShellV1`], a stub
-//!   Driver that is never stepped, so no handle and no worker exist
-//!   (section 4.1, "Validation input");
-//! - the derivation and enforcement of [`RequiredPluginV1`] from IMK1;
-//! - the scratch validation of a candidate against the primary, rules 1-7;
-//! - the trigger-eligibility classifier of section 4.2;
-//! - the runtime `declare` of section 4.3 (slice 4).
-//!
-//! It activates and swaps nothing: those are later slices.
+//! Validates community fallback candidates against the primary
+//! implementation's registered facts and builds each required-plugin record.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -86,7 +74,7 @@ impl Driver for FallbackDriverShellV1 {
     ) -> Result<StepOutput, RuntimeError> {
         Err(RuntimeError::CapabilityMismatch {
             name: self.name.to_owned(),
-            reason: "an ADR-119 facts-only Driver shell is never stepped".to_owned(),
+            reason: "a facts-only Driver shell is never stepped".to_owned(),
         })
     }
 
@@ -103,8 +91,7 @@ impl Driver for FallbackDriverShellV1 {
     }
 }
 
-/// What a registry holds for one registered implementation (ADR-119 section
-/// 4.1, "Validation input").
+/// Facts held by a registry for one registered implementation.
 ///
 /// Only a registry builds it: through the facts-only path for a candidate, or
 /// from the live registry for the primary.
@@ -169,15 +156,15 @@ pub struct FallbackHostFactsV1 {
     /// attribute it: such a candidate is treated as cross-publisher.
     pub publisher: Option<String>,
     /// The Event-type namespaces granted to the release's publisher at
-    /// install (rule 2). Each grant covers the types `<namespace>.<rest>`;
+    /// install. Each grant covers the types `<namespace>.<rest>`;
     /// a cross-publisher candidate needs a grant for every owned type.
     pub namespace_grants: Vec<String>,
     /// The `ConformanceProfile` digests (CNR1 field 4) of passing reports on
-    /// Stable-lifecycle profiles whose subject is the release (rule 7).
+    /// Stable-lifecycle profiles whose subject is the release.
     pub conformance_profiles: BTreeSet<Hash>,
 }
 
-/// Every fact ADR-119 rules 1-7 compare for one implementation.
+/// Facts compared for one fallback implementation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FallbackCandidateFactsV1 {
     /// The implementation's declared PPN1.
@@ -212,57 +199,57 @@ impl FallbackCandidateFactsV1 {
     }
 }
 
-/// The ADR-119 section 4.1 rule a fallback entry breaks.
+/// The field of a fallback entry that failed validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FallbackValidationFieldV1 {
-    /// Rule 1: the PMF1 Plugin ID or release digest differs from the PPN1's IMK1.
+    /// The PMF1 Plugin ID or release digest differs from the PPN1's IMK1.
     Identity,
-    /// Rule 1: the candidate's roles differ from the primary's.
+    /// The candidate's roles differ from the primary's.
     Roles,
-    /// Rule 1: the primary and the candidate share a Plugin ID text or a run-local Plugin ID.
+    /// The primary and candidate share a Plugin ID text or a run-local Plugin ID.
     Distinctness,
     /// `Plugin::version()` differs from the IMK1 `version_text`.
     Version,
     /// The registered pin's `configuration_digest` differs from the IMK1 release digest.
     ConfigurationDigest,
-    /// Rule 1: the effective composition with the candidate fails `try_new`, or the
-    /// primary's derived requirement is not in the composition.
+    /// The effective composition fails `try_new`, or the primary's derived
+    /// requirement is absent.
     Composition,
-    /// Rule 2: the owned Event types differ.
+    /// The owned Event types differ.
     EventTypes,
-    /// Rule 2: an owned type's schema differs.
+    /// An owned type's schema differs.
     Schemas,
-    /// Rule 2: an EOP1 authority or fidelity differs, or `max_bytes` exceeds the primary's.
+    /// An EOP1 authority or fidelity differs, or `max_bytes` exceeds the primary's.
     OutputPolicy,
-    /// Rule 2: a cross-publisher candidate lacks a namespace grant for an owned type.
+    /// A cross-publisher candidate lacks a namespace grant for an owned type.
     Namespace,
-    /// Rule 3: a capability descriptor is not the primary's.
+    /// A capability descriptor differs from the primary's.
     Capabilities,
-    /// Rule 3: a projection or Event subscription is not the primary's.
+    /// A projection or Event subscription differs from the primary's.
     Subscriptions,
-    /// Rule 4: a PMF1 limit or CPU reservation exceeds the primary's.
+    /// A PMF1 limit or CPU reservation exceeds the primary's.
     Budgets,
-    /// Rule 5: the observation profile is not the primary's non-participant one.
+    /// The observation profile differs from the primary's non-participant profile.
     Profile,
-    /// Rule 5: the `driver_interval` differs.
+    /// The `driver_interval` differs.
     DriverInterval,
-    /// Rule 6: the candidate release is not the active admitted release.
+    /// The candidate release is not the active admitted release.
     Admission,
-    /// Rule 7: a primary conformance profile digest is missing from the candidate's set.
+    /// A primary conformance profile digest is missing from the candidate's set.
     Conformance,
 }
 
-/// ADR-119 `InvalidFallbackPolicy{entry, field}`.
+/// Invalid fallback policy entry and field.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("invalid fallback policy entry '{entry_key}': {field:?}")]
 pub struct InvalidFallbackPolicyV1 {
     /// The DFP1 entry key.
     pub entry_key: String,
-    /// The rule the entry breaks.
+    /// The field that failed validation.
     pub field: FallbackValidationFieldV1,
 }
 
-/// The `RequiredPluginV1` of one community entry (ADR-119 section 4.1).
+/// The `RequiredPluginV1` for one community entry.
 ///
 /// Its version is the IMK1 host-supplied `version_text` and its pin is
 /// `(Plugin, GovernedCommunity, configuration_digest = release_digest, roles)`.

@@ -27,6 +27,7 @@ mod host_error;
 mod initialization;
 mod input_group;
 mod input_reference;
+mod inventory_commit;
 mod invocation;
 mod key_intent;
 mod materialization;
@@ -161,6 +162,7 @@ pub use input_reference::{
     CommunityLocatorProducerV1, CommunityMetadataLocatorV1, CommunityNativeNodeReferenceV1,
     CommunityNativeNodeReferencesV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
 };
+pub use inventory_commit::{community_inventory_commit_digest_v1, CommunityInventoryRefV1};
 pub use invocation::{
     CommunityInvocationEvidenceInputV1, CommunityInvocationEvidenceV1, CommunityOutputUsageV1,
     MeteringV1,

@@ -5,9 +5,6 @@
 //! decision to the provider-neutral `pos-core` evaluator.  No credential,
 //! bearer value, or provider-specific policy is retained here.
 //!
-//! The public seam implements the accepted [ADR-059 composition](https://redmine.piglor.com/projects/pigloros/wiki/ADR-059_Participant_Knowledge_Observation_and_Structured_Causal_Trace)
-//! tracked by Redmine #180; the wiki page remains canonical.
-
 use pos_core::{
     AuthenticatedPrincipalResultV1, AuthorityErrorV1, AuthorityEvaluatorV1,
     AuthorityPersistenceErrorV1, AuthorityPersistenceHostV1, AuthorityPersistencePortV1,
@@ -42,8 +39,8 @@ const MAX_AUTHORIZATION_AUDITS: usize = 1_024;
 /// on the monotonic [`Instant`] clock, held in memory, so a burst straddling
 /// a window boundary can reach twice the bound and a restart resets every
 /// count. Every suppressed denial is still counted in one ADS1 marker per
-/// bound and window. With the single host-pinned Local Principal (owner
-/// decision D1 on #302) this per-Principal bound is effectively host-wide.
+/// bound and window. With the single host-pinned Local Principal, this
+/// per-Principal bound is effectively host-wide.
 pub const MAX_DENIAL_RECORDS_PER_PRINCIPAL_PER_MINUTE: u32 = 60;
 /// Denial records the whole host may write per window, under the same
 /// fixed-window, monotonic, reset-on-restart rules.
@@ -241,15 +238,16 @@ pub enum GatewayAuthorizationTarget {
 
 /// One protected Gateway operation, keyed by the capability `resource` and
 /// `action` a Principal's grant must cover, and the `purpose` it is
-/// evaluated for (#1361).
+/// evaluated for.
 ///
-/// The named constants are the closed set this Gateway serves, plus the
-/// Principal network capability [`Self::NETWORK`], which no route
-/// authorizes; the Local Principal is provisioned with grants named by
-/// [`Self::name`], and `Session` discloses the ones its grant covers. Each
-/// constant has its own resource, so a grant covers exactly the constants it
-/// names. Later operations (#303, #309) add a constant with a fresh
-/// resource and action pair and authorize through
+/// The named constants are the protected operations this Gateway serves,
+/// plus the Principal network capability [`Self::NETWORK`], which no route
+/// authorizes and only determines the Session's `network` disclosure. The
+/// Local Principal is provisioned with grants named by [`Self::name`], and
+/// `Session` discloses the ones its grant covers. Each protected operation
+/// has its own resource, so a grant covers exactly the constants it names.
+/// [`Self::ALL`] contains every protected operation and the network disclosure
+/// capability; each protected operation is authorized through
 /// [`crate::Gateway::authorize_operation`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GatewayOperationV1 {
@@ -260,7 +258,7 @@ pub struct GatewayOperationV1 {
 }
 
 impl GatewayOperationV1 {
-    /// The Principal network capability `gateway.network.v1` (ADR-134 §4):
+    /// The Principal network capability `gateway.network.v1`:
     /// it authorizes no operation in v1 and only decides the Session
     /// `network` disclosure.
     pub const NETWORK: Self = Self::new(
@@ -269,21 +267,21 @@ impl GatewayOperationV1 {
         "use",
         "network",
     );
-    /// `GET /v1/session`: read the Principal's own session (#1362).
+    /// `GET /v1/session`: read the Principal's own session.
     pub const READ_SESSION: Self = Self::new("session.read", "session", "read", "read");
     /// `POST /v1/me/consent-revocations`: revoke one of the Principal's own
-    /// consents (#309).
+    /// consents.
     pub const REVOKE_CONSENT: Self = Self::new("consent.revoke", "consent", "revoke", "operation");
-    /// `POST /v1/decision-previews`: admit one Decision Preview (ADR-140, #305).
+    /// `POST /v1/decision-previews`: admit one Decision Preview.
     pub const CREATE_DECISION_PREVIEW: Self = Self::new(
         "decision-preview.create",
         "decision-preview",
         "create",
         "operation",
     );
-    /// `GET /v1/decision-previews/{preview_id}`: observe one Decision Preview
-    /// (ADR-140, #305). Its own resource, so a grant of either preview
-    /// operation never authorizes the other.
+    /// `GET /v1/decision-previews/{preview_id}`: observe one Decision Preview.
+    /// Its own resource, so a grant of either preview operation never
+    /// authorizes the other.
     pub const READ_DECISION_PREVIEW: Self = Self::new(
         "decision-preview.read",
         "decision-preview.status",
@@ -291,12 +289,12 @@ impl GatewayOperationV1 {
         "read",
     );
     /// `POST /v1/me/erasures`: request the erasure of the acting
-    /// subject's own data (ADR-136 §3, #1449).
+    /// subject's own data.
     pub const REQUEST_ERASURE: Self =
         Self::new("erasure.request", "erasure", "request", "operation");
     /// `GET /v1/me/erasures/{erasure_id}`: observe one of the acting
-    /// subject's erasures (ADR-136 §3 and §7, #1449). Its own resource, so
-    /// a grant of either erasure operation never authorizes the other.
+    /// subject's erasures. Its own resource, so a grant of either erasure
+    /// operation never authorizes the other.
     pub const READ_ERASURE: Self = Self::new("erasure.read", "erasure.status", "read", "read");
     /// `POST /v1/timelines`: create a root Timeline.
     pub const CREATE_TIMELINE: Self =
@@ -327,20 +325,20 @@ impl GatewayOperationV1 {
         "action",
     );
     /// `POST /v1/preferences`: create a Preference or, with `parent`, its
-    /// next revision (#304).
+    /// next revision.
     pub const CREATE_PREFERENCE: Self =
         Self::new("preference.create", "preference", "create", "operation");
-    /// `GET /v1/preferences/{preference_id}/revisions/{revision}` (#304).
+    /// `GET /v1/preferences/{preference_id}/revisions/{revision}`.
     pub const READ_PREFERENCE: Self =
         Self::new("preference.read", "preference.revision", "read", "read");
     /// `POST /v1/option-specs`: create an `OptionSpec` or, with `parent`, its
-    /// next revision (#304).
+    /// next revision.
     pub const CREATE_OPTION_SPEC: Self =
         Self::new("option-spec.create", "option-spec", "create", "operation");
-    /// `GET /v1/option-specs/{option_spec_id}/revisions/{revision}` (#304).
+    /// `GET /v1/option-specs/{option_spec_id}/revisions/{revision}`.
     pub const READ_OPTION_SPEC: Self =
         Self::new("option-spec.read", "option-spec.revision", "read", "read");
-    /// `POST /v1/scenario-rooms`: create revision 1 of a Scenario Room (#303).
+    /// `POST /v1/scenario-rooms`: create revision 1 of a Scenario Room.
     pub const CREATE_SCENARIO_ROOM: Self = Self::new(
         "scenario-room.create",
         "scenario-room",
@@ -348,7 +346,7 @@ impl GatewayOperationV1 {
         "operation",
     );
     /// `POST /v1/scenario-rooms/{room_id}/revisions`: derive the next
-    /// revision of a Scenario Room (#303).
+    /// revision of a Scenario Room.
     pub const DERIVE_SCENARIO_ROOM: Self = Self::new(
         "scenario-room.derive",
         "scenario-room.revision",
@@ -356,7 +354,7 @@ impl GatewayOperationV1 {
         "operation",
     );
     /// `GET /v1/scenario-rooms/{room_id}/revisions/{revision}`: read one
-    /// Scenario Room revision (#303).
+    /// Scenario Room revision.
     pub const READ_SCENARIO_ROOM: Self = Self::new(
         "scenario-room.read",
         "scenario-room.revisions",
@@ -438,8 +436,8 @@ impl GatewayOperationV1 {
 }
 
 /// The scope resource prefix that records the host's single-participant
-/// Scenario Room governance record (#303 decision 1a); the record's ULID
-/// follows it. It names no [`GatewayOperationV1`].
+/// Scenario Room governance record; the record's ULID follows it. It names no
+/// [`GatewayOperationV1`].
 pub const GOVERNANCE_RESOURCE_PREFIX: &str = "scenario-room.governance.";
 
 /// Whether `scope` names `operation`: each [`GatewayOperationV1`] constant
@@ -749,14 +747,13 @@ impl GatewayAuthorizationDecision {
     }
 }
 
-/// The trusted source a host recomposes its pinned authority from (#1361).
+/// The trusted source a host recomposes its pinned authority from.
 ///
 /// A host whose authorizer names a source reads the source's recorded chain
 /// from its store before each protected decision; when the store is ahead of
 /// the pinned chain (a revocation recorded by another writer), the host
 /// recomposes the view and the registry that attests it together, so a
-/// revocation is current (owner decision D10 on #302) and is answered
-/// `revoked` (D3).
+/// revocation is current and is answered `revoked`.
 pub trait GatewayAuthoritySourceV1: Send + Sync {
     /// The leaf grant the store records this host's authority under.
     fn leaf_grant_id(&self) -> Hash;
@@ -766,7 +763,7 @@ pub trait GatewayAuthoritySourceV1: Send + Sync {
     fn recompose(&self, record: &GatewayAuthorityRecordV1) -> Option<GatewayPinnedAuthorityV1>;
 }
 
-/// One recorded authority state of a [`GatewayAuthoritySourceV1`] (#309).
+/// One recorded authority state of a [`GatewayAuthoritySourceV1`].
 #[derive(Clone, Debug)]
 pub struct GatewayAuthorityRecordV1 {
     /// The chain the store records under the source's leaf grant.
@@ -871,8 +868,8 @@ pub struct GatewayAuthorization {
     source: Option<Arc<dyn GatewayAuthoritySourceV1>>,
     persistence: AuthorityPersistenceHostV1,
     revocation_state_current: bool,
-    /// The bound Gateway execution mode of the composition (ADR-134 §6); an
-    /// unbound composition admits no action.
+    /// The bound Gateway execution mode of the composition; an unbound
+    /// composition admits no action.
     execution_mode: Option<crate::mode_profile::GatewayExecutionModeRevisionV1>,
     /// The current execution mode `Session` discloses, from the same binding.
     session_mode: Option<crate::mode_profile::GatewaySessionModeV1>,
@@ -895,13 +892,13 @@ impl GatewayAuthorization {
     /// Bind one adapter to host-pinned authority state with an explicit
     /// revocation-freshness claim.
     ///
-    /// The claim follows the bound execution mode's revocation freshness
-    /// (ADR-134 §2 field 8): a Local host observes its revocation state from
+    /// The claim follows the bound execution mode's revocation freshness: a
+    /// Local host observes its revocation state from
     /// the persisted authority store and passes `true` once it has loaded it;
     /// a host that passes `false` fails closed with
     /// [`GatewayAuthorityDenial::RevocationStateStale`]. An Air-Gapped host
     /// reads authority from its one bound store only, so its revocation state
-    /// is current by construction (D10): [`Self::with_mode_binding`] fixes the
+    /// is current by construction: [`Self::with_mode_binding`] fixes the
     /// claim to `true` for an Air-Gapped binding.
     #[must_use]
     pub fn new_with_revocation_state(
@@ -1270,7 +1267,7 @@ impl GatewayAuthorization {
     /// Decide `request` as a host that cannot vouch for its revocation
     /// state: a store whose authority record could not be read or
     /// recomposed. A covered request is denied `RevocationStateStale`
-    /// (`503`, retryable; D3 on #302), never answered as unauthenticated.
+    /// (`503`, retryable), never answered as unauthenticated.
     pub(crate) fn authorize_with_stale_state(
         &self,
         request: GatewayAuthorizationRequest,
@@ -1341,7 +1338,7 @@ impl GatewayAuthorization {
     }
 
     /// The single-participant governance record the pinned leaf grant
-    /// records, if any (#303 decision 1a).
+    /// records, if any.
     pub(crate) fn governance_record(&self) -> Option<EntityId> {
         self.pinned()
             .view
@@ -1458,8 +1455,7 @@ impl GatewayAuthorization {
             .map(|persisted| (persisted.leaf_grant_id(), persisted))
     }
 
-    /// Bind this authorizer to the composition's bound Gateway execution
-    /// mode (ADR-134 §6 and §10).
+    /// Bind this authorizer to the composition's bound Gateway execution mode.
     ///
     /// An Air-Gapped binding makes revocation state current by construction,
     /// because Air-Gapped reads authority only from its one bound store: an
@@ -1490,9 +1486,8 @@ impl GatewayAuthorization {
         self.refuse_network_without_mode_network()
     }
 
-    /// ADR-134 §4 and D6: a mode without network refuses an authority whose
-    /// grant names the Principal network capability, so an Air-Gapped
-    /// Session never lists it.
+    /// A mode without network refuses an authority whose grant names the
+    /// Principal network capability, so an Air-Gapped Session never lists it.
     fn refuse_network_without_mode_network(
         self,
     ) -> Result<Self, crate::mode_profile::GatewayModeErrorV1> {
@@ -1531,7 +1526,7 @@ impl GatewayAuthorization {
 }
 
 /// The closed mapping from an ADN1 record and the evaluator's expiry report
-/// to its public denial (owner decisions D3 and D9 on #302).
+/// to its public denial.
 ///
 /// Expired authentication evidence and an unresolved Principal are
 /// `Unauthenticated`. A revoked or expired grant, consent or delegation parent
@@ -1610,7 +1605,7 @@ pub(crate) struct DenialSuppression {
     pub(crate) flush_at: Option<Instant>,
 }
 
-/// A fixed-window bound on denial records (#1359): at most
+/// A fixed-window bound on denial records: at most
 /// [`MAX_DENIAL_RECORDS_PER_PRINCIPAL_PER_MINUTE`] per Principal and
 /// [`MAX_DENIAL_RECORDS_PER_MINUTE`] in total. A new window forgets every
 /// Principal, so the map never holds more entries than the host-wide bound.
