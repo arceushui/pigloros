@@ -328,7 +328,7 @@ const fn host_contract_error(error: PipelineContractErrorV1) -> ActionCommandErr
 /// Audit an exact retry again, as the #319 admission audits a recovered
 /// duplicate with the decision re-authorized at the commit fence; its Event
 /// was announced when it committed.
-pub(crate) fn audit_retry(
+fn audit_retry(
     authorization: &GatewayAuthorization,
     fenced: &GatewayAuthorizationDecision,
     event_id: EventId,

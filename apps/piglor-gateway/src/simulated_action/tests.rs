@@ -28,7 +28,8 @@ use crate::{
     },
     executor::{
         decision_preview::tests::{actor, entity, erase, raw, PRINCIPAL},
-        simulated_action::{audit_retry, last_action_bounds},
+        fix_fence_time_for_test,
+        simulated_action::last_action_bounds,
     },
     mode_profile::{test_binding, GatewayModeProfileIdV1},
     GatewayOperationV1, EVENT_TYPE_ACTION, MAX_EVENT_PAYLOAD_BYTES, MAX_TIMELINES,
@@ -465,17 +466,17 @@ async fn an_exact_retry_audits_the_commit_fence_decision() {
     let preview_id = preview_must(&served, "p-1").await;
     let committed = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     let authorization = must(served.gateway.authorization.clone().ok_or("provisioned"));
-    let now = WallTime::now().as_micros();
-    let decided = decided_at(&authorization, preview_id, now);
-    let fenced = decided_at(&authorization, preview_id, now + 1);
-    assert_ne!(decided.request_digest(), fenced.request_digest());
-    audit_retry(&authorization, &fenced, committed.receipt.event_id);
+    let far_future = WallTime::now().as_micros() + 86_400_000_000;
+    fix_fence_time_for_test(far_future);
+    let retried = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert!(retried.retried);
     let audited = authorization
         .audits()
         .iter()
         .rev()
         .find(|audit| audit.event_id() == Some(committed.receipt.event_id))
         .map(GatewayAuthorizationAudit::request_digest);
+    let fenced = decided_at(&authorization, preview_id, far_future);
     assert_eq!(audited, Some(fenced.request_digest()));
     stop_served(&served).await;
     drop(served);

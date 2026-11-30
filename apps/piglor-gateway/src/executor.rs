@@ -3877,10 +3877,38 @@ fn reauthorize_action(
     decision: &GatewayAuthorizationDecision,
 ) -> Result<GatewayAuthorizationDecision, ActionCommandError> {
     let mut request = decision.request().clone();
-    request.at_time = WallTime::now();
+    request.at_time = fence_time();
     authorization
         .authorize(request)
         .map_err(ActionCommandError::Authorization)
+}
+
+/// The time the commit fence re-authorizes at.
+#[cfg(not(test))]
+fn fence_time() -> WallTime {
+    WallTime::now()
+}
+
+/// The time the commit fence re-authorizes at; a test may fix it.
+#[cfg(test)]
+fn fence_time() -> WallTime {
+    match FENCE_TIME_MICROS_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => WallTime::now(),
+        micros => WallTime::from_micros(micros),
+    }
+}
+
+/// The fixed commit-fence time of a test, in microseconds; 0 is the clock.
+/// Each test runs in its own process under nextest.
+#[cfg(test)]
+static FENCE_TIME_MICROS_FOR_TEST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Fix the time the commit fence re-authorizes at.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn fix_fence_time_for_test(micros: u64) {
+    FENCE_TIME_MICROS_FOR_TEST.store(micros, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
