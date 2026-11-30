@@ -100,6 +100,8 @@ const SUBJECT_KEY_STAGING_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTa
 /// per subject in practice (P3a), so more is a corrupt table and fails closed.
 const MAX_STAGING_RECORDS: usize = 4_096;
 
+/// One more than `MAX_STAGING_RECORDS` is read, so a table over the bound is
+/// seen; a test ties the literal to the constant.
 const STAGING_ROWS_SQL: &str = "SELECT owner_id, epoch, store_file_id
      FROM subject_key_staging
      ORDER BY owner_id, epoch
@@ -631,12 +633,14 @@ impl SqliteStore {
     /// The P1 lifecycle of the `SubjectDataEncryption` identity
     /// `(owner_id, epoch)`.
     ///
-    /// One read of the registry. P5 classifies artifacts and rows against it.
+    /// One read of the registry, inside the store's own `BEGIN IMMEDIATE` as ADR-137
+    /// P1 requires. P5 classifies artifacts and rows against it.
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
-    /// ADR-091 subject owner, an epoch below 1 or above `i64::MAX`, and an
-    /// absent or unreadable registry.
+    /// ADR-091 subject owner, an epoch below 1 or above `i64::MAX`, an
+    /// absent or unreadable registry, a stale inventory data version and a
+    /// caller that holds a transaction.
     pub fn subject_key_lifecycle(
         &self,
         owner_id: &str,
@@ -645,9 +649,11 @@ impl SqliteStore {
         subject_owner(owner_id)
             .and_then(|owner| stored_epoch(epoch).map(|_| identity_of(owner, epoch)))
             .and_then(|identity| {
-                self.available_subject_registry()
-                    .map_err(|error| sealed(&error))
-                    .map(|registry| lifecycle_in(&registry, identity))
+                self.staging_transaction(|store| {
+                    store
+                        .available_subject_registry()
+                        .map(|registry| lifecycle_in(&registry, identity))
+                })
             })
     }
 
@@ -687,11 +693,11 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an absent or unreadable
-    /// registry.
+    /// registry, a stale inventory data version and a caller that holds a
+    /// transaction.
     pub fn pending_subject_key_destructions(&self) -> Result<PendingKeyDestructionsV1, CoreError> {
-        self.available_subject_registry()
-            .map_err(|error| sealed(&error))
-            .map(|registry| {
+        self.staging_transaction(|store| {
+            store.available_subject_registry().map(|registry| {
                 let (subject_keys, others): (Vec<_>, Vec<_>) = registry
                     .pending_destruction_requests()
                     .partition(|request| request.identity.role == KeyRoleV1::SubjectDataEncryption);
@@ -706,6 +712,7 @@ impl SqliteStore {
                         .collect(),
                 }
             })
+        })
     }
 }
 
