@@ -11,8 +11,10 @@
 //!
 //! Only the lease-holding Gateway composes these writers (I7); the owner
 //! composition has no API that reaches them. The I3 append is admitted by the
-//! `ErasureProtectedOperationV1::ConsentRevocationAppend` decision, which
-//! ADR-137 E1 admits from `AccessFrozen` onward.
+//! generic `ErasureProtectedOperationV1::Append` decision. The E1 exemption for
+//! a frozen Timeline needs `ConsentRevocationAppend`, which E2 admits only for a
+//! Gateway-signed revocation; this journal append is unsigned, so a frozen
+//! Timeline refuses closed until the signed append lands.
 //!
 //! Everything here stays test-support gated until owner activation (#1438).
 
@@ -161,7 +163,7 @@ const fn require(condition: bool, refusal: Refusal) -> Result<(), Refusal> {
     }
 }
 
-/// Run `effect` under the revocation fence and keep its value (ADR-137 I4).
+/// Run `effect` under the generic append fence and keep its value (ADR-137 I4).
 ///
 /// Only a refusal of the fence itself is an error here, so containment that
 /// turns unavailable after the effect committed cannot discard the committed
@@ -171,12 +173,8 @@ fn fenced<T>(
     timeline: TimelineId,
     effect: impl FnOnce() -> T,
 ) -> Result<T, Attempt> {
-    gate.with_fence_value(
-        timeline,
-        ErasureProtectedOperationV1::ConsentRevocationAppend,
-        effect,
-    )
-    .map_err(|error| gate_refusal(pos_core::store::erasure_containment_error(error)))
+    gate.with_fence_value(timeline, ErasureProtectedOperationV1::Append, effect)
+        .map_err(|error| gate_refusal(pos_core::store::erasure_containment_error(error)))
 }
 
 /// Classify a refusal of the erasure gate (ADR-137 I4).
