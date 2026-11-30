@@ -244,7 +244,11 @@ struct Root {
 /// header, key, CAR1, ARD1, owner-binding, record-schema, node-shape, child,
 /// member, root, cycle, closure, count or head-binding mismatch, and for a
 /// control batch with a CGR1, no record or a record other than a
-/// pre-execution `LifecycleControl` CFO1.
+/// pre-execution `LifecycleControl` CFO1. The Observation form returns
+/// `BoundsExceeded` for more than 2048 records (a batch of exactly 2048
+/// passes that bound and is judged by the rest), `StaleFrontier` for a head
+/// mismatch, and `InvalidBinding` for any mismatch of its records or of the
+/// materialization they form.
 pub fn prepare_community_artifact_batch_v1(
     _seal: &'static AuthorityTrustRootSealV1,
     form: CommunityArtifactBatchFormV1<'_>,
@@ -254,7 +258,7 @@ pub fn prepare_community_artifact_batch_v1(
         CommunityArtifactBatchFormV1::Closure(input) => prepare_closure(&input, keys),
         CommunityArtifactBatchFormV1::Control(input) => prepare_control(input, keys),
         CommunityArtifactBatchFormV1::Observation(input) => {
-            observation::prepare_observation(input, keys)
+            observation::prepare_observation(&input, keys)
         }
     }
 }

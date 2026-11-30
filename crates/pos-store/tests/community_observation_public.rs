@@ -34,7 +34,7 @@ use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
     ArtifactChildEdgeV1, AuthorityTrustRootSealV1, CanonicalBytes, EntityId,
     ErasureArtifactClassV1, ErasureContainmentGateV1, Event, EventDraft, Hash, Hasher,
-    ImplementationKeyV1, Kind, Seq, TimelineId,
+    ImplementationKeyV1, Kind, RecordedDependencyClassV1, Seq, TimelineId,
 };
 use pos_crypto::chain::Blake3Hasher;
 use pos_store::community::{
@@ -1431,7 +1431,6 @@ const fn authority_input<'a>(
     (source_registrations, authority_rows): Cut<'a>,
 ) -> CommunityObservationAuthorityInputV1<'a> {
     CommunityObservationAuthorityInputV1 {
-        store_incarnation: INCARNATION,
         objects,
         inventory_generation: 4,
         current_premise_digest: hash(0x44),
@@ -1459,7 +1458,11 @@ fn the_materialization_cau1_is_a_control_record_over_its_cpe1() -> TestResult {
     let authority = [(history.root, hash(0x90))];
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
     let objects = [object(3), object(1), object(2)];
-    let rows = [decision_row(2, history.root), decision_row(1, history.root)];
+    let rows = [
+        decision_row(2, history.root),
+        decision_row(0x80, history.root),
+        decision_row(1, history.root),
+    ];
     let minted = sources.authority(
         &evidence,
         authority_input(&objects, &rows, (&registrations, &authority)),
@@ -1475,7 +1478,11 @@ fn the_materialization_cau1_is_a_control_record_over_its_cpe1() -> TestResult {
     assert_eq!(fields.input_identity, evidence.source_proof_digest);
     let sorted_objects: Vec<_> = [object(1), object(2), object(3)].to_vec();
     assert!(fields.object_bindings == sorted_objects);
-    let sorted_rows = [decision_row(1, history.root), decision_row(2, history.root)];
+    let sorted_rows = [
+        decision_row(1, history.root),
+        decision_row(2, history.root),
+        decision_row(0x80, history.root),
+    ];
     assert!(fields.decision_rows == sorted_rows);
     assert_eq!(fields.inventory_generation, 4);
     assert_eq!(fields.current_premise_digest, hash(0x44));
@@ -1531,7 +1538,8 @@ fn authority_error(
 #[test]
 fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> TestResult {
     let case = authority_case()?;
-    let row = decision_row(1, case.root);
+    // The row whose request digest is the authority row's `read` request.
+    let row = decision_row(0x80, case.root);
     let objects = [object(1)];
     let address = |index: u16| {
         let mut bytes = [1_u8; 32];
@@ -1588,6 +1596,24 @@ fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> Tes
     Ok(())
 }
 
+/// The CAU1's decision rows hold the R9.5 `read` request digest its CPE1
+/// commits to (the authority row's), each alone: rows of other requests, or no
+/// read row among the execute rows, refuse; the read row is admitted.
+#[test]
+fn the_materialization_cau1_needs_the_read_row_its_cpe1_commits_to() -> TestResult {
+    let case = authority_case()?;
+    let objects = [object(1)];
+    let read = decision_row(0x80, case.root);
+    let other = decision_row(1, case.root);
+    assert_eq!(authority_error(&case, &objects, &[read]), None);
+    assert_eq!(authority_error(&case, &objects, &[read, other]), None);
+    assert_eq!(
+        authority_error(&case, &objects, &[other]),
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
 /// Evidence of another cut is refused: the CAU1 recomputes `H(CPE1)` from the
 /// registrations and authority rows it is given, so other registrations or a
 /// tampered authority row give another digest, and a cut that does not match
@@ -1625,6 +1651,7 @@ struct Expect {
     root: TimelineId,
     operation_id: [u8; 16],
     cover: Hash,
+    provenance: Hash,
     authority: Hash,
 }
 
@@ -1786,6 +1813,7 @@ impl Minted {
             root: self.root,
             operation_id: self.operation_id,
             cover: self.cover,
+            provenance: self.provenance,
             authority: self.authority,
         }
     }
@@ -1882,6 +1910,7 @@ fn extract_inputs(
         operation_id: expect.operation_id,
         owner_binding_digest: COB,
         scope_cover_digest: expect.cover,
+        provenance_digest: expect.provenance,
         authority_request_digest: expect.authority,
         records: inputs,
         retained_sources: retained,
@@ -2074,6 +2103,7 @@ fn the_observation_extractor_refuses_a_stale_head() -> TestResult {
         operation_id: minted.operation_id,
         owner_binding_digest: COB,
         scope_cover_digest: minted.cover,
+        provenance_digest: minted.provenance,
         authority_request_digest: minted.authority,
         records: &inputs,
         retained_sources: &[],
@@ -2185,6 +2215,32 @@ fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> Te
         .iter()
         .all(|verdict| *verdict == Err(Error::InvalidEncoding)));
     assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(6));
+    Ok(())
+}
+
+/// A key no record names is refused: the keys are exactly the ones the
+/// records need, so a third cohort key beside the two that protected them
+/// refuses, and the two admit.
+#[test]
+fn a_key_no_record_names_is_refused() -> TestResult {
+    let minted = mint_batch()?;
+    let extra = cohort_key(
+        minted.root,
+        minted.operation_id,
+        (hash(0x61), minted.scope),
+        &CES_KINDS,
+    )?;
+    let records = whole(&minted);
+    let keys = [&minted.ces_key, &minted.union_key];
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &keys),
+        Ok(6)
+    );
+    let more = [keys[0], keys[1], &extra];
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &more),
+        Err(Error::InvalidBinding)
+    );
     Ok(())
 }
 
@@ -2333,6 +2389,7 @@ fn grouped_fixture() -> Fallible<Grouped> {
             root,
             operation_id,
             cover,
+            provenance,
             authority: authority_digest(&authority)?,
         },
         key,
@@ -2643,12 +2700,17 @@ fn bundle_of(
 /// CIB1 `bundle` of digest `digest`, with its reference.
 fn node_of(
     grouped: &mut Grouped,
-    (index, chunk): (usize, &[CommunityTypedInputRefV1<'_>]),
+    (index, chunk, class): (
+        usize,
+        &[CommunityTypedInputRefV1<'_>],
+        RecordedDependencyClassV1,
+    ),
     (digest, bundle): (Hash, &CommunityProtectedRecordV1),
 ) -> Fallible<(CommunityProtectedRecordV1, CommunityNativeNodeReferenceV1)> {
     let honest = CommunityNativeNodeV1::from_canonical_cbor(&grouped.groups[index].1)?;
     let mut input = *honest.as_input();
     input.content.logical_digest = digest;
+    input.dependency_class = class;
     input.input_index =
         CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(chunk));
     let node = CommunityNativeNodeV1::new(input)?;
@@ -2670,14 +2732,14 @@ fn node_of(
 /// `index` of the honest fixture over the same leaves, with the reference.
 fn group_of(
     grouped: &mut Grouped,
-    index: usize,
+    (index, class): (usize, RecordedDependencyClassV1),
     chunk: &[CommunityTypedInputRefV1<'_>],
 ) -> Fallible<(
     [CommunityProtectedRecordV1; 2],
     CommunityNativeNodeReferenceV1,
 )> {
     let (bundle, digest) = bundle_of(grouped, chunk)?;
-    let (record, reference) = node_of(grouped, (index, chunk), (digest, &bundle))?;
+    let (record, reference) = node_of(grouped, (index, chunk, class), (digest, &bundle))?;
     Ok(([bundle, record], reference))
 }
 
@@ -2690,10 +2752,11 @@ fn regrouped(
         &[CommunityTypedInputRefV1<'_>],
         &[CommunityTypedInputRefV1<'_>],
     ),
-    total: u64,
+    (total, class): (u64, RecordedDependencyClassV1),
 ) -> Fallible<Vec<(usize, CommunityProtectedRecordV1)>> {
-    let ([bundle0, node0], first) = group_of(grouped, 0, chunks.0)?;
-    let ([bundle1, node1], second) = group_of(grouped, 1, chunks.1)?;
+    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
+    let ([bundle0, node0], first) = group_of(grouped, (0, class), chunks.0)?;
+    let ([bundle1, node1], second) = group_of(grouped, (1, endogenous), chunks.1)?;
     let node_edges = [edge_of(&node0), edge_of(&node1)];
     let observation = observation_over(grouped, (&[first, second], node_edges), total)?;
     Ok(vec![
@@ -2725,7 +2788,8 @@ fn the_groups_of_an_observation_cpn1_partition_its_sorted_leaves() -> TestResult
         (&repeated, 256, Err(Error::InvalidBinding)),
     ];
     for (list, first, verdict) in cases {
-        let swaps = regrouped(&mut grouped, list.split_at(first), 300)?;
+        let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
+        let swaps = regrouped(&mut grouped, list.split_at(first), (300, endogenous))?;
         let swap: Vec<_> = swaps
             .iter()
             .map(|(index, record)| (*index, record))
@@ -2771,6 +2835,108 @@ fn listing_retained(
     )
 }
 
+/// An `InputIndex` CPN1 has the consumer's Endogenous class: a presentation
+/// or fixed-policy class is refused, each alone, with every record rebuilt.
+#[test]
+fn an_input_index_cpn1_must_be_endogenous() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let leaves = leaf_refs(&grouped);
+    let cases = [
+        (RecordedDependencyClassV1::EndogenousRecomputed, Ok(7)),
+        (
+            RecordedDependencyClassV1::PresentationOnly,
+            Err(Error::InvalidBinding),
+        ),
+        (
+            RecordedDependencyClassV1::FixedPolicy,
+            Err(Error::InvalidBinding),
+        ),
+    ];
+    for (class, verdict) in cases {
+        let swaps = regrouped(&mut grouped, leaves.split_at(256), (300, class))?;
+        let swap: Vec<_> = swaps
+            .iter()
+            .map(|(index, record)| (*index, record))
+            .collect();
+        assert_eq!(grouped_verdict(&grouped, &swap), verdict);
+    }
+    Ok(())
+}
+
+/// `SourceGenesis` is no leaf of a CIB1: the last group's CIB1 lists it beside
+/// the CES1 refs its `InputIndex` CPN1 holds, and is refused.
+#[test]
+fn a_cib1_leaf_that_is_source_genesis_is_refused() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let leaves = leaf_refs(&grouped);
+    let (head, tail) = leaves.split_at(256);
+    let mut with = tail.to_vec();
+    with.push(CommunityTypedInputRefV1::SourceGenesis {
+        timeline: grouped.expect.root,
+        genesis_chain_hash: hash(0x31),
+    });
+    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
+    let ([bundle0, node0], first) = group_of(&mut grouped, (0, endogenous), head)?;
+    let (bundle1, digest) = bundle_of(&mut grouped, &with)?;
+    let (node1, second) = node_of(&mut grouped, (1, tail, endogenous), (digest, &bundle1))?;
+    let node_edges = [edge_of(&node0), edge_of(&node1)];
+    let observation = observation_over(&mut grouped, (&[first, second], node_edges), 300)?;
+    let swap = [
+        (2, &bundle0),
+        (3, &bundle1),
+        (4, &node0),
+        (5, &node1),
+        (6, &observation),
+    ];
+    assert_eq!(grouped_verdict(&grouped, &swap), Err(Error::InvalidBinding));
+    Ok(())
+}
+
+/// `SourceGenesis` is the sole input of an empty cut's Observation CPN1: one
+/// beside the CES1 inputs of a cut with rows is refused.
+#[test]
+fn a_source_genesis_input_beside_ces1_inputs_is_refused() -> TestResult {
+    let mut minted = mint_batch()?;
+    let node_bytes = minted.node_bytes.clone();
+    let honest = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
+    let CommunityInputIndexV1::Direct(inputs) = honest.as_input().input_index else {
+        return Err("direct".into());
+    };
+    let mut refs: Vec<_> = inputs.iter().collect::<Result<_, _>>()?;
+    refs.push(CommunityTypedInputRefV1::SourceGenesis {
+        timeline: minted.root,
+        genesis_chain_hash: hash(0x31),
+    });
+    let mut input = *honest.as_input();
+    input.input_index =
+        CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&refs));
+    let node = protect_node(&mut minted, input)?;
+    assert_eq!(with_node(&minted, &node), Err(Error::InvalidBinding));
+    Ok(())
+}
+
+/// The record bound is inclusive: exactly 2048 records pass it and are judged by
+/// the rest (`InvalidBinding`), 2049 exceed it.
+#[test]
+fn the_record_bound_is_2048_inclusive() -> TestResult {
+    let minted = mint_batch()?;
+    let keys = [&minted.ces_key, &minted.union_key];
+    let inputs = |count: usize| -> Vec<_> {
+        std::iter::repeat_with(|| record_input(&minted.cov))
+            .take(count)
+            .collect()
+    };
+    assert_eq!(
+        extract_inputs(minted.expect(), (&inputs(2048), &[]), &keys),
+        Err(Error::InvalidBinding)
+    );
+    assert_eq!(
+        extract_inputs(minted.expect(), (&inputs(2049), &[]), &keys),
+        Err(Error::BoundsExceeded)
+    );
+    Ok(())
+}
+
 /// A retained CES1 is a `TimelineReplay` record: with the CPN1's ref and its
 /// ARD1 edge both naming another class, so that only the class differs, it
 /// is refused.
@@ -2798,7 +2964,7 @@ fn a_retained_ces1_of_another_class_is_refused() -> TestResult {
 /// An Observation CPN1 with no inputs lists only its COV1, and is admitted
 /// without any CES1.
 #[test]
-fn an_observation_cpn1_with_an_empty_input_index_lists_only_its_cov1() -> TestResult {
+fn an_observation_cpn1_with_an_empty_input_index_is_refused_over_a_cpe1_with_rows() -> TestResult {
     let mut minted = mint_batch()?;
     let node_bytes = minted.node_bytes.clone();
     let honest = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
@@ -2811,7 +2977,10 @@ fn an_observation_cpn1_with_an_empty_input_index_lists_only_its_cov1() -> TestRe
         (minted.provenance, &[&minted.cov]),
     )?;
     let records = [&minted.cov, &minted.proof, &node];
-    assert_eq!(extract_batch(&minted, &records, &[]), Ok(3));
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &[&minted.union_key]),
+        Err(Error::InvalidBinding)
+    );
     Ok(())
 }
 
@@ -2910,11 +3079,12 @@ fn the_observation_extractor_binds_each_field_of_the_cpe1() -> TestResult {
     let mut minted = mint_batch()?;
     let proof_bytes = minted.proof_bytes.clone();
     let proof = CommunityObservationSourceV1::from_canonical_cbor(&proof_bytes)?;
-    let edits: [SourceEdit; 4] = [
+    let edits: [SourceEdit; 5] = [
         |input| input.timeline = TimelineId::new(),
         |input| input.generation = [0xee; 16],
         |input| input.operation_id = [0x42; 16],
         |input| input.authority_request_digest = hash(0x64),
+        |input| input.evidence_not_after_micros = HORIZON - 1,
     ];
     for edit in edits {
         let mut input = proof.as_input().clone();
@@ -2939,10 +3109,12 @@ fn the_observation_extractor_binds_each_field_of_the_cov1() -> TestResult {
     let (cov_bytes, node_bytes) = (minted.cov_bytes.clone(), minted.node_bytes.clone());
     let honest = CommunityObservationValueV1::from_canonical_cbor(&cov_bytes)?;
     let node = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
-    let edits: [ValueEdit; 3] = [
+    let edits: [ValueEdit; 4] = [
         |input| input.timeline = TimelineId::new(),
         |input| input.generation = [0xee; 16],
         |input| input.operation_id = [0x42; 16],
+        // The same length, so only the observation the CPE1 names differs.
+        |input| input.observation_bytes = b"observatioN",
     ];
     for edit in edits {
         let mut value = *honest.as_input();
@@ -3002,7 +3174,12 @@ fn the_observation_extractor_refuses_a_second_observation_or_cov1() -> TestResul
 #[test]
 fn an_empty_cut_is_admitted_by_the_observation_extractor() -> TestResult {
     let minted = mint_with(0, None)?;
-    assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(3));
+    let records = whole(&minted);
+    // No CES1: the CES1 cohort key protected nothing, so it is not supplied.
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &[&minted.union_key]),
+        Ok(3)
+    );
     Ok(())
 }
 
@@ -3069,6 +3246,7 @@ fn mint_forked(wrong: bool) -> Fallible<Forked> {
         root: child,
         operation_id,
         cover: evidence.scope_binding_digest,
+        provenance: evidence.provenance_digest,
         authority: authority_digest(&authority)?,
     };
     Ok((expect, batch, [root_key, child_key, union_key]))
@@ -3357,6 +3535,15 @@ fn earlier_sources(
 /// The three steps of the production staging API up to the CAU1, over
 /// `events` Events, with the first CES1 retained when `retain_first`.
 fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
+    pipeline_with(events, retain_first, |_| {})
+}
+
+/// [`pipeline`] over the records `tamper` changed after stage 2.
+fn pipeline_with(
+    events: usize,
+    retain_first: bool,
+    tamper: fn(&mut CommunityObservationRecordsV1),
+) -> Fallible<Pipeline> {
     let (sources, root, scope) = minted_sources(events)?;
     let operation_id = sources.operation_id();
     let mut ces_key = cohort_key(root, operation_id, (scope, scope), &CES_KINDS)?;
@@ -3369,8 +3556,9 @@ fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
     let registrations = held.registrations();
     let authority = [(root, hash(0x90))];
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
-    let records = sources.finish(bound(&evidence, &registrations, &authority))?;
-    let cover = evidence.scope_binding_digest;
+    let mut records = sources.finish(bound(&evidence, &registrations, &authority))?;
+    tamper(&mut records);
+    let (cover, provenance) = (evidence.scope_binding_digest, evidence.provenance_digest);
     let mut union_key = cohort_key(root, operation_id, (cover, scope), &UNION_KINDS)?;
     let mut union = CommunityObservationUnionKeyV1 {
         key: &mut union_key,
@@ -3393,12 +3581,38 @@ fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
             root,
             operation_id,
             cover,
+            provenance,
             authority: authority_digest(&authority)?,
         },
         retained,
         scope,
         cau,
     })
+}
+
+/// The staging names no digest or reference the records' own bytes do not
+/// give: the CPE1's digest, the Observation CPN1's reference, a group's CIB1
+/// digest and its `InputIndex` node's reference, each changed alone, refuse
+/// before any record is protected.
+#[test]
+fn staging_refuses_digests_that_are_not_those_of_the_records_bytes() {
+    let direct: [fn(&mut CommunityObservationRecordsV1); 2] = [
+        |records| records.source_proof_digest = hash(0x31),
+        |records| records.observation_reference.node_ordinal += 1,
+    ];
+    let grouped: [fn(&mut CommunityObservationRecordsV1); 2] = [
+        |records| records.input_groups[0].group_digest = hash(0x31),
+        |records| records.input_groups[0].node_reference.node_ordinal += 1,
+    ];
+    for (events, edits) in [(3, direct), (300, grouped)] {
+        for edit in edits {
+            let refused = pipeline_with(events, false, edit).err();
+            let error = refused
+                .as_deref()
+                .and_then(|error| error.downcast_ref::<Error>());
+            assert_eq!(error, Some(&Error::InvalidBinding));
+        }
+    }
 }
 
 const fn stage_input(authority_evidence_digest: Hash) -> CommunityObservationStageInputV1 {

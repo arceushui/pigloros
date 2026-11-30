@@ -23,17 +23,18 @@
 use std::collections::BTreeMap;
 
 use pos_core::community_lifecycle::{
-    CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMaterializationInputV1, CommunityMaterializationReferenceV1,
-    CommunityMaterializationV1, CommunityObjectBindingV1, CommunityProducerBindingV1,
+    CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityInputGroupV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationInputV1,
+    CommunityMaterializationReferenceV1, CommunityMaterializationV1, CommunityNativeNodeV1,
+    CommunityObjectBindingV1, CommunityObservationSourceV1, CommunityProducerBindingV1,
     MAX_COMMUNITY_DIRECT_INPUTS_V1,
 };
 use pos_core::{ArtifactChildEdgeV1, AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
 
 use super::{
-    CommunityObservationEvidenceV1, CommunityObservationRecordsV1, CommunityObservationSourcesV1,
-    MintedSource,
+    CommunityObservationEvidenceV1, CommunityObservationGroupV1, CommunityObservationRecordsV1,
+    CommunityObservationSourcesV1, MintedSource,
 };
 use crate::community::extractor::{CommunityArtifactRecordInputV1, CommunityRetainedSourceV1};
 use crate::community::protection::{
@@ -297,7 +298,11 @@ impl CommunityObservationSourcesV1 {
     /// record with it.
     ///
     /// # Errors
-    /// The protection refusals of step 1.
+    /// Returns `InvalidBinding` when the digests and references the records
+    /// carry are not those of their own bytes (the CPE1's digest, the
+    /// Observation CPN1's reference, a group's CIB1 digest and `InputIndex`
+    /// node reference): the CMI1s name them, so they are never trusted. Then
+    /// the protection refusals of step 1.
     pub fn protect_records(
         &self,
         union: &mut CommunityObservationUnionKeyV1<'_>,
@@ -305,6 +310,7 @@ impl CommunityObservationSourcesV1 {
         sources: CommunityObservationProtectedSourcesV1,
         records: &CommunityObservationRecordsV1,
     ) -> Result<CommunityObservationProtectedV1, Error> {
+        check_records(records)?;
         let mut writer = Writer {
             key: &mut *union.key,
             owner_binding_digest: union.owner_binding_digest,
@@ -499,6 +505,35 @@ fn pending_groups(
             ]
         })
         .collect()
+}
+
+/// The digests and references the records carry are those of their bytes.
+fn check_records(records: &CommunityObservationRecordsV1) -> Result<(), Error> {
+    if head_is_own(records) && records.input_groups.iter().all(group_is_own) {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// Whether the CPE1's digest and the Observation CPN1's reference are those of
+/// their own bytes.
+fn head_is_own(records: &CommunityObservationRecordsV1) -> bool {
+    CommunityObservationSourceV1::from_canonical_cbor(&records.source_proof)
+        .map(|proof| proof.digest())
+        == Ok(records.source_proof_digest)
+        && CommunityNativeNodeV1::from_canonical_cbor(&records.observation_node)
+            .map(|node| node.reference())
+            == Ok(records.observation_reference)
+}
+
+/// Whether a group's CIB1 digest and `InputIndex` node reference are those of
+/// their own bytes.
+fn group_is_own(group: &CommunityObservationGroupV1) -> bool {
+    CommunityInputGroupV1::from_canonical_cbor(&group.group).map(|bundle| bundle.digest())
+        == Ok(group.group_digest)
+        && CommunityNativeNodeV1::from_canonical_cbor(&group.node).map(|node| node.reference())
+            == Ok(group.node_reference)
 }
 
 /// One new record with its COA1 and CMI1.
