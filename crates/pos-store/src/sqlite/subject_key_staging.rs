@@ -458,8 +458,8 @@ impl SqliteStore {
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
     /// ADR-091 subject owner, an epoch below 1 or above `i64::MAX`, an empty
     /// or over-long `store_file_id`, a record that already exists for
-    /// `(owner_id, epoch)` (whichever store it names), a caller that holds a
-    /// transaction, and a failed write. Nothing is staged after a failure.
+    /// `(owner_id, epoch)` (whichever store it names), a stale inventory
+    /// data version, and a failed write. Nothing is staged after a failure.
     pub fn commit_subject_key_staging_record(
         &self,
         identity: &SubjectKeyStagingIdentityV1<'_>,
@@ -494,7 +494,7 @@ impl SqliteStore {
     /// ADR-091 subject owner, an invalid epoch or `store_file_id`, a B6 fence,
     /// an absent or unreadable registry, an epoch at or below the high-water
     /// mark, a missing record or one that names another store, material that
-    /// the registry already reserves, a caller that holds a transaction, and
+    /// the registry already reserves, a stale inventory data version, and
     /// a failed write. A failed commit may carry an unknown outcome, which
     /// stays [`CoreError::StorageOutcomeUnknown`]; the owner then deletes
     /// nothing and leaves the attempt to P5 at its next start.
@@ -549,8 +549,8 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
-    /// ADR-091 subject owner, an invalid epoch or `store_file_id`, a caller
-    /// that holds a transaction, and a failed write. The record then stays for
+    /// ADR-091 subject owner, an invalid epoch or `store_file_id`, a stale
+    /// inventory data version, and a failed write. The record then stays for
     /// P5 recovery.
     pub fn delete_subject_key_staging_record(
         &self,
@@ -611,8 +611,8 @@ impl SqliteStore {
     /// Fails closed, with a fixed message, and deletes nothing, for an empty
     /// or over-long `bound_store_file_id`, an absent or unreadable registry
     /// (readiness is refused, never treated as empty), a staging row that does
-    /// not parse or more rows than the bound, a caller that holds a
-    /// transaction, and a failed write.
+    /// not parse or more rows than the bound, a stale inventory data version,
+    /// and a failed write.
     pub fn recover_subject_key_staging(
         &self,
         bound_store_file_id: &[u8],
