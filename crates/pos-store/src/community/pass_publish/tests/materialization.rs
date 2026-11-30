@@ -1114,13 +1114,14 @@ fn evidence_refusals() -> [Tamper; 7] {
     ]
 }
 
-/// A cohort key no record names, bound like the union key.
+/// A union-role cohort key no record names, bound like the union key, so that
+/// only the key's not being named refuses.
 fn push_spare_key(observation: &mut CommunityObservationPublicationV1) -> TestResult {
     let request = community_event_source_authority_digest_v1(&observation.authority_rows)?;
     let key = cohort_over(
         observation.operation_id,
         hash(0x61),
-        &CES_KINDS,
+        &UNION_KINDS,
         (None, (request, hash(0x71))),
     )?;
     observation.keys.push(key);
