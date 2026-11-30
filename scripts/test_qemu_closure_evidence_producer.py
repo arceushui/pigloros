@@ -571,6 +571,7 @@ class ProducerShellTests(unittest.TestCase):
                   if noisy else 'printf "execute\\texecuted\\n"\nexit 3')
         log("pos-sandboxd-conformance", f"if [[ $1 == execute ]]; then\n{driver}\nfi\n{tail}")
         log("systemd-run", "exit 1" if start_fails else "")
+        log("journalctl", 'if [[ $1 != --sync ]]; then echo "journal line of $*"; fi')
         log("systemctl", 'if [[ $1 == show ]]; then echo 4242; fi')
         if timeout_exit is not None:
             # The real `timeout` kills a hung driver and exits 124; the stub is that outcome.
@@ -612,6 +613,10 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(judge.parse_leftovers((case / "leftovers").read_text().splitlines()), [])
         self.assertEqual((case / "leftovers").read_text(), "clean\n")
         self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
+        # The units' journal is kept beside the driver's own stderr, for a case that never ran.
+        self.assertIn("journal line of --boot --no-pager --output=short-monotonic --unit="
+                      "piglor-sandbox-runtime.service --unit=pigloros-attempt-*",
+                      (case / "execute-stderr").read_text())
         # The unit is stopped after the exchange and the runtime root is removed again.
         steps = [line.split()[0] + " " + " ".join(line.split()[1:2]) for line in calls]
         self.assertLess(steps.index("systemd-run --quiet"), steps.index("pos-sandboxd-conformance execute"))

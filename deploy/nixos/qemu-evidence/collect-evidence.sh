@@ -470,6 +470,11 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   systemctl stop "${RUNTIME_UNIT}.service" 2>>"${dir}/execute-stderr" || true
   exec {control}>&-
   wait "${pid}" || status=$?
+  # What the runtime and attempt units said, to read a case that ended before it ran (the judge
+  # reads none of this file); the last 300 lines of them are enough.
+  journalctl --sync || true
+  { journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
+    --unit='pigloros-attempt-*' || true; } | tail -n 300 >>"${dir}/execute-stderr"
   # Cut first, so that a noisy stderr cannot lose the stager's status line.
   cap_evidence "${dir}/execute-stderr"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
