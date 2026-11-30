@@ -128,9 +128,11 @@ settled_devices() { # FILE
 # The provider's runtime root, and the guest-tmpfs FIFO that holds the stager.
 RUNTIME_ROOT=/run/pigloros
 STAGE_FIFO=/run/piglor-evidence-stage
-# How many half-seconds the stager gets to report that it staged, and the most bytes of one
-# evidence file that the judge reads (scripts/check_provider_conformance.py MAX_EVIDENCE_BYTES).
-STAGE_POLLS=600
+# How many half-seconds the stager gets to report that it staged: 600 s, because staging
+# verifies the image and the first MountImage under aarch64 TCG has taken over 60 s; a case
+# that never reports costs this much of the job's 345 minutes. The most bytes of one evidence
+# file that the judge reads (scripts/check_provider_conformance.py MAX_EVIDENCE_BYTES).
+STAGE_POLLS=1200
 EVIDENCE_LIMIT=65536
 
 # The provider's empty private runtime directories, as its startup leaves them.
@@ -306,10 +308,14 @@ record_leftovers() { # FILE
   {
     # A blank line names no resource, and a row without a detail is malformed to the judge.
     awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
-    awk -v root="${RUNTIME_ROOT}" 'index($5, root) == 1 { print "leak\tmount\t" $5 }' /proc/self/mountinfo
+    # The runtime root itself or anything below it, not a sibling that shares its prefix.
+    awk -v root="${RUNTIME_ROOT}" '$5 == root || index($5, root "/") == 1 { print "leak\tmount\t" $5 }' \
+      /proc/self/mountinfo
     systemctl list-units --all --plain --no-legend --no-pager 'pigloros-attempt-*' \
       | awk 'NF { print "leak\tunit\t" $1 }'
-    find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf '%P\n' \
+    # A directory that vanishes during the walk makes find exit non-zero after it printed what it
+    # found; those rows are still leaks, and the walk's failure must not stop the collector.
+    { find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf '%P\n' 2>/dev/null || true; } \
       | awk 'NF { print "leak\tcgroup\t" $0 }'
   } >"${found}"
   if [[ -s ${found} ]]; then
@@ -368,6 +374,9 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
     main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
     start="$(cut -d ' ' -f 1 /proc/uptime)"
     # The exchange's own deadline bounds it; this only keeps a hung driver from hanging the guest.
+    # The driver prints its report only after the whole exchange (execute.rs builds every line
+    # first), so a driver the timeout kills leaves an empty report, which the judge fails; the
+    # status explains it and is not judged.
     timeout 900 pos-sandboxd-conformance execute "${exports}" "${main_pid}" \
       >"${dir}/execute-report" 2>>"${dir}/execute-stderr" || execute=$?
     awk -v start="${start}" '{ printf "execute-seconds\t%.2f\n", $1 - start }' /proc/uptime >"${dir}/timings"
@@ -378,12 +387,14 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   systemctl stop "${RUNTIME_UNIT}.service" 2>>"${dir}/execute-stderr" || true
   exec {control}>&-
   wait "${pid}" || status=$?
-  printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
+  # Cut first, so that a noisy stderr cannot lose the stager's status line.
   cap_evidence "${dir}/execute-stderr"
+  printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
   rm -- "${fifo}"
   record_leftovers "${dir}/leftovers"
   rm -rf -- "${exports}" "${report}"
-  rm -rf --one-file-system "${RUNTIME_ROOT}"
+  # A mount a killed stager left makes this fail with EBUSY; record_leftovers has recorded it.
+  rm -rf --one-file-system "${RUNTIME_ROOT}" || true
 }
 
 # One raw MountImage call with the provider's exact parameters, so that the

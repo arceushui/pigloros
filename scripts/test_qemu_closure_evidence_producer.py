@@ -676,7 +676,11 @@ class ProducerShellTests(unittest.TestCase):
         case = out / "provider-cases" / "work-area-exhaustion"
         # A driver that writes far more than the bound is cut to it, and no temporary file stays.
         self.assertEqual((case / "execute-report").stat().st_size, judge.MAX_EVIDENCE_BYTES)
-        self.assertEqual((case / "execute-stderr").stat().st_size, judge.MAX_EVIDENCE_BYTES)
+        # The status line is appended after the cut, so a noisy stderr cannot lose it.
+        status_line = "stager exit status 4\n"
+        stderr = (case / "execute-stderr").read_text()
+        self.assertEqual(len(stderr), judge.MAX_EVIDENCE_BYTES + len(status_line))
+        self.assertTrue(stderr.endswith(status_line))
         self.assertEqual({path.name for path in case.iterdir()}, set(judge.CASE_FILES))
 
     def test_the_leftovers_name_every_leaked_resource_in_the_judges_format(self):
@@ -718,6 +722,44 @@ class ProducerShellTests(unittest.TestCase):
         self.shell.stub("find", 'printf "\\nsystem.slice/pigloros-attempt-9.service\\n\\n"')
         self.shell.out(script, COLLECTOR)
         self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-9.service\n")
+
+    def test_a_cgroup_walk_that_fails_after_printing_still_records_what_it_found(self):
+        import check_provider_conformance as judge
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", 'echo "system.slice/pigloros-attempt-7.service"\nexit 1')
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ : >"$1"; }}',
+            f'record_leftovers "{out}"',
+            'echo reached',
+        ])
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-7.service\n")
+        self.assertEqual(len(judge.parse_leftovers(out.read_text().splitlines())), 1)
+
+    def test_only_the_runtime_root_and_what_is_below_it_count_as_a_leaked_mount(self):
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", "")
+        out = self.base / "leftovers"
+
+        def rows(root: str) -> list[str]:
+            script = f'RUNTIME_ROOT="{root}"; settled_devices() {{ : >"$1"; }}\nrecord_leftovers "{out}"'
+            self.shell.out(script, COLLECTOR)
+            return out.read_text().splitlines()
+
+        # /proc is mounted, and so is /proc/sys/fs/binfmt_misc or another mount below it.
+        self.assertIn("leak\tmount\t/proc", rows("/proc"))
+        # A sibling that only shares the prefix is not the runtime root.
+        self.assertEqual(rows("/pro"), ["clean"])
+
+    def test_a_runtime_root_that_cannot_be_removed_does_not_stop_the_collector(self):
+        out = self.base / "out"
+        # A mount a killed stager left makes the removal fail; the leak is in `leftovers`.
+        self.shell.stub(
+            "rm", 'for a in "$@"; do [[ $a == --one-file-system ]] && exit 1; done\nexec /bin/rm "$@"')
+        script = self.provider_case_script(out) + "\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        self.assertTrue((out / "provider-cases" / "work-area-exhaustion" / "leftovers").exists())
 
     def test_the_leftovers_keep_whole_rows_below_the_judges_evidence_limit(self):
         import check_provider_conformance as judge

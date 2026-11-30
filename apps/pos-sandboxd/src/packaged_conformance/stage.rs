@@ -34,9 +34,9 @@ const CPU_LIMIT: usize = 3;
 const FILE_SIZE_LIMIT: usize = 6;
 
 /// The most each ceiling may be: 128 MiB of memory, 256 tasks, a 120 s attempt watchdog, 1 MiB of
-/// output and a 16 MiB work area. The guest passes the suite's manifest ceilings (`pos-conformance`
-/// `provider_case_manifest`) unchanged, and these bounds are twice those ceilings, so the stager
-/// never stages more than the largest attempt a suite case may need.
+/// output and a 16 MiB work area. They are fixed upper bounds of the guest, not derived from the
+/// suite's manifest ceilings (`pos-conformance` `provider_case_manifest`), which the guest
+/// passes unchanged and which are each within them.
 const GUEST_BOUNDS: [u64; 5] = [
     128 * 1024 * 1024,
     256,
@@ -81,10 +81,10 @@ fn read_all<const N: usize>(paths: [&OsString; N]) -> io::Result<[Vec<u8>; N]> {
     Ok(files)
 }
 
-/// Whether `text` is a canonical positive count: ASCII digits only (no sign, no space), with no
-/// leading zero, which also refuses zero itself.
+/// Whether `text` has only ASCII digits (no sign, no space) and no leading zero, which also
+/// refuses zero itself. The empty text passes here and fails to parse.
 fn is_canonical(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0')
+    text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0')
 }
 
 /// One ceiling argument: a canonical positive integer of at most `bound`.
