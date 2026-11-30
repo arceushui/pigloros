@@ -416,23 +416,25 @@ impl SqliteStore {
 
     /// The P1 epoch ceiling of P3 step 2, and the P5 re-read before a delete.
     ///
-    /// In a read snapshot, refuse when a B6 row fences the subject's
-    /// `timeline`, then return the highest epoch or high-water entry that the
-    /// registry holds for `owner_id`'s `SubjectDataEncryption` role in any
-    /// lifecycle state, or zero when it holds none.
+    /// In one `BEGIN IMMEDIATE` (required by [`require_no_erasure_fence_rows`]
+    /// so no deferred snapshot can miss a committed B6 row), refuse when a B6
+    /// row fences the subject's `timeline`, then return the highest epoch or
+    /// high-water entry that the registry holds for `owner_id`'s
+    /// `SubjectDataEncryption` role in any lifecycle state, or zero when it
+    /// holds none.
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
     /// ADR-091 subject owner, a B6 fence of any kind (including an unreadable
-    /// or malformed fence row), an absent or unreadable registry, and a failed
-    /// read.
+    /// or malformed fence row), an absent or unreadable registry, a stale
+    /// inventory data version, and a failed read.
     pub fn subject_registry_epoch_ceiling(
         &self,
         owner_id: &str,
         timeline: TimelineId,
     ) -> Result<u64, CoreError> {
         subject_owner(owner_id).and_then(|owner| {
-            self.read_snapshot(|store| {
+            self.staging_transaction(|store| {
                 require_no_erasure_fence_rows(&store.conn, timeline)
                     .map_err(|_| refusal())
                     .and_then(|()| store.available_subject_registry())
