@@ -80,11 +80,6 @@ NOT_RUN_REASONS = {
     "admission": "the refusal before any attempt (revocation, feature) is not driven yet (S4c)",
     "concurrent": "the eight concurrent attempts are not driven yet (S4c)",
 }
-# Executing cases currently end at Cgroup(DeletionUnproven) until the cgroup
-# deletion proof lands; an outcome mismatch carries this note.
-KNOWN_BLOCKER = (
-    "the cgroup deletion proof (#1569) is not merged: executing cases end DeletionUnproven"
-)
 SHOWN_LIMIT = 200
 
 
@@ -344,10 +339,7 @@ def _shown(report: dict[str, Any]) -> str:
 
 
 def _failed(verdict: dict[str, Any], failure: str, shown: str) -> dict[str, Any]:
-    failed = {**verdict, "status": "failed", "failure": failure, "shown": shown}
-    if failure == "outcome":
-        failed["note"] = KNOWN_BLOCKER
-    return failed
+    return {**verdict, "status": "failed", "failure": failure, "shown": shown}
 
 
 def judge_case(
