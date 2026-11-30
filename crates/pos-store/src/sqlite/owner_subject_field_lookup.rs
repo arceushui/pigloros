@@ -1,0 +1,142 @@
+#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+//! The one tag-aware ADR-137 A3 lookup of the owner read and the owner write (#1575).
+//!
+//! `latest_subject_field_event` finds the latest committed `subject.data.v1`
+//! Event of one subject and one `field_tag` in Timeline Order over the
+//! stitched Fork chain. The ADR-121 owner field read
+//! (`owner_subject_field_read`) and the A3 predecessor gate of the owner
+//! append (`owner_subject_append`) both call it, so they cannot disagree on
+//! which Event is the latest value of a field.
+//!
+//! The walk visits each segment of the chain newest first and keeps the first
+//! hit. Within a segment it reads the candidates newest first through
+//! `idx_events_entity_type`, named with `INDEXED BY`: a store without that
+//! index refuses instead of scanning. Each candidate's SDP1 payload is
+//! parsed for its `field_tag`; an Event of another field is skipped, and a
+//! candidate that does not parse, or whose row cannot be read, refuses the
+//! lookup, because the latest value cannot then be established. A failed
+//! chain, length or Event read refuses the same way.
+//!
+//! The lookup reads clear metadata and the SDP1 header only: no key is
+//! touched and nothing is decrypted. It runs on the caller's connection, so
+//! the caller's transaction covers it. Everything here stays test-support
+//! gated until owner activation (#1438).
+
+use pos_core::clock::Seq;
+use pos_core::{EntityId, Event, TimelineId};
+use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
+use rusqlite::{params, Connection};
+
+use super::SqliteStore;
+
+/// Every `subject.data.v1` Event of one subject within one Fork segment, newest first.
+///
+/// `INDEXED BY` makes a missing `idx_events_entity_type` an error, never a
+/// scan. The bound is the segment's logical length: a parent segment ends at
+/// its child's Fork point.
+const CANDIDATES_IN_SEGMENT_SQL: &str = "SELECT seq, payload
+     FROM events INDEXED BY idx_events_entity_type
+     WHERE timeline_id = ?1 AND entity_id = ?2 AND event_type = ?3 AND seq <= ?4
+     ORDER BY seq DESC";
+
+/// The latest `subject.data.v1` Event of `subject` and `field_tag` in the stitched Timeline.
+///
+/// `Ok(None)` means no Event of the field exists in the chain. The Event keeps
+/// its segment-local sequence.
+///
+/// # Errors
+/// Returns `Err(())` when the chain, a segment, the index, a candidate row or
+/// a candidate payload cannot be read or parsed; the latest value is then
+/// unknown and the caller refuses.
+pub(super) fn latest_subject_field_event(
+    conn: &Connection,
+    (timeline, subject): (TimelineId, EntityId),
+    field_tag: &str,
+) -> Result<Option<Event>, ()> {
+    SqliteStore::fork_chain_on(conn, timeline)
+        .map_err(drop)
+        .and_then(|chain| {
+            (0..chain.len()).rev().try_fold(None, |found, index| {
+                found.map_or_else(
+                    || segment_latest(conn, &chain, index, (subject, field_tag)),
+                    |event| Ok(Some(event)),
+                )
+            })
+        })
+}
+
+/// The newest Event of the field within one segment, found through the index.
+fn segment_latest(
+    conn: &Connection,
+    chain: &[(TimelineId, Seq)],
+    index: usize,
+    (subject, field_tag): (EntityId, &str),
+) -> Result<Option<Event>, ()> {
+    let member = chain[index].0;
+    SqliteStore::logical_segment_length_on(conn, chain, index, member)
+        .map_err(drop)
+        .and_then(|length| candidate_seq(conn, (member, subject), length, field_tag))
+        .and_then(|local| {
+            local
+                .map(|local| segment_event(conn, member, local))
+                .transpose()
+        })
+}
+
+/// The local sequence of the newest candidate of the field, if any.
+fn candidate_seq(
+    conn: &Connection,
+    (member, subject): (TimelineId, EntityId),
+    length: u64,
+    field_tag: &str,
+) -> Result<Option<Seq>, ()> {
+    conn.prepare_cached(CANDIDATES_IN_SEGMENT_SQL)
+        .map_err(drop)
+        .and_then(|mut statement| {
+            let found = statement
+                .query_map(
+                    params![
+                        member.to_string(),
+                        subject.to_string(),
+                        SUBJECT_DATA_EVENT_TYPE,
+                        i64::try_from(length).unwrap_or(i64::MAX)
+                    ],
+                    candidate_row,
+                )
+                .map_err(drop)
+                .and_then(|mut rows| {
+                    rows.find_map(|row| matching_candidate(row, field_tag))
+                        .transpose()
+                });
+            found
+        })
+}
+
+/// The stored Event at `local` in the segment; a missing one refuses.
+fn segment_event(conn: &Connection, member: TimelineId, local: Seq) -> Result<Event, ()> {
+    SqliteStore::read_own_events_on(conn, member, local, Some(local))
+        .map_err(drop)
+        .and_then(|events| events.into_iter().next().ok_or(()))
+}
+
+fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>)> {
+    row.get::<_, i64>(0)
+        .and_then(|seq| row.get::<_, Vec<u8>>(1).map(|payload| (seq, payload)))
+}
+
+/// `Some(Ok)` for the field's Event, `None` for another field's, and
+/// `Some(Err)` for a candidate that does not read or parse.
+fn matching_candidate(
+    row: rusqlite::Result<(i64, Vec<u8>)>,
+    field_tag: &str,
+) -> Option<Result<Seq, ()>> {
+    row.ok()
+        .and_then(|(seq, payload)| {
+            SubjectDataV1::from_bytes(&payload)
+                .ok()
+                .zip(u64::try_from(seq).ok().map(Seq::from_u64))
+        })
+        .map_or(Some(Err(())), |(data, seq)| {
+            (data.ciphertext().field_tag() == field_tag).then_some(Ok(seq))
+        })
+}

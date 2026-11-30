@@ -6,19 +6,23 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 
+use pos_core::clock::Seq;
 use pos_core::{deletion_receipt, KeyDestructionRequestV1};
 use pos_core::{
-    CanonicalBytes, ErasureContainmentGateV1, EventDraft, EventStore, FieldStateV1,
+    CanonicalBytes, ErasureContainmentGateV1, EventDraft, EventId, EventStore, FieldStateV1,
     GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyRegistrationV1,
-    KeyRoleV1, Kind, OwnerIdV1, PublicKey,
+    KeyRoleV1, Kind, OwnerIdV1, PublicKey, TimelineEventEnvelopeInputV1, WallTime,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::generate_keypair;
-use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
+use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
+use pos_crypto::subject_data::{
+    subject_data_public_header, SubjectDataV1, SUBJECT_DATA_EVENT_TYPE,
+};
 use pos_crypto::subject_field_read::SubjectFieldReadError;
 use pos_crypto::subject_key::{
-    subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
-    SubjectRootKeyV1,
+    subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
+    SubjectPrfOutputV1, SubjectRootKeyV1, SubjectSubkeyV1,
 };
 use pos_crypto::subject_nonce_ledger::{
     SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
@@ -273,6 +277,69 @@ fn file_identity(path: &std::path::Path) -> TestResult<SubjectStoreFileIdV1> {
         device: metadata.dev(),
         inode: metadata.ino(),
     })
+}
+
+fn data_subkey() -> TestResult<SubjectSubkeyV1> {
+    subject_wrap()?
+        .derive_subkey(
+            &SubjectRootKeyV1::from_bytes(pattern(0x10)),
+            SubjectKeyUseV1::Data,
+        )
+        .map_err(|error| format!("{error:?}").into())
+}
+
+fn other_field_input(
+    timeline: TimelineId,
+    identity: KeyIdentityV1,
+) -> TimelineEventEnvelopeInputV1 {
+    TimelineEventEnvelopeInputV1 {
+        identity,
+        origin_timeline_id: timeline,
+        event_id: EventId::new(),
+        origin_logical_seq: Seq::from_u64(9),
+        entity_id: SUBJECT,
+        event_type: Kind::new(SUBJECT_DATA_EVENT_TYPE),
+        schema_version: 1,
+        wall_time: WallTime::from_micros(1),
+        causation_id: None,
+        correlation_id: None,
+    }
+}
+
+fn other_field_ciphertext(input: &TimelineEventEnvelopeInputV1) -> TestResult<SubjectCiphertextV1> {
+    let header =
+        subject_data_public_header(SUBJECT, "other.field").map_err(|error| format!("{error:?}"))?;
+    SubjectCiphertextV1::encrypt(&data_subkey()?, 9, input, &header, "other.field", b"value")
+        .map_err(|error| format!("{error:?}").into())
+}
+
+/// An SDP1 payload of the subject for a field other than the registered one.
+fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
+    let input = other_field_input(timeline, identity);
+    let data = SubjectDataV1::new(other_field_ciphertext(&input)?)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(data.as_bytes().to_vec())
+}
+
+impl Seed {
+    /// A clear `subject.data.v1` Event of the subject with `payload`.
+    fn append_raw(&mut self, timeline: TimelineId, payload: Vec<u8>) -> TestResult {
+        self.store.append(
+            timeline,
+            &[EventDraft::new(
+                SUBJECT,
+                Kind::new(SUBJECT_DATA_EVENT_TYPE),
+                CanonicalBytes::from_vec(payload),
+            )],
+        )?;
+        Ok(())
+    }
+
+    /// An Event of the subject for another field, newer than everything so far.
+    fn append_other_field(&mut self, timeline: TimelineId) -> TestResult {
+        let identity = self.owner_identity;
+        self.append_raw(timeline, other_field_payload(timeline, identity)?)
+    }
 }
 
 impl Seed {
@@ -845,4 +912,48 @@ fn a_connection_without_a_write_transaction_is_unavailable_not_fenced() -> TestR
     assert!(matches!(end, Ok(ReadEndV1::Unavailable)));
     assert_eq!(calls, 0);
     Ok(())
+}
+
+#[test]
+fn another_fields_newer_event_is_skipped_in_its_segment_and_across_the_fork_chain() -> TestResult {
+    let mut seed = seed()?;
+    let parent = seed.timeline;
+    seed.append(parent, "first")?;
+    seed.append_other_field(parent)?;
+    let child = seed.fork(parent, 2, "child")?;
+    seed.append_other_field(child)?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(world.read(&mut store, parent), present("first"));
+    assert_eq!(world.read(&mut store, child), present("first"));
+    closed(store)
+}
+
+#[test]
+fn only_another_fields_events_deliver_no_value() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append_other_field(timeline)?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        world.read(&mut store, world.timeline),
+        field(Err(SubjectFieldReadError::NoValue))
+    );
+    closed(store)
+}
+
+#[test]
+fn an_unparsable_candidate_refuses_the_read_as_unavailable() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    seed.append_raw(timeline, b"not an SDP1 payload".to_vec())?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        world.read(&mut store, world.timeline),
+        refused(SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery)
+    );
+    closed(store)
 }

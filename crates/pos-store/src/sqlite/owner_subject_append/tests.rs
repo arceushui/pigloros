@@ -14,7 +14,7 @@ use pos_core::{
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::generate_keypair;
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
-use pos_crypto::subject_data::subject_data_public_header;
+use pos_crypto::subject_data::{subject_data_public_header, SubjectDataV1};
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
@@ -707,6 +707,26 @@ fn another_fields_value_is_skipped_and_an_unparsable_candidate_refuses() -> Test
         Err(Refusal::AppendRefused)
     );
     assert_eq!(world.data_next(), 3);
+    closed(store)
+}
+
+#[test]
+fn another_fields_events_are_skipped_in_every_segment_of_the_fork_chain() -> TestResult {
+    let mut seed = seed()?;
+    let parent = seed.timeline;
+    let first = seed.append(parent, "first")?;
+    let identity = seed.owner.1;
+    seed.append_raw(parent, other_field_payload(parent, identity)?)?;
+    let child = seed.fork(parent, 2, "child")?;
+    seed.append_raw(child, other_field_payload(child, identity)?)?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let second = weight_set("second");
+    assert_eq!(
+        world.append(&mut store, &write(child, &second, 1, None)),
+        Err(Refusal::PredecessorChanged)
+    );
+    committed(world.append(&mut store, &write(child, &second, 1, Some(first.id))))?;
     closed(store)
 }
 
