@@ -60,14 +60,7 @@ fn identity(owner_id: &str, epoch: u64) -> Result<KeyIdentityV1, Box<dyn std::er
 
 /// Register the identity in the registry, bypassing the staging flow.
 fn register_directly(store: &mut SqliteStore, owner_id: &str, epoch: u64, seed: u8) -> TestResult {
-    let mut registry = load_registry(store)?;
-    registry.register_key(KeyRegistrationV1::new(
-        identity(owner_id, epoch)?,
-        digest(seed),
-        None,
-    ))?;
-    store.save_key_registry(&registry)?;
-    Ok(())
+    register_identity(store, identity(owner_id, epoch)?, seed)
 }
 
 fn destruction_request(
