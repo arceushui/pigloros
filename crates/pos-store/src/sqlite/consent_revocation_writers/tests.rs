@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -97,24 +98,37 @@ impl LeaseFixture {
     const MAIN_BYTES: [u8; 20] = *b"SQLite format 3\0\x10\x00\x02\x02";
 
     fn new() -> Result<Self, Failure> {
-        let directory = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+        let directory = Self::private_directory()?;
         let path = directory.path().join(Self::MAIN);
-        OpenOptions::new()
+        Self::create_main(&path)?;
+        install_owner_store_namespace_v1(directory.path(), Self::MAIN)?;
+        let identity = Self::file_identity(&path)?;
+        Ok(Self {
+            directory,
+            identity,
+        })
+    }
+
+    fn private_directory() -> Result<tempfile::TempDir, Failure> {
+        Ok(tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?)
+    }
+
+    fn create_main(path: &Path) -> Result<(), Failure> {
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)?
-            .write_all(&Self::MAIN_BYTES)?;
-        install_owner_store_namespace_v1(directory.path(), Self::MAIN)?;
-        let metadata = fs::metadata(&path)?;
-        Ok(Self {
-            directory,
-            identity: SubjectStoreFileIdV1::Linux {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            },
+            .open(path)?;
+        Ok(file.write_all(&Self::MAIN_BYTES)?)
+    }
+
+    fn file_identity(path: &Path) -> Result<SubjectStoreFileIdV1, Failure> {
+        let metadata = fs::metadata(path)?;
+        Ok(SubjectStoreFileIdV1::Linux {
+            device: metadata.dev(),
+            inode: metadata.ino(),
         })
     }
 
@@ -144,12 +158,9 @@ impl World {
     }
 
     fn from_store(mut store: SqliteStore) -> Result<Self, Failure> {
-        let permit = ConsentAuthority::new().append_permit();
-        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-        store.bind_consent_authority(permit)?;
-        let lease = LeaseFixture::new()?;
-        let g1 = lease.acquire(&store)?;
-        let timeline = store.create_timeline("journal")?.id();
+        let permit = Self::bind(&mut store)?;
+        let (lease, g1) = Self::leased(&store)?;
+        let timeline = Self::journal_timeline(&mut store)?;
         Ok(Self {
             lease,
             store,
@@ -160,6 +171,23 @@ impl World {
             g1,
             g2: generation(2)?,
         })
+    }
+
+    fn bind(store: &mut SqliteStore) -> Result<ConsentAppendPermit, Failure> {
+        let permit = ConsentAuthority::new().append_permit();
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        store.bind_consent_authority(permit)?;
+        Ok(permit)
+    }
+
+    fn leased(store: &SqliteStore) -> Result<(LeaseFixture, ConsentLeaseGenerationV1), Failure> {
+        let lease = LeaseFixture::new()?;
+        let g1 = lease.acquire(store)?;
+        Ok((lease, g1))
+    }
+
+    fn journal_timeline(store: &mut SqliteStore) -> Result<TimelineId, Failure> {
+        Ok(store.create_timeline("journal")?.id())
     }
 
     fn head(&self, timeline: TimelineId) -> Result<u64, Failure> {
