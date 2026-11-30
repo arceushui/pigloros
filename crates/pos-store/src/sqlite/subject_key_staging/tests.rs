@@ -1034,6 +1034,9 @@ fn a_caller_that_holds_a_transaction_is_refused_every_write() -> TestResult {
     )));
     assert_refused(&store.read_subject_key_staging_records());
     assert_refused(&store.recover_subject_key_staging(&OTHER_STORE));
+    assert_refused(&store.subject_key_lifecycle(&owner(1), 1));
+    assert_refused(&store.registered_subject_root_material_digest(&owner(1), 1));
+    assert_refused(&store.pending_subject_key_destructions());
     assert!(
         !store.conn.is_autocommit(),
         "the caller's transaction is untouched"
@@ -1062,6 +1065,11 @@ fn a_failed_transaction_start_refuses_every_write_with_a_fixed_message() -> Test
         store.delete_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE)),
         store.read_subject_key_staging_records().map(|_| ()),
         store.recover_subject_key_staging(&OTHER_STORE).map(|_| ()),
+        store.subject_key_lifecycle(&owner(1), 1).map(|_| ()),
+        store
+            .registered_subject_root_material_digest(&owner(1), 1)
+            .map(|_| ()),
+        store.pending_subject_key_destructions().map(|_| ()),
     ];
     FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(false));
     for result in results {
@@ -1102,12 +1110,20 @@ fn a_stale_inventory_data_version_refuses_every_write_first() -> TestResult {
     )));
     assert_refused(&store.read_subject_key_staging_records());
     assert_refused(&store.recover_subject_key_staging(&OTHER_STORE));
+    assert_refused(&store.subject_key_lifecycle(&owner(1), 1));
+    assert_refused(&store.registered_subject_root_material_digest(&owner(1), 1));
+    assert_refused(&store.pending_subject_key_destructions());
     assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 1, &STORE)]);
-    assert_eq!(
-        store.subject_key_lifecycle(&owner(1), 1)?,
-        Lifecycle::Absent
-    );
     Ok(())
+}
+
+#[test]
+fn the_row_read_limit_is_one_above_the_bound() {
+    assert!(
+        super::STAGING_ROWS_SQL.ends_with(&format!("LIMIT {}", MAX_STAGING_RECORDS + 1)),
+        "{}",
+        super::STAGING_ROWS_SQL
+    );
 }
 
 #[test]
