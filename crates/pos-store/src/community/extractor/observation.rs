@@ -16,20 +16,33 @@
 //! operation (`Control(M_id)`); a record's own `header.operation` is its
 //! key's protection ID (ADR-128), so the parent is what ties a record to
 //! `M_id`. There is no CGR1. The CSI1 head must still equal the CPR1
-//! predecessor head of the Reserve it rides in. Each ARD1 lists the children
-//! R11.2(4) gives: the COV1, a CES1, a CIB1 and the CPE1 none; the Observation
-//! CPN1 its COV1 and its CES1s (or its group CPN1s); an `InputIndex` CPN1 its
-//! CIB1 and its CES1s. A child that is a CES1 ref must name the very record it
-//! lists: the owner, class, digest, registration address and source scope of
-//! the ref are those of the CES1 (in the batch, or retained). A CES1 a former
-//! materialization already holds is listed without being republished. The
-//! CPE1 is in the batch, outside the closure.
+//! predecessor head of the Reserve it rides in.
 //!
-//! Only a CPN1 carries the CAR1 host provenance in its own fields, so only a
-//! CPN1's `provenance_digest` is compared with it; the other records bind
-//! the materialization through their own fields. A CES1's `owner_reference`
-//! is the catalogue owner of the batch's own `(T, G)`, and so is a retained
-//! CES1's. That relies on the minting rule that every CES1 of a pass has owner
+//! Each ARD1 lists the children R11.2(4) gives. A COV1, a CES1, a CIB1 and
+//! the CPE1 each list no child. The Observation CPN1 lists its COV1 and its
+//! CES1s (or its group CPN1s); an `InputIndex` CPN1 lists its CIB1 and its
+//! CES1s. A child that is a CES1 ref must name the very record it lists: the
+//! owner, class, digest, registration address and source scope of the ref are
+//! those of the CES1 (in the batch, or retained). A child that is a group
+//! ref must be the whole reference (store incarnation, producer ordinal, node
+//! ordinal and digest) of a group `InputIndex` CPN1 of the batch. A CES1 a
+//! former materialization already holds is listed without being republished.
+//! The CPE1 is in the batch, outside the closure.
+//!
+//! A CIB1 records its group (ADR-129 §3): its leaves are the typed inputs of
+//! the `InputIndex` CPN1 whose content it is, and its `consumer_content` is
+//! the Observation CPN1's content, the COV1. The Observation CPN1's
+//! `total_leaf_count` is the number of leaves its groups hold. An
+//! `InputIndex` CPN1 with grouped inputs cannot be built (the CPN1 codec
+//! refuses it), so the extractor never sees one.
+//!
+//! The CAR1 host provenance of every record but a CES1 is the Observation
+//! CPN1's `provenance_digest`, the materialization's CPV1 digest; a CES1's is
+//! its own logical digest (erratum item 14: the CPV1 commits to the CSB1,
+//! which holds the CES1 registration addresses, so it cannot be a CES1's
+//! provenance). A CES1's `owner_reference` is the catalogue owner of the
+//! batch's own `(T, G)`, and so is a retained CES1's. That relies on the
+//! minting rule that every CES1 of a pass has owner
 //! `catalogue_owner(input.timeline, pass.generation)`, a fork child's
 //! parent-owned CES1s included (they sit under two cohort KEYS, one per
 //! owning Timeline, not under two owners); a minting change that gave a
@@ -42,8 +55,9 @@ use pos_core::community_lifecycle::{
     community_catalogue_owner_reference_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityArtifactPurposeV1, CommunityEventSourceV1, CommunityInputGroupV1,
     CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeInputV1,
-    CommunityNativeNodeKindV1, CommunityNativeNodeV1, CommunityObservationSourceV1,
-    CommunityObservationValueV1, CommunityTypedInputRefV1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
+    CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1, CommunityNativeNodeV1,
+    CommunityObservationSourceV1, CommunityObservationValueV1, CommunityTypedInputRefV1,
+    MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
 use pos_core::{ArtifactChildEdgeV1, ErasureArtifactClassV1, Hash, TimelineId};
 
@@ -98,6 +112,7 @@ pub struct CommunityObservationBatchInputV1<'a> {
 }
 
 /// The CES1 a child names: the fields of a mode-2 typed input ref.
+#[derive(Clone, PartialEq, Eq)]
 struct SourceRef {
     owner: Hash,
     class: ErasureArtifactClassV1,
@@ -107,11 +122,12 @@ struct SourceRef {
 }
 
 /// A logical child of a record.
+#[derive(Clone, PartialEq, Eq)]
 enum Child {
     /// A record named by its family and logical digest.
     Plain([u8; 4], Hash),
-    /// A group `InputIndex` CPN1, which is not the Observation CPN1.
-    Group(Hash),
+    /// A group `InputIndex` CPN1, named by its whole native reference.
+    Group(CommunityNativeNodeReferenceV1),
     /// A CES1 named by its whole ref.
     Source(SourceRef),
 }
@@ -125,6 +141,26 @@ struct Facts {
     cover: Hash,
     /// A CES1's `(owner_reference, source_scope_binding_digest)`.
     source: Option<(Hash, Hash)>,
+    /// A CIB1's consumer content and leaves.
+    bundle: Option<Bundle>,
+    /// An `InputIndex` CPN1's CIB1 and direct inputs.
+    indexed: Option<Indexed>,
+    /// A CPN1's native reference.
+    reference: Option<CommunityNativeNodeReferenceV1>,
+    /// A grouped Observation CPN1's declared leaf total.
+    total: Option<u64>,
+}
+
+/// What a CIB1 records of its group.
+struct Bundle {
+    consumer: Child,
+    leaves: Vec<Child>,
+}
+
+/// What an `InputIndex` CPN1 holds of its group.
+struct Indexed {
+    bundle: Hash,
+    leaves: Vec<Child>,
 }
 
 impl Facts {
@@ -136,6 +172,10 @@ impl Facts {
             observation: false,
             cover,
             source: None,
+            bundle: None,
+            indexed: None,
+            reference: None,
+            total: None,
         }
     }
 }
@@ -144,6 +184,7 @@ impl Facts {
 struct Read {
     magic: [u8; 4],
     facts: Facts,
+    provenance: Hash,
     record: CommunityProtectedRecordV1,
 }
 
@@ -153,7 +194,7 @@ struct Known {
     index: Option<usize>,
     edge: ArtifactChildEdgeV1,
     source: Option<(Hash, Hash)>,
-    observation: bool,
+    reference: Option<CommunityNativeNodeReferenceV1>,
 }
 
 impl Known {
@@ -280,6 +321,7 @@ fn read_record(
     Ok(Read {
         magic,
         facts,
+        provenance: authenticated.provenance,
         record: authenticated.record,
     })
 }
@@ -309,24 +351,40 @@ fn check_header(authenticated: &Authenticated, magic: [u8; 4], cover: Hash) -> R
 
 /// A CES1 of this generation's catalogue owner (a fork child's parent-owned
 /// CES1 carries the child's owner, as its Timeline is the owning one), with
-/// the horizon of its header, under its own source scope as cover. The
-/// Observation CPN1's ref to it must then name this very owner and scope.
+/// the horizon of its header, its own logical digest as CAR1 provenance
+/// (erratum item 14) and its own source scope as cover. The Observation
+/// CPN1's ref to it must then name this very owner and scope.
 fn read_source(
     authenticated: &Authenticated,
     input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<Facts, Error> {
     let source = CommunityEventSourceV1::from_canonical_cbor(&authenticated.plaintext)?;
+    check_source(&source, authenticated, input)?;
     let fields = source.as_input();
-    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
-    if fields.owner_reference != owner
-        || fields.evidence_not_after_micros != authenticated.header.evidence_not_after_micros
-    {
-        return Err(Error::InvalidBinding);
-    }
     Ok(Facts {
         source: Some((fields.owner_reference, fields.source_scope_binding_digest)),
         ..Facts::plain(source.digest(), fields.source_scope_binding_digest)
     })
+}
+
+/// The CES1's owner, header horizon and CAR1 provenance. A CES1's provenance
+/// is its own digest because the materialization's CPV1 commits to the CSB1,
+/// which holds the CES1 registration addresses, so it would be a cycle.
+fn check_source(
+    source: &CommunityEventSourceV1<'_>,
+    authenticated: &Authenticated,
+    input: &CommunityObservationBatchInputV1<'_>,
+) -> Result<(), Error> {
+    let fields = source.as_input();
+    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
+    if fields.owner_reference == owner
+        && fields.evidence_not_after_micros == authenticated.header.evidence_not_after_micros
+        && authenticated.provenance == source.digest()
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
 }
 
 /// The COV1 of this materialization.
@@ -360,7 +418,8 @@ fn read_proof(
     Ok(Facts::plain(proof.digest(), input.scope_cover_digest))
 }
 
-/// A CIB1 of the header's Timeline and generation.
+/// A CIB1 of the header's Timeline and generation, with the leaves and
+/// consumer content it records.
 fn read_group(
     authenticated: &Authenticated,
     input: &CommunityObservationBatchInputV1<'_>,
@@ -370,7 +429,15 @@ fn read_group(
     if (fields.timeline, fields.generation) != (input.timeline, input.generation) {
         return Err(Error::InvalidBinding);
     }
-    Ok(Facts::plain(group.digest(), input.scope_cover_digest))
+    let consumer = fields.consumer_content;
+    let bundle = Bundle {
+        consumer: Child::Plain(consumer.record_magic, consumer.logical_digest),
+        leaves: input_children(CommunityInputIndexV1::Direct(fields.leaves))?,
+    };
+    Ok(Facts {
+        bundle: Some(bundle),
+        ..Facts::plain(group.digest(), input.scope_cover_digest)
+    })
 }
 
 /// An Observation or `InputIndex` CPN1 bound to the batch, with the children
@@ -383,13 +450,31 @@ fn read_node(
     let fields = node.as_input();
     let observation = check_node(&node, authenticated, input)?;
     let content = fields.content;
+    let inputs = input_children(fields.input_index)?;
+    let indexed = (!observation).then(|| Indexed {
+        bundle: content.logical_digest,
+        leaves: inputs.clone(),
+    });
     let mut children = vec![Child::Plain(content.record_magic, content.logical_digest)];
-    children.extend(input_children(fields.input_index)?);
+    children.extend(inputs);
     Ok(Facts {
         children,
         observation,
+        indexed,
+        reference: Some(node.reference()),
+        total: grouped_total(fields.input_index),
         ..Facts::plain(node.reference().node_digest, input.scope_cover_digest)
     })
+}
+
+/// The leaf total a grouped input index declares.
+const fn grouped_total(index: CommunityInputIndexV1<'_>) -> Option<u64> {
+    match index {
+        CommunityInputIndexV1::Grouped {
+            total_leaf_count, ..
+        } => Some(total_leaf_count),
+        _ => None,
+    }
 }
 
 /// The CPN1 is an Observation or `InputIndex` node over its COV1 or CIB1,
@@ -463,11 +548,9 @@ fn input_children(index: CommunityInputIndexV1<'_>) -> Result<Vec<Child>, Error>
             .map(ref_child)
             .collect::<Result<Vec<_>, Error>>()
             .map(|children| children.into_iter().flatten().collect()),
-        CommunityInputIndexV1::Grouped { groups, .. } => Ok(groups
-            .iter()
-            .flatten()
-            .map(|group| Child::Group(group.node_digest))
-            .collect()),
+        CommunityInputIndexV1::Grouped { groups, .. } => {
+            Ok(groups.iter().flatten().map(Child::Group).collect())
+        }
         CommunityInputIndexV1::Empty => Ok(Vec::new()),
     }
 }
@@ -499,13 +582,97 @@ const fn ref_child(input: CommunityTypedInputRefV1<'_>) -> Result<Option<Child>,
 /// closure: a missing one leaves a child unresolved or no root, a second one
 /// is unreachable).
 fn check_set(read: &[Read], input: &CommunityObservationBatchInputV1<'_>) -> Result<(), Error> {
-    check_roles(read)?;
+    check_facts(read)?;
     let known = known_records(read, input)?;
     let edges = read
         .iter()
         .map(|read| resolve_record(read, &known))
         .collect::<Result<Vec<_>, Error>>()?;
-    check_closure(read, &edges)
+    check_links(read, &edges)
+}
+
+/// What the records themselves must agree on: their roles, the provenance of
+/// the records but the CES1s, and each group's CIB1 and `InputIndex` CPN1.
+fn check_facts(read: &[Read]) -> Result<(), Error> {
+    check_roles(read)?;
+    check_provenance(read)?;
+    check_bundles(read)
+}
+
+/// What the resolved children must agree on: the leaf total of a grouped
+/// Observation CPN1 and the closure.
+fn check_links(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
+    check_totals(read, edges)?;
+    check_closure(read, edges)
+}
+
+/// Every record but a CES1 carries the Observation CPN1's CAR1 provenance, the
+/// materialization's CPV1 digest.
+fn check_provenance(read: &[Read]) -> Result<(), Error> {
+    let expected = read
+        .iter()
+        .find(|read| read.facts.observation)
+        .map(|read| read.provenance);
+    if read
+        .iter()
+        .filter(|read| read.magic != *b"CES1")
+        .all(|read| Some(read.provenance) == expected)
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// Each CIB1 records the direct inputs of the `InputIndex` CPN1 whose content
+/// it is, and the content of the Observation CPN1.
+fn check_bundles(read: &[Read]) -> Result<(), Error> {
+    let consumer = read
+        .iter()
+        .find(|read| read.facts.observation)
+        .and_then(|read| read.facts.children.first());
+    let bundles: BTreeMap<Hash, &Bundle> = read
+        .iter()
+        .filter_map(|read| {
+            read.facts
+                .bundle
+                .as_ref()
+                .map(|bundle| (read.facts.logical, bundle))
+        })
+        .collect();
+    let holds = read
+        .iter()
+        .filter_map(|read| read.facts.indexed.as_ref())
+        .all(|indexed| {
+            bundles.get(&indexed.bundle).is_some_and(|bundle| {
+                bundle.leaves == indexed.leaves && Some(&bundle.consumer) == consumer
+            })
+        });
+    if holds {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// A grouped Observation CPN1's `total_leaf_count` is the number of direct
+/// inputs its groups' `InputIndex` CPN1s hold.
+fn check_totals(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
+    let holds = read.iter().zip(edges).all(|(node, children)| {
+        node.facts.total.is_none_or(|total| {
+            let leaves: usize = children
+                .iter()
+                .filter_map(|child| read[*child].facts.indexed.as_ref())
+                .map(|indexed| indexed.leaves.len())
+                .sum();
+            leaves as u64 == total
+        })
+    });
+    if holds {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
 }
 
 /// Exactly one COV1, one CPE1 and one Observation CPN1: a second Observation
@@ -544,7 +711,7 @@ fn batch_known(read: &[Read]) -> impl Iterator<Item = (([u8; 4], Hash), Known)> 
             index: Some(index),
             edge: edge_of(&read.record),
             source: read.facts.source,
-            observation: read.facts.observation,
+            reference: read.facts.reference,
         };
         ((read.magic, read.facts.logical), known)
     })
@@ -562,7 +729,7 @@ fn retained_known<'a>(
                 retained.owner_reference,
                 retained.source_scope_binding_digest,
             )),
-            observation: false,
+            reference: None,
         };
         ((*b"CES1", retained.digest), known)
     })
@@ -593,10 +760,10 @@ fn resolve_record(
 fn resolve_child(child: &Child, known: &BTreeMap<([u8; 4], Hash), Known>) -> Result<Known, Error> {
     let found = match child {
         Child::Plain(magic, digest) => known.get(&(*magic, *digest)).copied(),
-        Child::Group(digest) => known
-            .get(&(*b"CPN1", *digest))
+        Child::Group(reference) => known
+            .get(&(*b"CPN1", reference.node_digest))
             .copied()
-            .filter(|known| !known.observation),
+            .filter(|known| known.reference == Some(*reference)),
         Child::Source(reference) => known
             .get(&(*b"CES1", reference.digest))
             .copied()
