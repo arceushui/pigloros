@@ -80,13 +80,19 @@ const SUBJECT: SubjectId = SubjectId::from_bytes([0x10; 16]);
 const OTHER: SubjectId = SubjectId::from_bytes([0x20; 16]);
 const CREDENTIAL_ID: [u8; 2] = [0x80, 0x81];
 const OTHER_CREDENTIAL_ID: [u8; 2] = [0x90, 0x91];
-const FILE: SubjectStoreFileIdV1 = SubjectStoreFileIdV1::Linux {
-    device: 7,
-    inode: 9,
+#[derive(Clone, Copy)]
+struct BoundStoreFile {
+    id: SubjectStoreFileIdV1,
+    bytes: [u8; 4],
+}
+
+const FILE: BoundStoreFile = BoundStoreFile {
+    id: SubjectStoreFileIdV1::Linux {
+        device: 7,
+        inode: 9,
+    },
+    bytes: [0x83, 0x01, 0x07, 0x09],
 };
-/// The SNL1 store-file encoding of [`FILE`]: a three-element array, the Linux
-/// tag, the device and the inode.
-const FILE_BYTES: [u8; 4] = [0x83, 0x01, 0x07, 0x09];
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 const DURABLE_WRITE: OwnerError = OwnerError::new(OwnerErrorKind::DurableWrite);
 const REGISTRY_REFUSED: BridgeError = BridgeError::Owner(REGISTRY);
@@ -96,15 +102,18 @@ const ALREADY_BOUND: BridgeError = BridgeError::Rejected(RejectedCode::Credentia
 const PRF_UNSUPPORTED: BridgeError = BridgeError::Unavailable(UnavailableCode::PrfUnsupported);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// One registered identity: owner id, epoch and root fingerprint.
-type Registered = (String, u64, [u8; 32]);
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Registered {
+    owner_id: String,
+    epoch: u64,
+    root_material_digest: [u8; 32],
+}
 
 /// An in-memory `SqliteStore` that holds an empty P1 registry, bound to one
 /// store file identity and to the Timeline of each known subject.
 struct DurableEnrollmentStore {
     store: SqliteStore,
-    file_id: SubjectStoreFileIdV1,
-    file_bytes: Vec<u8>,
+    file: BoundStoreFile,
     timelines: BTreeMap<EntityId, TimelineId>,
 }
 
@@ -323,7 +332,6 @@ impl Fixture {
             lock,
             store: DurableEnrollmentStore::new(
                 FILE,
-                &FILE_BYTES,
                 [SUBJECT, OTHER].map(|subject| (entity(subject), timeline(subject))),
             )?,
             sandbox,
@@ -382,10 +390,8 @@ impl Fixture {
         self.store
             .registrations()?
             .into_iter()
-            .find(|(registered, registered_epoch, _)| {
-                *registered == owner_id && *registered_epoch == epoch
-            })
-            .map(|(_, _, digest)| digest)
+            .find(|registered| registered.owner_id == owner_id && registered.epoch == epoch)
+            .map(|registered| registered.root_material_digest)
             .ok_or_else(|| "no registration of that identity".into())
     }
 

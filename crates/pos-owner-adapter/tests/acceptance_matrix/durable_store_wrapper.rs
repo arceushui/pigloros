@@ -8,7 +8,7 @@ use pos_owner_adapter::enrollment::{EnrollmentStore, SubjectKeyRegistration};
 use pos_owner_adapter::unlock::UnlockStore;
 
 use super::{
-    entity, owner, timeline, DurableEnrollmentStore, SubjectId, TestResult, FILE, FILE_BYTES,
+    entity, owner, timeline, DurableEnrollmentStore, Registered, SubjectId, TestResult, FILE,
     OTHER, REGISTRY, SUBJECT,
 };
 
@@ -17,7 +17,6 @@ const DIGEST: [u8; 32] = [3; 32];
 fn store(subjects: &[SubjectId]) -> TestResult<DurableEnrollmentStore> {
     Ok(DurableEnrollmentStore::new(
         FILE,
-        &FILE_BYTES,
         subjects
             .iter()
             .map(|subject| (entity(*subject), timeline(*subject))),
@@ -39,14 +38,14 @@ fn the_store_file_bytes_are_the_snl1_encoding_of_the_file_identity() -> TestResu
         owner_id: owner(SUBJECT),
         epoch: 1,
         root_material_digest: DIGEST,
-        store_file_id: FILE,
+        store_file_id: FILE.id,
         data_next: 1,
         bootstrap_next: 1,
     }])?;
     assert!(ledger
         .as_bytes()
-        .windows(FILE_BYTES.len())
-        .any(|window| window == FILE_BYTES));
+        .windows(FILE.bytes.len())
+        .any(|window| window == FILE.bytes.as_slice()));
     Ok(())
 }
 
@@ -68,7 +67,7 @@ fn a_subject_without_a_timeline_is_refused_by_every_read_of_the_registry() -> Te
 #[test]
 fn a_staging_record_names_the_bound_file_and_is_deleted_idempotently() -> TestResult {
     let mut store = store(&[SUBJECT])?;
-    assert_eq!(store.commit_staging_record(&owner(SUBJECT), 1), Ok(FILE));
+    assert_eq!(store.commit_staging_record(&owner(SUBJECT), 1), Ok(FILE.id));
     assert_eq!(
         store.commit_staging_record(&owner(SUBJECT), 1),
         Err(REGISTRY)
@@ -89,10 +88,17 @@ fn registering_consumes_the_record_and_raises_the_ceiling() -> TestResult {
         Ok(0)
     );
     assert_eq!(store.register(&registration(1)), Err(REGISTRY));
-    assert_eq!(store.commit_staging_record(&owner(SUBJECT), 1), Ok(FILE));
+    assert_eq!(store.commit_staging_record(&owner(SUBJECT), 1), Ok(FILE.id));
     assert_eq!(store.register(&registration(1)), Ok(()));
     assert!(store.staging_records()?.is_empty());
-    assert_eq!(store.registrations()?, [(owner(SUBJECT), 1, DIGEST)]);
+    assert_eq!(
+        store.registrations()?,
+        [Registered {
+            owner_id: owner(SUBJECT),
+            epoch: 1,
+            root_material_digest: DIGEST,
+        }]
+    );
     assert_eq!(
         store.registry_epoch_ceiling(&owner(SUBJECT), subject),
         Ok(1)
@@ -103,6 +109,18 @@ fn registering_consumes_the_record_and_raises_the_ceiling() -> TestResult {
     );
     assert_eq!(
         store.registered_root_material_digest(&owner(SUBJECT), subject, 2),
+        Err(REGISTRY)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_registered_owner_cannot_read_another_subjects_fingerprint() -> TestResult {
+    let mut store = store(&[SUBJECT, OTHER])?;
+    assert_eq!(store.commit_staging_record(&owner(SUBJECT), 1), Ok(FILE.id));
+    assert_eq!(store.register(&registration(1)), Ok(()));
+    assert_eq!(
+        store.registered_root_material_digest(&owner(SUBJECT), entity(OTHER), 1),
         Err(REGISTRY)
     );
     Ok(())

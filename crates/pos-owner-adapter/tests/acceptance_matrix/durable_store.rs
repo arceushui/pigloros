@@ -15,22 +15,22 @@
 use pos_core::{
     error::CoreError, ids::TimelineId, EntityId, EventStore, Hash, KeyRegistryStateV1, KeyRoleV1,
 };
+use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use pos_owner_adapter::enrollment::{EnrollmentStore, SubjectKeyRegistration};
 use pos_owner_adapter::unlock::UnlockStore;
 use pos_owner_bridge::{OwnerError, OwnerErrorKind};
+use pos_store::sqlite::subject_key_staging::SubjectKeyStagingIdentityV1;
 use pos_store::sqlite::SqliteStore;
 
-use super::{DurableEnrollmentStore, Registered};
+use super::{BoundStoreFile, DurableEnrollmentStore, Registered};
 
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 
 impl DurableEnrollmentStore {
-    /// A store whose proven file identity is `file_id`, whose SNL1 store-file
-    /// encoding is `file_bytes`, and that knows the Timeline of each subject.
+    /// A store bound to `file`, with the Timeline of each subject.
     pub(super) fn new(
-        file_id: SubjectStoreFileIdV1,
-        file_bytes: &[u8],
+        file: BoundStoreFile,
         timelines: impl IntoIterator<Item = (EntityId, TimelineId)>,
     ) -> Result<Self, CoreError> {
         SqliteStore::open_in_memory()
@@ -41,22 +41,20 @@ impl DurableEnrollmentStore {
             })
             .map(|store| Self {
                 store,
-                file_id,
-                file_bytes: file_bytes.to_vec(),
+                file,
                 timelines: timelines.into_iter().collect(),
             })
     }
 
-    /// The `(owner_id, epoch)` staging records of this store left for P5, in
-    /// order. It reads them through the store's own P5 recovery, which also
-    /// deletes foreign and settled records, so a stray settled record is not
-    /// visible here.
+    /// The `(owner_id, epoch)` records bound to this store, in order.
+    /// The read-only store snapshot preserves foreign and settled rows for P5.
     pub(super) fn staging_records(&self) -> Result<Vec<(String, u64)>, CoreError> {
         self.store
-            .recover_subject_key_staging(&self.file_bytes)
+            .read_subject_key_staging_records()
             .map(|records| {
                 records
                     .into_iter()
+                    .filter(|record| record.store_file_id.as_slice() == self.file.bytes.as_slice())
                     .map(|record| (record.owner_id, record.epoch))
                     .collect()
             })
@@ -71,12 +69,10 @@ impl DurableEnrollmentStore {
                         .key_records()
                         .filter(|record| record.identity.role == KeyRoleV1::SubjectDataEncryption)
                         .filter_map(|record| {
-                            record.private_material_digest.map(|digest| {
-                                (
-                                    record.identity.owner_id.as_str().to_owned(),
-                                    record.identity.epoch,
-                                    *digest.as_bytes(),
-                                )
+                            record.private_material_digest.map(|digest| Registered {
+                                owner_id: record.identity.owner_id.as_str().to_owned(),
+                                epoch: record.identity.epoch,
+                                root_material_digest: *digest.as_bytes(),
                             })
                         })
                         .collect()
@@ -116,30 +112,30 @@ impl EnrollmentStore for DurableEnrollmentStore {
         owner_id: &str,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
-        sealed(
-            self.store
-                .commit_subject_key_staging_record(owner_id, epoch, &self.file_bytes),
-        )
-        .map(|()| self.file_id)
+        let identity =
+            SubjectKeyStagingIdentityV1::new(owner_id, epoch, self.file.bytes.as_slice());
+        sealed(self.store.commit_subject_key_staging_record(&identity)).map(|()| self.file.id)
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
         self.timeline(registration.subject_id).and_then(|timeline| {
-            sealed(self.store.register_subject_key(
+            let identity = SubjectKeyStagingIdentityV1::new(
                 &registration.owner_id,
-                timeline,
                 registration.epoch,
-                &self.file_bytes,
+                self.file.bytes.as_slice(),
+            );
+            sealed(self.store.register_subject_key(
+                &identity,
+                timeline,
                 Hash::from_bytes(registration.root_material_digest),
             ))
         })
     }
 
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {
-        sealed(
-            self.store
-                .delete_subject_key_staging_record(owner_id, epoch, &self.file_bytes),
-        )
+        let identity =
+            SubjectKeyStagingIdentityV1::new(owner_id, epoch, self.file.bytes.as_slice());
+        sealed(self.store.delete_subject_key_staging_record(&identity))
     }
 }
 
@@ -150,12 +146,20 @@ impl UnlockStore for DurableEnrollmentStore {
         subject_id: EntityId,
         epoch: u64,
     ) -> Result<[u8; 32], OwnerError> {
-        self.timeline(subject_id).and_then(|_| {
-            sealed(
-                self.store
-                    .registered_subject_root_material_digest(owner_id, epoch),
-            )
-            .map(|digest| *digest.as_bytes())
-        })
+        subject_owner_id(subject_id)
+            .map_err(|_| REGISTRY)
+            .and_then(|expected_owner| {
+                (expected_owner.as_str() == owner_id)
+                    .then_some(())
+                    .ok_or(REGISTRY)
+            })
+            .and_then(|()| self.timeline(subject_id).map(|_| ()))
+            .and_then(|()| {
+                sealed(
+                    self.store
+                        .registered_subject_root_material_digest(owner_id, epoch),
+                )
+                .map(|digest| *digest.as_bytes())
+            })
     }
 }
