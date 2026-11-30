@@ -258,7 +258,7 @@ pub fn prepare_community_artifact_batch_v1(
         CommunityArtifactBatchFormV1::Closure(input) => prepare_closure(&input, keys),
         CommunityArtifactBatchFormV1::Control(input) => prepare_control(input, keys),
         CommunityArtifactBatchFormV1::Observation(input) => {
-            observation::prepare_observation(input, keys)
+            observation::prepare_observation(&input, keys)
         }
     }
 }
