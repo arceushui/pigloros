@@ -1,6 +1,6 @@
 # PiglorOS CI — quality gates enforced for Rust-affecting changes and pushes to main.
 #
-# Gate policy (Redmine #100):
+# Gate policy:
 #   fmt          — cargo fmt --check (rustfmt)
 #   rustdoc      — cargo doc with rustdoc warnings denied
 #   test         — cargo nextest --all-features in 3 shards + doctests (no ignored
@@ -11,7 +11,6 @@
 #   cargo-crap   — no CRAP regressions; new functions score ≤30
 #   audit        — cargo-audit (CVE advisories)
 #   deny         — cargo-deny (licenses, bans, sources)
-#   notices      — third-party notice bundle from the locked graphs (#545)
 #   unsafe       — workspace unsafe_code = "forbid" plus the source-based
 #                  owner-bridge unsafe policy (owner-bridge-policies job)
 #   asan         — address sanitizer on nightly
@@ -187,9 +186,6 @@ jobs:
           else
             printf 'conformance=false\n' >> "$GITHUB_OUTPUT"
           fi
-      # The Linux owner U-tier (ADR-110 E20, Redmine #1476) is scoped the same
-      # way as the native Windows lane below: only an explicit 'false' from
-      # successful detection, with no truncated or renamed files, skips it.
       - name: Resolve the owner U-tier scope
         id: owner_uhid
         env:
@@ -482,8 +478,10 @@ jobs:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
         with:
-          shared-key: test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restore test-shard's main-written cache without saving a duplicate
+          # 1.1 GB cache entry or racing test-shard on main.
+          shared-key: test-nextest
+          save-if: 'false'
       # The workspace tests run in the test-shard matrix. Doctests are not
       # supported by nextest, so libtest still runs them here.
       # A scoped pull request whose affected members have no library target
@@ -549,7 +547,6 @@ jobs:
             ci_sdk_device="$(stat -c '%d' -- "${ci_sdk_path}")"
             printf 'CI SDK device: %s root=%s sdk=%s\n' "${ci_sdk_path}" "${ci_root_device}" "${ci_sdk_device}"
             test "${ci_sdk_device}" = "${ci_root_device}"
-            sudo du -sx -B1 -- "${ci_sdk_path}"
             sudo rm -rf --one-file-system -- "${ci_sdk_path}"
             printf 'CI SDK removed: %s\n' "${ci_sdk_path}"
           done
@@ -841,9 +838,6 @@ jobs:
       - name: Exercise unsupported recipient export decryption boundary
         run: cargo test -p pos-store --test recipient_export_decryption_unsupported_public --locked -- --include-ignored
 
-  # ADR-061 revision 4 compatibility prototype (#539): rebuild the
-  # compatibility Components from source with pinned toolchains and require
-  # the committed fixtures byte for byte.
   plugin-component-fixtures:
     name: plugin-component-fixtures
     needs: ci_change_scope
@@ -877,9 +871,6 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
-  # The third-party notice bundle (#545) from the locked graphs and the
-  # committed third_party/notices texts. The reusable workflow is the one
-  # generator that any future binary release must also call.
   third-party-notices:
     name: third-party-notices
     needs: ci_change_scope
@@ -925,10 +916,6 @@ jobs:
     permissions:
       contents: read
 
-  # The Linux owner U-tier (ADR-110 E20 LG, Redmine #1476) runs a kernel uhid
-  # virtual FIDO device on a hosted runner, beside every other stage. Only
-  # cargo-crap (which merges its LCOV) and ci-gate depend on it. Pull requests
-  # run it only for Linux-owner changes; every other event always runs it.
   owner-ctap-uhid:
     name: owner-ctap-uhid
     needs: [ci_change_scope]
@@ -981,9 +968,6 @@ jobs:
             python scripts/owner_bridge_windows_cov_ignore.py > "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
           test -s "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
 
-  # The provider binary doubles as the ADR-069 release launcher, which must be a
-  # self-contained static ELF: no PT_INTERP, no dynamic section (owner decision
-  # Q9.10). Build it for both supported architectures and inspect the result.
   static-launcher:
     name: static-launcher
     needs: *preflight-stage-needs
@@ -1116,14 +1100,11 @@ jobs:
           retention-days: 1
           if-no-files-found: error
       - name: Enforce workspace coverage floor
-        run: |
-          jq -er '
-            .data[0].totals
-            | "Workspace coverage: lines \(.lines.covered)/\(.lines.count) (\(.lines.percent)%); regions \(.regions.covered)/\(.regions.count) (\(.regions.percent)%)"
-          ' "${{ runner.temp }}/coverage.json"
-          cargo llvm-cov report --json --summary-only --show-missing-lines \
-            --fail-under-lines 99 \
-            --fail-under-regions 99
+        run: >
+          python3 scripts/check_workspace_coverage_floor.py
+          --fail-under-lines 99
+          --fail-under-regions 99
+          "${{ runner.temp }}/coverage.json"
       - name: Preserve failed coverage diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1977,9 +1958,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The image ships the third-party notice bundle (#798), exactly as
-      # deploy.yml builds it; this job never pushes. The bundle lands in the
-      # build context, where the Dockerfile COPYs it.
       - name: Download the third-party notice bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2264,10 +2242,10 @@ jobs:
         run: python scripts/test_rust_test_policy.py
       - name: Test the Air-Gapped test namespace helpers
         run: python scripts/test_air_gapped_seccomp_exec.py
-      - name: Check the community Plugin handoff READMEs
+      - name: Check current community Plugin adapter documentation
         run: |
-          python scripts/check_handoff_readme.py
-          python scripts/test_check_handoff_readme.py
+          python scripts/check_plugin_adapter_docs.py
+          python scripts/test_check_plugin_adapter_docs.py
       - name: Check PMF1 golden vectors match their generator
         run: python scripts/generate_pmf1_golden_vectors.py --check
       - name: Check independent owner-bridge codec vectors
@@ -2446,10 +2424,12 @@ jobs:
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
         with:
           tool: cargo-modules
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
         with:
-          shared-key: modules
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restore clippy's main-written cache without adding a separate
+          # main-only report entry to the 10 GB repository cache budget.
+          shared-key: clippy
+          save-if: 'false'
       - name: Module structure reports
         if: ${{ !cancelled() }}
         run: |

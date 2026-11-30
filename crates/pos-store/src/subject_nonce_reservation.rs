@@ -1,28 +1,25 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 N1/N2 durable SNL1 reservation over a checked ledger storage.
+//! Durable SNL1 subject-nonce reservation over checked ledger storage.
 //!
-//! [`DurableSubjectNonceReservationV1`] is the production shape of
-//! [`SubjectNonceReservationPortV1`]. It owns the N1 steps and nothing else:
-//! read the bounded ledger, strictly decode it, validate the exact
-//! `(owner, role, epoch, root_material_digest, store_file_id)`, advance the
-//! counter, durably replace the ledger with a readback, and return the counter
-//! only after the readback matches the replacement.
+//! [`DurableSubjectNonceReservationV1`] implements
+//! [`SubjectNonceReservationPortV1`]. It reads the bounded ledger, strictly
+//! decodes it, validates the exact `(owner, role, epoch,
+//! root_material_digest, store_file_id)` row, advances the counter, durably
+//! replaces the ledger with a readback, and returns the counter only after
+//! the readback matches the replacement.
 //!
-//! The storage behind [`SubjectNonceLedgerStorageV1`] is the held ADR-110 E16
-//! lifetime lock's checked ledger file (ADR-132 rule 4 on Windows). It owns
-//! the lock, the directory admission and the byte replacement; this module
-//! never sees a path. The lock stays held on every failure, so a refusal here
-//! never releases the ledger.
+//! [`SubjectNonceLedgerStorageV1`] owns the lifetime lock, directory
+//! admission and byte replacement; this module never sees a path. The lock
+//! stays held on every failure, so a refusal here never releases the ledger.
 //!
 //! Every failure refuses with the one fixed
 //! [`SubjectDataConsumerErrorV1::NonceReservationRefused`] and keeps the lock.
-//! After a write may have happened the port never restores the old counter
-//! (N2): a later call re-reads the ledger and either finds the successor row
-//! and returns the next counter, or finds the old row, whose counter was never
+//! After a write may have happened, the port never restores the old counter.
+//! A later call re-reads the ledger and either finds the successor row and
+//! returns the next counter, or finds the old row, whose counter was never
 //! returned.
 //!
-//! The `test-support` gate is intentional: N1's only production port is
-//! not wired yet. Nothing here is activated before #1438.
+//! Available in unit tests and with the `test-support` feature.
 
 use pos_core::{Hash, KeyIdentityV1, KeyRoleV1};
 use pos_crypto::subject_key::SubjectKeyUseV1;
@@ -67,7 +64,7 @@ pub trait SubjectNonceLedgerStorageV1 {
     ) -> Result<(), SubjectNonceLedgerStorageErrorV1>;
 }
 
-/// The checked-ledger owner of ADR-137 N1: the durable nonce reservation port.
+/// The durable nonce reservation port over checked ledger storage.
 #[derive(Debug)]
 pub struct DurableSubjectNonceReservationV1<S> {
     storage: S,
@@ -75,7 +72,7 @@ pub struct DurableSubjectNonceReservationV1<S> {
 }
 
 impl<S: SubjectNonceLedgerStorageV1> DurableSubjectNonceReservationV1<S> {
-    /// Bind the held ledger storage to the ADR-123 proven store identity (N3).
+    /// Bind the held ledger storage to its store-file identity.
     ///
     /// Only a row naming exactly `store_file_id` can reserve; any other row is
     /// decryption-only and is never rewritten.

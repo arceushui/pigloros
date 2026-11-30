@@ -1,5 +1,5 @@
-//! One recovery-peer session: the single start, the 100 ms exchange and the
-//! unconditional cleanup (ADR-069 R12 §6 steps 7 to 13, §4.3 guard).
+//! One recovery-peer session starts a peer, performs a bounded control
+//! exchange and always attempts cleanup.
 
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -20,9 +20,7 @@ use crate::control_framing;
 use crate::sandbox_provider_protocol::AuthenticatedRevocationAcknowledgement;
 use crate::selector::runtime_lifecycle::{CgroupPath, ProviderLifecyclePort};
 
-/// The peer's start-to-readiness bound (owner decision O2).
-const PEER_START_BOUND: Duration = Duration::from_secs(5);
-/// The recovery control exchange's absolute bound.
+const PEER_START_TO_READINESS_BOUND: Duration = Duration::from_secs(5);
 const EXCHANGE_BOUND: Duration = Duration::from_millis(100);
 /// The forced cleanup's absolute bound, from the end of the exchange.
 const CLEANUP_BOUND: Duration = Duration::from_secs(5);
@@ -32,8 +30,8 @@ const FRAME_LIMIT: usize = 16_777_216;
 /// The selector's proof that the one recovery peer answered and was cleaned.
 ///
 /// The peer of one operation answered with a valid RCA1 and server EOF, and
-/// its slot was then reconciled, its control group proven absent and its
-/// leaf removed (R12 §6 step 12).
+/// its slot was reconciled, its control group proven absent and its leaf
+/// removed.
 ///
 /// Its fields are private:
 ///
@@ -56,11 +54,9 @@ const FRAME_LIMIT: usize = 16_777_216;
 /// fn duplicate<T: Clone>() {}
 /// duplicate::<RecoveryPeerTerminationProof>();
 /// ```
-// R12 §4.3 lists the peer PID, start ticks, cgroup absence and leaf
-// absence among this proof's fields. Those facts are checked before the
-// proof is minted, and no reader needs them afterwards, so they are not
-// stored: a field nothing reads fails the dead-code lint. The R12 field
-// list is informative; the deviation is queued with the owner.
+// Process identity, control-group absence and leaf absence are checked before
+// this proof is minted. Only the acknowledgement and operation identity are
+// needed afterwards.
 #[derive(Debug)]
 pub struct RecoveryPeerTerminationProof {
     pub(super) identity: RecoveryTransactionIdentity,
@@ -126,8 +122,8 @@ struct Exchanged {
 }
 
 impl<P: ProviderLifecyclePort + ?Sized> RecoveryPeerSession<'_, P> {
-    /// Starts the peer, runs the 100 ms exchange, then always fences,
-    /// terminates and reconciles the slot under 5 s (R12 §6 steps 7 to 13).
+    /// Starts the peer, runs the 100 ms exchange, then always reconciles the
+    /// slot under a fresh 5 s cleanup deadline.
     ///
     /// The pair of proofs is minted only after a valid RCA1, server EOF and
     /// a proven-clean cleanup.
@@ -140,8 +136,8 @@ impl<P: ProviderLifecyclePort + ?Sized> RecoveryPeerSession<'_, P> {
         self.guard.arm();
         let mut started = None;
         let exchanged = self.start_and_exchange(&mut started);
-        // R12 §6 step 12: whatever the exchange did, the stream is dropped
-        // and the slot reconciled under one fresh 5 s deadline.
+        // Whatever the exchange did, cleanup reconciles the slot under one
+        // fresh 5 s deadline.
         let cleaned = self.guard.clean(started.as_ref());
         self.guard.disarm();
         exchanged.and_then(|exchanged| {
@@ -161,8 +157,8 @@ impl<P: ProviderLifecyclePort + ?Sized> RecoveryPeerSession<'_, P> {
         })
     }
 
-    /// R12 §6 steps 7 to 11. `started` records the peer's control group
-    /// once the port reported the start.
+    /// Start the peer, capture its control group, verify its process and leaf,
+    /// then exchange the request and acknowledgement.
     fn start_and_exchange(
         &self,
         started: &mut Option<CgroupPath>,
@@ -173,7 +169,7 @@ impl<P: ProviderLifecyclePort + ?Sized> RecoveryPeerSession<'_, P> {
         let endpoint = target.endpoint_id();
         fresh_challenge()
             .and_then(|challenge| {
-                host.deadline_after(PEER_START_BOUND)
+                host.deadline_after(PEER_START_TO_READINESS_BOUND)
                     .map(|deadline| (challenge, deadline))
             })
             .and_then(|(challenge, deadline)| {
@@ -203,7 +199,7 @@ impl<P: ProviderLifecyclePort + ?Sized> RecoveryPeerSession<'_, P> {
             .and_then(|(observed, leaf)| self.exchange(&observed, leaf))
     }
 
-    /// R12 §6 step 8.
+    /// Verify the started process and return its ready leaf identity.
     fn verify_started(
         &self,
         observed: &RecoveryPeerObservation,
@@ -221,10 +217,9 @@ impl<P: ProviderLifecyclePort + ?Sized> RecoveryPeerSession<'_, P> {
         .and_then(|()| host.ready_leaf(self.target.endpoint_id()))
     }
 
-    /// R12 §6 steps 9 to 11: one connection, RCC1 and RCU1, write EOF, one
-    /// RCA1 and server EOF, all before the 100 ms deadline on the selector's
-    /// clock, the leaf unchanged before and after, then RCA1 authenticated
-    /// under the SIR1 runtime key.
+    /// Use one connection to send RCC1 and RCU1, then receive one RCA1 and
+    /// server EOF before the 100 ms deadline. Check the leaf identity before
+    /// and after the exchange, then authenticate the acknowledgement.
     fn exchange(
         &self,
         observed: &RecoveryPeerObservation,
@@ -296,9 +291,9 @@ fn receive_acknowledgement(clocked: &mut ClockedStream<'_>) -> Result<Vec<u8>, R
         })
 }
 
-/// The session's unwinding guard (R12 §4.3 m2). Armed immediately before
-/// the port's start and disarmed only after the cleanup ran, it cleans the
-/// slot once more if it drops armed, which happens only on unwinding.
+/// Cleanup guard armed immediately before starting the peer. `conclude`
+/// attempts normal cleanup and disarms the guard; unwinding before then makes
+/// `Drop` attempt cleanup.
 pub(super) struct CleanupGuard<'a, P: ProviderLifecyclePort + ?Sized> {
     authority: &'a ProviderTerminationAuthority<P>,
     target: &'a PendingRecoveryTarget,
@@ -325,9 +320,8 @@ impl<'a, P: ProviderLifecyclePort + ?Sized> CleanupGuard<'a, P> {
         self.armed = false;
     }
 
-    /// R12 §6 step 12 under one fresh 5 s deadline: reconcile the slot,
-    /// prove the peer's control group absent, and remove the exact leaf,
-    /// all before the deadline.
+    /// Under one fresh 5 s deadline, reconcile the slot, prove the peer's
+    /// control group absent and remove the exact leaf.
     fn clean(&self, started: Option<&CgroupPath>) -> Result<(), RecoveryError> {
         let host = self.authority.host();
         host.deadline_after(CLEANUP_BOUND).and_then(|deadline| {

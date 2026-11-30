@@ -1,25 +1,20 @@
-//! The Candidate -> Stable promotion gate of ADR-062 Revision 8 section 5.3 (slice G4, #1239).
+//! Candidate-to-Stable promotion gate.
 //!
-//! [`check_stable_promotion_v1`] refuses a CPR1 promotion to Stable unless every rule of wiki
-//! `ADR-062_R8_Promotion_Gate` section 8 holds over the CHS1 history, the authenticated CPF1
-//! profile and four CNR1 reports: the Local and the Air-Gapped report of each of two
-//! implementations. One implementation, or one implementation and any number of evaluators,
-//! never passes: no Stable promotion is possible until an independently developed second
-//! implementation exists. This module delivers the gate, not a Stable profile.
+//! [`check_stable_promotion_v1`] checks the supplied CHS1 history, authenticated CPF1 profile,
+//! and four CNR1 reports: Local and Air-Gapped reports from each of two implementations. One
+//! implementation, or one implementation and any number of evaluators, cannot pass. This module
+//! checks promotion; it does not create a Stable profile.
 //!
-//! Keys are admitted again at promotion time through the G2 [`ConformanceTrustAdmissionPortV1`]:
-//! each report-signing key id (from the verified report attestation) for
-//! [`ConformanceTrustRoleV1::ReportSigning`] and each evaluator-release key id for
-//! [`ConformanceTrustRoleV1::EvaluatorRelease`]. The evaluator-release key id is supplied by
-//! the caller and is not yet bound to the evaluator binary; G5 (#1240) binds it with the
-//! evaluator signing hook. `minimum_evaluator_protocol_version` is not enforced here: CPF1 and
-//! CNR1 carry only an evaluator protocol digest, so G5 enforces it.
+//! The gate re-admits report-signing key IDs from verified report attestations and
+//! evaluator-release key IDs supplied by the caller through
+//! [`ConformanceTrustAdmissionPortV1`]. The evaluator-release key ID is not bound to an evaluator
+//! binary here. The gate also does not enforce `minimum_evaluator_protocol_version`: CPF1 and
+//! CNR1 carry only an evaluator protocol digest.
 //!
-//! The gate takes no pinned history head: it replays the history the caller supplies. A
-//! caller can therefore pass a truncated history that leaves out an Open CCF1 conflict or a
-//! waiver, together with a CPR1 whose snapshot digest matches that truncation. Binding the
-//! history to its published head (for example with [`ConformanceHistoryV1::extends`]) is left
-//! to G5 (#1240) or the host; this is a stated weakness, like the evaluator-release key above.
+//! The gate replays the history the caller supplies and does not pin a published history head.
+//! A caller can pass a truncated history that omits an Open CCF1 conflict or waiver, together
+//! with a CPR1 whose snapshot digest matches that truncation. The caller or host must bind the
+//! supplied history to its published head.
 
 use crate::{
     CaseOutcomeStatusV1, CaseOutcomeV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
@@ -111,8 +106,7 @@ pub struct ConformancePromotionReportEvidenceV1<'a> {
     pub report: &'a ConformanceReportV1,
     /// The key id of the verified report attestation's signer.
     pub report_key_id: [u8; 32],
-    /// The evaluator-release key id. It is supplied by the caller and not yet bound to the
-    /// evaluator binary; G5 (#1240) binds it.
+    /// The evaluator-release key ID, supplied by the caller and not bound to the evaluator binary.
     pub evaluator_key_id: [u8; 32],
 }
 
@@ -136,8 +130,8 @@ pub struct ConformancePromotionGateInputV1<'a> {
     pub implementations: [ConformancePromotionImplementationEvidenceV1<'a>; 2],
 }
 
-/// Refuse a CPR1 promotion to Stable unless every rule of wiki `ADR-062_R8_Promotion_Gate`
-/// section 8 holds.
+/// Check Candidate-to-Stable promotion against the supplied history and both
+/// implementations' Local and Air-Gapped reports.
 ///
 /// Waivers and conflicts come from the history, never from the caller. Independence booleans
 /// are read as the reports evidence them and never inferred: every report must report

@@ -1,6 +1,6 @@
 #![cfg(all(feature = "sqlite", target_os = "linux"))]
 
-//! ADR-138 W1 recipient-export withdrawal at the store and port seams:
+//! Recipient-export withdrawal at the store and port seams:
 //! durability refusals (acceptance test 2), crash windows (3), object
 //! binding (4), custody (5), reads and targets (7 and 8), keys (9),
 //! isolation (10), adapter parity (11) and the sweep (13).
@@ -36,8 +36,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const EXPORT_DIGEST: ErasureReferenceV1 = ErasureReferenceV1::from_digest([241; 32]);
 
-/// The record tags of the ADR-136/#1431 startup sweep (owner decision Q13
-/// on #1431); ELXW1 is not one of them (ADR-138 §5, L5).
+/// The startup sweep handles these six record tags and leaves `ELXW1`
+/// recipient-export withdrawal records intact.
 const SWEPT_TAGS: [&str; 6] = ["ELS1", "ELO1", "ELAD1", "ELCG1", "ELNEG1", "ELRP1"];
 
 const CAPTURED: RecipientExportWithdrawalStateV1 = RecipientExportWithdrawalStateV1::Retracted {

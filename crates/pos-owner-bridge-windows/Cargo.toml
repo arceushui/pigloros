@@ -34,9 +34,8 @@ windows = { workspace = true, features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-# This crate intentionally does not inherit workspace lints. ADR-110 permits
-# unsafe only here; the source policy checker proves the four narrow deviations
-# below and rejects unsafe code everywhere else in the workspace.
+# This crate does not inherit workspace lints. It is the only crate where the
+# source policy checker permits the four narrow unsafe-code exceptions below.
 [lints.rust]
 unsafe_code = "allow"
 warnings = { level = "deny", priority = -2 }

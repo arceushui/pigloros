@@ -1,6 +1,3 @@
-//! Axum HTTP surface for [`crate::Gateway`] (WebSocket stream deferred — HTTP
-//! poll is the current foundation; configured host authorization protects reads).
-
 use crate::{
     decision_preview::route,
     operation::{
@@ -20,7 +17,7 @@ use crate::{
     MAX_EVENTS_RESPONSE_BYTES, MAX_HTTP_BODY_BYTES,
 };
 use axum::{
-    extract::{DefaultBodyLimit, FromRequestParts, MatchedPath, RawQuery, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, RawQuery, Request, State},
     http::{
         header::{self, CONTENT_SECURITY_POLICY},
         request::Parts,
@@ -34,9 +31,10 @@ use axum::{
 use piglor_ledger::{render_html, LedgerView};
 use pos_core::{
     clock::{Seq, WallTime},
-    ActionRejected, CoreError, ErasureReferenceV1,
+    ActionRejected, CoreError, EntityId, ErasureReferenceV1, TimelineId,
 };
 use pos_plugin_ledger::NewPrediction;
+use pos_plugin_society::SocietySignal;
 use pos_runtime::ErasureHostStatusV1;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -120,7 +118,7 @@ pub fn router(state: AppState) -> Router {
 fn router_with_owntracks(state: AppState) -> Router {
     let gateway = state.gateway.clone();
     finish(
-        loopback_routes().route(
+        loopback_routes(&state).route(
             "/v1/bridges/owntracks",
             post(move |headers, body| {
                 crate::owntracks_http::post_owntracks(gateway, headers, body)
@@ -142,21 +140,22 @@ pub fn router_for_addr(addr: SocketAddr, state: AppState) -> Router {
     }
 }
 
-/// Build the public spectator router for a non-loopback Gateway deployment.
-///
-/// Until #68 adds an authentication boundary, this exposes only the public
-/// Prediction Ledger surfaces from ADR-017 and ADR-020. Timeline and Ledger
-/// mutation routes remain available only on a loopback-bound Gateway.
+/// Build the spectator surface: GET `/`, `/health`, `/ledger`, and `/v1/ledger`.
+/// Timeline and Ledger mutation routes are available only on a loopback Gateway.
 pub fn spectator_router(state: AppState) -> Router {
     finish(spectator_routes(), state, MAX_HTTP_BODY_BYTES)
 }
 
 fn build_router(state: AppState, max_body_bytes: usize) -> Router {
-    finish(loopback_routes(), state, max_body_bytes)
+    finish(loopback_routes(&state), state, max_body_bytes)
 }
 
-fn loopback_routes() -> Router<AppState> {
-    spectator_routes()
+fn loopback_routes(state: &AppState) -> Router<AppState> {
+    spectator_routes().merge(protected_loopback_routes(state))
+}
+
+fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
         .route("/v1/ledger/predictions", post(post_ledger_prediction))
         .route("/v1/timelines", post(create_timeline))
         .route("/v1/timelines/{timeline_id}/events", get(list_events))
@@ -190,6 +189,10 @@ fn loopback_routes() -> Router<AppState> {
             "/v1/decision-previews/{preview_id}",
             get(get_decision_preview),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_unprovisioned,
+        ))
 }
 
 /// Every router answers unknown paths, unserved methods and every failure with a problem body
@@ -199,20 +202,11 @@ fn finish(routes: Router<AppState>, state: AppState, max_body_bytes: usize) -> R
         .fallback(not_routed)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(max_body_bytes))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            reject_unprovisioned,
-        ))
         .layer(middleware::from_fn(problem_instance))
         .layer(middleware::map_response(no_store))
         .with_state(state)
 }
 
-/// The supported client-cache rule (ADR-136 follow-up F2, #1407): the outermost layer of every
-/// router marks every answer, problems, redirects and the non-v1 routes included,
-/// `Cache-Control: no-store`, so no answer a client or intermediary receives may be stored. A
-/// managed representation can expose data a later erasure redacts, and RFC 9111 §5.2.2.5 leaves
-/// privacy to the client: the contract's client rule carries that guarantee.
 fn no_store(mut response: Response) -> std::future::Ready<Response> {
     response
         .headers_mut()
@@ -220,7 +214,7 @@ fn no_store(mut response: Response) -> std::future::Ready<Response> {
     std::future::ready(response)
 }
 
-/// The protected loopback routes, by method and route template.
+#[cfg(test)]
 const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/ledger/predictions"),
     ("POST", "/v1/timelines"),
@@ -248,19 +242,12 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/decision-previews/{preview_id}"),
 ];
 
-/// Answer every protected route of an unprovisioned host `401` before its
-/// body is read (D1 on #302): no malformed or oversized body reaches a
-/// handler the host could never authorize.
 async fn reject_unprovisioned(
     State(state): State<AppState>,
     request: Request,
     next: middleware::Next,
 ) -> Response {
-    let protected = request
-        .extensions()
-        .get::<MatchedPath>()
-        .is_some_and(|path| PROTECTED_ROUTES.contains(&(request.method().as_str(), path.as_str())));
-    if protected && state.gateway.is_unprovisioned() {
+    if state.gateway.is_unprovisioned() {
         return GatewayError::AuthorizationUnavailable.into_response();
     }
     next.run(request).await
@@ -635,6 +622,25 @@ impl<S: Send + Sync> FromRequestParts<S> for IdempotencyKey {
     }
 }
 
+struct SignalRequestBody {
+    entity_id: EntityId,
+    signal: SocietySignal,
+}
+
+impl<S: Send + Sync> FromRequest<S> for SignalRequestBody {
+    type Rejection = ProblemV1;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let ContractJson(body) =
+            ContractJson::<SignalRequest>::from_request(request, state).await?;
+        let entity_id = crate::parse_entity_id(&body.entity_id).map_err(ProblemV1::from)?;
+        Ok(Self {
+            entity_id,
+            signal: body.into_signal(),
+        })
+    }
+}
+
 async fn post_action(
     State(state): State<AppState>,
     ContractPath(id): ContractPath<String>,
@@ -668,25 +674,25 @@ async fn post_action(
 
 async fn post_signal(
     State(state): State<AppState>,
-    ContractPath(id): ContractPath<String>,
+    ContractPath(timeline_id): ContractPath<TimelineId>,
     authority: OperationAuthority<AppendSignalOperation>,
-    ContractJson(body): ContractJson<SignalRequest>,
+    SignalRequestBody { entity_id, signal }: SignalRequestBody,
 ) -> Result<impl IntoResponse, GatewayError> {
-    let entity_id = body.entity_id.clone();
-    let signal = body.into_signal();
-    // A malformed Timeline ID binds no target and is refused by the append.
-    // The signal acts as its own entity, which must be the header actor.
-    let target = crate::parse_timeline_id(&id).ok();
-    let event = authority
-        .acting_as(crate::parse_entity_id(&entity_id).ok())
-        .run(&state.gateway, target, move |gateway| async move {
-            gateway.append_signal(&id, &entity_id, &signal).await
-        })
-        .await?;
+    let event =
+        authority
+            .acting_as(Some(entity_id))
+            .run(
+                &state.gateway,
+                Some(timeline_id),
+                move |gateway| async move {
+                    gateway.append_signal(timeline_id, entity_id, &signal).await
+                },
+            )
+            .await?;
     EventView::try_from(&event).map(|view| (StatusCode::CREATED, Json(view)))
 }
 
-/// `GET /v1/session` (#1362): the acting Principal's own Session, derived
+/// `GET /v1/session`: the acting Principal's own Session, derived
 /// under the permit of its `session.read` decision.
 async fn get_session(
     State(state): State<AppState>,
@@ -699,7 +705,7 @@ async fn get_session(
         .map(Json)
 }
 
-/// `POST /v1/scenario-rooms` (#1398): revision 1 of a room, decided with
+/// `POST /v1/scenario-rooms`: revision 1 of a room, decided with
 /// every `persona` participant covered by the Principal's grant.
 async fn create_scenario_room(
     State(state): State<AppState>,
@@ -721,7 +727,7 @@ async fn create_scenario_room(
     room_response(outcome)
 }
 
-/// `POST /v1/scenario-rooms/{room_id}/revisions` (#1398).
+/// `POST /v1/scenario-rooms/{room_id}/revisions`.
 async fn derive_scenario_room(
     State(state): State<AppState>,
     ContractPath(room_id): ContractPath<String>,
@@ -746,7 +752,7 @@ async fn derive_scenario_room(
     room_response(outcome)
 }
 
-/// `GET /v1/scenario-rooms/{room_id}/revisions/{revision}` (#1398).
+/// `GET /v1/scenario-rooms/{room_id}/revisions/{revision}`.
 async fn get_scenario_room_revision(
     State(state): State<AppState>,
     ContractPath((room_id, revision)): ContractPath<(String, u64)>,
@@ -774,7 +780,7 @@ fn room_response(
     })
 }
 
-/// The body of `POST /v1/me/consent-revocations` (#309): the consent the
+/// The body of `POST /v1/me/consent-revocations`: the consent the
 /// acting Principal revokes, named by its `consent.granted.v1` `EventId`.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -782,7 +788,7 @@ struct ConsentRevocationRequestV1 {
     consent_ref: ulid::Ulid,
 }
 
-/// `POST /v1/me/consent-revocations` (#309): revoke one of the acting
+/// `POST /v1/me/consent-revocations`: revoke one of the acting
 /// Principal's own consents under the permit of its `consent.revoke`
 /// decision; `201` for a recorded revocation, `200` for the original one.
 async fn post_consent_revocation(
@@ -809,7 +815,7 @@ async fn post_consent_revocation(
     })
 }
 
-/// `POST /v1/me/erasures` (#1449): request the erasure of the acting
+/// `POST /v1/me/erasures`: request the erasure of the acting
 /// subject's own data under the permit of its `erasure.request` decision.
 async fn post_erasure(
     State(state): State<AppState>,
@@ -820,7 +826,7 @@ async fn post_erasure(
     crate::erasure::request(&state.gateway, authority, &key, body).await
 }
 
-/// `GET /v1/me/erasures/{erasure_id}` (#1449): one of the acting subject's
+/// `GET /v1/me/erasures/{erasure_id}`: one of the acting subject's
 /// own erasures under the permit of its `erasure.read` decision.
 async fn get_erasure(
     State(state): State<AppState>,
@@ -830,7 +836,7 @@ async fn get_erasure(
     crate::erasure::read(&state.gateway, authority, &erasure_id).await
 }
 
-/// `POST /v1/preferences` (#304): create a Preference or its next revision.
+/// `POST /v1/preferences`: create a Preference or its next revision.
 async fn post_preference(
     State(state): State<AppState>,
     authority: OperationAuthority<CreatePreferenceOperation>,
@@ -846,7 +852,7 @@ async fn post_preference(
     .await
 }
 
-/// `GET /v1/preferences/{preference_id}/revisions/{revision}` (#304).
+/// `GET /v1/preferences/{preference_id}/revisions/{revision}`.
 async fn get_preference_revision(
     State(state): State<AppState>,
     authority: OperationAuthority<ReadPreferenceOperation>,
@@ -861,7 +867,7 @@ async fn get_preference_revision(
     .await
 }
 
-/// `POST /v1/option-specs` (#304): create an `OptionSpec` or its next
+/// `POST /v1/option-specs`: create an `OptionSpec` or its next
 /// revision.
 async fn post_option_spec(
     State(state): State<AppState>,
@@ -878,7 +884,7 @@ async fn post_option_spec(
     .await
 }
 
-/// `GET /v1/option-specs/{option_spec_id}/revisions/{revision}` (#304).
+/// `GET /v1/option-specs/{option_spec_id}/revisions/{revision}`.
 async fn get_option_spec_revision(
     State(state): State<AppState>,
     authority: OperationAuthority<ReadOptionSpecOperation>,
@@ -893,8 +899,8 @@ async fn get_option_spec_revision(
     .await
 }
 
-/// `POST /v1/decision-previews` (#305): admit one Decision Preview under the
-/// permit of its `decision-preview.create` decision (ADR-140 section 6).
+/// `POST /v1/decision-previews`: admit one Decision Preview under its
+/// `decision-preview.create` permit.
 async fn post_decision_preview(
     State(state): State<AppState>,
     authority: OperationAuthority<CreateDecisionPreviewOperation>,
@@ -904,9 +910,8 @@ async fn post_decision_preview(
     route::create_decision_preview_route(&state.gateway, authority, key, &body).await
 }
 
-/// `GET /v1/decision-previews/{preview_id}` (#305): one of the acting entity's
-/// own Decision Previews under the permit of its `decision-preview.read`
-/// decision (ADR-140 section 7).
+/// `GET /v1/decision-previews/{preview_id}`: one of the acting entity's
+/// own Decision Previews under its `decision-preview.read` permit.
 async fn get_decision_preview(
     State(state): State<AppState>,
     ContractPath(preview_id): ContractPath<String>,
@@ -989,7 +994,7 @@ const fn retry_after_seconds(error: &GatewayError) -> Option<u64> {
     }
 }
 
-/// The problem family, status and retry hint of every Gateway failure (#1312).
+/// The problem family, status and retry hint of every Gateway failure.
 impl From<GatewayError> for ProblemV1 {
     fn from(error: GatewayError) -> Self {
         let Some((code, status, retryable)) = gateway_problem(&error) else {
@@ -1025,7 +1030,9 @@ const fn gateway_problem(error: &GatewayError) -> Option<ProblemShape> {
         GatewayError::Store(error) => store_problem(error),
         GatewayError::ActionRegistry(_) => None,
         GatewayError::Ledger(error) => ledger_problem(error),
-        GatewayError::ActionRejected(rejected) => Some(action_rejected_problem(rejected)),
+        GatewayError::ActionRejected(reason) | GatewayError::ActionRejectedBy { reason, .. } => {
+            Some(action_rejected_problem(reason))
+        }
         other => Some(request_problem(other)),
     }
 }
@@ -1112,7 +1119,7 @@ const fn refusal_problem(error: &GatewayError) -> ProblemShape {
     }
 }
 
-/// The public problem of one denied authority decision (#1359): expired
+/// The public problem of one denied authority decision: expired
 /// authentication evidence is `unauthenticated`, a revoked or expired grant
 /// or consent is `revoked`, and a host that cannot vouch for its revocation
 /// state is temporarily unavailable rather than a denial of the caller.
@@ -1386,7 +1393,7 @@ mod tests {
                 .await
                 .test_ok();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{route}");
-            // #1407: the refusal is answered `no-store` like every answer.
+            // The refusal has the same `no-store` policy as every answer.
             assert_eq!(
                 response.headers()[header::CACHE_CONTROL],
                 "no-store",
@@ -1395,41 +1402,6 @@ mod tests {
         }
         gateway.shutdown().await.test_ok();
         drop(gateway);
-    }
-
-    #[test]
-    fn the_protected_route_table_is_every_loopback_route() {
-        let source = include_str!("http.rs");
-        let body = source
-            .split("fn loopback_routes() -> Router<AppState> {")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .unwrap_or_default();
-        // Whitespace is removed first, so a `.route(` call split across
-        // lines is still found. Only routes registered in
-        // `loopback_routes` itself are seen; a route added through another
-        // helper would escape this check.
-        let compact = body
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect::<String>();
-        let mut served = compact
-            .split(".route(\"")
-            .skip(1)
-            .filter_map(|rest| {
-                let route = rest.split('"').next()?;
-                let method = if rest.contains(",get(") {
-                    "GET"
-                } else {
-                    "POST"
-                };
-                Some((method, route))
-            })
-            .collect::<Vec<_>>();
-        served.sort_unstable();
-        let mut table = PROTECTED_ROUTES.to_vec();
-        table.sort_unstable();
-        assert_eq!(served, table);
     }
 
     fn world_action_payload(actor: &str, body: &str, marker: u8) -> serde_json::Value {
@@ -1601,7 +1573,7 @@ mod tests {
         })
     }
 
-    /// #1407: the outermost layer of every router marks every answer
+    /// The outermost layer of every router marks every answer
     /// `Cache-Control: no-store`: the non-v1 routes, the root redirect, a
     /// served v1 read, an unready `503`, an unrouted `404`, a `405`, the
     /// public listener's refusal of a loopback-only route and the `OwnTracks`
@@ -1781,7 +1753,7 @@ mod tests {
         let mut builder = Request::builder().method(method).uri(uri);
         if method == "POST" {
             // An authorized Gateway admits a mutation only for a granted
-            // actor (#1361); an unprotected one ignores the header.
+            // actor; an unprotected one ignores the header.
             builder = builder
                 .header(IDEMPOTENCY_KEY_HEADER, next_idempotency_key())
                 .header(
@@ -2353,7 +2325,7 @@ osf_link = \"https://osf.io/example\"\n";
         }
     }
 
-    /// ADR-134 §8: a stale-binding refusal answers `503`, then stops serving.
+    /// A stale-binding refusal answers `503`, then stops serving.
     #[tokio::test]
     async fn a_stale_binding_response_stops_the_serve_loop(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2473,7 +2445,7 @@ osf_link = \"https://osf.io/example\"\n";
         ]
     }
 
-    /// Authority denials and the denial-evidence failures (#1359).
+    /// Authority denials and failures to record denial evidence.
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn authority_problem_cases() -> [(GatewayError, &'static str, bool); 7] {
         [
@@ -3312,8 +3284,21 @@ osf_link = \"https://osf.io/example\"\n";
 
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn signal_invalid_entity_is_bad_request() {
+    async fn signal_rejects_malformed_timeline_and_entity_ids() {
         let app = test_app();
+        let (status, _) = json_request(
+            app.clone(),
+            "POST",
+            "/v1/timelines/not-ulid/signals",
+            Some(json!({
+                "entity_id": EntityId::new().to_string(),
+                "dimension": "trust",
+                "value": 0.4
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
         let (status, created) = json_request(
             app.clone(),
             "POST",
@@ -3739,5 +3724,84 @@ osf_link = \"https://osf.io/example\"\n";
             let resp = GatewayError::ActionRejected(rejected).into_response();
             assert_eq!(resp.status(), expected_status);
         }
+    }
+
+    /// The `submitAction` problem response for each action rejection.
+    fn frozen_submit_action_rejections() -> [(ActionRejected, ProblemShape); 5] {
+        [
+            (
+                ActionRejected::UnknownEventType,
+                (
+                    ProblemCodeV1::UnsupportedVersion,
+                    StatusCode::BAD_REQUEST,
+                    false,
+                ),
+            ),
+            (
+                ActionRejected::CapabilityNotGranted,
+                (ProblemCodeV1::Unauthorized, StatusCode::FORBIDDEN, false),
+            ),
+            (
+                ActionRejected::InvalidActorEntityId,
+                (
+                    ProblemCodeV1::InvalidRequest,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    false,
+                ),
+            ),
+            (
+                ActionRejected::DomainValidationFailed("origin".into()),
+                (
+                    ProblemCodeV1::AdmissionRejected,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    false,
+                ),
+            ),
+            (
+                ActionRejected::PayloadTooLarge { size: 9, max: 8 },
+                (
+                    ProblemCodeV1::ResourceLimitExceeded,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    false,
+                ),
+            ),
+        ]
+    }
+
+    /// Registry rejections from every origin use the served route's mapping
+    /// and keep the `submitAction` problem response.
+    #[test]
+    fn every_origin_keeps_the_frozen_submit_action_answer() {
+        let origins = [
+            pos_runtime::ActionRejectionOriginV1::Registry,
+            pos_runtime::ActionRejectionOriginV1::Approver,
+            pos_runtime::ActionRejectionOriginV1::ApprovedOutput,
+        ];
+        for origin in origins {
+            for (reason, expected) in frozen_submit_action_rejections() {
+                let error = GatewayError::from(pos_runtime::ActionSubmissionError::Rejected {
+                    origin,
+                    reason,
+                });
+                assert_eq!(gateway_problem(&error), Some(expected));
+                assert_eq!(error.into_response().status(), expected.1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_registry_rejection_carries_its_origin_and_reason() {
+        let error = GatewayError::from(pos_runtime::ActionSubmissionError::Rejected {
+            origin: pos_runtime::ActionRejectionOriginV1::ApprovedOutput,
+            reason: ActionRejected::InvalidActorEntityId,
+        });
+        assert_eq!(error.to_string(), "invalid actor entity ID");
+        assert!(matches!(
+            error,
+            GatewayError::ActionRejectedBy {
+                origin: pos_runtime::ActionRejectionOriginV1::ApprovedOutput,
+                reason: ActionRejected::InvalidActorEntityId,
+            }
+        ));
     }
 }

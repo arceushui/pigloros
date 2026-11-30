@@ -154,6 +154,8 @@ mod consent_revocation_journal;
 mod counterfactual_store;
 mod erasure_admissions;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod erasure_fence_reconcile;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod erasure_fence_rows;
 mod erasure_fence_writers;
 mod fork_attribution_authority_import;
@@ -177,6 +179,8 @@ mod fork_replay_read;
 mod fork_replay_registry;
 mod fork_replay_row;
 mod fork_replay_suffix;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod gateway_consent_lease;
 mod gateway_mode_binding;
 mod gateway_revision;
 #[cfg(any(test, feature = "test-support"))]
@@ -187,9 +191,9 @@ mod local_erasure;
 mod local_replica_residual;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub(crate) mod owner_store_binding;
-mod pipeline_admission;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub mod subject_key_staging;
+pub mod owner_subject_field_read;
+mod pipeline_admission;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux
 // builds expose no Plugin admission surface.
 #[cfg(target_os = "linux")]
@@ -200,7 +204,11 @@ mod plugin_trust_registry_rows;
 mod plugin_trust_registry_schema;
 mod registry_durability;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod subject_append_receipts;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_key_deletion;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod subject_key_staging;
 
 use fork_code_two_read::{
     sqlite_retained_key_evidence, sqlite_validated_admission, sqlite_validated_graph,
@@ -2375,6 +2383,10 @@ impl SqliteStore {
                     self.prepare_subject_key_deletion_schema()?;
                     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                     self.prepare_consent_revocation_journal_schema()?;
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    self.prepare_subject_append_receipts_schema()?;
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    self.prepare_gateway_consent_lease_schema()?;
                     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                     self.prepare_subject_key_staging_schema()?;
                     self.prepare_authority_schema()
