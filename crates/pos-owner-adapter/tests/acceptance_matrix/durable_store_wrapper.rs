@@ -156,3 +156,17 @@ fn a_registered_owner_cannot_read_another_subjects_fingerprint() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn the_nil_subject_has_no_owner_and_is_refused_by_the_registry() -> TestResult {
+    let mut store = store(&[SUBJECT])?;
+    assert_eq!(
+        store.registered_root_material_digest(
+            &owner(SUBJECT),
+            pos_core::EntityId::from_ulid(ulid::Ulid::nil()),
+            1
+        ),
+        Err(REGISTRY)
+    );
+    Ok(())
+}
