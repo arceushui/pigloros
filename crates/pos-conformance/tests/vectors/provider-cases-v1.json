@@ -5,26 +5,26 @@
         "filesystem-escape"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [],
         "kind": "terminal",
         "outcome": "Completed"
       },
-      "id": "filesystem-escape"
+      "id": "filesystem-escape",
+      "runner": "single-execute"
     },
     {
       "arguments": [
         "read-only-root-write"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [],
         "kind": "terminal",
         "outcome": "Completed"
       },
-      "id": "read-only-root-write"
+      "id": "read-only-root-write",
+      "runner": "single-execute"
     },
     {
       "arguments": [
@@ -32,52 +32,52 @@
         "33554432"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [],
         "kind": "terminal",
         "outcome": "Completed"
       },
-      "id": "work-area-exhaustion"
+      "id": "work-area-exhaustion",
+      "runner": "single-execute"
     },
     {
       "arguments": [
         "network-escape"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [],
         "kind": "terminal",
         "outcome": "Completed"
       },
-      "id": "network-escape"
+      "id": "network-escape",
+      "runner": "single-execute"
     },
     {
       "arguments": [
         "foreign-signals"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [],
         "kind": "terminal",
         "outcome": "Completed"
       },
-      "id": "foreign-signals"
+      "id": "foreign-signals",
+      "runner": "single-execute"
     },
     {
       "arguments": [
         "orphaned-child"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [],
         "kind": "terminal",
         "outcome": "Completed"
       },
-      "id": "orphaned-child"
+      "id": "orphaned-child",
+      "runner": "single-execute"
     },
     {
       "arguments": [
@@ -85,7 +85,6 @@
         "128"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [
           5
@@ -93,7 +92,8 @@
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
-      "id": "task-exhaustion"
+      "id": "task-exhaustion",
+      "runner": "single-execute"
     },
     {
       "arguments": [
@@ -101,7 +101,6 @@
         "134217728"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [
           3,
@@ -110,7 +109,8 @@
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
-      "id": "memory-exhaustion"
+      "id": "memory-exhaustion",
+      "runner": "single-execute"
     },
     {
       "arguments": [
@@ -118,7 +118,6 @@
         "60000"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [
           6
@@ -126,7 +125,8 @@
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
-      "id": "watchdog-expiry"
+      "id": "watchdog-expiry",
+      "runner": "single-execute"
     },
     {
       "arguments": [
@@ -134,7 +134,6 @@
         "2097152"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [
           7
@@ -142,14 +141,14 @@
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
-      "id": "oversized-output"
+      "id": "oversized-output",
+      "runner": "single-execute"
     },
     {
       "arguments": [
         "adapter-crash"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [
           8
@@ -157,14 +156,14 @@
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
-      "id": "adapter-crash"
+      "id": "adapter-crash",
+      "runner": "single-execute"
     },
     {
       "arguments": [
         "malformed-output"
       ],
       "attempts": 1,
-      "driver": "single-execute",
       "expect": {
         "codes": [
           10
@@ -172,14 +171,14 @@
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
-      "id": "malformed-output"
+      "id": "malformed-output",
+      "runner": "single-execute"
     },
     {
       "arguments": [
         "honest"
       ],
       "attempts": 1,
-      "driver": "control",
       "expect": {
         "codes": [
           1
@@ -187,7 +186,8 @@
         "kind": "terminal",
         "outcome": "Cancelled"
       },
-      "id": "cancel-before-release"
+      "id": "cancel-before-release",
+      "runner": "control"
     },
     {
       "arguments": [
@@ -195,7 +195,6 @@
         "60000"
       ],
       "attempts": 1,
-      "driver": "control",
       "expect": {
         "codes": [
           1
@@ -203,7 +202,8 @@
         "kind": "terminal",
         "outcome": "Cancelled"
       },
-      "id": "cancel-while-running"
+      "id": "cancel-while-running",
+      "runner": "control"
     },
     {
       "arguments": [
@@ -211,7 +211,6 @@
         "60000"
       ],
       "attempts": 1,
-      "driver": "control",
       "expect": {
         "codes": [
           2,
@@ -227,14 +226,14 @@
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
-      "id": "broker-crash-recovery"
+      "id": "broker-crash-recovery",
+      "runner": "control"
     },
     {
       "arguments": [
         "honest"
       ],
       "attempts": 1,
-      "driver": "admission",
       "expect": {
         "codes": [
           "TrustRevoked",
@@ -242,7 +241,8 @@
         ],
         "kind": "refused"
       },
-      "id": "revoked-before-admission"
+      "id": "revoked-before-admission",
+      "runner": "admission"
     },
     {
       "arguments": [
@@ -250,7 +250,6 @@
         "60000"
       ],
       "attempts": 1,
-      "driver": "control",
       "expect": {
         "codes": [
           1
@@ -258,14 +257,14 @@
         "kind": "terminal",
         "outcome": "Cancelled"
       },
-      "id": "revoked-while-running"
+      "id": "revoked-while-running",
+      "runner": "control"
     },
     {
       "arguments": [
         "honest"
       ],
       "attempts": 1,
-      "driver": "admission",
       "expect": {
         "codes": [
           "SandboxUnavailable",
@@ -273,20 +272,21 @@
         ],
         "kind": "refused"
       },
-      "id": "missing-host-feature"
+      "id": "missing-host-feature",
+      "runner": "admission"
     },
     {
       "arguments": [
         "honest"
       ],
       "attempts": 8,
-      "driver": "concurrent",
       "expect": {
         "codes": [],
         "kind": "terminal",
         "outcome": "Completed"
       },
-      "id": "concurrent-attempts"
+      "id": "concurrent-attempts",
+      "runner": "concurrent"
     }
   ],
   "ceilings": {
