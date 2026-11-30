@@ -1,5 +1,5 @@
 {
-  "description": "The ADR-059 rows whose verifier-accepted NIA1 may flip a matrix case to executed (ADR-062 Revision 8 slices N1-N4 and N1b, owner answer Q9). Only the listed modes are ever flipped; Air-Gapped stays non-executed until slice N7. Read by generate_non_interference_fixtures.py, check_plugin_conformance_expected.py, verify-conformance-fixtures.sh and the pos-experiment evidence test.",
+  "description": "Only cases from the listed rows and modes may be marked executed, based on their checked-in NIA1. Read by generate_non_interference_fixtures.py, check_plugin_conformance_expected.py, verify-conformance-fixtures.sh and the pos-experiment evidence test.",
   "rows": [
     "NI-TOOL-001",
     "NI-CACHE-002",

@@ -328,10 +328,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_air_gapped_seccomp_exec.py",
         },
         {
-            "name": "Check the community Plugin handoff READMEs",
+            "name": "Check current community Plugin adapter documentation",
             "run": (
-                "python scripts/check_handoff_readme.py\n"
-                "python scripts/test_check_handoff_readme.py\n"
+                "python scripts/check_plugin_adapter_docs.py\n"
+                "python scripts/test_check_plugin_adapter_docs.py\n"
             ),
         },
         {
@@ -1575,9 +1575,9 @@ def assert_codeql_preparation_contract(workflow: dict) -> None:
     if job["timeout-minutes"] != 30 or len(steps) != 5:
         raise AssertionError("retain the analysis deadline and complete step inventory")
     if steps[3:] != [
-        {"uses": "github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370",
+        {"uses": "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"languages": "rust", "build-mode": "none"}},
-        {"uses": "github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370",
+        {"uses": "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"category": "/language:rust"}},
     ]:
         raise AssertionError("retain the unchanged full CodeQL initialization and analysis")
@@ -3932,9 +3932,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
 
 
 
-# Accepted ADR-069's two-architecture static launcher evidence is a blocking
-# contract. Keep the executable recipe, its graph and its fan-in explicit so
-# changing the producer cannot silently turn acceptance evidence into a no-op.
 STATIC_LAUNCHER_JOB = {'name': 'static-launcher',
  'needs': stages.PREFLIGHT_STAGE_NEEDS,
  'if': stages.PREFLIGHT_STAGE_IF,

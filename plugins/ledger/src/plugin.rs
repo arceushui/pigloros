@@ -1,9 +1,8 @@
 //! [`LedgerPlugin`] descriptor — schema ownership for the runtime registry.
 //!
-//! `has_reducer` is `false` on purpose: the ledger folds through the
-//! [`crate::LedgerStore`] port, not the `State`/`Reducer` machinery. A
-//! `Reducer` wrapper for live world sessions is deferred to the multi-user
-//! phase (ADR-017 Decision 2).
+//! The descriptor registers prediction and outcome Event types and no Driver
+//! or Reducer. Ledger records are folded through the [`crate::LedgerStore`]
+//! port rather than the `State`/`Reducer` machinery.
 
 use pos_core::{
     event::Kind,

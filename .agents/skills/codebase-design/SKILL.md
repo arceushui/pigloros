@@ -70,6 +70,12 @@ When designing an interface, ask:
   not make a bypassable security check mandatory. Keep structural persistence
   validation and host policy verification distinct, but make both unavoidable
   at release.
+- **Separate portable policy from native mechanisms.** Keep lifecycle decisions,
+  deadlines, and portable validation in the policy module. Put raw OS and FFI
+  operations behind a small typed capability, and exercise the same policy with
+  production and controlled-failure adapters. Check pointers, alignment, and
+  lifetimes at the native capability that owns those facts; preserve uncertainty
+  when an observation fails instead of translating it into success.
 
 ## Designing for testability
 
