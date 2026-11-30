@@ -29,6 +29,9 @@
 //! former materialization already holds is listed without being republished.
 //! The CPE1 is in the batch, outside the closure.
 //!
+//! A key no record of the batch names is refused: the keys are exactly the
+//! ones the records need.
+//!
 //! The CPE1 is tied to the Observation CPN1 and the COV1: the CES1 inputs of
 //! the Observation CPN1 (direct, or the leaves of its groups) are exactly the
 //! CES1s of the CPE1's rows, `SourceGenesis` is its sole input exactly when
@@ -217,6 +220,8 @@ struct Read {
     magic: [u8; 4],
     facts: Facts,
     provenance: Hash,
+    /// The key operation that protected the record.
+    operation: CommunityArtifactOperationV1,
     record: CommunityProtectedRecordV1,
 }
 
@@ -268,7 +273,7 @@ pub(super) fn prepare_observation(
     }
     check_inputs(input, keys)?;
     let read = read_all(input, keys)?;
-    check_set(&read, input)?;
+    check_set(&read, (input, keys))?;
     Ok(CommunityArtifactBatchV1 {
         #[cfg(target_os = "linux")]
         timeline: input.timeline,
@@ -355,6 +360,7 @@ fn read_record(
         magic,
         facts,
         provenance: authenticated.provenance,
+        operation: authenticated.header.operation,
         record: authenticated.record,
     })
 }
@@ -663,8 +669,14 @@ const fn ref_child(input: CommunityTypedInputRefV1<'_>) -> Result<Option<Child>,
 /// its ARD1s give (one COV1 and one Observation CPN1 then follow from the
 /// closure: a missing one leaves a child unresolved or no root, a second one
 /// is unreachable).
-fn check_set(read: &[Read], input: &CommunityObservationBatchInputV1<'_>) -> Result<(), Error> {
-    check_facts(read, input.provenance_digest)?;
+fn check_set(
+    read: &[Read],
+    (input, keys): (
+        &CommunityObservationBatchInputV1<'_>,
+        &[&CommunityArtifactProtectorV1],
+    ),
+) -> Result<(), Error> {
+    check_facts(read, (input.provenance_digest, keys))?;
     let known = known_records(read, input)?;
     let edges = read
         .iter()
@@ -675,10 +687,30 @@ fn check_set(read: &[Read], input: &CommunityObservationBatchInputV1<'_>) -> Res
 
 /// What the records themselves must agree on: their roles, the provenance of
 /// the records but the CES1s, and each group's CIB1 and `InputIndex` CPN1.
-fn check_facts(read: &[Read], provenance: Hash) -> Result<(), Error> {
+fn check_facts(
+    read: &[Read],
+    (provenance, keys): (Hash, &[&CommunityArtifactProtectorV1]),
+) -> Result<(), Error> {
     check_roles(read)?;
     check_provenance(read, provenance)?;
+    check_keys_used(read, keys)?;
     check_bundles(read)
+}
+
+/// Every key the caller supplies protected a record of the batch, so no key
+/// is provisioned beyond what the records need (R11.1(4)).
+fn check_keys_used(read: &[Read], keys: &[&CommunityArtifactProtectorV1]) -> Result<(), Error> {
+    let used = keys.iter().all(|key| {
+        let operation = CommunityArtifactOperationV1::Control(
+            key.key_intent().as_input().protection_operation_id,
+        );
+        read.iter().any(|read| read.operation == operation)
+    });
+    if used {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
 }
 
 /// What the resolved children must agree on: the partition of a grouped

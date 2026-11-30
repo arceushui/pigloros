@@ -2213,6 +2213,32 @@ fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> Te
     Ok(())
 }
 
+/// A key no record names is refused: the keys are exactly the ones the
+/// records need, so a third cohort key beside the two that protected them
+/// refuses, and the two admit.
+#[test]
+fn a_key_no_record_names_is_refused() -> TestResult {
+    let minted = mint_batch()?;
+    let extra = cohort_key(
+        minted.root,
+        minted.operation_id,
+        (hash(0x61), minted.scope),
+        &CES_KINDS,
+    )?;
+    let records = whole(&minted);
+    let keys = [&minted.ces_key, &minted.union_key];
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &keys),
+        Ok(6)
+    );
+    let more = [keys[0], keys[1], &extra];
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &more),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
 /// A CES1 nothing lists is outside the closure of the Observation CPN1, so a
 /// batch holding it is refused with every listed record consistent.
 #[test]
@@ -2946,7 +2972,7 @@ fn an_observation_cpn1_with_an_empty_input_index_is_refused_over_a_cpe1_with_row
     )?;
     let records = [&minted.cov, &minted.proof, &node];
     assert_eq!(
-        extract_batch(&minted, &records, &[]),
+        extract_under(minted.expect(), (&records, &[]), &[&minted.union_key]),
         Err(Error::InvalidBinding)
     );
     Ok(())
@@ -3142,7 +3168,12 @@ fn the_observation_extractor_refuses_a_second_observation_or_cov1() -> TestResul
 #[test]
 fn an_empty_cut_is_admitted_by_the_observation_extractor() -> TestResult {
     let minted = mint_with(0, None)?;
-    assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(3));
+    let records = whole(&minted);
+    // No CES1: the CES1 cohort key protected nothing, so it is not supplied.
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &[&minted.union_key]),
+        Ok(3)
+    );
     Ok(())
 }
 
