@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce the ADR-110 Windows owner-bridge unsafe boundary.
+"""Enforce the Windows owner-bridge unsafe boundary.
 
 The Windows shim ``crates/pos-owner-bridge-windows`` is the only crate allowed
 to opt out of the workspace ``unsafe_code = "forbid"`` lint. The checker is
@@ -9,10 +9,6 @@ a Linux compiler run cannot audit its FFI boundary.
 Policy, enforced over every ``.rs`` file under every workspace member (except
 ``<member>/target``):
 
-* ADR110 section5.2 API families for script injection, DevTools, extensions,
-  WebMessages and frame-interface posting are forbidden in the shim, including
-  imports/aliases and newer method variants. The SDK's unbounded async pump
-  helper is forbidden; native opening must preserve the selected phase bounds.
 * Allowed unsafe form: only an explicit ``unsafe { }`` block, only inside
   ``crates/pos-owner-bridge-windows/src/ffi/*.rs``. Each block needs a
   ``// SAFETY:`` comment (immediately above the block or above the statement it
@@ -87,8 +83,8 @@ Policy, enforced over every ``.rs`` file under every workspace member (except
   relative with no ``..`` component.
 * Sources are read with ``utf-8-sig`` so a byte-order mark, which rustc
   accepts, does not defeat the leading-attribute checks.
-* The shim manifest repeats the workspace lint tables except for the four
-  ADR-approved entries. Other members configure no ``unsafe_code`` lint.
+* The shim manifest may differ only in the four checked lint entries. Other
+  members may not configure ``unsafe_code``.
 * A shim ``build.rs`` is rejected outright, and the ffi module must be
   ``src/ffi/mod.rs`` (``src/ffi.rs`` is rejected) so that ``src/ffi/`` holds
   every unsafe file.
@@ -121,9 +117,6 @@ from pathlib import Path, PurePosixPath
 SHIM = "crates/pos-owner-bridge-windows"
 INVENTORY = "unsafe-inventory.toml"
 REQUIRED_BLOCK_FIELDS = ("file", "line", "function", "operation", "invariant", "hosted_test")
-# ADR110 section5.2 prohibits these API families even inside an inventoried
-# FFI block. Scan identifiers after masking comments/data, so aliases/imports
-# and method variants cannot introduce host injection, messages or frame posts.
 FORBIDDEN_WEBVIEW_API = re.compile(
     r"(?<!\w)(?:ExecuteScript\w*|AddScriptToExecuteOnDocumentCreated\w*|"
     r"CallDevToolsProtocolMethod\w*|GetDevToolsProtocolEventReceiver\w*|"
@@ -434,7 +427,7 @@ def _function_spans(code: str) -> tuple[tuple[str, int, int], ...]:
     return tuple(spans)
 
 
-# ADR-132's exclusive creator is a deliberately narrow native capability.
+# The ledger creator is the only native capability admitted by this policy.
 # Compare its executable tokens, not comments or an operation-name inventory.
 LEDGER_CREATOR_BODY = r'''
 {
@@ -1648,7 +1641,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
     relative = "src/adapter/native_tests/process_fault.rs"
     item = scans.get(relative)
     code = item[0].code if item else ""
-    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "af188d5e10b1841a51ea8dbb5e89282fc4c3775bda8601752a243755f0f19474":
+    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "141884f0179035d9a23590a1bf4b0d9814a4c7982ef61f624e279e21aa567ba6":
         found.append(f"{SHIM}/{relative}: process fault fixture differs from reviewed sealed caller")
 
 
@@ -1918,7 +1911,7 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
 # and the accepted External URI profile.
 # Full text binds attributes, literal URI, handler/denial observations and scope.
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '5d623d071cde035b0bb69be05149c98f9efdd6c8010e8bdde5723f5fd7cffe59',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '8c32477df2b1bb32563a9a5f5260130bf2beb4546f3f55c3c25f05360b737b97',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': 'd4190093c191e0f419f1c26e731c4efeabd9a6cfe7f1f094ebc273985ec4242f',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '817846763fdfcafff0b779934ec732e1b445b2d1f10ef9dd42d5ff911898a4ea',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': '1fc463501f4590c17e1e6f50bea051cabe5cdfa3e90e1585c6d70275718b78a5',
@@ -1934,7 +1927,7 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/session.rs': 'a25f4a57015df3a97a0b10b6bb0de628a5045fa31eaad2d37f9839ae3afb31df',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/trace.rs': '24081d5392501597c185ff549c7bb030ff303f9606ffbbf0a51cccf5a5530163',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/quarantined.rs': '46828ff25edf3810bae3c0890b81faf3aad8632a38150e0d465f5a00d628f16c',
-    'crates/pos-owner-bridge-windows/src/adapter/surface/diagnostics.rs': '6fcd4e9d65e7fd1c08aafc78ddf2772b120378addcf252dbc253148b4a3f858d',
+    'crates/pos-owner-bridge-windows/src/adapter/surface/diagnostics.rs': 'c3043b323cd6014e91a13c7d9335b41007a872d1f4219d4040110fb73a42f894',
     'crates/pos-owner-bridge-windows/src/adapter/surface/exit_boundary.rs': '9eecf9c656fc640a0f3979d6681537ef7c0272c833070d9c1c3852139a0d01d4',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bd6ce6cae654ee04b191e8486c0b173a6c7eb41b1e2dfc29d91f3e4f14d99cca',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '11d4d03049b7b8a9533eec881e19626939e9f11f034f8288cb50ba9ffc63bb48',

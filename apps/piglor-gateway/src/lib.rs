@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-//! `piglor-gateway` — Wave 6 local-first HTTP/WebSocket gateway (ADR-014 / #69).
 //!
 //! JSON HTTP envelope; CBOR payloads into [`pos_core::store::EventStore`]. The production serve
 //! composition ([`local_principal::local_gateway`]) requires host-bound Principal authorization
@@ -136,8 +135,7 @@ fn gateway_binding_error(
     }
 }
 
-/// Bind `plugin` to the installed EPF1 its test's bound Local mode selects
-/// (ADR-134 §7, field 9).
+/// Bind `plugin` to the installed EPF1 selected by its test's bound Local mode.
 #[cfg(test)]
 fn gateway_output_binding<P: Plugin>(
     plugin: &P,
@@ -166,7 +164,7 @@ fn gateway_output_binding_with_profile<P: Plugin>(
     .map_err(|error| gateway_binding_error(plugin.name(), error))
 }
 
-/// Pre-registered Prediction Ledger entry view (Redmine #58 / OKR KR4.6).
+/// Pre-registered Prediction Ledger entry view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LedgerEntryView {
     pub id: String,
@@ -260,9 +258,6 @@ mod coverage_tests {
         }
     }
 
-    /// ADR-024 Revision 1 audit: `WorldPlugin` and the Gateway action Plugin
-    /// both declare `world.action.v1`, so a composition that installs both
-    /// fails closed on the second claimant and keeps the first.
     #[test]
     fn world_plugin_and_gateway_action_plugin_cannot_share_world_actions() {
         let mut registry = PluginRegistry::new();
@@ -1237,11 +1232,7 @@ pub struct Gateway {
     /// Whether protected operations need [`Self::authorization`] (always set
     /// with it), so a composition without its authorizer fails closed.
     authorization_required: bool,
-    /// The admission hook of the Local erasure driver, set once its task
-    /// runs (ADR-136 §6; owner decision D7 of 2026-11-18 on #1413).
     local_erasure_wake: Arc<std::sync::OnceLock<local_erasure_composition::LocalErasureTriggerV1>>,
-    /// The Decision Preview installed-profile port, quota and in-flight
-    /// slots (ADR-140).
     decision_previews: decision_preview::DecisionPreviewsV1,
 }
 
@@ -1403,11 +1394,6 @@ fn gateway_action_registry_with_authority(
     Arc::new(gateway_action_registry_builder_for_test(bodies, authority))
 }
 
-// The production registry selects the reviewed Gateway entry with installed
-// evidence for the profile the bound execution mode selects (ADR-134 §7,
-// field 9: Local `live-local-v1`, Air-Gapped `live-air-gapped-v1`, ADR-135).
-// No installed Gateway EPF1 exists, so it fails closed; #461 owns positive
-// activation.
 fn gateway_action_registry_builder(
     bodies: impl IntoIterator<Item = EntityId>,
     authority: Option<ConsentAuthority>,
@@ -1418,9 +1404,6 @@ fn gateway_action_registry_builder(
     })
 }
 
-// Behavior fixtures have no installed profile, session pin, or production
-// registration authority. They exist only in unit tests, so they never enter
-// the release builder.
 /// Build a nonproduction Gateway registry without an installed profile or pin.
 ///
 /// It selects the same reviewed catalogue entry, factory and registration
@@ -1442,8 +1425,8 @@ fn fixture_action_registry_builder(
 ///
 /// The action registry is the fixture registration of the reviewed Gateway
 /// entry, and `authorization` is whatever the test pins: this composition is
-/// never a source of production authority (ADR-108). Production composes its
-/// authorizer only through [`Gateway::require_authorization`] (#1361).
+/// never a source of production authority. Production composes its authorizer
+/// only through [`Gateway::require_authorization`].
 ///
 /// # Errors
 /// Returns an error when the store, fixture registry, or Gateway cannot be built.
@@ -1626,7 +1609,7 @@ pub(crate) struct GenerationBoundEventPage {
     pub(crate) inventory_generation: Option<ErasureReferenceV1>,
 }
 
-/// JSON notice pushed on the event bus / WebSocket.
+/// Event metadata published to Gateway subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EventNotice {
     pub timeline_id: String,
@@ -1636,7 +1619,7 @@ pub struct EventNotice {
     pub seq: u64,
 }
 
-/// Authoritative result of one admitted human action (ADR-021 / #319).
+/// Result of one admitted human action.
 ///
 /// It carries the store's committed receipt and the committed Event that
 /// receipt names; the tentative `ActionApprover` result never leaves host
@@ -1680,10 +1663,7 @@ impl AdmittedAction {
     }
 }
 
-/// One authenticated human action request (ADR-021 / #319).
-///
-/// Exact Wave 9 route fields remain owned by #301/#306; this is the Gateway
-/// library seam every human action uses.
+/// Input to one authenticated human action admission.
 #[derive(Clone, Debug)]
 pub struct HumanActionRequest<'a> {
     /// Target Timeline identifier.
@@ -1783,16 +1763,16 @@ pub enum GatewayError {
     #[error("OwnTracks owner-key file is unavailable")]
     OwnTracksOwnerKeyUnavailable,
     /// Rejections that carry no registry origin: the Gateway's own route and
-    /// payload checks, and the not-admitted and contract families (ADR-057).
+    /// payload checks, and the not-admitted and contract families.
     #[error(transparent)]
     ActionRejected(#[from] ActionRejected),
     /// The action registry, the owning approver or the approved-output check
-    /// refused a proposed action (ADR-141 §2).
+    /// refused a proposed action.
     #[error("{reason}")]
     ActionRejectedBy {
         /// Who refused the action.
         origin: ActionRejectionOriginV1,
-        /// The closed ADR-057 rejection.
+        /// The action rejection.
         reason: ActionRejected,
     },
     /// Human action submission requires an authenticated action principal.
@@ -2407,11 +2387,10 @@ impl Gateway {
 
     /// Construct an unprotected Gateway for an in-process test harness.
     ///
-    /// Every operation is served without a Principal decision. It exists for
-    /// the gateway-client-conformance `open` composition and the
-    /// non-interference harnesses only; no binary path composes it (a
-    /// structure test checks this), and production composes
-    /// [`local_principal::local_gateway`].
+    /// Every operation is served without a Principal decision. The
+    /// gateway-client-conformance adapter and non-interference harnesses use
+    /// it for their open composition. The Gateway's production binaries
+    /// compose [`local_principal::local_gateway`] instead.
     ///
     /// # Errors
     /// Returns a store error if the recovered host cannot be bound.
@@ -2429,7 +2408,7 @@ impl Gateway {
     ///
     /// Every protected operation requires `authorization`; without it (an
     /// unprovisioned host) each answers `401`. Actions also need an
-    /// installed World action catalogue (#461).
+    /// installed World action catalogue.
     ///
     /// # Errors
     /// Returns a store error if the recovered host cannot be bound.
@@ -2472,12 +2451,11 @@ impl Gateway {
     ///
     /// The host remains the exclusive owner of the [`pos_core::store::EventStore`]; the action
     /// registry receives only the same read-only containment gate used by the
-    /// host command stream. Provider authentication and ADR-059 authorization
-    /// therefore cannot enable a proposed action outside ADR-060 containment.
+    /// host command stream. Provider authentication and Gateway authorization
+    /// therefore cannot enable a proposed action outside host containment.
     ///
-    /// The bound execution mode `mode` selects the registration profile
-    /// (ADR-134 §7) and enters the execution-profile security revision of
-    /// every admission (§6).
+    /// The bound execution mode `mode` selects the registration profile and
+    /// enters every admission's execution-profile security revision.
     ///
     /// # Errors
     /// Returns [`CoreError::ModeBindingStale`] when the host's store is not
@@ -2555,8 +2533,8 @@ impl Gateway {
     }
 
     /// Construct the local Fork-admission Gateway: its executor owns the one
-    /// recovered erasure host of the store together with the private
-    /// ADR-109 revision 9 Fork-admission slot.
+    /// recovered erasure host of the store together with its private
+    /// Fork-admission slot.
     ///
     /// The returned submitter is the only handle that can submit the
     /// Fork-admission commands; the Gateway and its HTTP routes never hold
@@ -2860,7 +2838,7 @@ impl Gateway {
     ///
     /// The host reads the authoritative logical head while holding the same
     /// per-Timeline lock used by grant and revocation writes. The token is
-    /// checked against that head and the grant's ADR-026 geographic floor
+    /// checked against that head and the grant's geographic resolution floor
     /// before the dedicated geographic store capability is invoked.
     ///
     /// # Errors
@@ -2925,7 +2903,7 @@ impl Gateway {
         Ok(result)
     }
 
-    /// Subscribe to live append notices (WebSocket / tests).
+    /// Subscribe to event notices published by this Gateway.
     ///
     /// Slow subscribers can see [`broadcast::error::RecvError::Lagged`]; resync via
     /// the bounded HTTP poll — the store is authoritative.
@@ -3010,7 +2988,7 @@ impl Gateway {
 
     /// Create a root Timeline, owned by `owner` when one is given.
     ///
-    /// The owner is recorded at creation (ADR-136 §1). It is only ever the
+    /// The owner is recorded at creation. It is only ever the
     /// actor a decision admitted ([`operation::AdmittedActorV1`]): a
     /// protected composition passes it, and an unprotected one creates an
     /// unowned root. Forks, imported child
@@ -3045,7 +3023,7 @@ impl Gateway {
         self.store.host_timelines()
     }
 
-    /// `timeline`, unless it is a host Timeline (#309, ADR-136 §4a): only
+    /// `timeline`, unless it is a host Timeline: only
     /// the host's own seams read or append one, so a client append, read or
     /// action naming it is `404 not-found-or-unavailable`, exactly as for a
     /// Timeline the store does not hold.
@@ -3122,7 +3100,7 @@ impl Gateway {
     }
 
     /// Append one Gateway-owned consent revocation at its durable fence,
-    /// recording `key` as the revocation Event's correlation identity (#309).
+    /// recording `key` as the revocation Event's correlation identity.
     ///
     /// # Errors
     /// Returns a closed Timeline, fence, or bounded append error.
@@ -3522,7 +3500,7 @@ impl Gateway {
     }
 
     /// Submit one human action through Principal authorization and atomic
-    /// host admission (ADR-021 / #319).
+    /// host admission.
     ///
     /// The authenticated Principal is authorized before the owning Plugin's
     /// `ActionApprover` runs. Inside one store command the Gateway rechecks
@@ -3821,20 +3799,20 @@ impl Gateway {
         }
     }
 
-    /// Append one `society.signal` (fan-out convenience for #71).
+    /// Append one `society.signal` event.
     ///
     /// # Errors
-    /// Returns store / id errors.
+    /// Returns a Gateway error if the client Timeline is unavailable, the
+    /// payload or response exceeds its bound, the event limit is reached, or
+    /// the store operation fails.
     pub async fn append_signal(
         &self,
-        timeline_id: &str,
-        entity_id: &str,
+        timeline_id: TimelineId,
+        entity_id: EntityId,
         signal: &SocietySignal,
     ) -> Result<Event, GatewayError> {
-        let timeline =
-            parse_timeline_id(timeline_id).and_then(|timeline| self.client_timeline(timeline))?;
-        let entity = parse_entity_id(entity_id)?;
-        let draft = draft_signal(entity, signal);
+        let timeline = self.client_timeline(timeline_id)?;
+        let draft = draft_signal(entity_id, signal);
         debug_assert_eq!(draft.event_type.as_str(), EVENT_TYPE_SIGNAL);
         self.append_draft(timeline, draft).await
     }
@@ -4509,9 +4487,6 @@ mod tests {
         drop(gateway);
     }
 
-    /// ADR-134 §7: registration follows the bound mode's selection (Local
-    /// `live-local-v1`, Air-Gapped `live-air-gapped-v1`, ADR-135) and fails
-    /// closed in both modes until #461 installs an EPF1.
     #[tokio::test]
     async fn action_capable_host_gateway_fails_closed_without_installed_epf1() {
         for mode in [
@@ -4685,9 +4660,6 @@ mod tests {
         ));
     }
 
-    /// ADR-134 rev 5 M4 and D10: the handle must name the binding the host's
-    /// store records, and Air-Gapped refuses an authorizer that does not read
-    /// its authority from that one bound store.
     #[test]
     fn host_gateway_constructor_refuses_another_store_or_a_storeless_authorizer() {
         use crate::mode_profile::{test_binding, test_bound_host, GatewayModeProfileIdV1};
@@ -4865,8 +4837,8 @@ mod tests {
         Gateway::new(open_store(StoreConfig::Memory).test_ok())
     }
 
-    /// No client append, through any seam, reaches a host Timeline
-    /// (ADR-136 §4a): an action naming one is refused before the store.
+    /// No client append, through any seam, reaches a host Timeline; an action
+    /// naming one is refused before the store.
     #[tokio::test]
     async fn an_action_append_never_reaches_a_host_timeline() {
         let gateway = memory_gw();
@@ -7938,7 +7910,7 @@ mod tests {
             object: None,
         };
         let event = gw
-            .append_signal(&tl.id().to_string(), &EntityId::new().to_string(), &signal)
+            .append_signal(tl.id(), EntityId::new(), &signal)
             .await
             .test_ok();
         let notice = rx.try_recv().test_ok();
@@ -7970,34 +7942,6 @@ mod tests {
                 "not-a-ulid",
                 EVENT_TYPE_ACTION,
                 &serde_json::json!({}),
-            )
-            .await
-            .test_err();
-        assert!(matches!(err, GatewayError::InvalidId(_)));
-        let err = gw
-            .append_signal(
-                &tl.id().to_string(),
-                "not-a-ulid",
-                &SocietySignal {
-                    dimension: SocietyDimension::Trust,
-                    value: 0.1,
-                    subject: None,
-                    object: None,
-                },
-            )
-            .await
-            .test_err();
-        assert!(matches!(err, GatewayError::InvalidId(_)));
-        let err = gw
-            .append_signal(
-                "not-a-ulid",
-                &EntityId::new().to_string(),
-                &SocietySignal {
-                    dimension: SocietyDimension::Trust,
-                    value: 0.1,
-                    subject: None,
-                    object: None,
-                },
             )
             .await
             .test_err();

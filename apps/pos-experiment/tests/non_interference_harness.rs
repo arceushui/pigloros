@@ -2,17 +2,6 @@
 // The Local runner tests spawn `/bin/sh` and the probe binary as POSIX processes.
 #![cfg(unix)]
 
-//! Public-interface tests for the ADR-059 non-interference mode harness
-//! (ADR-062 Revision 8 slice N0, #1227).
-//!
-//! The Local runner spawns the `pos-ni-local-probe` binary (or `/bin/sh` for
-//! malformed frames and for processes the runner kills) as a fresh process;
-//! the Replay and Fork runners drive a probe subject through the Experiment
-//! host. Every executed case is signed with the host executor key, published
-//! at its content address and checked by the independent #181 verifier in
-//! `pos-reference`. The probe captures prove the harness, not any ADR-059 row:
-//! they are not inventory evidence.
-
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -115,7 +104,7 @@ fn probe_fixture(
 /// process whose output passes the budget or that outlives the timeout, and
 /// an instrumented probe can already be writing its coverage profile at
 /// exit: a kill then leaves a truncated `.profraw` that fails the whole
-/// coverage merge (#1302). Cases that the runner kills run `/bin/sh`
+/// coverage merge. Cases that the runner kills run `/bin/sh`
 /// (`shell_runner`), which writes no profile.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn probe_runner(work: &Path) -> TestResult<NonInterferenceLocalProcessRunnerV1> {
@@ -174,10 +163,6 @@ fn cause_of(
     assert!(outcome.execution().is_none(), "{outcome:?}");
     outcome.non_executed_cause()
 }
-
-// ---------------------------------------------------------------------------
-// Probe subjects
-// ---------------------------------------------------------------------------
 
 /// What a test runner returns for every run.
 #[derive(Clone)]
@@ -371,7 +356,7 @@ fn domain_hash(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// The #181 case provenance over the control and canary run provenances.
+/// The case provenance over the control and canary run provenances.
 fn case_provenance(fixture_digest: &[u8; 32], control: &[u8; 32], canary: &[u8; 32]) -> [u8; 32] {
     domain_hash(
         b"PiglorOS.NonInterference.Provenance.v1",
@@ -491,10 +476,6 @@ impl NonInterferenceSessionSubjectV1 for SessionProbe {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance: each runner signs, publishes and passes the verifier
-// ---------------------------------------------------------------------------
 
 #[test]
 fn each_runner_signs_a_published_nia1_the_independent_verifier_accepts() -> TestResult {
@@ -660,10 +641,6 @@ fn warm_and_cold_preparation_are_both_exercised_in_every_runner() -> TestResult 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Acceptance: Air-Gapped and every non-executed cause make no claim
-// ---------------------------------------------------------------------------
-
 #[test]
 fn every_air_gapped_case_is_unavailable_and_never_a_pass_or_fail() -> TestResult {
     let work = tempfile::tempdir()?;
@@ -788,7 +765,7 @@ fn each_non_executed_cause_arises_at_its_harness_boundary() -> TestResult {
         cause_of(&mut untrusted, &local(b"probe-input")?),
         Some(NonInterferenceNonExecutedCauseV1::SignatureFailure)
     );
-    // The #181 normalizer's closed errors: an incomplete or out-of-bounds capture.
+    // The normalizer's closed errors: an incomplete or out-of-bounds capture.
     for (edit, cause) in [
         (
             Behaviour::Edited(|capture| capture.surface_names.clear()),
@@ -1127,10 +1104,6 @@ impl std::io::Write for ClosedWriter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Publication and inventory
-// ---------------------------------------------------------------------------
-
 #[test]
 fn publication_is_immutable_and_changes_no_inventory() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -1243,10 +1216,6 @@ fn keys_and_harness_debug_forms_show_only_public_material() {
         key().public_key()
     );
 }
-
-// ---------------------------------------------------------------------------
-// NIR1: only 192 trusted NIA1 build a report
-// ---------------------------------------------------------------------------
 
 /// One test-signed NIA1 per coordinate (test-only data, not a claim).
 fn synthetic_artifacts(secret: &[u8; 32]) -> TestResult<Vec<Vec<u8>>> {
@@ -1394,10 +1363,6 @@ fn hex(bytes: &[u8]) -> String {
         text
     })
 }
-
-// ---------------------------------------------------------------------------
-// Exact provenance, budgets and delegation
-// ---------------------------------------------------------------------------
 
 /// The Local request the runner writes for `unauthorized` in a cold case.
 fn local_request_bytes(permitted: &[u8], unauthorized: &[u8]) -> TestResult<Vec<u8>> {
@@ -1644,10 +1609,6 @@ fn a_report_names_the_first_unequal_mode_divergence() -> TestResult {
     );
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Hang guard and concurrent pipes
-// ---------------------------------------------------------------------------
 
 #[test]
 fn a_local_process_that_outlives_the_timeout_is_killed_and_unavailable() -> TestResult {
