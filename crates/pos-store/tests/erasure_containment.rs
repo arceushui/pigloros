@@ -258,6 +258,8 @@ fn subject_scope_fixture<S: EventStore>(
 ) -> Result<SubjectScopeFixture, Box<dyn std::error::Error>> {
     let owner = EntityId::new();
     let other = EntityId::new();
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
     let open = store.create_timeline_with_meta(TimelineMeta::root_owned("open", owner))?;
     let frozen = store.create_timeline_with_meta(TimelineMeta::root_owned("frozen", owner))?;
     let foreign = store.create_timeline_with_meta(TimelineMeta::root_owned("foreign", other))?;
@@ -266,9 +268,7 @@ fn subject_scope_fixture<S: EventStore>(
         ..TimelineMeta::forked_from(frozen.id(), Seq::ZERO, "child")
     };
     let child = store.create_timeline_with_meta(child_meta)?;
-    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     gate.freeze_timeline_for_test(frozen.id());
-    store.bind_erasure_gate(Arc::clone(&gate))?;
     Ok(SubjectScopeFixture {
         gate,
         owner,
@@ -337,12 +337,12 @@ fn assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let owner = EntityId::new();
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
     let root = store.create_timeline_with_meta(TimelineMeta::root_owned("root", owner))?;
     let child = store.fork(root.id(), Seq::ZERO, "child")?;
-    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     gate.freeze_timeline_for_test(root.id());
     gate.freeze_timeline_for_test(child.id());
-    store.bind_erasure_gate(Arc::clone(&gate))?;
     let rows = subject_scope_list(&store, &gate, owner, &[], 10)?;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.frozen));
@@ -353,10 +353,10 @@ fn assert_subject_scope_fails_on_an_unavailable_fence<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let owner = EntityId::new();
-    let root = store.create_timeline_with_meta(TimelineMeta::root_owned("root", owner))?;
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
-    gate.block_timeline(root.id());
     store.bind_erasure_gate(Arc::clone(&gate))?;
+    let root = store.create_timeline_with_meta(TimelineMeta::root_owned("root", owner))?;
+    gate.block_timeline(root.id());
     let error = subject_scope_list(&store, &gate, owner, &[], 10).err();
     assert_eq!(
         error.map(|error| error.to_string()),
