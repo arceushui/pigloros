@@ -18,7 +18,7 @@ use pos_crypto::subject_data::subject_data_public_header;
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
-    SubjectPrfOutputV1, SubjectRootKeyV1,
+    SubjectPrfOutputV1, SubjectRootKeyV1, SubjectSubkeyV1,
 };
 use pos_crypto::subject_nonce_ledger::{
     SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
@@ -82,13 +82,26 @@ fn private_directory() -> TestResult<tempfile::TempDir> {
         .tempdir()?)
 }
 
-fn open_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
+fn open_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     let path = directory.path().join(MAIN);
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
-    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(
-        GatewayModeProfileRefV1::try_new("owner-subject-append-test", [7; 32])?,
-    ))?;
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+fn bind_mode(store: &mut SqliteStore) -> TestResult {
+    let profile = GatewayModeProfileRefV1::try_new("owner-subject-append-test", [7; 32])?;
+    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    Ok(())
+}
+
+fn bind_gate(store: &mut SqliteStore) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    Ok(())
+}
+
+fn open_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
+    let mut store = open_store(directory)?;
+    bind_mode(&mut store)?;
+    bind_gate(&mut store)?;
     Ok(store)
 }
 
@@ -187,13 +200,26 @@ fn seeded_registry(
     Ok(registry)
 }
 
+fn save_registry(
+    store: &mut SqliteStore,
+    owner: &(SigningKeyMaterial, KeyIdentityV1),
+    gateway: &(SigningKeyMaterial, KeyIdentityV1),
+) -> TestResult {
+    store.save_key_registry(&seeded_registry(owner, gateway)?)?;
+    Ok(())
+}
+
+fn seed_timeline(store: &mut SqliteStore) -> TestResult<TimelineId> {
+    Ok(store.create_timeline("subject-data")?.id())
+}
+
 fn seed() -> TestResult<Seed> {
     let directory = private_directory()?;
     let mut store = open_bound_store(&directory)?;
     let owner = signing("piglor-owner", 1);
     let gateway = signing("timeline-owner", 1);
-    store.save_key_registry(&seeded_registry(&owner, &gateway)?)?;
-    let timeline = store.create_timeline("subject-data")?.id();
+    save_registry(&mut store, &owner, &gateway)?;
+    let timeline = seed_timeline(&mut store)?;
     Ok(Seed {
         keys: unlocked_keyring(&owner)?,
         nonces: nonce_ledger()?,
@@ -205,15 +231,20 @@ fn seed() -> TestResult<Seed> {
     })
 }
 
-/// An SDP1 payload of the subject for a field other than the registered one.
-fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
-    let subkey = subject_wrap()?
+fn data_subkey() -> TestResult<SubjectSubkeyV1> {
+    subject_wrap()?
         .derive_subkey(
             &SubjectRootKeyV1::from_bytes(pattern(0x10)),
             SubjectKeyUseV1::Data,
         )
-        .map_err(|error| format!("{error:?}"))?;
-    let input = TimelineEventEnvelopeInputV1 {
+        .map_err(|error| format!("{error:?}").into())
+}
+
+fn other_field_input(
+    timeline: TimelineId,
+    identity: KeyIdentityV1,
+) -> TimelineEventEnvelopeInputV1 {
+    TimelineEventEnvelopeInputV1 {
         identity,
         origin_timeline_id: timeline,
         event_id: EventId::new(),
@@ -224,14 +255,35 @@ fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestRes
         wall_time: WallTime::from_micros(1),
         causation_id: None,
         correlation_id: None,
-    };
+    }
+}
+
+fn other_field_ciphertext(input: &TimelineEventEnvelopeInputV1) -> TestResult<SubjectCiphertextV1> {
+    let subkey = data_subkey()?;
     let header =
         subject_data_public_header(SUBJECT, "other.field").map_err(|error| format!("{error:?}"))?;
-    let ciphertext =
-        SubjectCiphertextV1::encrypt(&subkey, 9, &input, &header, "other.field", b"value")
-            .map_err(|error| format!("{error:?}"))?;
-    let data = SubjectDataV1::new(ciphertext).map_err(|error| format!("{error:?}"))?;
+    SubjectCiphertextV1::encrypt(&subkey, 9, input, &header, "other.field", b"value")
+        .map_err(|error| format!("{error:?}").into())
+}
+
+/// An SDP1 payload of the subject for a field other than the registered one.
+fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
+    let input = other_field_input(timeline, identity);
+    let data = SubjectDataV1::new(other_field_ciphertext(&input)?)
+        .map_err(|error| format!("{error:?}"))?;
     Ok(data.as_bytes().to_vec())
+}
+
+/// Install the owner-store namespace and name the installed file.
+fn install_namespace(directory: &tempfile::TempDir) -> TestResult<SubjectStoreFileIdV1> {
+    let path = directory.path().join(MAIN);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    install_owner_store_namespace_v1(directory.path(), MAIN)?;
+    let metadata = std::fs::metadata(&path)?;
+    Ok(SubjectStoreFileIdV1::Linux {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
 }
 
 impl Seed {
@@ -279,17 +331,11 @@ impl Seed {
             nonces,
         } = self;
         drop(store);
-        let path = directory.path().join(MAIN);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        install_owner_store_namespace_v1(directory.path(), MAIN)?;
-        let metadata = std::fs::metadata(&path)?;
+        let key = install_namespace(&directory)?;
         let state = private_directory()?;
         Ok(World {
             mac_key: SubjectAppendMacKeyV1::load_or_create(state.path())?,
-            key: SubjectStoreFileIdV1::Linux {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            },
+            key,
             state,
             directory,
             context: Arc::new(OwnerStoreContextV1::default()),
