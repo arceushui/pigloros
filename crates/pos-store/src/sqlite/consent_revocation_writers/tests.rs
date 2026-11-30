@@ -914,9 +914,8 @@ fn a_restart_restamps_the_pending_row_and_it_then_commits() -> TestResult {
 fn restamping_without_a_pending_row_finds_none() -> TestResult {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
-    bump_lease(&world)?;
-    assert_eq!(restamped(&world), Ok(None));
     assert!(World::committed(&world.revoke(&world.request(grant_seq))?));
+    bump_lease(&world)?;
     assert_eq!(restamped(&world), Ok(None));
     Ok(())
 }

@@ -9,6 +9,9 @@
 //! records, State or the backing store.
 
 mod attestation;
+mod context_guard;
+#[cfg(target_os = "linux")]
+mod current_view_head;
 mod erasure_budget;
 mod extractor;
 #[cfg(target_os = "linux")]
@@ -42,6 +45,7 @@ mod sealer;
 mod store_domain;
 mod vault;
 
+pub use context_guard::ContextCallV1;
 pub use extractor::{
     prepare_community_artifact_batch_v1, prepare_community_pass_control_batch_v1,
     CommunityArtifactBatchFormV1, CommunityArtifactBatchInputV1, CommunityArtifactBatchV1,
@@ -71,6 +75,7 @@ pub use native_graph::{
 pub use observation::{
     prepare_community_observation_v1, CommunityObservationBindingsV1,
     CommunityObservationConsumerV1, CommunityObservationEventV1,
+    CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
     CommunityObservationMaterializationV1, CommunityObservationPassV1, CommunityObservationQuoteV1,
     CommunityObservationRecordsV1, CommunityObservationSourcesV1,

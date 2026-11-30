@@ -160,6 +160,8 @@ pub mod consent_revocation_writers;
 mod counterfactual_store;
 mod erasure_admissions;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod erasure_fence_reconcile;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod erasure_fence_rows;
 mod erasure_fence_writers;
 mod fork_attribution_authority_import;
@@ -195,6 +197,8 @@ mod local_erasure;
 mod local_replica_residual;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub(crate) mod owner_store_binding;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod owner_subject_field_read;
 mod pipeline_admission;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux
 // builds expose no Plugin admission surface.
@@ -205,6 +209,8 @@ mod plugin_trust_registry_rows;
 #[cfg(target_os = "linux")]
 mod plugin_trust_registry_schema;
 mod registry_durability;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_key_deletion;
 
@@ -2381,6 +2387,8 @@ impl SqliteStore {
                     self.prepare_subject_key_deletion_schema()?;
                     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                     self.prepare_consent_revocation_journal_schema()?;
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    self.prepare_subject_append_receipts_schema()?;
                     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                     self.prepare_gateway_consent_lease_schema()?;
                     self.prepare_authority_schema()

@@ -1,10 +1,4 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! Staged Reducer admission and fresh per-candidate builds (ADR-113 §1;
-//! acceptance cases 1, 14 and 25).
-//!
-//! The provider under test is standalone: it is not yet bound to the live
-//! `PluginRegistry`, so case 14 compares two independent folds of the same
-//! Event range rather than a candidate opened from the live registry.
 
 use pos_core::community_lifecycle::MAX_STAGED_CALLBACK_BOUND_V1;
 use pos_core::staged_install::ProjectionSourceV1;
@@ -61,7 +55,6 @@ fn event(entity: EntityId, event_type: &str, seq: u64) -> Event {
     }
 }
 
-/// Counts every projected Event and rejects one Event type (ADR-090).
 struct CountingReducer;
 
 impl Reducer for CountingReducer {
@@ -382,10 +375,6 @@ fn one_plugin_identity_is_admitted_once() {
     assert_eq!(candidate.consumers(), vec![distinct, consumer]);
 }
 
-/// Acceptance case 1: a reducer registered outside the catalogue is not
-/// admitted, and the plan fails before any callback. The admitted consumer
-/// comes first in the plan, so an unchanged build counter proves the whole
-/// plan is resolved before any factory is built for the candidate.
 #[test]
 fn effectful_reducer_registered_outside_the_catalogue_is_not_admitted() {
     let counter = Arc::new(AtomicU64::new(0));
@@ -416,13 +405,6 @@ fn effectful_reducer_registered_outside_the_catalogue_is_not_admitted() {
     assert_eq!(registry.len(), 1);
 }
 
-/// Acceptance case 25: `EntityStateProjection` is never admitted.
-///
-/// `HostProjectionProviderV1` is standalone in this change: it is not yet
-/// linked to the live `PluginRegistry`, so registering the bare projection
-/// there cannot admit it. The evidence is the provider's own reviewed
-/// admission list, which refuses the factory carrying the projection, and
-/// the resulting `NotAdmitted` when a plan names its Plugin.
 #[test]
 fn entity_state_projection_is_not_admitted() {
     let bare = EntityStatePlugin {
@@ -496,11 +478,6 @@ fn live_fold_state(timeline: TimelineId, subject: EntityId, events: &[Event]) ->
     test_ok(projections.state_for_reducer(timeline, plugin.name(), &subject))
 }
 
-/// Acceptance case 14: a candidate folded through the host fold equals
-/// `PluginRegistry::fold_events` on the same range, across every filtering
-/// branch: a host consent-closed marker, a non-revocation consent Event, a
-/// geographic Event, an Event the reducer's `projects_event` rejects, and a
-/// `consent.revoked.v1` for a subject that already holds State.
 #[test]
 fn candidate_fold_matches_the_live_plugin_registry_fold() {
     let timeline = TimelineId::new();

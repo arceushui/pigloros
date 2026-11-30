@@ -10,6 +10,8 @@
 //! - [`RelationshipIndex`]: an adjacency index for directed [`Relationship`] values.
 //! - [`ProtectedProjectionProviderV1`] and [`DetachedProjectionCandidateV1`]:
 //!   private protected projection candidates folded by the live fold step.
+//! - [`ProjectionFoldV1`] and [`fold_projection_page_v1`]: the on-demand
+//!   Projection fold of a committed Timeline prefix.
 //!
 //! No I/O, no async.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
@@ -29,6 +31,7 @@ use pos_core::{
 };
 
 mod candidate;
+mod projection_page;
 mod staged;
 
 /// One staged consumer's private State map and the identity it must match.
@@ -47,6 +50,12 @@ pub use candidate::{
     DetachedProjectionCandidateV1, InitialStateV1, ProjectionCandidateErrorV1,
     ProtectedProjectionProviderV1, RecordedConsumerV1, StagedAccountingV1, StagedLimitErrorV1,
     MAX_STAGED_CONSUMERS_V1, MAX_STAGED_ENTITIES_PER_CONSUMER_V1, MAX_STAGED_OUTPUT_BYTES_V1,
+};
+pub use projection_page::{
+    fold_projection_page_v1, projection_provenance_digest_v1, ProjectedEventV1, ProjectionEntryV1,
+    ProjectionFoldErrorV1, ProjectionFoldV1, ProjectionPageLimitV1, ProjectionPageV1,
+    MAX_PROJECTION_PAGE_ENTRIES_V1, PROJECTION_PROVENANCE_DIGEST_DOMAIN_V1,
+    PROJECTION_STATE_DIGEST_DOMAIN_V1,
 };
 pub use staged::{InstallErrorV1, RevokedSubjectsV1, StagedProjectionV1};
 
@@ -77,10 +86,6 @@ impl Reducer for EntityStateProjection {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// ProjectionRegistry
-// ---------------------------------------------------------------------------
 
 /// Rejection before an installed reducer slot is mutated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -864,10 +869,9 @@ impl ProjectionRegistry {
 
     /// Forget revoked subjects after a failed protected Replay or Compare.
     ///
-    /// This is the failure-path exception authorized by ADR-093 Revision 4
-    /// (ADR-113 §6): the host collects only subject IDs from the verified
-    /// Event range inside the guard and applies them here after release. It
-    /// removes cached State only; it is not a Projection publication.
+    /// The host collects subject IDs from the verified Event range while the
+    /// guard is held, then applies them here after release. This removes
+    /// cached State only; it does not publish a Projection.
     pub fn forget_revoked_subjects(&mut self, subjects: &RevokedSubjectsV1) {
         for subject in subjects.subjects() {
             self.forget_subject(subject);
@@ -875,7 +879,7 @@ impl ProjectionRegistry {
     }
 
     /// Check a staged protected projection against this registry and
-    /// prepare its install, before ADR-112's final trusted sample.
+    /// prepare its install before the host's final trusted-time sample.
     ///
     /// The registry must have a host-bound erasure gate, the staged source
     /// must be bound at that gate's current inventory generation, and every
@@ -1138,7 +1142,7 @@ impl AuthorizedObservationV1 {
             .map(|()| &self.snapshot)
     }
 
-    /// Release one snapshot artifact only when ADR-060 still permits authoritative use.
+    /// Release a snapshot artifact only when the evaluation permits authoritative use.
     ///
     /// # Errors
     /// Returns [`AuthorityErrorV1::SourceUnavailable`] when the artifact is
@@ -1481,10 +1485,6 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Helpers
-    // ------------------------------------------------------------------
-
     fn make_event(entity: EntityId) -> Event {
         make_event_typed(entity, "test.tick")
     }
@@ -1745,10 +1745,6 @@ mod tests {
             authority: test_ok(state.resolve(grant_id)),
         }
     }
-
-    // ------------------------------------------------------------------
-    // ProjectionRegistry tests
-    // ------------------------------------------------------------------
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2256,10 +2252,6 @@ mod tests {
         assert_eq!(neighbours[0], source);
     }
 
-    // ------------------------------------------------------------------
-    // EntityStateProjection tests
-    // ------------------------------------------------------------------
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn entity_state_projection_counts_events() {
@@ -2324,10 +2316,6 @@ mod tests {
         assert_eq!(last, "second.type");
     }
 
-    // ------------------------------------------------------------------
-    // RelationshipIndex tests
-    // ------------------------------------------------------------------
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn relationship_index_records_and_queries() {
@@ -2388,10 +2376,6 @@ mod tests {
         assert_eq!(neighbours.len(), 1);
         assert_eq!(neighbours[0], b);
     }
-
-    // ------------------------------------------------------------------
-    // proptest: fold determinism
-    // ------------------------------------------------------------------
 
     proptest! {
         #[test]

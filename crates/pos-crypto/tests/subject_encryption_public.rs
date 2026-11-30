@@ -1,12 +1,3 @@
-//! ADR-091 and ADR-097 revision 3 (sections 1, 2 and 6) subject key wrap and
-//! subject ciphertext vectors at the public `pos-crypto` seam.
-//!
-//! Every expected byte string is copied from the accepted ADR text. The
-//! values were also recalculated outside this crate (Python `cryptography`
-//! AES-GCM, standard-library HMAC-SHA-256 HKDF, and a reference BLAKE3) before
-//! they were pinned here. The test-side CBOR builders below construct
-//! tampered records independently of the crate's encoder.
-
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
 use pos_core::{
     CorrelationId, EntityId, EventId, KeyIdentityV1, KeyRoleV1, Kind, Seq,
@@ -107,10 +98,6 @@ const FIELD_AAD: &str = concat!(
 const CONSENT_PLAINTEXT: &[u8] = b"\x64demo";
 /// The subject field value: the CBOR byte string `h'0102'`.
 const FIELD_PLAINTEXT: &[u8] = b"\x42\x01\x02";
-
-// ---------------------------------------------------------------------------
-// Test-side helpers: hex, byte ranges, an independent CBOR builder, fixtures.
-// ---------------------------------------------------------------------------
 
 fn hex(text: &str) -> Vec<u8> {
     let nibble = |digit: u8| {
@@ -250,7 +237,6 @@ fn transplanted(
     SubjectKeyWrapV1::from_bytes(&bytes)
 }
 
-/// The 13 golden SKW1 items, built from the ADR inputs alone.
 fn wrap_items() -> Vec<Vec<u8>> {
     vec![
         bstr(b"SKW1"),
@@ -345,7 +331,6 @@ fn released(
         .map(|plaintext| plaintext.len())
 }
 
-/// The 16 golden consent SDC1 items, built from the ADR inputs alone.
 fn consent_items() -> Vec<Vec<u8>> {
     vec![
         bstr(b"SDC1"),
@@ -389,10 +374,6 @@ fn reference_seal(key: &str, nonce: &[u8], aad: &str, plaintext: &[u8]) -> Optio
         cipher.encrypt_inout_detached((&nonce).into(), &hex(aad), buffer.as_mut_slice().into());
     tag.ok().map(|tag| [buffer, tag.to_vec()].concat())
 }
-
-// ---------------------------------------------------------------------------
-// SubjectKeyWrapV1 (ADR-091, ADR-097 section 1)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn golden_wrap_reproduces_every_published_byte() -> TestResult {
@@ -881,10 +862,6 @@ fn two_subjects_under_one_human_decrypt_only_their_own_fields() -> TestResult {
     );
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// SubjectCiphertextV1 (ADR-097 sections 2 and 6)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn consent_vector_reproduces_every_published_byte() -> TestResult {
