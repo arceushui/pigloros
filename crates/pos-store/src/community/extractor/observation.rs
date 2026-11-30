@@ -683,12 +683,12 @@ fn check_partition(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
 /// leaves, the last chunk the only one that may be shorter.
 fn partitions(groups: &[&[Child]], total: u64) -> bool {
     let leaves: Vec<&Child> = groups.iter().flat_map(|group| group.iter()).collect();
-    let full = groups
+    let short = groups
         .iter()
         .rev()
         .skip(1)
-        .all(|group| group.len() == MAX_COMMUNITY_DIRECT_INPUTS_V1);
-    full && leaves.len() as u64 == total && leaves.windows(2).all(|pair| pair[0] < pair[1])
+        .any(|group| group.len() != MAX_COMMUNITY_DIRECT_INPUTS_V1);
+    !short && leaves.len() as u64 == total && leaves.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 /// Exactly one COV1, one CPE1 and one Observation CPN1: a second Observation
