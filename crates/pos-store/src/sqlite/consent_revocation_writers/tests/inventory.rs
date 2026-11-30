@@ -150,7 +150,7 @@ fn a_frozen_timeline_is_verified_by_its_b6_row_without_reading_the_event() -> Te
 }
 
 #[test]
-fn every_frozen_lifecycle_code_verifies_and_the_boundaries_do_not() -> TestResult {
+fn every_frozen_lifecycle_code_verifies_and_codes_outside_2_to_6_do_not_freeze() -> TestResult {
     for lifecycle in 3..=6 {
         let (world, _) = World::revoked()?;
         world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
@@ -159,7 +159,9 @@ fn every_frozen_lifecycle_code_verifies_and_the_boundaries_do_not() -> TestResul
     }
     for lifecycle in [1, 7] {
         let (world, _) = World::revoked()?;
+        world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
         world.freeze_out_of_range(&world.own_timeline(), lifecycle)?;
+        // The Event check would fail, so only a frozen verdict could verify.
         assert_eq!(
             world.verify(),
             Err(Refusal::InventoryIncomplete),
@@ -179,8 +181,22 @@ fn a_b6_row_of_another_timeline_does_not_freeze_this_one() -> TestResult {
 }
 
 #[test]
+fn a_b6_row_with_a_short_request_id_does_not_freeze_the_timeline() -> TestResult {
+    let (world, _) = World::revoked()?;
+    world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
+    world.raw(&format!(
+        "{} VALUES ('{}', zeroblob(16), 2)",
+        World::FENCE_INSERT,
+        world.own_timeline()
+    ))?;
+    assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
+    Ok(())
+}
+
+#[test]
 fn a_b6_row_that_does_not_parse_fails_closed() -> TestResult {
     let (world, _) = World::revoked()?;
+    world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
     world.freeze_out_of_range(&world.own_timeline(), 9)?;
     assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
     Ok(())

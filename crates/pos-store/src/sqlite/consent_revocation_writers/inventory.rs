@@ -61,6 +61,7 @@ fn all_rows(conn: &Connection) -> Result<Vec<JournalRow>, Refusal> {
 fn timeline_is_frozen(conn: &Connection, row: &JournalRow) -> Result<bool, Refusal> {
     conn.query_row(
         "SELECT count(*), COALESCE(SUM(typeof(erasure_request_id) = 'blob'
+                AND length(erasure_request_id) = 32
                 AND typeof(lifecycle_code) = 'integer'
                 AND lifecycle_code IN (2, 3, 4, 5, 6)), 0)
          FROM erasure_fence_rows WHERE timeline_id = ?1",
@@ -195,6 +196,11 @@ impl SqliteStore {
     /// ADR-137 I5 steps 3 and 4: verify every `Committed` row and reject extra rows.
     ///
     /// The transaction retries on the I4 schedule while it never begins.
+    ///
+    /// Any failure of step 3 gives `InventoryIncomplete` (the ADR's literal
+    /// wording), including a failed or indeterminate read of the B6 row or the
+    /// Event. Step 4 and the row reads may instead give `Corrupt` or
+    /// `Indeterminate`.
     ///
     /// # Errors
     /// Returns `Authority(LeaseFenced)` for a stale lease generation,
