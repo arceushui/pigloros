@@ -1028,12 +1028,6 @@ fn staging_operations_compose_inside_an_outer_transaction_and_roll_back() -> Tes
     );
     assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
     assert_eq!(store.pending_subject_key_destructions()?, none_pending());
-    // A failed savepoint rolls back only itself and keeps the outer transaction.
-    assert_refused(&store.register_subject_key(
-        &staging_identity(&owner(1), 1, &STORE),
-        timeline,
-        digest(1),
-    ));
     assert!(
         !store.conn.is_autocommit(),
         "the caller's transaction is untouched"
@@ -1044,6 +1038,117 @@ fn staging_operations_compose_inside_an_outer_transaction_and_roll_back() -> Tes
         store.subject_key_lifecycle(&owner(1), 1)?,
         Lifecycle::Absent
     );
+    Ok(())
+}
+
+#[test]
+fn staging_operations_inside_an_outer_write_transaction_commit_with_it() -> TestResult {
+    let store = registry_store()?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE))?;
+    store.register_subject_key(
+        &staging_identity(&owner(1), 1, &STORE),
+        TimelineId::new(),
+        digest(1),
+    )?;
+    store.conn.execute_batch("COMMIT")?;
+    assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 2, &STORE)]);
+    assert_eq!(
+        store.subject_key_lifecycle(&owner(1), 1)?,
+        Lifecycle::Live(digest(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refused_registration_in_an_outer_write_transaction_saves_no_registry() -> TestResult {
+    let store = registry_store()?;
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    // Epoch 3 clears the high-water check and saves the registry; the missing
+    // record then refuses, and the savepoint must take the save back.
+    assert_refused(&store.register_subject_key(
+        &staging_identity(&owner(1), 3, &STORE),
+        TimelineId::new(),
+        digest(1),
+    ));
+    assert!(
+        !store.conn.is_autocommit(),
+        "the caller's transaction is untouched"
+    );
+    assert_eq!(
+        store.subject_key_lifecycle(&owner(1), 3)?,
+        Lifecycle::Absent
+    );
+    let subject = owner(1);
+    assert_eq!(
+        load_registry(&store)?
+            .highest_epoch(&OwnerIdV1::new(&subject)?, KeyRoleV1::SubjectDataEncryption),
+        None
+    );
+    store.conn.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn staging_writes_refuse_inside_any_outer_transaction_that_is_not_a_write() -> TestResult {
+    let store = registry_store()?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.conn.execute_batch("BEGIN")?;
+    let timeline = TimelineId::new();
+    let results = [
+        store
+            .subject_registry_epoch_ceiling(&owner(1), timeline)
+            .map(|_| ()),
+        store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE)),
+        store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(1)),
+        store.delete_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE)),
+        store.recover_subject_key_staging(&OTHER_STORE).map(|_| ()),
+    ];
+    for result in results {
+        assert_refused(&result);
+    }
+    assert!(!store.conn.is_autocommit());
+    store.conn.execute_batch("ROLLBACK")?;
+    assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 1, &STORE)]);
+    assert_eq!(
+        store.subject_key_lifecycle(&owner(1), 1)?,
+        Lifecycle::Absent
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_snapshot_rollback_is_an_unknown_outcome() -> TestResult {
+    let store = registry_store()?;
+    let result = store.read_snapshot(stored_commit);
+    assert!(
+        matches!(&result, Err(CoreError::StorageOutcomeUnknown(text)) if text == OUTCOME_UNKNOWN),
+        "{result:?}"
+    );
+    assert!(store.conn.is_autocommit());
+    Ok(())
+}
+
+/// End the snapshot early, so that its closing rollback has nothing to roll back.
+fn stored_commit(store: &SqliteStore) -> Result<(), CoreError> {
+    store
+        .conn
+        .execute_batch("COMMIT")
+        .map_err(|_| CoreError::Storage("commit".to_owned()))
+}
+
+#[test]
+fn a_panic_in_a_read_snapshot_still_rolls_it_back() -> TestResult {
+    let store = registry_store()?;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.read_snapshot(|store| -> Result<(), CoreError> {
+            assert!(!store.conn.is_autocommit(), "the snapshot is open");
+            std::panic::resume_unwind(Box::new("read failed"))
+        })
+    }));
+    assert!(unwound.is_err());
+    assert!(store.conn.is_autocommit());
     Ok(())
 }
 
@@ -1105,14 +1210,44 @@ fn a_stale_inventory_data_version_refuses_every_write_first() -> TestResult {
         &STORE,
     )));
     assert_refused(&store.recover_subject_key_staging(&OTHER_STORE));
-    assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
-    assert_eq!(
-        store.subject_key_lifecycle(&owner(1), 1)?,
-        Lifecycle::Absent
-    );
-    assert_refused(&store.registered_subject_root_material_digest(&owner(1), 1));
-    assert_eq!(store.pending_subject_key_destructions()?, none_pending());
     assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 1, &STORE)]);
+    Ok(())
+}
+
+#[test]
+fn a_stale_inventory_data_version_refuses_every_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("staging.sqlite3");
+    let path = path.to_str().ok_or("non-UTF-8 path")?;
+    let mut store = SqliteStore::open(path)?;
+    store.save_key_registry(&KeyRegistryStateV1::new())?;
+    register_directly(&mut store, &owner(2), 1, 9)?;
+    begin_destruction(&mut store, &owner(2), 1, 9)?;
+    register_directly(&mut store, &owner(3), 1, 10)?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+
+    // Each read succeeds before another connection writes.
+    assert_eq!(
+        store.subject_key_lifecycle(&owner(2), 1)?,
+        Lifecycle::DestructionPending
+    );
+    assert_eq!(
+        store.registered_subject_root_material_digest(&owner(3), 1)?,
+        digest(10)
+    );
+    assert_eq!(
+        store.pending_subject_key_destructions()?.subject_keys.len(),
+        1
+    );
+    assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
+
+    Connection::open(path)?.execute_batch("CREATE TABLE other_writer (value INTEGER)")?;
+    assert_refused(&store.subject_key_lifecycle(&owner(2), 1));
+    assert_refused(&store.registered_subject_root_material_digest(&owner(3), 1));
+    assert_refused(&store.pending_subject_key_destructions());
+    assert_refused(&store.read_subject_key_staging_records());
+    assert!(store.conn.is_autocommit(), "the snapshot is closed");
     Ok(())
 }
 
