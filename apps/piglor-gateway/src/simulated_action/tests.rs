@@ -190,73 +190,153 @@ fn the_factual_timeline_identity_is_derived_from_the_preview() -> TestResult {
     Ok(())
 }
 
-/// ADR-141 D4 and P11: the release port installs no catalogue, the seam
-/// registers the reviewed entry under each mode's live profile, and a
-/// catalogue that cannot be bound fails the composition.
-#[tokio::test]
-async fn the_catalogue_port_answers_per_mode_profile() -> TestResult {
-    let host = ErasureExecutionHostV1::open_verified_empty(
+/// The value of `result`; a fixture failure ends the test with its Debug
+/// text (these tests end with an explicit shutdown, so they cannot use `?`).
+fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| {
+        use std::io::Write as _;
+        // `resume_unwind` skips the panic hook, so the text is written first.
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "fixture failure: {error:?}"
+        ));
+        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+    })
+}
+
+/// The acting Gateway of a fresh store at `directory`.
+async fn acting_must(directory: &tempfile::TempDir) -> Served {
+    must(acting(directory).await)
+}
+
+/// A `committed` preview of the fixture actor, admitted under `key`.
+async fn preview_must(served: &Served, key: &str) -> EventId {
+    must(committed(served, key).await)
+}
+
+/// A request of the fixture actor on `preview_id` under `key`.
+fn request_must(preview_id: EventId, key: &str, tick: u64, observed_seq: u64) -> Request {
+    must(request(preview_id, key, tick, observed_seq))
+}
+
+/// The answer to the fixture actor's action on `preview_id` under `key`.
+async fn submit_on(
+    gateway: &Gateway,
+    preview_id: EventId,
+    key: &str,
+    (tick, observed_seq): (u64, u64),
+) -> Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1> {
+    let attempt = request_must(preview_id, key, tick, observed_seq);
+    gateway.submit_simulated_action(attempt).await
+}
+
+/// The outcome of an action the Gateway must commit or recover.
+async fn commit_on(
+    gateway: &Gateway,
+    preview_id: EventId,
+    key: &str,
+    attempt: (u64, u64),
+) -> SimulatedActionOutcomeV1 {
+    must(admitted(submit_on(gateway, preview_id, key, attempt).await))
+}
+
+/// The refusal of an action the Gateway must refuse, as text.
+async fn refusal_on(
+    gateway: &Gateway,
+    preview_id: EventId,
+    key: &str,
+    attempt: (u64, u64),
+) -> String {
+    refused(submit_on(gateway, preview_id, key, attempt).await)
+}
+
+/// The factual Timeline of `preview_id`, if recorded.
+async fn factual_must(gateway: &Gateway, preview_id: EventId) -> Option<pos_core::Timeline> {
+    must(factual(gateway, preview_id).await)
+}
+
+/// The preview `preview_id` as its actor reads it.
+async fn read_must(gateway: &Gateway, preview_id: EventId) -> DecisionPreviewV1 {
+    must(read(gateway, preview_id).await)
+}
+
+/// Stop the served Gateway.
+async fn stop_served(served: &Served) {
+    must(served.gateway.shutdown().await);
+}
+
+/// The acting Gateway's seam catalogue answers for `profile`, and the
+/// release port does not.
+fn assert_catalogues_answer(profile: &str, gate: &Arc<dyn ErasureGate>) {
+    let bodies = [must(entity(BODY))];
+    let seam_registry = SeamActionCatalogueV1.world_action_registry(
+        profile,
+        &bodies,
+        ConsentAuthority::new(),
+        Arc::clone(gate),
+    );
+    assert!(must(seam_registry).is_some(), "{profile}");
+    let release = NoInstalledActionCatalogueV1.world_action_registry(
+        profile,
+        &bodies,
+        ConsentAuthority::new(),
+        Arc::clone(gate),
+    );
+    assert!(must(release).is_none(), "{profile}");
+}
+
+/// ADR-141 D4 and P11: the release port installs no catalogue, and the seam
+/// registers the reviewed entry under each mode's live profile.
+#[test]
+fn the_catalogue_port_answers_per_mode_profile() {
+    let host = must(ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Memory,
         ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
-    let bodies = [entity(BODY)?];
+    ));
+    let gate = host.containment_gate();
     for (mode, profile) in [
         (GatewayModeProfileIdV1::Local, "live-local-v1"),
         (GatewayModeProfileIdV1::AirGapped, "live-air-gapped-v1"),
     ] {
-        let binding = test_binding(mode, []);
-        assert_eq!(binding.registration_profile_id(), profile);
-        let registry = SeamActionCatalogueV1.world_action_registry(
-            profile,
-            &bodies,
-            ConsentAuthority::new(),
-            host.containment_gate(),
-        )?;
-        assert!(registry.is_some(), "{profile}");
-        let release = NoInstalledActionCatalogueV1.world_action_registry(
-            profile,
-            &bodies,
-            ConsentAuthority::new(),
-            host.containment_gate(),
-        )?;
-        assert!(release.is_none(), "{profile}");
+        assert_eq!(test_binding(mode, []).registration_profile_id(), profile);
+        assert_catalogues_answer(profile, &gate);
     }
-    let directory = tempfile::tempdir()?;
+}
+
+/// ADR-141 §4: a catalogue that cannot be bound fails the composition.
+#[tokio::test]
+async fn an_unbound_catalogue_fails_the_composition() {
+    let directory = must(tempfile::tempdir());
     let unbound = served_with(&directory, &ACTING, (&UnboundActionCatalogueV1, &[]))
         .await
         .is_err();
     assert!(unbound);
-    Ok(())
 }
 
 /// ADR-141 D4: without an installed catalogue an authorized action is
-/// `409 incompatible-profile` and opens nothing; the authority decision and
-/// its `403` come first, and the gate comes before the readiness latch.
+/// `409 incompatible-profile` and opens nothing, and the gate comes before
+/// the readiness latch.
 #[tokio::test]
-async fn the_release_catalogue_refuses_every_authorized_action() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = served_with(&directory, &ACTING, (&NoInstalledActionCatalogueV1, &[])).await?;
-    let preview_id = committed(&served, "p-1").await?;
+async fn the_release_catalogue_refuses_every_authorized_action() {
+    let directory = must(tempfile::tempdir());
+    let served = must(served_with(&directory, &ACTING, (&NoInstalledActionCatalogueV1, &[])).await);
+    let preview_id = preview_must(&served, "p-1").await;
     served.gateway.action_readiness.set_latched_for_test(true);
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-                .await
-        ),
-        "IncompatibleProfile"
-    );
-    assert!(factual(&served.gateway, preview_id).await?.is_none());
-    served.gateway.shutdown().await?;
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "IncompatibleProfile");
+    assert!(factual_must(&served.gateway, preview_id).await.is_none());
+    stop_served(&served).await;
     drop(served);
-    let directory = tempfile::tempdir()?;
-    let ungranted = served_with(&directory, &[], (&SeamActionCatalogueV1, &[])).await?;
-    let preview_id = committed(&ungranted, "p-1").await?;
-    let denied = ungranted
-        .gateway
-        .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-        .await;
+}
+
+/// ADR-141 P13 step 4: the authority decision and its `403` come before
+/// the catalogue gate.
+#[tokio::test]
+async fn an_ungranted_action_is_denied_before_the_gate() {
+    let directory = must(tempfile::tempdir());
+    let ungranted = must(served_with(&directory, &[], (&SeamActionCatalogueV1, &[])).await);
+    let preview_id = preview_must(&ungranted, "p-1").await;
+    let denied = submit_on(&ungranted.gateway, preview_id, "a-1", (1, 0)).await;
     assert!(
         matches!(
             denied,
@@ -266,130 +346,104 @@ async fn the_release_catalogue_refuses_every_authorized_action() -> TestResult {
         ),
         "{denied:?}"
     );
-    ungranted.gateway.shutdown().await?;
+    stop_served(&ungranted).await;
     drop(ungranted);
-    Ok(())
 }
 
 /// ADR-141 P38: a latched Gateway refuses after the gate, before any
 /// lookup; released again it admits.
 #[tokio::test]
-async fn the_readiness_latch_holds_admission() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
+async fn the_readiness_latch_holds_admission() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
     served.gateway.action_readiness.set_latched_for_test(true);
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-                .await
-        ),
-        "AdmissionUnready"
-    );
-    assert!(factual(&served.gateway, preview_id).await?.is_none());
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "AdmissionUnready");
+    assert!(factual_must(&served.gateway, preview_id).await.is_none());
     served.gateway.action_readiness.set_latched_for_test(false);
-    let outcome = admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-            .await,
-    )?;
+    let outcome = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     assert_eq!(outcome.receipt.seq, Seq::from_u64(1));
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
 }
 
-/// ADR-141 P6, P17, D10 and D21: the first attempt opens the actor-owned
-/// factual Timeline and commits; an exact retry answers the same Event
-/// without counting; the same key with another request conflicts; a later
-/// action binds the new head, and a stale or foreign-moved head is refused.
-#[tokio::test]
-async fn an_action_commits_on_its_factual_timeline_and_retries() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
+/// The first action's receipt and the factual Timeline it opened.
+async fn assert_first_commit(served: &Served, preview_id: EventId) -> SimulatedActionOutcomeV1 {
     let timeline_id = factual_timeline_id(preview_id);
-    let first = admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-            .await,
-    )?;
+    let first = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     assert!(!first.retried);
     assert_eq!(first.receipt.timeline_id, timeline_id);
     assert_eq!(first.receipt.seq, Seq::from_u64(1));
-    let cursor = first
-        .receipt
-        .next_cursor
-        .clone()
-        .ok_or("a host binds a generation")?;
+    let cursor = first.receipt.next_cursor.clone().unwrap_or_default();
     assert!(cursor.starts_with("v1."), "{cursor}");
     assert!(cursor.ends_with(&format!(".{timeline_id}.2")), "{cursor}");
-    let opened = factual(&served.gateway, preview_id)
-        .await?
-        .ok_or("the Timeline is open")?;
-    assert_eq!(opened.meta.owner, Some(actor()?));
-    assert_eq!(opened.meta.name.as_deref(), Some(FACTUAL_TIMELINE_NAME));
-    let retried = admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-            .await,
-    )?;
-    assert!(retried.retried);
-    assert_eq!(retried.receipt, first.receipt);
-    // The commit and its exact retry are each audited.
-    let audited = served
+    let opened = factual_must(&served.gateway, preview_id).await;
+    let meta = opened.map(|timeline| timeline.meta);
+    assert_eq!(
+        meta.as_ref().and_then(|meta| meta.owner),
+        Some(must(actor()))
+    );
+    let name = meta.and_then(|meta| meta.name);
+    assert_eq!(name.as_deref(), Some(FACTUAL_TIMELINE_NAME));
+    first
+}
+
+/// The audits of the committed Event `event_id`.
+fn audits_of(served: &Served, event_id: EventId) -> usize {
+    served
         .gateway
         .authorization
         .as_ref()
-        .ok_or("the Principal is provisioned")?
-        .audits()
-        .iter()
-        .filter(|audit| audit.event_id() == Some(first.receipt.event_id))
-        .count();
-    assert_eq!(audited, 2);
-    for (tick, observed) in [(2, 0), (1, 1)] {
-        assert_eq!(
-            refused(
-                served
-                    .gateway
-                    .submit_simulated_action(request(preview_id, "a-1", tick, observed)?)
-                    .await
-            ),
-            "Gateway(IngressConflict)"
-        );
+        .map_or(0, |authorization| {
+            authorization
+                .audits()
+                .iter()
+                .filter(|audit| audit.event_id() == Some(event_id))
+                .count()
+        })
+}
+
+/// ADR-141 P6, P17, D10 and D21: the first attempt opens the actor-owned
+/// factual Timeline and commits; an exact retry answers the same Event,
+/// audited again; the same key with another request conflicts.
+#[tokio::test]
+async fn an_action_commits_on_its_factual_timeline_and_retries() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let first = assert_first_commit(&served, preview_id).await;
+    let retried = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert!(retried.retried);
+    assert_eq!(retried.receipt, first.receipt);
+    // The commit and its exact retry are each audited.
+    assert_eq!(audits_of(&served, first.receipt.event_id), 2);
+    for attempt in [(2, 0), (1, 1)] {
+        let refusal = refusal_on(&served.gateway, preview_id, "a-1", attempt).await;
+        assert_eq!(refusal, "Gateway(IngressConflict)");
     }
-    let second = admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-2", 2, 1)?)
-            .await,
-    )?;
+    stop_served(&served).await;
+    drop(served);
+}
+
+/// ADR-141 P13 step 10.5: a later action binds the new head, a stale or a
+/// foreign-moved head is refused, and the preview reads the last action
+/// with its state unchanged.
+#[tokio::test]
+async fn a_later_action_binds_the_head_it_observed() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let timeline_id = factual_timeline_id(preview_id);
+    commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    let second = commit_on(&served.gateway, preview_id, "a-2", (2, 1)).await;
     assert_eq!(second.receipt.seq, Seq::from_u64(2));
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, "a-3", 3, 1)?)
-                .await
-        ),
-        "Gateway(ActionObservationStale)"
-    );
-    append_foreign(&served.gateway, timeline_id, 1, 8).await?;
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, "a-4", 3, 2)?)
-                .await
-        ),
-        "Gateway(ActionObservationStale)"
-    );
-    let preview = read(&served.gateway, preview_id).await?;
+    let stale = refusal_on(&served.gateway, preview_id, "a-3", (3, 1)).await;
+    assert_eq!(stale, "Gateway(ActionObservationStale)");
+    must(append_foreign(&served.gateway, timeline_id, 1, 8).await);
+    let moved = refusal_on(&served.gateway, preview_id, "a-4", (3, 2)).await;
+    assert_eq!(moved, "Gateway(ActionObservationStale)");
+    let preview = read_must(&served.gateway, preview_id).await;
     assert_eq!(preview.actions.factual_timeline_id, Some(timeline_id));
     assert_eq!(
         preview.actions.last_action,
@@ -400,34 +454,37 @@ async fn an_action_commits_on_its_factual_timeline_and_retries() -> TestResult {
         DecisionPreviewStateV1::Committed { .. }
     ));
     assert_eq!(preview.state.generation(), 2);
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
 }
 
-/// ADR-141 D18 and P13 step 10.2: an approver's refusal of a first attempt
-/// keeps the empty factual Timeline the attempt opened, and the preview
-/// reads it; an absent Timeline admits only `observed_seq` 0.
+/// ADR-141 P13 step 10.2: an absent factual Timeline admits only
+/// `observed_seq` 0, opens nothing otherwise, and the preview reads no
+/// factual Timeline.
 #[tokio::test]
-async fn a_refused_first_action_keeps_an_empty_factual_timeline() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, "a-0", 1, 1)?)
-                .await
-        ),
-        "Gateway(ActionObservationStale)"
-    );
-    assert!(factual(&served.gateway, preview_id).await?.is_none());
-    let unopened = read(&served.gateway, preview_id).await?;
+async fn an_absent_factual_timeline_admits_only_sequence_zero() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let stale = refusal_on(&served.gateway, preview_id, "a-0", (1, 1)).await;
+    assert_eq!(stale, "Gateway(ActionObservationStale)");
+    assert!(factual_must(&served.gateway, preview_id).await.is_none());
+    let unopened = read_must(&served.gateway, preview_id).await;
     assert_eq!(unopened.actions.factual_timeline_id, None);
     assert_eq!(unopened.actions.last_action, LastSimulatedActionV1::Absent);
-    let mut rejected = request(preview_id, "a-1", 1, 0)?;
-    rejected.proposal = proposal_of(actor()?, 1, 9)?;
+    stop_served(&served).await;
+    drop(served);
+}
+
+/// ADR-141 D18: an approver's refusal of a first attempt keeps the empty
+/// factual Timeline the attempt opened, the preview reads it, and a second
+/// first attempt commits on it.
+#[tokio::test]
+async fn a_refused_first_action_keeps_an_empty_factual_timeline() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let rejected = must(rejected_request(preview_id, "a-1"));
     let refusal = served.gateway.submit_simulated_action(rejected).await;
     assert!(
         matches!(
@@ -441,27 +498,21 @@ async fn a_refused_first_action_keeps_an_empty_factual_timeline() -> TestResult 
         ),
         "{refusal:?}"
     );
-    let opened = factual(&served.gateway, preview_id)
-        .await?
-        .ok_or("the Timeline is open")?;
-    assert_eq!(opened.head, Seq::ZERO);
-    assert_eq!(opened.meta.owner, Some(actor()?));
-    let empty = read(&served.gateway, preview_id).await?;
+    let opened = factual_must(&served.gateway, preview_id).await;
     assert_eq!(
-        empty.actions.factual_timeline_id,
-        Some(factual_timeline_id(preview_id))
+        opened.as_ref().map(|timeline| timeline.head),
+        Some(Seq::ZERO)
     );
+    let owner = opened.and_then(|timeline| timeline.meta.owner);
+    assert_eq!(owner, Some(must(actor())));
+    let empty = read_must(&served.gateway, preview_id).await;
+    let timeline_id = factual_timeline_id(preview_id);
+    assert_eq!(empty.actions.factual_timeline_id, Some(timeline_id));
     assert_eq!(empty.actions.last_action, LastSimulatedActionV1::Absent);
-    let outcome = admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-2", 1, 0)?)
-            .await,
-    )?;
+    let outcome = commit_on(&served.gateway, preview_id, "a-2", (1, 0)).await;
     assert_eq!(outcome.receipt.seq, Seq::from_u64(1));
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
 }
 
 /// The claim of `request` by `principal_id` under `key`, with the result
@@ -471,80 +522,79 @@ fn claimed(
     (request, key, principal_id): (&PreviewRequestV1, &str, [u8; 16]),
     consent: EntityId,
     outcome: Option<PreviewOutcomeV1>,
-) -> Result<EventId, String> {
+) -> EventId {
+    let actor = must(actor());
     let claim = PreviewClaimV1 {
         principal_id,
-        actor_entity_id: actor()?,
+        actor_entity_id: actor,
         request: request.clone(),
         consent_ref: consent,
         profile_digest: [1; 32],
         mode_profile_digest: [0; 32],
     };
-    let payload = claim.to_payload().map_err(|error| error.to_string())?;
-    let entity = PreviewClaimKeyV1::derive(principal_id, actor()?, key).entity();
-    let preview_id = raw(host, entity, PREVIEW_REQUEST_EVENT_TYPE_V1, payload)?.id;
+    let payload = must(claim.to_payload());
+    let entity = PreviewClaimKeyV1::derive(principal_id, actor, key).entity();
+    let preview_id = must(raw(host, entity, PREVIEW_REQUEST_EVENT_TYPE_V1, payload)).id;
     if let Some(outcome) = outcome {
         let result = PreviewResultV1 {
             preview_id,
             outcome,
         };
-        raw(
+        let entity = EntityId::from_ulid(preview_id.inner());
+        must(raw(
             host,
-            EntityId::from_ulid(preview_id.inner()),
+            entity,
             PREVIEW_RESULT_EVENT_TYPE_V1,
             result.to_payload(),
-        )?;
+        ));
     }
-    Ok(preview_id)
+    preview_id
 }
 
-/// ADR-141 D5: an unknown preview, another Principal's, another actor's,
-/// and one that is `admitted`, `failed` or `degraded` answer the same
-/// `404`, and none opens the factual Timeline.
-#[tokio::test]
-async fn only_the_actors_committed_preview_admits_an_action() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_request = seed(&served).await?;
+/// An `admitted`, a `failed` and another Principal's `computed` preview of
+/// the fixture actor, written as claims.
+async fn unadmitting_previews(served: &Served) -> [EventId; 3] {
+    let claims = must(seed(served).await);
     let consent = served.consent;
-    let claims = preview_request.clone();
-    let [admitted_id, failed_id, foreign_id] = on_host(&served.gateway, move |host| {
+    on_host_must(&served.gateway, move |host| {
         let failed = PreviewOutcomeV1::Failed(PreviewFailureCodeV1::input_deleted());
+        let computed = Some(PreviewOutcomeV1::Computed);
         Ok([
-            claimed(host, (&claims, "c-1", PRINCIPAL), consent, None)?,
-            claimed(host, (&claims, "c-2", PRINCIPAL), consent, Some(failed))?,
-            claimed(
-                host,
-                (&claims, "c-3", [9; 16]),
-                consent,
-                Some(PreviewOutcomeV1::Computed),
-            )?,
+            claimed(host, (&claims, "c-1", PRINCIPAL), consent, None),
+            claimed(host, (&claims, "c-2", PRINCIPAL), consent, Some(failed)),
+            claimed(host, (&claims, "c-3", [9; 16]), consent, computed),
         ])
     })
-    .await?;
-    let committed_id = committed(&served, "p-1").await?;
-    let erased = seed(&served).await?;
-    let degraded_gateway = seam(&served.gateway);
-    let degraded = degraded_gateway
-        .create_decision_preview(permit(&served.gateway).await?, "p-2", erased.clone())
-        .await
-        .map_err(|error| format!("{error:?}"));
-    drop(degraded_gateway);
-    let degraded = degraded?.preview_id;
-    on_host(&served.gateway, move |host| {
+    .await
+}
+
+/// A `committed` preview whose Preference was erased afterwards, so it
+/// reads `degraded`.
+async fn degraded_preview(served: &Served) -> EventId {
+    let erased = must(seed(served).await);
+    let preference = erased.preference.clone();
+    let preview_id = must(committed_of(served, "p-2", erased).await);
+    on_host_must(&served.gateway, move |host| {
         erase(
             host,
             pos_core::GatewayRevisionKindV1::Preference,
-            &erased.preference,
+            &preference,
         )
         .map_err(|error| error.to_string())
     })
-    .await?;
-    let mut other_actor = request(committed_id, "a-0", 1, 0)?;
-    other_actor.proposal = proposal_of(entity(OTHER_ACTOR)?, 1, 1)?;
-    let mut refusals = vec![refused(
-        served.gateway.submit_simulated_action(other_actor).await,
-    )];
+    .await;
+    preview_id
+}
+
+/// ADR-141 D5: an unknown preview, another Principal's, and one that is
+/// `admitted`, `failed` or `degraded` answer the same `404`, and none
+/// opens the factual Timeline.
+#[tokio::test]
+async fn only_the_actors_committed_preview_admits_an_action() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let [admitted_id, failed_id, foreign_id] = unadmitting_previews(&served).await;
+    let degraded = degraded_preview(&served).await;
     for (key, preview_id) in [
         ("a-1", EventId::new()),
         ("a-2", admitted_id),
@@ -552,86 +602,79 @@ async fn only_the_actors_committed_preview_admits_an_action() -> TestResult {
         ("a-4", foreign_id),
         ("a-5", degraded),
     ] {
-        refusals.push(refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, key, 1, 0)?)
-                .await,
-        ));
-        assert!(
-            factual(&served.gateway, preview_id).await?.is_none(),
-            "{key}"
-        );
+        let refusal = refusal_on(&served.gateway, preview_id, key, (1, 0)).await;
+        assert_eq!(refusal, "Preview(NotFound)", "{key}");
+        let opened = factual_must(&served.gateway, preview_id).await;
+        assert!(opened.is_none(), "{key}");
     }
-    assert_eq!(refusals, ["Preview(NotFound)"; 6]);
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
+}
+
+/// ADR-141 D5: another actor's action on the fixture actor's `committed`
+/// preview answers the same `404`.
+#[tokio::test]
+async fn another_actor_cannot_act_on_the_preview() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let mut other_actor = request_must(preview_id, "a-0", 1, 0);
+    other_actor.proposal = must(proposal_of(must(entity(OTHER_ACTOR)), 1, 1));
+    let refusal = refused(served.gateway.submit_simulated_action(other_actor).await);
+    assert_eq!(refusal, "Preview(NotFound)");
+    assert!(factual_must(&served.gateway, preview_id).await.is_none());
+    stop_served(&served).await;
+    drop(served);
+}
+
+/// Record a Timeline under the factual identity of `preview_id`, named
+/// `name` and owned by `owner`.
+async fn misshapen_factual(gateway: &Gateway, preview_id: EventId, name: &str, owner: EntityId) {
+    let name = name.to_owned();
+    on_host_must(gateway, move |host| {
+        host.command_sender()
+            .and_then(|mut commands| {
+                commands.create_owned_root_with_id(factual_timeline_id(preview_id), &name, owner)
+            })
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await;
 }
 
 /// ADR-141 P15: a recorded Timeline under the derived identity with
 /// another owner or name is the internal-failure arm, for the action and
 /// for the preview read, which share the shape check.
 #[tokio::test]
-async fn a_misshapen_factual_timeline_is_the_internal_failure_arm() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let other = entity(OTHER_ACTOR)?;
+async fn a_misshapen_factual_timeline_is_the_internal_failure_arm() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
     for (key, name, owner) in [
-        ("p-1", FACTUAL_TIMELINE_NAME, other),
-        ("p-2", "another-name", actor()?),
+        ("p-1", FACTUAL_TIMELINE_NAME, must(entity(OTHER_ACTOR))),
+        ("p-2", "another-name", must(actor())),
     ] {
-        let preview_id = committed(&served, key).await?;
-        let name = name.to_owned();
-        on_host(&served.gateway, move |host| {
-            host.command_sender()
-                .and_then(|mut commands| {
-                    commands.create_owned_root_with_id(
-                        factual_timeline_id(preview_id),
-                        &name,
-                        owner,
-                    )
-                })
-                .map(drop)
-                .map_err(|error| format!("{error:?}"))
-        })
-        .await?;
-        assert_eq!(
-            refused(
-                served
-                    .gateway
-                    .submit_simulated_action(request(preview_id, key, 1, 0)?)
-                    .await
-            ),
-            "Preview(Internal)",
-            "{key}"
-        );
+        let preview_id = preview_must(&served, key).await;
+        misshapen_factual(&served.gateway, preview_id, name, owner).await;
+        let refusal = refusal_on(&served.gateway, preview_id, key, (1, 0)).await;
+        assert_eq!(refusal, "Preview(Internal)", "{key}");
         let read = served
             .gateway
-            .read_decision_preview(permit(&served.gateway).await?, preview_id)
+            .read_decision_preview(
+                must(
+                    permit(&served.gateway)
+                        .await
+                        .map_err(|error| error.to_string()),
+                ),
+                preview_id,
+            )
             .await;
         assert!(
             matches!(read, Err(DecisionPreviewErrorV1::Internal)),
             "{key}: {read:?}"
         );
     }
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
-}
-
-/// The value of `result`; a fixture failure ends the test with its Debug
-/// text (these tests end with an explicit shutdown, so they cannot use `?`).
-fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| {
-        use std::io::Write as _;
-        // `resume_unwind` skips the panic hook, so the text is written first.
-        drop(writeln!(
-            std::io::stderr().lock(),
-            "fixture failure: {error:?}"
-        ));
-        std::panic::resume_unwind(Box::new(format!("{error:?}")))
-    })
 }
 
 /// A request on `preview_id` whose action the World approver refuses.
@@ -682,7 +725,7 @@ async fn foreign_factual(served: &Served, request: PreviewRequestV1) {
     let owner = must(actor());
     on_host_must(&served.gateway, move |host| {
         let computed = Some(PreviewOutcomeV1::Computed);
-        let preview_id = claimed(host, (&request, "f-1", [9; 16]), consent, computed)?;
+        let preview_id = claimed(host, (&request, "f-1", [9; 16]), consent, computed);
         host.command_sender()
             .and_then(|mut commands| {
                 let timeline = factual_timeline_id(preview_id);
@@ -692,11 +735,6 @@ async fn foreign_factual(served: &Served, request: PreviewRequestV1) {
             .map_err(|error| format!("{error:?}"))
     })
     .await;
-}
-
-/// The acting Gateway of a fresh store at `directory`.
-async fn acting_must(directory: &tempfile::TempDir) -> Served {
-    must(acting(directory).await)
 }
 
 /// Each of `attempts` was refused by the approver and opened its factual
@@ -815,183 +853,141 @@ async fn the_event_ceiling_bounds_a_factual_timeline() {
     drop(served);
 }
 
-/// ADR-141 P8: a factual Timeline counts against the root ceiling, so at
-/// the ceiling a first attempt is refused for good and opens nothing.
-#[tokio::test]
-async fn a_full_root_ceiling_refuses_a_factual_timeline() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
-    let filler = committed(&served, "p-2").await?;
-    let host_roots = served.gateway.store.host_timelines().roots();
-    let clients = on_host(&served.gateway, move |host| {
-        host.read_sender()
+/// Create client roots on the Gateway's host until one root is left under
+/// the root ceiling.
+async fn fill_roots_but_one(gateway: &Gateway) {
+    let host_roots = gateway.store.host_timelines().roots();
+    on_host_must(gateway, move |host| {
+        let clients = host
+            .read_sender()
             .and_then(|mut reads| {
                 reads.client_root_timeline_count_bounded(MAX_TIMELINES, &host_roots)
             })
-            .map_err(|error| format!("{error:?}"))
-    })
-    .await?;
-    on_host(&served.gateway, move |host| {
-        for index in clients..MAX_TIMELINES - 1 {
+            .map_err(|error| format!("{error:?}"))?;
+        (clients..MAX_TIMELINES - 1).try_for_each(|index| {
             host.command_sender()
                 .and_then(|mut commands| commands.create_timeline(&format!("root-{index}")))
-                .map_err(|error| format!("{error:?}"))?;
-        }
-        Ok(())
+                .map(drop)
+                .map_err(|error| format!("{error:?}"))
+        })
     })
-    .await?;
+    .await;
+}
+
+/// ADR-141 P8: a factual Timeline counts against the root ceiling, so at
+/// the ceiling a first attempt is refused for good and opens nothing.
+#[tokio::test]
+async fn a_full_root_ceiling_refuses_a_factual_timeline() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let filler = preview_must(&served, "p-2").await;
+    fill_roots_but_one(&served.gateway).await;
     // One root is left: the filler's factual Timeline takes it.
-    admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(filler, "a-1", 1, 0)?)
-            .await,
-    )?;
+    commit_on(&served.gateway, filler, "a-1", (1, 0)).await;
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-                .await
-        ),
+        refusal,
         format!("Gateway(TimelineLimitReached {{ maximum: {MAX_TIMELINES} }})")
     );
-    assert!(factual(&served.gateway, preview_id).await?.is_none());
-    served.gateway.shutdown().await?;
+    assert!(factual_must(&served.gateway, preview_id).await.is_none());
+    stop_served(&served).await;
     drop(served);
-    Ok(())
+}
+
+/// Count `attempts` more fresh attempts of the fixture Principal in the
+/// current quota window.
+fn count_attempts(served: &Served, attempts: u32) {
+    let mut quota = served
+        .gateway
+        .simulated_actions
+        .quota
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    for _ in 0..attempts {
+        quota.count(PRINCIPAL, now);
+    }
+    drop(quota);
 }
 
 /// ADR-141 P21: sixty fresh attempts per Principal and minute, counted even
 /// when the approver refuses them; an exact retry and a refused preview
 /// lookup are not counted.
 #[tokio::test]
-async fn the_per_minute_quota_counts_fresh_attempts() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
-    admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-0", 1, 0)?)
-            .await,
-    )?;
-    let mut rejected = request(preview_id, "a-1", 1, 1)?;
-    rejected.proposal = proposal_of(actor()?, 1, 9)?;
-    assert!(
-        refused(served.gateway.submit_simulated_action(rejected).await)
-            .starts_with("Gateway(ActionRejectedBy")
-    );
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(EventId::new(), "a-2", 1, 0)?)
-                .await
-        ),
-        "Preview(NotFound)"
-    );
-    {
-        let mut quota = served
-            .gateway
-            .simulated_actions
-            .quota
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        // Two attempts are counted: 57 more leave room for the 60th.
-        for _ in 2..MAX_SIMULATED_ACTIONS_PER_MINUTE - 1 {
-            quota.count(PRINCIPAL, now);
-        }
-        drop(quota);
-    }
-    admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-0", 1, 0)?)
-            .await,
-    )?;
-    let sixtieth = admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-3", 2, 1)?)
-            .await,
-    )?;
+async fn the_per_minute_quota_counts_fresh_attempts() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    commit_on(&served.gateway, preview_id, "a-0", (1, 0)).await;
+    let mut rejected = must(rejected_request(preview_id, "a-1"));
+    rejected.observed_seq = 1;
+    let refusal = refused(served.gateway.submit_simulated_action(rejected).await);
+    assert!(refusal.starts_with("Gateway(ActionRejectedBy"), "{refusal}");
+    let unknown = refusal_on(&served.gateway, EventId::new(), "a-2", (1, 0)).await;
+    assert_eq!(unknown, "Preview(NotFound)");
+    // Two attempts are counted: 57 more leave room for the 60th.
+    count_attempts(&served, MAX_SIMULATED_ACTIONS_PER_MINUTE - 3);
+    commit_on(&served.gateway, preview_id, "a-0", (1, 0)).await;
+    let sixtieth = commit_on(&served.gateway, preview_id, "a-3", (2, 1)).await;
     assert_eq!(sixtieth.receipt.seq, Seq::from_u64(2));
-    let refusal = served
-        .gateway
-        .submit_simulated_action(request(preview_id, "a-4", 3, 2)?)
-        .await;
-    let Err(SimulatedActionErrorV1::QuotaExceeded { retry_after }) = refusal else {
-        return Err(format!("the 61st attempt is refused: {refusal:?}").into());
-    };
-    assert!(retry_after <= Duration::from_mins(1));
-    served.gateway.shutdown().await?;
+    let refusal = submit_on(&served.gateway, preview_id, "a-4", (3, 2)).await;
+    assert!(
+        matches!(
+            refusal,
+            Err(SimulatedActionErrorV1::QuotaExceeded { retry_after })
+                if retry_after <= Duration::from_mins(1)
+        ),
+        "{refusal:?}"
+    );
+    stop_served(&served).await;
     drop(served);
-    Ok(())
 }
 
 /// ADR-141 P21: four requests of one Principal in flight; a slot is freed
 /// once its request is answered.
 #[tokio::test]
-async fn the_in_flight_slots_bound_concurrent_actions() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
-    let in_flight = &served.gateway.simulated_actions.in_flight;
+async fn the_in_flight_slots_bound_concurrent_actions() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
     let mut slots = (0..MAX_SIMULATED_ACTIONS_IN_FLIGHT)
-        .map(|_| InFlightSlotV1::take(in_flight, PRINCIPAL, MAX_SIMULATED_ACTIONS_IN_FLIGHT))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("the Principal has four slots")?;
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-                .await
-        ),
-        "InFlightLimit"
-    );
+        .filter_map(|_| {
+            InFlightSlotV1::take(
+                &served.gateway.simulated_actions.in_flight,
+                PRINCIPAL,
+                MAX_SIMULATED_ACTIONS_IN_FLIGHT,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(slots.len(), MAX_SIMULATED_ACTIONS_IN_FLIGHT);
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "InFlightLimit");
     drop(slots.pop());
-    admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-            .await,
-    )?;
+    commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     drop(slots);
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
+}
+
+/// Revoke the fixture Principal's consent through the served route.
+async fn revoke_consent(served: &Served) {
+    let body = json!({"consent_ref": served.consent.to_string()});
+    let route = "/v1/me/consent-revocations";
+    let (status, _) = must(send(&served.app, "POST", route, Some("revoke"), Some(&body)).await);
+    assert_eq!(status, StatusCode::CREATED);
 }
 
 /// ADR-141 D12: once the preview's consent is revoked, an exact retry is
 /// `403 revoked`, recorded first, and never its receipt.
 #[tokio::test]
-async fn a_revoked_preview_consent_refuses_an_exact_retry() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
-    admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-            .await,
-    )?;
-    let (status, _) = send(
-        &served.app,
-        "POST",
-        "/v1/me/consent-revocations",
-        Some("revoke"),
-        Some(&json!({"consent_ref": served.consent.to_string()})),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::CREATED);
-    let retry = served
-        .gateway
-        .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-        .await;
+async fn a_revoked_preview_consent_refuses_an_exact_retry() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    revoke_consent(&served).await;
+    let retry = submit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     assert!(
         matches!(
             retry,
@@ -1001,9 +997,8 @@ async fn a_revoked_preview_consent_refuses_an_exact_retry() -> TestResult {
         ),
         "{retry:?}"
     );
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
 }
 
 /// ADR-141 P20: the backwards scan names the actor's last action behind
@@ -1011,36 +1006,30 @@ async fn a_revoked_preview_consent_refuses_an_exact_retry() -> TestResult {
 /// payload than the budget lies in front of it; the preview is answered
 /// either way.
 #[tokio::test]
-async fn the_last_action_scan_is_bounded() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
+async fn the_last_action_scan_is_bounded() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
     let timeline_id = factual_timeline_id(preview_id);
-    let first = admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-            .await,
-    )?;
-    append_foreign(&served.gateway, timeline_id, 3, MAX_EVENT_PAYLOAD_BYTES).await?;
-    let behind = read(&served.gateway, preview_id).await?;
+    let first = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    must(append_foreign(&served.gateway, timeline_id, 3, MAX_EVENT_PAYLOAD_BYTES).await);
+    let behind = read_must(&served.gateway, preview_id).await;
     assert_eq!(
         behind.actions.last_action,
         LastSimulatedActionV1::Receipt(SimulatedActionReceiptV1 {
-            next_cursor: behind_cursor(&behind)?,
+            next_cursor: must(behind_cursor(&behind)),
             ..first.receipt
         })
     );
-    append_foreign(&served.gateway, timeline_id, 1, MAX_EVENT_PAYLOAD_BYTES).await?;
-    let withheld = read(&served.gateway, preview_id).await?;
+    must(append_foreign(&served.gateway, timeline_id, 1, MAX_EVENT_PAYLOAD_BYTES).await);
+    let withheld = read_must(&served.gateway, preview_id).await;
     assert_eq!(
         withheld.actions.last_action,
         LastSimulatedActionV1::Unavailable
     );
     assert_eq!(withheld.state, behind.state);
-    served.gateway.shutdown().await?;
+    stop_served(&served).await;
     drop(served);
-    Ok(())
 }
 
 /// The `next_cursor` the read derived, which follows the current generation.
@@ -1051,74 +1040,49 @@ fn behind_cursor(preview: &DecisionPreviewV1) -> Result<Option<String>, String> 
     }
 }
 
-/// A composition that protects nothing has no action authorizer, and a
-/// store command that never ran is the action path's executor failure.
+/// A composition that protects nothing has no action authorizer.
 #[tokio::test]
-async fn an_action_fails_closed_without_an_authorizer_or_an_executor() -> TestResult {
-    let open = Gateway::new(pos_store::open_store(StoreConfig::Memory)?);
-    assert_eq!(
-        refused(
-            open.submit_simulated_action(request(EventId::new(), "a-1", 1, 0)?)
-                .await
-        ),
-        "Gateway(ActionAuthorizationUnavailable)"
-    );
-    open.shutdown().await?;
+async fn an_unprotected_gateway_has_no_action_authorizer() {
+    let open = Gateway::new(must(pos_store::open_store(StoreConfig::Memory)));
+    let refusal = refusal_on(&open, EventId::new(), "a-1", (1, 0)).await;
+    assert_eq!(refusal, "Gateway(ActionAuthorizationUnavailable)");
+    must(open.shutdown().await);
     drop(open);
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let authorization = served
-        .gateway
-        .authorization
-        .clone()
-        .ok_or("the Principal is provisioned")?;
-    served
-        .gateway
-        .store
-        .shutdown()
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+}
+
+/// A store command that never ran is the action path's executor failure,
+/// and an authorization failure is answered as the authorizer's.
+#[tokio::test]
+async fn an_action_fails_closed_without_an_executor() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let authorization = must(served.gateway.authorization.clone().ok_or("provisioned"));
+    must(served.gateway.store.shutdown().await);
     let stopped = served.gateway.simulated_command(|_| Ok(())).await;
-    assert_eq!(
-        refused(
-            served
-                .gateway
-                .simulated_answer(&authorization, stopped)
-                .await
-        ),
-        "Gateway(StoreExecutorClosed)"
+    let closed = refused(
+        served
+            .gateway
+            .simulated_answer(&authorization, stopped)
+            .await,
     );
+    assert_eq!(closed, "Gateway(StoreExecutorClosed)");
     let unauthorized = Err(SimulatedCommitErrorV1::Action(
         ActionCommandError::Authorization(
             crate::authorization::GatewayAuthorizationError::AuthorityUnavailable,
         ),
     ));
-    assert_eq!(
-        refused::<()>(
-            served
-                .gateway
-                .simulated_answer(&authorization, unauthorized)
-                .await
-        ),
-        "Gateway(AuthorizationUnavailable)"
-    );
+    let answer = served
+        .gateway
+        .simulated_answer(&authorization, unauthorized)
+        .await;
+    assert_eq!(refused::<()>(answer), "Gateway(AuthorizationUnavailable)");
     drop(served);
-    Ok(())
 }
 
-/// The scan reads each chunk with bounds every route's Event fits.
-#[tokio::test]
-async fn a_factual_timeline_holds_what_the_routes_write() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let served = acting(&directory).await?;
-    let preview_id = committed(&served, "p-1").await?;
-    admitted(
-        served
-            .gateway
-            .submit_simulated_action(request(preview_id, "a-1", 1, 0)?)
-            .await,
-    )?;
-    let events = on_host(&served.gateway, move |host| {
+/// The Events of the factual Timeline of `preview_id`, read with the
+/// action payload bound and type.
+async fn factual_events(gateway: &Gateway, preview_id: EventId) -> Vec<pos_core::Event> {
+    on_host_must(gateway, move |host| {
         host.read_sender()
             .and_then(|mut reads| {
                 reads.read_bounded(
@@ -1129,10 +1093,19 @@ async fn a_factual_timeline_holds_what_the_routes_write() -> TestResult {
             })
             .map_err(|error| format!("{error:?}"))
     })
-    .await?;
+    .await
+}
+
+/// The scan reads each chunk with bounds every route's Event fits.
+#[tokio::test]
+async fn a_factual_timeline_holds_what_the_routes_write() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    let events = factual_events(&served.gateway, preview_id).await;
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].entity, actor()?);
-    served.gateway.shutdown().await?;
+    assert_eq!(events[0].entity, must(actor()));
+    stop_served(&served).await;
     drop(served);
-    Ok(())
 }

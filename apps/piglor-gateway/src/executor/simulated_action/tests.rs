@@ -26,6 +26,21 @@ fn host() -> TestResult<ErasureExecutionHostV1> {
     Ok(host)
 }
 
+/// Append one `(event type, entity, payload bytes)` Event to `factual`.
+fn append_event(
+    host: &mut ErasureExecutionHostV1,
+    factual: TimelineId,
+    (kind, entity, bytes): (&str, EntityId, usize),
+) -> TestResult {
+    let draft = EventDraft::new(
+        entity,
+        Kind::new(kind),
+        CanonicalBytes::from_vec(vec![0; bytes]),
+    );
+    host.command_sender()?.append(factual, &[draft])?;
+    Ok(())
+}
+
 /// A factual Timeline of `actor` holding `events`: `(event type, entity,
 /// payload bytes)` in order.
 fn factual_of(
@@ -34,17 +49,11 @@ fn factual_of(
     events: &[(&str, EntityId, usize)],
 ) -> TestResult<TimelineId> {
     let factual = TimelineId::new();
-    let mut commands = host.command_sender()?;
-    commands.create_owned_root_with_id(factual, FACTUAL_TIMELINE_NAME, actor)?;
-    for (kind, entity, bytes) in events {
-        let draft = EventDraft::new(
-            *entity,
-            Kind::new(*kind),
-            CanonicalBytes::from_vec(vec![0; *bytes]),
-        );
-        commands.append(factual, &[draft])?;
+    host.command_sender()?
+        .create_owned_root_with_id(factual, FACTUAL_TIMELINE_NAME, actor)?;
+    for event in events {
+        append_event(host, factual, *event)?;
     }
-    drop(commands);
     Ok(factual)
 }
 
@@ -57,6 +66,20 @@ fn last(
 ) -> Result<LastSimulatedActionV1, String> {
     last_simulated_action(host, factual, actor, &mut || elapsed)
         .map_err(|error| format!("{error:?}"))
+}
+
+/// The Timeline, sequence and continuation of a found receipt.
+fn found_receipt_fields(
+    outcome: &LastSimulatedActionV1,
+) -> Option<(TimelineId, Seq, Option<String>)> {
+    match outcome {
+        LastSimulatedActionV1::Receipt(receipt) => Some((
+            receipt.timeline_id,
+            receipt.seq,
+            receipt.next_cursor.clone(),
+        )),
+        _ => None,
+    }
 }
 
 /// The sequence of a found receipt, or the scan's other answer as text.
@@ -161,16 +184,12 @@ fn a_found_receipt_continues_after_its_event() -> TestResult {
     let mut host = host()?;
     let actor = EntityId::new();
     let factual = factual_of(&mut host, actor, &[(EVENT_TYPE_ACTION, actor, 8)])?;
-    let LastSimulatedActionV1::Receipt(receipt) = last(&mut host, factual, actor, Duration::ZERO)?
-    else {
-        return Err("the action is found".into());
-    };
+    let found = last(&mut host, factual, actor, Duration::ZERO)?;
     let generation = host.containment_gate().inventory_generation()?;
-    assert_eq!(receipt.timeline_id, factual);
-    assert_eq!(receipt.seq, Seq::from_u64(1));
+    let cursor = event_cursor(generation, &factual.to_string(), 2);
     assert_eq!(
-        receipt.next_cursor,
-        Some(event_cursor(generation, &factual.to_string(), 2))
+        found_receipt_fields(&found),
+        Some((factual, Seq::from_u64(1), Some(cursor)))
     );
     Ok(())
 }
