@@ -29,6 +29,14 @@
 //! former materialization already holds is listed without being republished.
 //! The CPE1 is in the batch, outside the closure.
 //!
+//! The CPE1 is tied to the Observation CPN1 and the COV1: the CES1 inputs of
+//! the Observation CPN1 (direct, or the leaves of its groups) are exactly the
+//! CES1s of the CPE1's rows, `SourceGenesis` is its sole input exactly when
+//! the CPE1 has no rows (R9.3; it is refused in any CIB1 or `InputIndex`
+//! CPN1), the COV1 is the one the CPE1's `observation_value_digest` names, and
+//! the CPE1's horizon is its header's. An `InputIndex` CPN1 has the
+//! consumer's Endogenous class.
+//!
 //! A CIB1 records its group (ADR-129 §3): its leaves are the typed inputs of
 //! the `InputIndex` CPN1 whose content it is, and its `consumer_content` is
 //! the Observation CPN1's content, the COV1. The Observation CPN1's
@@ -59,10 +67,12 @@ use pos_core::community_lifecycle::{
     CommunityArtifactPurposeV1, CommunityEventSourceV1, CommunityInputGroupV1,
     CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeInputV1,
     CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1, CommunityNativeNodeV1,
-    CommunityObservationSourceV1, CommunityObservationValueV1, CommunityTypedInputRefV1,
-    MAX_COMMUNITY_DIRECT_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
+    CommunityObservationSourceInputV1, CommunityObservationSourceV1, CommunityObservationValueV1,
+    CommunityTypedInputRefV1, MAX_COMMUNITY_DIRECT_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
-use pos_core::{ArtifactChildEdgeV1, ErasureArtifactClassV1, Hash, TimelineId};
+use pos_core::{
+    ArtifactChildEdgeV1, ErasureArtifactClassV1, Hash, RecordedDependencyClassV1, TimelineId,
+};
 
 use super::{
     authenticate, Authenticated, BatchBinding, CommunityArtifactBatchV1,
@@ -152,6 +162,18 @@ struct Facts {
     reference: Option<CommunityNativeNodeReferenceV1>,
     /// A grouped Observation CPN1's declared leaf total.
     total: Option<u64>,
+    /// The `SourceGenesis` refs of a direct input index.
+    genesis: usize,
+    /// The Observation CPN1's direct CES1 inputs.
+    inputs: Vec<Child>,
+    /// What a CPE1 commits to.
+    proof: Option<ProofFacts>,
+}
+
+/// What a CPE1 commits to: the CES1 of each row and the COV1 it observes.
+struct ProofFacts {
+    rows: Vec<Child>,
+    value: Hash,
 }
 
 /// What a CIB1 records of its group.
@@ -179,6 +201,9 @@ impl Facts {
             indexed: None,
             reference: None,
             total: None,
+            genesis: 0,
+            inputs: Vec::new(),
+            proof: None,
         }
     }
 }
@@ -417,10 +442,27 @@ fn read_proof(
     if (fields.timeline, fields.generation, fields.operation_id)
         != (input.timeline, input.generation, input.operation_id)
         || fields.authority_request_digest != input.authority_request_digest
+        || fields.evidence_not_after_micros != authenticated.header.evidence_not_after_micros
     {
         return Err(Error::InvalidBinding);
     }
-    Ok(Facts::plain(proof.digest(), input.scope_cover_digest))
+    proof_rows(fields).map(|rows| Facts {
+        proof: Some(ProofFacts {
+            rows,
+            value: fields.observation_value_digest,
+        }),
+        ..Facts::plain(proof.digest(), input.scope_cover_digest)
+    })
+}
+
+/// The CES1 each CPE1 row names, by its typed ref.
+fn proof_rows(fields: &CommunityObservationSourceInputV1) -> Result<Vec<Child>, Error> {
+    fields
+        .event_rows
+        .iter()
+        .map(|row| ref_child(row.source.typed_ref()))
+        .collect::<Result<Vec<_>, Error>>()
+        .map(|rows| rows.into_iter().flatten().collect())
 }
 
 /// A CIB1 of the header's Timeline and generation, with the leaves and
@@ -431,7 +473,8 @@ fn read_group(
 ) -> Result<Facts, Error> {
     let group = CommunityInputGroupV1::from_canonical_cbor(&authenticated.plaintext)?;
     let fields = group.as_input();
-    if (fields.timeline, fields.generation) != (input.timeline, input.generation) {
+    let coordinates = (fields.timeline, fields.generation) == (input.timeline, input.generation);
+    if !coordinates || genesis_refs(CommunityInputIndexV1::Direct(fields.leaves)) != 0 {
         return Err(Error::InvalidBinding);
     }
     let consumer = fields.consumer_content;
@@ -454,12 +497,14 @@ fn read_node(
     let node = CommunityNativeNodeV1::from_canonical_cbor(&authenticated.plaintext)?;
     let fields = node.as_input();
     let observation = check_node(&node, authenticated, input)?;
+    check_index(fields, observation)?;
     let content = fields.content;
     let inputs = input_children(fields.input_index)?;
     let indexed = (!observation).then(|| Indexed {
         bundle: content.logical_digest,
         leaves: inputs.clone(),
     });
+    let direct: Vec<Child> = inputs.iter().filter(|_| observation).cloned().collect();
     let mut children = vec![Child::Plain(content.record_magic, content.logical_digest)];
     children.extend(inputs);
     Ok(Facts {
@@ -468,8 +513,36 @@ fn read_node(
         indexed,
         reference: Some(node.reference()),
         total: grouped_total(fields.input_index),
+        genesis: genesis_refs(fields.input_index),
+        inputs: direct,
         ..Facts::plain(node.reference().node_digest, input.scope_cover_digest)
     })
+}
+
+/// An `InputIndex` CPN1 has the consumer's Endogenous class and no
+/// `SourceGenesis` input: presentation inputs never flow through an
+/// Endogenous group (ADR-129 section 3) and genesis is the sole input of an
+/// empty cut's Observation CPN1 (R9.3).
+fn check_index(fields: &CommunityNativeNodeInputV1<'_>, observation: bool) -> Result<(), Error> {
+    let plain = fields.dependency_class == RecordedDependencyClassV1::EndogenousRecomputed
+        && genesis_refs(fields.input_index) == 0;
+    if observation || plain {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// How many `SourceGenesis` refs a direct input index holds.
+fn genesis_refs(index: CommunityInputIndexV1<'_>) -> usize {
+    match index {
+        CommunityInputIndexV1::Direct(inputs) => inputs
+            .iter()
+            .flatten()
+            .filter(|input| matches!(input, CommunityTypedInputRefV1::SourceGenesis { .. }))
+            .count(),
+        _ => 0,
+    }
 }
 
 /// The leaf total a grouped input index declares.
@@ -608,7 +681,51 @@ fn check_facts(read: &[Read]) -> Result<(), Error> {
 /// Observation CPN1 and the closure.
 fn check_links(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
     check_partition(read, edges)?;
+    check_proof(read, edges)?;
     check_closure(read, edges)
+}
+
+/// The CPE1 is tied to the Observation CPN1 and its COV1: the CES1 inputs of
+/// the Observation CPN1 (direct, or the leaves of its groups) are the CES1s of
+/// the CPE1's rows, `SourceGenesis` is its sole input exactly when there are
+/// no rows, and the COV1 is the one the CPE1 observes.
+fn check_proof(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
+    let holds = read
+        .iter()
+        .filter_map(|read| read.facts.proof.as_ref())
+        .all(|proof| {
+            let value = read
+                .iter()
+                .filter(|read| read.magic == *b"COV1")
+                .all(|read| read.facts.logical == proof.value);
+            let nodes = read
+                .iter()
+                .zip(edges)
+                .filter(|(node, _)| node.facts.observation)
+                .all(|(node, children)| observes(proof, node, (children.as_slice(), read)));
+            value && nodes
+        });
+    if holds {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// Whether the Observation CPN1 `node`, with its resolved `children` among
+/// `read`, observes the CES1s of the rows of `proof`.
+fn observes(proof: &ProofFacts, node: &Read, (children, read): (&[usize], &[Read])) -> bool {
+    let mut inputs: Vec<&Child> = node.facts.inputs.iter().collect();
+    inputs.extend(
+        children
+            .iter()
+            .filter_map(|child| read[*child].facts.indexed.as_ref())
+            .flat_map(|indexed| indexed.leaves.iter()),
+    );
+    inputs.sort();
+    let mut rows: Vec<&Child> = proof.rows.iter().collect();
+    rows.sort();
+    inputs == rows && (node.facts.genesis == 1) == rows.is_empty()
 }
 
 /// Every record but a CES1 carries the Observation CPN1's CAR1 provenance, the
