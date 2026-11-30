@@ -45,7 +45,6 @@ impl Reducer for EvalReducer {
         match event.event_type.as_str() {
             EVENT_TYPE_PREDICTION => {
                 increment(state, "n_predictions");
-                // Decode CBOR payload; skip silently on decode error.
                 if let Ok(p) =
                     ciborium::from_reader::<PredictionPayload, _>(event.payload.as_slice())
                 {
@@ -58,7 +57,6 @@ impl Reducer for EvalReducer {
             }
             EVENT_TYPE_OUTCOME => {
                 increment(state, "n_outcomes");
-                // Decode CBOR payload; skip silently on decode error.
                 if let Ok(o) = ciborium::from_reader::<OutcomePayload, _>(event.payload.as_slice())
                 {
                     let record = serde_json::json!({
@@ -73,7 +71,6 @@ impl Reducer for EvalReducer {
     }
 }
 
-/// Add one to a counter field, treating an absent or non-integer field as 0.
 fn increment(state: &mut State, key: &str) {
     let n = state
         .get(key)
@@ -82,10 +79,6 @@ fn increment(state: &mut State, key: &str) {
     state.set(key, serde_json::json!(n + 1));
 }
 
-/// Append one record to an array field in place, without cloning the array.
-///
-/// An absent or non-array field becomes a one-record array, exactly as the
-/// earlier clone-and-reset fold produced.
 fn append(state: &mut State, key: &str, record: serde_json::Value) {
     if let Some(serde_json::Value::Array(records)) = state.fields.get_mut(key) {
         records.push(record);
