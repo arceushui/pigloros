@@ -45,7 +45,7 @@ use pos_core::{
     error::CoreError, ids::TimelineId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
     KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionState, MAIN_DB};
 
 use super::erasure_fence_rows::require_no_erasure_fence_rows;
 use super::{
@@ -337,6 +337,21 @@ fn read_staging_rows(conn: &Connection) -> Result<Vec<StagedRowV1>, CoreError> {
         .and_then(|raw| raw.into_iter().map(parse_row).collect())
 }
 
+/// Rolls the read snapshot back on every exit, including a panic in the read.
+///
+/// On the normal path the snapshot is already closed and this does nothing.
+struct SnapshotGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl Drop for SnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.conn.is_autocommit() {
+            drop(self.conn.execute_batch("ROLLBACK"));
+        }
+    }
+}
+
 /// Delete exactly the record `(owner_id, epoch, store_file_id)` and report
 /// whether it existed.
 fn delete_record(
@@ -376,41 +391,61 @@ impl SqliteStore {
     }
 
     /// Run `operation` inside this store's own `BEGIN IMMEDIATE`, or a
-    /// savepoint when the caller already holds a transaction (such as
+    /// savepoint when the caller already holds a WRITE transaction (such as
     /// `QualifiedSqliteStoreV1::guarded`).
     ///
-    /// The inventory data version check that every other durable write makes
-    /// runs first. Each error is sealed to a fixed message.
+    /// Any other open transaction, such as a deferred read transaction or a
+    /// leaked snapshot, refuses and writes nothing. The inventory data
+    /// version check that every other durable write makes runs first. Each
+    /// error is sealed to a fixed message.
     fn staging_transaction<T>(
         &self,
         operation: impl FnOnce(&Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
-        begin_immediate_scope(&self.conn)
-            .map_err(|error| sealed(&error))
-            .and_then(|scope| {
-                let result = self
-                    .validate_erasure_inventory_data_version()
-                    .and_then(|()| operation(self));
-                finish_immediate_scope(&self.conn, scope, result).map_err(|error| sealed(&error))
-            })
+        (self.conn.is_autocommit()
+            || matches!(
+                self.conn.transaction_state(Some(MAIN_DB)),
+                Ok(TransactionState::Write)
+            ))
+        .then_some(())
+        .ok_or_else(refusal)
+        .and_then(|()| begin_immediate_scope(&self.conn).map_err(|error| sealed(&error)))
+        .and_then(|scope| {
+            let result = self
+                .validate_erasure_inventory_data_version()
+                .and_then(|()| operation(self));
+            finish_immediate_scope(&self.conn, scope, result).map_err(|error| sealed(&error))
+        })
     }
 
     /// Run `operation` inside a read snapshot (`BEGIN DEFERRED`), or directly
-    /// inside the caller's existing transaction/snapshot when one is active.
+    /// inside the caller's existing transaction when one is open.
     ///
-    /// Does not acquire a writer lock and does not run the write-side
-    /// inventory data version check. Each error is sealed to a fixed message.
+    /// Takes no writer lock. The inventory data version check runs first,
+    /// inside the snapshot. The snapshot is always rolled back: a failed
+    /// rollback is an unknown outcome, and a panic in `operation` rolls back
+    /// through [`SnapshotGuard`]. Each error is sealed to a fixed message.
     fn read_snapshot<T>(
         &self,
         operation: impl FnOnce(&Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
+        let checked = |store: &Self| {
+            store
+                .validate_erasure_inventory_data_version()
+                .and_then(|()| operation(store))
+        };
         if self.conn.is_autocommit() {
-            stored(self.conn.execute_batch("BEGIN DEFERRED"))?;
-            let result = operation(self);
-            drop(self.conn.execute_batch("ROLLBACK"));
-            result.map_err(|error| sealed(&error))
+            stored(self.conn.execute_batch("BEGIN DEFERRED")).and_then(|()| {
+                let _guard = SnapshotGuard { conn: &self.conn };
+                let result = checked(self);
+                self.conn
+                    .execute_batch("ROLLBACK")
+                    .map_err(|_| CoreError::StorageOutcomeUnknown(OUTCOME_UNKNOWN.to_owned()))
+                    .and(result)
+                    .map_err(|error| sealed(&error))
+            })
         } else {
-            operation(self).map_err(|error| sealed(&error))
+            checked(self).map_err(|error| sealed(&error))
         }
     }
 
@@ -576,7 +611,8 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Fails closed for an absent or unreadable registry, an unparseable or
-    /// over-bound table, and a failed read snapshot.
+    /// over-bound table, a stale inventory data version, and a failed read
+    /// snapshot.
     pub fn read_subject_key_staging_records(
         &self,
     ) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
@@ -657,7 +693,7 @@ impl SqliteStore {
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
     /// ADR-091 subject owner, an epoch below 1 or above `i64::MAX`, and an
-    /// absent or unreadable registry.
+    /// absent or unreadable registry, and a stale inventory data version.
     pub fn subject_key_lifecycle(
         &self,
         owner_id: &str,
@@ -711,7 +747,7 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an absent or unreadable
-    /// registry.
+    /// registry and a stale inventory data version.
     pub fn pending_subject_key_destructions(&self) -> Result<PendingKeyDestructionsV1, CoreError> {
         self.read_snapshot(|store| {
             store.available_subject_registry().map(|registry| {
