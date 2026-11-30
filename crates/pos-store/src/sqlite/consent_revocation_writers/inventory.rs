@@ -1,0 +1,190 @@
+#![cfg(any(test, feature = "test-support"))]
+//! ADR-137 I5 steps 3 and 4: the startup readback of the journal rows.
+//!
+//! [`SqliteStore::verify_consent_revocation_journal`] reads every row in one
+//! `BEGIN IMMEDIATE` transaction behind the L6 fence. A `Committed` row on a
+//! frozen Timeline (E5) is verified by that Timeline's B6 row alone and no
+//! Event is read; any other `Committed` row must sit at its `requested_fence`
+//! in the stitched history with the exact revocation payload and binding
+//! digest. Step 5 (re-driving the `Pending` row) and step 6 (publication)
+//! belong to the Gateway coordinator and are not part of this readback.
+
+use std::time::Duration;
+
+use pos_core::EVENT_TYPE_CONSENT_REVOKED_V1;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use super::{
+    chain_coordinates, fence, read_raw, require, run_transaction, with_begin_retry, JournalRow,
+    Refusal, SqliteStore, ROW_COLUMNS, STATE_COMMITTED, STATE_PENDING,
+};
+use crate::sqlite::consent_revocation_checks::{
+    revocation_binding, sql_integer, stitched_segments, Segment,
+};
+use crate::sqlite::gateway_consent_lease::ConsentLeaseGenerationV1;
+
+/// The most rows the journal may hold (I6).
+const MAX_ROWS: usize = 2;
+
+/// The `(event_id, event_type, payload)` columns of one stored Event.
+type StoredEvent = (String, String, Vec<u8>);
+
+/// The two counts of the B6 row query.
+fn read_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64)> {
+    <(i64, i64)>::try_from(row)
+}
+
+/// The stored columns of one Event.
+fn read_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {
+    StoredEvent::try_from(row)
+}
+
+/// Every row of the journal, oldest first.
+fn all_rows(conn: &Connection) -> Result<Vec<JournalRow>, Refusal> {
+    conn.prepare(&format!(
+        "SELECT {ROW_COLUMNS} FROM consent_revocation_journal ORDER BY journal_seq"
+    ))
+    .and_then(|mut statement| {
+        statement
+            .query_map([], read_raw)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+    })
+    .map_err(Refusal::from)
+    .and_then(|raws| raws.into_iter().map(JournalRow::decode).collect())
+}
+
+/// Whether the exact Timeline has a B6 erasure fence row (`AccessFrozen` or later).
+///
+/// # Errors
+/// Returns [`Refusal::Indeterminate`] when the rows cannot be read and
+/// [`Refusal::Corrupt`] when a row for the Timeline does not parse.
+fn timeline_is_frozen(conn: &Connection, row: &JournalRow) -> Result<bool, Refusal> {
+    conn.query_row(
+        "SELECT count(*), COALESCE(SUM(typeof(erasure_request_id) = 'blob'
+                AND typeof(lifecycle_code) = 'integer'
+                AND lifecycle_code IN (2, 3, 4, 5, 6)), 0)
+         FROM erasure_fence_rows WHERE timeline_id = ?1",
+        params![row.request.timeline.to_string()],
+        read_counts,
+    )
+    .map_err(Refusal::from)
+    .and_then(|(rows, well_formed)| {
+        require(rows == well_formed, Refusal::Corrupt).map(|()| rows > 0)
+    })
+}
+
+/// The Event stored at logical sequence `logical` of the stitched chain, as `(id, type, payload)`.
+fn event_at(
+    conn: &Connection,
+    segments: &[Segment],
+    logical: u64,
+) -> Result<Option<StoredEvent>, Refusal> {
+    segments
+        .iter()
+        .find_map(|segment| segment.locate(logical))
+        .map_or(Ok(None), |(timeline, local)| {
+            conn.query_row(
+                "SELECT event_id, event_type, payload FROM events
+                 WHERE timeline_id = ?1 AND seq = ?2",
+                params![timeline.to_string(), sql_integer(local)],
+                read_stored,
+            )
+            .optional()
+            .map_err(Refusal::from)
+        })
+}
+
+/// The Event of the row's `requested_fence` in the stitched history, if any.
+fn stored_event(conn: &Connection, row: &JournalRow) -> Result<Option<StoredEvent>, Refusal> {
+    chain_coordinates(conn, row.request.timeline)
+        .and_then(|coordinates| stitched_segments(conn, &coordinates.chain))
+        .and_then(|segments| event_at(conn, &segments, row.requested_fence))
+}
+
+/// I5 step 3 for one `Committed` row on an unfrozen Timeline.
+fn verify_event(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+    row.event_id.ok_or(Refusal::Corrupt).and_then(|event_id| {
+        revocation_binding(&row.request, row.requested_fence).and_then(|binding| {
+            require(binding.digest == row.binding_digest, Refusal::Corrupt).and_then(|()| {
+                let expected = (
+                    event_id.to_string(),
+                    EVENT_TYPE_CONSENT_REVOKED_V1.to_owned(),
+                    binding.payload.as_slice().to_vec(),
+                );
+                stored_event(conn, row)
+                    .and_then(|stored| require(stored == Some(expected), Refusal::Corrupt))
+            })
+        })
+    })
+}
+
+/// I5 step 3 for one row: only a `Committed` row is checked.
+fn verify_committed(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+    if row.state != STATE_COMMITTED {
+        return Ok(());
+    }
+    timeline_is_frozen(conn, row).and_then(|frozen| {
+        if frozen {
+            Ok(())
+        } else {
+            verify_event(conn, row)
+        }
+    })
+}
+
+/// I5 step 3 over every row; any failure is an incomplete inventory.
+fn verify_committed_rows(conn: &Connection, rows: &[JournalRow]) -> Result<(), Refusal> {
+    rows.iter()
+        .try_for_each(|row| verify_committed(conn, row))
+        .map_err(|_| Refusal::InventoryIncomplete)
+}
+
+/// I5 step 4: no extra row, no newer generation and no terminal row that contradicts its fields.
+fn reject_extra_rows(
+    rows: &[JournalRow],
+    generation: ConsentLeaseGenerationV1,
+) -> Result<(), Refusal> {
+    require(rows.len() <= MAX_ROWS, Refusal::Corrupt)?;
+    require(
+        rows.iter().all(|row| row.generation <= generation.get()),
+        Refusal::Corrupt,
+    )?;
+    require(
+        rows.iter()
+            .all(|row| row.state == STATE_PENDING || row.receipt().is_ok()),
+        Refusal::Corrupt,
+    )
+}
+
+/// One I5 readback transaction body.
+fn inventory(conn: &Connection, generation: ConsentLeaseGenerationV1) -> Result<(), Refusal> {
+    fence(conn, generation)
+        .and_then(|()| all_rows(conn))
+        .and_then(|rows| {
+            verify_committed_rows(conn, &rows).and_then(|()| reject_extra_rows(&rows, generation))
+        })
+}
+
+impl SqliteStore {
+    /// ADR-137 I5 steps 3 and 4: verify every `Committed` row and reject extra rows.
+    ///
+    /// The transaction retries on the I4 schedule while it never begins.
+    ///
+    /// # Errors
+    /// Returns `Authority(LeaseFenced)` for a stale lease generation,
+    /// `InventoryIncomplete` when a `Committed` row cannot be verified (by its
+    /// B6 row on a frozen Timeline, otherwise by its Event), `Corrupt` for a
+    /// row that does not decode, a row of a newer generation, a third row or a
+    /// terminal row whose fields contradict each other, and
+    /// `RetryBoundExhausted` or `Indeterminate` for a transaction that never
+    /// began or whose outcome is unknown.
+    pub fn verify_consent_revocation_journal(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<(), Refusal> {
+        with_begin_retry(sleep, || {
+            run_transaction(&self.conn, |conn| inventory(conn, generation))
+        })
+    }
+}

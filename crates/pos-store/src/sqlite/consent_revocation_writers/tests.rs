@@ -16,8 +16,8 @@ use pos_core::{
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
 use super::{
-    run_transaction, with_begin_retry, Attempt, ConsentRevocationAppendRequestV1, Refusal,
-    BACKOFF_MILLIS,
+    gate_refusal, run_transaction, with_begin_retry, Attempt, ConsentRevocationAppendRequestV1,
+    Refusal, BACKOFF_MILLIS,
 };
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::sqlite::consent_revocation_checks::revocation_binding;
@@ -740,16 +740,34 @@ fn a_row_of_another_timeline_is_corrupt() -> TestResult {
 }
 
 #[test]
-fn a_store_without_its_erasure_gate_refuses_closed() -> TestResult {
+fn unavailable_containment_is_retried_on_the_schedule_and_never_indeterminate() -> TestResult {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
     world.store = world.store.without_erasure_gate();
-    let outcome = world.append(&request, operation_id, fence)?;
-    assert_eq!(outcome, Err(Refusal::Indeterminate));
+    let append = world.append_request(&request, operation_id, fence)?;
+    let mut sleeps = Vec::new();
+    let outcome = world
+        .store
+        .append_consent_revocation(&append, world.g1, &mut |delay| sleeps.push(delay));
+    assert_eq!(outcome, Err(Refusal::RetryBoundExhausted));
+    assert_eq!(sleeps, millis(&BACKOFF_MILLIS));
     assert_eq!(world.rows()?, vec![(1, None)]);
+    assert_eq!(world.revoked_events()?, 0);
     Ok(())
+}
+
+#[test]
+fn a_gate_refusal_other_than_unavailable_state_is_indeterminate() {
+    assert_eq!(
+        gate_refusal(pos_core::CoreError::ErasureContainmentUnavailable),
+        Attempt::NeverBegan
+    );
+    assert_eq!(
+        gate_refusal(pos_core::CoreError::ErasureAccessFrozen),
+        Attempt::Failed(Refusal::Indeterminate)
+    );
 }
 
 #[test]
@@ -1100,3 +1118,5 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
     assert_eq!(busy_timeout_millis(&world)?, default_busy_timeout_millis()?);
     Ok(())
 }
+
+mod inventory;

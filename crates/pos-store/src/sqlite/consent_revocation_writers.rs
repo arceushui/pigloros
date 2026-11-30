@@ -162,6 +162,19 @@ const fn require(condition: bool, refusal: Refusal) -> Result<(), Refusal> {
     }
 }
 
+/// Classify a refusal of the erasure gate (ADR-137 I4).
+///
+/// Unavailable containment state is transient: the fence refused before the
+/// transaction began or the row is idempotent, so the same `operation_id` is
+/// retried on the schedule and never becomes `Indeterminate`. Every other
+/// refusal leaves the outcome unproved.
+fn gate_refusal(error: pos_core::CoreError) -> Attempt {
+    match error {
+        pos_core::CoreError::ErasureContainmentUnavailable => Attempt::NeverBegan,
+        other => Attempt::Failed(Refusal::from(other)),
+    }
+}
+
 /// The L6 fence: the stored lease generation must equal `generation`.
 fn fence(conn: &Connection, generation: ConsentLeaseGenerationV1) -> Result<(), Refusal> {
     require_current_consent_lease_generation(conn, generation)
@@ -600,7 +613,9 @@ impl SqliteStore {
     /// generation mismatch or a row of another generation, `Corrupt` for a
     /// draft that is not the row's canonical revocation, `NoConsent`,
     /// `UnknownOperation`, `RetryBoundExhausted`, and `Indeterminate` for any
-    /// store refusal, including an erasure fence refusal.
+    /// store refusal other than unavailable erasure containment state, which
+    /// is transient and retried like a transaction that never began
+    /// (`RetryBoundExhausted` once the schedule runs out).
     pub fn append_consent_revocation(
         &self,
         request: &ConsentRevocationAppendRequestV1,
@@ -640,7 +655,7 @@ impl SqliteStore {
                     },
                 )
             })
-            .map_err(|error| Attempt::from(Refusal::from(error)))
+            .map_err(gate_refusal)
             .and_then(std::convert::identity)
             .and_then(|decision| match decision {
                 Decision::Done(appended) => Ok(appended),
@@ -794,6 +809,8 @@ impl SqliteStore {
         })
     }
 }
+
+mod inventory;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

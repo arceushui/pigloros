@@ -291,6 +291,11 @@ pub enum ErasureProtectedOperationV1 {
     PluginInput,
     /// Create a Fork whose lineage may extend an erasure scope.
     Fork,
+    /// Append a Gateway-signed `consent.revoked.v1` Event (ADR-137 E1).
+    ///
+    /// This is the one operation admitted from `AccessFrozen` onward. It is
+    /// still refused while containment state is unavailable.
+    ConsentRevocationAppend,
 }
 
 /// Payload-free containment failures returned by the #186 host gate.
@@ -1386,11 +1391,29 @@ impl ErasureContainmentGateV1 {
     fn authorize_state(
         &self,
         timeline: TimelineId,
-        _operation: ErasureProtectedOperationV1,
+        operation: ErasureProtectedOperationV1,
         authority: &ErasureGateStateV1,
     ) -> Result<(), ErasureContainmentErrorV1> {
+        if operation == ErasureProtectedOperationV1::ConsentRevocationAppend {
+            return self.authorize_revocation_state(timeline, authority);
+        }
         Self::reject_frozen_timeline(authority, timeline)?;
         self.authorize_unfrozen_state(timeline, authority)
+    }
+
+    /// ADR-137 E1: admit the revocation append from `AccessFrozen` onward.
+    ///
+    /// Only the frozen refusal is lifted; an unavailable containment state
+    /// still refuses.
+    fn authorize_revocation_state(
+        &self,
+        timeline: TimelineId,
+        authority: &ErasureGateStateV1,
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        match self.authorize_unfrozen_state(timeline, authority) {
+            Err(ErasureContainmentErrorV1::AccessFrozen) => Ok(()),
+            other => other,
+        }
     }
 
     fn authorize_unfrozen_state(
