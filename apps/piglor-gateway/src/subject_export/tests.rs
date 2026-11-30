@@ -20,7 +20,7 @@ use super::*;
 use crate::{
     decision_preview::tests::store_path,
     executor::decision_preview::tests::{actor, entity, PRINCIPAL},
-    executor::subject_export::tests::EVENTS,
+    executor::subject_export::tests::{MustV1, EVENTS},
     local_principal::{
         local_gateway, provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
         LocalPrincipalProvisionV1,
@@ -32,8 +32,6 @@ use crate::{
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
 /// The golden GMP1 digest of the Local profile.
 const LOCAL_DIGEST: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 
@@ -44,37 +42,40 @@ struct ServedExport {
     consent: EntityId,
 }
 
-async fn send(
+async fn send_export_request(
     app: &Router,
     method: &str,
     uri: &str,
     body: Option<&Value>,
-) -> TestResult<(StatusCode, Value)> {
+) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header(ACTOR_ENTITY_HEADER, actor()?.to_string())
+        .header(ACTOR_ENTITY_HEADER, actor().must().to_string())
         .header("content-type", "application/json");
     if body.is_some() {
         builder = builder.header("idempotency-key", "revoke");
     }
-    let request =
-        builder.body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))?;
-    let response = app.clone().oneshot(request).await?;
+    let request = builder
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .must();
+    let response = app.clone().oneshot(request).await.must();
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
-    Ok((
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .must();
+    (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    ))
+    )
 }
 
 /// The fixture Principal with one consent the actor grants itself over
 /// timeline creation, with `export_permitted` as given.
-fn provision(export_permitted: bool) -> TestResult<LocalPrincipalProvisionV1> {
-    let actor = actor()?;
-    Ok(LocalPrincipalProvisionV1::try_new_provisioned(
-        &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
+fn provision_export(export_permitted: bool) -> LocalPrincipalProvisionV1 {
+    let actor = actor().must();
+    LocalPrincipalProvisionV1::try_new_provisioned(
+        &PrincipalRefV1::try_new(PRINCIPAL, "local").must(),
         [actor],
         [
             GatewayOperationV1::CREATE_DECISION_PREVIEW,
@@ -93,15 +94,17 @@ fn provision(export_permitted: bool) -> TestResult<LocalPrincipalProvisionV1> {
             }],
         }),
         None,
-    )?)
+    )
+    .must()
 }
 
-async fn served(directory: &tempfile::TempDir, export_permitted: bool) -> TestResult<ServedExport> {
-    let path = store_path(directory)?;
+async fn served_export(directory: &tempfile::TempDir, export_permitted: bool) -> ServedExport {
+    let path = store_path(directory).must();
     bind_test_store(
-        &mut SqliteStore::open(&path)?,
+        &mut SqliteStore::open(&path).must(),
         GatewayModeProfileIdV1::Local,
-    )?;
+    )
+    .must();
     let host = || {
         open_recovered_erasure_host(
             StoreConfig::Sqlite { path: path.clone() },
@@ -109,48 +112,50 @@ async fn served(directory: &tempfile::TempDir, export_permitted: bool) -> TestRe
             &ErasureCoordinatorCompositionV1::closed(),
         )
     };
-    provision_on_host(&mut host()?, &provision(export_permitted)?)?;
+    provision_on_host(&mut host().must(), &provision_export(export_permitted)).must();
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(test_attach_host(host()?, &binding), None, &binding)?;
+    let gateway = local_gateway(test_attach_host(host().must(), &binding), None, &binding).must();
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),
         ledger_write: LedgerWriteMode::Disabled,
     });
-    let (_, session) = send(&app, "GET", "/v1/session", None).await?;
+    let (_, session) = send_export_request(&app, "GET", "/v1/session", None).await;
     let consent = session["consents"][0]["consent_ref"]
         .as_str()
-        .ok_or("the Principal discloses its consent")?;
-    Ok(ServedExport {
-        consent: entity(consent)?,
+        .ok_or("the Principal discloses its consent")
+        .must();
+    ServedExport {
+        consent: entity(consent).must(),
         gateway,
         app,
-    })
+    }
 }
 
 /// A permit of the fixture actor for `operation`.
-async fn permit(
+async fn operation_permit(
     gateway: &Gateway,
     operation: GatewayOperationV1,
-) -> TestResult<GatewayOperationPermitV1> {
-    Ok(gateway
-        .authorize_operation(operation, Some(actor()?), None, None)
-        .await?)
+) -> GatewayOperationPermitV1 {
+    gateway
+        .authorize_operation(operation, Some(actor().must()), None, None)
+        .await
+        .must()
 }
 
 /// A consent-bound permit: the fixture consent governs timeline creation.
-async fn consented(gateway: &Gateway) -> TestResult<GatewayOperationPermitV1> {
-    permit(gateway, GatewayOperationV1::CREATE_TIMELINE).await
+async fn consented(gateway: &Gateway) -> GatewayOperationPermitV1 {
+    operation_permit(gateway, GatewayOperationV1::CREATE_TIMELINE).await
 }
 
 /// A permit decided on the root chain, where no consent governs.
-async fn rooted(gateway: &Gateway) -> TestResult<GatewayOperationPermitV1> {
-    permit(gateway, GatewayOperationV1::CREATE_DECISION_PREVIEW).await
+async fn rooted(gateway: &Gateway) -> GatewayOperationPermitV1 {
+    operation_permit(gateway, GatewayOperationV1::CREATE_DECISION_PREVIEW).await
 }
 
 /// Create one root owned by the fixture actor, holding one Event.
-async fn owned(gateway: &Gateway) -> TestResult<TimelineId> {
-    let actor = actor()?;
+async fn owned_export_root(gateway: &Gateway) -> TimelineId {
+    let actor = actor().must();
     let created = gateway
         .store
         .subject_export_command(move |host| {
@@ -159,14 +164,15 @@ async fn owned(gateway: &Gateway) -> TestResult<TimelineId> {
                 .and_then(|mut commands| commands.create_owned_timeline("t", actor)))
         })
         .await
-        .map_err(|error| format!("{error:?}"))?
-        .map_err(|error| format!("{error:?}"))??;
-    Ok(created.id())
+        .must()
+        .must()
+        .must();
+    created.id()
 }
 
 /// Whether the store records the `exports` Timeline.
-async fn exports_recorded(gateway: &Gateway) -> TestResult<bool> {
-    Ok(gateway
+async fn exports_recorded(gateway: &Gateway) -> bool {
+    gateway
         .store
         .subject_export_command(|host| {
             Ok(host
@@ -174,46 +180,50 @@ async fn exports_recorded(gateway: &Gateway) -> TestResult<bool> {
                 .and_then(|mut commands| commands.records_timeline(subject_exports_timeline())))
         })
         .await
-        .map_err(|error| format!("{error:?}"))?
-        .map_err(|error| format!("{error:?}"))??)
+        .must()
+        .must()
+        .must()
 }
 
-fn refused<T: std::fmt::Debug>(result: Result<T, SubjectExportFailureV1>) -> String {
+fn refused_text<T: std::fmt::Debug>(result: Result<T, SubjectExportFailureV1>) -> String {
     result
         .err()
         .map_or_else(String::new, |error| format!("{error:?}"))
 }
 
-fn admitted<T>(result: Result<T, SubjectExportFailureV1>) -> Result<T, String> {
+fn admitted_export<T>(result: Result<T, SubjectExportFailureV1>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
 }
 
 /// The ADN1 denial outcomes the store at `directory` recorded.
-fn denial_outcomes(directory: &tempfile::TempDir) -> TestResult<Vec<AuthorizationOutcomeV1>> {
-    Ok(SqliteStore::open(&store_path(directory)?)?
-        .load_authorization_denials(0, MAX_AUTHORIZATION_DENIALS_PER_READ)?
+fn denial_outcomes(directory: &tempfile::TempDir) -> Vec<AuthorizationOutcomeV1> {
+    SqliteStore::open(&store_path(directory).must())
+        .must()
+        .load_authorization_denials(0, MAX_AUTHORIZATION_DENIALS_PER_READ)
+        .must()
         .into_iter()
         .filter_map(|(_, evidence)| match evidence {
             AuthorizationDenialEvidenceV1::Denial(record) => Some(record.outcome()),
             AuthorizationDenialEvidenceV1::Suppressed(_) => None,
         })
-        .collect())
+        .collect()
 }
 
 #[tokio::test]
-async fn an_export_is_admitted_retried_and_read_through_the_gateway() -> TestResult {
-    let directory = tempfile::tempdir()?;
+async fn an_export_is_admitted_retried_and_read_through_the_gateway() {
+    let directory = tempfile::tempdir().must();
     let ServedExport {
         gateway,
         app,
         consent,
-    } = served(&directory, true).await?;
-    owned(&gateway).await?;
-    let receipt = admitted(
+    } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
+    let receipt = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await?, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
             .await,
-    )?;
+    )
+    .must();
     assert_eq!(
         receipt.idempotency_key_digest,
         *blake3::hash(b"k-1").as_bytes()
@@ -225,55 +235,58 @@ async fn an_export_is_admitted_retried_and_read_through_the_gateway() -> TestRes
         LOCAL_DIGEST
     );
     // An exact retry is answered with the identical receipt.
-    let retried = admitted(
+    let retried = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await?, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
             .await,
-    )?;
+    )
+    .must();
     assert_eq!(retried, receipt);
-    let page = admitted(
+    let page = admitted_export(
         gateway
-            .read_subject_export(rooted(&gateway).await?, receipt.export_id, None)
+            .read_subject_export(rooted(&gateway).await, receipt.export_id, None)
             .await,
-    )?;
+    )
+    .must();
     assert_eq!(page.claim.consent_ref.inner(), consent.inner());
     assert_eq!(page.claim.consent_digest, receipt.consent);
     assert_eq!((page.member_count, page.next), (2, None));
-    let bytes = admitted(
+    let bytes = admitted_export(
         gateway
-            .read_subject_export_member(rooted(&gateway).await?, receipt.export_id, 1)
+            .read_subject_export_member(rooted(&gateway).await, receipt.export_id, 1)
             .await,
-    )?;
+    )
+    .must();
     let content = page.members[1]
         .content
-        .ok_or("a readable member has bytes")?;
-    assert_eq!(content.byte_size, u64::try_from(bytes.len())?);
+        .ok_or("a readable member has bytes")
+        .must();
+    assert_eq!(content.byte_size, u64::try_from(bytes.len()).must());
     // The exports Timeline is a host Timeline: no client route reaches it.
-    let (status, problem) = send(
+    let (status, problem) = send_export_request(
         &app,
         "GET",
         &format!("/v1/timelines/{}/events", subject_exports_timeline()),
         None,
     )
-    .await?;
+    .await;
     assert_eq!(
         (status, problem["code"].clone()),
         (StatusCode::NOT_FOUND, json!("not-found-or-unavailable"))
     );
-    gateway.shutdown().await?;
+    gateway.shutdown().await.must();
     drop(gateway);
-    Ok(())
 }
 
 /// ADR-142 P3: a decision on the root chain, where no consent governs
 /// `export.create`, is `403 consent-invalid`, recorded as an ADN1 denial
 /// with outcome `ConsentMissing`; nothing is recorded on the store.
 #[tokio::test]
-async fn a_decision_on_the_root_chain_is_a_recorded_consent_denial() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let ServedExport { gateway, .. } = served(&directory, true).await?;
+async fn a_decision_on_the_root_chain_is_a_recorded_consent_denial() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
     let refusal = gateway
-        .admit_subject_export(rooted(&gateway).await?, "k-1", EVENTS)
+        .admit_subject_export(rooted(&gateway).await, "k-1", EVENTS)
         .await;
     assert!(
         matches!(
@@ -284,24 +297,23 @@ async fn a_decision_on_the_root_chain_is_a_recorded_consent_denial() -> TestResu
         ),
         "{refusal:?}"
     );
-    assert!(!exports_recorded(&gateway).await?);
-    gateway.shutdown().await?;
+    assert!(!exports_recorded(&gateway).await);
+    gateway.shutdown().await.must();
     drop(gateway);
     assert_eq!(
-        denial_outcomes(&directory)?,
+        denial_outcomes(&directory),
         [AuthorizationOutcomeV1::ConsentMissing]
     );
-    Ok(())
 }
 
 /// ADR-142 P3: a covering consent without `export_permitted` is a recorded
 /// `ConsentMissing` denial too.
 #[tokio::test]
-async fn a_consent_without_export_permitted_is_a_recorded_denial() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let ServedExport { gateway, .. } = served(&directory, false).await?;
+async fn a_consent_without_export_permitted_is_a_recorded_denial() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, false).await;
     let refusal = gateway
-        .admit_subject_export(consented(&gateway).await?, "k-1", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
         .await;
     assert!(
         matches!(
@@ -312,84 +324,87 @@ async fn a_consent_without_export_permitted_is_a_recorded_denial() -> TestResult
         ),
         "{refusal:?}"
     );
-    gateway.shutdown().await?;
+    gateway.shutdown().await.must();
     drop(gateway);
     assert_eq!(
-        denial_outcomes(&directory)?,
+        denial_outcomes(&directory),
         [AuthorizationOutcomeV1::ConsentMissing]
     );
-    Ok(())
 }
 
 /// ADR-142 P33: one build at a time store-wide, shared by the three
 /// Gateway-level functions; an exact retry builds nothing and is answered.
 #[tokio::test]
-async fn one_build_runs_at_a_time_store_wide() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let ServedExport { gateway, .. } = served(&directory, true).await?;
-    let receipt = admitted(
+async fn one_build_runs_at_a_time_store_wide() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    let receipt = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await?, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
             .await,
-    )?;
+    )
+    .must();
     let slot = ExportBuildSlotV1::take_export_build_slot(&gateway.subject_exports.building)
-        .ok_or("the slot is free")?;
+        .ok_or("the slot is free")
+        .must();
     assert!(ExportBuildSlotV1::take_export_build_slot(&gateway.subject_exports.building).is_none());
     let fresh = gateway
-        .admit_subject_export(consented(&gateway).await?, "k-2", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-2", EVENTS)
         .await;
-    assert_eq!(refused(fresh), "BuildBusy");
+    assert_eq!(refused_text(fresh), "BuildBusy");
     let retried = gateway
-        .admit_subject_export(consented(&gateway).await?, "k-1", EVENTS)
+        .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
         .await;
-    assert_eq!(admitted(retried)?, receipt);
+    assert_eq!(admitted_export(retried).must(), receipt);
     let read = gateway
-        .read_subject_export(rooted(&gateway).await?, receipt.export_id, None)
+        .read_subject_export(rooted(&gateway).await, receipt.export_id, None)
         .await;
-    assert_eq!(refused(read), "BuildBusy");
+    assert_eq!(refused_text(read), "BuildBusy");
     let member = gateway
-        .read_subject_export_member(rooted(&gateway).await?, receipt.export_id, 0)
+        .read_subject_export_member(rooted(&gateway).await, receipt.export_id, 0)
         .await;
-    assert_eq!(refused(member), "BuildBusy");
+    assert_eq!(refused_text(member), "BuildBusy");
     drop(slot);
-    admitted(
+    admitted_export(
         gateway
-            .read_subject_export(rooted(&gateway).await?, receipt.export_id, None)
+            .read_subject_export(rooted(&gateway).await, receipt.export_id, None)
             .await,
-    )?;
-    gateway.shutdown().await?;
+    )
+    .must();
+    gateway.shutdown().await.must();
     drop(gateway);
-    Ok(())
 }
 
 /// ADR-142 P4, P39 and D7: once the stored consent is revoked a member read
 /// is a recorded `403 revoked` that takes no build slot, while `getExport`
 /// stays answered.
 #[tokio::test]
-async fn a_member_read_after_revocation_is_refused_before_the_slot() -> TestResult {
-    let directory = tempfile::tempdir()?;
+async fn a_member_read_after_revocation_is_refused_before_the_slot() {
+    let directory = tempfile::tempdir().must();
     let ServedExport {
         gateway,
         app,
         consent,
-    } = served(&directory, true).await?;
-    let receipt = admitted(
+    } = served_export(&directory, true).await;
+    let receipt = admitted_export(
         gateway
-            .admit_subject_export(consented(&gateway).await?, "k-1", EVENTS)
+            .admit_subject_export(consented(&gateway).await, "k-1", EVENTS)
             .await,
-    )?;
-    let (status, _) = send(
+    )
+    .must();
+    let (status, _) = send_export_request(
         &app,
         "POST",
         "/v1/me/consent-revocations",
         Some(&json!({"consent_ref": consent.to_string()})),
     )
-    .await?;
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     let slot = ExportBuildSlotV1::take_export_build_slot(&gateway.subject_exports.building)
-        .ok_or("the slot is free")?;
+        .ok_or("the slot is free")
+        .must();
     let member = gateway
-        .read_subject_export_member(rooted(&gateway).await?, receipt.export_id, 0)
+        .read_subject_export_member(rooted(&gateway).await, receipt.export_id, 0)
         .await;
     assert!(
         matches!(
@@ -401,32 +416,32 @@ async fn a_member_read_after_revocation_is_refused_before_the_slot() -> TestResu
         "{member:?}"
     );
     let unknown = gateway
-        .read_subject_export_member(rooted(&gateway).await?, EventId::new(), 0)
+        .read_subject_export_member(rooted(&gateway).await, EventId::new(), 0)
         .await;
-    assert_eq!(refused(unknown), "NotFound");
+    assert_eq!(refused_text(unknown), "NotFound");
     drop(slot);
-    admitted(
+    admitted_export(
         gateway
-            .read_subject_export(rooted(&gateway).await?, receipt.export_id, None)
+            .read_subject_export(rooted(&gateway).await, receipt.export_id, None)
             .await,
-    )?;
-    gateway.shutdown().await?;
+    )
+    .must();
+    gateway.shutdown().await.must();
     drop(gateway);
     assert_eq!(
-        denial_outcomes(&directory)?,
+        denial_outcomes(&directory),
         [AuthorizationOutcomeV1::RevokedAtFence]
     );
-    Ok(())
 }
 
 /// ADR-142 P28 and P30 on the `ExecutorStore::Host` composition: a passed
 /// build deadline is the time-bound answer and a size refusal the
 /// `ExportBuildTooLarge` variant, and neither appends anything.
 #[tokio::test]
-async fn the_build_bounds_hold_on_the_host_composition() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let ServedExport { gateway, .. } = served(&directory, true).await?;
-    owned(&gateway).await?;
+async fn the_build_bounds_hold_on_the_host_composition() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    owned_export_root(&gateway).await;
     let expired = gateway
         .clone()
         .with_subject_export_limits_for_test(ExportLimitsV1 {
@@ -434,10 +449,10 @@ async fn the_build_bounds_hold_on_the_host_composition() -> TestResult {
             ..ExportLimitsV1::SERVED
         });
     let late = expired
-        .admit_subject_export(consented(&expired).await?, "k-1", EVENTS)
+        .admit_subject_export(consented(&expired).await, "k-1", EVENTS)
         .await;
     assert_eq!(
-        refused(late),
+        refused_text(late),
         "Gateway(EventReadTimeExceeded { maximum_micros: 0 })"
     );
     let small = gateway
@@ -447,24 +462,23 @@ async fn the_build_bounds_hold_on_the_host_composition() -> TestResult {
             ..ExportLimitsV1::SERVED
         });
     let large = small
-        .admit_subject_export(consented(&small).await?, "k-1", EVENTS)
+        .admit_subject_export(consented(&small).await, "k-1", EVENTS)
         .await;
     assert_eq!(
-        refused(large),
+        refused_text(large),
         "Gateway(ExportBuildTooLarge { maximum: 0 })"
     );
-    assert!(!exports_recorded(&gateway).await?);
+    assert!(!exports_recorded(&gateway).await);
     drop((expired, small));
-    gateway.shutdown().await?;
+    gateway.shutdown().await.must();
     drop(gateway);
-    Ok(())
 }
 
 #[tokio::test]
-async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let ServedExport { gateway, .. } = served(&directory, true).await?;
-    let open = Gateway::new(pos_store::open_store(StoreConfig::Memory)?);
+async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    let open = Gateway::new(pos_store::open_store(StoreConfig::Memory).must());
     let undecided = || {
         open.authorize_operation(
             GatewayOperationV1::READ_SESSION,
@@ -475,25 +489,25 @@ async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() -> Te
     };
     let unavailable = "Gateway(AuthorizationUnavailable)";
     assert_eq!(
-        refused(
+        refused_text(
             gateway
-                .admit_subject_export(undecided().await?, "k-1", EVENTS)
+                .admit_subject_export(undecided().await.must(), "k-1", EVENTS)
                 .await
         ),
         unavailable
     );
     assert_eq!(
-        refused(
+        refused_text(
             gateway
-                .read_subject_export(undecided().await?, EventId::new(), None)
+                .read_subject_export(undecided().await.must(), EventId::new(), None)
                 .await
         ),
         unavailable
     );
     assert_eq!(
-        refused(
+        refused_text(
             gateway
-                .read_subject_export_member(undecided().await?, EventId::new(), 0)
+                .read_subject_export_member(undecided().await.must(), EventId::new(), 0)
                 .await
         ),
         unavailable
@@ -503,18 +517,18 @@ async fn an_export_fails_closed_without_a_decision_a_host_or_an_executor() -> Te
         format!("{hostless:?}"),
         "Ok(Err(Store(ErasureContainmentUnavailable)))"
     );
-    open.shutdown().await?;
+    open.shutdown().await.must();
     drop(open);
     let outcome = {
-        let permit = consented(&gateway).await?;
+        let permit = consented(&gateway).await;
         gateway
             .store
             .shutdown()
             .await
-            .map_err(|error| format!("{error:?}"))?;
-        refused(gateway.admit_subject_export(permit, "k-1", EVENTS).await)
+            .map_err(|error| format!("{error:?}"))
+            .must();
+        refused_text(gateway.admit_subject_export(permit, "k-1", EVENTS).await)
     };
     assert_eq!(outcome, "Gateway(StoreExecutorClosed)");
     drop(gateway);
-    Ok(())
 }

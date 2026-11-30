@@ -2,7 +2,7 @@
 //! test plan). The fixtures are shared with the Gateway-level tests of
 //! [`crate::subject_export`].
 
-use std::error::Error;
+use std::{fmt::Debug, io::Write};
 
 use pos_core::{
     ErasureRecoveryLimitsV1, ErasureReplayClaimV1, GatewayModeBindingHostV1,
@@ -23,8 +23,6 @@ use crate::{
     mode_profile::{test_attach_host, test_binding, test_bound_host, GatewayModeProfileIdV1},
 };
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
 /// The Principal of every fixture claim.
 pub(crate) const PRINCIPAL: [u8; 16] = [9; 16];
 /// The `events`-only request, the one a store without P6 can admit.
@@ -43,41 +41,62 @@ const UNAVAILABLE_BINDING: &str =
 const LOCAL_DIGEST: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 const AIR_GAPPED_DIGEST: &str = "455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5";
 
-fn digest_of(text: &str) -> Result<[u8; 32], String> {
+fn export_digest_of(text: &str) -> [u8; 32] {
     let mut bytes = [0; 32];
     for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        let pair = std::str::from_utf8(pair).map_err(|error| error.to_string())?;
-        *byte = u8::from_str_radix(pair, 16).map_err(|error| error.to_string())?;
+        let pair = std::str::from_utf8(pair)
+            .map_err(|error| error.to_string())
+            .must();
+        *byte = u8::from_str_radix(pair, 16)
+            .map_err(|error| error.to_string())
+            .must();
     }
-    Ok(bytes)
+    bytes
+}
+
+/// The value of a fixture result; a failure stops the test with the error
+/// written to stderr.
+pub(crate) trait MustV1<T> {
+    /// The value, or the test stops.
+    fn must(self) -> T;
+}
+
+impl<T, E: Debug> MustV1<T> for Result<T, E> {
+    fn must(self) -> T {
+        self.unwrap_or_else(|error| {
+            drop(writeln!(std::io::stderr(), "fixture failed: {error:?}"));
+            std::panic::resume_unwind(Box::new(format!("{error:?}")))
+        })
+    }
 }
 
 /// The value of an export result, or its refusal as a test error.
-pub(crate) fn ok<T>(result: ExportResult<T>) -> Result<T, String> {
+pub(crate) fn export_ok<T>(result: ExportResult<T>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
 }
 
 /// The refusal of an export result, as text.
-pub(crate) fn refusal<T>(result: ExportResult<T>) -> String {
+pub(crate) fn refusal_text<T>(result: ExportResult<T>) -> String {
     result
         .err()
         .map_or_else(String::new, |error| format!("{error:?}"))
 }
 
-fn unbound_host() -> TestResult<ErasureExecutionHostV1> {
-    Ok(ErasureExecutionHostV1::open_verified_empty(
+fn unbound_host() -> ErasureExecutionHostV1 {
+    ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Memory,
         ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?)
+    )
+    .must()
 }
 
-fn host() -> TestResult<ErasureExecutionHostV1> {
-    let mut host = unbound_host()?;
+fn export_host() -> ErasureExecutionHostV1 {
+    let mut host = unbound_host();
     drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
-    Ok(host)
+    host
 }
 
-fn admission(limits: ExportLimitsV1) -> ExportAdmissionV1 {
+fn export_admission_of(limits: ExportLimitsV1) -> ExportAdmissionV1 {
     ExportAdmissionV1 {
         limits,
         quota: Arc::default(),
@@ -86,7 +105,11 @@ fn admission(limits: ExportLimitsV1) -> ExportAdmissionV1 {
 }
 
 /// A fresh request of `actor` under `key` for `include`.
-pub(crate) fn commit(actor: EntityId, key: &str, include: ExportIncludeV1) -> ExportCommitV1 {
+pub(crate) fn fresh_export_commit(
+    actor: EntityId,
+    key: &str,
+    include: ExportIncludeV1,
+) -> ExportCommitV1 {
     ExportCommitV1 {
         principal_id: PRINCIPAL,
         actor,
@@ -98,19 +121,22 @@ pub(crate) fn commit(actor: EntityId, key: &str, include: ExportIncludeV1) -> Ex
 }
 
 /// Append one Event of `entity` with `kind` and `payload` to `timeline`.
-pub(crate) fn append(
+pub(crate) fn append_export_event(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
     entity: EntityId,
     kind: &str,
     payload: Vec<u8>,
-) -> TestResult<Event> {
+) -> Event {
     let draft = EventDraft::new(entity, Kind::new(kind), CanonicalBytes::from_vec(payload));
-    host.command_sender()?
-        .append(timeline, &[draft])?
+    host.command_sender()
+        .must()
+        .append(timeline, &[draft])
+        .must()
         .into_iter()
         .next()
-        .ok_or_else(|| "nothing was appended".into())
+        .ok_or("nothing was appended")
+        .must()
 }
 
 /// A root owned by `actor` with `count` of its own one-byte Events.
@@ -118,16 +144,20 @@ pub(crate) fn owned_root(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     count: u8,
-) -> TestResult<TimelineId> {
-    let root = host.command_sender()?.create_owned_timeline("t", actor)?;
+) -> TimelineId {
+    let root = host
+        .command_sender()
+        .must()
+        .create_owned_timeline("t", actor)
+        .must();
     for byte in 0..count {
-        append(host, root.id(), actor, "note", vec![byte])?;
+        append_export_event(host, root.id(), actor, "note", vec![byte]);
     }
-    Ok(root.id())
+    root.id()
 }
 
 /// Admit `commit` now, under `admission`.
-fn admit(
+fn admit_export(
     host: &mut ErasureExecutionHostV1,
     commit: &ExportCommitV1,
     admission: &ExportAdmissionV1,
@@ -136,7 +166,7 @@ fn admit(
 }
 
 /// The first page of `export_id` as `actor` reads it.
-fn page(
+fn read_export_page(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     export_id: EventId,
@@ -152,7 +182,7 @@ fn page(
 }
 
 /// The bytes of member `index` of `export_id` as `actor` reads it.
-fn member(
+fn member_bytes_of(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     export_id: EventId,
@@ -169,20 +199,20 @@ fn member(
 
 /// Every Event of the `exports` Timeline.
 pub(crate) fn exports_events(host: &mut ErasureExecutionHostV1) -> Result<Vec<Event>, String> {
-    ok(scan_subject_exports(host)).map(|scan| scan.events)
+    export_ok(scan_subject_exports(host)).map(|scan| scan.events)
 }
 
 /// Append one Event to the `exports` Timeline outside every check, as a
 /// store fault or another writer would.
-fn raw(
+fn raw_export_event(
     host: &mut ErasureExecutionHostV1,
     entity: EntityId,
     kind: &str,
     payload: Vec<u8>,
-) -> TestResult<Event> {
-    let recorded = ok(export_timeline_recorded(host))?;
-    ok(open_subject_exports_timeline(host, recorded))?;
-    append(host, subject_exports_timeline(), entity, kind, payload)
+) -> Event {
+    let recorded = export_ok(export_timeline_recorded(host)).must();
+    export_ok(open_subject_exports_timeline(host, recorded)).must();
+    append_export_event(host, subject_exports_timeline(), entity, kind, payload)
 }
 
 /// A claim of the fixture Principal and `actor`, bound to the current
@@ -191,36 +221,34 @@ fn claim_of(
     actor: EntityId,
     timelines: Vec<ExportClaimTimelineV1>,
     revisions: Vec<ExportClaimRevisionV1>,
-) -> Result<ExportClaimV1, String> {
-    Ok(ExportClaimV1 {
+) -> ExportClaimV1 {
+    ExportClaimV1 {
         principal_id: PRINCIPAL,
         actor_entity_id: actor,
         include: BOTH,
         consent_ref: EventId::from_ulid(Ulid::from_bytes([5; 16])),
         consent_digest: [6; 32],
-        mode_profile_digest: digest_of(LOCAL_DIGEST)?,
+        mode_profile_digest: export_digest_of(LOCAL_DIGEST),
         produced_under_epochs: Vec::new(),
         timelines,
         revisions,
-    })
+    }
 }
 
 /// Write `claim` as a raw `export.request.v1` Event under `key`.
-fn raw_claim(
-    host: &mut ErasureExecutionHostV1,
-    claim: &ExportClaimV1,
-    key: &str,
-) -> TestResult<EventId> {
-    let payload = encode_export_claim_v1(claim).map_err(|error| error.to_string())?;
+fn raw_claim(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1, key: &str) -> EventId {
+    let payload = encode_export_claim_v1(claim)
+        .map_err(|error| error.to_string())
+        .must();
     let entity = export_claim_entity_v1(&subject_export_claim_key_v1(
         PRINCIPAL,
         claim.actor_entity_id,
         key,
     ));
-    raw(host, entity, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1, payload).map(|event| event.id)
+    raw_export_event(host, entity, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1, payload).id
 }
 
-const fn pinned(
+const fn pinned_export_timeline(
     timeline_id: TimelineId,
     local_head: u64,
     available: bool,
@@ -233,14 +261,14 @@ const fn pinned(
 }
 
 #[test]
-fn a_fresh_export_appends_one_claim_and_an_exact_retry_returns_it() -> TestResult {
-    let mut host = host()?;
+fn a_fresh_export_appends_one_claim_and_an_exact_retry_returns_it() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 2)?;
-    let admission = admission(ExportLimitsV1::SERVED);
-    let fresh = commit(actor, "k-1", EVENTS);
-    let admitted = ok(admit(&mut host, &fresh, &admission))?;
-    let stored = exports_events(&mut host)?;
+    let root = owned_root(&mut host, actor, 2);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let fresh = fresh_export_commit(actor, "k-1", EVENTS);
+    let admitted = export_ok(admit_export(&mut host, &fresh, &admission)).must();
+    let stored = exports_events(&mut host).must();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].id, admitted.export_id);
     assert_eq!(stored[0].event_type.as_str(), "export.request.v1");
@@ -249,37 +277,48 @@ fn a_fresh_export_appends_one_claim_and_an_exact_retry_returns_it() -> TestResul
         decode_export_claim_v1(stored[0].payload.as_slice()),
         Ok(admitted.claim.clone())
     );
-    assert_eq!(admitted.claim.timelines, [pinned(root, 2, true)]);
+    assert_eq!(
+        admitted.claim.timelines,
+        [pinned_export_timeline(root, 2, true)]
+    );
     assert!(admitted.claim.revisions.is_empty());
     assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
-    assert_eq!(admitted.claim.mode_profile_digest, digest_of(LOCAL_DIGEST)?);
+    assert_eq!(
+        admitted.claim.mode_profile_digest,
+        export_digest_of(LOCAL_DIGEST)
+    );
     assert_eq!(admitted.claim.consent_digest, [6; 32]);
     // The Timeline is the host's: found by its derived identity, unowned.
     let timeline = host
-        .read_sender()?
-        .timeline(subject_exports_timeline())?
-        .ok_or("the exports Timeline is recorded")?;
+        .read_sender()
+        .must()
+        .timeline(subject_exports_timeline())
+        .must()
+        .ok_or("the exports Timeline is recorded")
+        .must();
     assert_eq!(timeline.meta.name.as_deref(), Some("exports"));
     assert!(timeline.meta.owner.is_none());
     // The lookup and the commit's re-lookup answer the stored claim, and
     // nothing is appended.
     assert_eq!(
-        ok(lookup_subject_export(&mut host, &fresh))?,
+        export_ok(lookup_subject_export(&mut host, &fresh)).must(),
         Some(admitted.clone())
     );
-    assert_eq!(ok(admit(&mut host, &fresh, &admission))?, admitted);
-    assert_eq!(exports_events(&mut host)?.len(), 1);
+    assert_eq!(
+        export_ok(admit_export(&mut host, &fresh, &admission)).must(),
+        admitted
+    );
+    assert_eq!(exports_events(&mut host).must().len(), 1);
     // The same key with another request conflicts before anything else.
-    let other = commit(actor, "k-1", BOTH);
+    let other = fresh_export_commit(actor, "k-1", BOTH);
     assert_eq!(
-        refusal(lookup_subject_export(&mut host, &other)),
+        refusal_text(lookup_subject_export(&mut host, &other)),
         "IdempotencyConflict"
     );
     assert_eq!(
-        refusal(admit(&mut host, &other, &admission)),
+        refusal_text(admit_export(&mut host, &other, &admission)),
         "IdempotencyConflict"
     );
-    Ok(())
 }
 
 /// The derived identity and the name of the `exports` Timeline (P21). The
@@ -296,68 +335,80 @@ fn the_exports_timeline_has_its_derived_identity() {
 }
 
 #[test]
-fn the_scope_follows_ownership_and_fork_lineage_and_the_cut_is_pinned() -> TestResult {
-    let mut host = host()?;
+fn the_scope_follows_ownership_and_fork_lineage_and_the_cut_is_pinned() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 2)?;
+    let root = owned_root(&mut host, actor, 2);
     let fork = host
-        .command_sender()?
-        .fork_timeline(root, Seq::from_u64(1), "f")?
+        .command_sender()
+        .must()
+        .fork_timeline(root, Seq::from_u64(1), "f")
+        .must()
         .id();
-    append(&mut host, fork, actor, "note", vec![9])?;
+    append_export_event(&mut host, fork, actor, "note", vec![9]);
     // Not members: another actor's root and an unowned root such as a room.
-    owned_root(&mut host, EntityId::new(), 1)?;
-    host.command_sender()?.create_timeline("room")?;
-    let admitted = ok(admit(
+    owned_root(&mut host, EntityId::new(), 1);
+    host.command_sender().must().create_timeline("room").must();
+    let admitted = export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(ExportLimitsV1::SERVED),
-    ))?;
-    let mut expected = vec![pinned(root, 2, true), pinned(fork, 1, true)];
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    let mut expected = vec![
+        pinned_export_timeline(root, 2, true),
+        pinned_export_timeline(fork, 1, true),
+    ];
     expected.sort_by_key(|timeline| timeline.timeline_id);
     assert_eq!(admitted.claim.timelines, expected);
-    let before = ok(page(&mut host, actor, admitted.export_id, None))?;
+    let before = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
     assert_eq!(before.member_count, 3);
     // An append after creation changes no member and no index.
-    append(&mut host, root, actor, "note", vec![7])?;
+    append_export_event(&mut host, root, actor, "note", vec![7]);
     assert_eq!(
-        ok(page(&mut host, actor, admitted.export_id, None))?,
+        export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must(),
         before
     );
     // The Fork's member holds only its own segment, with its Fork point.
     let index = 1 + expected
         .iter()
         .position(|timeline| timeline.timeline_id == fork)
-        .ok_or("fork")?;
-    let bytes = ok(member(
+        .ok_or("fork")
+        .must();
+    let bytes = export_ok(member_bytes_of(
         &mut host,
         actor,
         admitted.export_id,
-        u64::try_from(index)?,
-    ))?;
-    let decoded =
-        decode_export_events_member_v1(&bytes, actor).map_err(|error| error.to_string())?;
+        u64::try_from(index).must(),
+    ))
+    .must();
+    let decoded = decode_export_events_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
     assert_eq!(decoded.rows.len(), 1);
-    let point = decoded.fork.ok_or("a Fork member has its Fork point")?;
+    let point = decoded
+        .fork
+        .ok_or("a Fork member has its Fork point")
+        .must();
     assert_eq!((point.parent, point.fork_seq), (root, 1));
     assert!(decoded.actor_owned);
-    Ok(())
 }
 
 #[test]
-fn another_entitys_and_subject_controlled_events_are_withheld_rows() -> TestResult {
-    let mut host = host()?;
+fn another_entitys_and_subject_controlled_events_are_withheld_rows() {
+    let mut host = export_host();
     let actor = EntityId::new();
     let other = EntityId::new();
-    let root = owned_root(&mut host, actor, 1)?;
-    append(&mut host, root, other, "note", vec![1])?;
-    append(&mut host, root, other, "retention.marker.v1", vec![2])?;
-    let admitted = ok(admit(
+    let root = owned_root(&mut host, actor, 1);
+    append_export_event(&mut host, root, other, "note", vec![1]);
+    append_export_event(&mut host, root, other, "retention.marker.v1", vec![2]);
+    let admitted = export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(ExportLimitsV1::SERVED),
-    ))?;
-    let read = ok(page(&mut host, actor, admitted.export_id, None))?;
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
     assert_eq!(
         read.members[1].state,
         ArtifactRedactionStateV1::RedactedViews
@@ -370,9 +421,10 @@ fn another_entitys_and_subject_controlled_events_are_withheld_rows() -> TestResu
         read.replay_claim,
         ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews
     );
-    let bytes = ok(member(&mut host, actor, admitted.export_id, 1))?;
-    let decoded =
-        decode_export_events_member_v1(&bytes, actor).map_err(|error| error.to_string())?;
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 1)).must();
+    let decoded = decode_export_events_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
     assert!(matches!(decoded.rows[0], ExportEventRowV1::Kept(_)));
     assert_eq!(
         decoded.rows[1..],
@@ -384,23 +436,23 @@ fn another_entitys_and_subject_controlled_events_are_withheld_rows() -> TestResu
     // The member's digest is the one its page lists.
     let content = read.members[1]
         .content
-        .ok_or("a readable member has bytes")?;
+        .ok_or("a readable member has bytes")
+        .must();
     assert_eq!(content.digest, export_member_digest_v1(&bytes));
-    assert_eq!(content.byte_size, u64::try_from(bytes.len())?);
-    Ok(())
+    assert_eq!(content.byte_size, u64::try_from(bytes.len()).must());
 }
 
 #[test]
-fn a_frozen_timeline_is_evidence_missing_and_degrades_the_export() -> TestResult {
-    let mut host = host()?;
+fn a_frozen_timeline_is_evidence_missing_and_degrades_the_export() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let first = owned_root(&mut host, actor, 1)?;
-    let second = owned_root(&mut host, actor, 1)?;
-    let admission = admission(ExportLimitsV1::SERVED);
-    let fresh = commit(actor, "k-1", EVENTS);
-    let admitted = ok(admit(&mut host, &fresh, &admission))?;
+    let first = owned_root(&mut host, actor, 1);
+    let second = owned_root(&mut host, actor, 1);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let fresh = fresh_export_commit(actor, "k-1", EVENTS);
+    let admitted = export_ok(admit_export(&mut host, &fresh, &admission)).must();
     host.freeze_timeline_for_test(first);
-    let read = ok(page(&mut host, actor, admitted.export_id, None))?;
+    let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Degraded);
     assert_eq!(
         read.replay_claim,
@@ -410,204 +462,243 @@ fn a_frozen_timeline_is_evidence_missing_and_degrades_the_export() -> TestResult
         .members
         .iter()
         .find(|item| item.content.is_none())
-        .ok_or("the frozen member withholds its bytes")?;
+        .ok_or("the frozen member withholds its bytes")
+        .must();
     assert_eq!(frozen.state, ArtifactRedactionStateV1::EvidenceMissing);
     assert_eq!(
-        refusal(member(&mut host, actor, admitted.export_id, frozen.index)),
+        refusal_text(member_bytes_of(
+            &mut host,
+            actor,
+            admitted.export_id,
+            frozen.index
+        )),
         "MemberDeleted"
     );
     // An exact retry on a frozen member is answered from the claim alone.
-    assert_eq!(ok(admit(&mut host, &fresh, &admission))?, admitted);
+    assert_eq!(
+        export_ok(admit_export(&mut host, &fresh, &admission)).must(),
+        admitted
+    );
     // The host's Timeline listing hides an access-frozen Timeline, so a
     // fresh export pins only the readable member.
-    let later = ok(admit(&mut host, &commit(actor, "k-2", EVENTS), &admission))?;
-    assert_eq!(later.claim.timelines, [pinned(second, 1, true)]);
+    let later = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-2", EVENTS),
+        &admission,
+    ))
+    .must();
+    assert_eq!(
+        later.claim.timelines,
+        [pinned_export_timeline(second, 1, true)]
+    );
     assert_eq!(later.claim.produced_under_epochs, [NonZeroU64::MIN]);
-    let read = ok(page(&mut host, actor, later.export_id, None))?;
+    let read = export_ok(read_export_page(&mut host, actor, later.export_id, None)).must();
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
     assert_eq!(read.replay_claim, ErasureReplayClaimV1::Exact);
-    Ok(())
 }
 
 /// P19: a member unavailable at creation is never read again, even when
 /// its Timeline is readable.
 #[test]
-fn a_member_unavailable_at_creation_stays_unread() -> TestResult {
-    let mut host = host()?;
+fn a_member_unavailable_at_creation_stays_unread() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 1)?;
+    let root = owned_root(&mut host, actor, 1);
     let export_id = raw_claim(
         &mut host,
-        &claim_of(actor, vec![pinned(root, 1, false)], Vec::new())?,
+        &claim_of(
+            actor,
+            vec![pinned_export_timeline(root, 1, false)],
+            Vec::new(),
+        ),
         "k-1",
-    )?;
-    let read = ok(page(&mut host, actor, export_id, None))?;
+    );
+    let read = export_ok(read_export_page(&mut host, actor, export_id, None)).must();
     assert_eq!(
         read.members[1].state,
         ArtifactRedactionStateV1::EvidenceMissing
     );
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
-    Ok(())
 }
 
 /// A member with head 0 reads no Event and is an empty, readable member.
 #[test]
-fn an_empty_timeline_is_a_readable_member_without_rows() -> TestResult {
-    let mut host = host()?;
+fn an_empty_timeline_is_a_readable_member_without_rows() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    owned_root(&mut host, actor, 0)?;
-    let admitted = ok(admit(
+    owned_root(&mut host, actor, 0);
+    let admitted = export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(ExportLimitsV1::SERVED),
-    ))?;
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
     assert!(admitted.claim.produced_under_epochs.is_empty());
-    let bytes = ok(member(&mut host, actor, admitted.export_id, 1))?;
-    let decoded =
-        decode_export_events_member_v1(&bytes, actor).map_err(|error| error.to_string())?;
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 1)).must();
+    let decoded = decode_export_events_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
     assert!(decoded.rows.is_empty());
     // The `EXE1` of an owned root with head 0 is 46 bytes: the array head,
     // the magic, the version, two IDs, three nulls, the head, a null and an
     // empty array.
     assert_eq!(bytes.len(), 46);
-    Ok(())
 }
 
 /// P30: the member count and the encoded total are refused at their bound
 /// with the permanent `409` variant, and nothing is appended.
 #[test]
-fn the_member_count_and_the_encoded_total_refuse_past_their_bound() -> TestResult {
-    let mut host = host()?;
+fn the_member_count_and_the_encoded_total_refuse_past_their_bound() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    owned_root(&mut host, actor, 0)?;
+    owned_root(&mut host, actor, 0);
     let one = ExportLimitsV1 {
         data_members: 1,
         bytes: 46,
         ..ExportLimitsV1::SERVED
     };
-    let none = admission(ExportLimitsV1 {
+    let none = export_admission_of(ExportLimitsV1 {
         data_members: 0,
         ..one
     });
     assert_eq!(
-        refusal(admit(&mut host, &commit(actor, "k-1", EVENTS), &none)),
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", EVENTS),
+            &none
+        )),
         "Gateway(ExportBuildTooLarge { maximum: 0 })"
     );
-    let short = admission(ExportLimitsV1 { bytes: 45, ..one });
+    let short = export_admission_of(ExportLimitsV1 { bytes: 45, ..one });
     assert_eq!(
-        refusal(admit(&mut host, &commit(actor, "k-1", EVENTS), &short)),
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", EVENTS),
+            &short
+        )),
         "Gateway(ExportBuildTooLarge { maximum: 45 })"
     );
-    assert!(!ok(export_timeline_recorded(&mut host))?);
-    ok(admit(
+    assert!(!export_ok(export_timeline_recorded(&mut host)).must());
+    export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(one),
-    ))?;
-    Ok(())
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(one),
+    ))
+    .must();
 }
 
 /// P15: withheld Events cost their full stored size against
 /// `export_read_bytes` though they encode small: payload, type and 64.
 #[test]
-fn withheld_events_count_against_the_read_bound() -> TestResult {
-    let mut host = host()?;
+fn withheld_events_count_against_the_read_bound() {
+    let mut host = export_host();
     let actor = EntityId::new();
     let root = host
-        .command_sender()?
-        .create_owned_timeline("t", actor)?
+        .command_sender()
+        .must()
+        .create_owned_timeline("t", actor)
+        .must()
         .id();
     for _ in 0..2 {
-        append(&mut host, root, EntityId::new(), "note", vec![0; 100])?;
+        append_export_event(&mut host, root, EntityId::new(), "note", vec![0; 100]);
     }
     let limits = |read_bytes| {
-        admission(ExportLimitsV1 {
+        export_admission_of(ExportLimitsV1 {
             read_bytes,
             ..ExportLimitsV1::SERVED
         })
     };
     assert_eq!(
-        refusal(admit(
+        refusal_text(admit_export(
             &mut host,
-            &commit(actor, "k-1", EVENTS),
+            &fresh_export_commit(actor, "k-1", EVENTS),
             &limits(335)
         )),
         "Gateway(ExportBuildTooLarge { maximum: 335 })"
     );
-    ok(admit(
+    export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
+        &fresh_export_commit(actor, "k-1", EVENTS),
         &limits(336),
-    ))?;
-    Ok(())
+    ))
+    .must();
 }
 
 /// P30: a member whose encoding passes 8 MiB is the `export_bytes` refusal,
 /// never the internal-failure arm, though its reads fit their bound.
 #[test]
-fn a_member_over_eight_mebibytes_is_refused_as_too_large() -> TestResult {
-    let mut host = host()?;
+fn a_member_over_eight_mebibytes_is_refused_as_too_large() {
+    let mut host = export_host();
     let actor = EntityId::new();
     let root = host
-        .command_sender()?
-        .create_owned_timeline("t", actor)?
+        .command_sender()
+        .must()
+        .create_owned_timeline("t", actor)
+        .must()
         .id();
     for _ in 0..33 {
-        append(&mut host, root, actor, "note", vec![1; 255 * 1024])?;
+        append_export_event(&mut host, root, actor, "note", vec![1; 255 * 1024]);
     }
     let limits = ExportLimitsV1 {
         read_bytes: u64::MAX,
         ..ExportLimitsV1::SERVED
     };
     assert_eq!(
-        refusal(admit(
+        refusal_text(admit_export(
             &mut host,
-            &commit(actor, "k-1", EVENTS),
-            &admission(limits)
+            &fresh_export_commit(actor, "k-1", EVENTS),
+            &export_admission_of(limits)
         )),
         "Gateway(ExportBuildTooLarge { maximum: 8388608 })"
     );
-    Ok(())
 }
 
 /// The migration permit from the Local to the Air-Gapped profile.
-fn migrate(host: ErasureExecutionHostV1) -> TestResult<ErasureExecutionHostV1> {
-    let reference = |id: &str, digest: &str| -> TestResult<GatewayModeProfileRefV1> {
-        Ok(GatewayModeProfileRefV1::try_new(id, digest_of(digest)?)?)
+fn migrate_export_host(host: ErasureExecutionHostV1) -> ErasureExecutionHostV1 {
+    let reference = |id: &str, digest: &str| {
+        GatewayModeProfileRefV1::try_new(id, export_digest_of(digest)).must()
     };
-    let permit = GatewayModeBindingHostV1::new().authorize_migration(
-        reference("gateway-mode-local-v1", LOCAL_DIGEST)?,
-        reference("gateway-mode-air-gapped-v1", AIR_GAPPED_DIGEST)?,
-    )?;
+    let permit = GatewayModeBindingHostV1::new()
+        .authorize_migration(
+            reference("gateway-mode-local-v1", LOCAL_DIGEST),
+            reference("gateway-mode-air-gapped-v1", AIR_GAPPED_DIGEST),
+        )
+        .must();
     let mut host = host;
-    host.gateway_mode_binding().migrate_mode(permit)?;
-    Ok(test_attach_host(
-        host,
-        &test_binding(GatewayModeProfileIdV1::AirGapped, []),
-    ))
+    host.gateway_mode_binding().migrate_mode(permit).must();
+    test_attach_host(host, &test_binding(GatewayModeProfileIdV1::AirGapped, []))
 }
 
 /// Section 6: across a mode rotation the claim stores both epochs, sorted,
 /// the read resolves them through the history, and more epochs than
 /// `export_mode_profiles` are refused.
 #[test]
-fn a_mode_rotation_gives_two_sorted_epochs_under_their_bound() -> TestResult {
-    let mut host = host()?;
+fn a_mode_rotation_gives_two_sorted_epochs_under_their_bound() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 1)?;
-    let mut host = migrate(host)?;
-    append(&mut host, root, actor, "note", vec![2])?;
+    let root = owned_root(&mut host, actor, 1);
+    let mut host = migrate_export_host(host);
+    append_export_event(&mut host, root, actor, "note", vec![2]);
     let limits = |mode_profiles| {
-        admission(ExportLimitsV1 {
+        export_admission_of(ExportLimitsV1 {
             mode_profiles,
             ..ExportLimitsV1::SERVED
         })
     };
     assert_eq!(
-        refusal(admit(&mut host, &commit(actor, "k-1", EVENTS), &limits(1))),
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", EVENTS),
+            &limits(1)
+        )),
         "Gateway(ExportBuildTooLarge { maximum: 1 })"
     );
-    let admitted = ok(admit(&mut host, &commit(actor, "k-1", EVENTS), &limits(2)))?;
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &limits(2),
+    ))
+    .must();
     let epochs: Vec<u64> = admitted
         .claim
         .produced_under_epochs
@@ -617,9 +708,9 @@ fn a_mode_rotation_gives_two_sorted_epochs_under_their_bound() -> TestResult {
     assert_eq!(epochs, [1, 2]);
     assert_eq!(
         admitted.claim.mode_profile_digest,
-        digest_of(AIR_GAPPED_DIGEST)?
+        export_digest_of(AIR_GAPPED_DIGEST)
     );
-    let read = ok(page(&mut host, actor, admitted.export_id, None))?;
+    let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
     let profiles: Vec<(String, u64)> = read
         .produced_under
         .iter()
@@ -638,45 +729,48 @@ fn a_mode_rotation_gives_two_sorted_epochs_under_their_bound() -> TestResult {
         ]
     );
     assert_eq!(read.mode_profile.binding_epoch().get(), 2);
-    Ok(())
 }
 
 /// P28: a build whose own deadline has passed is the retryable time-bound
 /// answer, at admission and on a read, whether a chunk or a member check
 /// finds it.
 #[test]
-fn a_passed_build_deadline_is_the_time_bound_answer() -> TestResult {
-    let mut host = host()?;
+fn a_passed_build_deadline_is_the_time_bound_answer() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 1)?;
+    let root = owned_root(&mut host, actor, 1);
     let expired = ExportLimitsV1 {
         build_budget: Duration::ZERO,
         ..ExportLimitsV1::SERVED
     };
     let deadline = "Gateway(EventReadTimeExceeded { maximum_micros: 0 })";
     assert_eq!(
-        refusal(admit(
+        refusal_text(admit_export(
             &mut host,
-            &commit(actor, "k-1", EVENTS),
-            &admission(expired)
+            &fresh_export_commit(actor, "k-1", EVENTS),
+            &export_admission_of(expired)
         )),
         deadline
     );
     let empty = EntityId::new();
-    owned_root(&mut host, empty, 0)?;
+    owned_root(&mut host, empty, 0);
     assert_eq!(
-        refusal(admit(
+        refusal_text(admit_export(
             &mut host,
-            &commit(empty, "k-1", EVENTS),
-            &admission(expired)
+            &fresh_export_commit(empty, "k-1", EVENTS),
+            &export_admission_of(expired)
         )),
         deadline
     );
     let export_id = raw_claim(
         &mut host,
-        &claim_of(actor, vec![pinned(root, 1, true)], Vec::new())?,
+        &claim_of(
+            actor,
+            vec![pinned_export_timeline(root, 1, true)],
+            Vec::new(),
+        ),
         "k-2",
-    )?;
+    );
     let read = ExportPageReadV1 {
         export_id,
         principal_id: PRINCIPAL,
@@ -684,7 +778,7 @@ fn a_passed_build_deadline_is_the_time_bound_answer() -> TestResult {
         cursor: None,
     };
     assert_eq!(
-        refusal(read_subject_export_page(
+        refusal_text(read_subject_export_page(
             &mut host,
             &read,
             &expired,
@@ -692,31 +786,30 @@ fn a_passed_build_deadline_is_the_time_bound_answer() -> TestResult {
         )),
         deadline
     );
-    Ok(())
 }
 
 #[test]
-fn the_deadline_passes_at_the_deadline_itself() -> TestResult {
+fn the_deadline_passes_at_the_deadline_itself() {
     let now = Instant::now();
     let earlier = now
         .checked_sub(Duration::from_millis(1))
-        .ok_or("an earlier instant")?;
+        .ok_or("an earlier instant")
+        .must();
     assert_eq!(
         export_deadline_check(now, now),
         Err(ExportBuildErrorV1::DeadlineExceeded)
     );
     assert_eq!(export_deadline_check(now, earlier), Ok(()));
-    Ok(())
 }
 
 /// P33: eight new claims per Principal per minute, counted only after the
 /// append; exact retries and refused requests are not counted.
 #[test]
-fn the_per_minute_quota_counts_only_committed_claims() -> TestResult {
-    let mut host = host()?;
+fn the_per_minute_quota_counts_only_committed_claims() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    owned_root(&mut host, actor, 0)?;
-    let served = admission(ExportLimitsV1::SERVED);
+    owned_root(&mut host, actor, 0);
+    let served = export_admission_of(ExportLimitsV1::SERVED);
     let refused = ExportAdmissionV1 {
         limits: ExportLimitsV1 {
             data_members: 0,
@@ -728,18 +821,21 @@ fn the_per_minute_quota_counts_only_committed_claims() -> TestResult {
     let admission = served;
     let now = Instant::now();
     for key in 0..8 {
-        let fresh = commit(actor, &format!("k-{key}"), EVENTS);
-        assert!(
-            commit_subject_export(&mut host, &commit(actor, "refused", EVENTS), &refused, now)
-                .is_err()
-        );
-        ok(commit_subject_export(&mut host, &fresh, &admission, now))?;
-        ok(commit_subject_export(&mut host, &fresh, &admission, now))?;
+        let fresh = fresh_export_commit(actor, &format!("k-{key}"), EVENTS);
+        assert!(commit_subject_export(
+            &mut host,
+            &fresh_export_commit(actor, "refused", EVENTS),
+            &refused,
+            now
+        )
+        .is_err());
+        export_ok(commit_subject_export(&mut host, &fresh, &admission, now)).must();
+        export_ok(commit_subject_export(&mut host, &fresh, &admission, now)).must();
     }
     assert_eq!(
-        refusal(commit_subject_export(
+        refusal_text(commit_subject_export(
             &mut host,
-            &commit(actor, "k-8", EVENTS),
+            &fresh_export_commit(actor, "k-8", EVENTS),
             &admission,
             now
         )),
@@ -747,73 +843,96 @@ fn the_per_minute_quota_counts_only_committed_claims() -> TestResult {
     );
     let later = now + Duration::from_secs(59);
     assert_eq!(
-        refusal(commit_subject_export(
+        refusal_text(commit_subject_export(
             &mut host,
-            &commit(actor, "k-8", EVENTS),
+            &fresh_export_commit(actor, "k-8", EVENTS),
             &admission,
             later
         )),
         "QuotaExceeded { retry_after: 1s }"
     );
     let next = now + Duration::from_mins(1);
-    ok(commit_subject_export(
+    export_ok(commit_subject_export(
         &mut host,
-        &commit(actor, "k-8", EVENTS),
+        &fresh_export_commit(actor, "k-8", EVENTS),
         &admission,
         next,
-    ))?;
-    assert_eq!(exports_events(&mut host)?.len(), 9);
-    Ok(())
+    ))
+    .must();
+    assert_eq!(exports_events(&mut host).must().len(), 9);
 }
 
 /// P23: `exports_per_store` claims fill the Timeline for good.
 #[test]
-fn the_ceiling_refuses_a_claim_past_exports_per_store() -> TestResult {
-    let mut host = host()?;
+fn the_ceiling_refuses_a_claim_past_exports_per_store() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let admission = admission(ExportLimitsV1 {
+    let admission = export_admission_of(ExportLimitsV1 {
         exports: 2,
         ..ExportLimitsV1::SERVED
     });
-    ok(admit(&mut host, &commit(actor, "k-1", EVENTS), &admission))?;
-    ok(admit(&mut host, &commit(actor, "k-2", EVENTS), &admission))?;
+    export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &admission,
+    ))
+    .must();
+    export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-2", EVENTS),
+        &admission,
+    ))
+    .must();
     assert_eq!(
-        refusal(admit(&mut host, &commit(actor, "k-3", EVENTS), &admission)),
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-3", EVENTS),
+            &admission
+        )),
         "StoreFull"
     );
     // The ceiling is also the append's own bound.
-    assert_eq!(refusal(require_export_headroom(&[], 0)), "StoreFull");
-    Ok(())
+    assert_eq!(refusal_text(require_export_headroom(&[], 0)), "StoreFull");
 }
 
 /// Without P6 a request for revisions is refused before anything is read,
 /// and an unbound store cannot name the binding of field 7.
 #[test]
-fn revisions_and_an_unbound_store_are_refused() -> TestResult {
-    let mut host = host()?;
+fn revisions_and_an_unbound_store_are_refused() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let served = admission(ExportLimitsV1::SERVED);
+    let served = export_admission_of(ExportLimitsV1::SERVED);
     assert_eq!(
-        refusal(admit(&mut host, &commit(actor, "k-1", BOTH), &served)),
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", BOTH),
+            &served
+        )),
         "RevisionsUnavailable"
     );
-    assert!(!ok(export_timeline_recorded(&mut host))?);
-    let mut unbound = unbound_host()?;
+    assert!(!export_ok(export_timeline_recorded(&mut host)).must());
+    let mut unbound = unbound_host();
     assert_eq!(
-        refusal(admit(&mut unbound, &commit(actor, "k-1", EVENTS), &served)),
+        refusal_text(admit_export(
+            &mut unbound,
+            &fresh_export_commit(actor, "k-1", EVENTS),
+            &served
+        )),
         "Store(ModeBindingStale)"
     );
-    Ok(())
 }
 
 /// P34 step 5: before the first export, and for an Event that is no claim
 /// or another caller's claim, every read is not-found.
 #[test]
-fn a_read_never_enumerates() -> TestResult {
-    let mut host = host()?;
+fn a_read_never_enumerates() {
+    let mut host = export_host();
     let actor = EntityId::new();
     let unknown = EventId::new();
-    assert_eq!(refusal(page(&mut host, actor, unknown, None)), "NotFound");
+    assert_eq!(
+        refusal_text(read_export_page(&mut host, actor, unknown, None)),
+        "NotFound"
+    );
     let read = ExportMemberReadV1 {
         export_id: unknown,
         principal_id: PRINCIPAL,
@@ -821,15 +940,16 @@ fn a_read_never_enumerates() -> TestResult {
         index: 0,
     };
     assert_eq!(
-        refusal(lookup_subject_export_member(&mut host, &read)),
+        refusal_text(lookup_subject_export_member(&mut host, &read)),
         "NotFound"
     );
-    let note = raw(&mut host, actor, "note", Vec::new())?.id;
-    let admitted = ok(admit(
+    let note = raw_export_event(&mut host, actor, "note", Vec::new()).id;
+    let admitted = export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(ExportLimitsV1::SERVED),
-    ))?;
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
     for (export_id, reader, principal_id) in [
         (note, actor, PRINCIPAL),
         (unknown, actor, PRINCIPAL),
@@ -844,7 +964,7 @@ fn a_read_never_enumerates() -> TestResult {
         };
         let found =
             read_subject_export_page(&mut host, &read, &ExportLimitsV1::SERVED, Instant::now());
-        assert_eq!(refusal(found), "NotFound");
+        assert_eq!(refusal_text(found), "NotFound");
     }
     // The member lookup answers the consent of a member within the export.
     let read = ExportMemberReadV1 {
@@ -854,33 +974,33 @@ fn a_read_never_enumerates() -> TestResult {
         index: 0,
     };
     assert_eq!(
-        ok(lookup_subject_export_member(&mut host, &read))?,
+        export_ok(lookup_subject_export_member(&mut host, &read)).must(),
         admitted.claim.consent_ref
     );
     let past = ExportMemberReadV1 { index: 1, ..read };
     assert_eq!(
-        refusal(lookup_subject_export_member(&mut host, &past)),
+        refusal_text(lookup_subject_export_member(&mut host, &past)),
         "NotFound"
     );
     assert_eq!(
-        refusal(member(&mut host, actor, admitted.export_id, 1)),
+        refusal_text(member_bytes_of(&mut host, actor, admitted.export_id, 1)),
         "Internal"
     );
-    Ok(())
 }
 
 /// D8, P36: a cursor of another redaction generation is stale before its
 /// index is checked; an index at the member count is out of range.
 #[test]
-fn a_cursor_is_bound_to_the_generation_and_the_member_count() -> TestResult {
-    let mut host = host()?;
+fn a_cursor_is_bound_to_the_generation_and_the_member_count() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    owned_root(&mut host, actor, 0)?;
-    let admitted = ok(admit(
+    owned_root(&mut host, actor, 0);
+    let admitted = export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(ExportLimitsV1::SERVED),
-    ))?;
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
     let cursor = |generation, next_index| {
         Some(SubjectExportCursorV1 {
             generation,
@@ -888,30 +1008,45 @@ fn a_cursor_is_bound_to_the_generation_and_the_member_count() -> TestResult {
         })
     };
     assert_eq!(
-        refusal(page(&mut host, actor, admitted.export_id, cursor(1, 9))),
+        refusal_text(read_export_page(
+            &mut host,
+            actor,
+            admitted.export_id,
+            cursor(1, 9)
+        )),
         "StaleCursor"
     );
     assert_eq!(
-        refusal(page(&mut host, actor, admitted.export_id, cursor(0, 2))),
+        refusal_text(read_export_page(
+            &mut host,
+            actor,
+            admitted.export_id,
+            cursor(0, 2)
+        )),
         "CursorOutOfRange"
     );
-    let read = ok(page(&mut host, actor, admitted.export_id, cursor(0, 1)))?;
+    let read = export_ok(read_export_page(
+        &mut host,
+        actor,
+        admitted.export_id,
+        cursor(0, 1),
+    ))
+    .must();
     assert_eq!(
         (read.generation, read.members.len(), read.next),
         (0, 1, None)
     );
     assert_eq!(read.members[0].index, 1);
-    Ok(())
 }
 
 /// P35, P45: a page holds at most 100 members and stops before its 65th
 /// withheld entry; the next cursor continues it.
 #[test]
-fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() -> TestResult {
-    let mut host = host()?;
+fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() {
+    let mut host = export_host();
     let actor = EntityId::new();
     let mut frozen: Vec<ExportClaimTimelineV1> = (0..70)
-        .map(|_| pinned(TimelineId::new(), 1, false))
+        .map(|_| pinned_export_timeline(TimelineId::new(), 1, false))
         .collect();
     frozen.sort_by_key(|timeline| timeline.timeline_id);
     let erased = |count: u64| -> Vec<ExportClaimRevisionV1> {
@@ -927,8 +1062,8 @@ fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() -> TestResult
             })
             .collect()
     };
-    let withheld = raw_claim(&mut host, &claim_of(actor, frozen, erased(50))?, "k-1")?;
-    let first = ok(page(&mut host, actor, withheld, None))?;
+    let withheld = raw_claim(&mut host, &claim_of(actor, frozen, erased(50)), "k-1");
+    let first = export_ok(read_export_page(&mut host, actor, withheld, None)).must();
     assert_eq!((first.member_count, first.members.len()), (121, 65));
     assert_eq!(
         first.next,
@@ -937,13 +1072,13 @@ fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() -> TestResult
             next_index: 65
         })
     );
-    let second = ok(page(&mut host, actor, withheld, first.next))?;
+    let second = export_ok(read_export_page(&mut host, actor, withheld, first.next)).must();
     assert_eq!(
         (second.members.len(), second.members[0].index, second.next),
         (56, 65, None)
     );
-    let structural = raw_claim(&mut host, &claim_of(actor, Vec::new(), erased(150))?, "k-2")?;
-    let first = ok(page(&mut host, actor, structural, None))?;
+    let structural = raw_claim(&mut host, &claim_of(actor, Vec::new(), erased(150)), "k-2");
+    let first = export_ok(read_export_page(&mut host, actor, structural, None)).must();
     assert_eq!(
         (first.members.len(), first.next.map(|next| next.next_index)),
         (100, Some(100))
@@ -952,17 +1087,16 @@ fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() -> TestResult
         first.members[1].state,
         ArtifactRedactionStateV1::StructuralOnly
     );
-    let second = ok(page(&mut host, actor, structural, first.next))?;
+    let second = export_ok(read_export_page(&mut host, actor, structural, first.next)).must();
     assert_eq!((second.members.len(), second.next), (51, None));
-    Ok(())
 }
 
 /// P11, P17, P40: a pinned revision is `none` while stored and
 /// `structural-only` once erased, which degrades the export; its member
 /// is the `EXR1` record of its state.
 #[test]
-fn a_pinned_revision_is_rebuilt_from_its_current_state() -> TestResult {
-    let mut host = host()?;
+fn a_pinned_revision_is_rebuilt_from_its_current_state() {
+    let mut host = export_host();
     let actor = EntityId::new();
     let id = EntityId::new().inner();
     let reference = raw_revision(
@@ -971,7 +1105,8 @@ fn a_pinned_revision_is_rebuilt_from_its_current_state() -> TestResult {
         id,
         actor,
         vec![1, 2],
-    )?;
+    )
+    .must();
     let key = GatewayRevisionKeyV1::new(
         GatewayRevisionKindV1::Preference,
         id.to_bytes(),
@@ -983,42 +1118,46 @@ fn a_pinned_revision_is_rebuilt_from_its_current_state() -> TestResult {
     };
     let export_id = raw_claim(
         &mut host,
-        &claim_of(actor, Vec::new(), vec![revision])?,
+        &claim_of(actor, Vec::new(), vec![revision]),
         "k-1",
-    )?;
-    let read = ok(page(&mut host, actor, export_id, None))?;
+    );
+    let read = export_ok(read_export_page(&mut host, actor, export_id, None)).must();
     assert_eq!(read.members[1].class, SubjectExportClassV1::Revisions);
     assert_eq!(read.members[1].state, ArtifactRedactionStateV1::None);
     assert_eq!(read.replay_claim, ErasureReplayClaimV1::Exact);
-    let bytes = ok(member(&mut host, actor, export_id, 1))?;
-    let present =
-        decode_export_revision_member_v1(&bytes, actor).map_err(|error| error.to_string())?;
-    let content = present.present.ok_or("a stored revision has content")?;
+    let bytes = export_ok(member_bytes_of(&mut host, actor, export_id, 1)).must();
+    let present = decode_export_revision_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
+    let content = present
+        .present
+        .ok_or("a stored revision has content")
+        .must();
     assert_eq!(
         (content.content, content.mode.binding_epoch().get()),
         (vec![1, 2], 1)
     );
-    erase(&mut host, GatewayRevisionKindV1::Preference, &reference)?;
-    let read = ok(page(&mut host, actor, export_id, None))?;
+    erase(&mut host, GatewayRevisionKindV1::Preference, &reference).must();
+    let read = export_ok(read_export_page(&mut host, actor, export_id, None)).must();
     assert_eq!(
         read.members[1].state,
         ArtifactRedactionStateV1::StructuralOnly
     );
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Degraded);
-    let bytes = ok(member(&mut host, actor, export_id, 1))?;
-    let erased =
-        decode_export_revision_member_v1(&bytes, actor).map_err(|error| error.to_string())?;
+    let bytes = export_ok(member_bytes_of(&mut host, actor, export_id, 1)).must();
+    let erased = decode_export_revision_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
     assert!(erased.present.is_none());
-    Ok(())
 }
 
 /// P32: every inconsistency a read can meet is the internal-failure arm,
 /// a rebuild past a size bound included.
 #[test]
-fn a_store_inconsistent_with_the_pinned_cut_is_the_internal_failure_arm() -> TestResult {
-    let mut host = host()?;
+fn a_store_inconsistent_with_the_pinned_cut_is_the_internal_failure_arm() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 2)?;
+    let root = owned_root(&mut host, actor, 2);
     let key =
         |revision| GatewayRevisionKeyV1::new(GatewayRevisionKindV1::OptionSpec, [4; 16], revision);
     let other = EntityId::new().inner();
@@ -1028,14 +1167,19 @@ fn a_store_inconsistent_with_the_pinned_cut_is_the_internal_failure_arm() -> Tes
         other,
         EntityId::new(),
         vec![3],
-    )?;
+    )
+    .must();
     let foreign = GatewayRevisionKeyV1::new(
         GatewayRevisionKindV1::Preference,
         other.to_bytes(),
         NonZeroU64::MIN,
     );
     let cases = [
-        claim_of(actor, vec![pinned(root, 3, true)], Vec::new())?,
+        claim_of(
+            actor,
+            vec![pinned_export_timeline(root, 3, true)],
+            Vec::new(),
+        ),
         claim_of(
             actor,
             Vec::new(),
@@ -1043,7 +1187,7 @@ fn a_store_inconsistent_with_the_pinned_cut_is_the_internal_failure_arm() -> Tes
                 key: key(NonZeroU64::MIN),
                 available_at_creation: true,
             }],
-        )?,
+        ),
         claim_of(
             actor,
             Vec::new(),
@@ -1051,39 +1195,42 @@ fn a_store_inconsistent_with_the_pinned_cut_is_the_internal_failure_arm() -> Tes
                 key: foreign,
                 available_at_creation: true,
             }],
-        )?,
+        ),
         ExportClaimV1 {
             produced_under_epochs: vec![NonZeroU64::MIN.saturating_add(6)],
-            ..claim_of(actor, Vec::new(), Vec::new())?
+            ..claim_of(actor, Vec::new(), Vec::new())
         },
         ExportClaimV1 {
             mode_profile_digest: [0; 32],
-            ..claim_of(actor, Vec::new(), Vec::new())?
+            ..claim_of(actor, Vec::new(), Vec::new())
         },
     ];
     for (index, claim) in cases.iter().enumerate() {
-        let export_id = raw_claim(&mut host, claim, &format!("k-{index}"))?;
+        let export_id = raw_claim(&mut host, claim, &format!("k-{index}"));
         assert_eq!(
-            refusal(page(&mut host, actor, export_id, None)),
+            refusal_text(read_export_page(&mut host, actor, export_id, None)),
             "Internal",
             "case {index}"
         );
     }
-    Ok(())
 }
 
 /// P30, P32: a rebuild past a size bound is the internal-failure arm on a
 /// read, because pinned bytes never grow.
 #[test]
-fn a_rebuild_past_a_size_bound_is_the_internal_failure_arm() -> TestResult {
-    let mut host = host()?;
+fn a_rebuild_past_a_size_bound_is_the_internal_failure_arm() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 2)?;
+    let root = owned_root(&mut host, actor, 2);
     let export_id = raw_claim(
         &mut host,
-        &claim_of(actor, vec![pinned(root, 2, true)], Vec::new())?,
+        &claim_of(
+            actor,
+            vec![pinned_export_timeline(root, 2, true)],
+            Vec::new(),
+        ),
         "sized",
-    )?;
+    );
     for limits in [
         ExportLimitsV1 {
             bytes: 1,
@@ -1101,7 +1248,7 @@ fn a_rebuild_past_a_size_bound_is_the_internal_failure_arm() -> TestResult {
             cursor: None,
         };
         assert_eq!(
-            refusal(read_subject_export_page(
+            refusal_text(read_subject_export_page(
                 &mut host,
                 &read,
                 &limits,
@@ -1116,7 +1263,7 @@ fn a_rebuild_past_a_size_bound_is_the_internal_failure_arm() -> TestResult {
             index: 1,
         };
         assert_eq!(
-            refusal(build_subject_export_member(
+            refusal_text(build_subject_export_member(
                 &mut host,
                 &index,
                 &limits,
@@ -1135,9 +1282,9 @@ fn a_rebuild_past_a_size_bound_is_the_internal_failure_arm() -> TestResult {
     };
     let erased = raw_claim(
         &mut host,
-        &claim_of(actor, Vec::new(), vec![revision])?,
+        &claim_of(actor, Vec::new(), vec![revision]),
         "erased",
-    )?;
+    );
     let read = ExportPageReadV1 {
         export_id: erased,
         principal_id: PRINCIPAL,
@@ -1145,7 +1292,7 @@ fn a_rebuild_past_a_size_bound_is_the_internal_failure_arm() -> TestResult {
         cursor: None,
     };
     assert_eq!(
-        refusal(read_subject_export_page(
+        refusal_text(read_subject_export_page(
             &mut host,
             &read,
             &limits,
@@ -1153,69 +1300,79 @@ fn a_rebuild_past_a_size_bound_is_the_internal_failure_arm() -> TestResult {
         )),
         "Internal"
     );
-    Ok(())
 }
 
 /// P32 cause 1: a claim payload that does not decode is the internal arm
 /// for the lookup, a retry and a read alike.
 #[test]
-fn an_undecodable_claim_is_the_internal_failure_arm() -> TestResult {
-    let mut host = host()?;
+fn an_undecodable_claim_is_the_internal_failure_arm() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let fresh = commit(actor, "k-1", EVENTS);
+    let fresh = fresh_export_commit(actor, "k-1", EVENTS);
     let entity = export_claim_entity_v1(&fresh.claim_key);
-    let export_id = raw(
+    let export_id = raw_export_event(
         &mut host,
         entity,
         SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
         vec![0xf6],
-    )?
+    )
     .id;
     assert_eq!(
-        refusal(lookup_subject_export(&mut host, &fresh)),
+        refusal_text(lookup_subject_export(&mut host, &fresh)),
         "Internal"
     );
     assert_eq!(
-        refusal(admit(&mut host, &fresh, &admission(ExportLimitsV1::SERVED))),
+        refusal_text(admit_export(
+            &mut host,
+            &fresh,
+            &export_admission_of(ExportLimitsV1::SERVED)
+        )),
         "Internal"
     );
-    assert_eq!(refusal(page(&mut host, actor, export_id, None)), "Internal");
-    Ok(())
+    assert_eq!(
+        refusal_text(read_export_page(&mut host, actor, export_id, None)),
+        "Internal"
+    );
 }
 
 /// P32 cause 4: a claim with no commit epoch (written while the store was
 /// unbound) is the internal arm; the scan of a Timeline holding an Event
 /// past its bounds is a store failure.
 #[test]
-fn a_claim_without_its_commit_epoch_and_an_unreadable_scan_fail() -> TestResult {
-    let mut host = unbound_host()?;
+fn a_claim_without_its_commit_epoch_and_an_unreadable_scan_fail() {
+    let mut host = unbound_host();
     let actor = EntityId::new();
-    let export_id = raw_claim(&mut host, &claim_of(actor, Vec::new(), Vec::new())?, "k-1")?;
-    assert_eq!(refusal(page(&mut host, actor, export_id, None)), "Internal");
-    raw(&mut host, actor, &"x".repeat(18), Vec::new())?;
-    let scanned = refusal(lookup_subject_export(
+    let export_id = raw_claim(&mut host, &claim_of(actor, Vec::new(), Vec::new()), "k-1");
+    assert_eq!(
+        refusal_text(read_export_page(&mut host, actor, export_id, None)),
+        "Internal"
+    );
+    raw_export_event(&mut host, actor, &"x".repeat(18), Vec::new());
+    let scanned = refusal_text(lookup_subject_export(
         &mut host,
-        &commit(actor, "k-2", EVENTS),
+        &fresh_export_commit(actor, "k-2", EVENTS),
     ));
     assert!(scanned.starts_with("Store("), "{scanned}");
-    Ok(())
 }
 
 /// Index 0 is the manifest: its bytes decode, carry no self row and hash
 /// to the digest the page lists.
 #[test]
-fn member_zero_is_the_manifest_of_the_page() -> TestResult {
-    let mut host = host()?;
+fn member_zero_is_the_manifest_of_the_page() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    owned_root(&mut host, actor, 1)?;
-    let admitted = ok(admit(
+    owned_root(&mut host, actor, 1);
+    let admitted = export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(ExportLimitsV1::SERVED),
-    ))?;
-    let read = ok(page(&mut host, actor, admitted.export_id, None))?;
-    let bytes = ok(member(&mut host, actor, admitted.export_id, 0))?;
-    let manifest = decode_export_manifest_v1(&bytes).map_err(|error| error.to_string())?;
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 0)).must();
+    let manifest = decode_export_manifest_v1(&bytes)
+        .map_err(|error| error.to_string())
+        .must();
     assert_eq!(manifest.members.len(), 1);
     assert_eq!(manifest.export_id, admitted.export_id);
     assert_eq!(read.manifest.digest, export_manifest_digest_v1(&bytes));
@@ -1230,7 +1387,6 @@ fn member_zero_is_the_manifest_of_the_page() -> TestResult {
         (ArtifactRedactionStateV1::None, ErasureReplayClaimV1::Exact)
     );
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
-    Ok(())
 }
 
 /// The direct mapping of every build error at admission and on a read.
@@ -1345,14 +1501,21 @@ fn the_served_limits_are_the_adr_values() {
 /// P28 step 7.5: the commit-epoch lookups check the build's deadline after
 /// every 256 lookups, so an overrun is at most one chunk.
 #[test]
-fn the_epoch_lookups_check_the_deadline_after_every_chunk() -> TestResult {
-    let mut host = host()?;
+fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
+    let mut host = export_host();
     let actor = EntityId::new();
-    let root = owned_root(&mut host, actor, 0)?;
+    let root = owned_root(&mut host, actor, 0);
     for byte in 0..257_u16 {
-        append(&mut host, root, actor, "note", byte.to_be_bytes().to_vec())?;
+        append_export_event(&mut host, root, actor, "note", byte.to_be_bytes().to_vec());
     }
-    let meta = host.read_sender()?.timeline(root)?.ok_or("the root")?.meta;
+    let meta = host
+        .read_sender()
+        .must()
+        .timeline(root)
+        .must()
+        .ok_or("the root")
+        .must()
+        .meta;
     let now = Instant::now();
     let deadline = now + Duration::from_secs(1);
     let calls = std::cell::Cell::new(0);
@@ -1382,23 +1545,24 @@ fn the_epoch_lookups_check_the_deadline_after_every_chunk() -> TestResult {
     let mut epochs = BTreeSet::new();
     let stopped = export_timeline_epochs(binding, &timeline, &mut epochs, (deadline, &late));
     assert_eq!(stopped, Err(ExportBuildErrorV1::DeadlineExceeded));
-    Ok(())
 }
 
 /// A bound `SQLite` host in `directory`, and its store path.
-fn sqlite_host(directory: &tempfile::TempDir) -> TestResult<(ErasureExecutionHostV1, String)> {
+fn sqlite_host(directory: &tempfile::TempDir) -> (ErasureExecutionHostV1, String) {
     let path = directory
         .path()
         .join("exports.db")
         .to_str()
-        .ok_or("temporary path is not UTF-8")?
+        .ok_or("temporary path is not UTF-8")
+        .must()
         .to_owned();
     let mut host = ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Sqlite { path: path.clone() },
         ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
+    )
+    .must();
     drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
-    Ok((host, path))
+    (host, path)
 }
 
 /// A binding port whose every call fails with one error, as a store that
@@ -1459,11 +1623,13 @@ impl GatewayModeBindingPortV1 for FailingBindingV1 {
 /// lookup, never the internal-failure arm nor a missing epoch: an unbound
 /// store is stale, an unreadable one unavailable.
 #[test]
-fn a_failing_binding_port_is_a_store_failure() -> TestResult {
-    let mut host = host()?;
+fn a_failing_binding_port_is_a_store_failure() {
+    let mut host = export_host();
     let meta = host
-        .command_sender()?
-        .create_owned_timeline("t", EntityId::new())?
+        .command_sender()
+        .must()
+        .create_owned_timeline("t", EntityId::new())
+        .must()
         .meta;
     let timeline = ExportCutTimelineV1 {
         meta,
@@ -1483,37 +1649,41 @@ fn a_failing_binding_port_is_a_store_failure() -> TestResult {
             export_timeline_epochs(&port, &timeline, &mut epochs, (deadline, &Instant::now));
         assert_eq!(lookup, Err(ExportBuildErrorV1::Binding(error)));
         let answers = [
-            refusal(export_binding_digest(&port)),
-            refusal(export_produced_under(&port, &[NonZeroU64::MIN])),
-            refusal(export_claim_binding(&port, Seq::from_u64(1), [0; 32])),
+            refusal_text(export_binding_digest(&port)),
+            refusal_text(export_produced_under(&port, &[NonZeroU64::MIN])),
+            refusal_text(export_claim_binding(&port, Seq::from_u64(1), [0; 32])),
         ];
         assert_eq!(answers, [expected; 3]);
     }
-    Ok(())
 }
 
 /// ADR-142 Known gaps: an export of about 8 MiB of reads fits its 2-second
 /// build budget on the `SQLite` store, with the served limits.
 #[test]
-fn an_export_of_eight_mebibytes_fits_its_build_budget() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let (mut host, _) = sqlite_host(&directory)?;
+fn an_export_of_eight_mebibytes_fits_its_build_budget() {
+    let directory = tempfile::tempdir().must();
+    let (mut host, _) = sqlite_host(&directory);
     let actor = EntityId::new();
     let root = host
-        .command_sender()?
-        .create_owned_timeline("t", actor)?
+        .command_sender()
+        .must()
+        .create_owned_timeline("t", actor)
+        .must()
         .id();
     for _ in 0..31 {
-        append(&mut host, root, actor, "note", vec![1; 256 * 1024])?;
+        append_export_event(&mut host, root, actor, "note", vec![1; 256 * 1024]);
     }
     let started = Instant::now();
-    let admitted = ok(admit(
+    let admitted = export_ok(admit_export(
         &mut host,
-        &commit(actor, "k-1", EVENTS),
-        &admission(ExportLimitsV1::SERVED),
-    ))?;
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(admitted.claim.timelines, [pinned(root, 31, true)]);
-    ok(page(&mut host, actor, admitted.export_id, None))?;
-    Ok(())
+    assert_eq!(
+        admitted.claim.timelines,
+        [pinned_export_timeline(root, 31, true)]
+    );
+    export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
 }
