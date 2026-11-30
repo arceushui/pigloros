@@ -15,7 +15,7 @@ use crate::community::erasure_budget::{
 use crate::community::pass_planner::CommunityPassReadPortV1;
 use crate::erasure_budget_rows::{community_rows, erasure_row};
 use pos_core::community_lifecycle::COMMUNITY_ERASURE_TARGET_LINE_V1;
-use pos_core::{ArtifactDataClassV1, ArtifactRegistrationCatalogRowV1};
+use pos_core::{ArtifactDataClassV1, ArtifactRegistrationCatalogRowV1, Hash};
 
 /// The targets line of an actor (`4,096 - R_other` with `R_other = 128`).
 const TARGET_LINE: u64 = 3_968;
@@ -106,27 +106,50 @@ fn assert_member_deltas(was: &BudgetParts, now: &BudgetParts, member: u8) {
     );
 }
 
+fn apply_revoked(case: &mut QuarantineCase, member: u8) -> Fallible<CommunityQuarantineReceiptV1> {
+    Ok(set_reason(case, revoked(member))??)
+}
+
+fn verify_applied_deltas(
+    case: &QuarantineCase,
+    member: u8,
+    before: Held,
+    was: &BudgetParts,
+) -> Fallible<BudgetParts> {
+    let now = budget_parts(case)?;
+    assert_member_deltas(was, &now, member);
+    assert_eq!(now.held(), before);
+    Ok(now)
+}
+
+fn repeat_already_quarantined(
+    case: &mut QuarantineCase,
+    member: u8,
+    ledger: Hash,
+    expected: &BudgetParts,
+) -> TestResult {
+    let repeat = set_reason(
+        case,
+        Claim {
+            control: [0x60 + member; 16],
+            ledger: Some(ledger),
+            ..revoked(member)
+        },
+    )??;
+    assert!(repeat.disposition() == Disposition::AlreadyQuarantined);
+    let after = budget_parts(case)?;
+    assert_eq!(after, *expected);
+    Ok(())
+}
+
 /// One member's `SetReason` commits with those deltas, a repeat
 /// `AlreadyQuarantined` `SetReason` spends nothing, and `held` stays at
 /// `before`.
 fn member_commits(case: &mut QuarantineCase, member: u8, before: Held) -> TestResult {
     let was = budget_parts(case)?;
-    let first = set_reason(case, revoked(member))??;
-    let now = budget_parts(case)?;
-    assert_member_deltas(&was, &now, member);
-    assert_eq!(now.held(), before);
-
-    let repeat = set_reason(
-        case,
-        Claim {
-            control: [0x60 + member; 16],
-            ledger: Some(first.selected_ledger_digest()),
-            ..revoked(member)
-        },
-    )??;
-    assert!(repeat.disposition() == Disposition::AlreadyQuarantined);
-    assert_eq!(budget_parts(case)?, now);
-    Ok(())
+    let first = apply_revoked(case, member)?;
+    let now = verify_applied_deltas(case, member, before, &was)?;
+    repeat_already_quarantined(case, member, first.selected_ledger_digest(), &now)
 }
 
 /// A `SetReason` for every roster member, each committing and leaving
