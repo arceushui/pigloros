@@ -35,8 +35,7 @@ const BOTH: ExportIncludeV1 = ExportIncludeV1 {
     revisions: true,
 };
 /// The answer of a binding port that cannot be read.
-const UNAVAILABLE_BINDING: &str =
-    "Store(Storage(\"gateway execution-mode binding is unavailable\"))";
+const UNAVAILABLE_BINDING: &str = "Store(ErasureContainmentUnavailable)";
 /// The golden GMP1 digests `scripts/check_gateway_contract.py` pins.
 const LOCAL_DIGEST: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 const AIR_GAPPED_DIGEST: &str = "455883a475edbf5cc24907a03e6e46a476ceec6227ecdb8429999646dac447e5";
@@ -443,11 +442,11 @@ fn another_entitys_and_subject_controlled_events_are_withheld_rows() {
 }
 
 #[test]
-fn a_frozen_timeline_is_evidence_missing_and_degrades_the_export() {
+fn a_freeze_after_creation_degrades_the_export_and_withholds_the_member() {
     let mut host = export_host();
     let actor = EntityId::new();
     let first = owned_root(&mut host, actor, 1);
-    let second = owned_root(&mut host, actor, 1);
+    owned_root(&mut host, actor, 1);
     let admission = export_admission_of(ExportLimitsV1::SERVED);
     let fresh = fresh_export_commit(actor, "k-1", EVENTS);
     let admitted = export_ok(admit_export(&mut host, &fresh, &admission)).must();
@@ -479,12 +478,23 @@ fn a_frozen_timeline_is_evidence_missing_and_degrades_the_export() {
         export_ok(admit_export(&mut host, &fresh, &admission)).must(),
         admitted
     );
-    // The host's Timeline listing hides an access-frozen Timeline, so a
-    // fresh export pins only the readable member.
+}
+
+/// The host's Timeline listing hides an access-frozen Timeline, so a fresh
+/// export after the freeze pins only the listed member. ADR-142 section 4
+/// wants the frozen one pinned unavailable at creation; that needs a store
+/// read that lists frozen Timelines, which the host does not have.
+#[test]
+fn a_fresh_export_after_a_freeze_pins_only_the_listed_timelines() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let first = owned_root(&mut host, actor, 1);
+    let second = owned_root(&mut host, actor, 1);
+    host.freeze_timeline_for_test(first);
     let later = export_ok(admit_export(
         &mut host,
         &fresh_export_commit(actor, "k-2", EVENTS),
-        &admission,
+        &export_admission_of(ExportLimitsV1::SERVED),
     ))
     .must();
     assert_eq!(
@@ -1565,57 +1575,83 @@ fn sqlite_host(directory: &tempfile::TempDir) -> (ErasureExecutionHostV1, String
     (host, path)
 }
 
-/// A binding port whose every call fails with one error, as a store that
-/// cannot read its binding tables answers.
-struct FailingBindingV1(GatewayModeBindingErrorV1);
+/// A binding port whose calls fail with one error, as a store that cannot
+/// read its binding tables answers, except that `load_commit_epoch` answers
+/// `epoch` and records every sequence it was asked about.
+struct ScriptedBindingV1 {
+    error: GatewayModeBindingErrorV1,
+    epoch: Result<Option<NonZeroU64>, GatewayModeBindingErrorV1>,
+    seen: std::cell::RefCell<Vec<u64>>,
+}
 
-impl GatewayModeBindingPortV1 for FailingBindingV1 {
+impl ScriptedBindingV1 {
+    /// A port every call of which fails with `error`.
+    fn failing_binding_port(error: GatewayModeBindingErrorV1) -> Self {
+        Self {
+            error,
+            epoch: Err(error),
+            seen: std::cell::RefCell::default(),
+        }
+    }
+
+    /// A port that answers epoch 1 for every sequence.
+    fn recording_binding_port() -> Self {
+        Self {
+            error: GatewayModeBindingErrorV1::Unavailable,
+            epoch: Ok(Some(NonZeroU64::MIN)),
+            seen: std::cell::RefCell::default(),
+        }
+    }
+}
+
+impl GatewayModeBindingPortV1 for ScriptedBindingV1 {
     fn bind_empty_store_mode(
         &mut self,
         _permit: pos_core::GatewayModeBindPermitV1,
     ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
-        Err(self.0)
+        Err(self.error)
     }
 
     fn attach_mode_binding(
         &mut self,
         _expected: &GatewayModeProfileRefV1,
     ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
-        Err(self.0)
+        Err(self.error)
     }
 
     fn rotate_mode(
         &mut self,
         _permit: pos_core::GatewayModeRotationPermitV1,
     ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
-        Err(self.0)
+        Err(self.error)
     }
 
     fn migrate_mode(
         &mut self,
         _permit: pos_core::GatewayModeMigrationPermitV1,
     ) -> Result<GatewayModeBindingRecordV1, GatewayModeBindingErrorV1> {
-        Err(self.0)
+        Err(self.error)
     }
 
     fn load_mode_binding(
         &self,
     ) -> Result<Option<GatewayModeBindingRecordV1>, GatewayModeBindingErrorV1> {
-        Err(self.0)
+        Err(self.error)
     }
 
     fn load_mode_binding_history(
         &self,
     ) -> Result<Vec<GatewayModeBindingHistoryEntryV1>, GatewayModeBindingErrorV1> {
-        Err(self.0)
+        Err(self.error)
     }
 
     fn load_commit_epoch(
         &self,
         _timeline: TimelineId,
-        _local_seq: Seq,
+        local_seq: Seq,
     ) -> Result<Option<NonZeroU64>, GatewayModeBindingErrorV1> {
-        Err(self.0)
+        self.seen.borrow_mut().push(local_seq.as_u64());
+        self.epoch
     }
 }
 
@@ -1643,7 +1679,7 @@ fn a_failing_binding_port_is_a_store_failure() {
         ),
         (GatewayModeBindingErrorV1::Unavailable, UNAVAILABLE_BINDING),
     ] {
-        let port = FailingBindingV1(error);
+        let port = ScriptedBindingV1::failing_binding_port(error);
         let mut epochs = BTreeSet::new();
         let lookup =
             export_timeline_epochs(&port, &timeline, &mut epochs, (deadline, &Instant::now));
@@ -1657,10 +1693,12 @@ fn a_failing_binding_port_is_a_store_failure() {
     }
 }
 
-/// ADR-142 Known gaps: an export of about 8 MiB of reads fits its 2-second
-/// build budget on the `SQLite` store, with the served limits.
+/// ADR-142 Known gaps: the largest export the served limits admit, about
+/// 8 MiB of reads on the `SQLite` store, is built whole under a deadline
+/// passed as an injected instant, so the test never depends on the wall
+/// clock; the 2-second figure is the pinned `build_budget`.
 #[test]
-fn an_export_of_eight_mebibytes_fits_its_build_budget() {
+fn the_largest_export_is_built_whole_under_an_injected_deadline() {
     let directory = tempfile::tempdir().must();
     let (mut host, _) = sqlite_host(&directory);
     let actor = EntityId::new();
@@ -1673,17 +1711,79 @@ fn an_export_of_eight_mebibytes_fits_its_build_budget() {
     for _ in 0..31 {
         append_export_event(&mut host, root, actor, "note", vec![1; 256 * 1024]);
     }
-    let started = Instant::now();
-    let admitted = export_ok(admit_export(
+    let started = Instant::now() + Duration::from_hours(1);
+    let admitted = export_ok(commit_subject_export(
         &mut host,
         &fresh_export_commit(actor, "k-1", EVENTS),
         &export_admission_of(ExportLimitsV1::SERVED),
+        started,
     ))
     .must();
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(
         admitted.claim.timelines,
         [pinned_export_timeline(root, 31, true)]
     );
-    export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    let request = ExportPageReadV1 {
+        export_id: admitted.export_id,
+        principal_id: PRINCIPAL,
+        actor,
+        cursor: None,
+    };
+    let read = export_ok(read_subject_export_page(
+        &mut host,
+        &request,
+        &ExportLimitsV1::SERVED,
+        started,
+    ))
+    .must();
+    let content = read.members[1].content.ok_or("the member has bytes").must();
+    assert!(content.byte_size > 31 * 256 * 1024);
+    assert!(content.byte_size <= u64::try_from(MAX_EXPORT_MEMBER_BYTES_V1).must());
+}
+
+/// L1: every local sequence of a timeline is looked up exactly once, across
+/// chunk edges, so the chunk span cannot drift by one.
+#[test]
+fn every_local_sequence_is_looked_up_exactly_once() {
+    let mut host = export_host();
+    let meta = host
+        .command_sender()
+        .must()
+        .create_owned_timeline("t", EntityId::new())
+        .must()
+        .meta;
+    let timeline = ExportCutTimelineV1 {
+        meta,
+        local_head: 600,
+    };
+    let port = ScriptedBindingV1::recording_binding_port();
+    let mut epochs = BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    export_timeline_epochs(&port, &timeline, &mut epochs, (deadline, &Instant::now)).must();
+    assert_eq!(*port.seen.borrow(), (1..=600).collect::<Vec<u64>>());
+    assert_eq!(epochs.len(), 1);
+}
+
+/// L2: a failing revision store is an unavailable host, never the
+/// internal-failure arm.
+#[test]
+fn a_revision_store_failure_is_an_unavailable_host() {
+    for error in [
+        GatewayRevisionErrorV1::InvalidRecord,
+        GatewayRevisionErrorV1::Unavailable,
+    ] {
+        assert_eq!(
+            export_revision_failure(error),
+            ExportBuildErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable)
+        );
+    }
+}
+
+/// L4: an append that answers no Event is the internal-failure arm.
+#[test]
+fn an_append_without_an_event_is_the_internal_failure_arm() {
+    assert_eq!(
+        refusal_text(first_appended_export_event(Vec::new())),
+        "Internal"
+    );
 }

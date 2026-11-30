@@ -38,8 +38,8 @@ use pos_core::{
     store::{EventReadBounds, SeqRange},
     ArtifactRedactionStateV1, CanonicalBytes, CoreError, EntityId, ErasureHostErrorV1, Event,
     EventDraft, EventId, GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1,
-    GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayRevisionKeyV1, Kind, Seq,
-    Timeline, TimelineId, TimelineMeta,
+    GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayRevisionErrorV1,
+    GatewayRevisionKeyV1, Kind, Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -897,14 +897,17 @@ fn export_timeline_epochs(
 }
 
 /// A failure of the binding port: an unbound or rebound store makes the
-/// command's binding stale, the retryable `503` (ADR-142 section 7 step
-/// 10); any other failure is an unavailable store.
-fn export_binding_failure(error: GatewayModeBindingErrorV1) -> SubjectExportFailureV1 {
+/// command's binding stale and any other failure leaves the mode
+/// unavailable. Both are the retryable `503` (ADR-142 section 7 step 10):
+/// [`CoreError::ModeBindingStale`] and
+/// [`CoreError::ErasureContainmentUnavailable`] are the two `Store` errors
+/// the HTTP mapping answers `503`.
+const fn export_binding_failure(error: GatewayModeBindingErrorV1) -> SubjectExportFailureV1 {
     SubjectExportFailureV1::Store(match error {
         GatewayModeBindingErrorV1::Unbound | GatewayModeBindingErrorV1::Mismatch => {
             CoreError::ModeBindingStale
         }
-        _ => CoreError::Storage("gateway execution-mode binding is unavailable".to_owned()),
+        _ => CoreError::ErasureContainmentUnavailable,
     })
 }
 
@@ -996,12 +999,16 @@ fn append_export_claim(
                 })
                 .map_err(SubjectExportFailureV1::from)
         })
-        .and_then(|appended| {
-            appended
-                .into_iter()
-                .next()
-                .ok_or(SubjectExportFailureV1::Internal)
-        })
+        .and_then(first_appended_export_event)
+}
+
+/// The one Event an append of one draft answers; any other count is the
+/// internal-failure arm.
+fn first_appended_export_event(appended: Vec<Event>) -> ExportResult<Event> {
+    appended
+        .into_iter()
+        .next()
+        .ok_or(SubjectExportFailureV1::Internal)
 }
 
 /// Open the `exports` Timeline by its identity when the store does not
@@ -1242,13 +1249,18 @@ fn load_export_revision(
             commands.with_gateway_revisions(|port| port.load_gateway_revision(key))
         })
         .map_err(ExportBuildErrorV1::Host)
+        .and_then(|loaded| loaded.map_err(export_revision_failure))
         .and_then(|loaded| {
             loaded
-                .ok()
-                .flatten()
                 .map(|state| ExportRevisionMemberV1::from(&state))
                 .ok_or(ExportBuildErrorV1::Internal)
         })
+}
+
+/// A failure of the revision store: an unavailable store, the retryable
+/// `503` of a host that cannot read, never the internal-failure arm.
+const fn export_revision_failure(_error: GatewayRevisionErrorV1) -> ExportBuildErrorV1 {
+    ExportBuildErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable)
 }
 
 /// Charge one revision's stored content and its 64-byte overhead.
