@@ -51,7 +51,7 @@ pub struct AgentContext {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentAction {
     pub action: String,
-    pub confidence: f64, // 0.0..=1.0
+    pub confidence: f64,
 }
 
 /// Pluggable policy trait — the seam for AI/LLM/custom logic.
@@ -383,7 +383,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_id_is_returned() {
         let plugin = AgentPlugin::new();
-        let _id = plugin.id(); // covers Plugin::id()
+        let _id = plugin.id();
     }
 
     #[test]
@@ -652,8 +652,6 @@ mod tests {
 
         let d1 = policy1.decide(&ctx);
         let d2 = policy2.decide(&ctx);
-        // This is probabilistic but very likely to differ given different seeds
-        // For deterministic test, we just ensure both produce valid decisions
         assert!(!d1.action.is_empty());
         assert!(!d2.action.is_empty());
     }
@@ -722,12 +720,11 @@ mod tests {
         let entity = EntityId::new();
         let mut state = reducer.initial();
 
-        // Create an event with invalid CBOR payload
         let event = Event {
             id: EventId::new(),
             entity,
             event_type: Kind::new(EVENT_TYPE_ACTION),
-            payload: CanonicalBytes::from_vec(vec![0xFF, 0xFF]), // Invalid CBOR
+            payload: CanonicalBytes::from_vec(vec![0xFF, 0xFF]),
             wall_time: WallTime::from_micros(0),
             seq: Seq::ZERO,
             causation_id: None,
@@ -741,14 +738,12 @@ mod tests {
 
         reducer.apply(&mut state, &event);
 
-        // Count should increment even if payload is malformed
         assert_eq!(
             state
                 .get("action_count")
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
-        // last_action should remain empty string since payload decode failed
         assert_eq!(
             state.get("last_action").and_then(serde_json::Value::as_str),
             Some("")

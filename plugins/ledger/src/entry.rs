@@ -175,7 +175,7 @@ mod tests {
     fn brier_score_math() -> Result<(), Box<dyn std::error::Error>> {
         let entry = resolved_entry();
         let score = entry.brier_score().ok_or("resolved score missing")?;
-        assert!((score - 0.04).abs() < f64::EPSILON); // (0.8 - 1)^2
+        assert!((score - 0.04).abs() < f64::EPSILON);
 
         let mut missed = entry;
         missed
@@ -184,7 +184,7 @@ mod tests {
             .ok_or("resolution missing")?
             .outcome = false;
         let score = missed.brier_score().ok_or("missed score missing")?;
-        assert!((score - 0.64).abs() < f64::EPSILON); // (0.8 - 0)^2
+        assert!((score - 0.64).abs() < f64::EPSILON);
 
         let pending = LedgerEntry {
             prediction: sample_prediction("01J3B0Y5ZK2J6MGK8D7QW3N0P4"),
