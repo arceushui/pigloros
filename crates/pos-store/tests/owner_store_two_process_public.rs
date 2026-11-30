@@ -1,5 +1,7 @@
 #![cfg(any(test, feature = "test-support"))]
 #![cfg(target_os = "linux")]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
 //! ADR-137 G3 evidence at the public boundary of the L4 composition root: the
 //! two-process lease contention, the release of both locks when the holder is
 //! killed, the lock order seen from a second process, and the
@@ -7,7 +9,8 @@
 //!
 //! A second process is the test binary itself, re-executed with a role in its
 //! environment and an exact filter for `child_process_entry`. A holder child
-//! takes its locks, says so on stdout and waits for the end of its stdin; a
+//! takes its locks, says so on stdout and waits for the end of its stdin (or,
+//! for the kill tests, parks forever so only a real `SIGKILL` releases them); a
 //! probe child makes one attempt and reports the closed result on stdout. The
 //! kernel releases a `flock` when its holder dies, so no test waits for a
 //! timeout or sleeps: every wait is a blocking read or a process wait.
@@ -17,10 +20,10 @@ use std::io::{self, BufRead, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use pos_core::{GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1};
 use pos_store::owner_store_binding::OwnerStoreContextV1;
@@ -46,13 +49,37 @@ const PROBED: &str = "G3-PROBED ";
 const LEASED: &str = "leased";
 const SHARED: &str = "shared";
 const EXCLUSIVE: &str = "exclusive";
+const HOLD: &str = "hold";
+const PARK: &str = "park";
 const SIGKILL: i32 = 9;
-/// A generous bound on one blocking wait for a child; a healthy child answers
+/// A generous bound on the total wait for one line of a child; a healthy child answers
 /// at once, so the bound is only reached when the child is broken.
 const BOUND: Duration = Duration::from_mins(2);
 const LEASE_HELD: Refusal = Refusal::Lease(GatewayConsentLeaseErrorV1::LeaseHeld);
 const MISMATCH: Refusal = Refusal::Lease(GatewayConsentLeaseErrorV1::LeaseIdentityMismatch);
 const MODE_LOCK: Refusal = Refusal::StoreLockUnavailable;
+
+/// Serialises forks against lock releases in this multi-threaded harness.
+///
+/// Between fork and exec a spawned child holds a copy of every parent
+/// descriptor, `O_CLOEXEC` lock descriptors included, so a `flock` that a test
+/// thread releases by dropping its guard stays held by the shared open file
+/// description until that concurrent child execs. Every spawn goes through
+/// [`Peer::spawn`], which holds this gate until `Command::spawn` has observed
+/// the exec, and every release that the test then needs to be acquirable goes
+/// through [`release_quiesced`].
+static FORK_GATE: Mutex<()> = Mutex::new(());
+
+fn fork_gate() -> MutexGuard<'static, ()> {
+    FORK_GATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drops `held` while no fork of this process is between fork and exec.
+fn release_quiesced<T>(held: T) {
+    let forks = fork_gate();
+    drop(held);
+    drop(forks);
+}
 
 /// The lock a participant of `kind` takes on `name`.
 fn acquire(kind: &str, directory: &Path, name: &str) -> Result<OwnerStoreRootGuardV1, Refusal> {
@@ -125,84 +152,98 @@ fn command(role: &str, kind: &str, directory: &Path, name: &str) -> TestResult<C
     Ok(command)
 }
 
-/// The first line of `text` that starts with `marker`, without the marker.
-fn marked_line(text: &str, marker: &str) -> TestResult<String> {
-    text.lines()
-        .find_map(|line| line.strip_prefix(marker))
-        .map(str::to_owned)
-        .ok_or_else(|| format!("no {marker:?} line in {text:?}").into())
+/// A child process of this test: killed and reaped when dropped, so a failing
+/// assertion never leaves it lingering.
+struct Peer {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Peer {
+    /// Spawn the test binary as `role` under the fork gate.
+    fn spawn(
+        role: &str,
+        kind: &str,
+        directory: &Path,
+        name: &str,
+        stdin: Stdio,
+    ) -> TestResult<Self> {
+        let mut command = command(role, kind, directory, name)?;
+        command.stdin(stdin).stdout(Stdio::piped());
+        let mut child = {
+            let _forks = fork_gate();
+            command.spawn()?
+        };
+        let stdout = child.stdout.take().ok_or("child stdout is not piped")?;
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, lines })
+    }
+
+    /// The first line that starts with `prefix`, within `BOUND` in total; a
+    /// child that ends first closes the channel.
+    fn line_with(&self, prefix: &str) -> TestResult<String> {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left)?;
+            if line.starts_with(prefix) {
+                return Ok(line);
+            }
+        }
+    }
+
+    /// End the child's stdin and wait for it to exit.
+    fn reap(&mut self) -> TestResult<ExitStatus> {
+        drop(self.child.stdin.take());
+        Ok(self.child.wait()?)
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
 }
 
 /// Run one probe child to its end and return what it reported.
 fn probe_child(kind: &str, directory: &Path, name: &str) -> TestResult<String> {
-    let output = command("probe", kind, directory, name)?.output()?;
-    assert!(output.status.success(), "{output:?}");
-    marked_line(&String::from_utf8_lossy(&output.stdout), PROBED)
-        .map(|rest| format!("{PROBED}{rest}"))
+    let mut peer = Peer::spawn("probe", kind, directory, name, Stdio::null())?;
+    let line = peer.line_with(PROBED)?;
+    assert!(peer.reap()?.success());
+    Ok(line)
 }
 
-/// Forward the lines of the child's stdout from a reader thread.
-fn lines(child: &mut Child) -> TestResult<Receiver<String>> {
-    let stdout = child.stdout.take().ok_or("child stdout is not piped")?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    Ok(receiver)
-}
-
-/// Wait for the line `marker`; a child that ends first closes the channel.
-fn wait_for(receiver: &Receiver<String>, marker: &str) -> TestResult {
-    loop {
-        if receiver.recv_timeout(BOUND)? == marker {
-            return Ok(());
-        }
-    }
-}
-
-fn spawn_holder(kind: &str, directory: &Path, name: &str) -> TestResult<Child> {
-    Ok(command("hold", kind, directory, name)?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?)
-}
-
-/// A child process that holds its locks until its stdin ends or it is killed.
-struct Holder {
-    child: Child,
-    _lines: Receiver<String>,
-}
+/// A child process that holds its locks until its stdin ends (`HOLD`) or it is
+/// killed (`PARK`, which ignores the end of its stdin).
+struct Holder(Peer);
 
 impl Holder {
     /// Start the child and wait until it reports that it holds its locks.
-    fn start(kind: &str, directory: &Path, name: &str) -> TestResult<Self> {
-        let mut child = spawn_holder(kind, directory, name)?;
-        let receiver = lines(&mut child)?;
-        wait_for(&receiver, READY)?;
-        Ok(Self {
-            child,
-            _lines: receiver,
-        })
+    fn start(role: &str, kind: &str, directory: &Path, name: &str) -> TestResult<Self> {
+        let peer = Peer::spawn(role, kind, directory, name, Stdio::piped())?;
+        peer.line_with(READY)?;
+        Ok(Self(peer))
     }
 
-    /// Kill the holder with `SIGKILL`, the crash, and wait for it to be gone.
-    fn kill(mut self) -> TestResult {
-        self.child.kill()?;
-        let status = self.child.wait()?;
-        assert_eq!(status.signal(), Some(SIGKILL));
-        Ok(())
+    /// Kill the holder with `SIGKILL`, the crash, wait for it to be gone and
+    /// return the signal that ended it.
+    fn kill(mut self) -> TestResult<Option<i32>> {
+        self.0.child.kill()?;
+        Ok(self.0.child.wait()?.signal())
     }
 
-    /// End the holder's stdin, the orderly exit, and wait for it.
-    fn finish(mut self) -> TestResult {
-        drop(self.child.stdin.take());
-        let status = self.child.wait()?;
-        assert!(status.success(), "{status:?}");
-        Ok(())
+    /// End the holder's stdin, the orderly exit, wait for it and return its
+    /// exit code.
+    fn finish(mut self) -> TestResult<Option<i32>> {
+        Ok(self.0.reap()?.code())
     }
 }
 
@@ -222,13 +263,22 @@ impl World {
         self.directory.path()
     }
 
+    /// A holder that exits in order when its stdin ends.
     fn hold(&self, kind: &str) -> TestResult<Holder> {
-        Holder::start(kind, self.path(), MAIN)
+        Holder::start(HOLD, kind, self.path(), MAIN)
+    }
+
+    /// A holder that ignores the end of its stdin: only a kill releases it.
+    fn park(&self, kind: &str) -> TestResult<Holder> {
+        Holder::start(PARK, kind, self.path(), MAIN)
     }
 
     /// Assert the result of this process's attempt, which is released again.
     fn parent_sees(&self, kind: &str, name: &str, expected: Outcome) {
-        assert_eq!(acquire(kind, self.path(), name).map(drop), expected);
+        let attempt = acquire(kind, self.path(), name);
+        let seen = attempt.as_ref().map(|_| ()).map_err(|refusal| *refusal);
+        release_quiesced(attempt);
+        assert_eq!(seen, expected);
     }
 
     /// Assert the result of one probe child's attempt.
@@ -270,10 +320,10 @@ impl World {
             (LEASED, KEPT, Err(LEASE_HELD)),
             (EXCLUSIVE, KEPT, Err(MODE_LOCK)),
         ])?;
-        Ok(guard
-            .open(Arc::new(OwnerStoreContextV1::default()))
-            .err()
-            .map(|refusal| refusal.error))
+        let forks = fork_gate();
+        let opened = guard.open(Arc::new(OwnerStoreContextV1::default()));
+        drop(forks);
+        Ok(opened.err().map(|refusal| refusal.error))
     }
 }
 
@@ -295,10 +345,10 @@ fn child_target() -> TestResult<(String, PathBuf, String)> {
 
 fn run_child(role: &str) -> TestResult {
     let (kind, directory, name) = child_target()?;
-    if role == "hold" {
-        hold(&kind, &directory, &name)
-    } else {
-        probe(&kind, &directory, &name)
+    match role {
+        HOLD => hold(&kind, &directory, &name),
+        PARK => park(&kind, &directory, &name),
+        _ => probe(&kind, &directory, &name),
     }
 }
 
@@ -308,6 +358,16 @@ fn hold(kind: &str, directory: &Path, name: &str) -> TestResult {
     writeln!(io::stdout(), "\n{READY}")?;
     io::copy(&mut io::stdin().lock(), &mut io::sink())?;
     Ok(())
+}
+
+/// Take the locks, say so, and keep them until killed, whatever happens to
+/// stdin.
+fn park(kind: &str, directory: &Path, name: &str) -> TestResult {
+    let _guard = acquire(kind, directory, name)?;
+    writeln!(io::stdout(), "\n{READY}")?;
+    loop {
+        std::thread::park();
+    }
 }
 
 /// Make one attempt and report its closed result.
@@ -325,17 +385,18 @@ fn a_lease_held_by_another_process_refuses_a_lease_contender_and_not_a_lease_fre
     world.parent_sees(LEASED, MAIN, Err(LEASE_HELD));
     world.parent_sees(SHARED, MAIN, Ok(()));
     world.parent_sees(EXCLUSIVE, MAIN, Err(MODE_LOCK));
-    holder.finish()
+    assert_eq!(holder.finish()?, Some(0));
+    Ok(())
 }
 
 #[test]
 fn an_exclusive_mode_lock_in_another_process_refuses_at_the_mode_lock_before_the_lease(
 ) -> TestResult {
     let world = World::new()?;
-    let holder = world.hold(EXCLUSIVE)?;
+    let holder = world.park(EXCLUSIVE)?;
     world.parent_sees(LEASED, MAIN, Err(MODE_LOCK));
     world.parent_sees(SHARED, MAIN, Err(MODE_LOCK));
-    holder.kill()?;
+    assert_eq!(holder.kill()?, Some(SIGKILL));
     // The refused attempts took no lease: a lease holder now gets all of it.
     world.parent_sees(LEASED, MAIN, Ok(()));
     Ok(())
@@ -344,9 +405,9 @@ fn an_exclusive_mode_lock_in_another_process_refuses_at_the_mode_lock_before_the
 #[test]
 fn a_killed_lease_holder_releases_the_lease_and_the_mode_lock() -> TestResult {
     let world = World::new()?;
-    let holder = world.hold(LEASED)?;
+    let holder = world.park(LEASED)?;
     world.parent_sees(LEASED, MAIN, Err(LEASE_HELD));
-    holder.kill()?;
+    assert_eq!(holder.kill()?, Some(SIGKILL));
     world.parent_sees(LEASED, MAIN, Ok(()));
     world.parent_sees(EXCLUSIVE, MAIN, Ok(()));
     Ok(())
@@ -355,9 +416,9 @@ fn a_killed_lease_holder_releases_the_lease_and_the_mode_lock() -> TestResult {
 #[test]
 fn a_killed_exclusive_writer_releases_the_mode_lock() -> TestResult {
     let world = World::new()?;
-    let holder = world.hold(EXCLUSIVE)?;
+    let holder = world.park(EXCLUSIVE)?;
     world.parent_sees(SHARED, MAIN, Err(MODE_LOCK));
-    holder.kill()?;
+    assert_eq!(holder.kill()?, Some(SIGKILL));
     world.parent_sees(SHARED, MAIN, Ok(()));
     world.parent_sees(EXCLUSIVE, MAIN, Ok(()));
     Ok(())
@@ -367,7 +428,7 @@ fn a_killed_exclusive_writer_releases_the_mode_lock() -> TestResult {
 fn a_holder_that_exits_in_order_releases_the_lease_and_the_mode_lock() -> TestResult {
     let world = World::new()?;
     let holder = world.hold(LEASED)?;
-    holder.finish()?;
+    assert_eq!(holder.finish()?, Some(0));
     world.parent_sees(EXCLUSIVE, MAIN, Ok(()));
     world.parent_sees(LEASED, MAIN, Ok(()));
     Ok(())
@@ -382,7 +443,7 @@ fn a_lease_held_by_this_process_is_refused_to_another_process_until_released() -
         (SHARED, MAIN, Ok(())),
         (EXCLUSIVE, MAIN, Err(MODE_LOCK)),
     ])?;
-    drop(guard);
+    release_quiesced(guard);
     world.children_see(&[(LEASED, MAIN, Ok(())), (EXCLUSIVE, MAIN, Ok(()))])
 }
 
