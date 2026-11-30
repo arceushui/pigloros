@@ -379,8 +379,9 @@ fn check_source(
     input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<(), Error> {
     let fields = source.as_input();
-    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
-    if fields.owner_reference == owner
+    // `check_retained` refused a generation with no catalogue owner already.
+    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation).ok();
+    if Some(fields.owner_reference) == owner
         && fields.evidence_not_after_micros == authenticated.header.evidence_not_after_micros
         && authenticated.provenance == source.digest()
     {
@@ -810,12 +811,14 @@ const fn edge_key(edge: &ArtifactChildEdgeV1) -> (ErasureArtifactClassV1, Hash, 
 
 /// Every record but the CPE1 is reachable from the Observation CPN1.
 fn check_closure(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
-    let root = read
+    // The CPE1 is the one record outside the closure; `check_roles` holds the
+    // batch to exactly one Observation CPN1, its root.
+    let closed = read
         .iter()
-        .position(|read| read.facts.observation)
-        .ok_or(Error::InvalidBinding)?;
-    // The CPE1 is the one record outside the closure.
-    if reachable(root, edges).len() + 1 == read.len() {
+        .enumerate()
+        .filter(|(_, read)| read.facts.observation)
+        .all(|(root, _)| reachable(root, edges).len() + 1 == read.len());
+    if closed {
         Ok(())
     } else {
         Err(Error::InvalidBinding)
