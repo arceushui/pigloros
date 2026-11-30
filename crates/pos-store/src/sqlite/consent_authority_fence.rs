@@ -2,11 +2,14 @@
 //! ADR-137 L6, L8, L9: the leased consent authority at the store boundary.
 //!
 //! [`read_in_consent_snapshot`] runs a read, such as a token issuance, inside
-//! one deferred read transaction whose first read is the L6 store fence
-//! ([`require_current_consent_lease_generation`]), so the generation is read in
-//! the same snapshot as the data it guards. A fence refusal quarantines the
-//! authority. A snapshot that cannot start returns `Busy` and leaves the
-//! authority serving. A quarantined authority never reaches the store.
+//! one deferred read transaction. A schema read starts the snapshot, then the
+//! L6 store fence ([`require_current_consent_lease_generation`]) runs as the
+//! first data read, so the generation is read in the same snapshot as the data
+//! it guards. A fence refusal quarantines the
+//! authority. A snapshot that cannot start because another connection holds the
+//! store returns `Busy` and leaves the authority serving; a transaction already
+//! open on the connection, or any other failure to start, quarantines.
+//! A quarantined authority never reaches the store.
 //!
 //! [`SqliteStore::bind_leased_consent_authority`] is the profile-composition
 //! binding: it accepts only a permit whose origin is `Leased`.
@@ -17,7 +20,7 @@ use pos_core::{
     ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
     CoreError,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
 use super::gateway_consent_lease::require_current_consent_lease_generation;
 use super::SqliteStore;
@@ -42,8 +45,12 @@ pub enum ConsentSnapshotErrorV1<E> {
 ///
 /// # Errors
 /// Returns [`ConsentAuthorityErrorV1::Quarantined`] for a quarantined
-/// authority, [`ConsentAuthorityErrorV1::Busy`] when the snapshot cannot start
-/// (the authority stays serving), and [`ConsentAuthorityErrorV1::LeaseFenced`]
+/// authority (also when it is quarantined during the read or by the closing
+/// rollback, so a quarantined authority never hands out a value),
+/// [`ConsentAuthorityErrorV1::Busy`] when another connection holds the store
+/// at the first snapshot read (the authority stays serving),
+/// [`ConsentAuthorityErrorV1::Quarantined`] too when a transaction is already
+/// open on the connection, and [`ConsentAuthorityErrorV1::LeaseFenced`]
 /// when the generation differs, the row is missing or corrupt, or its read
 /// fails; the authority is then quarantined. A failing `read` is returned as
 /// [`ConsentSnapshotErrorV1::Read`].
@@ -54,22 +61,63 @@ pub fn read_in_consent_snapshot<T, E>(
 ) -> Result<T, ConsentSnapshotErrorV1<E>> {
     authority
         .require_serving()
-        .and_then(|()| {
-            store
-                .conn
-                .execute_batch("BEGIN")
-                .map_err(|_| ConsentAuthorityErrorV1::Busy)
-        })
         .map_err(ConsentSnapshotErrorV1::Authority)
-        .and_then(|()| {
-            let _snapshot = SnapshotGuard {
-                conn: &store.conn,
-                authority,
-            };
-            fence(&store.conn, authority)
+        .and_then(|()| run_snapshot(&store.conn, authority, read))
+        .and_then(|value| {
+            // L8: an authority quarantined during the read, or by a failed
+            // rollback, never hands out the value.
+            authority
+                .require_serving()
+                .map(|()| value)
                 .map_err(ConsentSnapshotErrorV1::Authority)
-                .and_then(|()| read(&store.conn).map_err(ConsentSnapshotErrorV1::Read))
         })
+}
+
+/// Open the snapshot, fence it and run `read`; the snapshot is closed on return.
+fn run_snapshot<T, E>(
+    conn: &Connection,
+    authority: &ConsentAuthority,
+    read: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, ConsentSnapshotErrorV1<E>> {
+    conn.execute_batch("BEGIN").map_err(|_| {
+        // A transaction already open on the connection is a programming error:
+        // fail closed. The caller's transaction is left untouched.
+        authority.quarantine();
+        ConsentSnapshotErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined)
+    })?;
+    let _snapshot = SnapshotGuard { conn, authority };
+    start_snapshot(conn, authority)
+        .and_then(|()| fence(conn, authority))
+        .map_err(ConsentSnapshotErrorV1::Authority)
+        .and_then(|()| read(conn).map_err(ConsentSnapshotErrorV1::Read))
+}
+
+/// Begin the read snapshot for real.
+///
+/// A plain `BEGIN` takes no lock, so the snapshot starts at the first read. A
+/// schema read forces it: contention there (`SQLITE_BUSY` or `SQLITE_LOCKED`)
+/// is `Busy` and leaves the authority serving; any other failure is not
+/// contention, so the authority is quarantined.
+fn start_snapshot(
+    conn: &Connection,
+    authority: &ConsentAuthority,
+) -> Result<(), ConsentAuthorityErrorV1> {
+    conn.query_row("PRAGMA schema_version", [], |_| Ok(()))
+        .map_err(|error| {
+            if held_by_another_connection(&error) {
+                ConsentAuthorityErrorV1::Busy
+            } else {
+                authority.quarantine();
+                ConsentAuthorityErrorV1::Quarantined
+            }
+        })
+}
+
+/// Whether another connection holding the store caused the failure.
+fn held_by_another_connection(error: &rusqlite::Error) -> bool {
+    error
+        .sqlite_error_code()
+        .is_some_and(|code| code == ErrorCode::DatabaseBusy || code == ErrorCode::DatabaseLocked)
 }
 
 /// Closes the read snapshot on every exit, including a panic in the read.

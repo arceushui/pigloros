@@ -133,11 +133,38 @@ fn an_unshared_authority_reads_without_a_fence() -> TestResult {
     Ok(())
 }
 
+/// A file store in rollback-journal mode, so a second connection can lock readers out.
+fn file_store(
+    generation: i64,
+) -> Result<(tempfile::TempDir, String, SqliteStore), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory
+        .path()
+        .join("fence.db")
+        .to_str()
+        .ok_or("non-UTF-8 path")?
+        .to_owned();
+    let store = SqliteStore::open(&path)?;
+    store.conn.execute(
+        "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
+         VALUES (1, 1, ?1)",
+        [generation],
+    )?;
+    store
+        .conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| {
+            row.get::<_, String>(0)
+        })?;
+    store.conn.busy_timeout(std::time::Duration::ZERO)?;
+    Ok((directory, path, store))
+}
+
 #[test]
-fn a_snapshot_that_cannot_start_is_busy_and_retryable() -> TestResult {
-    let store = store_at(3)?;
+fn contention_at_the_first_read_is_busy_and_the_authority_keeps_serving() -> TestResult {
+    let (_directory, path, store) = file_store(3)?;
     let authority = leased(3)?;
-    store.conn.execute_batch("BEGIN")?;
+    let holder = rusqlite::Connection::open(&path)?;
+    holder.execute_batch("BEGIN EXCLUSIVE")?;
     assert_eq!(
         probe(&store, &authority),
         (
@@ -146,9 +173,72 @@ fn a_snapshot_that_cannot_start_is_busy_and_retryable() -> TestResult {
             false
         )
     );
+    assert!(store.conn.is_autocommit());
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
-    store.conn.execute_batch("ROLLBACK")?;
+    holder.execute_batch("ROLLBACK")?;
     assert_eq!(probe(&store, &authority), (Ok(7), true, true));
+    Ok(())
+}
+
+#[test]
+fn a_transaction_already_open_quarantines_and_is_left_alone() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    store.conn.execute_batch("BEGIN")?;
+    assert_eq!(
+        probe(&store, &authority),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined)),
+            false,
+            false
+        )
+    );
+    assert!(!store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    store.conn.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_read_that_fails_without_contention_quarantines() -> TestResult {
+    let mut store = store_at(3)?;
+    let authority = leased(3)?;
+    store
+        .conn
+        .authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(context.action, rusqlite::hooks::AuthAction::Pragma { .. }) {
+                rusqlite::hooks::Authorization::Deny
+            } else {
+                rusqlite::hooks::Authorization::Allow
+            }
+        }))?;
+    assert_eq!(
+        probe(&store, &authority),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined)),
+            false,
+            false
+        )
+    );
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn a_quarantine_during_the_read_refuses_its_value() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let clone = authority.clone();
+    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |_| {
+        clone.quarantine();
+        Ok(1)
+    });
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
+    assert!(store.conn.is_autocommit());
     Ok(())
 }
 
@@ -211,7 +301,10 @@ fn a_rollback_that_fails_quarantines_the_authority() -> TestResult {
             .map(|()| 1)
             .map_err(|_| "commit failed")
     });
-    assert_eq!(result, Ok(1));
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
     Ok(())
 }
