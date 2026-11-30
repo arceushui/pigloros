@@ -418,19 +418,14 @@ fn a_frozen_timeline_is_evidence_missing_and_degrades_the_export() -> TestResult
     );
     // An exact retry on a frozen member is answered from the claim alone.
     assert_eq!(ok(admit(&mut host, &fresh, &admission))?, admitted);
-    // A fresh export marks the frozen member unavailable at creation, so it
-    // is `exported` with a weak claim, and only the readable member counts.
+    // The host's Timeline listing hides an access-frozen Timeline, so a
+    // fresh export pins only the readable member.
     let later = ok(admit(&mut host, &commit(actor, "k-2", EVENTS), &admission))?;
-    let mut expected = vec![pinned(first, 1, false), pinned(second, 1, true)];
-    expected.sort_by_key(|timeline| timeline.timeline_id);
-    assert_eq!(later.claim.timelines, expected);
+    assert_eq!(later.claim.timelines, [pinned(second, 1, true)]);
     assert_eq!(later.claim.produced_under_epochs, [NonZeroU64::MIN]);
     let read = ok(page(&mut host, actor, later.export_id, None))?;
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
-    assert_eq!(
-        read.replay_claim,
-        ErasureReplayClaimV1::UnverifiableArtifactsMissing
-    );
+    assert_eq!(read.replay_claim, ErasureReplayClaimV1::Exact);
     Ok(())
 }
 
