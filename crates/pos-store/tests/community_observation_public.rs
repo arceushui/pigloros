@@ -2943,8 +2943,9 @@ fn the_record_bound_is_2048_inclusive() -> TestResult {
 }
 
 /// A retained CES1 is a `TimelineReplay` record: with the CPN1's ref and its
-/// ARD1 edge both naming another class, so that only the class differs, it
-/// is refused.
+/// ARD1 edge both naming another class it is refused (a CPE1 row is always
+/// `TimelineReplay`, so the CPE1 refuses it too; the retained edge's own class
+/// is isolated by `a_retained_source_must_be_the_record_the_ref_names`).
 #[test]
 fn a_retained_ces1_of_another_class_is_refused() -> TestResult {
     let mut minted = mint_batch()?;
@@ -3501,8 +3502,9 @@ fn the_observation_extractor_binds_a_ces1_to_its_own_digest_as_provenance() -> T
     Ok(())
 }
 
-/// A retained CES1 of another owner is refused, with the CPN1's ref and the
-/// retained entry both naming that owner so that only the owner differs; the
+/// A retained CES1 of another owner is refused, with the CPE1 row, the CPN1's
+/// ref and the retained entry all naming that owner so that only the owner
+/// differs; the
 /// derived owner is admitted.
 #[test]
 fn a_retained_source_must_be_of_the_batchs_catalogue_owner() -> TestResult {
@@ -3524,8 +3526,10 @@ fn a_retained_source_must_be_of_the_batchs_catalogue_owner() -> TestResult {
             owner_reference: owner,
             ..retained_source(&minted, 0)?
         };
+        let proof = proof_over(&mut minted, reference)?;
         let mut records = whole(&minted);
         records.remove(0);
+        records[3] = &proof;
         records[4] = &node;
         assert_eq!(extract_batch(&minted, &records, &[retained]), verdict);
     }
