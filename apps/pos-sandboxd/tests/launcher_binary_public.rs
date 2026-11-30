@@ -132,6 +132,7 @@ fn terminal_hold_keeps_the_binary_alive_until_stopped() -> TestResult {
 
 #[test]
 fn terminal_hold_exits_successfully_after_its_bound() -> TestResult {
+    let started = Instant::now();
     let mut child = RunningChild(
         Command::new(BINARY)
             .arg("terminal-hold")
@@ -140,7 +141,6 @@ fn terminal_hold_exits_successfully_after_its_bound() -> TestResult {
             .stderr(Stdio::null())
             .spawn()?,
     );
-    let started = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(35);
     loop {
         if let Some(status) = child.0.try_wait()? {
