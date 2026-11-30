@@ -972,3 +972,44 @@ fn another_subjects_requester_meets_integrity_whatever_the_subjects_events_are()
     );
     closed(store)
 }
+
+#[test]
+fn a_found_row_whose_event_cannot_be_read_refuses_and_never_falls_back_to_an_older_value(
+) -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    seed.append(timeline, "second")?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    exec(
+        &mut store,
+        &format!(
+            "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = 2"
+        ),
+    )?;
+    assert_eq!(
+        world.read(&mut store, timeline),
+        refused(SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery)
+    );
+    closed(store)
+}
+
+#[test]
+fn another_subjects_requester_meets_integrity_even_when_the_lookup_would_fail() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    exec(&mut store, "DROP INDEX idx_events_entity_type")?;
+    assert_eq!(
+        read_as(&mut store, &world.keys, timeline, SUBJECT),
+        refused(SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery)
+    );
+    assert_eq!(
+        read_as(&mut store, &world.keys, timeline, OTHER),
+        field(Err(SubjectFieldReadError::Integrity))
+    );
+    closed(store)
+}

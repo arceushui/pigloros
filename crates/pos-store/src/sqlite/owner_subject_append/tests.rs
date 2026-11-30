@@ -1053,3 +1053,26 @@ fn a_refused_bind_names_the_subject_and_a_nil_subject_cannot_bind() {
 fn the_owner_signing_owner_id_is_the_compiled_in_literal() {
     assert_eq!(OWNER_SIGNING_OWNER_ID, "piglor-owner");
 }
+
+#[test]
+fn a_found_row_whose_event_cannot_be_read_refuses_instead_of_accepting_an_older_predecessor(
+) -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    let first = seed.append(timeline, "first")?;
+    seed.append(timeline, "second")?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    exec(
+        &mut store,
+        &format!(
+            "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = 2"
+        ),
+    )?;
+    let third = weight_set("third");
+    assert_eq!(
+        world.append(&mut store, &write(timeline, &third, 1, Some(first.id))),
+        Err(Refusal::AppendRefused)
+    );
+    closed(store)
+}

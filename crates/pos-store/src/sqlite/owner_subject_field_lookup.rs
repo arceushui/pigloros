@@ -16,8 +16,9 @@
 //! candidate that does not parse ends the walk as an unparsed hit
 //! ([`FieldHit::parsed`] is false): the latest value is that corrupt Event, and
 //! each caller decides, the read handing it on to its payload-free `Integrity`
-//! outcome and the append refusing. A candidate row that cannot be read, or a
-//! failed chain, length or Event read, refuses the lookup.
+//! outcome and the append refusing. A candidate row that cannot be read, a found row
+//! whose Event cannot be read or is missing, or a failed chain or length read,
+//! refuses the lookup: an older segment's value would be a stale latest.
 //!
 //! The lookup reads clear metadata and the SDP1 header only: no key is
 //! touched and nothing is decrypted. It runs on the caller's connection, so
@@ -54,12 +55,12 @@ pub(super) struct FieldHit {
 ///
 /// `Ok(None)` means no Event of the field exists in the chain. An Event whose
 /// payload does not parse is returned with `parsed` false. The Event keeps its
-/// segment-local sequence. The Event is read in the transaction that found its
-/// row, so it is always present.
+/// segment-local sequence.
 ///
 /// # Errors
-/// Returns `Err(())` when the chain, a segment, the index or a candidate row
-/// cannot be read; the latest value is then unknown and the caller refuses.
+/// Returns `Err(())` when the chain, a segment, the index, a candidate row or
+/// the Event of a found row cannot be read; the latest value is then unknown
+/// and the caller refuses. A found row never falls through to an older segment.
 pub(super) fn latest_subject_field_event(
     conn: &Connection,
     (timeline, subject): (TimelineId, EntityId),
@@ -92,7 +93,6 @@ fn segment_latest(
             found
                 .map(|(local, parsed)| segment_hit(conn, member, (local, parsed)))
                 .transpose()
-                .map(Option::flatten)
         })
 }
 
@@ -126,18 +126,23 @@ fn candidate_seq(
 }
 
 /// The stored Event at `local` in the segment, as a hit.
+///
+/// An index row whose Event does not read, or is absent, is an inconsistent
+/// store: the lookup refuses instead of walking on to an older segment, whose
+/// value would be a stale latest.
 fn segment_hit(
     conn: &Connection,
     member: TimelineId,
     (local, parsed): (Seq, bool),
-) -> Result<Option<FieldHit>, ()> {
+) -> Result<FieldHit, ()> {
     SqliteStore::read_own_events_on(conn, member, local, Some(local))
         .map_err(drop)
-        .map(|events| {
+        .and_then(|events| {
             events
                 .into_iter()
                 .next()
                 .map(|event| FieldHit { event, parsed })
+                .ok_or(())
         })
 }
 
