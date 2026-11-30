@@ -561,6 +561,12 @@ impl CommunityStagedRecordV1 {
     pub fn materialization(&self) -> &[u8] {
         &self.materialization
     }
+
+    /// Its COA1 and canonical CMI1, which the Reserve retains and seals.
+    #[must_use]
+    pub fn into_parts(self) -> (CommunityArtifactAdmissionV1, Zeroizing<Vec<u8>>) {
+        (self.admission, self.materialization)
+    }
 }
 
 /// Step 3's output: the records the Reserve commit publishes, with their
@@ -574,6 +580,12 @@ impl CommunityStagedObservationV1 {
     #[must_use]
     pub fn records(&self) -> &[CommunityStagedRecordV1] {
         &self.records
+    }
+
+    /// The staged records, in step 2's order, consumed.
+    #[must_use]
+    pub fn into_records(self) -> Vec<CommunityStagedRecordV1> {
+        self.records
     }
 
     /// The COW1 and ARD1 of every record: the extractor's batch.

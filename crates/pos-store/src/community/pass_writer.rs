@@ -204,7 +204,7 @@ pub struct CommunityReservePassFactsV1 {
 pub struct CommunityStagedReserveV1 {
     pub(super) key: (TimelineId, [u8; 16]),
     entry: CommunityPendingReservationV1,
-    minted: Option<CommunityMintedObservationV1>,
+    pub(super) minted: Option<CommunityMintedObservationV1>,
     pub(super) record: CommunityPassRecordV1,
     pub(super) native_ordinal: u64,
     pub(super) pass_ordinal: u64,

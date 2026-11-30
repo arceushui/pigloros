@@ -1022,9 +1022,12 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
                     .plus(sizes.record(minted.group.len() as u64, 0))
                     .plus(sizes.record(minted.node.len() as u64, 1 + leaves));
             }
-            expected.keys = 1;
+            // One CES1 cohort key when a CES1 is new, and always the union
+            // cohort key (erratum item 15): the metadata key makes 2 + cohorts.
+            let cohorts = u64::from(!retain && events > 0);
+            expected.keys = 1 + cohorts;
             assert_eq!(quote.graph, expected);
-            assert_eq!(quote.keys, 2);
+            assert_eq!(quote.keys, 2 + cohorts);
             // Revision 13, R13.1(3) and R13.3: the ARD1 rows are the new
             // CES1s, the COV1, the Observation CPN1, each CIB1 and its
             // InputIndex CPN1, and the CPE1: E + 3 + 2g when minted fresh.

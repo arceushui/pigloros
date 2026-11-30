@@ -91,7 +91,7 @@ fn a_published_reserve_is_aborted_once_its_call_ended() -> TestResult {
     case.domain
         .world
         .domain
-        .publish_reserved_pass(&SEAL, staged, publication)?;
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
 
     // The call that reserved the pass is live: the Abort is refused and
     // changes nothing.
