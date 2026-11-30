@@ -505,7 +505,7 @@ pub(crate) fn deliver_latest<S: KeyRegistryHistoricalDecryptionPortV1>(
 ) -> Result<(), SubjectFieldReadCallbackErrorV1> {
     // The requester's context is checked before any Event or key state, so
     // another subject's keyring learns neither existence nor destruction.
-    if subject_id != keys.subject {
+    if !keys.reads_subject(subject_id) {
         return deliver(Err(SubjectFieldReadError::Integrity));
     }
     let Some(event) = latest else {
