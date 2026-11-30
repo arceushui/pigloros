@@ -1395,9 +1395,8 @@ impl ErasureContainmentGateV1 {
         authority: &ErasureGateStateV1,
     ) -> Result<(), ErasureContainmentErrorV1> {
         let lift_frozen = operation == ErasureProtectedOperationV1::ConsentRevocationAppend;
-        if !lift_frozen {
-            Self::reject_frozen_timeline(authority, timeline)?;
-        }
+        Self::reject_frozen_timeline(authority, timeline)
+            .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))?;
         self.authorize_unfrozen_state(timeline, authority, lift_frozen)
     }
 

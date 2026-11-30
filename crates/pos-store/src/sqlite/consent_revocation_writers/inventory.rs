@@ -146,11 +146,8 @@ fn verify_committed_rows(conn: &Connection, rows: &[JournalRow]) -> Result<(), R
         .map_err(|_| Refusal::InventoryIncomplete)
 }
 
-/// I5 step 4 for one `Aborted` row: the revocation Event must not exist at its fence.
-fn reject_contradicted_abort(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
-    if row.state != STATE_ABORTED {
-        return Ok(());
-    }
+/// I5 step 4 for one `Aborted` row on an unfrozen Timeline: the revocation Event must not exist at its fence.
+fn reject_abort_event(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
     revocation_binding(&row.request, row.requested_fence).and_then(|binding| {
         stored_event(conn, row).and_then(|stored| {
             require(
@@ -160,6 +157,20 @@ fn reject_contradicted_abort(conn: &Connection, row: &JournalRow) -> Result<(), 
                 Refusal::Corrupt,
             )
         })
+    })
+}
+
+/// I5 step 4 for one row: only an `Aborted` row is checked, and a frozen Timeline's Event is never read.
+fn reject_contradicted_abort(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+    if row.state != STATE_ABORTED {
+        return Ok(());
+    }
+    timeline_is_frozen(conn, row).and_then(|frozen| {
+        if frozen {
+            Ok(())
+        } else {
+            reject_abort_event(conn, row)
+        }
     })
 }
 

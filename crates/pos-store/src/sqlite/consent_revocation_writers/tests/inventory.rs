@@ -230,6 +230,18 @@ fn an_aborted_row_whose_revocation_event_exists_is_corrupt() -> TestResult {
 }
 
 #[test]
+fn a_frozen_timeline_skips_the_abort_contradiction_event_read() -> TestResult {
+    let (world, _) = World::revoked()?;
+    world.raw(&format!(
+        "{JOURNAL} state = 3, event_id = NULL, abort_reason = 1"
+    ))?;
+    assert_eq!(world.verify(), Err(Refusal::Corrupt));
+    world.freeze(&world.own_timeline(), 2)?;
+    assert_eq!(world.verify(), Ok(()));
+    Ok(())
+}
+
+#[test]
 fn an_aborted_row_that_no_revocation_event_contradicts_verifies() -> TestResult {
     let aborted = format!("{JOURNAL} state = 3, event_id = NULL, abort_reason = 1");
     // The grant sits at the requested fence: another Event type and payload.
