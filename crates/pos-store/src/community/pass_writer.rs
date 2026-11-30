@@ -83,6 +83,7 @@ use super::pass_record::{
     CommunityReservedPassV1,
 };
 use super::pass_state::{CommunityPassStateV1, CommunityRetainedObservationV1};
+use super::store_domain::CommunityStoreDomainV1;
 
 /// The horizons a Reserve is judged by: `H_g` and `H_r`, and the installed
 /// recording horizon (R10.4(3)).
@@ -300,9 +301,7 @@ impl MemoryCommunityDomainV1 {
     /// and the byte-equal bound-content compare of R8.1(7) is the call
     /// layer's.
     ///
-    /// Then `Conflict` when a minted materialization's `M_id` is already used
-    /// in T's Control namespace; `EvidenceUnavailable` for a Timeline with no
-    /// pass state;
+    /// Then `EvidenceUnavailable` for a Timeline with no pass state;
     /// `InvalidBinding` when T was initialized under another profile than
     /// the request names; and in the step-5j order `EvidenceUnavailable` for
     /// a reused reference no Reserve minted and for a Logical Head or chain
@@ -319,7 +318,10 @@ impl MemoryCommunityDomainV1 {
     /// `CapacityExhausted` (14); `RecordingUnavailable` (19). Last,
     /// `CapacityExhausted` (14) when an ordinal has no next value and
     /// `InvalidBinding` when the CPR1 does not validate (an `H_r` outside
-    /// `1..=i64::MAX`).
+    /// `1..=i64::MAX`). Finally `Conflict` when a minted materialization's
+    /// `M_id`, which derives from the ordinals just allocated, is already used
+    /// in T's Control namespace (R16.9(4)): a minted Reserve whose `M_id` is a
+    /// committed control and whose head also moved gives `StaleFrontier`.
     pub fn stage_reserve(
         &self,
         input: CommunityReserveInputV1,
@@ -730,10 +732,7 @@ impl MemoryCommunityDomainV1 {
         identity: Option<[u8; 16]>,
     ) -> Result<(), Error> {
         match identity {
-            Some(identity)
-                if self.quarantine_controls.contains_key(&(timeline, identity))
-                    || self.materialization_ids.contains(&(timeline, identity)) =>
-            {
+            Some(identity) if self.control_identity_used(timeline, identity) => {
                 Err(Error::Conflict)
             }
             _ => Ok(()),

@@ -301,10 +301,9 @@ impl MemoryCommunityDomainV1 {
         clock: ClockV1,
     ) -> Result<FencedV1, Error> {
         let used = input.failures.iter().any(|failure| {
-            failure.control_operation_id.is_some_and(|id| {
-                self.quarantine_controls.contains_key(&(input.timeline, id))
-                    || self.materialization_ids.contains(&(input.timeline, id))
-            })
+            failure
+                .control_operation_id
+                .is_some_and(|id| self.control_identity_used(input.timeline, id))
         });
         if used {
             Err(Error::Conflict)
