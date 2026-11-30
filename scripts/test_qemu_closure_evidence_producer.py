@@ -934,7 +934,7 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(names, ["memory_bytes", "tasks", "watchdog_ms", "output_bytes", "work_bytes"])
         self.assertIn('"${case.id}\\t${providerCeilings}\\t${lib.concatStringsSep " " case.arguments}\\n"', nix)
         self.assertIn('lib.concatMapStringsSep "\\t"', nix)
-        self.assertIn('case.driver == "single-execute"', nix)
+        self.assertIn('case.runner == "single-execute"', nix)
         # A white space argument would split into two at the loop, so the build refuses it.
         self.assertIn('builtins.match "[^[:space:]]+" argument != null', nix)
         self.assertIn("lib.assertMsg", nix)
@@ -942,7 +942,7 @@ class ProducerShellTests(unittest.TestCase):
         rows = "".join(
             "\t".join([case["id"], *(str(vector["ceilings"][name]) for name in names),
                        " ".join(case["arguments"])]) + "\n"
-            for case in vector["cases"] if case["driver"] == "single-execute")
+            for case in vector["cases"] if case["runner"] == "single-execute")
         loop = re.search(r"^while IFS=.*?^done 3<\"\$\{provider_cases\}\"$", collector, re.S | re.M).group(0)
         rows_file = self.base / "rows"
         rows_file.write_text(rows)
@@ -954,7 +954,7 @@ class ProducerShellTests(unittest.TestCase):
             " ".join([case["id"], str(ceilings["memory_bytes"]), str(ceilings["tasks"]),
                       str(ceilings["watchdog_ms"]), str(ceilings["output_bytes"]),
                       str(ceilings["work_bytes"]), *case["arguments"]])
-            for case in vector["cases"] if case["driver"] == "single-execute"]
+            for case in vector["cases"] if case["runner"] == "single-execute"]
         self.assertEqual(seen, expected)
         self.assertEqual(len(set(ceilings.values())), len(ceilings), "distinct values catch a swap")
 

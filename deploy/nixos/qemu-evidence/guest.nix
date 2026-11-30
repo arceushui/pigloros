@@ -165,7 +165,7 @@ let
   providerCases = pkgs.writeText "piglor-qemu-evidence-provider-cases" (
     lib.concatMapStrings (
       case:
-      lib.optionalString (case.driver == "single-execute") (
+      lib.optionalString (case.runner == "single-execute") (
         assert lib.assertMsg (builtins.all (
           argument: builtins.match "[^[:space:]]+" argument != null
         ) case.arguments) "provider case ${case.id}: an argument holds white space or is empty";

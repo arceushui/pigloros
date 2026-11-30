@@ -163,7 +163,7 @@ jobs:
           --flake-lock deploy/nixos/flake.lock
           --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"
           "${RUNNER_TEMP}/qemu-closure-evidence"
-      # The control, admission and concurrent drivers are not built yet, so their cases may stay
+      # The control, admission and concurrent runners are not built yet, so their cases may stay
       # `not run`; a case that ran is judged without any allowance.
       - name: Judge the provider conformance cases
         run: >
