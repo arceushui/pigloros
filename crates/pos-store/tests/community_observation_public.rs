@@ -2741,15 +2741,24 @@ fn reprotect_ces1(
     Ok((record, reference))
 }
 
-/// The key of a CES1 ref in the CPN1's canonical order.
-const fn ref_order(reference: &CommunityTypedInputRefV1<'_>) -> (Hash, Hash) {
+/// The key of a CES1 ref in the CPN1's canonical order: the encoding orders
+/// the fields as owner, class, digest, registration address and scope, and the
+/// class is the same for every CES1.
+const fn ref_order(reference: &CommunityTypedInputRefV1<'_>) -> (Hash, Hash, Hash, Hash) {
     match reference {
         CommunityTypedInputRefV1::Artifact {
+            owner_reference,
             artifact_digest,
             registration_address,
+            source_scope_binding_digest,
             ..
-        } => (*artifact_digest, *registration_address),
-        _ => (Hash::zero(), Hash::zero()),
+        } => (
+            *owner_reference,
+            *artifact_digest,
+            *registration_address,
+            *source_scope_binding_digest,
+        ),
+        _ => (Hash::zero(), Hash::zero(), Hash::zero(), Hash::zero()),
     }
 }
 
