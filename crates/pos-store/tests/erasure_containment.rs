@@ -314,6 +314,34 @@ fn assert_subject_scope_lists_frozen_and_descendants<S: EventStore>(
     Ok(())
 }
 
+fn assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root<S: EventStore>(
+    mut store: S,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owner = EntityId::new();
+    let root = store.create_timeline_with_meta(TimelineMeta::root_owned("root", owner))?;
+    let child = store.fork(root.id(), Seq::ZERO, "child")?;
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    gate.freeze_timeline_for_test(root.id());
+    gate.freeze_timeline_for_test(child.id());
+    store.bind_erasure_gate(gate)?;
+    let rows = store.list_subject_timeline_scope_for_host(owner, &[], 10)?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.frozen));
+    Ok(())
+}
+
+#[test]
+fn memory_store_subject_scope_reports_a_frozen_fork_of_a_frozen_root(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root(MemoryStore::new())
+}
+
+#[test]
+fn sqlite_store_subject_scope_reports_a_frozen_fork_of_a_frozen_root(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root(SqliteStore::open_in_memory()?)
+}
+
 fn assert_subject_scope_is_bounded_and_excludes_hosts<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {

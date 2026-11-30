@@ -960,7 +960,9 @@ pub trait EventStore: Send {
     /// The rows are those [`crate::select_subject_timeline_scope`] selects:
     /// the Timelines `owner` owns and their Fork descendants, whatever the
     /// owner, without the `excluded` host Timelines, in ascending Timeline
-    /// order and at most `maximum + 1` of them. Each row says whether the
+    /// order and at most `maximum + 1` of them. Only the output is bounded:
+    /// the cost is that of reading every Timeline of the store, so `maximum`
+    /// is no bound on work. Each row says whether the
     /// erasure fence refuses a read of that Timeline; the fence is asked
     /// without reading an Event, and a frozen Timeline's metadata row is
     /// reported where [`Self::list_timelines`] hides it. A Timeline holding

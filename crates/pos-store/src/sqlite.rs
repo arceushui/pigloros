@@ -5901,19 +5901,6 @@ impl SqliteStore {
         Ok(timelines)
     }
 
-    fn host_scope_row(
-        &self,
-        meta: &TimelineMeta,
-    ) -> Result<pos_core::HostTimelineScopeRowV1, CoreError> {
-        self.with_erasure_read_filter(meta.id, ErasureProtectedOperationV1::Read, |_| Ok(()))
-            .map(|open| pos_core::HostTimelineScopeRowV1 {
-                id: meta.id,
-                owner: meta.owner,
-                fork_point: meta.fork_point,
-                frozen: open.is_none(),
-            })
-    }
-
     fn timeline_from_row_with_owner(&self, row: TimelineRow) -> Result<Timeline, CoreError> {
         let mut timeline = timeline_fields_to_timeline(
             &row.id,
@@ -6860,7 +6847,15 @@ impl EventStore for SqliteStore {
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         self.all_timelines_unfiltered()?
             .iter()
-            .map(|timeline| self.host_scope_row(&timeline.meta))
+            .map(|timeline| {
+                let meta = &timeline.meta;
+                let fence = self.with_erasure_read_filter(
+                    meta.id,
+                    ErasureProtectedOperationV1::Read,
+                    |_| Ok(()),
+                );
+                crate::subject_scope_row_from_fence(meta, fence)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map(|rows| pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum))
     }
@@ -22523,6 +22518,16 @@ mod tests {
         let tl = store.create_timeline("main").test_ok();
         FAIL_ROWS_NEXT.with(|f| f.set(true));
         let result = store.read(tl.id(), SeqRange::all());
+        FAIL_ROWS_NEXT.with(|f| f.set(false));
+        assert_storage_err(result.map(|_| ()));
+    }
+
+    #[test]
+    fn subject_scope_listing_fails_when_rows_next_injected() {
+        let mut store = new_store();
+        store.create_timeline("main").test_ok();
+        FAIL_ROWS_NEXT.with(|f| f.set(true));
+        let result = store.list_subject_timeline_scope_for_host(EntityId::new(), &[], 1);
         FAIL_ROWS_NEXT.with(|f| f.set(false));
         assert_storage_err(result.map(|_| ()));
     }

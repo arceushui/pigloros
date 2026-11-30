@@ -415,6 +415,19 @@ fn the_subject_scope_lists_a_fork_of_a_frozen_root_with_its_fork_point() {
 }
 
 #[test]
+fn the_subject_scope_reports_a_frozen_root_and_its_frozen_fork_both_frozen() {
+    let mut host = host();
+    let owner = EntityId::new();
+    let root = subject_owned_root(&mut host, owner);
+    let child = fork(&mut host, root.id, 0, &[]);
+    host.freeze_timeline_for_test(root.id);
+    host.freeze_timeline_for_test(child.id);
+    let rows = subject_scope_read(&mut host, owner, &[], 10);
+    assert_eq!(subject_scope_frozen_of(&rows, root.id), Some(true));
+    assert_eq!(subject_scope_frozen_of(&rows, child.id), Some(true));
+}
+
+#[test]
 fn the_subject_scope_holds_one_row_past_its_maximum_and_leaves_hosts_out() {
     let mut host = host();
     let owner = EntityId::new();

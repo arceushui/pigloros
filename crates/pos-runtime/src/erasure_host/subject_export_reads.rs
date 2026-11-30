@@ -88,11 +88,12 @@ impl ErasureReadSenderV1<'_> {
     /// too, since only its Events are withheld rows.
     ///
     /// At most `maximum + 1` rows come back, so a longer answer than
-    /// `maximum` tells the caller the scope is over its bound. A row is
-    /// fixed-size metadata, so the count is also the byte bound. The read is
-    /// host-only: no Gateway route, client or plugin reaches it, and the
-    /// installed inventory is not consulted because the fence itself decides
-    /// frozen.
+    /// `maximum` tells the caller the scope is over its bound. Only the output
+    /// is bounded, and a row is fixed-size metadata: the cost is that of
+    /// reading every Timeline of the store, so `maximum` is no bound on work.
+    /// The read is host-only: no Gateway route, client or plugin reaches it,
+    /// and the installed inventory is not consulted because the fence itself
+    /// decides frozen.
     ///
     /// # Errors
     /// A payload-free host error for a stale sender or a failed store read.

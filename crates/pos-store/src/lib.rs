@@ -770,6 +770,21 @@ pub(crate) fn ensure_generic_timeline_visibility(
     })
 }
 
+/// The host scope row of one Timeline from the result of its erasure Read
+/// fence: a fence that refused with `AccessFrozen` yields `None` and marks the
+/// row frozen.
+pub(crate) fn subject_scope_row_from_fence(
+    meta: &pos_core::TimelineMeta,
+    fence: Result<Option<()>, CoreError>,
+) -> Result<pos_core::HostTimelineScopeRowV1, CoreError> {
+    fence.map(|open| pos_core::HostTimelineScopeRowV1 {
+        id: meta.id,
+        owner: meta.owner,
+        fork_point: meta.fork_point,
+        frozen: open.is_none(),
+    })
+}
+
 /// Convert a backend's protected-evidence marker into its generic visibility.
 pub(crate) fn generic_timeline_is_visible(
     geographic_presence: Result<bool, CoreError>,

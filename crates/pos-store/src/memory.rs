@@ -1733,19 +1733,6 @@ impl MemoryStore {
         .map(Option::flatten)
     }
 
-    fn host_scope_row(
-        &self,
-        meta: &TimelineMeta,
-    ) -> Result<pos_core::HostTimelineScopeRowV1, CoreError> {
-        self.with_erasure_read_filter(meta.id, ErasureProtectedOperationV1::Read, |_| Ok(()))
-            .map(|open| pos_core::HostTimelineScopeRowV1 {
-                id: meta.id,
-                owner: meta.owner,
-                fork_point: meta.fork_point,
-                frozen: open.is_none(),
-            })
-    }
-
     fn timeline_visible_for_read(&self, timeline: TimelineId) -> Result<bool, CoreError> {
         self.with_erasure_read_filter(timeline, ErasureProtectedOperationV1::Read, |store| {
             crate::generic_timeline_is_visible(
@@ -6333,7 +6320,15 @@ impl EventStore for MemoryStore {
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         self.timelines
             .values()
-            .map(|state| self.host_scope_row(&state.timeline.meta))
+            .map(|state| {
+                let meta = &state.timeline.meta;
+                let fence = self.with_erasure_read_filter(
+                    meta.id,
+                    ErasureProtectedOperationV1::Read,
+                    |_| Ok(()),
+                );
+                crate::subject_scope_row_from_fence(meta, fence)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map(|rows| pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum))
     }
