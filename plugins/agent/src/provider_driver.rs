@@ -452,7 +452,6 @@ mod tests {
     };
     use std::{sync::Arc, time::Duration};
 
-    /// The one-member Fork ancestry of a fixture Timeline with no parent.
     fn root_ancestry(timeline: pos_core::TimelineId) -> Vec<pos_core::TimelineMeta> {
         vec![pos_core::TimelineMeta {
             id: timeline,
@@ -604,8 +603,6 @@ mod tests {
         }
     }
 
-    /// Admit the staged pass through the local host's atomic admission and
-    /// return the committed Event count.
     fn admit_staged(fixture: &mut DriverFixture) -> usize {
         let host = LocalScheduledAdmissionHostV1::shared(
             &pos_core::AuthorityTrustRootSealV1::for_composition_root(),
@@ -1324,7 +1321,6 @@ mod tests {
         driver.abort_restore_from_history();
         assert_eq!(driver.committed_tick(), 0);
         assert!(driver.staged_restore_tick.is_none());
-        // Aborting when nothing is staged is also a no-op.
         driver.abort_restore_from_history();
         assert_eq!(driver.committed_tick(), 0);
     }
@@ -1356,8 +1352,6 @@ mod tests {
             )
             .test_ok();
         let segments = [TimelineHistorySegment::new(fixture.timeline, Seq::ZERO)];
-        // The registry guards restore_driver_state with PendingDriverStep when
-        // any driver has a staged step, so the error surfaces at registry level.
         let err = fixture
             .registry
             .restore_driver_state(&segments, &[])
@@ -1381,7 +1375,6 @@ mod tests {
             )
             .test_ok();
         assert_eq!(admit_staged(&mut fixture), drafts.len());
-        // committed_tick is now 1; the guard fires before verifying evidence.
         let segments = [TimelineHistorySegment::new(fixture.timeline, Seq::ZERO)];
         let err = fixture
             .registry
