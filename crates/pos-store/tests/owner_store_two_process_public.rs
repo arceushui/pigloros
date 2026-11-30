@@ -218,16 +218,18 @@ mod tests {
             drop(self.child.stdin.take());
             let deadline = Instant::now() + BOUND;
             loop {
-                if let Some(status) = self.exited()? {
+                if let Some(status) = self.poll(deadline)? {
                     return Ok(status);
                 }
-                self.expire(deadline)?;
                 std::thread::sleep(POLL);
             }
         }
 
-        fn exited(&mut self) -> TestResult<Option<ExitStatus>> {
-            Ok(self.child.try_wait()?)
+        /// The child's exit status if it has exited; otherwise kill it and fail
+        /// once `deadline` has passed.
+        fn poll(&mut self, deadline: Instant) -> TestResult<Option<ExitStatus>> {
+            let status = self.child.try_wait()?;
+            status.map_or_else(|| self.expire(deadline).map(|()| None), |s| Ok(Some(s)))
         }
 
         /// Kill the child and fail once `deadline` has passed.
