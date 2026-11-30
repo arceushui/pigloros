@@ -36,6 +36,7 @@ use pos_runtime::{
 };
 
 use crate::{
+    authorization::{GatewayAuthorization, GatewayAuthorizationDecision},
     decision_preview::DecisionPreviewErrorV1,
     event_cursor,
     simulated_action::{
@@ -306,11 +307,16 @@ fn retained_action(
         .map_err(host_contract_error)
         .and_then(|attempt_id| {
             with_host_action_fence(host, context.timeline, |sender| {
-                reauthorize_action(context.authorization, context.decision)
-                    .and_then(|_| lookup_receipt(sender, context.timeline, (dedup_key, attempt_id)))
+                reauthorize_action(context.authorization, context.decision).and_then(|fenced| {
+                    lookup_receipt(sender, context.timeline, (dedup_key, attempt_id))
+                        .map(|retained| (retained, fenced))
+                })
             })
         })
-        .map(|retained| retained.inspect(|action| audit_retry(context, action)))
+        .map(|(retained, fenced)| {
+            retained
+                .inspect(|action| audit_retry(context.authorization, &fenced, action.event().id))
+        })
         .map_err(SimulatedCommitErrorV1::Action)
 }
 
@@ -320,10 +326,14 @@ const fn host_contract_error(error: PipelineContractErrorV1) -> ActionCommandErr
 }
 
 /// Audit an exact retry again, as the #319 admission audits a recovered
-/// duplicate; its Event was announced when it committed.
-fn audit_retry(context: &ActionCommandContext<'_>, action: &AdmittedAction) {
-    let audit = context.decision.audit().with_event_id(action.event().id);
-    context.authorization.record_audit_synchronously(audit);
+/// duplicate with the decision re-authorized at the commit fence; its Event
+/// was announced when it committed.
+pub(crate) fn audit_retry(
+    authorization: &GatewayAuthorization,
+    fenced: &GatewayAuthorizationDecision,
+    event_id: EventId,
+) {
+    authorization.record_audit_synchronously(fenced.audit().with_event_id(event_id));
 }
 
 /// The answer of an absent factual Timeline: a fresh attempt when its
@@ -688,7 +698,7 @@ impl ActionScanV1 {
 /// The read bounds of one last-action chunk: every Event a Gateway route
 /// writes fits them, so no chunk is refused for one oversized Event
 /// (ADR-141 erratum P20/§7 (owner-approved 2026-11-29)).
-const fn last_action_bounds() -> EventReadBounds {
+pub(crate) const fn last_action_bounds() -> EventReadBounds {
     EventReadBounds::new(
         MAX_EVENT_PAYLOAD_BYTES,
         MAX_EVENT_TYPE_BYTES,

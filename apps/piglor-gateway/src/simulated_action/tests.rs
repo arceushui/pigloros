@@ -6,14 +6,14 @@
 
 use axum::http::StatusCode;
 use pos_core::{
-    store::{EventReadBounds, SeqRange},
-    CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind,
+    store::SeqRange, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
+    AuthorizationOutcomeV1, CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind,
 };
 use pos_runtime::{
     PreviewClaimKeyV1, PreviewClaimV1, PreviewFailureCodeV1, PreviewOutcomeV1, PreviewRequestV1,
     PreviewResultV1, PREVIEW_REQUEST_EVENT_TYPE_V1, PREVIEW_RESULT_EVENT_TYPE_V1,
 };
-use pos_store::StoreConfig;
+use pos_store::{sqlite::SqliteStore, StoreConfig};
 use serde_json::json;
 
 use super::{
@@ -21,11 +21,15 @@ use super::{
     *,
 };
 use crate::{
+    authorization::GatewayAuthorizationAudit,
     decision_preview::{
-        tests::{on_host, permit, seam, seed, send, served_with, Served, OTHER_ACTOR},
+        tests::{on_host, permit, seam, seed, send, served_with, store_path, Served, OTHER_ACTOR},
         DecisionPreviewStateV1, DecisionPreviewV1,
     },
-    executor::decision_preview::tests::{actor, entity, erase, raw, PRINCIPAL},
+    executor::{
+        decision_preview::tests::{actor, entity, erase, raw, PRINCIPAL},
+        simulated_action::{audit_retry, last_action_bounds},
+    },
     mode_profile::{test_binding, GatewayModeProfileIdV1},
     GatewayOperationV1, EVENT_TYPE_ACTION, MAX_EVENT_PAYLOAD_BYTES, MAX_TIMELINES,
 };
@@ -35,10 +39,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// The World body every fixture action moves.
 const BODY: &str = "01JC0GATEWAYW90B0DY0000001";
 /// The operations the fixture Principal is granted beyond the preview ones.
-const ACTING: [GatewayOperationV1; 2] = [
-    GatewayOperationV1::SUBMIT_WORLD_ACTION,
-    GatewayOperationV1::APPEND_SIGNAL,
-];
+const ACTING: [GatewayOperationV1; 1] = [GatewayOperationV1::SUBMIT_WORLD_ACTION];
 
 /// A served Gateway whose Principal may act, with the seam World catalogue.
 async fn acting(directory: &tempfile::TempDir) -> TestResult<Served> {
@@ -329,25 +330,56 @@ async fn the_release_catalogue_refuses_every_authorized_action() {
     drop(served);
 }
 
+/// The answer is the Gateway's authorization denial.
+fn assert_authorization_denied(answer: &Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1>) {
+    assert!(
+        matches!(
+            answer,
+            Err(SimulatedActionErrorV1::Gateway(
+                GatewayError::AuthorizationDenied(_)
+            ))
+        ),
+        "{answer:?}"
+    );
+}
+
 /// ADR-141 P13 step 4: the authority decision and its `403` come before
-/// the catalogue gate.
+/// the catalogue gate, whether the catalogue is bound or the release one.
 #[tokio::test]
 async fn an_ungranted_action_is_denied_before_the_gate() {
     let directory = must(tempfile::tempdir());
     let ungranted = must(served_with(&directory, &[], (&SeamActionCatalogueV1, &[])).await);
     let preview_id = preview_must(&ungranted, "p-1").await;
     let denied = submit_on(&ungranted.gateway, preview_id, "a-1", (1, 0)).await;
-    assert!(
-        matches!(
-            denied,
-            Err(SimulatedActionErrorV1::Gateway(
-                GatewayError::AuthorizationDenied(_)
-            ))
-        ),
-        "{denied:?}"
-    );
+    assert_authorization_denied(&denied);
     stop_served(&ungranted).await;
     drop(ungranted);
+}
+
+/// ADR-141 P13 step 4: with no catalogue installed, an ungranted action is
+/// still `403`, not `409 incompatible-profile`.
+#[tokio::test]
+async fn an_ungranted_action_is_denied_before_the_release_gate() {
+    let directory = must(tempfile::tempdir());
+    let released = must(served_with(&directory, &[], (&NoInstalledActionCatalogueV1, &[])).await);
+    let preview_id = preview_must(&released, "p-1").await;
+    let denied = submit_on(&released.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_authorization_denied(&denied);
+    stop_served(&released).await;
+    drop(released);
+}
+
+/// ADR-141 P13 steps 5a and 6: a latched Gateway refuses an unknown
+/// preview as unready, before any preview lookup.
+#[tokio::test]
+async fn the_readiness_latch_comes_before_the_preview_lookup() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    served.gateway.action_readiness.set_latched_for_test(true);
+    let refusal = refusal_on(&served.gateway, EventId::new(), "a-1", (1, 0)).await;
+    assert_eq!(refusal, "AdmissionUnready");
+    stop_served(&served).await;
+    drop(served);
 }
 
 /// ADR-141 P38: a latched Gateway refuses after the gate, before any
@@ -402,6 +434,51 @@ fn audits_of(served: &Served, event_id: EventId) -> usize {
                 .filter(|audit| audit.event_id() == Some(event_id))
                 .count()
         })
+}
+
+/// The action decision of the fixture actor on `preview_id` at `micros`.
+fn decided_at(
+    authorization: &GatewayAuthorization,
+    preview_id: EventId,
+    micros: u64,
+) -> GatewayAuthorizationDecision {
+    let proposal = must(proposal_of(must(actor()), 1, 1));
+    must(
+        authorization
+            .authorize(GatewayAuthorizationRequest::action(
+                proposal.actor_entity_id,
+                factual_timeline_id(preview_id),
+                proposal.event_type.as_str(),
+                proposal.capability.as_str(),
+                WallTime::from_micros(micros),
+            ))
+            .map_err(|_| "the action decision is refused"),
+    )
+}
+
+/// ADR-141 D10: an exact retry is audited with the decision re-authorized
+/// at the commit fence, not the one of step 4.
+#[tokio::test]
+async fn an_exact_retry_audits_the_commit_fence_decision() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let committed = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    let authorization = must(served.gateway.authorization.clone().ok_or("provisioned"));
+    let now = WallTime::now().as_micros();
+    let decided = decided_at(&authorization, preview_id, now);
+    let fenced = decided_at(&authorization, preview_id, now + 1);
+    assert_ne!(decided.request_digest(), fenced.request_digest());
+    audit_retry(&authorization, &fenced, committed.receipt.event_id);
+    let audited = authorization
+        .audits()
+        .iter()
+        .rev()
+        .find(|audit| audit.event_id() == Some(committed.receipt.event_id))
+        .map(GatewayAuthorizationAudit::request_digest);
+    assert_eq!(audited, Some(fenced.request_digest()));
+    stop_served(&served).await;
+    drop(served);
 }
 
 /// ADR-141 P6, P17, D10 and D21: the first attempt opens the actor-owned
@@ -944,14 +1021,9 @@ async fn the_per_minute_quota_counts_fresh_attempts() {
     drop(served);
 }
 
-/// ADR-141 P21: four requests of one Principal in flight; a slot is freed
-/// once its request is answered.
-#[tokio::test]
-async fn the_in_flight_slots_bound_concurrent_actions() {
-    let directory = must(tempfile::tempdir());
-    let served = acting_must(&directory).await;
-    let preview_id = preview_must(&served, "p-1").await;
-    let mut slots = (0..MAX_SIMULATED_ACTIONS_IN_FLIGHT)
+/// Every in-flight slot of the fixture Principal.
+fn take_all_slots(served: &Served) -> Vec<InFlightSlotV1> {
+    (0..MAX_SIMULATED_ACTIONS_IN_FLIGHT)
         .filter_map(|_| {
             InFlightSlotV1::take(
                 &served.gateway.simulated_actions.in_flight,
@@ -959,7 +1031,31 @@ async fn the_in_flight_slots_bound_concurrent_actions() {
                 MAX_SIMULATED_ACTIONS_IN_FLIGHT,
             )
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// ADR-141 P21 and P13 step 6: the in-flight ceiling comes before the
+/// preview lookup, so an unknown preview is refused as the ceiling.
+#[tokio::test]
+async fn the_in_flight_ceiling_comes_before_the_preview_lookup() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let slots = take_all_slots(&served);
+    let refusal = refusal_on(&served.gateway, EventId::new(), "a-1", (1, 0)).await;
+    assert_eq!(refusal, "InFlightLimit");
+    drop(slots);
+    stop_served(&served).await;
+    drop(served);
+}
+
+/// ADR-141 P21: four requests of one Principal in flight; a slot is freed
+/// once its request is answered.
+#[tokio::test]
+async fn the_in_flight_slots_bound_concurrent_actions() {
+    let directory = must(tempfile::tempdir());
+    let served = acting_must(&directory).await;
+    let preview_id = preview_must(&served, "p-1").await;
+    let mut slots = take_all_slots(&served);
     assert_eq!(slots.len(), MAX_SIMULATED_ACTIONS_IN_FLIGHT);
     let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     assert_eq!(refusal, "InFlightLimit");
@@ -988,17 +1084,28 @@ async fn a_revoked_preview_consent_refuses_an_exact_retry() {
     commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     revoke_consent(&served).await;
     let retry = submit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
-    assert!(
-        matches!(
-            retry,
-            Err(SimulatedActionErrorV1::Gateway(
-                GatewayError::AuthorizationDenied(_)
-            ))
-        ),
-        "{retry:?}"
-    );
+    assert_authorization_denied(&retry);
     stop_served(&served).await;
     drop(served);
+    assert_eq!(
+        denial_outcomes(&directory),
+        [AuthorizationOutcomeV1::RevokedAtFence]
+    );
+}
+
+/// The outcomes of the ADN1 denial records of the store at `directory`.
+fn denial_outcomes(directory: &tempfile::TempDir) -> Vec<AuthorizationOutcomeV1> {
+    let path = must(store_path(directory));
+    must(
+        must(SqliteStore::open(&path))
+            .load_authorization_denials(0, pos_core::MAX_AUTHORIZATION_DENIALS_PER_READ),
+    )
+    .into_iter()
+    .filter_map(|(_, evidence)| match evidence {
+        AuthorizationDenialEvidenceV1::Denial(record) => Some(record.outcome()),
+        AuthorizationDenialEvidenceV1::Suppressed(_) => None,
+    })
+    .collect()
 }
 
 /// ADR-141 P20: the backwards scan names the actor's last action behind
@@ -1080,7 +1187,7 @@ async fn an_action_fails_closed_without_an_executor() {
 }
 
 /// The Events of the factual Timeline of `preview_id`, read with the
-/// action payload bound and type.
+/// bounds of one last-action chunk.
 async fn factual_events(gateway: &Gateway, preview_id: EventId) -> Vec<pos_core::Event> {
     on_host_must(gateway, move |host| {
         host.read_sender()
@@ -1088,7 +1195,7 @@ async fn factual_events(gateway: &Gateway, preview_id: EventId) -> Vec<pos_core:
                 reads.read_bounded(
                     factual_timeline_id(preview_id),
                     SeqRange::all(),
-                    EventReadBounds::new(4_096, EVENT_TYPE_ACTION.len(), 0, 2),
+                    last_action_bounds(),
                 )
             })
             .map_err(|error| format!("{error:?}"))
@@ -1096,9 +1203,10 @@ async fn factual_events(gateway: &Gateway, preview_id: EventId) -> Vec<pos_core:
     .await
 }
 
-/// The scan reads each chunk with bounds every route's Event fits.
+/// The committed action Event fits the bounds the last-action scan reads
+/// each chunk with.
 #[tokio::test]
-async fn a_factual_timeline_holds_what_the_routes_write() {
+async fn the_committed_action_event_fits_the_last_action_bounds() {
     let directory = must(tempfile::tempdir());
     let served = acting_must(&directory).await;
     let preview_id = preview_must(&served, "p-1").await;
