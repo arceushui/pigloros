@@ -1701,7 +1701,13 @@ const fn edge_of(record: &CommunityProtectedRecordV1) -> ArtifactChildEdgeV1 {
 }
 
 fn sorted(mut edges: Vec<ArtifactChildEdgeV1>) -> Vec<ArtifactChildEdgeV1> {
-    edges.sort_by_key(|edge| (edge.artifact_digest, edge.registration_address));
+    edges.sort_by_key(|edge| {
+        (
+            edge.artifact_class,
+            edge.artifact_digest,
+            edge.registration_address,
+        )
+    });
     edges
 }
 
@@ -2460,7 +2466,7 @@ fn group_references(grouped: &Grouped) -> Fallible<[CommunityNativeNodeReference
 /// `total` as its grouped input index.
 fn observation_over(
     grouped: &mut Grouped,
-    references: &[CommunityNativeNodeReferenceV1],
+    (references, node_edges): (&[CommunityNativeNodeReferenceV1], [ArtifactChildEdgeV1; 2]),
     total: u64,
 ) -> Fallible<CommunityProtectedRecordV1> {
     let honest = CommunityNativeNodeV1::from_canonical_cbor(&grouped.observation_bytes)?;
@@ -2469,11 +2475,7 @@ fn observation_over(
         groups: CommunityNativeNodeReferencesV1::from_references(references),
         total_leaf_count: total,
     };
-    let edges = vec![
-        edge_of(&grouped.batch[4]),
-        edge_of(&grouped.batch[5]),
-        edge_of(&grouped.batch[0]),
-    ];
+    let edges = vec![node_edges[0], node_edges[1], edge_of(&grouped.batch[0])];
     protect_kind(
         &mut grouped.key,
         CommunityArtifactKindV1::ExecutionProvenance,
@@ -2496,7 +2498,8 @@ fn an_observation_cpn1_names_its_groups_by_whole_reference_and_leaf_total() -> T
         (honest, 299, Err(Error::InvalidBinding)),
     ];
     for (references, total, verdict) in cases {
-        let observation = observation_over(&mut grouped, &references, total)?;
+        let node_edges = [edge_of(&grouped.batch[4]), edge_of(&grouped.batch[5])];
+        let observation = observation_over(&mut grouped, (&references, node_edges), total)?;
         assert_eq!(grouped_verdict(&grouped, &[(6, &observation)]), verdict);
     }
     Ok(())
@@ -2544,6 +2547,158 @@ fn the_cpe1_carries_the_provenance_of_the_observation_cpn1() -> TestResult {
         let mut records = whole(&minted);
         records[4] = &proof;
         assert_eq!(extract_batch(&minted, &records, &[]), verdict);
+    }
+    Ok(())
+}
+
+/// The 300 leaf refs of `grouped`'s groups in canonical order.
+fn leaf_refs(grouped: &Grouped) -> Vec<CommunityTypedInputRefV1<'static>> {
+    let mut refs: Vec<_> = grouped
+        .retained
+        .iter()
+        .map(|retained| CommunityTypedInputRefV1::Artifact {
+            owner_reference: retained.owner_reference,
+            artifact_class: ErasureArtifactClassV1::TimelineReplay,
+            artifact_digest: retained.digest,
+            registration_address: retained.edge.registration_address,
+            source_scope_binding_digest: retained.source_scope_binding_digest,
+        })
+        .collect();
+    refs.sort_by_key(ref_order);
+    refs
+}
+
+/// A group of `chunk`: its CIB1, and its `InputIndex` CPN1 of the node
+/// `index` of the honest fixture over the same leaves, with the reference.
+fn group_of(
+    grouped: &mut Grouped,
+    index: usize,
+    chunk: &[CommunityTypedInputRefV1<'_>],
+) -> Fallible<(
+    [CommunityProtectedRecordV1; 2],
+    CommunityNativeNodeReferenceV1,
+)> {
+    let template = CommunityInputGroupV1::from_canonical_cbor(&grouped.groups[0].0)?;
+    let fields = *template.as_input();
+    let leaves = CommunityTypedInputRefsV1::from_references(chunk);
+    let group = CommunityInputGroupV1::new(CommunityInputGroupInputV1 { leaves, ..fields })?;
+    let provenance = grouped.provenance;
+    let bundle = protect_kind(
+        &mut grouped.key,
+        CommunityArtifactKindV1::BoundedRecordBundle,
+        &group.to_canonical_cbor(),
+        (provenance, Vec::new()),
+    )?;
+    let honest = CommunityNativeNodeV1::from_canonical_cbor(&grouped.groups[index].1)?;
+    let mut input = *honest.as_input();
+    input.content.logical_digest = group.digest();
+    input.input_index = CommunityInputIndexV1::Direct(leaves);
+    let node = CommunityNativeNodeV1::new(input)?;
+    let mut edges: Vec<_> = chunk
+        .iter()
+        .map(|leaf| edge(ref_order(leaf).2, ref_order(leaf).3))
+        .collect();
+    edges.push(edge_of(&bundle));
+    let kind = CommunityArtifactKindV1::ExecutionProvenance;
+    let record = protect_kind(
+        &mut grouped.key,
+        kind,
+        &node.to_canonical_cbor(),
+        (provenance, edges),
+    )?;
+    Ok(([bundle, record], node.reference()))
+}
+
+/// `grouped` regrouped into the two `chunks` of leaves, every record rebuilt
+/// over them and the Observation CPN1 declaring `total` leaves: the swaps of
+/// `[bundle0, bundle1, node0, node1, observation]` into the batch.
+fn regrouped(
+    grouped: &mut Grouped,
+    chunks: (
+        &[CommunityTypedInputRefV1<'_>],
+        &[CommunityTypedInputRefV1<'_>],
+    ),
+    total: u64,
+) -> Fallible<Vec<(usize, CommunityProtectedRecordV1)>> {
+    let ([bundle0, node0], first) = group_of(grouped, 0, chunks.0)?;
+    let ([bundle1, node1], second) = group_of(grouped, 1, chunks.1)?;
+    let node_edges = [edge_of(&node0), edge_of(&node1)];
+    let observation = observation_over(grouped, (&[first, second], node_edges), total)?;
+    Ok(vec![
+        (2, bundle0),
+        (3, bundle1),
+        (4, node0),
+        (5, node1),
+        (6, observation),
+    ])
+}
+
+/// The groups of an Observation CPN1 are the consecutive 256-leaf chunks of
+/// one strictly ascending list, only the last chunk shorter (ADR-129 section
+/// 3): a short first group, a leaf out of order across groups and a leaf
+/// repeated across groups are each refused with every record rebuilt over
+/// them, so only the partition differs; the honest chunks are admitted.
+#[test]
+fn the_groups_of_an_observation_cpn1_partition_its_sorted_leaves() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let leaves = leaf_refs(&grouped);
+    let mut crossed = leaves.clone();
+    crossed.swap(255, 256);
+    let mut repeated = leaves.clone();
+    repeated[256] = leaves[255];
+    let cases = [
+        (&leaves, 256, Ok(7)),
+        (&leaves, 255, Err(Error::InvalidBinding)),
+        (&crossed, 256, Err(Error::InvalidBinding)),
+        (&repeated, 256, Err(Error::InvalidBinding)),
+    ];
+    for (list, first, verdict) in cases {
+        let swaps = regrouped(&mut grouped, list.split_at(first), 300)?;
+        let swap: Vec<_> = swaps
+            .iter()
+            .map(|(index, record)| (*index, record))
+            .collect();
+        assert_eq!(grouped_verdict(&grouped, &swap), verdict);
+    }
+    Ok(())
+}
+
+/// A retained CES1 is a `TimelineReplay` record: with the CPN1's ref and its
+/// ARD1 edge both naming another class, so that only the class differs, it
+/// is refused.
+#[test]
+fn a_retained_ces1_of_another_class_is_refused() -> TestResult {
+    let mut minted = mint_batch()?;
+    let classes = [
+        (ErasureArtifactClassV1::TimelineReplay, Ok(5)),
+        (
+            ErasureArtifactClassV1::CausalTrace,
+            Err(Error::InvalidBinding),
+        ),
+    ];
+    for (class, verdict) in classes {
+        let mut retained = retained_source(&minted, 0)?;
+        retained.edge.artifact_class = class;
+        let reference = CommunityTypedInputRefV1::Artifact {
+            owner_reference: retained.owner_reference,
+            artifact_class: class,
+            artifact_digest: retained.digest,
+            registration_address: retained.edge.registration_address,
+            source_scope_binding_digest: retained.source_scope_binding_digest,
+        };
+        let bytes = node_bytes_over(&minted.node_bytes, retained.digest, reference)?;
+        let mut edges: Vec<_> = minted.ces[1..].iter().map(edge_of).collect();
+        edges.extend([edge_of(&minted.cov), retained.edge]);
+        let node = protect_kind(
+            &mut minted.union_key,
+            CommunityArtifactKindV1::ExecutionProvenance,
+            &bytes,
+            (minted.provenance, edges),
+        )?;
+        let mut records = whole(&minted);
+        records.remove(0);
+        records[4] = &node;
+        assert_eq!(extract_batch(&minted, &records, &[retained]), verdict);
     }
     Ok(())
 }
@@ -2887,30 +3042,39 @@ fn reprotect_ces1(
 }
 
 /// The key of a CES1 ref in the CPN1's canonical order: the encoding orders
-/// the fields as owner, class, digest, registration address and scope, and the
-/// class is the same for every CES1.
-const fn ref_order(reference: &CommunityTypedInputRefV1<'_>) -> (Hash, Hash, Hash, Hash) {
+/// the fields as owner, class, digest, registration address and scope.
+const fn ref_order(
+    reference: &CommunityTypedInputRefV1<'_>,
+) -> (Hash, ErasureArtifactClassV1, Hash, Hash, Hash) {
     match reference {
         CommunityTypedInputRefV1::Artifact {
             owner_reference,
+            artifact_class,
             artifact_digest,
             registration_address,
             source_scope_binding_digest,
-            ..
         } => (
             *owner_reference,
+            *artifact_class,
             *artifact_digest,
             *registration_address,
             *source_scope_binding_digest,
         ),
-        _ => (Hash::zero(), Hash::zero(), Hash::zero(), Hash::zero()),
+        _ => (
+            Hash::zero(),
+            ErasureArtifactClassV1::TimelineReplay,
+            Hash::zero(),
+            Hash::zero(),
+            Hash::zero(),
+        ),
     }
 }
 
-/// The Observation CPN1 plaintext of `node_bytes` with its first CES1 ref
-/// replaced by `reference`.
+/// The Observation CPN1 plaintext of `node_bytes` with the ref of the CES1
+/// `replaced` (by its logical digest) replaced by `reference`.
 fn node_bytes_over(
     node_bytes: &[u8],
+    replaced: Hash,
     reference: CommunityTypedInputRefV1<'_>,
 ) -> Fallible<Vec<u8>> {
     let node = CommunityNativeNodeV1::from_canonical_cbor(node_bytes)?;
@@ -2918,7 +3082,11 @@ fn node_bytes_over(
         return Err("direct".into());
     };
     let mut refs: Vec<_> = inputs.iter().collect::<Result<_, _>>()?;
-    refs[0] = reference;
+    let target = refs
+        .iter()
+        .position(|candidate| ref_order(candidate).2 == replaced)
+        .ok_or("the ref of the replaced CES1")?;
+    refs[target] = reference;
     refs.sort_by_key(ref_order);
     let mut input = *node.as_input();
     input.input_index =
@@ -2936,7 +3104,8 @@ fn node_over(
     record: &CommunityProtectedRecordV1,
     reference: CommunityTypedInputRefV1<'static>,
 ) -> Fallible<CommunityProtectedRecordV1> {
-    let bytes = node_bytes_over(&minted.node_bytes, reference)?;
+    let replaced = adr_h("CES1", &minted.ces_bytes[0]);
+    let bytes = node_bytes_over(&minted.node_bytes, replaced, reference)?;
     let mut children = vec![&minted.cov, record];
     children.extend(minted.ces[1..].iter());
     protect_record(
@@ -3021,7 +3190,7 @@ fn a_retained_source_must_be_of_the_batchs_catalogue_owner() -> TestResult {
         let first = &minted.ces[0];
         let logical = adr_h("CES1", &minted.ces_bytes[0]);
         let reference = ces_ref(first, (logical, owner, minted.scope));
-        let bytes = node_bytes_over(&minted.node_bytes, reference)?;
+        let bytes = node_bytes_over(&minted.node_bytes, logical, reference)?;
         let mut children = vec![&minted.cov];
         children.extend(minted.ces.iter());
         let node = protect_record(
