@@ -10,8 +10,11 @@ simulation and plugin runtimes, a local HTTP Gateway, and prediction evaluation.
   Prediction Ledger. Protected operations use a provisioned Local Principal. Decision previews
   also require an installed execution profile.
 - `pos-cli` provides command-line access to stores, Timelines, and experiment operations.
-- [`pos-experiment`](apps/pos-experiment/README.md) runs simulations and provides the checked-in
-  conformance subject adapters.
+- [`pos-experiment`](apps/pos-experiment/README.md) runs simulations and provides the replay and
+  non-interference conformance subject adapters. Separate `apps/` crates provide the gateway,
+  metric, plugin, and sandbox-evidence conformance adapters, the owner CLI (`piglor-owner`),
+  the root selector (`pos-root-selector`), the plugin worker (`pos-plugin-worker`), and the
+  world client (`piglor-world-client`).
 - `piglor-ledger` provides the Prediction Ledger command line and public read view.
 - [`pos-sandboxd`](apps/pos-sandboxd/README.md) implements the Linux systemd sandbox provider,
   including attempt execution, launch barriers, and recovery.

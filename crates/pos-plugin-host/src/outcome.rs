@@ -73,8 +73,8 @@ impl std::error::Error for RuntimeNotPinnedV1 {}
 /// failing on guest-provided values, such as a guest return that does not
 /// lift: `InvalidGuestOutput`, never a trap.
 ///
-/// In Wasmtime 50.0.3 the host lifts a guest return in Rust and reports a
-/// malformed value with a plain error, never a `Trap` code: for example
+/// The host lifts a guest return in Rust and reports a malformed value with a
+/// plain error, never a `Trap` code: for example
 /// `bail!("list pointer/length out of bounds of memory")` in
 /// `src/runtime/component/func/typed.rs` and the field and case checks in
 /// `src/runtime/component/values.rs`. The lift trap codes
