@@ -342,6 +342,8 @@ pub(crate) struct AuthorizedActionContext {
     authorization: Arc<GatewayAuthorization>,
     decision: GatewayAuthorizationDecision,
     bus: broadcast::Sender<EventNotice>,
+    /// The clock the commit fence re-authorizes at.
+    clock: fn() -> WallTime,
 }
 
 impl AuthorizedActionContext {
@@ -354,7 +356,14 @@ impl AuthorizedActionContext {
             authorization,
             decision,
             bus,
+            clock: WallTime::now,
         }
+    }
+
+    /// This context with `clock` as the commit fence's clock.
+    pub(crate) const fn with_clock(mut self, clock: fn() -> WallTime) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -389,6 +398,7 @@ impl ActionCommand {
                 bus: &self.authorized.bus,
                 attempt: self.attempt,
                 maximum: self.maximum,
+                clock: self.authorized.clock,
             },
             self.reply,
         );
@@ -932,6 +942,7 @@ struct ActionCommandContext<'a> {
     bus: &'a broadcast::Sender<EventNotice>,
     attempt: ActionAttemptRequest,
     maximum: u64,
+    clock: fn() -> WallTime,
 }
 
 impl From<StoreExecutorError> for ActionCommandError {
@@ -3641,7 +3652,7 @@ fn admit_host_action(
         .and_then(|()| persisted_action_authority(host, context.authorization, context.decision))
         .and_then(|authority| {
             with_host_action_fence(host, context.timeline, |sender| {
-                reauthorize_action(context.authorization, context.decision).and_then(|decision| {
+                reauthorize_action(context).and_then(|decision| {
                     admission_state(sender, context.timeline).and_then(
                         |(owned_head, logical_head)| {
                             let admission = GatewayActionAdmission {
@@ -3873,42 +3884,14 @@ pub(crate) const fn commit_fence_authority(
 }
 
 fn reauthorize_action(
-    authorization: &GatewayAuthorization,
-    decision: &GatewayAuthorizationDecision,
+    context: &ActionCommandContext<'_>,
 ) -> Result<GatewayAuthorizationDecision, ActionCommandError> {
-    let mut request = decision.request().clone();
-    request.at_time = fence_time();
-    authorization
+    let mut request = context.decision.request().clone();
+    request.at_time = (context.clock)();
+    context
+        .authorization
         .authorize(request)
         .map_err(ActionCommandError::Authorization)
-}
-
-/// The time the commit fence re-authorizes at.
-#[cfg(not(test))]
-fn fence_time() -> WallTime {
-    WallTime::now()
-}
-
-/// The time the commit fence re-authorizes at; a test may fix it.
-#[cfg(test)]
-fn fence_time() -> WallTime {
-    match FENCE_TIME_MICROS_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
-        0 => WallTime::now(),
-        micros => WallTime::from_micros(micros),
-    }
-}
-
-/// The fixed commit-fence time of a test, in microseconds; 0 is the clock.
-/// Each test runs in its own process under nextest.
-#[cfg(test)]
-static FENCE_TIME_MICROS_FOR_TEST: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Fix the time the commit fence re-authorizes at.
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-pub(crate) fn fix_fence_time_for_test(micros: u64) {
-    FENCE_TIME_MICROS_FOR_TEST.store(micros, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
@@ -4218,6 +4201,7 @@ mod tests {
             bus,
             attempt: ActionAttemptRequest::new(Some("executor-test"), None),
             maximum: 1,
+            clock: WallTime::now,
         }
     }
 

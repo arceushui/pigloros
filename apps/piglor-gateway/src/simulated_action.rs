@@ -135,6 +135,8 @@ pub(crate) struct SimulatedActionsV1 {
     registry: Option<Arc<PluginRegistry>>,
     quota: Arc<Mutex<PreviewQuotaV1>>,
     in_flight: InFlightV1,
+    /// The clock the commit fence re-authorizes at.
+    fence_clock: fn() -> WallTime,
 }
 
 impl Default for SimulatedActionsV1 {
@@ -145,6 +147,7 @@ impl Default for SimulatedActionsV1 {
                 MAX_SIMULATED_ACTIONS_PER_MINUTE,
             ))),
             in_flight: InFlightV1::default(),
+            fence_clock: WallTime::now,
         }
     }
 }
@@ -362,7 +365,8 @@ impl Gateway {
                 Arc::clone(authorization),
                 decision,
                 self.bus.clone(),
-            ),
+            )
+            .with_clock(self.simulated_actions.fence_clock),
             limits: self.simulated_limits(),
         };
         let committed = self.simulated_commit(commit).await;
@@ -480,6 +484,16 @@ impl Gateway {
                 self
             })
             .map_err(GatewayError::ActionRegistry)
+    }
+
+    /// This Gateway with `clock` as the time its commit fence re-authorizes
+    /// a simulated action at.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_fence_clock_for_test(mut self, clock: fn() -> WallTime) -> Self {
+        self.simulated_actions.fence_clock = clock;
+        self
     }
 }
 

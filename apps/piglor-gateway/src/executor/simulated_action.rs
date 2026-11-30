@@ -132,6 +132,7 @@ impl SimulatedCommitV1 {
             bus: &self.authorized.bus,
             attempt: self.attempt,
             maximum: self.limits.max_events,
+            clock: self.authorized.clock,
         }
     }
 }
@@ -307,7 +308,7 @@ fn retained_action(
         .map_err(host_contract_error)
         .and_then(|attempt_id| {
             with_host_action_fence(host, context.timeline, |sender| {
-                reauthorize_action(context.authorization, context.decision).and_then(|fenced| {
+                reauthorize_action(context).and_then(|fenced| {
                     lookup_receipt(sender, context.timeline, (dedup_key, attempt_id))
                         .map(|retained| (retained, fenced))
                 })

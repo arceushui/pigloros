@@ -28,7 +28,6 @@ use crate::{
     },
     executor::{
         decision_preview::tests::{actor, entity, erase, raw, PRINCIPAL},
-        fix_fence_time_for_test,
         simulated_action::last_action_bounds,
     },
     mode_profile::{test_binding, GatewayModeProfileIdV1},
@@ -457,6 +456,14 @@ fn decided_at(
     )
 }
 
+/// A time far after every fixture decision, in microseconds.
+const FAR_FUTURE_MICROS: u64 = 4_000_000_000_000_000;
+
+/// The commit fence's clock of the retry test.
+fn far_future_clock() -> WallTime {
+    WallTime::from_micros(FAR_FUTURE_MICROS)
+}
+
 /// ADR-141 D10: an exact retry is audited with the decision re-authorized
 /// at the commit fence, not the one of step 4.
 #[tokio::test]
@@ -466,9 +473,12 @@ async fn an_exact_retry_audits_the_commit_fence_decision() {
     let preview_id = preview_must(&served, "p-1").await;
     let committed = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     let authorization = must(served.gateway.authorization.clone().ok_or("provisioned"));
-    let far_future = WallTime::now().as_micros() + 86_400_000_000;
-    fix_fence_time_for_test(far_future);
-    let retried = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    let fenced_gateway = served
+        .gateway
+        .clone()
+        .with_fence_clock_for_test(far_future_clock);
+    let retried = commit_on(&fenced_gateway, preview_id, "a-1", (1, 0)).await;
+    drop(fenced_gateway);
     assert!(retried.retried);
     let audited = authorization
         .audits()
@@ -476,7 +486,7 @@ async fn an_exact_retry_audits_the_commit_fence_decision() {
         .rev()
         .find(|audit| audit.event_id() == Some(committed.receipt.event_id))
         .map(GatewayAuthorizationAudit::request_digest);
-    let fenced = decided_at(&authorization, preview_id, far_future);
+    let fenced = decided_at(&authorization, preview_id, FAR_FUTURE_MICROS);
     assert_eq!(audited, Some(fenced.request_digest()));
     stop_served(&served).await;
     drop(served);
