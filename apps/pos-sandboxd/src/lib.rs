@@ -524,8 +524,6 @@ enum SystemdDynamicPropertyKind {
     ExtraFileDescriptors,
     TemporaryFileSystem,
     ExecStart,
-    ExecStopPost,
-    TimeoutStopUSec,
     StandardInputFileDescriptor,
     StandardOutputFileDescriptor,
     StandardErrorFileDescriptor,
@@ -562,23 +560,13 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// The commands, the stop timeout and the standard descriptors;
-    /// `StandardErrorFileDescriptor` is the final kind.
+    /// The start command and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
     const fn last_name(self) -> &'static str {
         match self {
-            Self::ExecStart | Self::ExecStopPost | Self::TimeoutStopUSec => self.command_name(),
+            Self::ExecStart => "ExecStart",
             Self::StandardInputFileDescriptor => "StandardInputFileDescriptor",
             Self::StandardOutputFileDescriptor => "StandardOutputFileDescriptor",
             _ => "StandardErrorFileDescriptor",
-        }
-    }
-
-    /// The start and stop commands and the stop timeout.
-    const fn command_name(self) -> &'static str {
-        match self {
-            Self::ExecStart => "ExecStart",
-            Self::ExecStopPost => "ExecStopPost",
-            _ => "TimeoutStopUSec",
         }
     }
 }
@@ -676,7 +664,7 @@ impl SystemCallFilter {
 
 /// Run the binary for `arguments` (without the program name).
 ///
-/// The modes are `launch-barrier <lpv1-hex>`, `terminal-hold`, `provider-runtime` and
+/// The modes are `launch-barrier <lpv1-hex>`, `provider-runtime` and
 /// `recovery-peer <endpoint-id-hex>`. A released adapter replaces the
 /// launcher's process image, and the provider runtime serves until a
 /// listener invariant fails, so neither returns success. The recovery peer
@@ -724,8 +712,8 @@ impl ModeOutcome {
         match self {
             Self::Usage => {
                 report(
-                    "usage: pos-sandboxd launch-barrier <lpv1-hex> | terminal-hold \
-                     | provider-runtime | recovery-peer <endpoint-id-hex>",
+                    "usage: pos-sandboxd launch-barrier <lpv1-hex> | provider-runtime \
+                     | recovery-peer <endpoint-id-hex>",
                 );
                 std::process::ExitCode::from(2)
             }
@@ -744,10 +732,9 @@ type Mode = fn(&[std::ffi::OsString]) -> Option<ModeOutcome>;
 
 /// Every mode the binary has, tried in order.
 #[cfg(target_os = "linux")]
-const MODES: [Mode; 4] = [
+const MODES: [Mode; 3] = [
     provider_runtime_mode,
     recovery_peer_mode,
-    terminal_hold_mode,
     launch_barrier_mode,
 ];
 
@@ -771,20 +758,6 @@ fn recovery_peer_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
                 provider_runtime::recovery_peer::serve_recovery_peer(endpoint_id)
                     .map_or_else(ModeOutcome::failed, |()| ModeOutcome::Succeeded),
             )
-        }
-        _ => None,
-    }
-}
-
-/// `terminal-hold`: the unit's `ExecStopPost=` command. It waits, creates nothing and reads
-/// nothing, and exits with status 0 after `TERMINAL_HOLD_LIMIT` unless the broker
-/// ended it first.
-#[cfg(target_os = "linux")]
-fn terminal_hold_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
-    match arguments {
-        [mode] if mode == launcher::TERMINAL_HOLD_MODE => {
-            std::thread::sleep(launcher::TERMINAL_HOLD_LIMIT);
-            Some(ModeOutcome::Succeeded)
         }
         _ => None,
     }

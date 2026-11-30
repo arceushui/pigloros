@@ -561,8 +561,6 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         ("FileDescriptorStoreMax", 3, integer(1)),
         ("TemporaryFileSystem", 7, empty()),
         ("ExecStart", 8, empty()),
-        ("ExecStopPost", 8, empty()),
-        ("TimeoutStopUSec", 2, integer(1)),
         ("ExtraFileDescriptors", 9, empty()),
         ("StandardInput", 1, text("null")),
         ("StandardOutput", 1, text("null")),
@@ -595,6 +593,16 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         )])?),
         Err(ProtocolError::InconsistentFields)
     );
+    for (name, code, payload) in [
+        ("ExecStopPost", 8, empty()),
+        ("TimeoutStopUSec", 2, integer(1)),
+    ] {
+        assert_eq!(
+            decode(&requested_only(vec![entry(name, dbus(code, payload))])?),
+            Err(ProtocolError::InconsistentFields),
+            "{name} is not in the accepted RQE1 property table"
+        );
+    }
     // A static hardening property keeps its own signature.
     assert_eq!(
         decode(&requested_only(vec![entry("Type", dbus(1, text("exec")))])?),

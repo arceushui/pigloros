@@ -56,19 +56,6 @@ use self::{environment::LaunchEnvironment, host::ProcessHost};
 /// The one launcher-mode argument.
 pub const LAUNCH_BARRIER_MODE: &str = "launch-barrier";
 
-/// The argument of the unit's `ExecStopPost=` hold.
-///
-/// The binary stays alive, in the attempt cgroup, without touching anything, so that systemd keeps
-/// the cgroup readable in the unit's `stop-post` state until the broker has read its counters and
-/// ends the hold.
-pub const TERMINAL_HOLD_MODE: &str = "terminal-hold";
-
-/// The longest the hold lasts when the broker never ends it.
-///
-/// A lost broker leaves a unit in `stop-post` for at most this long. It is below systemd's own stop
-/// timeout.
-pub const TERMINAL_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// The exit status of a launcher that did not run the adapter: one status from 64 per closed
 /// failure.
 ///

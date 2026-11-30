@@ -21,12 +21,6 @@ const HOST_SERVICE_DESCRIPTOR_NAME: &str = "piglor-host-service-v1";
 const ELM1_LIMIT_COUNT: usize = 17;
 /// The one launcher-mode argument (`crate::launcher::LAUNCH_BARRIER_MODE`).
 const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
-/// The launcher mode of the `ExecStopPost=` hold (`crate::launcher::TERMINAL_HOLD_MODE`).
-const TERMINAL_HOLD_ARGUMENT: &str = "terminal-hold";
-/// `TimeoutStopUSec`: twice the hold's own limit (`crate::launcher::TERMINAL_HOLD_LIMIT`, 30 s), so
-/// the hold always ends by itself before systemd's stop timeout would fire, and a stuck or dead
-/// broker never leaves a unit in `stop-post` for systemd's 90 s default.
-const TIMEOUT_STOP_USEC: u64 = 60_000_000;
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
 /// The sole writable mount point (ADR-069 section 6).
@@ -361,22 +355,6 @@ impl LauncherInvocation {
     }
 }
 
-impl LauncherInvocation {
-    /// The `ExecStopPost=` value: the same bind-mounted launcher in its
-    /// `terminal-hold` mode, which keeps the unit's cgroup populated until the broker has read it.
-    /// A failure of the hold is ignored, so it never changes the unit's result.
-    fn exec_stop_post() -> Vec<(String, Vec<String>, bool)> {
-        vec![(
-            LAUNCHER_DESTINATION.to_owned(),
-            vec![
-                LAUNCHER_DESTINATION.to_owned(),
-                TERMINAL_HOLD_ARGUMENT.to_owned(),
-            ],
-            true,
-        )]
-    }
-}
-
 fn lower_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
 
@@ -523,7 +501,7 @@ pub enum SystemdTransientUnitValue {
     ExtraFileDescriptors(Vec<(OwnedFd, String)>),
     /// A D-Bus `a(ss)` array of tmpfs mount path and mount options.
     TemporaryFileSystem(Vec<(String, String)>),
-    /// The `ExecStart=` or `ExecStopPost=` command list: path, arguments and ignore-failure.
+    /// A command list: path, arguments and ignore-failure.
     ExecCommands(Vec<(String, Vec<String>, bool)>),
     /// A D-Bus `h` standard descriptor of the unit (ADR-069 R10 §4.2).
     ///
@@ -681,14 +659,14 @@ impl SystemdTransientUnitValue {
     }
 }
 
-/// The last dynamic properties: descriptors, the `/work` mount, the start and stop-post commands
-/// and the three standard descriptors.
+/// The last dynamic properties: descriptors, the `/work` mount, the start command and the three
+/// standard descriptors.
 fn tail_properties(
     descriptors: Vec<(OwnedFd, String)>,
     service_limits: &SystemdServiceLimits,
     invocation: &LauncherInvocation,
     stdio: UnitStdio,
-) -> [SystemdTransientUnitProperty; 8] {
+) -> [SystemdTransientUnitProperty; 6] {
     let standard = |kind, descriptor| {
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(kind),
@@ -711,16 +689,6 @@ fn tail_properties(
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStart),
             SystemdTransientUnitValue::ExecCommands(invocation.exec_start()),
-        ),
-        SystemdTransientUnitProperty::new(
-            SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
-            SystemdTransientUnitValue::ExecCommands(LauncherInvocation::exec_stop_post()),
-        ),
-        SystemdTransientUnitProperty::new(
-            SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::TimeoutStopUSec),
-            SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
-                TIMEOUT_STOP_USEC,
-            )),
         ),
         standard(
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
@@ -968,8 +936,8 @@ pub enum SystemdTransientUnitReadbackValue {
     StringArray(Vec<String>),
     /// A D-Bus `a(ss)` value.
     TemporaryFileSystem(Vec<(String, String)>),
-    /// The path, argument vector and ignore-failure flag of each `ExecStart=` or
-    /// `ExecStopPost=` command; systemd's timestamps, PID and status fields are not compared.
+    /// The path, argument vector and ignore-failure flag of each command; systemd's timestamps,
+    /// PID and status fields are not compared.
     ExecCommands(Vec<(String, Vec<String>, bool)>),
     /// A D-Bus `u` value.
     U32(u32),

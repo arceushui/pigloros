@@ -16,10 +16,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::time::Instant;
-use zbus::{proxy::CacheProperties, OwnedObjectPath};
+use zbus::proxy::CacheProperties;
 use zbus_systemd::systemd1::{ManagerProxy, UnitProxy};
 
-use super::unit_result::past_main_phase;
 use super::{
     SystemdTransientUnitTransport, SystemdTransientUnitTransportError, SystemdUnitResultError,
     SystemdUnitResultObservation, SystemdVerifiedStart, TransientServiceUnitName,
@@ -91,30 +90,9 @@ impl SystemdTransientUnitTransport {
         ))
     }
 
-    /// Whether the unit's main phase has ended: its `SubState` is `stop-post` or a later one.
-    ///
-    /// The unit is looked up by name through the manager, so a unit that is gone is an error and
-    /// not an answer.
-    pub(crate) async fn main_phase_ended(
-        &self,
-        unit: &TransientServiceUnitName,
-    ) -> TransportResult<bool> {
-        // The proxies are built on every call and not reused: it polls every 10 ms like the cgroup
-        // observation, its measured cost is unknown, and reuse needs a cache on the transport,
-        // whose struct literal many tests build by hand.
-        let path = unit_path_with_proxy(ManagerProxy::new(&self.connection).await, unit).await?;
-        let proxy = UnitProxy::builder(&self.connection)
-            .path(path)
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await;
-        let state = sub_state_with_proxy(proxy).await?;
-        Ok(past_main_phase(&state))
-    }
-
     /// The terminal evidence of the exited `unit`, before teardown: its
     /// cgroup counters, its `/work` usage, its settled result and the release
-    /// of its pin, in that order; then the `ExecStopPost=` hold is ended.
+    /// of its pin, in that order.
     ///
     /// `started` is the verified start and the `InvocationID` the frozen
     /// kernel observation recorded, which the result must belong to. It is
@@ -135,10 +113,6 @@ impl SystemdTransientUnitTransport {
         let work_after = work.map(|work| WorkUsage::observe(&work));
         let service = self.settled_result(started, settle_by).await;
         let unpinned = self.unpin(unit).await;
-        // Everything the hold kept the cgroup for was read. Ending it lets systemd finish the
-        // unit now and not at the hold's own bound. A cgroup that is already gone, or a kill that
-        // fails, changes nothing here: the terminal cleanup stops the unit and escalates itself.
-        end_hold(cgroup, &service);
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 
@@ -166,53 +140,6 @@ impl SystemdTransientUnitTransport {
             read = self.read_unit_result(started, invocation).await;
         }
         read.map_err(TerminalServiceError::from)
-    }
-}
-
-/// Resolve the unit path from the manager at the D-Bus boundary.
-async fn unit_path_with_proxy(
-    proxy: zbus::Result<ManagerProxy<'_>>,
-    unit: &TransientServiceUnitName,
-) -> TransportResult<OwnedObjectPath> {
-    proxy
-        .map_err(SystemdTransientUnitTransportError::Proxy)?
-        .get_unit(unit.as_str().to_owned())
-        .await
-        .map_err(SystemdTransientUnitTransportError::UnitLookup)
-}
-
-/// Read the unit's `SubState` while preserving its transport error category.
-async fn sub_state_with_proxy(proxy: zbus::Result<UnitProxy<'_>>) -> TransportResult<String> {
-    proxy
-        .map_err(SystemdTransientUnitTransportError::ServiceProxy)?
-        .sub_state()
-        .await
-        .map_err(
-            |source| SystemdTransientUnitTransportError::PropertyReadback {
-                property: "SubState",
-                source: Box::new(source),
-            },
-        )
-}
-
-/// End the `ExecStopPost=` hold of `cgroup` when the result read says it may still run.
-fn end_hold(
-    cgroup: &BoundAttemptCgroup,
-    service: &Result<SystemdUnitResultObservation, TerminalServiceError>,
-) {
-    if hold_may_run(service) {
-        cgroup.kill_all().ok();
-    }
-}
-
-/// Whether the `ExecStopPost=` hold may still run, given the unit's result read: the unit is
-/// `deactivating`, or the read failed in a way that says nothing about the unit. A unit that is
-/// `inactive` or `failed` holds nothing, and a unit still in its main phase is not ended here.
-fn hold_may_run(service: &Result<SystemdUnitResultObservation, TerminalServiceError>) -> bool {
-    match service {
-        Ok(observed) => observed.active_state() == "deactivating",
-        Err(TerminalServiceError::Read(SystemdUnitResultError::NotSettled { .. })) => false,
-        Err(_) => true,
     }
 }
 

@@ -205,10 +205,6 @@ mod cases {
         async fn kill(&self, unit: TransientServiceUnitName) -> Result<(), Self::Error> {
             self.act("kill", unit, self.kill).await
         }
-
-        async fn main_ended(&self, _unit: TransientServiceUnitName) -> Result<bool, Self::Error> {
-            Ok(false)
-        }
     }
 
     fn deadlines() -> Result<AttemptShutdownDeadlines, AttemptShutdownError> {

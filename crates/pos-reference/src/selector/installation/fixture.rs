@@ -265,7 +265,7 @@ pub(crate) enum SyscallPolicy {
 }
 
 // The guest allow-lists are the data files `guest-syscalls-*.txt` (the requested names; see the
-// implicit readback additions below). Each is exactly the union of four reviewed sets, which the
+// implicit readback additions below). Each is exactly the union of three reviewed sets, which the
 // test `the_guest_allow_lists_are_exactly_the_reviewed_sets` enforces in both directions:
 //
 // - the trace: the names a real attempt used in the evidence lane, per architecture. The raw
@@ -278,8 +278,6 @@ pub(crate) enum SyscallPolicy {
 // - systemd's default sets (`guest-syscalls-systemd-default.txt`);
 // - the extras `guest-syscalls-extras-*.txt`, one justification per name (what code path needs it,
 //   or that it is untrimmed pending a lane trial);
-// - the calls of the `terminal-hold` mode.
-//
 // They are an allow-list of names, not code. The call families that create threads or processes,
 // `ioctl`, `prctl` and the socket family are unrestricted here only because this is the test-only
 // guest installation: a production SCS1 narrows each of them by argument.

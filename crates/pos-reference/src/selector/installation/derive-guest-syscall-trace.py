@@ -19,8 +19,8 @@ number of the attempt unit's processes: one `<number> <command>` line per distin
 `syscall-table-ARCH.txt`, and prints the sorted, distinct names. The `auditctl` lines are the audit
 rule's own process and are left out. An empty or malformed line, or a number the table lacks, fails.
 
-The allow-lists are checked against the trace, systemd's default sets, the extras and the
-`terminal-hold` calls by `the_guest_allow_lists_are_exactly_the_reviewed_sets` in
+The allow-lists are checked against the trace, systemd's default sets and the extras by
+`the_guest_allow_lists_are_exactly_the_reviewed_sets` in
 `apps/pos-sandboxd/tests/provider_process_creation_public.rs`, and the trace files are checked
 against this script by `scripts/test_derive_guest_syscall_trace.py`.
 """

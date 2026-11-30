@@ -354,10 +354,10 @@ fn r9_requested_code(name: &str) -> Option<u8> {
         "SystemCallFilter" | "RestrictAddressFamilies" => Some(5),
         "BindReadOnlyPaths" => Some(6),
         "MemoryMax" | "MemorySwapMax" | "TasksMax" | "CPUQuotaPerSecUSec" | "RuntimeMaxUSec"
-        | "LimitNOFILE" | "LimitFSIZE" | "TimeoutStopUSec" => Some(2),
+        | "LimitNOFILE" | "LimitFSIZE" => Some(2),
         "FileDescriptorStoreMax" => Some(3),
         "TemporaryFileSystem" => Some(7),
-        "ExecStart" | "ExecStopPost" => Some(8),
+        "ExecStart" => Some(8),
         EXTRA_FILE_DESCRIPTORS => Some(9),
         _ => None,
     }

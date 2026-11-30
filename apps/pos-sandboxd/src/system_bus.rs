@@ -871,13 +871,6 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
     ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
         Self::force_kill(self, unit_name)
     }
-
-    async fn main_ended(
-        &self,
-        unit_name: TransientServiceUnitName,
-    ) -> Result<bool, SystemdTransientUnitTransportError> {
-        self.main_phase_ended(&unit_name).await
-    }
 }
 
 async fn stop_job_with_proxy(
@@ -1131,9 +1124,9 @@ async fn read_last_property(
     kind: SystemdDynamicPropertyKind,
 ) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
     match kind {
-        SystemdDynamicPropertyKind::ExecStart
-        | SystemdDynamicPropertyKind::ExecStopPost
-        | SystemdDynamicPropertyKind::TimeoutStopUSec => read_command_property(service, kind).await,
+        SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
+            SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
+        }),
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await
@@ -1146,27 +1139,6 @@ async fn read_last_property(
             .standard_error_file_descriptor_name()
             .await
             .map(SystemdTransientUnitReadbackValue::String),
-    }
-}
-
-/// The start and stop commands, as the manager's command records, and the stop timeout.
-async fn read_command_property(
-    service: &ServiceProxy<'_>,
-    kind: SystemdDynamicPropertyKind,
-) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
-    match kind {
-        SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
-            SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
-        }),
-        SystemdDynamicPropertyKind::ExecStopPost => {
-            service.exec_stop_post().await.map(|commands| {
-                SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
-            })
-        }
-        _ => service
-            .timeout_stop_u_sec()
-            .await
-            .map(SystemdTransientUnitReadbackValue::U64),
     }
 }
 

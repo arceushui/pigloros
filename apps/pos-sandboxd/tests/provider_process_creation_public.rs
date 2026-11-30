@@ -457,11 +457,6 @@ fn guest_syscall_lists_hold_only_the_expected_process_names() -> TestResult {
     Ok(())
 }
 
-/// The syscalls the `terminal-hold` mode makes after systemd starts it, beyond what the launcher's
-/// startup makes (which the trace holds): the bounded sleep and the exit. A change of the mode
-/// that needs another call is a reviewed change to this list.
-const TERMINAL_HOLD_SYSCALLS: [&str; 3] = ["clock_nanosleep", "exit_group", "execve"];
-
 /// The names of a data file, one per line. A line of a justified file (the extras and the omitted
 /// names) is `name # why`, and the justification is mandatory and not empty there.
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -490,9 +485,9 @@ fn data_names(
 /// files, which `scripts/test_derive_guest_syscall_trace.py` re-derives from the committed raw
 /// audit trace, run 45975880285 of `diag/444-syscalls`), systemd's default sets less the names the
 /// architecture does not resolve natively (`guest-syscalls-omitted-*.txt`, which systemd adds to the
-/// readback instead), the reviewed extras (each with its justification) and the calls of the
-/// `terminal-hold` mode: nothing grows beyond them without a reviewed edit, and none is missing.
-/// The extras are disjoint from the other sets, so a name cannot hide in two of them.
+/// readback instead), and the reviewed extras (each with its justification): nothing grows beyond
+/// them without a reviewed edit, and none is missing. The extras are disjoint from the other sets,
+/// so a name cannot hide in two of them.
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn the_guest_allow_lists_are_exactly_the_reviewed_sets() -> TestResult {
@@ -519,8 +514,7 @@ fn the_guest_allow_lists_are_exactly_the_reviewed_sets() -> TestResult {
         let others: BTreeSet<String> = trace.union(&native).cloned().collect();
         assert!(extras.is_disjoint(&others), "{architecture}: extras");
         assert!(extras.is_disjoint(&omitted), "{architecture}: extras");
-        let mut expected: BTreeSet<String> = others.union(&extras).cloned().collect();
-        expected.extend(TERMINAL_HOLD_SYSCALLS.map(str::to_owned));
+        let expected: BTreeSet<String> = others.union(&extras).cloned().collect();
         let listed = data_names(
             &directory,
             &format!("guest-syscalls-{architecture}.txt"),

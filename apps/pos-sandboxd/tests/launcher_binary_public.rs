@@ -9,9 +9,7 @@ use std::{
     error::Error,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
-    process::{Child, Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::{Command, Output, Stdio},
 };
 
 use pos_reference::sandbox_provider_protocol::{
@@ -22,17 +20,6 @@ use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
 type TestResult = Result<(), Box<dyn Error>>;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_pos-sandboxd");
-
-struct RunningChild(Child);
-
-impl Drop for RunningChild {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            self.0.kill().ok();
-        }
-        self.0.wait().ok();
-    }
-}
 
 fn lpv1_hex() -> Result<String, Box<dyn Error>> {
     let layout = [FdLayoutEntry {
@@ -88,75 +75,6 @@ fn no_mode_and_unknown_modes_print_usage_and_exit_two() -> TestResult {
         .output()?;
     assert_eq!(extra.status.code(), Some(2));
     Ok(())
-}
-
-#[test]
-fn terminal_hold_keeps_the_binary_alive_until_stopped() -> TestResult {
-    let mut child = RunningChild(
-        Command::new(BINARY)
-            .arg("terminal-hold")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    let entry_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        assert!(
-            child.0.try_wait()?.is_none(),
-            "terminal-hold exited before sleeping"
-        );
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.0.id()))?;
-        let state = stat
-            .rsplit_once(") ")
-            .and_then(|(_, fields)| fields.chars().next());
-        if state == Some('S') {
-            break;
-        }
-        assert!(
-            Instant::now() < entry_deadline,
-            "terminal-hold did not enter sleep"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline {
-        assert!(child.0.try_wait()?.is_none(), "terminal-hold exited early");
-        thread::sleep(Duration::from_millis(10));
-    }
-    child.0.kill()?;
-    let status = child.0.wait()?;
-    assert!(!status.success());
-    Ok(())
-}
-
-#[test]
-fn terminal_hold_exits_successfully_after_its_bound() -> TestResult {
-    let started = Instant::now();
-    let mut child = RunningChild(
-        Command::new(BINARY)
-            .arg("terminal-hold")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    let deadline = Instant::now() + Duration::from_secs(35);
-    loop {
-        if let Some(status) = child.0.try_wait()? {
-            assert!(status.success(), "terminal-hold exited with {status}");
-            assert!(
-                started.elapsed() >= pos_sandboxd::launcher::TERMINAL_HOLD_LIMIT,
-                "terminal-hold exited before its bound"
-            );
-            return Ok(());
-        }
-        assert!(
-            Instant::now() < deadline,
-            "terminal-hold did not exit after its bound"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[test]

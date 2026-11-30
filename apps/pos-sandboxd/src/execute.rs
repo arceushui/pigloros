@@ -24,9 +24,8 @@
 //!    input is fed to the adapter's stdin and its stdout captured (R10 §4.5
 //!    and §4.6), until the attempt's ending stops both;
 //! 6. a Local proxy serves FD 3 until the channel ends or the attempt
-//!    watchdog closes it, and the unit is observed until its processes are gone (its `stop-post`
-//!    state, where the `ExecStopPost=` hold keeps the cgroup readable, or an empty cgroup) or the
-//!    broker's escalation deadline `D + G` passes, which kills the unit;
+//!    watchdog closes it, and the unit is observed until its cgroup is empty
+//!    or the broker's escalation deadline `D + G` passes, which kills the unit;
 //!    systemd's `RuntimeMaxUSec` has stopped it at `D` already. A proxy
 //!    protocol failure kills the unit at once and keeps the evidence.
 //!
@@ -158,17 +157,6 @@ pub trait UnitHost {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Whether systemd has ended the unit's main phase: the main process is gone, systemd killed
-    /// whatever it left behind, and only the `ExecStopPost=` hold may remain in the cgroup. That is
-    /// the unit's `stop-post` state or a later one.
-    ///
-    /// # Errors
-    /// Fails if the unit's state cannot be read.
-    fn main_ended(
-        &self,
-        unit_name: TransientServiceUnitName,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 }
 
 /// A `'static` handle that kills one unit, used when an execution is dropped.
@@ -938,7 +926,7 @@ where
     let supervision = async {
         let supervised = supervise(host, &unit, &mut cgroup, bound, store, bounds, cancel).await;
         let ending = supervised.as_ref().ok().map(|(_, ending)| *ending);
-        let empty = observed_empty(host, &unit, &mut cgroup, ending, bounds.call).await;
+        let empty = observed_empty(&mut cgroup, ending, bounds.call).await;
         ended.send_replace(Some(empty));
         supervised
     };
@@ -1433,8 +1421,7 @@ fn bind_planned<C>(planned: Planned<C>) -> Bound<C> {
 /// How the supervision of a released attempt ended.
 #[derive(Clone, Copy)]
 enum Finish {
-    /// The attempt's processes were observed gone before the watchdog expired: the unit left its
-    /// main phase, or the cgroup was empty.
+    /// The attempt's cgroup was observed empty before the watchdog expired.
     Empty,
     /// The watchdog expired; `killed` is whether SIGKILL was acknowledged.
     Watchdog { killed: bool },
@@ -1598,7 +1585,7 @@ async fn observe_unless_cancelled<H>(
 where
     H: UnitHost + Sync,
 {
-    match unless(cancel, wait_ended(host, unit, cgroup, bounds.deadline)).await {
+    match unless(cancel, wait_cgroup_empty(cgroup, bounds.deadline)).await {
         None => {
             request_stop(host, unit, bounds.call).await;
             Ok(Supervised::Cancelled { watchdog: None })
@@ -1635,15 +1622,9 @@ where
 /// requested stop (5) the cgroup is observed again until it is empty, at most
 /// for one termination call. An unacknowledged kill (2, 4 and 7) or a failed
 /// supervision (`None`) is never observed: its capture aborts.
-async fn observed_empty<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    ending: Option<Supervised>,
-    call: Duration,
-) -> bool
+async fn observed_empty<C>(cgroup: &mut C, ending: Option<Supervised>, call: Duration) -> bool
 where
-    H: UnitHost + Sync,
+    C: UnitCgroup,
 {
     match ending.map(Supervised::ending) {
         Some(AttemptEnding::CgroupEmpty) => true,
@@ -1653,7 +1634,7 @@ where
             | AttemptEnding::Cancelled {
                 watchdog: None | Some(true),
             },
-        ) => wait_ended(host, unit, cgroup, Instant::now() + call)
+        ) => wait_cgroup_empty(cgroup, Instant::now() + call)
             .await
             .unwrap_or(false),
         None
@@ -1677,60 +1658,23 @@ where
     within(call, async { host.stop(unit.clone()).await.ok() }).await;
 }
 
-/// Poll until the attempt's processes are gone (`true`) or `deadline` passes (`false`).
-///
-/// They are gone when systemd reports the unit's main phase ended (`stop-post` or later), or when
-/// the cgroup is observed empty. A state read that fails, or does not return before the
-/// deadline, only leaves the cgroup observation to decide.
-async fn wait_ended<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    deadline: Instant,
-) -> Result<bool, ExecuteError>
+/// Poll until the cgroup is observed empty (`true`) or `deadline` passes (`false`).
+async fn wait_cgroup_empty<C>(cgroup: &mut C, deadline: Instant) -> Result<bool, ExecuteError>
 where
-    H: UnitHost + Sync,
+    C: UnitCgroup,
 {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let ended = processes_gone(host, unit, cgroup, remaining).await?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if ended || remaining.is_zero() {
-            return Ok(ended);
-        }
-        tokio::time::sleep(EMPTY_POLL.min(remaining)).await;
-    }
-}
-
-/// Whether the unit has left its main phase (its state read, bounded by `within`) or its cgroup
-/// is empty.
-async fn processes_gone<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    within: Duration,
-) -> Result<bool, ExecuteError>
-where
-    H: UnitHost + Sync,
-{
-    let state = tokio::time::timeout(within, host.main_ended(unit.clone()));
-    tokio::pin!(state);
-    loop {
         if cgroup
             .is_empty()
             .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?
         {
             return Ok(true);
         }
-        tokio::select! {
-            reported = &mut state => {
-                return Ok(matches!(reported, Ok(Ok(true)))
-                    || cgroup
-                        .is_empty()
-                        .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?);
-            }
-            () = tokio::time::sleep(EMPTY_POLL) => {}
+        if remaining.is_zero() {
+            return Ok(false);
         }
+        tokio::time::sleep(EMPTY_POLL.min(remaining)).await;
     }
 }
 

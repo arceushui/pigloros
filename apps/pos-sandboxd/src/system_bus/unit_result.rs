@@ -13,8 +13,7 @@ const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
 /// The `ActiveState` values in which systemd has finished with a unit run.
 const SETTLED_STATES: [&str; 2] = ["inactive", "failed"];
 /// A unit being stopped has run its main process to its end once it is `deactivating` in one of
-/// these `SubState`s: its `Result`, `ExecMainCode` and `ExecMainStatus` are final, and the
-/// `ExecStopPost=` hold may still keep its cgroup.
+/// these `SubState`s: its `Result`, `ExecMainCode` and `ExecMainStatus` are final.
 const DEACTIVATING: &str = "deactivating";
 const STOP_POST_SUB_STATES: [&str; 4] = [
     "stop-post",
@@ -22,12 +21,6 @@ const STOP_POST_SUB_STATES: [&str; 4] = [
     "final-sigkill",
     "final-watchdog",
 ];
-
-/// Whether a service `SubState` is one in which the unit has no main process left to wait for:
-/// the stop-post states, or a finished unit's.
-pub(super) fn past_main_phase(sub_state: &str) -> bool {
-    STOP_POST_SUB_STATES.contains(&sub_state) || matches!(sub_state, "failed" | "dead")
-}
 
 /// `ExecMainCode` when systemd recorded no main exit, and the `waitid`
 /// `si_code` values it reports for a recorded one.
@@ -288,7 +281,7 @@ struct UnitState {
 
 impl UnitState {
     /// Whether systemd has finished with the unit's main process: it is `inactive` or `failed`, or
-    /// it is `deactivating` in `stop-post` or later, where the `ExecStopPost=` hold may still run.
+    /// it is `deactivating` in `stop-post` or a later state.
     fn finished(&self) -> bool {
         SETTLED_STATES.contains(&self.active_state.as_str())
             || (self.active_state == DEACTIVATING
