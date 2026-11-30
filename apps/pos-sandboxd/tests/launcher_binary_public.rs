@@ -131,6 +131,30 @@ fn terminal_hold_keeps_the_binary_alive_until_stopped() -> TestResult {
 }
 
 #[test]
+fn terminal_hold_exits_successfully_after_its_bound() -> TestResult {
+    let mut child = RunningChild(
+        Command::new(BINARY)
+            .arg("terminal-hold")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            assert!(status.success(), "terminal-hold exited with {status}");
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "terminal-hold did not exit after its bound"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn a_malformed_or_non_utf8_lpv1_is_refused() -> TestResult {
     for argument in [
         OsStr::new("zz"),

@@ -752,6 +752,20 @@ async fn a_unit_that_cannot_be_looked_up_or_read_has_no_main_phase_answer() -> T
 }
 
 #[tokio::test]
+async fn main_phase_proxy_errors_keep_their_transport_context() -> TestResult {
+    let unit = unit_name()?;
+    assert!(matches!(
+        unit_path_with_proxy(Err(zbus::Error::InvalidReply), &unit).await,
+        Err(SystemdTransientUnitTransportError::Proxy(_))
+    ));
+    assert!(matches!(
+        sub_state_with_proxy(Err(zbus::Error::InvalidReply)).await,
+        Err(SystemdTransientUnitTransportError::ServiceProxy(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_unit_that_settles_late_is_read_once_settled() -> TestResult {
     let fixture = Fixture::new(&["deactivating", "deactivating", "inactive"]).await?;
     let terminal = fixture.conclude(Some(&fixture.started)).await;

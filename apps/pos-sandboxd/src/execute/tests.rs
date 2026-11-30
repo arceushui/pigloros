@@ -98,6 +98,8 @@ enum Fault {
     HangEvidence,
     Kill,
     ReadCgroup,
+    /// The cgroup's second emptiness read fails after the state read completes.
+    ReadCgroupAfterFirst,
     KillCgroup,
     HangStart,
     HangBind,
@@ -312,7 +314,7 @@ struct FakeCgroup {
     polls: Arc<AtomicUsize>,
     kills: Arc<AtomicUsize>,
     empty_after: usize,
-    fail_read: bool,
+    read_failure: CgroupReadFailure,
     fail_kill: bool,
     /// The hold keeps the cgroup populated until a kill or stop ends the unit's tasks.
     held: bool,
@@ -320,6 +322,13 @@ struct FakeCgroup {
     adapter_done: Arc<AtomicBool>,
     /// No unit task remains once a kill or stop ended them.
     host_ended: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CgroupReadFailure {
+    Never,
+    FirstRead,
+    AfterFirst,
 }
 
 impl FakeCgroup {
@@ -336,7 +345,12 @@ impl UnitCgroup for FakeCgroup {
 
     fn is_empty(&mut self) -> Result<bool, Injected> {
         let polls = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.fail_read {
+        let failed = match self.read_failure {
+            CgroupReadFailure::Never => false,
+            CgroupReadFailure::FirstRead => polls == 1,
+            CgroupReadFailure::AfterFirst => polls > 1,
+        };
+        if failed {
             Err(Injected)
         } else {
             Ok(self.tasks_gone(polls))
@@ -474,7 +488,13 @@ impl UnitHost for FakeHost {
                     polls: Arc::clone(&self.polls),
                     kills: Arc::clone(&self.cgroup_kills),
                     empty_after: self.empty_after,
-                    fail_read: self.faulty(Fault::ReadCgroup),
+                    read_failure: if self.faulty(Fault::ReadCgroup) {
+                        CgroupReadFailure::FirstRead
+                    } else if self.faulty(Fault::ReadCgroupAfterFirst) {
+                        CgroupReadFailure::AfterFirst
+                    } else {
+                        CgroupReadFailure::Never
+                    },
                     fail_kill: self.faulty(Fault::KillCgroup),
                     held: self.faulty(Fault::Hold),
                     adapter_done: Arc::clone(&self.adapter_done),
@@ -2069,6 +2089,21 @@ async fn an_empty_cgroup_is_observed_while_the_unit_state_call_is_pending() -> T
     assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
     assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     assert_eq!(scenario.cgroup_kills(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_unit_state_read_keeps_cgroup_polling_until_the_watchdog() -> TestResult {
+    let (scenario, execution) = expired(&[Fault::HangState]).await?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
+    assert!(scenario.entries().contains(&"kill".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_second_cgroup_read_is_reported() -> TestResult {
+    let (_, failed) = faulted(&[Fault::Hold, Fault::ReadCgroupAfterFirst]).await?;
+    assert!(matches!(failed.error, ExecuteError::Cgroup(_)));
     Ok(())
 }
 

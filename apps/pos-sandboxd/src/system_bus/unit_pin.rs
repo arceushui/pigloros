@@ -16,7 +16,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::time::Instant;
-use zbus::proxy::CacheProperties;
+use zbus::{proxy::CacheProperties, OwnedObjectPath};
 use zbus_systemd::systemd1::{ManagerProxy, UnitProxy};
 
 use super::unit_result::past_main_phase;
@@ -102,27 +102,13 @@ impl SystemdTransientUnitTransport {
         // The proxies are built on every call and not reused: it polls every 10 ms like the cgroup
         // observation, its measured cost is unknown, and reuse needs a cache on the transport,
         // whose struct literal many tests build by hand.
-        let manager = ManagerProxy::new(&self.connection)
-            .await
-            .map_err(SystemdTransientUnitTransportError::Proxy)?;
-        let path = manager
-            .get_unit(unit.as_str().to_owned())
-            .await
-            .map_err(SystemdTransientUnitTransportError::UnitLookup)?;
-        let state = UnitProxy::builder(&self.connection)
+        let path = unit_path_with_proxy(ManagerProxy::new(&self.connection).await, unit).await?;
+        let proxy = UnitProxy::builder(&self.connection)
             .path(path)
             .cache_properties(CacheProperties::No)
             .build()
-            .await
-            .map_err(SystemdTransientUnitTransportError::ServiceProxy)?
-            .sub_state()
-            .await
-            .map_err(
-                |source| SystemdTransientUnitTransportError::PropertyReadback {
-                    property: "SubState",
-                    source: Box::new(source),
-                },
-            )?;
+            .await;
+        let state = sub_state_with_proxy(proxy).await?;
         Ok(past_main_phase(&state))
     }
 
@@ -181,6 +167,32 @@ impl SystemdTransientUnitTransport {
         }
         read.map_err(TerminalServiceError::from)
     }
+}
+
+/// Resolve the unit path from the manager at the D-Bus boundary.
+async fn unit_path_with_proxy(
+    proxy: zbus::Result<ManagerProxy<'_>>,
+    unit: &TransientServiceUnitName,
+) -> TransportResult<OwnedObjectPath> {
+    proxy
+        .map_err(SystemdTransientUnitTransportError::Proxy)?
+        .get_unit(unit.as_str().to_owned())
+        .await
+        .map_err(SystemdTransientUnitTransportError::UnitLookup)
+}
+
+/// Read the unit's `SubState` while preserving its transport error category.
+async fn sub_state_with_proxy(proxy: zbus::Result<UnitProxy<'_>>) -> TransportResult<String> {
+    proxy
+        .map_err(SystemdTransientUnitTransportError::ServiceProxy)?
+        .sub_state()
+        .await
+        .map_err(
+            |source| SystemdTransientUnitTransportError::PropertyReadback {
+                property: "SubState",
+                source: Box::new(source),
+            },
+        )
 }
 
 /// End the `ExecStopPost=` hold of `cgroup` when the result read says it may still run.
