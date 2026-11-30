@@ -21,13 +21,6 @@ pub(crate) fn sample_new_prediction(resolve_by: &str) -> NewPrediction {
     }
 }
 
-/// Run every contract scenario against an adapter factory.
-///
-/// `make(dir)` creates a fresh empty adapter rooted at the given directory.
-/// Each sub-test gets its own instance so state never leaks.
-///
-/// # Panics
-/// On any assertion failure.
 type StoreFactory =
     dyn FnMut(&std::path::Path) -> Result<Box<dyn LedgerStore>, Box<dyn std::error::Error>>;
 
@@ -188,7 +181,6 @@ fn multiple_predictions_preserve_order(
     let id_a = store.register(sample_new_prediction("2026-08-01"))?;
     let id_b = store.register(sample_new_prediction("2026-09-01"))?;
     let ledger = store.load("2026-07-25")?;
-    // Unresolved sorted by resolve_by ascending.
     assert_eq!(ledger.entries().len(), 2);
     assert_eq!(ledger.entries()[0].prediction.prediction_id, id_a);
     assert_eq!(ledger.entries()[1].prediction.prediction_id, id_b);

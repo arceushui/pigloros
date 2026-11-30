@@ -905,14 +905,11 @@ fn raw_tagged_array_payload_offset(input: &[u8]) -> Result<Option<usize>, ()> {
             return Err(());
         }
         if let Some(tag_header_len) = raw_tag_header_len(remaining)? {
-            // `input` is capped by `is_agent_action_wire`, and every header is
-            // at most nine bytes, so this bounded offset cannot overflow.
             offset += tag_header_len;
         } else {
-            return Ok(raw_array_header_len(remaining)?.map(|array_header_len| {
-                // The same bounded-input invariant makes this addition safe.
-                offset + array_header_len
-            }));
+            return Ok(
+                raw_array_header_len(remaining)?.map(|array_header_len| offset + array_header_len)
+            );
         }
     }
 }
@@ -1820,7 +1817,6 @@ mod tests {
     #[test]
     fn request_encoder_uses_four_byte_cbor_width_for_large_integer_fields() {
         let provenance = provenance("local-provider", "1.0.0", "2026.08").test_ok();
-        // observed_through = 65_536 exercises the 4-byte CBOR uint encoding arm.
         let request = AgentDecisionRequestV1::new(
             pos_core::ids::TimelineId::new(),
             65_536,
@@ -1830,7 +1826,6 @@ mod tests {
             provenance,
         );
         let encoded = request.encode().test_ok();
-        // A 4-byte uint header (0x1a) appears in the encoded output.
         assert!(
             encoded.contains(&0x1a),
             "4-byte CBOR uint marker must appear"
@@ -1875,7 +1870,6 @@ mod tests {
         };
         assert!(format!("{oversized_none:?}").contains("Oversized"));
 
-        // Digest present: the closure in .map(|_| "<redacted>") must execute.
         let oversized_some = ProviderAttempt::Oversized {
             response_digest: Some([1; 32]),
         };
@@ -1908,7 +1902,6 @@ mod tests {
             provenance,
         );
         let encoded = request.encode().test_ok();
-        // 0x1b = 8-byte CBOR uint header (major 0, additional info 27)
         assert!(
             encoded.contains(&0x1b),
             "8-byte CBOR uint marker must appear for u64::MAX"
@@ -1919,7 +1912,6 @@ mod tests {
 
     #[test]
     fn decode_result_rejects_unknown_no_action_code_and_unrecognized_kind() {
-        // Invalid no-action code (255 is not 1-9) → decode_no_action_code wildcard → MalformedWire
         let invalid_code = Value::Array(vec![
             Value::Integer(1u64.into()),
             Value::Integer(255u64.into()),
@@ -1928,13 +1920,11 @@ mod tests {
             decode_result(Some(&invalid_code)),
             Err(AgentDecisionError::MalformedWire)
         );
-        // Unknown result kind → `_` arm → MalformedWire
         let unknown_kind = Value::Array(vec![Value::Integer(99u64.into())]);
         assert_eq!(
             decode_result(Some(&unknown_kind)),
             Err(AgentDecisionError::MalformedWire)
         );
-        // None value → else branch → MalformedWire
         assert_eq!(decode_result(None), Err(AgentDecisionError::MalformedWire));
     }
 
@@ -1950,7 +1940,6 @@ mod tests {
         );
         let action_index = ActionIndexV1::try_from(0).test_ok();
         let confidence = ConfidencePpmV1::try_from(1_000).test_ok();
-        // Accepted result requires a response digest — None is invalid.
         assert_eq!(
             DecisionRecordV1::try_new(
                 request.clone(),
@@ -1963,7 +1952,6 @@ mod tests {
             ),
             Err(AgentDecisionError::InvalidResponseDigest)
         );
-        // ProviderUnavailable (fail-code) must have no digest — Some is invalid.
         assert_eq!(
             DecisionRecordV1::try_new(
                 request.clone(),
@@ -1973,7 +1961,6 @@ mod tests {
             ),
             Err(AgentDecisionError::InvalidResponseDigest)
         );
-        // ResponseMalformed requires a digest — None is invalid.
         assert_eq!(
             DecisionRecordV1::try_new(
                 request,
@@ -2003,7 +1990,6 @@ mod tests {
         );
         let action_index = ActionIndexV1::try_from(0).test_ok();
         let confidence = ConfidencePpmV1::try_from(100).test_ok();
-        // Accepted with None digest → InvalidResponseDigest
         drop(DecisionRecordV1::try_new(
             request.clone(),
             HASH,
@@ -2013,14 +1999,12 @@ mod tests {
                 confidence,
             },
         ));
-        // ProviderUnavailable with Some digest → InvalidResponseDigest
         drop(DecisionRecordV1::try_new(
             request.clone(),
             HASH,
             Some([0; 32]),
             DecisionResultV1::NoAction(DecisionNoActionCodeV1::ProviderUnavailable),
         ));
-        // ResponseMalformed with None digest → InvalidResponseDigest
         drop(DecisionRecordV1::try_new(
             request,
             HASH,
@@ -2047,7 +2031,6 @@ mod tests {
         assert_eq!(ProviderFailureCode::Timeout.code(), 2);
         assert_eq!(ProviderFailureCode::Rejected.code(), 3);
         assert_eq!(ProviderFailureCode::RateLimited.code(), 4);
-        // From conversion: each variant maps to a distinct DecisionNoActionCodeV1.
         assert_eq!(
             DecisionNoActionCodeV1::from(ProviderFailureCode::Unavailable),
             DecisionNoActionCodeV1::ProviderUnavailable
