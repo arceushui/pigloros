@@ -3495,6 +3495,15 @@ fn earlier_sources(
 /// The three steps of the production staging API up to the CAU1, over
 /// `events` Events, with the first CES1 retained when `retain_first`.
 fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
+    pipeline_with(events, retain_first, |_| {})
+}
+
+/// [`pipeline`] over the records `tamper` changed after stage 2.
+fn pipeline_with(
+    events: usize,
+    retain_first: bool,
+    tamper: fn(&mut CommunityObservationRecordsV1),
+) -> Fallible<Pipeline> {
     let (sources, root, scope) = minted_sources(events)?;
     let operation_id = sources.operation_id();
     let mut ces_key = cohort_key(root, operation_id, (scope, scope), &CES_KINDS)?;
@@ -3507,7 +3516,8 @@ fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
     let registrations = held.registrations();
     let authority = [(root, hash(0x90))];
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
-    let records = sources.finish(bound(&evidence, &registrations, &authority))?;
+    let mut records = sources.finish(bound(&evidence, &registrations, &authority))?;
+    tamper(&mut records);
     let cover = evidence.scope_binding_digest;
     let mut union_key = cohort_key(root, operation_id, (cover, scope), &UNION_KINDS)?;
     let mut union = CommunityObservationUnionKeyV1 {
@@ -3537,6 +3547,31 @@ fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
         scope,
         cau,
     })
+}
+
+/// The staging names no digest or reference the records' own bytes do not
+/// give: the CPE1's digest, the Observation CPN1's reference, a group's CIB1
+/// digest and its `InputIndex` node's reference, each changed alone, refuse
+/// before any record is protected.
+#[test]
+fn staging_refuses_digests_that_are_not_those_of_the_records_bytes() {
+    let direct: [fn(&mut CommunityObservationRecordsV1); 2] = [
+        |records| records.source_proof_digest = hash(0x31),
+        |records| records.observation_reference.node_ordinal += 1,
+    ];
+    let grouped: [fn(&mut CommunityObservationRecordsV1); 2] = [
+        |records| records.input_groups[0].group_digest = hash(0x31),
+        |records| records.input_groups[0].node_reference.node_ordinal += 1,
+    ];
+    for (events, edits) in [(3, direct), (300, grouped)] {
+        for edit in edits {
+            let refused = pipeline_with(events, false, edit).err();
+            let error = refused
+                .as_deref()
+                .and_then(|error| error.downcast_ref::<Error>());
+            assert_eq!(error, Some(&Error::InvalidBinding));
+        }
+    }
 }
 
 const fn stage_input(authority_evidence_digest: Hash) -> CommunityObservationStageInputV1 {
