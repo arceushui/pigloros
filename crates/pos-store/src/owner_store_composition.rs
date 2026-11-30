@@ -31,9 +31,12 @@
 //! closes the store by managed disposal before the locks are released, and an
 //! unproven close quarantines and retains them. An L5 that never started
 //! (admission or the interlock refused before its transaction) and a close
-//! admission refused before any lower lock are definite outcomes: the store
-//! and the guard come back in the refusal's `unstarted` handle to retry, and
-//! nothing is quarantined or dropped (ADR-137 driver 5).
+//! refused by a busy admission (`OperationActive`) before any lower lock are
+//! definite outcomes: the store and the guard come back in the refusal's
+//! `unstarted` handle, whose `retry()` reruns L5 (not the close), and nothing
+//! is quarantined or dropped (ADR-137 driver 5). A close refused with
+//! `ContextQuarantined` is permanent: the guard is retired and no handle is
+//! returned.
 //!
 //! Every step is nonblocking and the first refusal is the result: no later
 //! step runs. Locks are released only in reverse order of acquisition, only
@@ -325,8 +328,10 @@ impl OwnerStoreRootGuardV1 {
     /// quarantine result `Store(Quarantined)`, from the constructor or from an
     /// unproven close after a refused L5, retains every lock witness. An L5
     /// that never started (`Store(Unavailable)` or a busy `Store(Admission)`), or a
-    /// close refused by admission, is a definite refusal that keeps the store:
-    /// the refusal's `unstarted` retries it and nothing is quarantined.
+    /// close refused by a busy admission (`OperationActive`), is a definite
+    /// refusal that keeps the store: the refusal's `unstarted` retries L5 and
+    /// nothing is quarantined. A close refused with `ContextQuarantined` retires
+    /// the guard and returns no handle.
     ///
     /// # Panics
     /// Resumes a panic of steps 4, 5, L5 or the managed close after the
