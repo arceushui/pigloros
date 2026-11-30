@@ -2174,7 +2174,15 @@ fn the_observation_extractor_binds_each_record_to_its_cover_kind_children_and_ow
 fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> TestResult {
     let mut minted = mint_batch()?;
     let provenance = minted.provenance;
-    let samples: [&[u8]; 3] = [b"abc", b"\x82\x44ABCDEF", b"\x82\x44COV1garbage"];
+    let samples: [&[u8]; 7] = [
+        b"abc",
+        b"\x82\x44ABCDEF",
+        b"\x82\x44COV1garbage",
+        b"\x82\x44CES1garbage",
+        b"\x82\x44CPE1garbage",
+        b"\x82\x44CIB1garbage",
+        b"\x82\x44CPN1garbage",
+    ];
     let mut strays = Vec::new();
     for sample in samples {
         strays.push(protect_record(
@@ -2193,8 +2201,49 @@ fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> Te
         .collect();
     assert_eq!(verdicts[0], Err(Error::InvalidBinding));
     assert_eq!(verdicts[1], Err(Error::InvalidBinding));
-    assert!(verdicts[2].is_err());
+    assert!(verdicts[2..].iter().all(Result::is_err));
     assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(6));
+    Ok(())
+}
+
+/// A generation with no catalogue owner is refused, before any record.
+#[test]
+fn a_batch_of_the_zero_generation_has_no_catalogue_owner() {
+    let input = CommunityObservationBatchInputV1 {
+        store_incarnation: INCARNATION,
+        timeline: TimelineId::new(),
+        generation: [0; 16],
+        operation_id: [1; 16],
+        owner_binding_digest: COB,
+        scope_cover_digest: hash(1),
+        authority_request_digest: hash(2),
+        records: &[],
+        retained_sources: &[],
+        current_head: hash(3),
+        expected_head: hash(3),
+    };
+    let form = CommunityArtifactBatchFormV1::Observation(input);
+    assert_eq!(
+        prepare_community_artifact_batch_v1(&SEAL, form, &[]).err(),
+        Some(Error::InvalidBinding)
+    );
+}
+
+/// A CES1 nothing lists is outside the closure of the Observation CPN1, so a
+/// batch holding it is refused with every listed record consistent.
+#[test]
+fn a_ces1_nothing_lists_is_refused_by_the_closure() -> TestResult {
+    let mut minted = mint_batch()?;
+    let (stray, _) = reprotect_ces1(&mut minted.ces_key, &minted.ces_bytes[0], |fields| {
+        fields.event_id = [9; 16];
+    })?;
+    let mut records = whole(&minted);
+    assert_eq!(extract_batch(&minted, &records, &[]), Ok(6));
+    records.push(&stray);
+    assert_eq!(
+        extract_batch(&minted, &records, &[]),
+        Err(Error::InvalidBinding)
+    );
     Ok(())
 }
 
@@ -2454,6 +2503,16 @@ const OTHER_LEAF: [CommunityTypedInputRefV1<'static>; 1] = [CommunityTypedInputR
     source_scope_binding_digest: hash(0x14),
 }];
 
+/// A leaf that is no CES1 ref: a native node reference.
+const NATIVE_LEAF: [CommunityTypedInputRefV1<'static>; 1] = [CommunityTypedInputRefV1::Native(
+    CommunityNativeNodeReferenceV1 {
+        store_incarnation: [1; 16],
+        producer_ordinal: 1,
+        node_ordinal: 1,
+        node_digest: hash(0x13),
+    },
+)];
+
 /// A CIB1 records its group: its leaves are the direct inputs of the
 /// `InputIndex` CPN1 whose content it is, and its consumer content is the
 /// Observation CPN1's content. Each is changed alone, with the CPN1s rebuilt
@@ -2461,8 +2520,12 @@ const OTHER_LEAF: [CommunityTypedInputRefV1<'static>; 1] = [CommunityTypedInputR
 #[test]
 fn a_cib1_group_must_record_the_inputs_and_consumer_of_its_input_index() -> TestResult {
     let mut grouped = grouped_fixture()?;
-    let edits: [(GroupEdit, Result<usize, Error>); 3] = [
+    let edits: [(GroupEdit, Result<usize, Error>); 4] = [
         (|_| {}, Ok(7)),
+        (
+            |fields| fields.leaves = CommunityTypedInputRefsV1::from_references(&NATIVE_LEAF),
+            Err(Error::InvalidBinding),
+        ),
         (
             |fields| fields.consumer_content.logical_digest = hash(0x21),
             Err(Error::InvalidBinding),
