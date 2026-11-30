@@ -21,6 +21,7 @@ use super::{
 use crate::sqlite::consent_revocation_checks::{
     revocation_binding, sql_integer, stitched_segments, Segment,
 };
+use crate::sqlite::erasure_fence_rows::row_parses_sql;
 use crate::sqlite::gateway_consent_lease::ConsentLeaseGenerationV1;
 
 /// The most rows the journal may hold (I6).
@@ -60,11 +61,11 @@ fn all_rows(conn: &Connection) -> Result<Vec<JournalRow>, Refusal> {
 /// [`Refusal::Corrupt`] when a row for the Timeline does not parse.
 fn timeline_is_frozen(conn: &Connection, row: &JournalRow) -> Result<bool, Refusal> {
     conn.query_row(
-        "SELECT count(*), COALESCE(SUM(typeof(erasure_request_id) = 'blob'
-                AND length(erasure_request_id) = 32
-                AND typeof(lifecycle_code) = 'integer'
-                AND lifecycle_code IN (2, 3, 4, 5, 6)), 0)
-         FROM erasure_fence_rows WHERE timeline_id = ?1",
+        concat!(
+            "SELECT count(*), COALESCE(SUM(",
+            row_parses_sql!(),
+            "), 0) FROM erasure_fence_rows WHERE timeline_id = ?1"
+        ),
         params![row.request.timeline.to_string()],
         read_counts,
     )
