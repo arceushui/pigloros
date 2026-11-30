@@ -95,8 +95,8 @@ fn every_code() -> TestResult<(Vec<Value>, Vec<Value>)> {
         entry("NoNewPrivileges", dbus(0, Value::Bool(true))),
         entry("MemoryMax", dbus(2, integer(1024))),
         entry(
-            "CapabilityBoundingSet",
-            dbus(4, Value::Array(vec![text("")])),
+            "SystemCallArchitectures",
+            dbus(4, Value::Array(vec![text("native")])),
         ),
         entry(
             "SystemCallFilter",
@@ -182,10 +182,6 @@ fn requested_only(requested: Vec<Value>) -> TestResult<Vec<u8>> {
     record(3, Some(requested), None)
 }
 
-fn one_property(value: Value) -> TestResult<Vec<u8>> {
-    requested_only(vec![entry("Value", value)])
-}
-
 #[test]
 fn rqe1_vectors_decode_and_encode_byte_for_byte() -> TestResult {
     let bytes = unhex(RQE1_A)?;
@@ -233,7 +229,7 @@ fn rqe1_every_value_code_round_trips() -> TestResult {
         DbusValue::U32(63),
         DbusValue::Bool(true),
         DbusValue::U64(1024),
-        DbusValue::StringArray(strings(&[""])),
+        DbusValue::StringArray(strings(&["native"])),
         DbusValue::FlaggedStrings(true, strings(&["read"])),
         DbusValue::BindPaths(vec![(
             "/launcher".to_owned(),
@@ -322,7 +318,11 @@ fn rqe1_property_lists_are_bounded() -> TestResult {
             .map(|index| entry(&format!("P{index:03}"), dbus(2, integer(1))))
             .collect::<Vec<_>>()
     };
-    assert_eq!(decode(&requested_only(named(128))?), Ok(()));
+    assert_eq!(
+        decode(&requested_only(named(128))?),
+        Err(ProtocolError::InconsistentFields),
+        "128 entries pass the list bound but contain unlisted names"
+    );
     assert_eq!(
         decode(&requested_only(named(129))?),
         Err(ProtocolError::FieldOutOfBounds)
@@ -336,26 +336,24 @@ fn rqe1_property_lists_are_bounded() -> TestResult {
 
 #[test]
 fn rqe1_property_names_follow_the_cddl_rule() -> TestResult {
+    use ProtocolError::{FieldOutOfBounds, InconsistentFields};
+
     let longest = format!("A{}", "b".repeat(63));
     let too_long = format!("{longest}c");
-    for (name, accepted) in [
-        ("A", true),
-        ("Z9", true),
-        (longest.as_str(), true),
-        (too_long.as_str(), false),
-        ("", false),
-        ("aB", false),
-        ("9B", false),
-        ("Tasks_Max", false),
-        ("Tasks Max", false),
-        ("TasksMäx", false),
+    for (name, expected) in [
+        ("TasksMax", Ok(())),
+        ("A", Err(InconsistentFields)),
+        ("Z9", Err(InconsistentFields)),
+        (longest.as_str(), Err(InconsistentFields)),
+        (too_long.as_str(), Err(FieldOutOfBounds)),
+        ("", Err(FieldOutOfBounds)),
+        ("aB", Err(FieldOutOfBounds)),
+        ("9B", Err(FieldOutOfBounds)),
+        ("Tasks_Max", Err(FieldOutOfBounds)),
+        ("Tasks Max", Err(FieldOutOfBounds)),
+        ("TasksMäx", Err(FieldOutOfBounds)),
     ] {
         let result = decode(&requested_only(vec![entry(name, dbus(2, integer(1)))])?);
-        let expected = if accepted {
-            Ok(())
-        } else {
-            Err(ProtocolError::FieldOutOfBounds)
-        };
         assert_eq!(result, expected, "name {name:?}");
     }
     Ok(())
@@ -363,8 +361,8 @@ fn rqe1_property_names_follow_the_cddl_rule() -> TestResult {
 
 #[test]
 fn rqe1_rule_3_properties_are_strictly_sorted_length_first() -> TestResult {
-    let short = entry("Zz", dbus(2, integer(1)));
-    let long = entry("Aaa", dbus(2, integer(1)));
+    let short = entry("UMask", dbus(3, integer(63)));
+    let long = entry("MemoryMax", dbus(2, integer(1)));
     assert_eq!(
         decode(&requested_only(vec![short.clone(), long.clone()])?),
         Ok(())
@@ -389,37 +387,58 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
     let command =
         |arguments: usize| Value::Array(vec![text("/l"), texts(arguments), Value::Bool(false)]);
     let repeated = |value: &Value, count: usize| Value::Array(vec![value.clone(); count]);
-    for (value, accepted) in [
-        (dbus(11, integer(0)), false),
-        (dbus(1, text(&longest)), true),
-        (dbus(1, text(&format!("{longest}y"))), false),
-        (dbus(3, integer(u64::from(u32::MAX))), true),
-        (dbus(3, integer(u64::from(u32::MAX) + 1)), false),
-        (dbus(2, integer(u64::MAX)), true),
-        (dbus(4, texts(512)), true),
+    for (name, value, accepted) in [
+        ("MemoryMax", dbus(11, integer(0)), false),
+        ("RootDirectory", dbus(1, text(&longest)), true),
         (
+            "RootDirectory",
+            dbus(1, text(&format!("{longest}y"))),
+            false,
+        ),
+        ("UMask", dbus(3, integer(u64::from(u32::MAX))), true),
+        ("UMask", dbus(3, integer(u64::from(u32::MAX) + 1)), false),
+        ("MemoryMax", dbus(2, integer(u64::MAX)), true),
+        ("SystemCallArchitectures", dbus(4, texts(512)), true),
+        (
+            "SystemCallFilter",
             dbus(5, Value::Array(vec![Value::Bool(false), texts(512)])),
             true,
         ),
-        (dbus(6, repeated(&bind, 64)), true),
-        (dbus(6, repeated(&bind, 65)), false),
-        (dbus(7, repeated(&pair, 64)), true),
-        (dbus(7, repeated(&pair, 65)), false),
-        (dbus(8, repeated(&command(256), 8)), true),
-        (dbus(8, repeated(&command(0), 9)), false),
-        (dbus(8, Value::Array(vec![command(257)])), false),
-        (dbus(9, texts(8)), true),
-        (dbus(9, texts(9)), false),
-        (dbus(9, Value::Array(vec![text(&"n".repeat(255))])), true),
-        (dbus(9, Value::Array(vec![text(&"n".repeat(256))])), false),
-        (dbus(9, Value::Array(vec![text("")])), false),
+        ("BindReadOnlyPaths", dbus(6, repeated(&bind, 64)), true),
+        ("BindReadOnlyPaths", dbus(6, repeated(&bind, 65)), false),
+        ("TemporaryFileSystem", dbus(7, repeated(&pair, 64)), true),
+        ("TemporaryFileSystem", dbus(7, repeated(&pair, 65)), false),
+        ("ExecStart", dbus(8, repeated(&command(256), 8)), true),
+        ("ExecStart", dbus(8, repeated(&command(0), 9)), false),
+        (
+            "ExecStart",
+            dbus(8, Value::Array(vec![command(257)])),
+            false,
+        ),
+        ("ExtraFileDescriptors", dbus(9, texts(8)), true),
+        ("ExtraFileDescriptors", dbus(9, texts(9)), false),
+        (
+            "ExtraFileDescriptors",
+            dbus(9, Value::Array(vec![text(&"n".repeat(255))])),
+            true,
+        ),
+        (
+            "ExtraFileDescriptors",
+            dbus(9, Value::Array(vec![text(&"n".repeat(256))])),
+            false,
+        ),
+        (
+            "ExtraFileDescriptors",
+            dbus(9, Value::Array(vec![text("")])),
+            false,
+        ),
     ] {
         let expected = if accepted {
             Ok(())
         } else {
             Err(ProtocolError::FieldOutOfBounds)
         };
-        assert_eq!(decode(&one_property(value)?), expected);
+        assert_eq!(decode(&requested_only(vec![entry(name, value)])?), expected);
     }
     Ok(())
 }
