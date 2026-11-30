@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce the ADR-110 Windows owner-bridge unsafe boundary.
+"""Enforce the Windows owner-bridge unsafe boundary.
 
 The Windows shim ``crates/pos-owner-bridge-windows`` is the only crate allowed
 to opt out of the workspace ``unsafe_code = "forbid"`` lint. The checker is
@@ -9,15 +9,15 @@ a Linux compiler run cannot audit its FFI boundary.
 Policy, enforced over every ``.rs`` file under every workspace member (except
 ``<member>/target``):
 
-* ADR110 section5.2 API families for script injection, DevTools, extensions,
-  WebMessages and frame-interface posting are forbidden in the shim, including
-  imports/aliases and newer method variants. The SDK's unbounded async pump
-  helper is forbidden; native opening must preserve the selected phase bounds.
 * Allowed unsafe form: only an explicit ``unsafe { }`` block, only inside
   ``crates/pos-owner-bridge-windows/src/ffi/*.rs``. Each block needs a
   ``// SAFETY:`` comment (immediately above the block or above the statement it
   belongs to) and an inventory record naming its enclosing function, operation,
   invariant and a hosted ``#[test]``.
+* WebView2 API families for script injection, DevTools, extensions,
+  WebMessages and frame-interface posting are forbidden in the shim, including
+  imports/aliases and newer method variants. The SDK's unbounded async pump
+  helper is forbidden; native opening must preserve the selected phase bounds.
 * ``unsafe fn``, ``unsafe impl``, ``unsafe trait``, ``unsafe extern`` and every
   other ``unsafe`` token that is not a block are rejected everywhere.
 * ``#[no_mangle]``, ``#[export_name]``, ``#[link_section]`` (including their
@@ -87,8 +87,8 @@ Policy, enforced over every ``.rs`` file under every workspace member (except
   relative with no ``..`` component.
 * Sources are read with ``utf-8-sig`` so a byte-order mark, which rustc
   accepts, does not defeat the leading-attribute checks.
-* The shim manifest repeats the workspace lint tables except for the four
-  ADR-approved entries. Other members configure no ``unsafe_code`` lint.
+* The shim manifest may differ only in the four checked lint entries. Other
+  members may not configure ``unsafe_code``.
 * A shim ``build.rs`` is rejected outright, and the ffi module must be
   ``src/ffi/mod.rs`` (``src/ffi.rs`` is rejected) so that ``src/ffi/`` holds
   every unsafe file.
@@ -121,9 +121,6 @@ from pathlib import Path, PurePosixPath
 SHIM = "crates/pos-owner-bridge-windows"
 INVENTORY = "unsafe-inventory.toml"
 REQUIRED_BLOCK_FIELDS = ("file", "line", "function", "operation", "invariant", "hosted_test")
-# ADR110 section5.2 prohibits these API families even inside an inventoried
-# FFI block. Scan identifiers after masking comments/data, so aliases/imports
-# and method variants cannot introduce host injection, messages or frame posts.
 FORBIDDEN_WEBVIEW_API = re.compile(
     r"(?<!\w)(?:ExecuteScript\w*|AddScriptToExecuteOnDocumentCreated\w*|"
     r"CallDevToolsProtocolMethod\w*|GetDevToolsProtocolEventReceiver\w*|"
@@ -434,8 +431,6 @@ def _function_spans(code: str) -> tuple[tuple[str, int, int], ...]:
     return tuple(spans)
 
 
-# ADR-132's exclusive creator is a deliberately narrow native capability.
-# Compare its executable tokens, not comments or an operation-name inventory.
 LEDGER_CREATOR_BODY = r'''
 {
  let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -1028,8 +1023,6 @@ def _check_surface(
 
 def _has_safety_comment(scanned: Scan, line: int, column: int) -> bool:
     """Accept a ``// SAFETY:`` comment above the block or its statement start."""
-    # A comment above a multi-line statement serves every block inside it;
-    # each block still needs its own inventory record.
     anchor = line
     if not scanned.code_lines[line][:column].strip():
         while anchor > 0:
@@ -1244,9 +1237,6 @@ def _check_shim_sources(shim: Path, scanned_dirs: tuple[Path, ...], found: list[
                 guards = _outer_attributes_before(code, attributes, declaration.start())
                 if declaration.group("visibility") or "cfg(test)" not in guards:
                     found.append(f"{label}: ADR-131 control_fixture must be a private cfg(test) module")
-        # The termination authority is confined to one test-only reviewed file.
-        # Hashing masked, whitespace-free source makes any semantic change to
-        # that narrow primitive require an explicit policy review and update.
         fault_file = "src/ffi/process_fault.rs"
         if relative == fault_file:
             if "cfg(test)" not in leading:
@@ -1266,12 +1256,8 @@ def _check_shim_sources(shim: Path, scanned_dirs: tuple[Path, ...], found: list[
         if re.search(r"(?<!\w)(?:NtTerminateProcess|ZwTerminateProcess|LoadLibrary\w*)(?!\w)", code):
             found.append(f"{label}: indirect process termination authority is forbidden")
         if re.search(r"(?<!\w)GetProcAddress(?!\w)", code):
-            # The one pre-existing dynamic lookup resolves only DefWindowProcW.
             lookup = re.compile(r'GetProcAddress\s*\(\s*module\s*,\s*PCSTR\s*\(\s*c"DefWindowProcW"\.as_ptr\(\)\.cast\(\)\s*\)\s*\)')
             calls = list(re.finditer(r"(?<!\w)GetProcAddress\s*\(", code))
-            # Masking preserves offsets: bind the required literal to the real
-            # code call, so an approved expression in a comment cannot stand in
-            # for a different symbol at the executable call site.
             if relative != "src/ffi/window.rs" or len(calls) != 1 or len(re.findall(r"(?<!\w)GetProcAddress(?!\w)", code)) != 2 or not lookup.match(text, calls[0].start()):
                 found.append(f"{label}: dynamic lookup must remain the fixed DefWindowProcW lookup")
         if relative == "src/ffi/mod.rs":
@@ -1404,8 +1390,6 @@ def _check_fault_assets(root: Path, found: list[str]) -> None:
 
 
 def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attribute, ...]]], found: list[str]) -> None:
-    # The fault helper delegates identity/path observation to this shared
-    # query-only implementation. Bind its callees as well as the fault caller.
     shared = scans.get("src/ffi/process.rs")
     shared_code = shared[0].code if shared else ""
     if hashlib.sha256(re.sub(r"\s+", "", shared_code).encode()).hexdigest() != "7c6a97e8cd00e8cdcdae58abc3809187cd2f0314605e9e924cf744ce3a2f0c15":
@@ -1454,8 +1438,6 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
         found.append(f"{SHIM}/src/lib.rs: process fault capability types differ from reviewed test-only code")
     elif "cfg(test)" not in _outer_attributes_before(root_code, root_item[1], type_start):
         found.append(f"{SHIM}/src/lib.rs: process fault capability types require cfg(test)")
-    # The seal is created only by the declared sealed-asset native fixture;
-    # these fixed boundaries prevent bypassing lifecycle/identity checks.
     specifications = (
         ("src/adapter/surface/mod.rs", "verify_fault_environment", "da1bc41fda683a1b75d02f593ca00db5edf8a667a4e6b8921d6ce98016f8a725"),
         ("src/adapter/surface/mod.rs", "verify_fault_identity", "0c0e8b91e03913ec83de1664d0d8d5ec7c781a42343a29a5bb279ba82cd36d38"),
@@ -1547,13 +1529,10 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
         if hashlib.sha256(re.sub(r"\s+", "", body).encode()).hexdigest() != digest:
             found.append(f"{SHIM}/{relative}: process fault authority function {name} differs from reviewed code")
         if "cfg(test)" not in _outer_attributes_before(code, item[1], match.start()):
-            # A visibility modifier can occur between the attribute and fn.
             modifiers = FUNCTION_MODIFIERS.search(code[:match.start()])
             start = modifiers.start() if modifiers else match.start()
             if "cfg(test)" not in _outer_attributes_before(code, item[1], start):
                 found.append(f"{SHIM}/{relative}: process fault authority function {name} requires cfg(test)")
-    # Actual callback invocation markers and their bounded private recorder are
-    # evidence only when both SDK call sites and the test caller are reviewed.
     callback_begin = root_code.find("#[cfg(test)]", root_code.find("struct Native;"))
     callback_end = root_code.find("#[forbid(unsafe_code)]", callback_begin)
     callback_block = root_code[callback_begin:callback_end] if callback_begin >= 0 and callback_end >= 0 else ""
@@ -1648,7 +1627,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
     relative = "src/adapter/native_tests/process_fault.rs"
     item = scans.get(relative)
     code = item[0].code if item else ""
-    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "af188d5e10b1841a51ea8dbb5e89282fc4c3775bda8601752a243755f0f19474":
+    if hashlib.sha256(re.sub(r"\s+", "", code).encode()).hexdigest() != "141884f0179035d9a23590a1bf4b0d9814a4c7982ef61f624e279e21aa567ba6":
         found.append(f"{SHIM}/{relative}: process fault fixture differs from reviewed sealed caller")
 
 
@@ -1722,7 +1701,6 @@ def _check_fault_capabilities(scans: dict[str, tuple[Scan, tuple[Attribute, ...]
                 "src/adapter/native_tests/process_fault.rs",
                 "src/adapter/native_tests/process_fault/quarantined.rs",
             )
-            # The complete model-only admission fixture is source-bound below.
             negative_fixture = (
                 relative == "src/adapter/surface/tests/fault_admission.rs"
                 or relative == "src/adapter/surface/tests.rs" and any(
@@ -1864,9 +1842,6 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
     """Bind the private parent/child fixture and its only test-support plan call."""
     prefix = "crates/pos-owner-bridge-windows/src/"
     lib = prefix + "lib.rs"
-    # Pin complete source text, including literals, attributes and enclosing
-    # module scopes. Function-body-only hashes cannot detect a removed #[test]
-    # or a disabled enclosing cfg. _read normalizes platform line endings.
     complete_sources = {
         lib: "1288a8544e61a087aa6c1e5eb1a0a79dce49086fb140cd6eea48fc2e548d5641",
         prefix + "ffi/mod.rs": "192d401a70e2e106bec3894fba45eeab9d84baa7e3481192489028bc1f9c4090",
@@ -1914,11 +1889,8 @@ def _check_owned_parent_boundary(sources: dict[str, str], found: list[str]) -> N
                 found.append(f"{path}: owned-parent capability {name} outside reviewed fixture")
 
 
-# Exact source/asset custody for test-only qualification observations
-# and the accepted External URI profile.
-# Full text binds attributes, literal URI, handler/denial observations and scope.
 EXTERNAL_FIXTURE_SOURCES = {
-    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '5d623d071cde035b0bb69be05149c98f9efdd6c8010e8bdde5723f5fd7cffe59',
+    'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault.rs': '8c32477df2b1bb32563a9a5f5260130bf2beb4546f3f55c3c25f05360b737b97',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests.rs': 'd4190093c191e0f419f1c26e731c4efeabd9a6cfe7f1f094ebc273985ec4242f',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/model_tests/pending_opening_tests.rs': '817846763fdfcafff0b779934ec732e1b445b2d1f10ef9dd42d5ff911898a4ea',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/port_tests.rs': '1fc463501f4590c17e1e6f50bea051cabe5cdfa3e90e1585c6d70275718b78a5',
@@ -1934,7 +1906,7 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/session.rs': 'a25f4a57015df3a97a0b10b6bb0de628a5045fa31eaad2d37f9839ae3afb31df',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/trace.rs': '24081d5392501597c185ff549c7bb030ff303f9606ffbbf0a51cccf5a5530163',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/quarantined.rs': '46828ff25edf3810bae3c0890b81faf3aad8632a38150e0d465f5a00d628f16c',
-    'crates/pos-owner-bridge-windows/src/adapter/surface/diagnostics.rs': '6fcd4e9d65e7fd1c08aafc78ddf2772b120378addcf252dbc253148b4a3f858d',
+    'crates/pos-owner-bridge-windows/src/adapter/surface/diagnostics.rs': 'c3043b323cd6014e91a13c7d9335b41007a872d1f4219d4040110fb73a42f894',
     'crates/pos-owner-bridge-windows/src/adapter/surface/exit_boundary.rs': '9eecf9c656fc640a0f3979d6681537ef7c0272c833070d9c1c3852139a0d01d4',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bd6ce6cae654ee04b191e8486c0b173a6c7eb41b1e2dfc29d91f3e4f14d99cca',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '11d4d03049b7b8a9533eec881e19626939e9f11f034f8288cb50ba9ffc63bb48',

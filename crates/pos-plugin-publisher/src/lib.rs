@@ -2,10 +2,10 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
-//! Registry-authorized Plugin release publication (ADR-061 revision 2).
+//! Registry-authorized Plugin release publication.
 //!
 //! The publisher turns one typed release draft with an explicit validity
-//! interval into a signed, self-verified OCI release in a Linux-local ADR-102
+//! interval into a signed, self-verified OCI release in a Linux-local
 //! store. It reads no ambient clock. Local OCI publication is Linux-only, so
 //! the whole crate is empty on other targets.
 //!
@@ -14,12 +14,12 @@
 //! evaluated" as three separate facts. Neither publication nor historical
 //! verification ever admits or installs a release.
 //!
-//! The signed installer (#573) reads one verified release, authorizes it with
+//! The installer reads one verified release, authorizes it with
 //! trust evidence, verifies its PMF1 signature and checks its artifact content,
 //! then asks the Plugin trust policy registry to admit it. The caller supplies
 //! the activation Event.
 //!
-//! The production rollback entry (ADR-103 revision 7) re-activates an already
+//! The production rollback entry re-activates an already
 //! admitted release in the installer's own order: it reads, projects,
 //! authorizes, signature-verifies and content-checks the target through the installer's
 //! private prefix before it asks the registry to roll back to it.

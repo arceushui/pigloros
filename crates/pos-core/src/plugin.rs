@@ -4,7 +4,7 @@ use std::any::type_name;
 use crate::event::{CanonicalBytes, EventDraft, Kind};
 use crate::ids::{EntityId, PluginId};
 
-/// Maximum payload size allowed for a proposed action (4,096 bytes per ADR-057).
+/// Maximum payload size allowed for a proposed action (4,096 bytes).
 pub const MAX_PROPOSED_ACTION_PAYLOAD_BYTES: usize = 4096;
 
 /// What a plugin can do — the capabilities it registers with the runtime.
@@ -70,8 +70,7 @@ impl<T> PluginInstanceIdentity for T {
 /// type name plus the instance address, which has known limits: zero-sized
 /// Plugin values may share one address, and an address may be reused by a new
 /// instance of the same type after the original is dropped. It is therefore
-/// not an authenticated owner proof; authenticated owner proof is deferred to
-/// Redmine #396 (authenticated owner link) and #412 (callback impersonation).
+/// not an authenticated owner proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PluginOwnerTokenV1 {
     type_name: &'static str,
@@ -144,7 +143,7 @@ mod owner_token_tests {
     }
 }
 
-/// A proposed action submitted through the capability-checked envelope (ADR-057).
+/// A proposed action submitted through the capability-checked envelope.
 ///
 /// Proposed actions are validated and approved by the owning plugin's [`ActionApprover`]
 /// before an event reaches the Timeline.
@@ -199,7 +198,7 @@ impl ProposedAction {
     }
 }
 
-/// Reason for rejection of a proposed action (ADR-057).
+/// Reason for rejection of a proposed action.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionRejected {
     /// No plugin owns or approves the requested event type.
@@ -233,7 +232,7 @@ impl std::fmt::Display for ActionRejected {
 
 impl std::error::Error for ActionRejected {}
 
-/// Trait implemented by plugins that validate and approve proposed actions (ADR-057).
+/// Trait implemented by plugins that validate and approve proposed actions.
 pub trait ActionApprover: Send + Sync {
     /// Validate and approve a proposed action, returning an [`EventDraft`] on success.
     ///
