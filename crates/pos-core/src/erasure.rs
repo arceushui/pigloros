@@ -742,7 +742,9 @@ impl ErasureContainmentGateV1 {
     /// from the stores bound to this gate.
     ///
     /// The execution host calls it on the gate it owns; a store accepts the
-    /// permit only through [`Self::accepts_host_timeline_read`].
+    /// permit only through [`Self::accepts_host_timeline_read`]. The invariant
+    /// is that only the erasure execution host holds a concrete bound gate:
+    /// never hand out a concrete gate `Arc`, or its holder can mint the permit.
     #[must_use]
     pub fn host_timeline_read_permit(&self) -> crate::HostTimelineReadPermitV1 {
         crate::HostTimelineReadPermitV1::for_gate(Arc::clone(&self.topology_binding_id))

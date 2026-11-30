@@ -22580,6 +22580,38 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_subject_scope_withholds_a_fork_made_before_its_parent_gained_evidence() {
+        let mut store = new_store();
+        let owner = EntityId::new();
+        let parent = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("parent", owner))
+            .test_ok()
+            .id();
+        let child = store.fork(parent, Seq::ZERO, "child").test_ok().id();
+        store
+            .conn
+            .execute(
+                "INSERT INTO geographic_presence (timeline_id, has_evidence) VALUES (?1, 1)",
+                params![parent.to_string()],
+            )
+            .test_ok();
+        let gate = store
+            .erasure_gate
+            .clone()
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
+        let permit = gate.host_timeline_read_permit();
+        let rows = store
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .test_ok();
+        let withheld = rows
+            .iter()
+            .map(|row| (row.id, row.withheld))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(withheld.get(&parent), Some(&true));
+        assert_eq!(withheld.get(&child), Some(&true));
+    }
+
+    #[test]
     fn subject_scope_listing_fails_when_rows_next_injected() {
         let mut store = new_store();
         store.create_timeline("main").test_ok();
