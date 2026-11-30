@@ -41,8 +41,14 @@ use super::PreparedReserveV1;
 ///
 /// The publication is checked against the staged token for what it can
 /// recompute: the Observation CPN1, the number of new records (the token's
-/// `rows`), their earliest horizon (`not_after_micros`) and the inventory
-/// generation of every COA1. The token's `additions`, `graph`, `scope` and
+/// `rows`), their horizon (`not_after_micros`) and the inventory generation
+/// of every COA1. The horizon is that of the new records alone: a CES1 an
+/// earlier materialization holds is reused only if its own horizon reaches
+/// the pass's (R9.2), which the pipeline checks when it chooses to reuse it,
+/// and the domain holds no horizon for it. Every record of a valid
+/// publication has the same horizon, since the extractor binds each header
+/// to the fields of its record, so the token's earliest horizon is that one
+/// horizon and each record must equal it. The token's `additions`, `graph`, `scope` and
 /// `scope_reference` are the pass pipeline's counted facts (D3): they come
 /// from the planner's quote and closure index, which the publication does
 /// not carry, so D3 must derive them and the domain cannot recompute them.
@@ -227,7 +233,7 @@ impl MemoryCommunityDomainV1 {
 }
 
 /// The publication's new records are the ones the token counted: as many as
-/// its `rows`, ending at its earliest `not_after_micros`.
+/// its `rows`, each ending at its `not_after_micros`.
 ///
 /// # Errors
 /// Returns `InvalidBinding` otherwise.
@@ -236,11 +242,10 @@ fn check_counted(
     observation: &CommunityObservationPublicationV1,
 ) -> Result<(), Error> {
     let records = observation.staged.records();
-    let earliest = records
+    let ending = records
         .iter()
-        .map(|record| record.protected().evidence_not_after_micros())
-        .min();
-    if records.len() as u64 == minted.rows && earliest == Some(minted.not_after_micros) {
+        .all(|record| record.protected().evidence_not_after_micros() == minted.not_after_micros);
+    if records.len() as u64 == minted.rows && ending {
         Ok(())
     } else {
         Err(Error::InvalidBinding)
