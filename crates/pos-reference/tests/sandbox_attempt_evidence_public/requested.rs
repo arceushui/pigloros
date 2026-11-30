@@ -597,6 +597,7 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         ("ExecStartPre", 8, empty()),
         ("ExecStopPost", 8, empty()),
         ("TimeoutStopUSec", 2, integer(1)),
+        ("WorkingDirectory", 1, text("/work")),
     ] {
         assert_eq!(
             decode(&requested_only(vec![entry(name, dbus(code, payload))])?),
@@ -609,6 +610,18 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         decode(&requested_only(vec![entry("Type", dbus(1, text("exec")))])?),
         Ok(())
     );
+    for status in [0, 2] {
+        let requested = sorted(vec![entry("WorkingDirectory", dbus(1, text("/work")))])?;
+        let readback = sorted(vec![
+            entry("WorkingDirectory", dbus(1, text("/work"))),
+            entry("RootImagePolicy", dbus(1, text("root=verity"))),
+        ])?;
+        assert_eq!(
+            decode(&record(status, Some(requested), Some(readback))?),
+            Err(ProtocolError::InconsistentFields),
+            "status {status} rejects an unlisted requested property"
+        );
+    }
     for status in [0, 2] {
         let (mut requested, mut readback) = every_code()?;
         for list in [&mut requested, &mut readback] {

@@ -389,10 +389,50 @@ fn requested_codes_match(requested: &[DbusProperty]) -> bool {
     })
 }
 
-/// R10 allows `ExecStart` as the only submitted `Exec*` property; R9 does not
-/// define a submitted value for `TimeoutStopUSec`.
+/// R9 allows the static hardening bundle and its named dynamic rows; R10 adds
+/// only its named stdio rows. Unknown systemd properties are not RQE1 rows.
 fn requested_property_name_allowed(name: &str) -> bool {
-    (name == "ExecStart" || !name.starts_with("Exec")) && name != "TimeoutStopUSec"
+    requested_code(name).is_some() || static_hardening_property_name_allowed(name)
+}
+
+/// Whether `name` is one of the static `SystemdHardeningProperty` rows in
+/// R9 §4.3.
+fn static_hardening_property_name_allowed(name: &str) -> bool {
+    matches!(
+        name,
+        "Type"
+            | "DynamicUser"
+            | "NoNewPrivileges"
+            | "PrivateDevices"
+            | "PrivateIPC"
+            | "PrivateMounts"
+            | "PrivateNetwork"
+            | "PrivatePIDs"
+            | "PrivateUsersEx"
+            | "CapabilityBoundingSet"
+            | "AmbientCapabilities"
+            | "ProtectSystem"
+            | "ProtectHome"
+            | "ProtectControlGroupsEx"
+            | "ProtectKernelTunables"
+            | "ProtectKernelModules"
+            | "ProtectKernelLogs"
+            | "ProtectClock"
+            | "ProtectHostname"
+            | "ProtectProc"
+            | "ProcSubset"
+            | "RestrictNamespaces"
+            | "RestrictSUIDSGID"
+            | "RestrictRealtime"
+            | "LockPersonality"
+            | "SystemCallArchitectures"
+            | "UMask"
+            | "KillMode"
+            | "SendSIGKILL"
+            | "StandardInput"
+            | "StandardOutput"
+            | "StandardError"
+    )
 }
 
 /// Every readback entry has its R9 §4.3 or R10 §4.3 value code:
