@@ -17,7 +17,7 @@ use crate::{
     MAX_EVENTS_RESPONSE_BYTES, MAX_HTTP_BODY_BYTES,
 };
 use axum::{
-    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, RawQuery, Request, State},
+    extract::{DefaultBodyLimit, FromRequestParts, RawQuery, Request, State},
     http::{
         header::{self, CONTENT_SECURITY_POLICY},
         request::Parts,
@@ -31,10 +31,9 @@ use axum::{
 use piglor_ledger::{render_html, LedgerView};
 use pos_core::{
     clock::{Seq, WallTime},
-    ActionRejected, CoreError, EntityId, ErasureReferenceV1, TimelineId,
+    ActionRejected, CoreError, ErasureReferenceV1,
 };
 use pos_plugin_ledger::NewPrediction;
-use pos_plugin_society::SocietySignal;
 use pos_runtime::ErasureHostStatusV1;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -622,25 +621,6 @@ impl<S: Send + Sync> FromRequestParts<S> for IdempotencyKey {
     }
 }
 
-struct SignalRequestBody {
-    entity_id: EntityId,
-    signal: SocietySignal,
-}
-
-impl<S: Send + Sync> FromRequest<S> for SignalRequestBody {
-    type Rejection = ProblemV1;
-
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let ContractJson(body) =
-            ContractJson::<SignalRequest>::from_request(request, state).await?;
-        let entity_id = crate::parse_entity_id(&body.entity_id).map_err(ProblemV1::from)?;
-        Ok(Self {
-            entity_id,
-            signal: body.into_signal(),
-        })
-    }
-}
-
 async fn post_action(
     State(state): State<AppState>,
     ContractPath(id): ContractPath<String>,
@@ -674,21 +654,19 @@ async fn post_action(
 
 async fn post_signal(
     State(state): State<AppState>,
-    ContractPath(timeline_id): ContractPath<TimelineId>,
+    ContractPath(id): ContractPath<String>,
     authority: OperationAuthority<AppendSignalOperation>,
-    SignalRequestBody { entity_id, signal }: SignalRequestBody,
+    ContractJson(body): ContractJson<SignalRequest>,
 ) -> Result<impl IntoResponse, GatewayError> {
-    let event =
-        authority
-            .acting_as(Some(entity_id))
-            .run(
-                &state.gateway,
-                Some(timeline_id),
-                move |gateway| async move {
-                    gateway.append_signal(timeline_id, entity_id, &signal).await
-                },
-            )
-            .await?;
+    let entity_id = body.entity_id.clone();
+    let signal = body.into_signal();
+    let target = crate::parse_timeline_id(&id).ok();
+    let event = authority
+        .acting_as(crate::parse_entity_id(&entity_id).ok())
+        .run(&state.gateway, target, move |gateway| async move {
+            gateway.append_signal(&id, &entity_id, &signal).await
+        })
+        .await?;
     EventView::try_from(&event).map(|view| (StatusCode::CREATED, Json(view)))
 }
 
@@ -1402,6 +1380,47 @@ mod tests {
         }
         gateway.shutdown().await.test_ok();
         drop(gateway);
+    }
+
+    #[test]
+    fn the_protected_route_table_is_every_loopback_route() {
+        let source = include_str!("http.rs");
+        let loopback = source
+            .split("fn loopback_routes(state: &AppState) -> Router<AppState> {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_default()
+            .trim();
+        assert_eq!(
+            loopback,
+            "spectator_routes().merge(protected_loopback_routes(state))"
+        );
+        let body = source
+            .split("fn protected_loopback_routes(state: &AppState) -> Router<AppState> {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_default();
+        let compact = body
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>();
+        let mut served = compact
+            .split(".route(\"")
+            .skip(1)
+            .filter_map(|rest| {
+                let route = rest.split('"').next()?;
+                let method = if rest.contains(",get(") {
+                    "GET"
+                } else {
+                    "POST"
+                };
+                Some((method, route))
+            })
+            .collect::<Vec<_>>();
+        served.sort_unstable();
+        let mut table = PROTECTED_ROUTES.to_vec();
+        table.sort_unstable();
+        assert_eq!(served, table);
     }
 
     fn world_action_payload(actor: &str, body: &str, marker: u8) -> serde_json::Value {

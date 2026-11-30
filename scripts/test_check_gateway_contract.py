@@ -304,6 +304,12 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "one family tag"):
             checker.check_description(contract(document=document))
 
+    def test_a_served_operation_has_no_draft_owner(self) -> None:
+        document = copy.deepcopy(DOCUMENT)
+        document["paths"]["/health"]["get"]["x-pigloros-owner"] = "internal-ticket"
+        with self.assertRaisesRegex(checker.ContractError, "exposes internal ticket ownership"):
+            checker.check_description(contract(document=document))
+
     def test_a_draft_read_answers_an_enveloped_resource(self) -> None:
         document = copy.deepcopy(DOCUMENT)
         answer = document["paths"][PREVIEW_EVIDENCE]["get"]["responses"]["200"]["content"]

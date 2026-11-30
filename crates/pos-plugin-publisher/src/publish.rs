@@ -161,8 +161,9 @@ fn validate_pre_sign_closure(
 
 /// Publish one release whose signature was already made.
 ///
-/// The signature must verify under `public_key` over the draft's release digest for
-/// the draft's owner, role 3, `signature.epoch()` and release digest. The
+/// The signature must verify under `public_key` over the role-bound signing
+/// preimage covering the draft's owner, role 3, `signature.epoch()` and
+/// release digest. The
 /// registry is not consulted: a valid signature made before the signing key
 /// was destroyed may be published afterwards, using the public key the
 /// registry retains after destruction. Trust policy, not publication, decides

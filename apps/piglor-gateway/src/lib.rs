@@ -3802,17 +3802,19 @@ impl Gateway {
     /// Append one `society.signal` event.
     ///
     /// # Errors
-    /// Returns a Gateway error if the client Timeline is unavailable, the
-    /// payload or response exceeds its bound, the event limit is reached, or
-    /// the store operation fails.
+    /// Returns a Gateway error if the Timeline or entity ID is invalid, the
+    /// client Timeline is unavailable, the payload or response exceeds its
+    /// bound, the event limit is reached, or the store operation fails.
     pub async fn append_signal(
         &self,
-        timeline_id: TimelineId,
-        entity_id: EntityId,
+        timeline_id: &str,
+        entity_id: &str,
         signal: &SocietySignal,
     ) -> Result<Event, GatewayError> {
-        let timeline = self.client_timeline(timeline_id)?;
-        let draft = draft_signal(entity_id, signal);
+        let timeline =
+            parse_timeline_id(timeline_id).and_then(|timeline| self.client_timeline(timeline))?;
+        let entity = parse_entity_id(entity_id)?;
+        let draft = draft_signal(entity, signal);
         debug_assert_eq!(draft.event_type.as_str(), EVENT_TYPE_SIGNAL);
         self.append_draft(timeline, draft).await
     }
@@ -7910,7 +7912,7 @@ mod tests {
             object: None,
         };
         let event = gw
-            .append_signal(tl.id(), EntityId::new(), &signal)
+            .append_signal(&tl.id().to_string(), &EntityId::new().to_string(), &signal)
             .await
             .test_ok();
         let notice = rx.try_recv().test_ok();
@@ -7942,6 +7944,34 @@ mod tests {
                 "not-a-ulid",
                 EVENT_TYPE_ACTION,
                 &serde_json::json!({}),
+            )
+            .await
+            .test_err();
+        assert!(matches!(err, GatewayError::InvalidId(_)));
+        let err = gw
+            .append_signal(
+                &tl.id().to_string(),
+                "not-a-ulid",
+                &SocietySignal {
+                    dimension: SocietyDimension::Trust,
+                    value: 0.1,
+                    subject: None,
+                    object: None,
+                },
+            )
+            .await
+            .test_err();
+        assert!(matches!(err, GatewayError::InvalidId(_)));
+        let err = gw
+            .append_signal(
+                "not-a-ulid",
+                &EntityId::new().to_string(),
+                &SocietySignal {
+                    dimension: SocietyDimension::Trust,
+                    value: 0.1,
+                    subject: None,
+                    object: None,
+                },
             )
             .await
             .test_err();

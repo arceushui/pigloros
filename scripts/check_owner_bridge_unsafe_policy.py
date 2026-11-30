@@ -14,6 +14,10 @@ Policy, enforced over every ``.rs`` file under every workspace member (except
   ``// SAFETY:`` comment (immediately above the block or above the statement it
   belongs to) and an inventory record naming its enclosing function, operation,
   invariant and a hosted ``#[test]``.
+* WebView2 API families for script injection, DevTools, extensions,
+  WebMessages and frame-interface posting are forbidden in the shim, including
+  imports/aliases and newer method variants. The SDK's unbounded async pump
+  helper is forbidden; native opening must preserve the selected phase bounds.
 * ``unsafe fn``, ``unsafe impl``, ``unsafe trait``, ``unsafe extern`` and every
   other ``unsafe`` token that is not a block are rejected everywhere.
 * ``#[no_mangle]``, ``#[export_name]``, ``#[link_section]`` (including their
