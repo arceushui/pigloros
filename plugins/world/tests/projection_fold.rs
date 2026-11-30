@@ -27,7 +27,6 @@ fn world_event(entity: EntityId, event_type: &str, payload: CanonicalBytes, seq:
     }
 }
 
-/// A WOB1 observation of `body` at `tick`, as the body's own Event.
 fn body_observation(body: EntityId, tick: u64, seq: u64) -> Event {
     let payload = WorldObservationV1 {
         body_entity_id: body,
