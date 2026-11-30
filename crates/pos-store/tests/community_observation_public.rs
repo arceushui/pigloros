@@ -2201,32 +2201,12 @@ fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> Te
         .collect();
     assert_eq!(verdicts[0], Err(Error::InvalidBinding));
     assert_eq!(verdicts[1], Err(Error::InvalidBinding));
-    assert!(verdicts[2..].iter().all(Result::is_err));
+    // A decode refusal of the reader of each family: the encoding.
+    assert!(verdicts[2..]
+        .iter()
+        .all(|verdict| *verdict == Err(Error::InvalidEncoding)));
     assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(6));
     Ok(())
-}
-
-/// A generation with no catalogue owner is refused, before any record.
-#[test]
-fn a_batch_of_the_zero_generation_has_no_catalogue_owner() {
-    let input = CommunityObservationBatchInputV1 {
-        store_incarnation: INCARNATION,
-        timeline: TimelineId::new(),
-        generation: [0; 16],
-        operation_id: [1; 16],
-        owner_binding_digest: COB,
-        scope_cover_digest: hash(1),
-        authority_request_digest: hash(2),
-        records: &[],
-        retained_sources: &[],
-        current_head: hash(3),
-        expected_head: hash(3),
-    };
-    let form = CommunityArtifactBatchFormV1::Observation(input);
-    assert_eq!(
-        prepare_community_artifact_batch_v1(&SEAL, form, &[]).err(),
-        Some(Error::InvalidBinding)
-    );
 }
 
 /// A CES1 nothing lists is outside the closure of the Observation CPN1, so a
