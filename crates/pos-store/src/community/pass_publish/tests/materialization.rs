@@ -28,9 +28,11 @@ use super::super::super::pass_writer::{
     CommunityMintedObservationV1, CommunityObservationCutV1, CommunityReserveInputV1,
     CommunityStagedReserveV1,
 };
+use super::super::super::sealer::SealedMetadataV1;
+use super::super::super::vault::VaultKeyV1;
 use super::{
     hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, FAILURE, HORIZON,
-    OPERATION, SEAL, SECOND,
+    METADATA, OPERATION, SEAL, SECOND,
 };
 use crate::community::{
     prepare_community_observation_v1, CommunityArtifactProtectorV1,
@@ -544,6 +546,7 @@ fn a_minting_reserve_publishes_its_materialization_with_its_keys() -> TestResult
         .key_intent()
         .as_input()
         .protection_operation_id;
+    let expected = sealed_bytes(&observation);
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
     let before = snapshot(domain);
@@ -561,10 +564,49 @@ fn a_minting_reserve_publishes_its_materialization_with_its_keys() -> TestResult
     assert_eq!(domain.reserve_admissions(target(), OPERATION).len(), 3);
     assert!(domain.reserve_admissions(target(), SECOND).is_empty());
     let vault = domain.keys.get(&committed.metadata_key).ok_or("key")?;
-    for sealed in &committed.records {
-        vault.open(sealed)?;
-    }
+    check_sealed(vault, &committed.records, &expected)?;
     assert_eq!(registered(domain)?, 3);
+    Ok(())
+}
+
+/// The plaintexts the materialization seals, in order: the CSB1, the CPV1,
+/// the CAU1 and each CMI1.
+fn sealed_bytes(observation: &CommunityObservationPublicationV1) -> Vec<Vec<u8>> {
+    let mut bytes = vec![
+        observation.evidence.scope_binding.to_vec(),
+        observation.evidence.provenance.to_vec(),
+        observation.authority.evidence.to_vec(),
+    ];
+    bytes.extend(
+        observation
+            .staged
+            .records()
+            .iter()
+            .map(|record| record.materialization().to_vec()),
+    );
+    bytes
+}
+
+/// The Reserve's eleven sealed records open under the metadata key in the
+/// order the pass seals them: the CRI1, the CPR1, the two keys' CCI1s, the
+/// materialization's `expected` records, and its cohort key's CCI1.
+fn check_sealed(
+    vault: &VaultKeyV1,
+    records: &[SealedMetadataV1],
+    expected: &[Vec<u8>],
+) -> TestResult {
+    let magics: [&[u8; 4]; 11] = [
+        b"CRI1", b"CPR1", b"CCI1", b"CCI1", b"CSB1", b"CPV1", b"CAU1", b"CMI1", b"CMI1", b"CMI1",
+        b"CCI1",
+    ];
+    assert_eq!(records.len(), magics.len());
+    for (index, (sealed, magic)) in records.iter().zip(magics).enumerate() {
+        let plaintext = vault.open(sealed)?;
+        assert_eq!(plaintext[2..6], magic[..], "slot {index}");
+        if (4..10).contains(&index) {
+            assert_eq!(plaintext.as_slice(), expected[index - 4].as_slice());
+        }
+    }
     Ok(())
 }
 
@@ -589,10 +631,31 @@ type Tamper = fn(
 );
 
 /// What refuses a minting Reserve: a publication missing or unexpected, one
-/// naming another Observation CPN1, a head that moved since the CRI1 and a
-/// Timeline without pass state.
-fn refusals() -> [(Tamper, Error); 5] {
+/// naming another Observation CPN1, more records than the token counted, a
+/// horizon other than the token's, a COA1 of another inventory generation, a
+/// head that moved since the CRI1 and a Timeline without pass state.
+fn refusals() -> [(Tamper, Error); 8] {
     [
+        (
+            |_, staged, _| {
+                if let Some(minted) = staged.minted.as_mut() {
+                    minted.rows += 1;
+                }
+            },
+            Error::InvalidBinding,
+        ),
+        (
+            |_, staged, _| {
+                if let Some(minted) = staged.minted.as_mut() {
+                    minted.not_after_micros += 1;
+                }
+            },
+            Error::InvalidBinding,
+        ),
+        (
+            |domain, _, _| domain.inventory_generation += 1,
+            Error::EvidenceUnavailable,
+        ),
         (
             |_, _, observation| *observation = None,
             Error::InvalidBinding,
@@ -646,19 +709,65 @@ fn a_misbound_publication_refuses_and_changes_nothing() -> TestResult {
 }
 
 /// A cohort key whose protection ID is another key's refuses (`Conflict`),
-/// before anything is published.
+/// before anything is published: the failure cohort key's, the pass metadata
+/// key's, and one already in the vault.
 #[test]
 fn a_cohort_key_sharing_an_id_refuses() -> TestResult {
+    for index in 0..3 {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        let held = case.domain.world.domain.keys.keys().next().copied();
+        let id = [Some(FAILURE), Some(METADATA), held][index].ok_or("a vault key")?;
+        let (staged, observation) = minted(&mut case, &rows, Some(id))?;
+        let publication = publication(&case.profile, &case.policy);
+        let domain = &mut case.domain.world.domain;
+        let before = (snapshot(domain), registered(domain)?);
+        let refused = domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation));
+        assert_eq!(refused, Err(Error::Conflict), "case {index}");
+        assert_eq!((snapshot(domain), registered(domain)?), before);
+    }
+    Ok(())
+}
+
+/// A catalogue `Conflict` inside `publish_reserved_pass`: the same
+/// materialization was catalogued by another publication, the checks all
+/// pass, and the batch commit refuses. Keys, selection, pass records and
+/// sealed records are unchanged, which would not hold if the batch were
+/// committed after the infallible commit.
+#[test]
+fn a_catalogue_conflict_inside_the_publish_changes_nothing() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let (staged, observation) = minted(&mut case, &rows, Some(FAILURE))?;
+    let ordinal = case
+        .domain
+        .world
+        .domain
+        .burn_materialization_ordinal(&SEAL)?;
+    let sources = observed_sources(&case, &rows)?;
+    let plan = Plan {
+        ordinal,
+        identified: None,
+        retain_first: false,
+    };
+    let (first, second) = (
+        publication_of(&case, &sources, plan)?,
+        publication_of(&case, &sources, plan)?,
+    );
+    let input = minting_input(&case, &first)?;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
+    let other = domain
+        .prepare_observation(&SEAL, &staged, Some(second))?
+        .ok_or("prepared")?;
+    domain.store.commit_community_artifact_batch(&other.batch)?;
     let before = (snapshot(domain), registered(domain)?);
-    let refused = domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation));
+    let refused = domain.publish_reserved_pass(&SEAL, staged, publication, Some(first));
     assert_eq!(refused, Err(Error::Conflict));
     assert_eq!((snapshot(domain), registered(domain)?), before);
+    assert!(domain.reserve_admissions(target(), OPERATION).is_empty());
     Ok(())
 }
 
@@ -740,9 +849,13 @@ fn a_consumed_cohort_key_is_not_reused_and_a_fresh_key_publishes() -> TestResult
     let staged = case.domain.world.domain.stage_reserve(input)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
+    let before = snapshot(domain);
     domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation))?;
     assert!(domain.keys.contains_key(&fresh));
     assert!(!domain.keys.contains_key(&spent));
+    assert_eq!(domain.keys.len(), before.0 + 3);
+    assert_eq!(registered(domain)?, 3);
+    assert_eq!(domain.reserve_admissions(target(), OPERATION).len(), 3);
     Ok(())
 }
 

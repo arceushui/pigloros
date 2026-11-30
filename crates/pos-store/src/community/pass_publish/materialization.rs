@@ -31,13 +31,21 @@ use super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::observation::{
     CommunityObservationAuthorityV1, CommunityObservationEvidenceV1, CommunityStagedObservationV1,
 };
-use super::super::pass_writer::CommunityStagedReserveV1;
+use super::super::pass_writer::{CommunityMintedObservationV1, CommunityStagedReserveV1};
 use super::super::protection::CommunityArtifactProtectorV1;
 use super::super::vault::VaultKeyV1;
 use super::PreparedReserveV1;
 
 /// The trusted inputs of the materialization a Reserve mints. None of it
 /// comes from a guest.
+///
+/// The publication is checked against the staged token for what it can
+/// recompute: the Observation CPN1, the number of new records (the token's
+/// `rows`), their earliest horizon (`not_after_micros`) and the inventory
+/// generation of every COA1. The token's `additions`, `graph`, `scope` and
+/// `scope_reference` are the pass pipeline's counted facts (D3): they come
+/// from the planner's quote and closure index, which the publication does
+/// not carry, so D3 must derive them and the domain cannot recompute them.
 pub struct CommunityObservationPublicationV1 {
     /// The Observation CPN1 the Reserve's minted observation names.
     pub reference: CommunityNativeNodeReferenceV1,
@@ -101,7 +109,7 @@ impl MemoryCommunityDomainV1 {
         match (&staged.minted, observation) {
             (None, None) => Ok(None),
             (Some(minted), Some(observation)) if observation.reference == minted.reference => {
-                self.observed(seal, staged, observation).map(Some)
+                self.observed(seal, (staged, minted), observation).map(Some)
             }
             _ => Err(Error::InvalidBinding),
         }
@@ -113,9 +121,11 @@ impl MemoryCommunityDomainV1 {
     fn observed(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
-        staged: &CommunityStagedReserveV1,
+        (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
         observation: CommunityObservationPublicationV1,
     ) -> Result<PreparedObservationV1, Error> {
+        check_counted(minted, &observation)?;
+        self.check_generation(&observation)?;
         let batch = self.observation_batch(seal, staged, &observation)?;
         let CommunityObservationPublicationV1 {
             evidence,
@@ -139,6 +149,26 @@ impl MemoryCommunityDomainV1 {
             admissions,
             records: plaintexts,
         })
+    }
+
+    /// Every COA1 admits at the domain's inventory generation the Reserve
+    /// read, which is the CAU1's (erratum item 5).
+    ///
+    /// # Errors
+    /// Returns `EvidenceUnavailable` for a COA1 of another generation.
+    fn check_generation(
+        &self,
+        observation: &CommunityObservationPublicationV1,
+    ) -> Result<(), Error> {
+        let current = observation.staged.records().iter().all(|record| {
+            record.admission().as_input().admission_inventory_generation
+                == self.inventory_generation
+        });
+        if current {
+            Ok(())
+        } else {
+            Err(Error::EvidenceUnavailable)
+        }
     }
 
     /// The extractor's batch over the publication's records, under its
@@ -193,6 +223,27 @@ impl MemoryCommunityDomainV1 {
             self.store
                 .commit_community_artifact_batch(&observation.batch)
         })
+    }
+}
+
+/// The publication's new records are the ones the token counted: as many as
+/// its `rows`, ending at its earliest `not_after_micros`.
+///
+/// # Errors
+/// Returns `InvalidBinding` otherwise.
+fn check_counted(
+    minted: &CommunityMintedObservationV1,
+    observation: &CommunityObservationPublicationV1,
+) -> Result<(), Error> {
+    let records = observation.staged.records();
+    let earliest = records
+        .iter()
+        .map(|record| record.protected().evidence_not_after_micros())
+        .min();
+    if records.len() as u64 == minted.rows && earliest == Some(minted.not_after_micros) {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
     }
 }
 
