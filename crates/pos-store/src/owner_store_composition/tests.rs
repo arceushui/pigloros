@@ -513,12 +513,12 @@ fn an_l5_blocked_by_the_interlock_keeps_the_store_and_the_locks_and_retries() ->
     let refused = conclude_refused(guard, store)?;
     assert_eq!(refused.error, UNAVAILABLE);
     assert_eq!(refused.to_string(), "protected owner store unavailable");
-    let unstarted = refused.unstarted.ok_or("the store was not kept")?;
+    let mut unstarted = refused.unstarted.ok_or("the store was not kept")?;
     assert_eq!(format!("{unstarted:?}"), "OwnerStoreUnstartedV1 { .. }");
-    // A retry under the same busy interlock keeps the store again.
+    // A retry under the same busy interlock keeps the store in the handle.
     let again = unstarted.retry().err().ok_or("the retry succeeded")?;
     assert_eq!(again.error, UNAVAILABLE);
-    let unstarted = again.unstarted.ok_or("the store was not kept")?;
+    assert!(again.unstarted.is_none());
     drop(interlock);
     operation.complete_cleanly();
     // Nothing was quarantined or released: the claim and both locks remain.
@@ -538,7 +538,7 @@ fn an_l5_blocked_by_the_interlock_keeps_the_store_and_the_locks_and_retries() ->
 #[test]
 fn an_l5_refused_by_admission_keeps_the_store_and_retries() -> TestResult {
     let fixture = installed()?;
-    let unstarted = busy_unstarted(&fixture)?;
+    let mut unstarted = busy_unstarted(&fixture)?;
     assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
     let composed = unstarted.retry()?;
     assert_eq!(
@@ -550,10 +550,84 @@ fn an_l5_refused_by_admission_keeps_the_store_and_retries() -> TestResult {
 }
 
 #[test]
-fn dropping_an_unstarted_store_retires_the_locks() -> TestResult {
+fn dropping_an_unstarted_store_closes_it_and_releases_everything() -> TestResult {
+    static SLOT: RetirementSlotV1 = RetirementSlotV1::new(1);
     let fixture = installed()?;
     let key = fixture.key(MAIN)?;
-    drop(busy_unstarted(&fixture)?);
+    let guard = OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false)?;
+    let store = QualifiedSqliteStoreV1::open(fixture.context(), &guard)?;
+    let unstarted = OwnerStoreUnstartedV1 {
+        pending: Some((guard, Box::new(store))),
+    };
+    assert_eq!(
+        OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false).err(),
+        Some(UNAVAILABLE)
+    );
+    drop(unstarted);
+    // The reservation, the claim and both locks were released.
+    assert!(!is_claimed(key));
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    let again = OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false)?;
+    drop(again);
+    let composed = fixture.leased()?.open(fixture.context())?;
+    composed.store.close()?;
+    Ok(())
+}
+
+#[test]
+fn dropping_an_unstarted_store_whose_close_is_refused_retires_the_locks() -> TestResult {
+    let fixture = installed()?;
+    let key = fixture.key(MAIN)?;
+    let context = fixture.context();
+    let unstarted = busy_unstarted(&fixture)?;
+    let operation = context
+        .admission()
+        .try_enter()
+        .map_err(|error| format!("{error:?}"))?;
+    drop(unstarted);
+    operation.complete_cleanly();
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert!(is_claimed(key));
+    release_identity(key);
+    Ok(())
+}
+
+#[test]
+fn a_panic_while_dropping_an_unstarted_store_retires_the_locks() -> TestResult {
+    let fixture = installed()?;
+    let key = fixture.key(MAIN)?;
+    let unstarted = busy_unstarted(&fixture)?;
+    assert!(with_panic(&PANIC_DISPOSE, || drop(unstarted)).is_err());
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert!(is_claimed(key));
+    release_identity(key);
+    Ok(())
+}
+
+#[test]
+fn a_quarantined_context_is_permanent_and_retires_without_a_handle() -> TestResult {
+    let fixture = installed()?;
+    let key = fixture.key(MAIN)?;
+    let guard = fixture.leased()?;
+    let context = fixture.context();
+    let store = QualifiedSqliteStoreV1::open(Arc::clone(&context), &guard)?;
+    // An armed operation dropped without finishing quarantines the context.
+    drop(
+        context
+            .admission()
+            .try_enter()
+            .map_err(|error| format!("{error:?}"))?,
+    );
+    let refused = conclude_refused(guard, store)?;
+    assert_eq!(
+        refused.error,
+        Refusal::Store(OwnerStoreBindingErrorV1::Admission(
+            SubjectFieldOwnerReadErrorV1::ContextQuarantined
+        ))
+    );
+    assert!(refused.unstarted.is_none());
     assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
     assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
     assert!(is_claimed(key));
@@ -580,7 +654,7 @@ fn a_close_refused_by_admission_keeps_the_store_and_retries_the_refusal() -> Tes
         .err()
         .ok_or("the open succeeded")?;
     assert_eq!(refused.error, exhausted);
-    let unstarted = refused.unstarted.ok_or("the store was not kept")?;
+    let mut unstarted = refused.unstarted.ok_or("the store was not kept")?;
     assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
     // The retry meets the same definite L5 refusal and now closes the store.
     let closed = unstarted.retry().err().ok_or("the retry succeeded")?;
@@ -588,6 +662,10 @@ fn a_close_refused_by_admission_keeps_the_store_and_retries_the_refusal() -> Tes
     assert!(closed.unstarted.is_none());
     assert_eq!(fixture.exclusive(MAIN), Ok(()));
     assert_eq!(fixture.lease_again(MAIN), Ok(()));
+    // An ended handle has nothing left to retry.
+    let spent = unstarted.retry().err().ok_or("the retry succeeded")?;
+    assert_eq!(spent.error, UNAVAILABLE);
+    assert!(spent.unstarted.is_none());
     Ok(())
 }
 

@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rustix::fd::OwnedFd;
 
@@ -180,8 +181,9 @@ impl OwnerStoreOpenRefusalV1 {
 ///
 /// The guard still holds every lock and nothing was quarantined.
 ///
-/// Dropping it retires the guard, so the locks outlive the retained
-/// connection; only [`OwnerStoreUnstartedV1::retry`] can release them.
+/// Dropping it closes the store by managed disposal. A proven close releases
+/// the guard's locks and its slot reservation, lease first; a refused or
+/// unproven close retires the guard, since the connection stays retained.
 #[must_use = "the unstarted store is the only handle to the bound connection"]
 pub struct OwnerStoreUnstartedV1 {
     pending: Option<(OwnerStoreRootGuardV1, Box<QualifiedSqliteStoreV1>)>,
@@ -189,8 +191,15 @@ pub struct OwnerStoreUnstartedV1 {
 
 impl Drop for OwnerStoreUnstartedV1 {
     fn drop(&mut self) {
-        if let Some((guard, _store)) = self.pending.take() {
-            retire(guard);
+        if let Some((guard, store)) = self.pending.take() {
+            match catch_unwind(AssertUnwindSafe(|| store.close())) {
+                Ok(Ok(())) => drop(guard),
+                Ok(Err(_)) => retire(guard),
+                Err(unwind) => {
+                    retire(guard);
+                    resume_unwind(unwind)
+                }
+            }
         }
     }
 }
@@ -205,24 +214,30 @@ impl std::fmt::Debug for OwnerStoreUnstartedV1 {
 
 impl OwnerStoreUnstartedV1 {
     /// Run L5 again on the kept store, with the same outcomes as
-    /// [`OwnerStoreRootGuardV1::open`].
+    /// [`OwnerStoreRootGuardV1::open`]. A definite refusal that ended nothing
+    /// leaves the store in this handle to retry again, so the refusal's own
+    /// `unstarted` is always `None`; any other outcome ends the handle, and a
+    /// further retry is the fixed unavailable result.
     ///
     /// # Errors
-    /// Returns the L5 refusal, with the store kept again when it was
-    /// definite and nothing ended.
+    /// Returns the L5 refusal.
     ///
     /// # Panics
     /// Resumes a panic of L5 or the managed close after the guard was retired.
-    pub fn retry(mut self) -> Result<OwnerStoreCompositionV1, OwnerStoreOpenRefusalV1> {
-        self.pending.take().map_or(
-            Err(OwnerStoreOpenRefusalV1::refused(
+    pub fn retry(&mut self) -> Result<OwnerStoreCompositionV1, OwnerStoreOpenRefusalV1> {
+        let Some((guard, store)) = self.pending.take() else {
+            return Err(OwnerStoreOpenRefusalV1::refused(
                 OwnerStoreCompositionErrorV1::Store(OwnerStoreBindingErrorV1::Unavailable),
-            )),
-            |(guard, store)| {
-                let concluded = catch_unwind(AssertUnwindSafe(|| guard.commit(*store)));
-                guard.finish(concluded)
-            },
-        )
+            ));
+        };
+        let concluded = catch_unwind(AssertUnwindSafe(|| guard.commit(*store)));
+        guard.finish(concluded).map_err(|mut refusal| {
+            self.pending = refusal
+                .unstarted
+                .take()
+                .and_then(|mut kept| kept.pending.take());
+            refusal
+        })
     }
 }
 
@@ -306,7 +321,7 @@ impl OwnerStoreRootGuardV1 {
     /// was closed; the guard's locks are then released, the lease first. The
     /// quarantine result `Store(Quarantined)`, from the constructor or from an
     /// unproven close after a refused L5, retains every lock witness. An L5
-    /// that never started (`Store(Unavailable)` or `Store(Admission)`), or a
+    /// that never started (`Store(Unavailable)` or a busy `Store(Admission)`), or a
     /// close refused by admission, is a definite refusal that keeps the store:
     /// the refusal's `unstarted` retries it and nothing is quarantined.
     ///
@@ -378,25 +393,26 @@ impl OwnerStoreRootGuardV1 {
         kind: OwnerStoreModeLockKindV1,
         leased: bool,
     ) -> Result<Self, OwnerStoreCompositionErrorV1> {
-        slot.reserve()
-            .zip(OwnerStorePreScreenV1::screen(directory, main_basename))
-            .ok_or(OwnerStoreCompositionErrorV1::Store(
-                OwnerStoreBindingErrorV1::Unavailable,
-            ))
-            .and_then(|(reservation, pre_screen)| {
-                OwnerStoreModeLockV1::try_acquire(&pre_screen, kind)
-                    .map_err(|_| OwnerStoreCompositionErrorV1::StoreLockUnavailable)
-                    .and_then(|mode_lock| {
-                        lease_when(leased, &pre_screen).map(|lease| Self {
-                            lease,
-                            _mode_lock: mode_lock,
-                            pre_screen,
-                            directory: directory.to_path_buf(),
-                            main_basename: main_basename.to_owned(),
-                            reservation,
+        let unavailable =
+            OwnerStoreCompositionErrorV1::Store(OwnerStoreBindingErrorV1::Unavailable);
+        slot.reserve().ok_or(unavailable).and_then(|reservation| {
+            OwnerStorePreScreenV1::screen(directory, main_basename)
+                .ok_or(unavailable)
+                .and_then(|pre_screen| {
+                    OwnerStoreModeLockV1::try_acquire(&pre_screen, kind)
+                        .map_err(|_| OwnerStoreCompositionErrorV1::StoreLockUnavailable)
+                        .and_then(|mode_lock| {
+                            lease_when(leased, &pre_screen).map(|lease| Self {
+                                lease,
+                                _mode_lock: mode_lock,
+                                pre_screen,
+                                directory: directory.to_path_buf(),
+                                main_basename: main_basename.to_owned(),
+                                reservation,
+                            })
                         })
-                    })
-            })
+                })
+        })
     }
 
     /// Map the constructor's result. A refusal releases the locks; the
@@ -462,26 +478,33 @@ impl OwnerStoreRootGuardV1 {
 }
 
 /// Whether `error` came from a guarded call that never began the L5
-/// transaction: admission or the interlock refused before it.
+/// transaction: the interlock or a busy admission refused before it. A
+/// quarantined context is permanent, so it is not retried.
 const fn never_started(error: OwnerStoreCompositionErrorV1) -> bool {
     matches!(
         error,
         OwnerStoreCompositionErrorV1::Store(
-            OwnerStoreBindingErrorV1::Unavailable | OwnerStoreBindingErrorV1::Admission(_)
+            OwnerStoreBindingErrorV1::Unavailable
+                | OwnerStoreBindingErrorV1::Admission(
+                    SubjectFieldOwnerReadErrorV1::OperationActive
+                )
         )
     )
 }
 
 /// Close the store by managed disposal. A proven close returns `error` and
-/// releases the locks. A close admission refused before any lower lock hands
-/// the untouched store back; an unproven close retires the locks and returns
+/// releases the locks. A close refused by a busy admission, before any lower
+/// lock, hands the untouched store back; a quarantined context retires the
+/// guard with `error`; an unproven close retires the locks and returns
 /// the quarantine result.
 fn dispose(store: QualifiedSqliteStoreV1, error: OwnerStoreCompositionErrorV1) -> ConcludedV1 {
     match store.close() {
         Ok(()) => (DispositionV1::Release, Err(error)),
-        Err(OwnerStoreCloseErrorV1::Refused { store, .. }) => {
-            (DispositionV1::Resume(store), Err(error))
-        }
+        Err(OwnerStoreCloseErrorV1::Refused {
+            error: SubjectFieldOwnerReadErrorV1::OperationActive,
+            store,
+        }) => (DispositionV1::Resume(store), Err(error)),
+        Err(OwnerStoreCloseErrorV1::Refused { .. }) => (DispositionV1::Retire, Err(error)),
         Err(OwnerStoreCloseErrorV1::Quarantined) => quarantined(),
     }
 }
