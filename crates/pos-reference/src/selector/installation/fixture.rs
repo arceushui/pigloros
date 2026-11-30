@@ -260,7 +260,7 @@ pub(crate) enum SyscallPolicy {
     /// The single `read` of every unit-test fixture.
     Fixture,
     /// What the launcher, the static evidence adapter and systemd's executor need to run in the
-    /// #444 evidence guest.
+    /// packaged evidence guest.
     Guest,
 }
 
@@ -268,9 +268,9 @@ pub(crate) enum SyscallPolicy {
 // implicit readback additions below). Each is exactly the union of four reviewed sets, which the
 // test `the_guest_allow_lists_are_exactly_the_reviewed_sets` enforces in both directions:
 //
-// - the trace: the names a real attempt used in the #444 evidence lane, per architecture. The raw
-//   `guest-syscall-audit-*.txt` is `guest/daemon/start/audit-syscalls` of run 45975880285 of the
-//   branch `diag/444-syscalls`, artifacts
+// - the trace: the names a real attempt used in the evidence lane, per architecture. The raw
+//   `guest-syscall-audit-*.txt` is `guest/daemon/start/audit-syscalls` of hosted run 45975880285,
+//   artifacts
 //   `qemu-closure-diagnostics-x86_64-ca2943d9624dba131da2b7762b1cdd33aba0232c` and
 //   `qemu-closure-diagnostics-aarch64-ca2943d9624dba131da2b7762b1cdd33aba0232c`. It is resolved to
 //   `guest-syscall-trace-*.txt` by `derive-guest-syscall-trace.py` against the kernel's syscall
