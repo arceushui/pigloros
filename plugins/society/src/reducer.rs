@@ -87,7 +87,6 @@ impl Reducer for SocietyReducer {
             Self::dim_key("count", dim),
             serde_json::Value::Number(count.into()),
         );
-        // `value`/`sum`/`mean` are finite here, so `json!(f64)` always yields a Number.
         state.set(Self::dim_key("sum", dim), serde_json::json!(sum));
         state.set(Self::dim_key("mean", dim), serde_json::json!(mean));
         state.set(Self::dim_key("last", dim), serde_json::json!(value));

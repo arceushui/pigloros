@@ -83,7 +83,6 @@ fn store() -> Box<dyn EventStore> {
     store
 }
 
-/// Commit `drafts` to a fresh memory Timeline and read them back.
 fn committed(drafts: &[EventDraft]) -> Vec<Event> {
     let mut store = store();
     let timeline = store.create_timeline("eval-report").test_ok();
@@ -211,7 +210,6 @@ fn no_scored_record_is_insufficient_samples_never_zeros() {
     assert_eq!(pending.result.counts.pending, 2);
     assert_eq!(pending.result.counts.scored, 0);
 
-    // A caller-declared minimum above the scored count is also InsufficientSamples.
     let events = committed(&pairs(&[("p1", 0.8, true), ("p2", 0.3, false)]));
     let below = compute_report_from_events(&events, &available, 3, REPORT, &exact()).test_ok();
     assert_eq!(below.result.outcome, MetricOutcomeV1::InsufficientSamples);
@@ -260,7 +258,6 @@ fn brier_lifts_and_ece_are_restated_in_micros() {
         all_metrics(values_of(&brier)),
         [75_000, 75_000, 250_000, 252_500, 177_500, 250_000, 175_000, 444_444, 369_444]
     );
-    // A single pair: the model is the population-average predictor.
     let single = report_of(&pairs(&[("p1", 0.9, true)]));
     assert_eq!(
         all_metrics(values_of(&single)),
@@ -268,7 +265,6 @@ fn brier_lifts_and_ece_are_restated_in_micros() {
     );
     let persistence = report_of(&pairs(&[("p1", 0.9, true), ("p2", 0.1, false)]));
     assert_eq!(values_of(&persistence).lift_vs_persistence, 240_000);
-    // One record per bin: ECE is the mean |p - o|.
     let probabilities = [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95];
     let ids: Vec<String> = (0..10).map(|index| format!("p{index}")).collect();
     let calibration: Vec<(&str, f64, bool)> = ids
@@ -419,7 +415,6 @@ fn orphan_outcomes_are_a_diagnostic_count_not_records() {
     assert_eq!(report.orphan_outcomes, 2);
     assert_eq!(report.result.counts.record_count, 1);
     assert_eq!(report.result.counts.scored, 1);
-    // An outcome committed before its prediction still resolves it.
     let reversed = report_of(&[outcome("p1", false), prediction(0.25, "p1")]);
     assert_eq!(reversed.orphan_outcomes, 0);
     assert_eq!(values_of(&reversed).brier, 62_500);
@@ -534,7 +529,6 @@ fn probabilities_are_quantized_from_their_bits_and_never_clamped() {
             "{probability}"
         );
     }
-    // -0.0 reaches the mapping with its sign bit set and quantizes to 0.
     let events = committed(&[prediction(-0.0, "p1"), outcome("p1", false)]);
     let payload: pos_plugin_eval::PredictionPayload =
         ciborium::from_reader(events[0].payload.as_slice()).test_ok();
@@ -607,22 +601,18 @@ fn mapping_failures_follow_timeline_order_then_field_index_order() {
     let failure = |error, coordinate: &str| Some((error, coordinate.to_owned()));
     let identifier = MetricErrorV1::InvalidIdentifier;
     let long = "x".repeat(65);
-    // One Event with an invalid prediction_id and an invalid probability.
     assert_eq!(
         mapping_failure(&[prediction(f64::NAN, "")]),
         failure(identifier, "events/0")
     );
-    // entity_id (field 1) before the probability (field 2).
     assert_eq!(
         mapping_failure(&[draft_prediction(EntityId::new(), &long, 1.5, "p1")]),
         failure(identifier, "events/0")
     );
-    // A duplicate prediction_id is checked with field 0, before the probability.
     assert_eq!(
         mapping_failure(&[prediction(0.5, "p1"), prediction(f64::INFINITY, "p1")]),
         failure(MetricErrorV1::DuplicatePrediction, "events/1")
     );
-    // An earlier Event's probability failure wins over a later Event's identifier.
     assert_eq!(
         mapping_failure(&[prediction(-0.5, "p1"), prediction(0.5, "")]),
         failure(MetricErrorV1::InvalidProbability, "events/0")
