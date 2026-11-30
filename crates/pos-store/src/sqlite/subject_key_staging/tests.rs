@@ -1011,32 +1011,29 @@ fn both_groups_are_listed_together_and_independently() -> TestResult {
 }
 
 #[test]
-fn a_caller_that_holds_a_transaction_is_refused_every_write() -> TestResult {
+fn staging_operations_compose_inside_an_outer_transaction_and_roll_back() -> TestResult {
     let store = registry_store()?;
     store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
     store.conn.execute_batch("BEGIN IMMEDIATE")?;
     let timeline = TimelineId::new();
-    assert_refused(&store.subject_registry_epoch_ceiling(&owner(1), timeline));
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        2,
-        &STORE,
-    )));
+    assert_eq!(
+        store.subject_registry_epoch_ceiling(&owner(1), timeline)?,
+        0
+    );
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE))?;
+    store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(1))?;
+    assert_eq!(
+        store.registered_subject_root_material_digest(&owner(1), 1)?,
+        digest(1)
+    );
+    assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
+    assert_eq!(store.pending_subject_key_destructions()?, none_pending());
+    // A failed savepoint rolls back only itself and keeps the outer transaction.
     assert_refused(&store.register_subject_key(
         &staging_identity(&owner(1), 1, &STORE),
         timeline,
         digest(1),
     ));
-    assert_refused(&store.delete_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        1,
-        &STORE,
-    )));
-    assert_refused(&store.read_subject_key_staging_records());
-    assert_refused(&store.recover_subject_key_staging(&OTHER_STORE));
-    assert_refused(&store.subject_key_lifecycle(&owner(1), 1));
-    assert_refused(&store.registered_subject_root_material_digest(&owner(1), 1));
-    assert_refused(&store.pending_subject_key_destructions());
     assert!(
         !store.conn.is_autocommit(),
         "the caller's transaction is untouched"
@@ -1056,25 +1053,24 @@ fn a_failed_transaction_start_refuses_every_write_with_a_fixed_message() -> Test
     store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
     let timeline = TimelineId::new();
     FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(true));
-    let results = [
-        store
-            .subject_registry_epoch_ceiling(&owner(1), timeline)
-            .map(|_| ()),
+    let write_results = [
         store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE)),
         store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(1)),
         store.delete_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE)),
-        store.read_subject_key_staging_records().map(|_| ()),
         store.recover_subject_key_staging(&OTHER_STORE).map(|_| ()),
-        store.subject_key_lifecycle(&owner(1), 1).map(|_| ()),
-        store
-            .registered_subject_root_material_digest(&owner(1), 1)
-            .map(|_| ()),
-        store.pending_subject_key_destructions().map(|_| ()),
     ];
+    let ceiling = store.subject_registry_epoch_ceiling(&owner(1), timeline);
+    let staged = store.read_subject_key_staging_records();
+    let lifecycle = store.subject_key_lifecycle(&owner(1), 1);
+    let pending = store.pending_subject_key_destructions();
     FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(false));
-    for result in results {
+    for result in write_results {
         assert_refused(&result);
     }
+    assert_eq!(ceiling?, 0);
+    assert_eq!(staged?.len(), 1);
+    assert_eq!(lifecycle?, Lifecycle::Absent);
+    assert_eq!(pending?, none_pending());
     assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 1, &STORE)]);
     Ok(())
 }
@@ -1089,10 +1085,8 @@ fn a_stale_inventory_data_version_refuses_every_write_first() -> TestResult {
     store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let timeline = TimelineId::new();
-    store.subject_registry_epoch_ceiling(&owner(1), timeline)?;
 
     Connection::open(path)?.execute_batch("CREATE TABLE other_writer (value INTEGER)")?;
-    assert_refused(&store.subject_registry_epoch_ceiling(&owner(1), timeline));
     assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
         &owner(1),
         2,
@@ -1108,11 +1102,18 @@ fn a_stale_inventory_data_version_refuses_every_write_first() -> TestResult {
         1,
         &STORE,
     )));
-    assert_refused(&store.read_subject_key_staging_records());
     assert_refused(&store.recover_subject_key_staging(&OTHER_STORE));
-    assert_refused(&store.subject_key_lifecycle(&owner(1), 1));
+    assert_eq!(
+        store.subject_registry_epoch_ceiling(&owner(1), timeline)?,
+        0
+    );
+    assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
+    assert_eq!(
+        store.subject_key_lifecycle(&owner(1), 1)?,
+        Lifecycle::Absent
+    );
     assert_refused(&store.registered_subject_root_material_digest(&owner(1), 1));
-    assert_refused(&store.pending_subject_key_destructions());
+    assert_eq!(store.pending_subject_key_destructions()?, none_pending());
     assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 1, &STORE)]);
     Ok(())
 }

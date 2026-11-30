@@ -375,19 +375,16 @@ impl SqliteStore {
             .and_then(|registry| registry.ok_or_else(refusal))
     }
 
-    /// Run `operation` inside this store's own `BEGIN IMMEDIATE`.
+    /// Run `operation` inside this store's own `BEGIN IMMEDIATE`, or a
+    /// savepoint when the caller already holds a transaction (such as
+    /// `QualifiedSqliteStoreV1::guarded`).
     ///
-    /// The caller must hold no transaction on the connection: a savepoint
-    /// inside an outer transaction would return before its writes are durable.
     /// The inventory data version check that every other durable write makes
     /// runs first. Each error is sealed to a fixed message.
     fn staging_transaction<T>(
         &self,
         operation: impl FnOnce(&Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
-        if !self.conn.is_autocommit() {
-            return Err(refusal());
-        }
         begin_immediate_scope(&self.conn)
             .map_err(|error| sealed(&error))
             .and_then(|scope| {
@@ -398,9 +395,28 @@ impl SqliteStore {
             })
     }
 
+    /// Run `operation` inside a read snapshot (`BEGIN DEFERRED`), or directly
+    /// inside the caller's existing transaction/snapshot when one is active.
+    ///
+    /// Does not acquire a writer lock and does not run the write-side
+    /// inventory data version check. Each error is sealed to a fixed message.
+    fn read_snapshot<T>(
+        &self,
+        operation: impl FnOnce(&Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        if self.conn.is_autocommit() {
+            stored(self.conn.execute_batch("BEGIN DEFERRED"))?;
+            let result = operation(self);
+            drop(self.conn.execute_batch("ROLLBACK"));
+            result.map_err(|error| sealed(&error))
+        } else {
+            operation(self).map_err(|error| sealed(&error))
+        }
+    }
+
     /// The P1 epoch ceiling of P3 step 2, and the P5 re-read before a delete.
     ///
-    /// In one `BEGIN IMMEDIATE`, refuse when a B6 row fences the subject's
+    /// In a read snapshot, refuse when a B6 row fences the subject's
     /// `timeline`, then return the highest epoch or high-water entry that the
     /// registry holds for `owner_id`'s `SubjectDataEncryption` role in any
     /// lifecycle state, or zero when it holds none.
@@ -408,15 +424,15 @@ impl SqliteStore {
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
     /// ADR-091 subject owner, a B6 fence of any kind (including an unreadable
-    /// or malformed fence row), an absent or unreadable registry, a caller
-    /// that holds a transaction, and a failed read.
+    /// or malformed fence row), an absent or unreadable registry, and a failed
+    /// read.
     pub fn subject_registry_epoch_ceiling(
         &self,
         owner_id: &str,
         timeline: TimelineId,
     ) -> Result<u64, CoreError> {
         subject_owner(owner_id).and_then(|owner| {
-            self.staging_transaction(|store| {
+            self.read_snapshot(|store| {
                 require_no_erasure_fence_rows(&store.conn, timeline)
                     .map_err(|_| refusal())
                     .and_then(|()| store.available_subject_registry())
@@ -558,12 +574,11 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Fails closed for an absent or unreadable registry, an unparseable or
-    /// over-bound table, a caller that holds a transaction, and a failed read
-    /// transaction.
+    /// over-bound table, and a failed read snapshot.
     pub fn read_subject_key_staging_records(
         &self,
     ) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
-        self.staging_transaction(|store| {
+        self.read_snapshot(|store| {
             store.available_subject_registry().and_then(|_| {
                 read_staging_rows(&store.conn)
                     .map(|rows| rows.into_iter().map(|row| row.record).collect())
@@ -633,14 +648,14 @@ impl SqliteStore {
     /// The P1 lifecycle of the `SubjectDataEncryption` identity
     /// `(owner_id, epoch)`.
     ///
-    /// One read of the registry, inside the store's own `BEGIN IMMEDIATE` as ADR-137
-    /// P1 requires. P5 classifies artifacts and rows against it.
+    /// One read of the registry, inside a read snapshot (or the caller's
+    /// active shared-store transaction) as ADR-137 P1 requires. P5 classifies
+    /// artifacts and rows against it.
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
-    /// ADR-091 subject owner, an epoch below 1 or above `i64::MAX`, an
-    /// absent or unreadable registry, a stale inventory data version and a
-    /// caller that holds a transaction.
+    /// ADR-091 subject owner, an epoch below 1 or above `i64::MAX`, and an
+    /// absent or unreadable registry.
     pub fn subject_key_lifecycle(
         &self,
         owner_id: &str,
@@ -649,7 +664,7 @@ impl SqliteStore {
         subject_owner(owner_id)
             .and_then(|owner| stored_epoch(epoch).map(|_| identity_of(owner, epoch)))
             .and_then(|identity| {
-                self.staging_transaction(|store| {
+                self.read_snapshot(|store| {
                     store
                         .available_subject_registry()
                         .map(|registry| lifecycle_in(&registry, identity))
@@ -687,16 +702,16 @@ impl SqliteStore {
     /// admission and P5. A failure of one identity leaves it pending and does
     /// not block the others. Requests of every other role are not listed.
     ///
-    /// Per ADR-137 D4 (amended) the owner's own signing identity is the pair
-    /// `OWNER_SIGNING_OWNER_ID` and `OWNER_SIGNING_ROLE`, of any epoch.
-    /// `signing_keys` holds only the pending requests of that pair.
+    /// Per ADR-137 D4 (amended by `ADR-137_Amendment_1`) the owner's own
+    /// signing identity is the pair `OWNER_SIGNING_OWNER_ID` and
+    /// `OWNER_SIGNING_ROLE`, of any epoch. `signing_keys` holds only the
+    /// pending requests of that pair.
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an absent or unreadable
-    /// registry, a stale inventory data version and a caller that holds a
-    /// transaction.
+    /// registry.
     pub fn pending_subject_key_destructions(&self) -> Result<PendingKeyDestructionsV1, CoreError> {
-        self.staging_transaction(|store| {
+        self.read_snapshot(|store| {
             store.available_subject_registry().map(|registry| {
                 let (subject_keys, others): (Vec<_>, Vec<_>) = registry
                     .pending_destruction_requests()
