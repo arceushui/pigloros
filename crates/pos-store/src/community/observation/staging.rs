@@ -263,6 +263,10 @@ impl CommunityObservationSourcesV1 {
     /// Step 1: protect each CES1 not in `retained` under the key of its owning
     /// Timeline, in row order.
     ///
+    /// A refusal midway may already have used the nonces and credits of the
+    /// keys that protected the earlier rows: the caller must treat every key
+    /// in `keys` as consumed on error.
+    ///
     /// # Errors
     /// Returns `InvalidBinding` for a fresh CES1 whose owning Timeline has no
     /// key, and the protection refusals (`CapacityExhausted` for a spent key,
@@ -288,6 +292,11 @@ impl CommunityObservationSourcesV1 {
     }
 
     /// Step 2: protect the COV1, the CPE1, the groups and the CPN1s.
+    ///
+    /// A refusal midway may already have used the union key's nonces and
+    /// credits for the records protected before it: the caller must treat the
+    /// key behind `union` as consumed on error, and never protect another
+    /// record with it.
     ///
     /// # Errors
     /// The protection refusals of step 1.

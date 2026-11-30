@@ -2088,7 +2088,7 @@ fn the_observation_extractor_refuses_a_stale_head() -> TestResult {
 fn the_observation_extractor_binds_each_record_to_its_cover_kind_children_and_owner() -> TestResult
 {
     let mut minted = mint_batch()?;
-    let provenance = hash(0x78);
+    let provenance = minted.provenance;
     let mut cover_key = cohort_key(
         minted.root,
         minted.operation_id,
@@ -2143,7 +2143,7 @@ fn the_observation_extractor_binds_each_record_to_its_cover_kind_children_and_ow
 #[test]
 fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> TestResult {
     let mut minted = mint_batch()?;
-    let provenance = hash(0x78);
+    let provenance = minted.provenance;
     let samples: [&[u8]; 3] = [b"abc", b"\x82\x44ABCDEF", b"\x82\x44COV1garbage"];
     let mut strays = Vec::new();
     for sample in samples {
@@ -2395,7 +2395,7 @@ fn forged_first_group(
 /// its `InputIndex` CPN1 and the Observation CPN1 are rebuilt over the
 /// changed group, and an unchanged group rebuilt the same way is admitted.
 #[test]
-fn the_observation_extractor_binds_each_field_of_a_cib1_group() -> TestResult {
+fn the_observation_extractor_binds_a_cib1_group_to_its_timeline_and_generation() -> TestResult {
     let mut grouped = grouped_fixture()?;
     let edits: [(GroupEdit, Result<usize, Error>); 3] = [
         (|_| {}, Ok(7)),
@@ -2412,6 +2412,141 @@ fn the_observation_extractor_binds_each_field_of_a_cib1_group() -> TestResult {
         let [bundle, node, observation] = forged_first_group(&mut grouped, edit)?;
         let swap = [(2, &bundle), (4, &node), (6, &observation)];
         assert_eq!(grouped_verdict(&grouped, &swap), verdict);
+    }
+    Ok(())
+}
+
+/// A leaf no `InputIndex` CPN1 of the fixture holds.
+const OTHER_LEAF: [CommunityTypedInputRefV1<'static>; 1] = [CommunityTypedInputRefV1::Artifact {
+    owner_reference: hash(0x11),
+    artifact_class: ErasureArtifactClassV1::TimelineReplay,
+    artifact_digest: hash(0x12),
+    registration_address: hash(0x13),
+    source_scope_binding_digest: hash(0x14),
+}];
+
+/// A CIB1 records its group: its leaves are the direct inputs of the
+/// `InputIndex` CPN1 whose content it is, and its consumer content is the
+/// Observation CPN1's content. Each is changed alone, with the CPN1s rebuilt
+/// over the changed group; the unchanged group is admitted.
+#[test]
+fn a_cib1_group_must_record_the_inputs_and_consumer_of_its_input_index() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let edits: [(GroupEdit, Result<usize, Error>); 3] = [
+        (|_| {}, Ok(7)),
+        (
+            |fields| fields.consumer_content.logical_digest = hash(0x21),
+            Err(Error::InvalidBinding),
+        ),
+        (
+            |fields| fields.leaves = CommunityTypedInputRefsV1::from_references(&OTHER_LEAF),
+            Err(Error::InvalidBinding),
+        ),
+    ];
+    for (edit, verdict) in edits {
+        let [bundle, node, observation] = forged_first_group(&mut grouped, edit)?;
+        let swap = [(2, &bundle), (4, &node), (6, &observation)];
+        assert_eq!(grouped_verdict(&grouped, &swap), verdict);
+    }
+    Ok(())
+}
+
+/// The native references of `grouped`'s two `InputIndex` CPN1s.
+fn group_references(grouped: &Grouped) -> Fallible<[CommunityNativeNodeReferenceV1; 2]> {
+    let reference = |index: usize| -> Fallible<CommunityNativeNodeReferenceV1> {
+        Ok(CommunityNativeNodeV1::from_canonical_cbor(&grouped.groups[index].1)?.reference())
+    };
+    Ok([reference(0)?, reference(1)?])
+}
+
+/// `grouped`'s Observation CPN1 over its honest groups, with `references` and
+/// `total` as its grouped input index.
+fn observation_over(
+    grouped: &mut Grouped,
+    references: &[CommunityNativeNodeReferenceV1],
+    total: u64,
+) -> Fallible<CommunityProtectedRecordV1> {
+    let honest = CommunityNativeNodeV1::from_canonical_cbor(&grouped.observation_bytes)?;
+    let mut input = *honest.as_input();
+    input.input_index = CommunityInputIndexV1::Grouped {
+        groups: CommunityNativeNodeReferencesV1::from_references(references),
+        total_leaf_count: total,
+    };
+    let edges = vec![
+        edge_of(&grouped.batch[4]),
+        edge_of(&grouped.batch[5]),
+        edge_of(&grouped.batch[0]),
+    ];
+    protect_kind(
+        &mut grouped.key,
+        CommunityArtifactKindV1::ExecutionProvenance,
+        &CommunityNativeNodeV1::new(input)?.to_canonical_cbor(),
+        (grouped.provenance, edges),
+    )
+}
+
+/// The Observation CPN1 names each group by its whole native reference and
+/// declares the number of leaves its groups hold, each changed alone.
+#[test]
+fn an_observation_cpn1_names_its_groups_by_whole_reference_and_leaf_total() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let honest = group_references(&grouped)?;
+    let mut earlier = honest;
+    earlier[0].producer_ordinal -= 1;
+    let cases = [
+        (honest, 300, Ok(7)),
+        (earlier, 300, Err(Error::InvalidBinding)),
+        (honest, 299, Err(Error::InvalidBinding)),
+    ];
+    for (references, total, verdict) in cases {
+        let observation = observation_over(&mut grouped, &references, total)?;
+        assert_eq!(grouped_verdict(&grouped, &[(6, &observation)]), verdict);
+    }
+    Ok(())
+}
+
+/// A retained CES1 is listed as a required `TimelineReplay` child: with the
+/// CPN1's ARD1 listing the very same edge, so that only the edge's `required`
+/// flag differs, a non-required retained CES1 is refused.
+#[test]
+fn a_retained_ces1_must_be_a_required_timeline_replay_record() -> TestResult {
+    let mut minted = mint_batch()?;
+    for (required, verdict) in [(true, Ok(5)), (false, Err(Error::InvalidBinding))] {
+        let mut retained = retained_source(&minted, 0)?;
+        retained.edge.required = required;
+        let mut edges: Vec<_> = minted.ces[1..].iter().map(edge_of).collect();
+        edges.extend([edge_of(&minted.cov), retained.edge]);
+        let node = protect_kind(
+            &mut minted.union_key,
+            CommunityArtifactKindV1::ExecutionProvenance,
+            &minted.node_bytes,
+            (minted.provenance, edges),
+        )?;
+        let mut records = whole(&minted);
+        records.remove(0);
+        records[4] = &node;
+        assert_eq!(extract_batch(&minted, &records, &[retained]), verdict);
+    }
+    Ok(())
+}
+
+/// Every record but a CES1 carries the CAR1 provenance of the Observation
+/// CPN1: a CPE1 under any other digest is refused, the only difference.
+#[test]
+fn the_cpe1_carries_the_provenance_of_the_observation_cpn1() -> TestResult {
+    let mut minted = mint_batch()?;
+    for (provenance, verdict) in [
+        (minted.provenance, Ok(6)),
+        (hash(0x79), Err(Error::InvalidBinding)),
+    ] {
+        let proof = protect_record(
+            &mut minted.union_key,
+            &minted.proof_bytes,
+            (provenance, &[]),
+        )?;
+        let mut records = whole(&minted);
+        records[4] = &proof;
+        assert_eq!(extract_batch(&minted, &records, &[]), verdict);
     }
     Ok(())
 }
@@ -3095,6 +3230,11 @@ fn check_staged(
         );
         let reference = fields.materialization;
         let protected = record.protected();
+        let registration = protected.registration().fields();
+        assert_eq!(reference.owner_reference, registration.owner_reference);
+        assert_eq!(reference.artifact_class, registration.artifact_class);
+        assert_eq!(reference.artifact_digest, registration.artifact_digest);
+        assert_eq!(fields.evidence_not_after_micros, HORIZON);
         assert_eq!(reference.attestation_address, record.admission().digest());
         assert_eq!(reference.object_address, protected.object_address());
         assert_eq!(
@@ -3105,6 +3245,10 @@ fn check_staged(
         assert_eq!(coa.protected_object_address, protected.object_address());
         assert_eq!(coa.authority_evidence_digest, case.cau);
         assert_eq!(coa.admission_inventory_generation, 4);
+        assert_eq!(
+            coa.evidence_not_after_micros,
+            fields.evidence_not_after_micros
+        );
     }
     Ok(())
 }
