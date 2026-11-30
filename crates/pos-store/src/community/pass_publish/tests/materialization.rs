@@ -1354,3 +1354,42 @@ fn an_abort_closes_the_cohort_keys_of_the_minted_materialization() -> TestResult
     assert!(seals(&mut case, FAILURE)?);
     Ok(())
 }
+
+/// Staging derives nothing from a claimed digest: the CPE1's digest and the
+/// Observation CPN1's reference, each changed alone, refuse before any record
+/// is protected, so the union key burns no credit.
+#[test]
+fn staging_refuses_unsound_digests_before_burning_a_credit() -> TestResult {
+    let tampers: [fn(&mut CommunityObservationRecordsV1); 2] = [
+        |records| records.source_proof_digest = hash(0x31),
+        |records| records.observation_reference.node_ordinal += 1,
+    ];
+    for tamper in tampers {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        let ordinal = case
+            .domain
+            .world
+            .domain
+            .burn_materialization_ordinal(&SEAL)?;
+        let sources = observed_sources(&case, &rows)?;
+        let held = sources.protect_sources(&mut [], &[], COB)?;
+        let domain = &case.domain.world.domain;
+        let Evidenced {
+            evidence,
+            mut records,
+        } = evidenced(domain, &sources, (ordinal, &[]))?;
+        tamper(&mut records);
+        let bound = (hash(0x44), hash(0x71));
+        let mut key = union_key(&sources, evidence.scope_binding_digest, None, bound)?;
+        let mut union = CommunityObservationUnionKeyV1 {
+            key: &mut key,
+            owner_binding_digest: COB,
+        };
+        let refused = sources.protect_records(&mut union, &evidence, held, &records);
+        assert_eq!(refused.err(), Some(Error::InvalidBinding));
+        assert_eq!(key.burned_credits(), 0);
+    }
+    Ok(())
+}
