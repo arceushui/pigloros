@@ -1646,6 +1646,7 @@ struct Expect {
     root: TimelineId,
     operation_id: [u8; 16],
     cover: Hash,
+    provenance: Hash,
     authority: Hash,
 }
 
@@ -1807,6 +1808,7 @@ impl Minted {
             root: self.root,
             operation_id: self.operation_id,
             cover: self.cover,
+            provenance: self.provenance,
             authority: self.authority,
         }
     }
@@ -1903,6 +1905,7 @@ fn extract_inputs(
         operation_id: expect.operation_id,
         owner_binding_digest: COB,
         scope_cover_digest: expect.cover,
+        provenance_digest: expect.provenance,
         authority_request_digest: expect.authority,
         records: inputs,
         retained_sources: retained,
@@ -2095,6 +2098,7 @@ fn the_observation_extractor_refuses_a_stale_head() -> TestResult {
         operation_id: minted.operation_id,
         owner_binding_digest: COB,
         scope_cover_digest: minted.cover,
+        provenance_digest: minted.provenance,
         authority_request_digest: minted.authority,
         records: &inputs,
         retained_sources: &[],
@@ -2353,6 +2357,7 @@ fn grouped_fixture() -> Fallible<Grouped> {
             root,
             operation_id,
             cover,
+            provenance,
             authority: authority_digest(&authority)?,
         },
         key,
@@ -3204,6 +3209,7 @@ fn mint_forked(wrong: bool) -> Fallible<Forked> {
         root: child,
         operation_id,
         cover: evidence.scope_binding_digest,
+        provenance: evidence.provenance_digest,
         authority: authority_digest(&authority)?,
     };
     Ok((expect, batch, [root_key, child_key, union_key]))
