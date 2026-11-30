@@ -53,7 +53,6 @@ impl Reducer for PersonaReducer {
                     .unwrap_or(0);
                 state.set("decision_count", serde_json::json!(n + 1));
 
-                // Decode and store last regret_prob.
                 if let Ok(payload) =
                     ciborium::from_reader::<DecisionPayload, _>(event.payload.as_slice())
                 {

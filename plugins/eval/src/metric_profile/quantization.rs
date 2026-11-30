@@ -1,5 +1,3 @@
-//! Section 4.4 item 1: bit-pattern quantization and the `MTQ1`/`MQR1` test records.
-
 use super::cbor::{
     check_structure, put_array, put_text, put_unsigned, require, text, unsigned, Coordinate,
     Reader, Shape,
@@ -12,13 +10,10 @@ const SHAPE: Shape = Shape {
     element_fields: None,
 };
 
-/// The bit pattern of binary64 `1.0`.
 const ONE: u64 = 0x3ff0_0000_0000_0000;
 const SIGN: u64 = 1 << 63;
 const FRACTION_BITS: u32 = 52;
 const FRACTION_MASK: u64 = (1 << FRACTION_BITS) - 1;
-/// Any shift at or above this leaves `mantissa * 10^6 < 2^73` below one half, so it rounds to
-/// 0 exactly as the clamped shift does, and the clamp keeps `u128` shifts in range.
 const MAX_SHIFT: u32 = 100;
 
 /// Quantize one IEEE-754 binary64 bit pattern to probability micro-units with integer
