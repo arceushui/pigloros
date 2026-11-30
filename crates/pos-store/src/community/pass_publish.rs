@@ -298,21 +298,9 @@ impl MemoryCommunityDomainV1 {
         publication: CommunityReservePublicationV1<'_>,
         observation: Option<CommunityObservationPublicationV1>,
     ) -> Result<PreparedReserveV1, Error> {
-        let reservation = staged.record.reserved.reservation;
-        if publication.context.profile.digest() != reservation.profile_digest {
-            return Err(Error::InvalidBinding);
-        }
-        let (anchor, current, read_selection) = self.read_selection(publication.context)?;
-        let successor = community_reserve_selection_v1(
-            &current,
-            staged.key.0,
-            reservation.pass_key.generation(),
-            staged.native_ordinal,
-            staged.pass_ordinal,
-        )?;
-        let policy = self.pass_horizons.ok_or(Error::EvidenceUnavailable)?;
+        let (anchor, read_selection, successor) = self.reserve_successor(staged, publication)?;
         let observed = self.prepare_observation(seal, staged, observation)?;
-        let (mut metadata, failure) = provision_keys(seal, staged, &publication, policy)?;
+        let (mut metadata, failure) = self.reserve_keys(seal, staged, &publication)?;
         let inputs = SealInputsV1 {
             anchor,
             horizon: metadata_horizon(&publication),
@@ -331,6 +319,40 @@ impl MemoryCommunityDomainV1 {
             inventory_generation: self.inventory_generation,
             observation: observed,
         })
+    }
+
+    /// The CMA1 anchor, the address of the CSI1 the call read and the
+    /// successor CSI1, once the CDP1 is the Reserve's (3).
+    fn reserve_successor(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        publication: CommunityReservePublicationV1<'_>,
+    ) -> Result<SuccessorV1, Error> {
+        let reservation = staged.record.reserved.reservation;
+        if publication.context.profile.digest() != reservation.profile_digest {
+            return Err(Error::InvalidBinding);
+        }
+        let (anchor, current, read_selection) = self.read_selection(publication.context)?;
+        community_reserve_selection_v1(
+            &current,
+            staged.key.0,
+            reservation.pass_key.generation(),
+            staged.native_ordinal,
+            staged.pass_ordinal,
+        )
+        .map(|successor| (anchor, read_selection, successor))
+    }
+
+    /// The pass metadata key and the failure cohort key, under the installed
+    /// horizons.
+    fn reserve_keys(
+        &self,
+        seal: &'static AuthorityTrustRootSealV1,
+        staged: &CommunityStagedReserveV1,
+        publication: &CommunityReservePublicationV1<'_>,
+    ) -> Result<(KeyedV1, KeyedV1), Error> {
+        let policy = self.pass_horizons.ok_or(Error::EvidenceUnavailable)?;
+        provision_keys(seal, staged, publication, policy)
     }
 
     /// Seal the CRI1, the CPR1, both keys' CCI1s, the materialization's
@@ -486,6 +508,9 @@ const fn metadata_horizon(publication: &CommunityReservePublicationV1<'_>) -> u6
         .as_input()
         .metadata_not_after_micros
 }
+
+/// The CMA1 anchor, the CSI1 address the call read and the successor CSI1.
+type SuccessorV1 = ((TimelineId, [u8; 16]), Hash, Zeroizing<Vec<u8>>);
 
 /// What a Reserve's sealed records are built from beyond the staged pass.
 struct SealInputsV1<'a> {
