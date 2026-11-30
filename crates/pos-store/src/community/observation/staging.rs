@@ -60,8 +60,6 @@ pub struct CommunityObservationUnionKeyV1<'a> {
 /// What each COA1 binds.
 #[derive(Clone, Copy)]
 pub struct CommunityObservationStageInputV1 {
-    /// The trusted composition root's seal.
-    pub seal: &'static AuthorityTrustRootSealV1,
     /// The protected store incarnation every CMI1 names.
     pub store_incarnation: [u8; 16],
     /// The inventory generation the CAU1's verifier read.
@@ -461,6 +459,7 @@ impl CommunityObservationSourcesV1 {
     /// zero store incarnation.
     pub fn stage(
         &self,
+        seal: &'static AuthorityTrustRootSealV1,
         protected: CommunityObservationProtectedV1,
         input: CommunityObservationStageInputV1,
     ) -> Result<CommunityStagedObservationV1, Error> {
@@ -468,7 +467,7 @@ impl CommunityObservationSourcesV1 {
         protected
             .records
             .into_iter()
-            .map(|pending| stage_one(pending, input, coordinates))
+            .map(|pending| stage_one(pending, (seal, input), coordinates))
             .collect::<Result<Vec<_>, Error>>()
             .map(|records| CommunityStagedObservationV1 { records })
     }
@@ -588,13 +587,16 @@ fn materialization(
 /// One pending record with its COA1 and the CMI1 that names it.
 fn stage_one(
     pending: Pending,
-    input: CommunityObservationStageInputV1,
+    (seal, input): (
+        &'static AuthorityTrustRootSealV1,
+        CommunityObservationStageInputV1,
+    ),
     coordinates: (TimelineId, [u8; 16]),
 ) -> Result<CommunityStagedRecordV1, Error> {
     pending
         .protected
         .admission(
-            input.seal,
+            seal,
             input.inventory_generation,
             input.authority_evidence_digest,
         )
