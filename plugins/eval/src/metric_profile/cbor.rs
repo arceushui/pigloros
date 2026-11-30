@@ -11,7 +11,6 @@ use super::{MetricErrorV1, MetricFailureV1, MAX_NESTING_DEPTH};
 
 const ARRAY: u8 = 4;
 
-/// One decoded item head.
 #[derive(Clone, Copy)]
 struct Head {
     major: u8,
@@ -19,14 +18,12 @@ struct Head {
     argument: u64,
 }
 
-/// The head after the end of the input, read by [`Reader`] only past a validated input.
 const END: Head = Head {
     major: 7,
     minor: 31,
     argument: 0,
 };
 
-/// Read one well-formed head of preferred width at `position`.
 fn head(bytes: &[u8], position: usize) -> Option<(Head, usize)> {
     let initial = *bytes.get(position)?;
     let (major, minor) = (initial >> 5, initial & 0x1f);
@@ -62,14 +59,12 @@ fn head(bytes: &[u8], position: usize) -> Option<(Head, usize)> {
     ))
 }
 
-/// One segment of a section 4.6 coordinate.
 #[derive(Clone, Copy)]
 enum Segment {
     Name(&'static str),
     Index(u64),
 }
 
-/// A coordinate, rendered only when a failure names it.
 #[derive(Clone, Copy)]
 pub(super) struct Coordinate<'p> {
     parent: Option<&'p Self>,
@@ -77,7 +72,6 @@ pub(super) struct Coordinate<'p> {
 }
 
 impl<'p> Coordinate<'p> {
-    /// A top-level named coordinate such as `magic` or `records`.
     pub(super) const fn name(name: &'static str) -> Self {
         Self {
             parent: None,
@@ -85,7 +79,6 @@ impl<'p> Coordinate<'p> {
         }
     }
 
-    /// The coordinate of item `index` inside this one.
     pub(super) const fn child(&'p self, index: u64) -> Self {
         Self {
             parent: Some(self),
@@ -104,7 +97,6 @@ impl<'p> Coordinate<'p> {
         text
     }
 
-    /// The failure `error` at this coordinate.
     pub(super) fn failure(&self, error: MetricErrorV1) -> MetricFailureV1 {
         MetricFailureV1 {
             error,
@@ -117,17 +109,12 @@ impl<'p> Coordinate<'p> {
     }
 }
 
-/// The root shape of a record: named fields, one of which is a list.
 pub(super) struct Shape {
-    /// The root field names in index order.
     pub(super) fields: &'static [&'static str],
-    /// The index of the list field (`records` or `patterns`).
     pub(super) list: usize,
-    /// The exact array length of every list element, or `None` when elements are scalars.
     pub(super) element_fields: Option<u64>,
 }
 
-/// The section 4.6 structural pass over a whole input.
 pub(super) fn check_structure(bytes: &[u8], shape: &Shape) -> Result<(), MetricFailureV1> {
     let root = Coordinate::name("input");
     let mut position = head(bytes, 0)
@@ -151,7 +138,6 @@ pub(super) fn check_structure(bytes: &[u8], shape: &Shape) -> Result<(), MetricF
     }
 }
 
-/// Walk the list field: an array of fixed-length arrays (records) or of items (patterns).
 fn walk_list(
     bytes: &[u8],
     position: usize,
@@ -169,7 +155,6 @@ fn walk_list(
     Ok(position)
 }
 
-/// Walk one record: an array of exactly `fields` items at level 3.
 fn walk_element(
     bytes: &[u8],
     position: usize,
@@ -192,7 +177,6 @@ fn array_head(bytes: &[u8], position: usize) -> Option<(u64, usize)> {
         .map(|(head, next)| (head.argument, next))
 }
 
-/// Walk one item whose enclosing array is at nesting `level`.
 fn walk_item(
     bytes: &[u8],
     position: usize,
@@ -221,26 +205,21 @@ fn skip(bytes: &[u8], position: usize, length: u64) -> Option<usize> {
         .filter(|end| *end <= bytes.len())
 }
 
-/// One item read from an input the structural pass accepted.
 #[derive(Clone, Copy)]
 pub(super) enum Item<'a> {
     Unsigned(u64),
     Text(&'a [u8]),
     Bool(bool),
     Null,
-    /// Any other well-formed item: a negative integer, byte string or array, read without
-    /// its contents.
     Other,
 }
 
-/// Reads the fields of an input that [`check_structure`] accepted, in order.
 pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
 }
 
 impl<'a> Reader<'a> {
-    /// A reader positioned at the first root field.
     pub(super) fn fields(bytes: &'a [u8]) -> Self {
         let mut reader = Self { bytes, position: 0 };
         reader.next_head();
@@ -254,18 +233,14 @@ impl<'a> Reader<'a> {
         head
     }
 
-    /// The length of the list field the structural pass already checked is an array.
     pub(super) fn list(&mut self) -> u64 {
         self.next_head().argument
     }
 
-    /// Step into one record array the structural pass already checked.
     pub(super) fn element(&mut self) {
         self.next_head();
     }
 
-    /// Read one scalar item. An array is reported as [`Item::Other`] without its contents,
-    /// because a field of the wrong type ends decoding.
     pub(super) fn item(&mut self) -> Item<'a> {
         let head = self.next_head();
         match (head.major, head.minor) {
@@ -278,7 +253,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read one field; a well-formed item of the wrong type is `InvalidEncoding` there (G2).
     pub(super) fn field<T>(
         &mut self,
         at: &Coordinate<'_>,
@@ -287,7 +261,6 @@ impl<'a> Reader<'a> {
         typed(self.item()).ok_or_else(|| at.failure(MetricErrorV1::InvalidEncoding))
     }
 
-    /// Read a header field that must equal `expected`, or fail with `error` there.
     pub(super) fn header<T: PartialEq>(
         &mut self,
         name: &'static str,
@@ -330,7 +303,6 @@ pub(super) const fn boolean(item: Item<'_>) -> Option<bool> {
     }
 }
 
-/// Require `valid`, or fail with `error` at `at`.
 pub(super) fn require(
     valid: bool,
     at: &Coordinate<'_>,
@@ -343,8 +315,6 @@ pub(super) fn require(
     }
 }
 
-/// Append one head of preferred width: the initial byte `major * 32 + info`, then the
-/// big-endian argument bytes that `info` announces.
 pub(super) fn put_head(out: &mut Vec<u8>, major: u8, argument: u64) {
     let (info, width) = match argument {
         0..=23 => (u8::try_from(argument).unwrap_or_default(), 0),
@@ -357,12 +327,10 @@ pub(super) fn put_head(out: &mut Vec<u8>, major: u8, argument: u64) {
     out.extend_from_slice(&argument.to_be_bytes()[8 - width..]);
 }
 
-/// Append an unsigned integer.
 pub(super) fn put_unsigned(out: &mut Vec<u8>, value: u64) {
     put_head(out, 0, value);
 }
 
-/// Append a signed integer.
 pub(super) fn put_signed(out: &mut Vec<u8>, value: i64) {
     let magnitude = value.unsigned_abs();
     if value < 0 {
@@ -372,12 +340,10 @@ pub(super) fn put_signed(out: &mut Vec<u8>, value: i64) {
     }
 }
 
-/// Append a text string.
 pub(super) fn put_text(out: &mut Vec<u8>, text: &str) {
     put_bytes_of(out, 3, text.as_bytes());
 }
 
-/// Append a byte string.
 pub(super) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     put_bytes_of(out, 2, bytes);
 }
@@ -387,12 +353,10 @@ fn put_bytes_of(out: &mut Vec<u8>, major: u8, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// Append an array head.
 pub(super) fn put_array(out: &mut Vec<u8>, length: u64) {
     put_head(out, ARRAY, length);
 }
 
-/// Append `false`, `true` or `null`.
 pub(super) fn put_simple(out: &mut Vec<u8>, value: Option<bool>) {
     out.push(match value {
         Some(false) => 0xf4,

@@ -181,7 +181,6 @@ pub struct EvalDerivationV1 {
     pub decoded_sources: Vec<EventId>,
 }
 
-/// What the prefix already holds for one source.
 #[derive(Clone, Copy)]
 enum SourceStateV1 {
     Eligible,
@@ -199,8 +198,6 @@ const fn source_state(has_prediction: bool, has_outcome: bool) -> SourceStateV1 
     }
 }
 
-/// Source Event ids named by the `causation_id` of committed Events of one
-/// type. Legacy `eval.*` Events carry no causation and never name a source.
 #[expect(
     clippy::disallowed_types,
     reason = "ADR-113 §7: the reducer-module type list applies only inside `reducer.rs`; \
@@ -214,14 +211,11 @@ fn caused_sources(prefix: &[Event], event_type: &str) -> std::collections::HashS
         .collect()
 }
 
-/// The version-bearing envelope every Persona prediction source shares.
 #[derive(Deserialize)]
 struct SourceEnvelopeV1 {
     version: u32,
 }
 
-/// Checks 1–3 of Revision 2 Decision 1: read the envelope and its version,
-/// require a pinned mapping for it, then decode the payload completely.
 fn decode_source(
     source: &Event,
     config: &EvalDerivationConfigV1,
@@ -242,8 +236,6 @@ fn decode_source(
         })
 }
 
-/// Check 4 of Revision 2 Decision 1: `predicted_prob` is finite and within
-/// `[0, 1]` inclusive. The inclusive range excludes NaN and both infinities.
 fn valid_prediction(
     payload: PredictionSourceV1,
 ) -> Result<PredictionSourceV1, EvalIntegrityFindingKindV1> {
@@ -267,7 +259,6 @@ fn derived_draft(source: &Event, event_type: &str, payload: CanonicalBytes) -> E
     draft
 }
 
-/// Build one whole unit for an eligible source.
 fn derived_unit(source: &Event, payload: &PredictionSourceV1) -> Vec<EventDraft> {
     let prediction_id = format!("{DERIVED_PREDICTION_ID_PREFIX}{}", source.id);
     let prediction = derived_draft(
@@ -294,13 +285,8 @@ fn derived_unit(source: &Event, payload: &PredictionSourceV1) -> Vec<EventDraft>
     std::iter::once(prediction).chain(outcome).collect()
 }
 
-/// The per-pass draft budget. Units are admitted whole; once one unit does
-/// not fit, the budget closes, so a capped pass always derives the earliest
-/// eligible sources in Timeline Order.
 struct UnitBudgetV1 {
-    /// Drafts still available in this pass.
     remaining: usize,
-    /// Set when a unit did not fit; no later unit is admitted.
     closed: bool,
 }
 
@@ -323,8 +309,6 @@ impl EvalDerivationV1 {
         });
     }
 
-    /// Derive an eligible source as one whole unit within budget, or
-    /// quarantine it with the first failing check's kind.
     fn derive_eligible(
         &mut self,
         source: &Event,
@@ -342,8 +326,6 @@ impl EvalDerivationV1 {
         }
     }
 
-    /// A derived source whose prediction has no outcome: decode it to learn
-    /// whether it expects one.
     fn check_awaiting_outcome(&mut self, source: &Event, config: &EvalDerivationConfigV1) {
         self.decoded_sources.push(source.id);
         match decode_source(source, config) {
@@ -398,7 +380,6 @@ pub fn derive_eval_units(prefix: &[Event], config: &EvalDerivationConfigV1) -> E
     derivation
 }
 
-/// What one committed pass of Eval's Driver observed.
 #[derive(Clone, Debug, Default)]
 struct EvalPassDiagnosticsV1 {
     findings: Vec<EvalIntegrityFindingV1>,
@@ -462,12 +443,6 @@ pub struct EvalDerivationDriver {
     config: EvalDerivationConfigV1,
     subscriptions: [Kind; 3],
     diagnostics: EvalDiagnosticsV1,
-    /// The diagnostics of the pass staged by the latest successful `step`.
-    ///
-    /// Invariant: the host calls `commit_step` only after it commits the
-    /// pass that same `step` staged, so `commit_step` publishes exactly that
-    /// pass's diagnostics. A discarded pass is never published: its
-    /// diagnostics are replaced by the next `step` before any later commit.
     staged: Option<EvalPassDiagnosticsV1>,
 }
 
