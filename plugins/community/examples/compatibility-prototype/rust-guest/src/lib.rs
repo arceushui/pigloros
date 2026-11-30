@@ -5,7 +5,6 @@
 //! `docs/evidence/adr-061-r4-prototype.md`, so that both Components return
 //! identical results for identical inputs.
 
-// `build-fixtures.sh` writes these bindings with the pinned wit-bindgen CLI.
 include!("../generated/community_plugin.rs");
 
 use exports::pigloros::plugin::guest_v1::Guest;
@@ -19,7 +18,6 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const RANDOM_BYTES: u32 = 16;
 const TRAP_OBSERVATION: &[u8] = b"trap";
-/// The host's V1 `output-digest` domain, including its NUL.
 const OUTPUT_DIGEST_DOMAIN: &[u8] = b"PiglorOS.Plugin.Output.v1\0";
 
 struct Prototype;
@@ -60,7 +58,6 @@ fn put_digests(hasher: &mut blake3::Hasher, digests: &[Digest32]) {
     }
 }
 
-/// The V1 `output-digest` over fields 0-5 of `output`.
 fn output_digest(output: &PluginOutput) -> Digest32 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(OUTPUT_DIGEST_DOMAIN);

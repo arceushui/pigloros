@@ -32,7 +32,6 @@ fn society_projection_is_zero_output_but_uninstalled_without_epf1() -> Result<()
         Err(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
     ));
 
-    // Generated can check the empty declaration structurally, not install it.
     let binding = OutputPolicyBindingV1::from_source(
         plugin.as_ref(),
         OutputPolicySourceV1::Generated,
