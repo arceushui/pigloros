@@ -340,11 +340,49 @@ impl RequestedConfigurationEvidence {
     }
 }
 
-/// The submitted value code of each requested property the R9 §4.3 and
-/// R10 §4.3 tables fix; the static hardening properties keep their own
-/// signatures. Code 10 is valid only under the three stdio descriptor names.
+/// The submitted value code for every requested property in the R9 §4.3 and
+/// R10 §4.3 tables, including each static hardening property's signature.
 fn requested_code(name: &str) -> Option<u8> {
-    r9_requested_code(name).or_else(|| stdio_requested_code(name))
+    static_hardening_requested_code(name)
+        .or_else(|| r9_requested_code(name))
+        .or_else(|| stdio_requested_code(name))
+}
+
+/// The static `SystemdHardeningProperty` signatures from R9 §4.3.
+fn static_hardening_requested_code(name: &str) -> Option<u8> {
+    match name {
+        "DynamicUser"
+        | "NoNewPrivileges"
+        | "PrivateDevices"
+        | "PrivateIPC"
+        | "PrivateMounts"
+        | "PrivateNetwork"
+        | "ProtectKernelTunables"
+        | "ProtectKernelModules"
+        | "ProtectKernelLogs"
+        | "ProtectClock"
+        | "ProtectHostname"
+        | "RestrictSUIDSGID"
+        | "RestrictRealtime"
+        | "LockPersonality"
+        | "SendSIGKILL" => Some(0),
+        "Type"
+        | "PrivatePIDs"
+        | "PrivateUsersEx"
+        | "ProtectSystem"
+        | "ProtectHome"
+        | "ProtectControlGroupsEx"
+        | "ProtectProc"
+        | "ProcSubset"
+        | "KillMode"
+        | "StandardInput"
+        | "StandardOutput"
+        | "StandardError" => Some(1),
+        "CapabilityBoundingSet" | "AmbientCapabilities" | "RestrictNamespaces" => Some(2),
+        "UMask" => Some(3),
+        "SystemCallArchitectures" => Some(4),
+        _ => None,
+    }
 }
 
 /// The R9 §4.3 table of submitted value codes.
@@ -383,56 +421,8 @@ fn requested_codes_match(requested: &[DbusProperty]) -> bool {
         let name = property.name.as_str();
         let code = property.value.code();
         property.name != ROOT_IMAGE_POLICY
-            && requested_property_name_allowed(name)
-            && requested_code(name)
-                .map_or(code != DbusValue::Descriptor.code(), |fixed| fixed == code)
+            && requested_code(name).is_some_and(|fixed| fixed == code)
     })
-}
-
-/// R9 allows the static hardening bundle and its named dynamic rows; R10 adds
-/// only its named stdio rows. Unknown systemd properties are not RQE1 rows.
-fn requested_property_name_allowed(name: &str) -> bool {
-    requested_code(name).is_some() || static_hardening_property_name_allowed(name)
-}
-
-/// Whether `name` is one of the static `SystemdHardeningProperty` rows in
-/// R9 §4.3.
-fn static_hardening_property_name_allowed(name: &str) -> bool {
-    matches!(
-        name,
-        "Type"
-            | "DynamicUser"
-            | "NoNewPrivileges"
-            | "PrivateDevices"
-            | "PrivateIPC"
-            | "PrivateMounts"
-            | "PrivateNetwork"
-            | "PrivatePIDs"
-            | "PrivateUsersEx"
-            | "CapabilityBoundingSet"
-            | "AmbientCapabilities"
-            | "ProtectSystem"
-            | "ProtectHome"
-            | "ProtectControlGroupsEx"
-            | "ProtectKernelTunables"
-            | "ProtectKernelModules"
-            | "ProtectKernelLogs"
-            | "ProtectClock"
-            | "ProtectHostname"
-            | "ProtectProc"
-            | "ProcSubset"
-            | "RestrictNamespaces"
-            | "RestrictSUIDSGID"
-            | "RestrictRealtime"
-            | "LockPersonality"
-            | "SystemCallArchitectures"
-            | "UMask"
-            | "KillMode"
-            | "SendSIGKILL"
-            | "StandardInput"
-            | "StandardOutput"
-            | "StandardError"
-    )
 }
 
 /// Every readback entry has its R9 §4.3 or R10 §4.3 value code:

@@ -59,6 +59,16 @@ fn dbus(code: u64, payload: Value) -> Value {
     Value::Array(vec![integer(code), payload])
 }
 
+fn payload_for_dbus_code(code: u64) -> Value {
+    match code {
+        0 => Value::Bool(true),
+        1 => text("value"),
+        2 | 3 => integer(1),
+        4 => Value::Array(Vec::new()),
+        _ => Value::Null,
+    }
+}
+
 fn entry(name: &str, value: Value) -> Value {
     Value::Array(vec![text(name), value])
 }
@@ -638,6 +648,72 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
             Err(ProtocolError::InconsistentFields),
             "status {status}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn rqe1_static_hardening_properties_enforce_signatures() -> TestResult {
+    for (name, code) in [
+        ("Type", 1),
+        ("DynamicUser", 0),
+        ("NoNewPrivileges", 0),
+        ("PrivateDevices", 0),
+        ("PrivateIPC", 0),
+        ("PrivateMounts", 0),
+        ("PrivateNetwork", 0),
+        ("PrivatePIDs", 1),
+        ("PrivateUsersEx", 1),
+        ("CapabilityBoundingSet", 2),
+        ("AmbientCapabilities", 2),
+        ("ProtectSystem", 1),
+        ("ProtectHome", 1),
+        ("ProtectControlGroupsEx", 1),
+        ("ProtectKernelTunables", 0),
+        ("ProtectKernelModules", 0),
+        ("ProtectKernelLogs", 0),
+        ("ProtectClock", 0),
+        ("ProtectHostname", 0),
+        ("ProtectProc", 1),
+        ("ProcSubset", 1),
+        ("RestrictNamespaces", 2),
+        ("RestrictSUIDSGID", 0),
+        ("RestrictRealtime", 0),
+        ("LockPersonality", 0),
+        ("SystemCallArchitectures", 4),
+        ("UMask", 3),
+        ("KillMode", 1),
+        ("SendSIGKILL", 0),
+        ("StandardInput", 1),
+        ("StandardOutput", 1),
+        ("StandardError", 1),
+    ] {
+        let valid = dbus(code, payload_for_dbus_code(code));
+        assert_eq!(
+            decode(&requested_only(vec![entry(name, valid)])?),
+            Ok(()),
+            "{name} accepts its R9 signature"
+        );
+
+        let wrong_code = if code == 2 { 1 } else { 2 };
+        let invalid = dbus(wrong_code, payload_for_dbus_code(wrong_code));
+        assert_eq!(
+            decode(&requested_only(vec![entry(name, invalid.clone())])?),
+            Err(ProtocolError::InconsistentFields),
+            "{name} rejects a different R9 signature"
+        );
+        for status in [0, 2] {
+            let requested = sorted(vec![entry(name, invalid.clone())])?;
+            let readback = sorted(vec![
+                entry(name, invalid.clone()),
+                entry("RootImagePolicy", dbus(1, text("root=verity"))),
+            ])?;
+            assert_eq!(
+                decode(&record(status, Some(requested), Some(readback))?),
+                Err(ProtocolError::InconsistentFields),
+                "status {status} rejects a wrong signature for {name}"
+            );
+        }
     }
     Ok(())
 }
