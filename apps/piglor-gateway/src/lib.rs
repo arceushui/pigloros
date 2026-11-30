@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-//! `piglor-gateway` — Wave 6 local-first HTTP/WebSocket gateway (ADR-014 / #69).
 //!
 //! JSON HTTP envelope; CBOR payloads into [`pos_core::store::EventStore`]. The production serve
 //! composition ([`local_principal::local_gateway`]) requires host-bound Principal authorization
@@ -36,9 +35,6 @@ pub mod local_erasure_composition;
 pub mod local_erasure_composition;
 #[cfg(target_os = "linux")]
 pub mod local_erasure_provision;
-// Test-only. The Local erasure signing fixtures under the loader's
-// `tests/support`, shared with the loader and the key-less root tests; the
-// items are `pub` so every test that includes them may use a subset.
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -105,7 +101,7 @@ use pos_plugin_world::{
     EVENT_TYPE_ACTION_V1 as EVENT_TYPE_ACTION,
 };
 use pos_runtime::{
-    ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
+    ActionRejectionOriginV1, ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
     HumanActionAdmissionErrorV1, PluginRegistry,
 };
 use serde::{Deserialize, Serialize};
@@ -136,8 +132,6 @@ fn gateway_binding_error(
     }
 }
 
-/// Bind `plugin` to the installed EPF1 its test's bound Local mode selects
-/// (ADR-134 §7, field 9).
 #[cfg(test)]
 fn gateway_output_binding<P: Plugin>(
     plugin: &P,
@@ -166,7 +160,7 @@ fn gateway_output_binding_with_profile<P: Plugin>(
     .map_err(|error| gateway_binding_error(plugin.name(), error))
 }
 
-/// Pre-registered Prediction Ledger entry view (Redmine #58 / OKR KR4.6).
+/// Pre-registered Prediction Ledger entry view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LedgerEntryView {
     pub id: String,
@@ -260,9 +254,6 @@ mod coverage_tests {
         }
     }
 
-    /// ADR-024 Revision 1 audit: `WorldPlugin` and the Gateway action Plugin
-    /// both declare `world.action.v1`, so a composition that installs both
-    /// fails closed on the second claimant and keeps the first.
     #[test]
     fn world_plugin_and_gateway_action_plugin_cannot_share_world_actions() {
         let mut registry = PluginRegistry::new();
@@ -409,7 +400,6 @@ mod coverage_tests {
         }
     }
 
-    // Counts selected-factory invocations while delegating to the Gateway factory.
     struct CountedGatewayConfiguration {
         frozen: super::FrozenGatewayActionConfiguration,
         builds: std::cell::Cell<usize>,
@@ -442,7 +432,6 @@ mod coverage_tests {
         }
     }
 
-    // Supplies the Gateway Plugin with a foreign approver implementation.
     struct ForeignApproverConfiguration;
 
     struct ForeignWorldApprover(super::WorldPlugin);
@@ -478,7 +467,6 @@ mod coverage_tests {
         }
     }
 
-    // Supplies the actual Gateway callbacks plus a Reducer the Plugin never declares.
     struct ExtraReducerConfiguration;
 
     struct ExtraReducer;
@@ -709,15 +697,17 @@ mod coverage_tests {
         );
         assert!(matches!(
             submit(EntityId::new(), 1),
-            Err(pos_runtime::ActionSubmissionError::Rejected(
-                pos_core::ActionRejected::DomainValidationFailed(_)
-            ))
+            Err(pos_runtime::ActionSubmissionError::Rejected {
+                origin: pos_runtime::ActionRejectionOriginV1::Approver,
+                reason: pos_core::ActionRejected::DomainValidationFailed(_),
+            })
         ));
         assert!(matches!(
             submit(body, 2),
-            Err(pos_runtime::ActionSubmissionError::Rejected(
-                pos_core::ActionRejected::DomainValidationFailed(_)
-            ))
+            Err(pos_runtime::ActionSubmissionError::Rejected {
+                origin: pos_runtime::ActionRejectionOriginV1::Approver,
+                reason: pos_core::ActionRejected::DomainValidationFailed(_),
+            })
         ));
     }
 
@@ -793,8 +783,6 @@ mod coverage_tests {
         drop(gateway);
     }
 
-    /// A private 32-byte owner key in `directory`, which is created with
-    /// `mode` when it does not exist yet.
     #[cfg(unix)]
     fn private_owner_key(directory: &Path, mode: u32) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -807,9 +795,6 @@ mod coverage_tests {
         key
     }
 
-    /// Every ancestor of the owner key is checked: each is a real
-    /// directory, the key's own directory is never group- or
-    /// other-writable, and a writable directory above it must be sticky.
     #[cfg(unix)]
     #[test]
     fn owntracks_owner_key_ancestors_must_be_private_real_directories() {
@@ -819,24 +804,17 @@ mod coverage_tests {
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).test_ok();
         let root = root.path();
 
-        // A clean 0700 chain loads; the temporary directory above it may
-        // be the system's sticky world-writable one.
         let clean = private_owner_key(&root.join("clean"), 0o700);
         assert!(OwnTracksOwnerKey::load(&clean).is_ok());
-        // Mode bits outside group and other write never refuse a parent.
         let read_only = private_owner_key(&root.join("read-only"), 0o755);
         assert!(OwnTracksOwnerKey::load(&read_only).is_ok());
 
-        // A sticky world-writable directory above the key's parent is
-        // accepted.
         std::fs::create_dir(root.join("shared")).test_ok();
         let below_sticky = private_owner_key(&root.join("shared").join("private"), 0o700);
         std::fs::set_permissions(root.join("shared"), std::fs::Permissions::from_mode(0o1777))
             .test_ok();
         assert!(OwnTracksOwnerKey::load(&below_sticky).is_ok());
 
-        // The key's own directory, group- or other-writable, is refused
-        // even when sticky.
         for mode in [0o1770, 0o1707, 0o770, 0o707] {
             let parent = root.join(format!("parent-{mode:o}"));
             let key = private_owner_key(&parent, 0o700);
@@ -844,8 +822,6 @@ mod coverage_tests {
             assert!(OwnTracksOwnerKey::load(&key).is_err(), "{mode:o}");
         }
 
-        // A writable directory above the parent that is not sticky is
-        // refused.
         for mode in [0o770, 0o707] {
             let open = root.join(format!("open-{mode:o}"));
             std::fs::create_dir(&open).test_ok();
@@ -854,8 +830,6 @@ mod coverage_tests {
             assert!(OwnTracksOwnerKey::load(&key).is_err(), "{mode:o}");
         }
 
-        // A symlinked ancestor is refused although the key it reaches is
-        // private and complete.
         std::fs::create_dir(root.join("real")).test_ok();
         private_owner_key(&root.join("real").join("private"), 0o700);
         symlink(root.join("real"), root.join("link")).test_ok();
@@ -863,9 +837,6 @@ mod coverage_tests {
         assert!(std::fs::read(&through_link).is_ok());
         assert!(OwnTracksOwnerKey::load(&through_link).is_err());
 
-        // A non-directory ancestor is refused by the ancestor check itself:
-        // the file is not group- or other-writable, so only its type
-        // refuses it (through `load` the path would also fail later).
         std::fs::write(root.join("file"), [1_u8]).test_ok();
         std::fs::set_permissions(root.join("file"), std::fs::Permissions::from_mode(0o644))
             .test_ok();
@@ -1235,15 +1206,10 @@ pub struct Gateway {
     /// Whether protected operations need [`Self::authorization`] (always set
     /// with it), so a composition without its authorizer fails closed.
     authorization_required: bool,
-    /// The admission hook of the Local erasure driver, set once its task
-    /// runs (ADR-136 §6; owner decision D7 of 2026-11-18 on #1413).
     local_erasure_wake: Arc<std::sync::OnceLock<local_erasure_composition::LocalErasureTriggerV1>>,
-    /// The Decision Preview installed-profile port, quota and in-flight
-    /// slots (ADR-140).
     decision_previews: decision_preview::DecisionPreviewsV1,
 }
 
-/// Whether a composition protects its operations, and with which authorizer.
 enum GatewayProtection {
     /// The in-process harness composition: nothing is protected.
     Unprotected,
@@ -1253,7 +1219,6 @@ enum GatewayProtection {
 }
 
 impl GatewayProtection {
-    /// The authorizer and whether protected operations require one.
     fn into_parts(self) -> (Option<Arc<GatewayAuthorization>>, bool) {
         match self {
             Self::Unprotected => (None, false),
@@ -1262,10 +1227,8 @@ impl GatewayProtection {
     }
 }
 
-/// Action kinds admitted by the Gateway World approver.
 const GATEWAY_ALLOWED_ACTION_KINDS: [&str; 2] = ["impulse", "target_velocity"];
 
-/// Actuator catalogue version admitted by the Gateway World approver.
 const GATEWAY_CATALOGUE_VERSION: u32 = 1;
 
 struct GatewayActionPlugin {
@@ -1297,11 +1260,8 @@ impl pos_core::ActionApprover for GatewayWorldActionApprover {
     }
 }
 
-/// Gateway action configuration with every output-affecting default resolved.
 struct FrozenGatewayActionConfiguration {
     bodies: Vec<EntityId>,
-    // Frozen from the reviewed Gateway constants so they enter the CFG1
-    // identity; they are not operator-configurable.
     allowed_action_kinds: Vec<String>,
     catalogue_version: u32,
 }
@@ -1318,8 +1278,6 @@ impl FrozenGatewayActionConfiguration {
     }
 }
 
-// The Gateway action Plugin is built only by this factory, compiled into the
-// Gateway for its reviewed host catalogue entry.
 impl pos_runtime::InstalledPluginFactoryV1 for GatewayActionPlugin {
     type Configuration = FrozenGatewayActionConfiguration;
     type Plugin = Self;
@@ -1357,8 +1315,6 @@ impl pos_runtime::InstalledPluginFactoryV1 for GatewayActionPlugin {
     }
 }
 
-// Resolve the frozen configuration and register the reviewed Gateway entry.
-// Production and nonproduction registries differ only in `register`.
 fn gateway_action_registry_with(
     bodies: impl IntoIterator<Item = EntityId>,
     authority: Option<ConsentAuthority>,
@@ -1401,11 +1357,6 @@ fn gateway_action_registry_with_authority(
     Arc::new(gateway_action_registry_builder_for_test(bodies, authority))
 }
 
-// The production registry selects the reviewed Gateway entry with installed
-// evidence for the profile the bound execution mode selects (ADR-134 §7,
-// field 9: Local `live-local-v1`, Air-Gapped `live-air-gapped-v1`, ADR-135).
-// No installed Gateway EPF1 exists, so it fails closed; #461 owns positive
-// activation.
 fn gateway_action_registry_builder(
     bodies: impl IntoIterator<Item = EntityId>,
     authority: Option<ConsentAuthority>,
@@ -1416,16 +1367,6 @@ fn gateway_action_registry_builder(
     })
 }
 
-// Behavior fixtures have no installed profile, session pin, or production
-// registration authority. They exist only in unit tests, so they never enter
-// the release builder.
-/// Build a nonproduction Gateway registry without an installed profile or pin.
-///
-/// It selects the same reviewed catalogue entry, factory and registration
-/// step as production; only the evidence is the generated fixture source.
-///
-/// # Errors
-/// Returns an error when canonical body validation or fixture registration fails.
 #[cfg(test)]
 fn fixture_action_registry_builder(
     bodies: impl IntoIterator<Item = EntityId>,
@@ -1436,15 +1377,6 @@ fn fixture_action_registry_builder(
     })
 }
 
-/// Build a unit-test, action-capable Gateway around a verified erasure host.
-///
-/// The action registry is the fixture registration of the reviewed Gateway
-/// entry, and `authorization` is whatever the test pins: this composition is
-/// never a source of production authority (ADR-108). Production composes its
-/// authorizer only through [`Gateway::require_authorization`] (#1361).
-///
-/// # Errors
-/// Returns an error when the store, fixture registry, or Gateway cannot be built.
 #[cfg(test)]
 pub(crate) fn gateway_with_erasure_host_and_authorization(
     host: ErasureExecutionHostV1,
@@ -1471,14 +1403,11 @@ pub(crate) fn gateway_with_erasure_host_and_authorization(
     )
 }
 
-/// The Local execution mode every unit-test action composition is bound to.
 #[cfg(test)]
 fn test_local_mode() -> mode_profile::GatewayModeBindingV1 {
     mode_profile::test_binding(mode_profile::GatewayModeProfileIdV1::Local, [])
 }
 
-/// `authorization` bound to the Local mode of [`test_local_mode`], which
-/// refuses no authorizer.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn test_local_authorization(authorization: GatewayAuthorization) -> GatewayAuthorization {
@@ -1487,8 +1416,6 @@ fn test_local_authorization(authorization: GatewayAuthorization) -> GatewayAutho
         .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error.to_string())))
 }
 
-/// Bytes the Gateway configuration details spend before the bodies: the
-/// catalogue version, the allowed-kind count and each length-framed kind.
 fn gateway_configuration_details_overhead() -> usize {
     GATEWAY_ALLOWED_ACTION_KINDS
         .iter()
@@ -1497,8 +1424,6 @@ fn gateway_configuration_details_overhead() -> usize {
         })
 }
 
-/// Most bodies whose 16-byte identities still fit the configuration details
-/// after [`gateway_configuration_details_overhead`].
 fn max_gateway_bodies() -> usize {
     let available = pos_runtime::MAX_PLUGIN_CONFIGURATION_DETAILS_BYTES_V1
         .saturating_sub(gateway_configuration_details_overhead());
@@ -1566,7 +1491,6 @@ fn gateway_action_registry_with_authority_and_erasure_gate(
     Arc::new(registry)
 }
 
-/// Resource bounds applied by the local-first Gateway process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GatewayLimits {
     max_timelines: usize,
@@ -1624,7 +1548,7 @@ pub(crate) struct GenerationBoundEventPage {
     pub(crate) inventory_generation: Option<ErasureReferenceV1>,
 }
 
-/// JSON notice pushed on the event bus / WebSocket.
+/// Event metadata published to Gateway subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EventNotice {
     pub timeline_id: String,
@@ -1634,7 +1558,7 @@ pub struct EventNotice {
     pub seq: u64,
 }
 
-/// Authoritative result of one admitted human action (ADR-021 / #319).
+/// Result of one admitted human action.
 ///
 /// It carries the store's committed receipt and the committed Event that
 /// receipt names; the tentative `ActionApprover` result never leaves host
@@ -1678,10 +1602,7 @@ impl AdmittedAction {
     }
 }
 
-/// One authenticated human action request (ADR-021 / #319).
-///
-/// Exact Wave 9 route fields remain owned by #301/#306; this is the Gateway
-/// library seam every human action uses.
+/// Input to one authenticated human action admission.
 #[derive(Clone, Debug)]
 pub struct HumanActionRequest<'a> {
     /// Target Timeline identifier.
@@ -1780,9 +1701,19 @@ pub enum GatewayError {
     /// The existing `OwnTracks` owner-key file failed the activation policy.
     #[error("OwnTracks owner-key file is unavailable")]
     OwnTracksOwnerKeyUnavailable,
-    /// Proposed action was rejected by the capability check or approver (ADR-057).
+    /// Rejections that carry no registry origin: the Gateway's own route and
+    /// payload checks, and the not-admitted and contract families.
     #[error(transparent)]
     ActionRejected(#[from] ActionRejected),
+    /// The action registry, the owning approver or the approved-output check
+    /// refused a proposed action.
+    #[error("{reason}")]
+    ActionRejectedBy {
+        /// Who refused the action.
+        origin: ActionRejectionOriginV1,
+        /// The action rejection.
+        reason: ActionRejected,
+    },
     /// Human action submission requires an authenticated action principal.
     #[error("human action authorization is unavailable")]
     ActionAuthorizationUnavailable,
@@ -1866,8 +1797,6 @@ impl OwnTracksOwnerKey {
     }
 }
 
-/// Whether this platform has the owner-key file checks: they exist on Unix
-/// only, and every other platform refuses the owner key (fails closed).
 #[cfg(unix)]
 const OWNER_KEY_PLATFORM: Result<(), GatewayError> = Ok(());
 #[cfg(not(unix))]
@@ -1904,8 +1833,6 @@ fn validate_owner_key_ancestors(path: &Path) -> Result<(), GatewayError> {
             let mode = metadata.mode();
             let writable_by_group_or_other = mode & 0o022 != 0;
             let sticky = mode & 0o1000 != 0;
-            // `symlink_metadata` never reports a symlink as a directory, so
-            // this also refuses every symlinked ancestor.
             if !metadata.is_dir() || (writable_by_group_or_other && (distance == 0 || !sticky)) {
                 return Err(GatewayError::OwnTracksOwnerKeyUnavailable);
             }
@@ -1926,7 +1853,6 @@ fn owner_key_is_permissive(metadata: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         metadata.mode()
     };
-    // Without Unix permission bits every key is treated as permissive.
     #[cfg(not(unix))]
     let mode = {
         let _ = metadata;
@@ -1964,7 +1890,6 @@ impl From<executor::StoreExecutorError> for GatewayError {
     }
 }
 
-/// Map a failed action command to its stable, non-enumerating Gateway error.
 fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> GatewayError {
     match error {
         executor::ActionCommandError::Executor(error) => error.into(),
@@ -1977,10 +1902,6 @@ fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> Ga
     }
 }
 
-/// The Gateway error of a failed human-action admission.
-///
-/// Every `HumanActionAdmissionErrorV1` variant has its own arm and the match
-/// has no wildcard, so a new variant fails to compile until it is routed here.
 fn human_admission_failure(error: HumanActionAdmissionErrorV1, maximum: u64) -> GatewayError {
     match error {
         HumanActionAdmissionErrorV1::Submission(error) => error.into(),
@@ -1999,10 +1920,6 @@ fn human_admission_failure(error: HumanActionAdmissionErrorV1, maximum: u64) -> 
     }
 }
 
-/// A failed dependency declaration names no protected record: an exhausted set
-/// is a permanent per-Timeline limit and every other fault is a host fault.
-/// The match has no wildcard, so a new `FactualDependencyErrorV1` variant fails
-/// to compile until it is routed here.
 const fn dependency_declaration_error(error: FactualDependencyErrorV1) -> GatewayError {
     match error {
         FactualDependencyErrorV1::SetExhausted => GatewayError::DependencySetExhausted,
@@ -2013,8 +1930,6 @@ const fn dependency_declaration_error(error: FactualDependencyErrorV1) -> Gatewa
     }
 }
 
-/// The Gateway error family of a not-admitted store outcome, numbered so
-/// [`NOT_ADMITTED_ERRORS`] is indexed by it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NotAdmitted {
     PolicyUnavailable = 0,
@@ -2027,45 +1942,33 @@ enum NotAdmitted {
 }
 
 impl NotAdmitted {
-    /// The number of families: the last variant's discriminant plus one.
     const COUNT: usize = Self::Rejected as usize + 1;
 }
 
-/// The family of every outcome kind, indexed by
-/// [`pos_core::PipelineOutcomeKindV1`]. Its length is the kind count; the
-/// oracle test `every_outcome_kind_routes_through_the_family_table` fails to
-/// compile until a new outcome is routed here.
-///
-/// The executor turns a store revocation or expiry into a pending denial
-/// that is answered only once recorded; one that arrives here unrecorded is
-/// a host fault, never an answered denial.
 const NOT_ADMITTED_FAMILIES: [NotAdmitted; pos_core::PipelineOutcomeKindV1::COUNT] = [
-    NotAdmitted::Rejected,          // Rejected
-    NotAdmitted::Stale,             // InvalidObservation
-    NotAdmitted::HostFault,         // AuthorityRevoked
-    NotAdmitted::HostFault,         // AuthorityExpired
-    NotAdmitted::PolicyUnavailable, // PolicyIndeterminate
-    NotAdmitted::LimitReached,      // ResourceExhausted
-    NotAdmitted::Rejected,          // InvalidPluginResult
-    NotAdmitted::Rejected,          // InvalidProviderResult
-    NotAdmitted::Stale,             // DomainConflict
-    NotAdmitted::Stale,             // AdmissionConflict
-    NotAdmitted::Rejected,          // Committed
-    NotAdmitted::Rejected,          // RecoveredDuplicate
-    NotAdmitted::HostFault,         // InvalidDependencyDeclaration
-    NotAdmitted::SetExhausted,      // DependencySetExhausted
-    NotAdmitted::ModeBindingStale,  // ModeBindingStale
+    NotAdmitted::Rejected,
+    NotAdmitted::Stale,
+    NotAdmitted::HostFault,
+    NotAdmitted::HostFault,
+    NotAdmitted::PolicyUnavailable,
+    NotAdmitted::LimitReached,
+    NotAdmitted::Rejected,
+    NotAdmitted::Rejected,
+    NotAdmitted::Stale,
+    NotAdmitted::Stale,
+    NotAdmitted::Rejected,
+    NotAdmitted::Rejected,
+    NotAdmitted::HostFault,
+    NotAdmitted::SetExhausted,
+    NotAdmitted::ModeBindingStale,
 ];
 
 const _: () = assert!(NOT_ADMITTED_FAMILIES.len() == pos_core::PipelineOutcomeKindV1::COUNT);
 
-/// Classify every outcome by its kind.
 fn not_admitted_family(outcome: &PipelineOutcomeV1) -> NotAdmitted {
     family_of_kind(outcome.kind())
 }
 
-/// The family of one outcome kind; a kind past the table fails closed as a
-/// host fault.
 fn family_of_kind(kind: pos_core::PipelineOutcomeKindV1) -> NotAdmitted {
     NOT_ADMITTED_FAMILIES
         .get(kind as usize)
@@ -2073,17 +1976,10 @@ fn family_of_kind(kind: pos_core::PipelineOutcomeKindV1) -> NotAdmitted {
         .unwrap_or(NotAdmitted::HostFault)
 }
 
-/// A store outcome names no protected record: an unavailable policy reuses the
-/// authorization error, an unrecorded authority denial and the dependency
-/// faults are a host fault and a
-/// permanent per-Timeline limit, and a stale cursor or domain state is one shape.
 fn action_not_admitted_error(outcome: &PipelineOutcomeV1, maximum: u64) -> GatewayError {
     not_admitted_error(not_admitted_family(outcome), maximum)
 }
 
-/// The stable Gateway error of each family, indexed by [`NotAdmitted`]. The
-/// oracle test `every_family_routes_through_the_error_table` fails to compile
-/// until a new family is routed here.
 const NOT_ADMITTED_ERRORS: [fn(u64) -> GatewayError; NotAdmitted::COUNT] = [
     |_| GatewayError::AuthorizationUnavailable,
     |maximum| GatewayError::EventLimitReached { maximum },
@@ -2100,13 +1996,10 @@ const NOT_ADMITTED_ERRORS: [fn(u64) -> GatewayError; NotAdmitted::COUNT] = [
 
 const _: () = assert!(NOT_ADMITTED_ERRORS.len() == NotAdmitted::COUNT);
 
-/// The admission-unavailable answer of a family past the table.
 const fn admission_unavailable(_maximum: u64) -> GatewayError {
     GatewayError::ActionAdmissionUnavailable
 }
 
-/// The stable Gateway error of one family; a family past the table fails
-/// closed as admission-unavailable.
 fn not_admitted_error(family: NotAdmitted, maximum: u64) -> GatewayError {
     NOT_ADMITTED_ERRORS
         .get(family as usize)
@@ -2117,7 +2010,9 @@ fn not_admitted_error(family: NotAdmitted, maximum: u64) -> GatewayError {
 impl From<ActionSubmissionError> for GatewayError {
     fn from(error: ActionSubmissionError) -> Self {
         match error {
-            ActionSubmissionError::Rejected(error) => error.into(),
+            ActionSubmissionError::Rejected { origin, reason } => {
+                Self::ActionRejectedBy { origin, reason }
+            }
             ActionSubmissionError::ErasureOperationUnavailable => {
                 CoreError::ErasureContainmentUnavailable.into()
             }
@@ -2322,10 +2217,6 @@ impl Gateway {
         .schedule_startup_consent_cleanup())
     }
 
-    /// Wrap an existing store backend.
-    ///
-    /// Human action submission is intentionally disabled until the host supplies
-    /// both a World body catalogue and a provider-neutral [`GatewayAuthorization`].
     #[must_use]
     #[cfg(test)]
     pub(crate) fn new(store: Box<dyn EventStore>) -> Self {
@@ -2357,15 +2248,6 @@ impl Gateway {
         .schedule_startup_consent_cleanup()
     }
 
-    /// Wrap a store after binding the host-owned erasure containment gate.
-    ///
-    /// Binding happens before the bounded `StoreExecutor` starts, so every
-    /// Gateway append/read/export command observes the same gate as direct
-    /// [`pos_core::store::EventStore`] consumers.
-    ///
-    /// # Errors
-    /// Returns a store error when the supplied gate cannot be bound before the
-    /// Gateway executor starts.
     #[cfg(test)]
     pub(crate) fn new_with_erasure_gate(
         mut store: Box<dyn EventStore>,
@@ -2393,11 +2275,10 @@ impl Gateway {
 
     /// Construct an unprotected Gateway for an in-process test harness.
     ///
-    /// Every operation is served without a Principal decision. It exists for
-    /// the gateway-client-conformance `open` composition and the
-    /// non-interference harnesses only; no binary path composes it (a
-    /// structure test checks this), and production composes
-    /// [`local_principal::local_gateway`].
+    /// Every operation is served without a Principal decision. The
+    /// gateway-client-conformance adapter and non-interference harnesses use
+    /// it for their open composition. The Gateway's production binaries
+    /// compose [`local_principal::local_gateway`] instead.
     ///
     /// # Errors
     /// Returns a store error if the recovered host cannot be bound.
@@ -2406,19 +2287,6 @@ impl Gateway {
         Self::with_empty_registry(host, GatewayProtection::Unprotected)
     }
 
-    /// Construct a Gateway whose executor exclusively owns the recovered
-    /// erasure host and its [`pos_core::store::EventStore`] adapter.
-    ///
-    /// The Gateway receives only the host's read-only containment view for
-    /// Plugin/action checks. All [`pos_core::store::EventStore`] effects remain in the host-owned
-    /// single-consumer command stream.
-    ///
-    /// Every protected operation requires `authorization`; without it (an
-    /// unprovisioned host) each answers `401`. Actions also need an
-    /// installed World action catalogue (#461).
-    ///
-    /// # Errors
-    /// Returns a store error if the recovered host cannot be bound.
     pub(crate) fn new_with_erasure_host(
         host: ErasureExecutionHostV1,
         authorization: Option<GatewayAuthorization>,
@@ -2429,7 +2297,6 @@ impl Gateway {
         )
     }
 
-    /// The Gateway over `host` without a World action catalogue.
     fn with_empty_registry(
         host: ErasureExecutionHostV1,
         protection: GatewayProtection,
@@ -2458,12 +2325,11 @@ impl Gateway {
     ///
     /// The host remains the exclusive owner of the [`pos_core::store::EventStore`]; the action
     /// registry receives only the same read-only containment gate used by the
-    /// host command stream. Provider authentication and ADR-059 authorization
-    /// therefore cannot enable a proposed action outside ADR-060 containment.
+    /// host command stream. Provider authentication and Gateway authorization
+    /// therefore cannot enable a proposed action outside host containment.
     ///
-    /// The bound execution mode `mode` selects the registration profile
-    /// (ADR-134 §7) and enters the execution-profile security revision of
-    /// every admission (§6).
+    /// The bound execution mode `mode` selects the registration profile and
+    /// enters every admission's execution-profile security revision.
     ///
     /// # Errors
     /// Returns [`CoreError::ModeBindingStale`] when the host's store is not
@@ -2506,14 +2372,6 @@ impl Gateway {
         )
     }
 
-    /// Construct authenticated local `OwnTracks` ingress behind one recovered
-    /// host-owned Gateway store and erasure containment gate.
-    ///
-    /// `OwnTracks` ingress is independently authenticated by its owner key;
-    /// every other protected operation requires `authorization`.
-    ///
-    /// # Errors
-    /// Returns a store error if the recovered host cannot be bound.
     pub(crate) fn new_with_owntracks_erasure_host(
         host: ErasureExecutionHostV1,
         owner_key: &OwnTracksOwnerKey,
@@ -2540,18 +2398,6 @@ impl Gateway {
         )
     }
 
-    /// Construct the local Fork-admission Gateway: its executor owns the one
-    /// recovered erasure host of the store together with the private
-    /// ADR-109 revision 9 Fork-admission slot.
-    ///
-    /// The returned submitter is the only handle that can submit the
-    /// Fork-admission commands; the Gateway and its HTTP routes never hold
-    /// it. With an owner key the Gateway also accepts authenticated local
-    /// `OwnTracks` ingress, as `new_with_owntracks_erasure_host` does.
-    ///
-    /// # Errors
-    /// Returns a store error if the recovered host cannot bind the Gateway's
-    /// independently owned consent authority.
     pub(crate) fn new_with_fork_admission_erasure_host(
         host: ErasureExecutionHostV1,
         owntracks_owner_key: Option<&OwnTracksOwnerKey>,
@@ -2581,7 +2427,6 @@ impl Gateway {
         Ok((gateway, submitter))
     }
 
-    /// Wrap a store and configure the World body catalogue used for actions.
     #[must_use]
     #[cfg(test)]
     pub(crate) fn new_with_world_bodies(
@@ -2616,15 +2461,6 @@ impl Gateway {
         .schedule_startup_consent_cleanup()
     }
 
-    /// Wrap a store with World bodies and a provider-neutral host authorizer.
-    ///
-    /// The authorizer owns adapter evidence and the current authority snapshot;
-    /// the Gateway never receives credentials or turns adapter output into
-    /// policy.  Proposed actions and configured protected reads use this seam.
-    ///
-    /// Test-only: the store has no authority ports, so every denial fails
-    /// closed as unavailable evidence (503) and is never answered as a
-    /// denial. No production composition can build it.
     #[must_use]
     #[cfg(test)]
     pub(crate) fn new_with_world_bodies_and_authorization(
@@ -2669,10 +2505,6 @@ impl Gateway {
         .schedule_startup_consent_cleanup()
     }
 
-    /// Construct the only Gateway shape that can submit core geographic admission.
-    ///
-    /// This does not register an HTTP route or widen generic ingress. Callers
-    /// must already hold a backend implementing the dedicated core capability.
     #[must_use]
     #[cfg(test)]
     pub(crate) fn new_with_geo_location_admission<S>(store: S) -> Self
@@ -2707,10 +2539,6 @@ impl Gateway {
         .schedule_startup_consent_cleanup()
     }
 
-    /// Construct the Gateway shape that accepts authenticated local `OwnTracks` ingress.
-    ///
-    /// This does not register an HTTP route. The private executor performs
-    /// authentication, rate limiting, and geographic admission in one queue turn.
     #[must_use]
     #[cfg(test)]
     pub(crate) fn new_with_owntracks_ingress(
@@ -2746,12 +2574,6 @@ impl Gateway {
         .schedule_startup_consent_cleanup()
     }
 
-    /// Construct the authenticated local `OwnTracks` Gateway with a shared
-    /// host-owned erasure containment gate.
-    ///
-    /// # Errors
-    /// Returns a store error when the host-owned erasure gate cannot be bound
-    /// to the supplied `SQLite` store.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn new_with_owntracks_ingress_and_erasure_gate(
@@ -2820,14 +2642,6 @@ impl Gateway {
         .schedule_startup_consent_cleanup()
     }
 
-    /// Submit one already-authorized core geographic admission request.
-    ///
-    /// The generic Gateway action and HTTP paths cannot construct this command.
-    /// A notice is published only for a definite newly accepted Event.
-    ///
-    /// # Errors
-    /// Returns a bounded executor or store error when admission cannot run.
-    ///
     async fn admit_geo_location_from_core(
         &self,
         request: GeoLocationAdmissionRequestV1,
@@ -2846,7 +2660,7 @@ impl Gateway {
     ///
     /// The host reads the authoritative logical head while holding the same
     /// per-Timeline lock used by grant and revocation writes. The token is
-    /// checked against that head and the grant's ADR-026 geographic floor
+    /// checked against that head and the grant's geographic resolution floor
     /// before the dedicated geographic store capability is invoked.
     ///
     /// # Errors
@@ -2876,12 +2690,6 @@ impl Gateway {
         admission
     }
 
-    /// Authenticate, rate-limit, and admit one minimized `OwnTracks` update.
-    ///
-    /// A notice is published only for a definite newly accepted Event.
-    ///
-    /// # Errors
-    /// Returns a bounded executor or store error when ingress cannot run.
     pub(crate) async fn admit_owntracks_ingress(
         &self,
         basic_handle: [u8; 32],
@@ -2911,7 +2719,7 @@ impl Gateway {
         Ok(result)
     }
 
-    /// Subscribe to live append notices (WebSocket / tests).
+    /// Subscribe to event notices published by this Gateway.
     ///
     /// Slow subscribers can see [`broadcast::error::RecvError::Lagged`]; resync via
     /// the bounded HTTP poll — the store is authoritative.
@@ -2945,8 +2753,6 @@ impl Gateway {
         self.authorization_required
     }
 
-    /// Whether this Gateway requires an authorizer it does not have (an
-    /// unprovisioned host), so every protected route answers `401`.
     pub(crate) const fn is_unprovisioned(&self) -> bool {
         self.authorization_required && self.authorization.is_none()
     }
@@ -2996,7 +2802,7 @@ impl Gateway {
 
     /// Create a root Timeline, owned by `owner` when one is given.
     ///
-    /// The owner is recorded at creation (ADR-136 §1). It is only ever the
+    /// The owner is recorded at creation. It is only ever the
     /// actor a decision admitted ([`operation::AdmittedActorV1`]): a
     /// protected composition passes it, and an unprotected one creates an
     /// unowned root. Forks, imported child
@@ -3026,15 +2832,10 @@ impl Gateway {
             .await?)
     }
 
-    /// The host Timelines of this Gateway's store.
     pub(crate) fn host_timelines(&self) -> host_timelines::HostTimelinesV1 {
         self.store.host_timelines()
     }
 
-    /// `timeline`, unless it is a host Timeline (#309, ADR-136 §4a): only
-    /// the host's own seams read or append one, so a client append, read or
-    /// action naming it is `404 not-found-or-unavailable`, exactly as for a
-    /// Timeline the store does not hold.
     fn client_timeline(&self, timeline: TimelineId) -> Result<TimelineId, GatewayError> {
         if self.host_timelines().contains(timeline) {
             Err(GatewayError::ResourceUnavailable)
@@ -3107,11 +2908,6 @@ impl Gateway {
             .await
     }
 
-    /// Append one Gateway-owned consent revocation at its durable fence,
-    /// recording `key` as the revocation Event's correlation identity (#309).
-    ///
-    /// # Errors
-    /// Returns a closed Timeline, fence, or bounded append error.
     pub(crate) async fn issue_keyed_consent_revocation(
         &self,
         timeline_id: &str,
@@ -3276,8 +3072,6 @@ impl Gateway {
         }
         let id =
             parse_timeline_id(timeline_id).and_then(|timeline| self.client_timeline(timeline))?;
-        // A cursor is derived only from visible Events. Scan in bounded chunks
-        // so protected Events cannot hide later public Events in the same page.
         let mut next_seq = from_seq.max(1);
         let mut scanned = 0usize;
         let mut visible = Vec::with_capacity(limit + 1);
@@ -3413,17 +3207,9 @@ impl Gateway {
             Ok(timeline) => timeline,
             Err(error) => return Err(error),
         };
-        // A request envelope bound to another read is malformed input, not
-        // an authority decision, so it is never answered as a denial.
         if !request.targets_read(target_timeline, from_seq, limit) {
             return Err(GatewayError::InvalidAuthorizationRequest);
         }
-        // The public request is an input envelope, not authority to choose the
-        // operation being authorized. Rebuild the complete read semantics from
-        // the host route so an action-shaped request cannot be relabeled as a
-        // read by changing only its target coordinates. Subject-controlled
-        // Event families are rejected by the bounded read before release;
-        // this seam never trusts caller-provided `NotRequired` consent.
         let request = GatewayAuthorizationRequest::read(
             request.actor_entity_id,
             target_timeline,
@@ -3433,8 +3219,6 @@ impl Gateway {
         );
         let fence = self.current_fence(authorization).await;
         if let Err(error) = fence.authorize(authorization, request) {
-            // The denial's evidence is written after the fence is released,
-            // so an authority replacement never waits behind it.
             drop(fence);
             return Err(self.authorization_failure(authorization, error).await);
         }
@@ -3482,10 +3266,6 @@ impl Gateway {
         Ok(page.events)
     }
 
-    /// Append one `world.action.v1` draft. `payload` is bounded JSON → CBOR.
-    ///
-    /// # Errors
-    /// Returns store / id / unsupported-type errors.
     #[cfg(test)]
     pub(crate) async fn append_action(
         &self,
@@ -3508,7 +3288,7 @@ impl Gateway {
     }
 
     /// Submit one human action through Principal authorization and atomic
-    /// host admission (ADR-021 / #319).
+    /// host admission.
     ///
     /// The authenticated Principal is authorized before the owning Plugin's
     /// `ActionApprover` runs. Inside one store command the Gateway rechecks
@@ -3577,16 +3357,11 @@ impl Gateway {
             }
             Err(error) => Err(executor::ActionCommandError::Authorization(error)),
         };
-        // A denial's evidence is written after the fence is released, so an
-        // authority replacement never waits behind it.
         drop(fence);
         self.admission_outcome(&authorization, admitted, maximum)
             .await
     }
 
-    /// The answer to one admission attempt: the committed action, an
-    /// authorization failure answered through [`Self::authorization_failure`],
-    /// or the stable error of any other refusal.
     async fn admission_outcome(
         &self,
         authorization: &Arc<GatewayAuthorization>,
@@ -3605,11 +3380,6 @@ impl Gateway {
         }
     }
 
-    /// Answer one failed authorization. A denied decision is answered only
-    /// after its ADN1 record is committed in the authority store by its own
-    /// store command, outside the commit fence; a Principal or host over its
-    /// denial-record bound is answered `resource-limit-exceeded` without a
-    /// store write; every other failure keeps its stable error.
     async fn authorization_failure(
         &self,
         authorization: &Arc<GatewayAuthorization>,
@@ -3623,7 +3393,6 @@ impl Gateway {
         }
     }
 
-    /// Record one pending denial under the denial-record bound and answer it.
     async fn recorded_denial(
         &self,
         authorization: &Arc<GatewayAuthorization>,
@@ -3647,12 +3416,6 @@ impl Gateway {
         }
     }
 
-    /// Wait for every operation admitted under the authority fence (a
-    /// detached mutation task included) to complete before the store stops.
-    ///
-    /// The wait is bounded by the shutdown deadline: an operation still
-    /// running then (a hung Ledger write, for example) is reported and
-    /// abandoned, and the store shuts down under it.
     async fn wait_for_admitted_operations(&self) {
         let Some(authorization) = &self.authorization else {
             return;
@@ -3673,8 +3436,6 @@ impl Gateway {
         }
     }
 
-    /// Record the unrecorded suppression counts once before the store stops;
-    /// a count the store cannot take stays pending.
     async fn flush_denial_markers_before_shutdown(&self) {
         if let Some(authorization) = &self.authorization {
             let store = self.store.clone();
@@ -3686,11 +3447,6 @@ impl Gateway {
         }
     }
 
-    /// Flush a saturated window's markers when it expires, so a flood
-    /// followed by silence still leaves its count. One timer is armed per
-    /// window, at its first suppression; it holds only a weak store handle
-    /// and the authorizer, never the Gateway, so a Gateway dropped without a
-    /// shutdown is not kept alive by it.
     fn schedule_denial_flush(
         &self,
         authorization: &Arc<GatewayAuthorization>,
@@ -3807,30 +3563,26 @@ impl Gateway {
         }
     }
 
-    /// Append one `society.signal` (fan-out convenience for #71).
+    /// Append one `society.signal` event.
     ///
     /// # Errors
-    /// Returns store / id errors.
+    /// Returns a Gateway error if the Timeline or entity ID is invalid, the
+    /// client Timeline is unavailable, the payload or response exceeds its
+    /// bound, the event limit is reached, or the store operation fails.
     pub async fn append_signal(
         &self,
         timeline_id: &str,
         entity_id: &str,
         signal: &SocietySignal,
     ) -> Result<Event, GatewayError> {
-        let timeline =
-            parse_timeline_id(timeline_id).and_then(|timeline| self.client_timeline(timeline))?;
-        let entity = parse_entity_id(entity_id)?;
+        let (timeline, entity) = parse_timeline_id(timeline_id)
+            .and_then(|timeline| self.client_timeline(timeline))
+            .and_then(|timeline| parse_entity_id(entity_id).map(|entity| (timeline, entity)))?;
         let draft = draft_signal(entity, signal);
         debug_assert_eq!(draft.event_type.as_str(), EVENT_TYPE_SIGNAL);
         self.append_draft(timeline, draft).await
     }
 
-    /// The owned-Event ceiling uses this Timeline's store head. Logical Events
-    /// inherited by a Fork are readable but do not consume the Fork's ceiling.
-    ///
-    /// `timeline` is never taken from a client as is: every caller passes it
-    /// through [`Self::client_timeline`] first, so no client append reaches
-    /// a host Timeline.
     async fn append_draft(
         &self,
         timeline: TimelineId,
@@ -3846,8 +3598,6 @@ impl Gateway {
                 maximum: MAX_EVENTS_RESPONSE_BYTES,
             });
         }
-        // Fan out only after the committed command returns so subscribers can
-        // safely issue a follow-up read.
         let event = {
             let mut committed = match self
                 .store
@@ -3985,8 +3735,6 @@ impl Gateway {
     }
 }
 
-/// Whole seconds until a retry may succeed: a partial second rounds up, and
-/// a retry is never advertised sooner than one second.
 fn whole_retry_seconds(retry_after: std::time::Duration) -> u64 {
     retry_after
         .as_secs()
@@ -3994,14 +3742,8 @@ fn whole_retry_seconds(retry_after: std::time::Duration) -> u64 {
         .max(1)
 }
 
-/// Pause before the one retry of a failed window flush.
 const DENIAL_FLUSH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Write one batch of denial evidence and settle its markers: a marker whose
-/// record committed is acknowledged, every other handed-out count (store
-/// fault, full log, dropped or unknown command) returns to pending for a
-/// later marker. An unknown outcome may thus be counted twice, never zero
-/// times.
 async fn write_denial_evidence(
     store: &executor::StoreExecutor,
     authorization: &Arc<GatewayAuthorization>,
@@ -4020,11 +3762,6 @@ async fn write_denial_evidence(
     receipt
 }
 
-/// Run [`write_denial_evidence`] on its own task and await it. A caller
-/// dropped mid-await (a client disconnect) cannot interrupt the hand-out,
-/// store write and settlement, while an awaiting caller still answers the
-/// denial only after its record committed. A task that cannot finish is
-/// answered as unavailable evidence.
 async fn write_denial_evidence_detached(
     store: executor::StoreExecutor,
     authorization: Arc<GatewayAuthorization>,
@@ -4039,9 +3776,6 @@ async fn write_denial_evidence_detached(
     .unwrap_or(Ok(None))
 }
 
-/// Record every pending suppression count as markers; nothing is written
-/// when no count is pending. Returns whether every marker this flush handed
-/// out committed, so counts suppressed meanwhile never cause a retry.
 async fn flush_denial_markers(
     store: &executor::StoreExecutor,
     authorization: &Arc<GatewayAuthorization>,
@@ -4054,8 +3788,6 @@ async fn flush_denial_markers(
             .is_ok_and(|receipt| receipt.committed().len() == handed_out)
 }
 
-/// Flush through `store` while its executor is alive; an executor that is
-/// gone (its Gateway was dropped) leaves nothing to write to.
 async fn flush_denial_markers_if_live(
     store: &executor::WeakStoreExecutor,
     authorization: &Arc<GatewayAuthorization>,
@@ -4066,10 +3798,6 @@ async fn flush_denial_markers_if_live(
     }
 }
 
-/// Wait for a saturated window to expire, then flush its counts, retrying
-/// once after [`DENIAL_FLUSH_RETRY_DELAY`] when a marker did not commit.
-/// Counts a store still refuses stay pending for the next window, flush or
-/// shutdown.
 async fn flush_expired_denial_window(
     store: &executor::WeakStoreExecutor,
     authorization: &Arc<GatewayAuthorization>,
@@ -4082,9 +3810,6 @@ async fn flush_expired_denial_window(
     }
 }
 
-/// The stable error of an authorization failure that is not answered as a
-/// recorded denial: a denial that has not been recorded fails closed as
-/// unavailable evidence.
 const fn map_authorization_error(error: &GatewayAuthorizationError) -> GatewayError {
     match error {
         GatewayAuthorizationError::AuthenticationUnavailable
@@ -4240,8 +3965,6 @@ pub(crate) fn event_cursor(
     )
 }
 
-/// Serialize the exact wire fields derived from a draft, using the longest
-/// possible sequence number and fixed-width ULID placeholders.
 fn draft_event_response_len(draft: &EventDraft) -> usize {
     let payload = draft.payload.as_slice();
     let view = EventView {
@@ -4495,9 +4218,6 @@ mod tests {
         drop(gateway);
     }
 
-    /// ADR-134 §7: registration follows the bound mode's selection (Local
-    /// `live-local-v1`, Air-Gapped `live-air-gapped-v1`, ADR-135) and fails
-    /// closed in both modes until #461 installs an EPF1.
     #[tokio::test]
     async fn action_capable_host_gateway_fails_closed_without_installed_epf1() {
         for mode in [
@@ -4522,8 +4242,6 @@ mod tests {
         }
     }
 
-    /// The exhaustive oracle of the family table: a new outcome kind fails to
-    /// compile here until it is routed.
     const fn oracle_family(kind: pos_core::PipelineOutcomeKindV1) -> NotAdmitted {
         match kind {
             pos_core::PipelineOutcomeKindV1::Rejected
@@ -4546,8 +4264,6 @@ mod tests {
         }
     }
 
-    /// The exhaustive successor of each variant, `None` after the last: a new
-    /// variant fails to compile here until it joins the walk.
     const fn next_kind(
         variant: pos_core::PipelineOutcomeKindV1,
     ) -> Option<pos_core::PipelineOutcomeKindV1> {
@@ -4618,8 +4334,6 @@ mod tests {
         assert_eq!(last as usize, pos_core::PipelineOutcomeKindV1::COUNT - 1);
     }
 
-    /// The exhaustive oracle of the error table: a new family fails to
-    /// compile here until it is routed.
     fn oracle_error(family: NotAdmitted, maximum: u64) -> GatewayError {
         match family {
             NotAdmitted::PolicyUnavailable => GatewayError::AuthorizationUnavailable,
@@ -4634,8 +4348,6 @@ mod tests {
         }
     }
 
-    /// The exhaustive successor of each variant, `None` after the last: a new
-    /// variant fails to compile here until it joins the walk.
     const fn next_family(variant: NotAdmitted) -> Option<NotAdmitted> {
         match variant {
             NotAdmitted::PolicyUnavailable => Some(NotAdmitted::LimitReached),
@@ -4671,9 +4383,6 @@ mod tests {
         ));
     }
 
-    /// ADR-134 rev 5 M4 and D10: the handle must name the binding the host's
-    /// store records, and Air-Gapped refuses an authorizer that does not read
-    /// its authority from that one bound store.
     #[test]
     fn host_gateway_constructor_refuses_another_store_or_a_storeless_authorizer() {
         use crate::mode_profile::{test_binding, test_bound_host, GatewayModeProfileIdV1};
@@ -4851,8 +4560,6 @@ mod tests {
         Gateway::new(open_store(StoreConfig::Memory).test_ok())
     }
 
-    /// No client append, through any seam, reaches a host Timeline
-    /// (ADR-136 §4a): an action naming one is refused before the store.
     #[tokio::test]
     async fn an_action_append_never_reaches_a_host_timeline() {
         let gateway = memory_gw();
@@ -5414,7 +5121,10 @@ mod tests {
         );
         assert!(matches!(
             gateway.submit_proposed_action(timeline_id, malformed).await,
-            Err(GatewayError::ActionRejected(_))
+            Err(GatewayError::ActionRejectedBy {
+                origin: ActionRejectionOriginV1::Approver,
+                reason: ActionRejected::DomainValidationFailed(_),
+            })
         ));
     }
 
@@ -5739,7 +5449,6 @@ mod tests {
             .create_timeline("generationless-cursor", None)
             .await
             .test_ok();
-        // A cursor issued by an unhosted Gateway cannot continue under a host.
         let cursor = EventPageCursor {
             timeline_id: timeline.id(),
             from_seq: Seq::from_u64(1),
@@ -6486,8 +6195,6 @@ mod tests {
             submit_subject_action(&gateway, &timeline_id, (subject, body), 0, "device-1:42").await;
         assert!(!first.duplicate());
 
-        // More admitted-action receipts than the revocation and the first
-        // scheduled cleanup batch remove, so the worker must requeue the scope.
         for index in 1..=CONSENT_DEDUP_CLEANUP_BATCH.get().saturating_mul(2) {
             let result = submit_subject_action(
                 &gateway,
@@ -7475,12 +7182,6 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn scan_chunk_of_maximum_events_fits_the_page_byte_budget() {
-        // One scan chunk holds `MAX_EVENTS_PER_POLL + 1` Events and must
-        // budget each at the per-Event payload and type maxima. Sixty-one
-        // maximum Events are the fewest whose bytes exceed
-        // `(MAX_EVENTS_PER_POLL + 1) * (MAX_EVENT_PAYLOAD_BYTES -
-        // MAX_EVENT_TYPE_BYTES)`, so a budget that subtracts the type
-        // allowance instead of adding it refuses this page.
         const EVENTS: usize = 61;
         const _: () = assert!(
             EVENTS * (MAX_EVENT_PAYLOAD_BYTES + MAX_EVENT_TYPE_BYTES)
@@ -7762,8 +7463,6 @@ mod tests {
                 json_to_cbor(&serde_json::json!({})),
             )
         };
-        // The first scan chunk holds exactly one public Event and is full, so
-        // only a further chunk can reveal whether another public Event exists.
         let mut drafts = vec![draft(EVENT_TYPE_ACTION)];
         drafts.extend((0..MAX_EVENTS_PER_POLL).map(|_| draft("persona.profile")));
         drafts.push(draft(EVENT_TYPE_ACTION));
@@ -8144,7 +7843,6 @@ mod tests {
         drop(unavailable);
     }
 
-    /// A Gateway with no authorizer over a [`ScriptedStore`] in `mode`.
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn scripted_gateway(mode: ScriptMode) -> Gateway {
         Gateway {
@@ -8440,8 +8138,6 @@ mod tests {
             canonical.clone(),
             Kind::new("world.action.submit"),
         );
-        // The legacy type is outside the Principal's authority, so it is
-        // denied before any Plugin approval.
         let error = gateway
             .submit_proposed_action(&timeline_id, legacy)
             .await
@@ -8500,7 +8196,6 @@ mod tests {
         };
         let payload = action.encode().test_ok();
 
-        // Valid proposal
         let valid = ProposedAction::new(
             Kind::new(EVENT_TYPE_ACTION),
             actor,
@@ -8514,7 +8209,6 @@ mod tests {
         assert_eq!(action.event().entity, actor);
         assert_eq!(action.event().event_type.as_str(), EVENT_TYPE_ACTION);
 
-        // Capability mismatch
         let bad_cap = ProposedAction::new(
             Kind::new(EVENT_TYPE_ACTION),
             actor,
@@ -8530,7 +8224,6 @@ mod tests {
             GatewayError::AuthorizationDenied(denial) if denial.denial() == GatewayAuthorityDenial::Unauthorized
         ));
 
-        // Approver rejection
         let invalid = ProposedAction::new(
             Kind::new(EVENT_TYPE_ACTION),
             actor,

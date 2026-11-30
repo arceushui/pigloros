@@ -1,8 +1,6 @@
-//! The G-OPS capture adapters of the non-interference harness (ADR-062
-//! Revision 8 slice N3, #1231; owner note
-//! `ADR-062_R8_NonInterference_Operations`).
+//! G-OPS capture adapters for the non-interference harness.
 //!
-//! Four ADR-059 rows are captured here, all over the same subject:
+//! Four operational observations are captured here, all over the same subject:
 //!
 //! - `NI-CACHE-002`: the authorization cache of a host-owned
 //!   [`pos_runtime::ErasureExecutionHostV1`] (its hit, miss and eviction
@@ -47,7 +45,7 @@
 //! The authoritative and public facets are the same closed records, built
 //! only from the subject run, the host's closed categories and counts, and
 //! the row's declared bounds; they are byte-exact. Each operational facet is
-//! the raw typed capture of the row's #181 profile: the run's own
+//! the raw typed capture of the row's profile: the run's own
 //! wall-clock durations, paths, metering, global counters, log messages,
 //! coordinates and file names are kept only as its `excluded_sensitive`
 //! bytes, which the normalizer removes. Any other normalization is refused.
@@ -241,7 +239,7 @@ pub fn g_ops_permitted_input_v1(fixture_id: &str, variant: NonInterferenceVarian
 /// differ only in their unauthorized value.
 ///
 /// # Errors
-/// Returns the #181 admission error of an invalid coordinate.
+/// Returns an admission error when the coordinate is invalid.
 pub fn g_ops_fixture_v1(
     fixture_id: &str,
     variant: NonInterferenceVariantV1,
@@ -607,10 +605,6 @@ impl NonInterferenceSessionSubjectV1 for GOpsSessionSubjectV1 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Subject
-// ---------------------------------------------------------------------------
-
 struct GOpsPlugin;
 
 impl Plugin for GOpsPlugin {
@@ -782,10 +776,6 @@ fn elapsed(start: Instant) -> Vec<u8> {
     format!("{}us", start.elapsed().as_micros()).into_bytes()
 }
 
-// ---------------------------------------------------------------------------
-// Denied sibling invocations
-// ---------------------------------------------------------------------------
-
 /// One host-owned sibling invocation of the guest with `observation`, at
 /// Simulation Time `selector`, under a supervisor with `watchdog`.
 ///
@@ -863,10 +853,6 @@ impl DeclaredV1 {
         [self.messages.as_slice(), self.coordinate.as_slice()].concat()
     }
 }
-
-// ---------------------------------------------------------------------------
-// NI-CACHE-002: authorization cache and seam store
-// ---------------------------------------------------------------------------
 
 /// One cached decision: its request, authority and registry.
 struct DecisionV1 {
@@ -1247,10 +1233,6 @@ fn cache_surfaces(
         .ok_or(NonInterferenceNonExecutedCauseV1::Unavailable)
 }
 
-// ---------------------------------------------------------------------------
-// NI-OBS-004: logs, metrics, traces, crash artifact and support bundle
-// ---------------------------------------------------------------------------
-
 /// The five `NI-OBS-004` surfaces.
 ///
 /// - Structured logs: `[schema, [[category, message bound]...]]` of the
@@ -1338,10 +1320,6 @@ fn observability_surfaces(
             })
     })
 }
-
-// ---------------------------------------------------------------------------
-// NI-TIME-005: Simulation Time, deterministic budget and watchdog
-// ---------------------------------------------------------------------------
 
 /// The six `NI-TIME-005` surfaces.
 ///
@@ -1438,10 +1416,6 @@ fn time_surfaces(
         surfaces(records, operational)
     })
 }
-
-// ---------------------------------------------------------------------------
-// NI-CRASH-012: failure and archive handoff
-// ---------------------------------------------------------------------------
 
 /// Run `ticks` Ticks of a host-owned denied sibling Driver over
 /// `observation` at Simulation Time `selector`, outside the subject's

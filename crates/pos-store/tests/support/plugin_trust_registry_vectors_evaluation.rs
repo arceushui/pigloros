@@ -1,13 +1,5 @@
 // This file is `include!`d by the adapter test crates, so rustfmt does not format it; keep it in
 // rustfmt style by hand.
-// Shared public acceptance vectors of the ADR-103 revision 5 read-only current-release
-// evaluation: EV1 to EV8 and EV11 (the SQLite-only and in-crate vectors EV9, EV9b, EV10, and
-// EV12 to EV14 live next to the adapters). The including module declares `type Store: Backend`
-// and sees the crate's `fixtures` module, so one body runs the vectors on every adapter.
-//
-// Every expected value is stated independently of the registry: the digests are the fixture
-// constants, and each refusal names the exact error variant the contract assigns it.
-
 use crate::fixtures::{
     activation, bound_store, foreign_operator_signer, release_one, release_two, spec,
     tps1_signed_by, tps_after, Env, Harness, ManifestSpec, Material, Registry, RegistryError, Spec,
@@ -40,10 +32,6 @@ fn admitted() -> TestResult<Harness<Store>> {
     h.admit(&genesis, &release_one(), 1)??;
     Ok(h)
 }
-
-// ---------------------------------------------------------------------------
-// EV1: the facts, and nothing written
-// ---------------------------------------------------------------------------
 
 #[test]
 fn an_evaluation_reports_the_retained_facts_and_changes_nothing() -> TestResult {
@@ -87,10 +75,6 @@ fn an_evaluation_reports_the_retained_facts_and_changes_nothing() -> TestResult 
     assert_eq!(h.evaluate(&later, &one)??, evaluation);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV2: the precedence table (public rows)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn an_unprovisioned_scope_is_missing_state_before_anything_else() -> TestResult {
@@ -327,10 +311,6 @@ fn a_forked_floor_precedes_the_active_pointer_check() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV3: the UTC floor is read, never raised
-// ---------------------------------------------------------------------------
-
 #[test]
 fn the_utc_floor_is_enforced_but_never_raised_by_an_evaluation() -> TestResult {
     let h = admitted()?;
@@ -353,10 +333,6 @@ fn the_utc_floor_is_enforced_but_never_raised_by_an_evaluation() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV4: the evidence is bound to the call's coordinates
-// ---------------------------------------------------------------------------
-
 #[test]
 fn evidence_built_at_other_coordinates_than_the_call_is_refused() -> TestResult {
     let h = admitted()?;
@@ -374,10 +350,6 @@ fn evidence_built_at_other_coordinates_than_the_call_is_refused() -> TestResult 
     assert_eq!(h.snapshot(&[&one])?, before);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV5: active-pointer equality
-// ---------------------------------------------------------------------------
 
 #[test]
 fn only_the_active_release_of_a_plugin_id_evaluates() -> TestResult {
@@ -418,10 +390,6 @@ fn only_the_active_release_of_a_plugin_id_evaluates() -> TestResult {
     h.assert_evaluate_denied(&genesis, &other_plugin, RegistryError::ReleaseNotActive)?;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV6: denials
-// ---------------------------------------------------------------------------
 
 #[test]
 fn an_adopted_revocation_refuses_the_release_although_its_receipt_is_unchanged() -> TestResult {
@@ -544,10 +512,6 @@ fn an_expired_unknown_or_ungranted_release_is_refused_without_any_adoption() -> 
     )?;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// EV7: policy adoption
-// ---------------------------------------------------------------------------
 
 #[test]
 fn a_valid_successor_policy_is_refused_until_it_is_adopted() -> TestResult {
@@ -673,10 +637,6 @@ fn the_bridge_reports_expiry_then_root_then_revocation_mappings() -> TestResult 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV8: scope isolation and the anchor
-// ---------------------------------------------------------------------------
-
 /// Evaluate `manifest` in the scope of `env`, which may differ from the harness scope.
 fn evaluate_in(
     h: &Harness<Store>,
@@ -754,10 +714,6 @@ fn every_anchor_field_is_compared() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// EV11: the policy facts come from the retained policy, not the decision
-// ---------------------------------------------------------------------------
-
 #[test]
 fn the_policy_facts_follow_the_retained_policy_after_an_adoption() -> TestResult {
     let mut h = admitted()?;
@@ -786,5 +742,148 @@ fn the_policy_facts_follow_the_retained_policy_after_an_adoption() -> TestResult
     assert_ne!(decision.terminal_root(), newer.terminal_root());
     assert_eq!(evaluation.trusted_utc_second(), 52);
     assert_eq!(evaluation.tick(), 7);
+    Ok(())
+}
+
+/// Evaluate `manifest` under the retained anchor and TPS1 of the harness scope.
+fn retained(
+    h: &Harness<Store>,
+    material: &Material,
+    manifest: &ManifestSpec,
+) -> TestResult<Registry<CurrentReleaseEvaluationV1>> {
+    let (ptr1, prv1) = material.histories();
+    Ok(h.store.evaluate_retained_release(
+        "scope",
+        &ptr1,
+        &prv1,
+        &manifest.projection()?,
+        material.trusted()?,
+        material.tick,
+    ))
+}
+
+#[test]
+fn a_retained_evaluation_equals_the_supplied_one_and_carries_the_retained_tps1() -> TestResult {
+    let h = admitted()?;
+    let one = release_one();
+    let before = h.snapshot(&[&one])?;
+    let later = h.same_policy(60, 8)?;
+    let evaluation = retained(&h, &later, &one)??;
+    assert_eq!(h.evaluate(&later, &one)??, evaluation);
+    assert_eq!(evaluation.tps1_digest(), before.policy.tps1_digest());
+    assert_eq!(evaluation.trusted_utc_second(), 60);
+    assert_eq!(evaluation.tick(), 8);
+    // Nothing moved, not even the UTC floor.
+    assert_eq!(h.snapshot(&[&one])?, before);
+    assert_eq!(h.policy()?.highest_trusted_utc_second(), Some(50));
+    Ok(())
+}
+
+#[test]
+fn a_retained_evaluation_follows_an_adopted_policy() -> TestResult {
+    let mut h = admitted()?;
+    let genesis = h.env.genesis()?;
+    let successor = h
+        .env
+        .material(&spec(2, 2).at(52, 7), &tps_after(&genesis))?;
+    h.advance(&successor)??;
+    let evaluation = retained(&h, &successor, &release_one())??;
+    assert_eq!(evaluation.tps1_digest(), successor.tps1_digest());
+    assert_eq!(evaluation, h.evaluate(&successor, &release_one())??);
+    Ok(())
+}
+
+#[test]
+fn a_scope_that_is_not_installed_is_missing_state() -> TestResult {
+    let (store, _timeline, _guard) = bound_store::<Store>()?;
+    let genesis = Env::new("scope")?.genesis()?;
+    let (ptr1, prv1) = genesis.histories();
+    let one = release_one();
+    assert_eq!(
+        store.evaluate_retained_release(
+            "scope",
+            &ptr1,
+            &prv1,
+            &one.projection()?,
+            genesis.trusted()?,
+            genesis.tick,
+        ),
+        Err(RegistryError::MissingState)
+    );
+    let h = admitted()?;
+    // On purpose the histories are the ones built for scope "scope": the scope name is the
+    // caller's choice, and a scope that is not installed is reported before any evidence check.
+    assert_eq!(
+        h.store.evaluate_retained_release(
+            "other",
+            &ptr1,
+            &prv1,
+            &one.projection()?,
+            genesis.trusted()?,
+            genesis.tick,
+        ),
+        Err(RegistryError::MissingState)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_retained_evaluation_refuses_what_the_supplied_one_refuses() -> TestResult {
+    let one = release_one();
+    // A revoked release.
+    let mut h = admitted()?;
+    let genesis = h.env.genesis()?;
+    let revoking = Spec {
+        epochs: 2,
+        revoked_artifacts: vec![one.release_digest()?],
+        ..Spec::default().at(51, 6)
+    };
+    let material = h.env.material(&revoking, &tps_after(&genesis))?;
+    h.advance(&material)??;
+    assert_eq!(
+        retained(&h, &material, &one)?,
+        Err(trust(PluginTrustErrorV1::ArtifactRevoked))
+    );
+    assert_eq!(retained(&h, &material, &one)?, h.evaluate(&material, &one)?);
+    // A release that expired before the evaluation second.
+    let mut h = Harness::<Store>::open()?;
+    let genesis = h.env.genesis()?;
+    let short_lived = ManifestSpec {
+        not_after: 55,
+        ..release_one()
+    };
+    h.admit(&genesis, &short_lived, 1)??;
+    let at_sixty = h.same_policy(60, 5)?;
+    assert_eq!(
+        retained(&h, &at_sixty, &short_lived)?,
+        Err(trust(PluginTrustErrorV1::ManifestExpired))
+    );
+    // A UTC second below the retained highest, an unauthorized release, and histories that do
+    // not chain to the retained root pin (the genesis PTR1 left out).
+    let h = admitted()?;
+    let genesis = h.env.genesis()?;
+    assert_eq!(
+        retained(&h, &h.same_policy(40, 5)?, &one)?,
+        Err(RegistryError::TrustedTimeRegressed)
+    );
+    assert_eq!(
+        retained(&h, &genesis, &unauthorized())?,
+        Err(trust(PluginTrustErrorV1::PluginIdNotGranted))
+    );
+    let longer = h
+        .env
+        .material(&spec(2, 2).at(50, 5), &tps_after(&genesis))?;
+    let (ptr1, prv1) = longer.histories();
+    assert!(matches!(
+        h.store.evaluate_retained_release(
+            "scope",
+            ptr1.get(1..).ok_or("no tail")?,
+            &prv1,
+            &one.projection()?,
+            longer.trusted()?,
+            longer.tick,
+        ),
+        Err(RegistryError::Trust(_))
+    ));
     Ok(())
 }

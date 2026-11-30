@@ -41,10 +41,6 @@ mod reducer;
 
 pub use reducer::BridgeReducer;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /// Entity kind string for bridge sources.
 pub const ENTITY_KIND: &str = "bridge-source";
 
@@ -65,10 +61,6 @@ pub const OWNTRACKS_SOURCE_TIME_BUCKET_SECONDS: i64 = 15 * 60;
 
 /// The largest `OwnTracks` JSON body accepted by this pure decoder.
 pub const MAX_OWNTRACKS_BODY_BYTES: usize = 64 * 1024;
-
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
 
 /// Errors from the bridges plugin.
 #[derive(Debug, thiserror::Error)]
@@ -172,10 +164,6 @@ pub fn decode_owntracks_location(body: &[u8]) -> Result<OwnTracksDecoded, OwnTra
     Ok(OwnTracksDecoded::Location(compact))
 }
 
-// ---------------------------------------------------------------------------
-// Payload type (CBOR-serialized)
-// ---------------------------------------------------------------------------
-
 /// Payload for a bridge observation event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeObservation {
@@ -186,10 +174,6 @@ pub struct BridgeObservation {
     /// Timestamp in microseconds since Unix epoch.
     pub timestamp_micros: u64,
 }
-
-// ---------------------------------------------------------------------------
-// BridgePlugin descriptor
-// ---------------------------------------------------------------------------
 
 /// Digital-twin bridge plugin.
 pub struct BridgePlugin {
@@ -231,7 +215,7 @@ impl Plugin for BridgePlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
+// Reviewed staged Reducer catalogue factory: every protected
 // candidate builds a fresh `BridgeReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for BridgePlugin {
     type Configuration = ();
@@ -434,12 +418,24 @@ mod tests {
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn owntracks_decoder_rejects_invalid_envelopes() {
-        let oversized = vec![b'x'; MAX_OWNTRACKS_BODY_BYTES + 1];
+    fn owntracks_decoder_enforces_the_64_kib_body_limit() {
+        let mut maximum = br#"{"_type":"location","lat":0,"lon":0,"tst":0}"#.to_vec();
+        maximum.resize(65_536, b' ');
+        assert!(matches!(
+            decode_owntracks_location(&maximum),
+            Ok(OwnTracksDecoded::Location(_))
+        ));
+
+        let oversized = vec![b' '; 65_537];
         assert_eq!(
             decode_owntracks_location(&oversized),
             Err(OwnTracksDecodeError::BodyTooLarge)
         );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn owntracks_decoder_rejects_invalid_envelopes() {
         assert_eq!(
             decode_owntracks_location(b"{"),
             Err(OwnTracksDecodeError::MalformedJson)
