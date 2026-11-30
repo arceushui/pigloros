@@ -6,7 +6,8 @@
 //! combined two-identity prepared append, the owner field read with its five
 //! callback outcomes, and confirmed key destruction.
 //!
-//! It is deliberately not the protected owner adapter, and it claims none of:
+//! This module is deliberately not the protected owner adapter. Its own read
+//! path is a consumer over ordinary `EventStore` adapters and claims none of:
 //!
 //! - an implementation, constructor or bound context of
 //!   [`SubjectFieldOwnerReadPortV1`](pos_crypto::subject_field_read::SubjectFieldOwnerReadPortV1);
@@ -15,11 +16,20 @@
 //! - the ADR-123 native file binding, the Gateway lease, the durable
 //!   intent/receipt protocol, or activation;
 //! - one `BEGIN IMMEDIATE` covering the erasure check, Event lookup, decrypt
-//!   and callback; the erasure boundary here is the store's existing
-//!   containment gate on the Timeline read, and no ADR-097 B6 fence row exists;
+//!   and callback; the erasure boundary of this read is the store's existing
+//!   containment gate on the Timeline read, and it consults no ADR-097 B6
+//!   fence row;
 //! - durable nonce reservation under the ADR-110 E16 lock; reservations go
 //!   through [`SubjectNonceReservationPortV1`], and the only implementation
 //!   here is volatile.
+//!
+//! The child module `owner_write` is different. It writes over the qualified
+//! owner store (`QualifiedSqliteStoreV1`): the native file binding comes from
+//! that store, and the append runs in one guarded `BEGIN IMMEDIATE` that checks
+//! the ADR-097 B6 fence rows (the owner's erasure check), looks up the
+//! predecessor, authorizes, encrypts, signs, appends and records the receipt.
+//! It still has no Gateway lease, durable intent protocol, durable nonce
+//! reservation or activation.
 //!
 //! Both append and read enforce the ADR-097 B4 plaintext grammar of
 //! [`pos_crypto::preference_weights`], which includes the inherited 8,192-byte
