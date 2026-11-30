@@ -826,6 +826,38 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(out.read_text().splitlines(),
                          [f"leak\tmount\t{root}/a\\b", f"leak\tmount\t{root}/t t"])
 
+    def test_mountinfo_decoding_is_byte_exact_single_pass_and_one_line_per_mount(self):
+        root = self.base / "root"
+        (self.base / "mountinfo").write_text(
+            f"1 2 0:3 / {root}/caf\\303\\251 rw - tmpfs tmpfs rw\n"
+            f"1 2 0:3 / {root}/x\\134040y rw - tmpfs tmpfs rw\n"
+            f"1 2 0:3 / {root}/a\\012b rw - tmpfs tmpfs rw\n")
+        script = f'RUNTIME_ROOT="{root}"; MOUNTINFO="{self.base}/mountinfo"; runtime_mounts'
+        # Even under a UTF-8 locale: two bytes make the e-acute, a decoded backslash is not
+        # decoded again (the text \040 stays), and a decoded newline is a space.
+        result = subprocess.run(
+            ["bash", "-c", f'source "{COLLECTOR}"\n{script}'],
+            env=dict(os.environ, PATH=f"{self.shell.bin}:{os.environ['PATH']}", LC_ALL="C.UTF-8"),
+            capture_output=True, check=True)
+        self.assertEqual(result.stdout.decode("utf-8").split("\n"),
+                         [f"{root}/café", f"{root}/x\\040y", f"{root}/a b", ""])
+
+    def test_a_root_that_a_later_attempt_can_remove_does_not_skip_the_next_case(self):
+        out = self.base / "out"
+        attempts = self.base / "attempts"
+        # The first removal of the root fails (a mount), the retry at the next case succeeds.
+        self.shell.stub(
+            "rm", f'if [[ " $* " == *" --one-file-system "* && ! -e "{attempts}" ]]; then\n'
+                  f'  : >"{attempts}"; exit 1\nfi\nexec /bin/rm "$@"')
+        script = self.provider_case_script(out)
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        second = out / "provider-cases" / "second"
+        self.assertIn("execute-report", {path.name for path in second.iterdir()})
+        stages = [line for line in (self.base / "calls").read_text().splitlines()
+                  if line.startswith("pos-sandboxd-conformance stage")]
+        self.assertEqual(len(stages), 2)
+
     def test_the_stop_of_the_attempt_units_is_bounded_and_their_failed_state_is_cleared(self):
         calls = self.base / "calls"
         (self.base / "mountinfo").write_text("")

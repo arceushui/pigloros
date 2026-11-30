@@ -313,13 +313,15 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
 # The mount points of the runtime root itself and of everything below it, not of a sibling that
 # only shares its prefix.
 # mountinfo writes a space, tab, newline and backslash of a path as \040, \011, \012 and \134.
+# The text is decoded once, byte for byte (the C locale keeps sprintf %c to one byte), and a
+# decoded newline becomes a space, so that one mount stays one line.
 runtime_mounts() {
-  awk -v root="${RUNTIME_ROOT}" '
-    function unescape(text,   out) {
+  LC_ALL=C awk -v root="${RUNTIME_ROOT}" '
+    function unescape(text,   out, code) {
       while (match(text, /\\[0-7][0-7][0-7]/)) {
-        out = out substr(text, 1, RSTART - 1) \
-          sprintf("%c", substr(text, RSTART + 1, 1) * 64 + substr(text, RSTART + 2, 1) * 8 \
-            + substr(text, RSTART + 3, 1))
+        code = substr(text, RSTART + 1, 1) * 64 + substr(text, RSTART + 2, 1) * 8 \
+          + substr(text, RSTART + 3, 1)
+        out = out substr(text, 1, RSTART - 1) (code == 10 ? " " : sprintf("%c", code))
         text = substr(text, RSTART + RLENGTH)
       }
       return out text
@@ -413,7 +415,11 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
     return 1
   fi
   mkdir -p "${dir}"
-  # provision_runtime is a plain mkdir: a root the last case left would stop the collector.
+  # provision_runtime is a plain mkdir: a root the last case left would stop the collector. Clear
+  # it again first (a mount may have gone since), and skip the case only if it is still there.
+  if [[ -e ${RUNTIME_ROOT} ]]; then
+    clear_runtime_root
+  fi
   if [[ -e ${RUNTIME_ROOT} ]]; then
     skip_provider_case "${dir}"
     return 0
