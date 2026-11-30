@@ -955,27 +955,35 @@ pub trait EventStore: Send {
     }
 
     /// List the Timelines of one subject's export scope for the erasure host,
-    /// access-frozen ones included.
+    /// access-frozen and geographic-evidence ones included.
     ///
-    /// The rows are those [`crate::select_subject_timeline_scope`] selects:
-    /// the Timelines `owner` owns and their Fork descendants, whatever the
-    /// owner, without the `excluded` host Timelines, in ascending Timeline
-    /// order and at most `maximum + 1` of them. Only the output is bounded:
-    /// the cost is that of reading every Timeline of the store, so `maximum`
-    /// is no bound on work. Each row says whether the
-    /// erasure fence refuses a read of that Timeline; the fence is asked
-    /// without reading an Event, and a frozen Timeline's metadata row is
-    /// reported where [`Self::list_timelines`] hides it. A Timeline holding
-    /// geographic evidence is listed too, since only its Events are withheld.
-    /// The execution host uses it for the subject export cut only; it must
-    /// not be exposed as a generic reader.
+    /// The rows are those [`crate::select_subject_timeline_scope`] selects
+    /// from the Timeline metadata: the Timelines `owner` owns and their Fork
+    /// descendants, whatever the owner, without the `excluded` host
+    /// Timelines, in ascending Timeline order and at most `maximum + 1` of
+    /// them. Only the output is bounded: the cost of the metadata scan is
+    /// that of every Timeline of the store, so `maximum` is no bound on work;
+    /// the fence and the geographic rule run only on the selected rows.
+    ///
+    /// Each row says whether the erasure fence refuses a read of that
+    /// Timeline (`frozen` means `AccessFrozen` only: any other refusal, such
+    /// as an unavailable boundary, fails the call) and whether the store's
+    /// generic visibility rule hides it for geographic evidence (`withheld`).
+    /// No Event is read, and a frozen or withheld Timeline's metadata row is
+    /// reported where [`Self::list_timelines`] hides it.
+    ///
+    /// The `permit` is minted only by the erasure host from the gate this
+    /// store is bound to ([`crate::ErasureContainmentGateV1::host_timeline_read_permit`]),
+    /// so the read is not available to a holder of the store alone.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the adapter cannot inspect its
     /// durable topology or does not implement this host read, and the
-    /// containment error of a store without a usable erasure gate.
+    /// containment error of a store without a usable erasure gate or given a
+    /// permit of another gate.
     fn list_subject_timeline_scope_for_host(
         &self,
+        _permit: &crate::HostTimelineReadPermitV1,
         _owner: crate::EntityId,
         _excluded: &[TimelineId],
         _maximum: usize,
@@ -4535,8 +4543,9 @@ mod tests {
         assert!(read_error.to_string().contains("bounded event reads"));
         let count_error = store.root_timeline_count_bounded(1).test_err()?;
         assert!(count_error.to_string().contains("bounded root Timeline"));
+        let permit = crate::ErasureContainmentGateV1::new_test_open().host_timeline_read_permit();
         let scope_error = store
-            .list_subject_timeline_scope_for_host(crate::EntityId::new(), &[], 1)
+            .list_subject_timeline_scope_for_host(&permit, crate::EntityId::new(), &[], 1)
             .test_err()?;
         assert!(scope_error
             .to_string()

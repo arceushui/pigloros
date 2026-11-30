@@ -6,7 +6,10 @@
 //! Timeline and the pure selection of the subject's scope from every row.
 //! A row never carries an Event, a name or a head.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::{EntityId, Seq, TimelineId};
 
@@ -19,8 +22,35 @@ pub struct HostTimelineScopeRowV1 {
     pub owner: Option<EntityId>,
     /// Its parent and Fork sequence, `None` for a root.
     pub fork_point: Option<(TimelineId, Seq)>,
-    /// Whether the erasure fence refuses a read of it.
+    /// Whether the erasure fence refuses a read of it with `AccessFrozen`.
+    /// Any other refusal fails the whole read instead of producing a row.
     pub frozen: bool,
+    /// Whether the Timeline, or an ancestor of it, holds geographic evidence,
+    /// so that the generic store reads hide it as a whole. This is the
+    /// visibility rule of the store adapters, and it is independent of
+    /// `frozen`.
+    pub withheld: bool,
+}
+
+/// The capability to read the host-only Timeline scope of a subject.
+///
+/// Only the erasure host mints it, from the containment gate it owns
+/// ([`crate::ErasureContainmentGateV1::host_timeline_read_permit`]); a store
+/// accepts it only when it was minted by the gate the store is bound to, so a
+/// holder of a store alone cannot list the Timelines the erasure fence hides.
+#[derive(Debug)]
+pub struct HostTimelineReadPermitV1 {
+    gate_identity: Arc<()>,
+}
+
+impl HostTimelineReadPermitV1 {
+    pub(crate) const fn for_gate(gate_identity: Arc<()>) -> Self {
+        Self { gate_identity }
+    }
+
+    pub(crate) const fn gate_identity(&self) -> &Arc<()> {
+        &self.gate_identity
+    }
 }
 
 /// Select the scope of `owner` from every Timeline row of a store.
@@ -31,7 +61,9 @@ pub struct HostTimelineScopeRowV1 {
 /// lineage is followed, so a descendant of an excluded Timeline is in the
 /// scope only when `owner` owns it. The rows come back in ascending Timeline
 /// order, at most `maximum + 1` of them: a longer answer than `maximum` tells
-/// the caller that the scope is over its bound.
+/// the caller that the scope is over its bound. The selection reads metadata
+/// only: the flags of each row are carried through untouched, so a store can
+/// select first and fence only the selected rows.
 #[must_use]
 pub fn select_subject_timeline_scope(
     rows: Vec<HostTimelineScopeRowV1>,
@@ -116,6 +148,7 @@ mod tests {
             owner: owner.map(hts_entity_id),
             fork_point: parent.map(|parent| (hts_timeline_id(parent), Seq::from_u64(1))),
             frozen,
+            withheld: false,
         }
     }
 

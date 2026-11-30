@@ -770,19 +770,32 @@ pub(crate) fn ensure_generic_timeline_visibility(
     })
 }
 
-/// The host scope row of one Timeline from the result of its erasure Read
-/// fence: a fence that refused with `AccessFrozen` yields `None` and marks the
-/// row frozen.
-pub(crate) fn subject_scope_row_from_fence(
-    meta: &pos_core::TimelineMeta,
+/// The host scope row of one selected Timeline with its two flags: a Read
+/// fence that refused with `AccessFrozen` yields `None` and marks the row
+/// frozen, and geographic evidence marks it withheld. Any other failure of
+/// either probe fails the row.
+pub(crate) fn subject_scope_row_with_flags(
+    row: pos_core::HostTimelineScopeRowV1,
     fence: Result<Option<()>, CoreError>,
+    geographic: Result<bool, CoreError>,
 ) -> Result<pos_core::HostTimelineScopeRowV1, CoreError> {
-    fence.map(|open| pos_core::HostTimelineScopeRowV1 {
-        id: meta.id,
-        owner: meta.owner,
-        fork_point: meta.fork_point,
-        frozen: open.is_none(),
+    fence.and_then(|open| {
+        geographic.map(|withheld| pos_core::HostTimelineScopeRowV1 {
+            frozen: open.is_none(),
+            withheld,
+            ..row
+        })
     })
+}
+
+/// Accept a host Timeline read permit only from the gate a store is bound to.
+pub(crate) fn ensure_host_timeline_read_permit(
+    gate: Option<&std::sync::Arc<pos_core::ErasureContainmentGateV1>>,
+    permit: &pos_core::HostTimelineReadPermitV1,
+) -> Result<(), CoreError> {
+    gate.filter(|gate| gate.accepts_host_timeline_read(permit))
+        .map(|_| ())
+        .ok_or(CoreError::ErasureContainmentUnavailable)
 }
 
 /// Convert a backend's protected-evidence marker into its generic visibility.

@@ -738,6 +738,22 @@ impl ErasureContainmentGateV1 {
         })
     }
 
+    /// Mint the capability to read the host-only Timeline scope of a subject
+    /// from the stores bound to this gate.
+    ///
+    /// The execution host calls it on the gate it owns; a store accepts the
+    /// permit only through [`Self::accepts_host_timeline_read`].
+    #[must_use]
+    pub fn host_timeline_read_permit(&self) -> crate::HostTimelineReadPermitV1 {
+        crate::HostTimelineReadPermitV1::for_gate(Arc::clone(&self.topology_binding_id))
+    }
+
+    /// Whether `permit` was minted by this gate.
+    #[must_use]
+    pub fn accepts_host_timeline_read(&self, permit: &crate::HostTimelineReadPermitV1) -> bool {
+        Arc::ptr_eq(permit.gate_identity(), &self.topology_binding_id)
+    }
+
     /// Permanently close this gate after its host loses verified authority.
     ///
     /// Existing clones observe the same irreversible closure. This operation

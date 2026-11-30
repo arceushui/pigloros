@@ -675,7 +675,9 @@ pub use geo_cell_admission::{
     SourceTimeBucket, ValidatedGeoCellV1, ValidatedGeographicAdmissionV1,
 };
 pub use hasher::Hasher;
-pub use host_timeline_scope::{select_subject_timeline_scope, HostTimelineScopeRowV1};
+pub use host_timeline_scope::{
+    select_subject_timeline_scope, HostTimelineReadPermitV1, HostTimelineScopeRowV1,
+};
 pub use ids::{CorrelationId, EntityId, EventId, PluginId, RelationshipId, TimelineId};
 pub use key_registry::{
     deletion_receipt, KeyDestructionBeginOutcomeV1, KeyDestructionOutcomeV1, KeyDestructionPortV1,

@@ -80,19 +80,24 @@ impl ErasureReadSenderV1<'_> {
     /// erasure closure selects them, without the host Timelines `host_roots`.
     /// A descendant of another owner is part of the scope because ADR-142 D9
     /// puts it in the export; its row carries that owner and the export
-    /// closes the field. The rows are in ascending Timeline order, and each
-    /// says whether the erasure fence refuses a read of that Timeline. No
-    /// Event, name or head is read: a frozen Timeline contributes its
-    /// metadata row only, which the erasure fence otherwise hides from
-    /// [`Self::timelines`]. A Timeline holding geographic evidence is listed
-    /// too, since only its Events are withheld rows.
+    /// closes the field. The rows are in ascending Timeline order. Each says
+    /// whether the erasure fence refuses a read of that Timeline with
+    /// `AccessFrozen` (`frozen`; any other refusal fails the call) and
+    /// whether the store hides it for geographic evidence (`withheld`, the
+    /// visibility rule of the generic reads), so the export can pin either as
+    /// an unavailable member without reading it. No Event, name or head is
+    /// read: such a Timeline contributes its metadata row only, which the
+    /// erasure fence and the geographic rule otherwise hide from
+    /// [`Self::timelines`].
     ///
     /// At most `maximum + 1` rows come back, so a longer answer than
     /// `maximum` tells the caller the scope is over its bound. Only the output
     /// is bounded, and a row is fixed-size metadata: the cost is that of
-    /// reading every Timeline of the store, so `maximum` is no bound on work.
-    /// The read is host-only: no Gateway route, client or plugin reaches it,
-    /// and the installed inventory is not consulted because the fence itself
+    /// scanning every Timeline of the store, so `maximum` is no bound on work;
+    /// the fence and the geographic rule run only on the selected rows. The
+    /// read is host-only: the store accepts it only with a permit minted from
+    /// the host's own gate, no Gateway route, client or plugin reaches it, and
+    /// the installed inventory is not consulted because the fence itself
     /// decides frozen.
     ///
     /// # Errors
@@ -104,10 +109,11 @@ impl ErasureReadSenderV1<'_> {
         maximum: usize,
     ) -> Result<Vec<HostTimelineScopeRowV1>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
+        let permit = self.host.gate.host_timeline_read_permit();
         self.host
             .store
             .host_store()
-            .list_subject_timeline_scope_for_host(owner, host_roots, maximum)
+            .list_subject_timeline_scope_for_host(&permit, owner, host_roots, maximum)
             .map_store_error()
     }
 

@@ -6314,23 +6314,35 @@ impl EventStore for MemoryStore {
 
     fn list_subject_timeline_scope_for_host(
         &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
         owner: pos_core::EntityId,
         excluded: &[TimelineId],
         maximum: usize,
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
-        self.timelines
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        let rows = self
+            .timelines
             .values()
-            .map(|state| {
-                let meta = &state.timeline.meta;
+            .map(|state| pos_core::HostTimelineScopeRowV1 {
+                id: state.timeline.meta.id,
+                owner: state.timeline.meta.owner,
+                fork_point: state.timeline.meta.fork_point,
+                frozen: false,
+                withheld: false,
+            })
+            .collect();
+        pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum)
+            .into_iter()
+            .map(|row| {
                 let fence = self.with_erasure_read_filter(
-                    meta.id,
+                    row.id,
                     ErasureProtectedOperationV1::Read,
                     |_| Ok(()),
                 );
-                crate::subject_scope_row_from_fence(meta, fence)
+                let geographic = self.timeline_contains_geographic_evidence(row.id);
+                crate::subject_scope_row_with_flags(row, fence, geographic)
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map(|rows| pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum))
+            .collect()
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {
@@ -11180,6 +11192,42 @@ mod tests {
             .read_own(timeline.id(), SeqRange::all())
             .test_ok()
             .is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn memory_subject_scope_flags_geographic_and_frozen_timelines() {
+        let mut store = new_store();
+        let owner = EntityId::new();
+        let mut make_root = |name: &str| {
+            let meta = TimelineMeta::root_owned(name, owner);
+            store.create_timeline_with_meta(meta).test_ok().id()
+        };
+        let plain = make_root("plain");
+        let geo = make_root("geo");
+        let frozen = make_root("frozen");
+        let both = make_root("both");
+        store.geographic_timelines.insert(geo);
+        store.geographic_timelines.insert(both);
+        let gate = store
+            .erasure_gate
+            .clone()
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
+        gate.freeze_timeline_for_test(frozen);
+        gate.freeze_timeline_for_test(both);
+        let permit = gate.host_timeline_read_permit();
+        let rows = store
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .test_ok();
+        let flags = rows
+            .iter()
+            .map(|row| (row.id, (row.frozen, row.withheld)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(flags.len(), 4);
+        assert_eq!(flags.get(&plain), Some(&(false, false)));
+        assert_eq!(flags.get(&geo), Some(&(false, true)));
+        assert_eq!(flags.get(&frozen), Some(&(true, false)));
+        assert_eq!(flags.get(&both), Some(&(true, true)));
     }
 
     #[test]

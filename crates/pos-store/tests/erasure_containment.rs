@@ -131,7 +131,12 @@ fn assert_unbound_fails_closed<S: EventStore>(
     );
     assert_eq!(
         store
-            .list_subject_timeline_scope_for_host(EntityId::new(), &[], 1)
+            .list_subject_timeline_scope_for_host(
+                &ErasureContainmentGateV1::new_test_open().host_timeline_read_permit(),
+                EntityId::new(),
+                &[],
+                1,
+            )
             .err()
             .map(|error| error.to_string()),
         expected
@@ -240,6 +245,7 @@ fn sqlite_store_gate_removal_cannot_rebind() -> Result<(), Box<dyn std::error::E
 }
 
 struct SubjectScopeFixture {
+    gate: Arc<ErasureContainmentGateV1>,
     owner: EntityId,
     open: TimelineId,
     frozen: TimelineId,
@@ -262,14 +268,26 @@ fn subject_scope_fixture<S: EventStore>(
     let child = store.create_timeline_with_meta(child_meta)?;
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     gate.freeze_timeline_for_test(frozen.id());
-    store.bind_erasure_gate(gate)?;
+    store.bind_erasure_gate(Arc::clone(&gate))?;
     Ok(SubjectScopeFixture {
+        gate,
         owner,
         open: open.id(),
         frozen: frozen.id(),
         foreign: foreign.id(),
         child: child.id(),
     })
+}
+
+fn subject_scope_list<S: EventStore>(
+    store: &S,
+    gate: &ErasureContainmentGateV1,
+    owner: EntityId,
+    excluded: &[TimelineId],
+    maximum: usize,
+) -> Result<Vec<HostTimelineScopeRowV1>, pos_core::CoreError> {
+    let permit = gate.host_timeline_read_permit();
+    store.list_subject_timeline_scope_for_host(&permit, owner, excluded, maximum)
 }
 
 fn subject_scope_row(
@@ -283,7 +301,7 @@ fn assert_subject_scope_lists_frozen_and_descendants<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = subject_scope_fixture(&mut store)?;
-    let rows = store.list_subject_timeline_scope_for_host(fixture.owner, &[], 10)?;
+    let rows = subject_scope_list(&store, &fixture.gate, fixture.owner, &[], 10)?;
     let mut expected = vec![fixture.open, fixture.frozen, fixture.child];
     expected.sort();
     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
@@ -294,6 +312,7 @@ fn assert_subject_scope_lists_frozen_and_descendants<S: EventStore>(
             owner: Some(fixture.owner),
             fork_point: None,
             frozen: true,
+            withheld: false,
         })
     );
     assert_eq!(
@@ -323,42 +342,58 @@ fn assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root<S: EventStore>(
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     gate.freeze_timeline_for_test(root.id());
     gate.freeze_timeline_for_test(child.id());
-    store.bind_erasure_gate(gate)?;
-    let rows = store.list_subject_timeline_scope_for_host(owner, &[], 10)?;
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let rows = subject_scope_list(&store, &gate, owner, &[], 10)?;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.frozen));
     Ok(())
 }
 
-#[test]
-fn memory_store_subject_scope_reports_a_frozen_fork_of_a_frozen_root(
+fn assert_subject_scope_fails_on_an_unavailable_fence<S: EventStore>(
+    mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root(MemoryStore::new())
+    let owner = EntityId::new();
+    let root = store.create_timeline_with_meta(TimelineMeta::root_owned("root", owner))?;
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    gate.block_timeline(root.id());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let error = subject_scope_list(&store, &gate, owner, &[], 10).err();
+    assert_eq!(
+        error.map(|error| error.to_string()),
+        Some("erasure containment boundary is unavailable".to_owned())
+    );
+    Ok(())
 }
 
-#[test]
-fn sqlite_store_subject_scope_reports_a_frozen_fork_of_a_frozen_root(
+fn assert_subject_scope_needs_the_bound_gates_permit<S: EventStore>(
+    mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root(SqliteStore::open_in_memory()?)
+    let fixture = subject_scope_fixture(&mut store)?;
+    let other_gate = ErasureContainmentGateV1::new_test_open();
+    let error = subject_scope_list(&store, &other_gate, fixture.owner, &[], 10).err();
+    assert_eq!(
+        error.map(|error| error.to_string()),
+        Some("erasure containment boundary is unavailable".to_owned())
+    );
+    Ok(())
 }
 
 fn assert_subject_scope_is_bounded_and_excludes_hosts<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = subject_scope_fixture(&mut store)?;
-    let at_bound = store.list_subject_timeline_scope_for_host(fixture.owner, &[], 3)?;
-    assert_eq!(at_bound.len(), 3);
-    let over = store.list_subject_timeline_scope_for_host(fixture.owner, &[], 2)?;
-    assert_eq!(over.len(), 3);
-    let cut = store.list_subject_timeline_scope_for_host(fixture.owner, &[], 1)?;
-    assert_eq!(cut.len(), 2);
-    let excluded =
-        store.list_subject_timeline_scope_for_host(fixture.owner, &[fixture.frozen], 10)?;
+    let list = |excluded: &[TimelineId], maximum: usize| {
+        subject_scope_list(&store, &fixture.gate, fixture.owner, excluded, maximum)
+    };
+    assert_eq!(list(&[], 3)?.len(), 3);
+    assert_eq!(list(&[], 2)?.len(), 3);
+    assert_eq!(list(&[], 1)?.len(), 2);
+    let excluded = list(&[fixture.frozen], 10)?;
     assert_eq!(
         excluded.iter().map(|row| row.id).collect::<Vec<_>>(),
         [fixture.open]
     );
-    let stranger = store.list_subject_timeline_scope_for_host(EntityId::new(), &[], 10)?;
+    let stranger = subject_scope_list(&store, &fixture.gate, EntityId::new(), &[], 10)?;
     assert!(stranger.is_empty());
     Ok(())
 }
@@ -366,8 +401,9 @@ fn assert_subject_scope_is_bounded_and_excludes_hosts<S: EventStore>(
 fn assert_subject_scope_of_an_empty_store_is_empty<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let rows = store.list_subject_timeline_scope_for_host(EntityId::new(), &[], 10)?;
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let rows = subject_scope_list(&store, &gate, EntityId::new(), &[], 10)?;
     assert!(rows.is_empty());
     Ok(())
 }
@@ -382,6 +418,42 @@ fn memory_store_subject_scope_lists_frozen_and_descendants(
 fn sqlite_store_subject_scope_lists_frozen_and_descendants(
 ) -> Result<(), Box<dyn std::error::Error>> {
     assert_subject_scope_lists_frozen_and_descendants(SqliteStore::open_in_memory()?)
+}
+
+#[test]
+fn memory_store_subject_scope_reports_a_frozen_fork_of_a_frozen_root(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root(MemoryStore::new())
+}
+
+#[test]
+fn sqlite_store_subject_scope_reports_a_frozen_fork_of_a_frozen_root(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root(SqliteStore::open_in_memory()?)
+}
+
+#[test]
+fn memory_store_subject_scope_fails_on_an_unavailable_fence(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_fails_on_an_unavailable_fence(MemoryStore::new())
+}
+
+#[test]
+fn sqlite_store_subject_scope_fails_on_an_unavailable_fence(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_fails_on_an_unavailable_fence(SqliteStore::open_in_memory()?)
+}
+
+#[test]
+fn memory_store_subject_scope_needs_the_bound_gates_permit(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_needs_the_bound_gates_permit(MemoryStore::new())
+}
+
+#[test]
+fn sqlite_store_subject_scope_needs_the_bound_gates_permit(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_needs_the_bound_gates_permit(SqliteStore::open_in_memory()?)
 }
 
 #[test]
