@@ -6,9 +6,10 @@
 //! L6 store fence ([`require_current_consent_lease_generation`]) runs as the
 //! first data read, so the generation is read in the same snapshot as the data
 //! it guards. A fence refusal quarantines the
-//! authority. A snapshot that cannot start because another connection holds the
-//! store returns `Busy` and leaves the authority serving; a transaction already
-//! open on the connection, or any other failure to start, quarantines.
+//! authority. A snapshot that cannot start because of contention at the first
+//! read, such as WAL recovery or a checkpoint restart, returns `Busy` and
+//! leaves the authority serving; a transaction already open on the
+//! connection, or any other failure to start, quarantines.
 //! A quarantined authority never reaches the store.
 //!
 //! [`SqliteStore::bind_leased_consent_authority`] is the profile-composition
@@ -47,8 +48,8 @@ pub enum ConsentSnapshotErrorV1<E> {
 /// Returns [`ConsentAuthorityErrorV1::Quarantined`] for a quarantined
 /// authority (also when it is quarantined during the read or by the closing
 /// rollback, so a quarantined authority never hands out a value),
-/// [`ConsentAuthorityErrorV1::Busy`] when another connection holds the store
-/// at the first snapshot read (the authority stays serving),
+/// [`ConsentAuthorityErrorV1::Busy`] on contention at the first snapshot
+/// read, such as WAL recovery or a checkpoint restart (the authority stays serving),
 /// [`ConsentAuthorityErrorV1::Quarantined`] too when a transaction is already
 /// open on the connection, and [`ConsentAuthorityErrorV1::LeaseFenced`]
 /// when the generation differs, the row is missing or corrupt, or its read

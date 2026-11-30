@@ -134,6 +134,10 @@ fn an_unshared_authority_reads_without_a_fence() -> TestResult {
 }
 
 /// A file store in rollback-journal mode, so a second connection can lock readers out.
+///
+/// `DELETE` mode is used only to force a `BUSY`; production runs WAL, where a
+/// second connection's exclusive lock does not block readers. The test using
+/// this store proves the error classification, not that `Busy` occurs under WAL.
 fn file_store(
     generation: i64,
 ) -> Result<(tempfile::TempDir, String, SqliteStore), Box<dyn std::error::Error>> {
@@ -150,11 +154,12 @@ fn file_store(
          VALUES (1, 1, ?1)",
         [generation],
     )?;
-    store
+    let mode = store
         .conn
         .query_row("PRAGMA journal_mode=DELETE", [], |row| {
             row.get::<_, String>(0)
         })?;
+    assert_eq!(mode, "delete", "the journal mode switch was ignored");
     store.conn.busy_timeout(std::time::Duration::ZERO)?;
     Ok((directory, path, store))
 }
