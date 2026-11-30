@@ -140,10 +140,15 @@ fn terminal_hold_exits_successfully_after_its_bound() -> TestResult {
             .stderr(Stdio::null())
             .spawn()?,
     );
+    let started = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(35);
     loop {
         if let Some(status) = child.0.try_wait()? {
             assert!(status.success(), "terminal-hold exited with {status}");
+            assert!(
+                started.elapsed() >= pos_sandboxd::launcher::TERMINAL_HOLD_LIMIT,
+                "terminal-hold exited before its bound"
+            );
             return Ok(());
         }
         assert!(
