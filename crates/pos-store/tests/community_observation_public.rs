@@ -3555,7 +3555,7 @@ fn pipeline_with(
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
     let mut records = sources.finish(bound(&evidence, &registrations, &authority))?;
     tamper(&mut records);
-    let cover = evidence.scope_binding_digest;
+    let (cover, provenance) = (evidence.scope_binding_digest, evidence.provenance_digest);
     let mut union_key = cohort_key(root, operation_id, (cover, scope), &UNION_KINDS)?;
     let mut union = CommunityObservationUnionKeyV1 {
         key: &mut union_key,
@@ -3578,6 +3578,7 @@ fn pipeline_with(
             root,
             operation_id,
             cover,
+            provenance,
             authority: authority_digest(&authority)?,
         },
         retained,
