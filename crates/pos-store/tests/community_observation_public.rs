@@ -2594,6 +2594,55 @@ fn leaf_refs(grouped: &Grouped) -> Vec<CommunityTypedInputRefV1<'static>> {
     refs
 }
 
+/// The CIB1 over `chunk`, as the fixture's groups record their consumer, and
+/// its digest.
+fn bundle_of(
+    grouped: &mut Grouped,
+    chunk: &[CommunityTypedInputRefV1<'_>],
+) -> Fallible<(CommunityProtectedRecordV1, Hash)> {
+    let template = CommunityInputGroupV1::from_canonical_cbor(&grouped.groups[0].0)?;
+    let leaves = CommunityTypedInputRefsV1::from_references(chunk);
+    let fields = CommunityInputGroupInputV1 {
+        leaves,
+        ..*template.as_input()
+    };
+    let group = CommunityInputGroupV1::new(fields)?;
+    let bundle = protect_kind(
+        &mut grouped.key,
+        CommunityArtifactKindV1::BoundedRecordBundle,
+        &group.to_canonical_cbor(),
+        (grouped.provenance, Vec::new()),
+    )?;
+    Ok((bundle, group.digest()))
+}
+
+/// The `InputIndex` CPN1 of the fixture's node `index` over `chunk` and the
+/// CIB1 `bundle` of digest `digest`, with its reference.
+fn node_of(
+    grouped: &mut Grouped,
+    (index, chunk): (usize, &[CommunityTypedInputRefV1<'_>]),
+    (digest, bundle): (Hash, &CommunityProtectedRecordV1),
+) -> Fallible<(CommunityProtectedRecordV1, CommunityNativeNodeReferenceV1)> {
+    let honest = CommunityNativeNodeV1::from_canonical_cbor(&grouped.groups[index].1)?;
+    let mut input = *honest.as_input();
+    input.content.logical_digest = digest;
+    input.input_index =
+        CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(chunk));
+    let node = CommunityNativeNodeV1::new(input)?;
+    let mut edges: Vec<_> = chunk
+        .iter()
+        .map(|leaf| edge(ref_order(leaf).2, ref_order(leaf).3))
+        .collect();
+    edges.push(edge_of(bundle));
+    let record = protect_kind(
+        &mut grouped.key,
+        CommunityArtifactKindV1::ExecutionProvenance,
+        &node.to_canonical_cbor(),
+        (grouped.provenance, edges),
+    )?;
+    Ok((record, node.reference()))
+}
+
 /// A group of `chunk`: its CIB1, and its `InputIndex` CPN1 of the node
 /// `index` of the honest fixture over the same leaves, with the reference.
 fn group_of(
@@ -2604,35 +2653,9 @@ fn group_of(
     [CommunityProtectedRecordV1; 2],
     CommunityNativeNodeReferenceV1,
 )> {
-    let template = CommunityInputGroupV1::from_canonical_cbor(&grouped.groups[0].0)?;
-    let fields = *template.as_input();
-    let leaves = CommunityTypedInputRefsV1::from_references(chunk);
-    let group = CommunityInputGroupV1::new(CommunityInputGroupInputV1 { leaves, ..fields })?;
-    let provenance = grouped.provenance;
-    let bundle = protect_kind(
-        &mut grouped.key,
-        CommunityArtifactKindV1::BoundedRecordBundle,
-        &group.to_canonical_cbor(),
-        (provenance, Vec::new()),
-    )?;
-    let honest = CommunityNativeNodeV1::from_canonical_cbor(&grouped.groups[index].1)?;
-    let mut input = *honest.as_input();
-    input.content.logical_digest = group.digest();
-    input.input_index = CommunityInputIndexV1::Direct(leaves);
-    let node = CommunityNativeNodeV1::new(input)?;
-    let mut edges: Vec<_> = chunk
-        .iter()
-        .map(|leaf| edge(ref_order(leaf).2, ref_order(leaf).3))
-        .collect();
-    edges.push(edge_of(&bundle));
-    let kind = CommunityArtifactKindV1::ExecutionProvenance;
-    let record = protect_kind(
-        &mut grouped.key,
-        kind,
-        &node.to_canonical_cbor(),
-        (provenance, edges),
-    )?;
-    Ok(([bundle, record], node.reference()))
+    let (bundle, digest) = bundle_of(grouped, chunk)?;
+    let (record, reference) = node_of(grouped, (index, chunk), (digest, &bundle))?;
+    Ok(([bundle, record], reference))
 }
 
 /// `grouped` regrouped into the two `chunks` of leaves, every record rebuilt
@@ -2689,6 +2712,42 @@ fn the_groups_of_an_observation_cpn1_partition_its_sorted_leaves() -> TestResult
     Ok(())
 }
 
+/// The first CES1 of `minted` as an earlier materialization holds it under
+/// `class`, with the ref of it the Observation CPN1 names it by.
+fn retained_under(
+    minted: &Minted,
+    class: ErasureArtifactClassV1,
+) -> Fallible<(CommunityRetainedSourceV1, CommunityTypedInputRefV1<'static>)> {
+    let mut retained = retained_source(minted, 0)?;
+    retained.edge.artifact_class = class;
+    let reference = CommunityTypedInputRefV1::Artifact {
+        owner_reference: retained.owner_reference,
+        artifact_class: class,
+        artifact_digest: retained.digest,
+        registration_address: retained.edge.registration_address,
+        source_scope_binding_digest: retained.source_scope_binding_digest,
+    };
+    Ok((retained, reference))
+}
+
+/// The Observation CPN1 of `minted` naming its first CES1 by `reference` and
+/// listing `retained`'s edge for it, over the other CES1s and the COV1.
+fn listing_retained(
+    minted: &mut Minted,
+    retained: &CommunityRetainedSourceV1,
+    reference: CommunityTypedInputRefV1<'static>,
+) -> Fallible<CommunityProtectedRecordV1> {
+    let bytes = node_bytes_over(&minted.node_bytes, retained.digest, reference)?;
+    let mut edges: Vec<_> = minted.ces[1..].iter().map(edge_of).collect();
+    edges.extend([edge_of(&minted.cov), retained.edge]);
+    protect_kind(
+        &mut minted.union_key,
+        CommunityArtifactKindV1::ExecutionProvenance,
+        &bytes,
+        (minted.provenance, edges),
+    )
+}
+
 /// A retained CES1 is a `TimelineReplay` record: with the CPN1's ref and its
 /// ARD1 edge both naming another class, so that only the class differs, it
 /// is refused.
@@ -2703,24 +2762,8 @@ fn a_retained_ces1_of_another_class_is_refused() -> TestResult {
         ),
     ];
     for (class, verdict) in classes {
-        let mut retained = retained_source(&minted, 0)?;
-        retained.edge.artifact_class = class;
-        let reference = CommunityTypedInputRefV1::Artifact {
-            owner_reference: retained.owner_reference,
-            artifact_class: class,
-            artifact_digest: retained.digest,
-            registration_address: retained.edge.registration_address,
-            source_scope_binding_digest: retained.source_scope_binding_digest,
-        };
-        let bytes = node_bytes_over(&minted.node_bytes, retained.digest, reference)?;
-        let mut edges: Vec<_> = minted.ces[1..].iter().map(edge_of).collect();
-        edges.extend([edge_of(&minted.cov), retained.edge]);
-        let node = protect_kind(
-            &mut minted.union_key,
-            CommunityArtifactKindV1::ExecutionProvenance,
-            &bytes,
-            (minted.provenance, edges),
-        )?;
+        let (retained, reference) = retained_under(&minted, class)?;
+        let node = listing_retained(&mut minted, &retained, reference)?;
         let mut records = whole(&minted);
         records.remove(0);
         records[4] = &node;
