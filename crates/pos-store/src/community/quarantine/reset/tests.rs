@@ -1168,6 +1168,66 @@ fn a_reset_that_re_arms_nothing_is_never_refused_for_the_budget() -> TestResult 
     Ok(())
 }
 
+/// The trust evaluation of the reset's call at `sample_micros`.
+fn trust_at(case: &mut QuarantineCase, sample_micros: u64) -> Fallible<Result<Hash, Error>> {
+    with_call(
+        case,
+        &Claim::of_seeded(),
+        &Setup::standard(),
+        |domain, _, lifecycle, _, call| {
+            domain.evaluate_reset_trust(lifecycle.trust_scope(), call, sample_micros)
+        },
+    )
+}
+
+/// The premises of the reset with the reservation sample `sample_micros`.
+fn premises_at(case: &mut QuarantineCase, sample_micros: u64) -> Fallible<Result<(), Error>> {
+    let mut authority = staged(case, &Setup::standard())?.authority;
+    authority.sample_micros = sample_micros;
+    with_call(
+        case,
+        &Claim::of_seeded(),
+        &Setup::standard(),
+        |domain, context, lifecycle, _, call| {
+            let cqk1 = CommunityQuarantineKeyV1::new(
+                call.timeline,
+                call.stable_entry,
+                call.implementation,
+            )?;
+            domain
+                .reset_premises(lifecycle, context, call, (cqk1, &authority))
+                .map(drop)
+        },
+    )
+}
+
+/// I238: the member's trust is evaluated at the UTC second of the call's own
+/// reservation sample `t_r`, never at another time. The fixture's PTR1 root
+/// expires at UTC second 100: a sample in second 99 is admitted and one in
+/// second 101 gives 12, through the premises as through the evaluation, and
+/// the sample the premises receive is the call's own.
+#[test]
+fn the_trust_is_evaluated_at_the_second_of_the_reservation_sample() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    assert_eq!(
+        staged(&mut case, &Setup::standard())?
+            .authority
+            .sample_micros,
+        NOW
+    );
+    assert!(trust_at(&mut case, 99_999_999)?.is_ok());
+    assert_eq!(
+        trust_at(&mut case, 101_000_000)?.err(),
+        Some(Error::EvidenceUnavailable)
+    );
+    assert_eq!(premises_at(&mut case, NOW)?, Ok(()));
+    assert_eq!(
+        premises_at(&mut case, 101_000_000)?,
+        Err(Error::EvidenceUnavailable)
+    );
+    Ok(())
+}
+
 /// A stable entry the key refuses gives an error before any decision, and
 /// the quarantine stays.
 #[test]
@@ -1175,7 +1235,10 @@ fn a_malformed_stable_entry_refuses_the_reset() -> TestResult {
     let mut case = seeded(Revocation::None)?;
     let before = untouched(&case)?;
     let setup = Setup::standard().with(|s| s.entry = "not an entry!");
-    assert!(reset_with(&mut case, &Claim::of_seeded(), &setup)?.is_err());
+    assert_eq!(
+        reset_with(&mut case, &Claim::of_seeded(), &setup)?.err(),
+        Some(Error::InvalidBinding)
+    );
     assert_eq!(untouched(&case)?, before);
     Ok(())
 }

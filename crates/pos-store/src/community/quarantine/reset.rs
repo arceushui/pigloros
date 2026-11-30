@@ -88,7 +88,20 @@ const RESET_TRUST_TICK: u64 = 0;
 /// It carries the premises the caller expects, its one FAE1 and the
 /// untrusted locators of its administrative decision and trust evidence. The
 /// host derives the principal and authorization refs, the deadline `B`, the
-/// TPS1 digest and the provenance. No API accepts CQC1, CQR1 or CQO1 bytes.
+/// TPS1 digest and the provenance. No API accepts CQC1, CQR1 or CQO1 bytes, and
+/// the form has no field for the principal, the trust snapshot, the time or
+/// the Tick (I238):
+///
+/// ```compile_fail,E0560
+/// use pos_store::community::CommunityQuarantineResetCallV1;
+/// fn forge(call: CommunityQuarantineResetCallV1<'_>) {
+///     let _ = CommunityQuarantineResetCallV1 {
+///         principal_ref: 0,
+///         trust_snapshot_digest: 0,
+///         ..call
+///     };
+/// }
+/// ```
 #[derive(Clone, Copy)]
 pub struct CommunityQuarantineResetCallV1<'a> {
     /// The call's one canonical FAE1 (R6.2(1)).
@@ -153,6 +166,39 @@ fn decision_key(decision: &AuthorizationDecisionV1) -> DecisionKeyV1 {
 /// authorization ref, the metadata decision's key and the registry's TPS1
 /// digest.
 type ResetDecisionsV1 = (Hash, ArtifactRefV1, DecisionKeyV1, Hash);
+
+/// The authority steps of a reset: the bounded call and the administrative
+/// and metadata decisions.
+struct ResetDecidedV1 {
+    authenticated: CommunityAuthorityCallV1,
+    administrative: CommunityAuthorityAdmissionV1,
+    write: DecisionKeyV1,
+}
+
+/// The shape of a reset (3): the CQK1, the `expected_reasons` set and the
+/// derived request, which refuses a zero Timeline or control identity.
+fn reset_shape<'a>(
+    call: &CommunityQuarantineResetCallV1<'a>,
+) -> Result<
+    (
+        CommunityQuarantineKeyV1<'a>,
+        CommunityAdministrativeRequestV1,
+    ),
+    Error,
+> {
+    let cqk1 =
+        CommunityQuarantineKeyV1::new(call.timeline, call.stable_entry, call.implementation)?;
+    let request = CommunityAdministrativeRequestV1::derive(
+        &CommunityAdministrativeOperationV1::QuarantineReset {
+            timeline: call.timeline,
+            control_operation_id: call.control_operation_id,
+        },
+    )?;
+    CommunityQuarantineReasonsV1::from_reasons(call.expected_reasons)
+        .validate()
+        .or(Err(Error::InvalidBinding))?;
+    Ok((cqk1, request))
+}
 
 /// What the authority steps of a reset found: the host-derived CQC1 fields
 /// and the decisions the writer re-checks.
@@ -282,47 +328,73 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: &CommunityQuarantineResetCallV1<'_>,
     ) -> Result<ResetPreparedV1, Error> {
-        let cqk1 =
-            CommunityQuarantineKeyV1::new(call.timeline, call.stable_entry, call.implementation)?;
-        let request = CommunityAdministrativeRequestV1::derive(
-            &CommunityAdministrativeOperationV1::QuarantineReset {
-                timeline: call.timeline,
-                control_operation_id: call.control_operation_id,
-            },
-        )?;
-        CommunityQuarantineReasonsV1::from_reasons(call.expected_reasons)
-            .validate()
-            .or(Err(Error::InvalidBinding))?;
+        let (cqk1, request) = reset_shape(call)?;
+        let decided =
+            self.reset_decided((context, &mut *lifecycle, &mut *metadata), call, request)?;
+        let bound = reset_bound(call, cqk1.digest());
+        let control = (call.timeline, call.control_operation_id);
+        if let Some(retry) = self.reset_retry(control, &bound, &decided.administrative) {
+            return retry.map(ResetPreparedV1::Original);
+        }
+        self.stage_reset((context, &*lifecycle), call, (cqk1, bound), decided)
+    }
+
+    /// The authority steps (12): the FAE1 with its one trusted-clock
+    /// reservation, the administrative decision and a fresh metadata `write`
+    /// decision, the call bounded by the metadata owner's expiry.
+    fn reset_decided(
+        &mut self,
+        (context, lifecycle, metadata): (
+            CommunityQuarantineContextV1<'_>,
+            &mut CommunityLifecycleAuthorityV1,
+            &mut CommunityMetadataAuthorityV1,
+        ),
+        call: &CommunityQuarantineResetCallV1<'_>,
+        request: CommunityAdministrativeRequestV1,
+    ) -> Result<ResetDecidedV1, Error> {
         let authenticated = lifecycle.authenticate(call.credential, request, self)?;
         let administrative =
             lifecycle.authorize_administrative(&authenticated, self, call.administrative_leaf)?;
         let write = self.reset_metadata_write(context, metadata)?;
-        let authenticated = authenticated.bounded_by(metadata.owner_expires_at());
-        let bound = reset_bound(call, cqk1.digest());
-        let control = (call.timeline, call.control_operation_id);
-        if let Some(retry) = self.reset_retry(control, &bound, &administrative) {
-            return retry.map(ResetPreparedV1::Original);
-        }
+        Ok(ResetDecidedV1 {
+            authenticated: authenticated.bounded_by(metadata.owner_expires_at()),
+            administrative,
+            write,
+        })
+    }
+
+    /// The premises of a first reset and the staged reset they give.
+    fn stage_reset(
+        &self,
+        (context, lifecycle): (
+            CommunityQuarantineContextV1<'_>,
+            &CommunityLifecycleAuthorityV1,
+        ),
+        call: &CommunityQuarantineResetCallV1<'_>,
+        (cqk1, bound): (CommunityQuarantineKeyV1<'_>, ResetBoundV1),
+        decided: ResetDecidedV1,
+    ) -> Result<ResetPreparedV1, Error> {
         let authority = ResetAuthorityV1 {
-            leaf_grant_id: administrative.leaf_grant_id(),
-            principal_ref: administrative.principal_ref(),
-            authorization_ref: administrative.authorization_ref(),
-            sample_micros: authenticated.at_time().as_micros(),
-            bound_micros: authenticated.decision_bound().as_micros(),
-            metadata: write,
+            leaf_grant_id: decided.administrative.leaf_grant_id(),
+            principal_ref: decided.administrative.principal_ref(),
+            authorization_ref: decided.administrative.authorization_ref(),
+            sample_micros: decided.authenticated.at_time().as_micros(),
+            bound_micros: decided.authenticated.decision_bound().as_micros(),
+            metadata: decided.write,
         };
-        self.reset_premises(lifecycle, context, call, (cqk1, &authority))
-            .map(|premises| {
-                let staged = StagedResetV1 {
-                    key: cqk1.digest(),
-                    control,
-                    bound,
-                    authority,
-                    premises,
-                    inventory_generation: CommunityStoreDomainV1::inventory_generation(self),
-                };
-                ResetPreparedV1::Staged(Box::new(staged), authenticated)
-            })
+        let premises = self.reset_premises(lifecycle, context, call, (cqk1, &authority))?;
+        let staged = StagedResetV1 {
+            key: cqk1.digest(),
+            control: (call.timeline, call.control_operation_id),
+            bound,
+            authority,
+            premises,
+            inventory_generation: CommunityStoreDomainV1::inventory_generation(self),
+        };
+        Ok(ResetPreparedV1::Staged(
+            Box::new(staged),
+            decided.authenticated,
+        ))
     }
 
     /// The metadata `write` decision of the reset, which alone admits every
@@ -411,34 +483,9 @@ impl MemoryCommunityDomainV1 {
         call: &CommunityQuarantineResetCallV1<'_>,
         (cqk1, authority): (CommunityQuarantineKeyV1<'_>, &ResetAuthorityV1),
     ) -> Result<ResetPremisesV1, Error> {
-        let trust_snapshot_digest =
-            self.evaluate_reset_trust(lifecycle.trust_scope(), call, authority.sample_micros)?;
-        let member = self.member_at(
-            context,
-            &MemberRefV1 {
-                timeline: call.timeline,
-                stable_entry: call.stable_entry,
-                implementation: call.implementation,
-                pmf1_digest: call.trust_evidence.projection.pmf1_digest(),
-            },
-            (call.expected_generation, call.expected_state_head_digest),
-        )?;
-        if self.unresolved_pass(call.timeline).is_some() {
-            return Err(Error::PassUnresolved);
-        }
-        let current = self
-            .quarantine_index
-            .get(&cqk1.digest())
-            .ok_or(Error::EvidenceUnavailable)?;
-        if !is_current(current, call) {
-            return Err(Error::Conflict);
-        }
-        let spent = current
-            .states
-            .values()
-            .filter(|state| state.share_spent)
-            .count() as u64;
-        self.check_rearm_budget(call.timeline, spent)?;
+        let (trust_snapshot_digest, member) =
+            self.reset_member(lifecycle, context, call, authority.sample_micros)?;
+        let (current, spent) = self.reset_ledger(call, cqk1.digest())?;
         reset_records(
             context,
             (cqk1, &member),
@@ -455,6 +502,58 @@ impl MemoryCommunityDomainV1 {
             trust_snapshot_digest,
             selection_address: member.selection_address,
         })
+    }
+
+    /// The member's release evaluated at the second of the reservation
+    /// sample `sample_micros` (12), the member of the expected generation
+    /// and head (5, 6, 12) and no unresolved pass of T (7): the TPS1 digest
+    /// the registry evaluated under and the member.
+    fn reset_member(
+        &self,
+        lifecycle: &CommunityLifecycleAuthorityV1,
+        context: CommunityQuarantineContextV1<'_>,
+        call: &CommunityQuarantineResetCallV1<'_>,
+        sample_micros: u64,
+    ) -> Result<(Hash, MemberV1), Error> {
+        let trust = self.evaluate_reset_trust(lifecycle.trust_scope(), call, sample_micros)?;
+        let member = self.member_at(
+            context,
+            &MemberRefV1 {
+                timeline: call.timeline,
+                stable_entry: call.stable_entry,
+                implementation: call.implementation,
+                pmf1_digest: call.trust_evidence.projection.pmf1_digest(),
+            },
+            (call.expected_generation, call.expected_state_head_digest),
+        )?;
+        if self.unresolved_pass(call.timeline).is_some() {
+            return Err(Error::PassUnresolved);
+        }
+        Ok((trust, member))
+    }
+
+    /// The member's quarantine ledger under `key` (12 with none), the
+    /// expected one (4), and the `F_q` shares the reset re-arms with the
+    /// erasure budget that holds them (14).
+    fn reset_ledger(
+        &self,
+        call: &CommunityQuarantineResetCallV1<'_>,
+        key: Hash,
+    ) -> Result<(&QuarantineLedgerV1, u64), Error> {
+        let current = self
+            .quarantine_index
+            .get(&key)
+            .ok_or(Error::EvidenceUnavailable)?;
+        if !is_current(current, call) {
+            return Err(Error::Conflict);
+        }
+        let spent = current
+            .states
+            .values()
+            .filter(|state| state.share_spent)
+            .count() as u64;
+        self.check_rearm_budget(call.timeline, spent)?;
+        Ok((current, spent))
     }
 
     /// Evaluate the member's release on this domain's own registry under the
