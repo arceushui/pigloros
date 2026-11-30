@@ -1054,12 +1054,14 @@ fn a_failed_transaction_start_refuses_every_write_with_a_fixed_message() -> Test
     let timeline = TimelineId::new();
     FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(true));
     let write_results = [
+        store
+            .subject_registry_epoch_ceiling(&owner(1), timeline)
+            .map(|_| ()),
         store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE)),
         store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(1)),
         store.delete_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE)),
         store.recover_subject_key_staging(&OTHER_STORE).map(|_| ()),
     ];
-    let ceiling = store.subject_registry_epoch_ceiling(&owner(1), timeline);
     let staged = store.read_subject_key_staging_records();
     let lifecycle = store.subject_key_lifecycle(&owner(1), 1);
     let pending = store.pending_subject_key_destructions();
@@ -1067,7 +1069,6 @@ fn a_failed_transaction_start_refuses_every_write_with_a_fixed_message() -> Test
     for result in write_results {
         assert_refused(&result);
     }
-    assert_eq!(ceiling?, 0);
     assert_eq!(staged?.len(), 1);
     assert_eq!(lifecycle?, Lifecycle::Absent);
     assert_eq!(pending?, none_pending());
@@ -1087,6 +1088,7 @@ fn a_stale_inventory_data_version_refuses_every_write_first() -> TestResult {
     let timeline = TimelineId::new();
 
     Connection::open(path)?.execute_batch("CREATE TABLE other_writer (value INTEGER)")?;
+    assert_refused(&store.subject_registry_epoch_ceiling(&owner(1), timeline));
     assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
         &owner(1),
         2,
@@ -1103,10 +1105,6 @@ fn a_stale_inventory_data_version_refuses_every_write_first() -> TestResult {
         &STORE,
     )));
     assert_refused(&store.recover_subject_key_staging(&OTHER_STORE));
-    assert_eq!(
-        store.subject_registry_epoch_ceiling(&owner(1), timeline)?,
-        0
-    );
     assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
     assert_eq!(
         store.subject_key_lifecycle(&owner(1), 1)?,
