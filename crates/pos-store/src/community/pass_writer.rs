@@ -110,8 +110,9 @@ pub struct CommunityMintedObservationV1 {
     pub scope_reference: Hash,
     /// Its scope rows (R11.4(3)).
     pub scope: Vec<CommunityScopeMemberV1>,
-    /// The earliest `evidence_not_after` of its records, kept for a later
-    /// reuse (R9.2).
+    /// The horizon of the new records alone, which every one of them ends
+    /// at, kept for a later reuse (R9.2). A retained CES1's own horizon is
+    /// the pipeline's check (D3, ADR-129 I76).
     pub not_after_micros: u64,
     /// The cut its CPE1 observes: the writer compares it with the store
     /// (R9.7 step 6) and keeps it with the observation for a later reuse.

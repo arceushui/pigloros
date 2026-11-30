@@ -44,11 +44,13 @@ use super::PreparedReserveV1;
 /// `rows`), their horizon (`not_after_micros`) and the inventory generation
 /// of every COA1. The horizon is that of the new records alone: a CES1 an
 /// earlier materialization holds is reused only if its own horizon reaches
-/// the pass's (R9.2), which the pipeline checks when it chooses to reuse it,
-/// and the domain holds no horizon for it. Every record of a valid
-/// publication has the same horizon, since the extractor binds each header
-/// to the fields of its record, so the token's earliest horizon is that one
-/// horizon and each record must equal it. The token's `additions`, `graph`, `scope` and
+/// the pass's (R9.2): nothing in the domain checks a retained CES1's
+/// horizon, because the publication does not carry it, so D3 owns that check
+/// (ADR-129 I76). The staging mints every new record at the materialization's
+/// one horizon; the extractor binds only a CES1's and a CPN1's header to the
+/// horizon of its own fields (not a COV1's, CPE1's or CIB1's), so
+/// `check_counted` itself holds each new record to the token's horizon. The
+/// token's `additions`, `graph`, `scope` and
 /// `scope_reference` are the pass pipeline's counted facts (D3): they come
 /// from the planner's quote and closure index, which the publication does
 /// not carry, so D3 must derive them and the domain cannot recompute them.
