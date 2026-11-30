@@ -22,7 +22,10 @@ class ActivationPolicyTests(unittest.TestCase):
 
     def test_adr_137_constructors_require_the_gate(self):
         # ADR-137 G2: each constructor is confined to gated files; its type is not.
+        # G1 E15 (vii): acquire_gateway_consent_lease and the L4 root guard;
+        # G1 E15 (viii): mint_owner_consent_v2_permit.
         for name in [
+            "OwnerStoreRootGuardV1",
             "acquire_gateway_consent_lease",
             "mint_owner_consent_v2_permit",
             "destroy_subject_key",
