@@ -12,10 +12,12 @@
 //! hit. Within a segment it reads the candidates newest first through
 //! `idx_events_entity_type`, named with `INDEXED BY`: a store without that
 //! index refuses instead of scanning. Each candidate's SDP1 payload is
-//! parsed for its `field_tag`; an Event of another field is skipped, and a
-//! candidate that does not parse, or whose row cannot be read, refuses the
-//! lookup, because the latest value cannot then be established. A failed
-//! chain, length or Event read refuses the same way.
+//! parsed for its `field_tag`; an Event of another field is skipped. A
+//! candidate that does not parse ends the walk as an unparsed hit
+//! ([`FieldHit::parsed`] is false): the latest value is that corrupt Event, and
+//! each caller decides, the read handing it on to its payload-free `Integrity`
+//! outcome and the append refusing. A candidate row that cannot be read, or a
+//! failed chain, length or Event read, refuses the lookup.
 //!
 //! The lookup reads clear metadata and the SDP1 header only: no key is
 //! touched and nothing is decrypted. It runs on the caller's connection, so
@@ -39,57 +41,68 @@ const CANDIDATES_IN_SEGMENT_SQL: &str = "SELECT seq, payload
      WHERE timeline_id = ?1 AND entity_id = ?2 AND event_type = ?3 AND seq <= ?4
      ORDER BY seq DESC";
 
+/// The newest `subject.data.v1` Event of the field, and whether its payload parsed.
+#[derive(Debug)]
+pub(super) struct FieldHit {
+    /// The stored Event, with its segment-local sequence.
+    pub(super) event: Event,
+    /// False when the payload is not an SDP1 payload, so its field is unknown.
+    pub(super) parsed: bool,
+}
+
 /// The latest `subject.data.v1` Event of `subject` and `field_tag` in the stitched Timeline.
 ///
-/// `Ok(None)` means no Event of the field exists in the chain. The Event keeps
-/// its segment-local sequence.
+/// `Ok(None)` means no Event of the field exists in the chain. An Event whose
+/// payload does not parse is returned with `parsed` false. The Event keeps its
+/// segment-local sequence. The Event is read in the transaction that found its
+/// row, so it is always present.
 ///
 /// # Errors
-/// Returns `Err(())` when the chain, a segment, the index, a candidate row or
-/// a candidate payload cannot be read or parsed; the latest value is then
-/// unknown and the caller refuses.
+/// Returns `Err(())` when the chain, a segment, the index or a candidate row
+/// cannot be read; the latest value is then unknown and the caller refuses.
 pub(super) fn latest_subject_field_event(
     conn: &Connection,
     (timeline, subject): (TimelineId, EntityId),
     field_tag: &str,
-) -> Result<Option<Event>, ()> {
+) -> Result<Option<FieldHit>, ()> {
     SqliteStore::fork_chain_on(conn, timeline)
         .map_err(drop)
         .and_then(|chain| {
             (0..chain.len()).rev().try_fold(None, |found, index| {
                 found.map_or_else(
                     || segment_latest(conn, &chain, index, (subject, field_tag)),
-                    |event| Ok(Some(event)),
+                    |hit| Ok(Some(hit)),
                 )
             })
         })
 }
 
-/// The newest Event of the field within one segment, found through the index.
+/// The newest hit of the field within one segment, found through the index.
 fn segment_latest(
     conn: &Connection,
     chain: &[(TimelineId, Seq)],
     index: usize,
     (subject, field_tag): (EntityId, &str),
-) -> Result<Option<Event>, ()> {
+) -> Result<Option<FieldHit>, ()> {
     let member = chain[index].0;
     SqliteStore::logical_segment_length_on(conn, chain, index, member)
         .map_err(drop)
         .and_then(|length| candidate_seq(conn, (member, subject), length, field_tag))
-        .and_then(|local| {
-            local
-                .map(|local| segment_event(conn, member, local))
+        .and_then(|found| {
+            found
+                .map(|(local, parsed)| segment_hit(conn, member, (local, parsed)))
                 .transpose()
+                .map(Option::flatten)
         })
 }
 
-/// The local sequence of the newest candidate of the field, if any.
+/// The local sequence of the newest candidate of the field, if any, and whether it parsed.
 fn candidate_seq(
     conn: &Connection,
     (member, subject): (TimelineId, EntityId),
     length: u64,
     field_tag: &str,
-) -> Result<Option<Seq>, ()> {
+) -> Result<Option<(Seq, bool)>, ()> {
     conn.prepare_cached(CANDIDATES_IN_SEGMENT_SQL)
         .map_err(drop)
         .and_then(|mut statement| {
@@ -112,11 +125,20 @@ fn candidate_seq(
         })
 }
 
-/// The stored Event at `local` in the segment; a missing one refuses.
-fn segment_event(conn: &Connection, member: TimelineId, local: Seq) -> Result<Event, ()> {
+/// The stored Event at `local` in the segment, as a hit.
+fn segment_hit(
+    conn: &Connection,
+    member: TimelineId,
+    (local, parsed): (Seq, bool),
+) -> Result<Option<FieldHit>, ()> {
     SqliteStore::read_own_events_on(conn, member, local, Some(local))
         .map_err(drop)
-        .and_then(|events| events.into_iter().next().ok_or(()))
+        .map(|events| {
+            events
+                .into_iter()
+                .next()
+                .map(|event| FieldHit { event, parsed })
+        })
 }
 
 fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>)> {
@@ -124,19 +146,28 @@ fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>)> {
         .and_then(|seq| row.get::<_, Vec<u8>>(1).map(|payload| (seq, payload)))
 }
 
-/// `Some(Ok)` for the field's Event, `None` for another field's, and
-/// `Some(Err)` for a candidate that does not read or parse.
+/// `Some(Ok)` for the field's Event or an unparsed one, `None` for another
+/// field's, and `Some(Err)` for a candidate row that does not read.
 fn matching_candidate(
     row: rusqlite::Result<(i64, Vec<u8>)>,
     field_tag: &str,
-) -> Option<Result<Seq, ()>> {
+) -> Option<Result<(Seq, bool), ()>> {
     row.ok()
         .and_then(|(seq, payload)| {
-            SubjectDataV1::from_bytes(&payload)
+            u64::try_from(seq)
                 .ok()
-                .zip(u64::try_from(seq).ok().map(Seq::from_u64))
+                .map(|seq| (Seq::from_u64(seq), SubjectDataV1::from_bytes(&payload).ok()))
         })
-        .map_or(Some(Err(())), |(data, seq)| {
-            (data.ciphertext().field_tag() == field_tag).then_some(Ok(seq))
-        })
+        .map_or(Some(Err(())), |(seq, data)| classify(seq, data, field_tag))
+}
+
+/// An unparsed candidate stops the walk; a parsed one counts only for its own field.
+fn classify(
+    seq: Seq,
+    data: Option<SubjectDataV1>,
+    field_tag: &str,
+) -> Option<Result<(Seq, bool), ()>> {
+    data.map_or(Some(Ok((seq, false))), |data| {
+        (data.ciphertext().field_tag() == field_tag).then_some(Ok((seq, true)))
+    })
 }

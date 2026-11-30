@@ -15,8 +15,8 @@
 //!    the one tag-aware lookup the owner append also uses, one query per
 //!    segment of the stitched Fork chain, newest segment first, through
 //!    `idx_events_entity_type`, never a scan); an Event of another field is
-//!    skipped, and a candidate that does not parse refuses the read as
-//!    unavailable;
+//!    skipped, and a candidate that does not parse is handed on to
+//!    `deliver_latest`, which answers the payload-free `Integrity`;
 //! 3. the key registry, read inside the same transaction, then key
 //!    verification, decryption and validation by the consumer's
 //!    `deliver_latest`, against that held registry.
@@ -198,21 +198,40 @@ fn read_in_transaction(
             | ErasureFenceRefusalV1::Malformed => ReadEndV1::Fenced,
         })
         .and_then(|()| {
-            latest_subject_field_event(
-                conn,
-                (timeline_id, subject_id),
-                PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
-            )
-            .and_then(|latest| {
-                sqlite_load_key_registry(conn)
-                    .map_err(drop)
-                    .map(|registry| (latest, registry))
-            })
-            .map_err(|()| ReadEndV1::Unavailable)
+            reader_latest(conn, keys, (timeline_id, subject_id))
+                .and_then(|latest| {
+                    sqlite_load_key_registry(conn)
+                        .map_err(drop)
+                        .map(|registry| (latest, registry))
+                })
+                .map_err(|()| ReadEndV1::Unavailable)
         })
         .map_or_else(Ok, |(latest, registry)| {
             deliver_once(keys, registry.as_ref(), (subject_id, latest), deliver)
         })
+}
+
+/// The latest Event of the requested field, handed on even when its payload is corrupt.
+///
+/// A keyring reads only its own subject, so another subject's requester skips
+/// the lookup and always meets `Integrity` in `deliver_latest`, whatever the
+/// store holds (ADR-121 context-first rule). An unparsable candidate is handed
+/// on too: `deliver_latest` answers it with the payload-free `Integrity`.
+fn reader_latest(
+    conn: &rusqlite::Connection,
+    keys: &SubjectKeyringV1,
+    (timeline_id, subject_id): (TimelineId, EntityId),
+) -> Result<Option<Event>, ()> {
+    if keys.reads_subject(subject_id) {
+        latest_subject_field_event(
+            conn,
+            (timeline_id, subject_id),
+            PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
+        )
+        .map(|latest| latest.map(|hit| hit.event))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Deliver the latest Event's outcome once, catching an unwind of the whole delivery step.

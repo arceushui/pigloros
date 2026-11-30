@@ -944,7 +944,7 @@ fn only_another_fields_events_deliver_no_value() -> TestResult {
 }
 
 #[test]
-fn an_unparsable_candidate_refuses_the_read_as_unavailable() -> TestResult {
+fn an_unparsable_latest_candidate_delivers_integrity_not_a_retry() -> TestResult {
     let mut seed = seed()?;
     let timeline = seed.timeline;
     seed.append(timeline, "first")?;
@@ -953,7 +953,22 @@ fn an_unparsable_candidate_refuses_the_read_as_unavailable() -> TestResult {
     let mut store = world.open()?;
     assert_eq!(
         world.read(&mut store, world.timeline),
-        refused(SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery)
+        field(Err(SubjectFieldReadError::Integrity))
+    );
+    closed(store)
+}
+
+#[test]
+fn another_subjects_requester_meets_integrity_whatever_the_subjects_events_are() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    seed.append_raw(timeline, b"not an SDP1 payload".to_vec())?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        read_as(&mut store, &world.keys, world.timeline, OTHER),
+        field(Err(SubjectFieldReadError::Integrity))
     );
     closed(store)
 }

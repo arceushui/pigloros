@@ -162,6 +162,11 @@ struct UnlockedEpoch {
 }
 
 impl SubjectKeyringV1 {
+    /// Whether this keyring is the one that may read `subject`.
+    pub(crate) fn reads_subject(&self, subject: EntityId) -> bool {
+        self.subject == subject
+    }
+
     /// Create a keyring with every epoch locked.
     ///
     /// # Errors

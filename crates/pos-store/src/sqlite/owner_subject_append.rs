@@ -309,8 +309,13 @@ fn require_predecessor(
 ) -> Result<(), SubjectDataConsumerErrorV1> {
     latest_subject_field_event(conn, (request.timeline, request.subject), request.field_tag)
         .map_err(|()| SubjectDataConsumerErrorV1::AppendRefused)
+        .and_then(|latest| match latest {
+            None => Ok(None),
+            Some(hit) if hit.parsed => Ok(Some(hit.event.id)),
+            Some(_) => Err(SubjectDataConsumerErrorV1::AppendRefused),
+        })
         .and_then(|latest| {
-            if latest.map(|event| event.id) == request.expected_predecessor {
+            if latest == request.expected_predecessor {
                 Ok(())
             } else {
                 Err(SubjectDataConsumerErrorV1::PredecessorChanged)
