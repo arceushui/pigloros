@@ -3,7 +3,6 @@
 //! 6-9), over a real initialized domain: an empty cut of T's history, and a
 //! cut of its Events with a CES1 cohort key and retained CES1s.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use pos_core::community_lifecycle::{
@@ -19,8 +18,8 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
-    ArtifactChildEdgeV1, ArtifactRegistrationCatalogRowV1, CanonicalBytes, EntityId,
-    ErasureContainmentGateV1, EventDraft, Hash, Kind, Seq, TimelineId,
+    ArtifactChildEdgeV1, ArtifactRegistrationCatalogRowV1, CanonicalBytes, EntityId, EventDraft,
+    Hash, Kind, Seq, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -178,9 +177,8 @@ fn append_events(case: &mut Case<'_>, count: usize) -> TestResult {
             )
         })
         .collect();
-    let store = &mut case.domain.world.domain.store;
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    store.append(target(), &drafts)?;
+    // The fixture's store has its erasure gate bound already.
+    case.domain.world.domain.store.append(target(), &drafts)?;
     Ok(())
 }
 
@@ -550,7 +548,7 @@ fn a_minting_reserve_publishes_its_materialization_with_its_keys() -> TestResult
     let expected = sealed_bytes(&observation);
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    let before = snapshot(domain);
+    let (before, held) = (snapshot(domain), registered(domain)?);
     domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation))?;
     assert_eq!(domain.keys.len(), before.0 + 3);
     assert!(domain.keys.contains_key(&union_id));
@@ -566,7 +564,8 @@ fn a_minting_reserve_publishes_its_materialization_with_its_keys() -> TestResult
     assert!(domain.reserve_admissions(target(), SECOND).is_empty());
     let vault = domain.keys.get(&committed.metadata_key).ok_or("key")?;
     check_sealed(vault, &committed.records, &expected)?;
-    assert_eq!(registered(domain)?, 3);
+    // The three new records join the ten rows the initialization catalogued.
+    assert_eq!(registered(domain)?, held + 3);
     Ok(())
 }
 
@@ -831,11 +830,11 @@ fn a_cut_with_events_publishes_its_cohort_keys_and_the_quoted_count() -> TestRes
         assert_eq!(keys, 3);
         let publication = publication(&case.profile, &case.policy);
         let domain = &mut case.domain.world.domain;
-        let before = snapshot(domain);
+        let (before, held) = (snapshot(domain), registered(domain)?);
         domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation))?;
         // The failure cohort key joins the materialization's keys.
         assert_eq!(domain.keys.len() as u64, before.0 as u64 + 1 + keys);
-        assert_eq!(registered(domain)?, rows_published);
+        assert_eq!(registered(domain)?, held + rows_published);
     }
     Ok(())
 }
@@ -870,12 +869,12 @@ fn a_consumed_cohort_key_is_not_reused_and_a_fresh_key_publishes() -> TestResult
     let staged = case.domain.world.domain.stage_reserve(input)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    let before = snapshot(domain);
+    let (before, held) = (snapshot(domain), registered(domain)?);
     domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation))?;
     assert!(domain.keys.contains_key(&fresh));
     assert!(!domain.keys.contains_key(&spent));
     assert_eq!(domain.keys.len(), before.0 + 3);
-    assert_eq!(registered(domain)?, 3);
+    assert_eq!(registered(domain)?, held + 3);
     assert_eq!(domain.reserve_admissions(target(), OPERATION).len(), 3);
     Ok(())
 }
