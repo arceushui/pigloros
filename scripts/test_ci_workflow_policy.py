@@ -328,10 +328,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_air_gapped_seccomp_exec.py",
         },
         {
-            "name": "Check the community Plugin handoff READMEs",
+            "name": "Check current community Plugin adapter documentation",
             "run": (
-                "python scripts/check_handoff_readme.py\n"
-                "python scripts/test_check_handoff_readme.py\n"
+                "python scripts/check_plugin_adapter_docs.py\n"
+                "python scripts/test_check_plugin_adapter_docs.py\n"
             ),
         },
         {
@@ -3932,9 +3932,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
 
 
 
-# Accepted ADR-069's two-architecture static launcher evidence is a blocking
-# contract. Keep the executable recipe, its graph and its fan-in explicit so
-# changing the producer cannot silently turn acceptance evidence into a no-op.
 STATIC_LAUNCHER_JOB = {'name': 'static-launcher',
  'needs': stages.PREFLIGHT_STAGE_NEEDS,
  'if': stages.PREFLIGHT_STAGE_IF,

@@ -10,8 +10,7 @@ permissions:
 jobs:
   owner-bridge-windows:
     runs-on: windows-latest
-    # ADR-131 D7 (accepted 2026-11-15): 90-minute overall budget; inner
-    # fixture deadlines are unchanged.
+    # Overall timeout is 90 minutes; fixture deadlines are unchanged.
     timeout-minutes: 90
     env:
       RUSTC_BOOTSTRAP: '1'
@@ -59,7 +58,7 @@ jobs:
         run: |
           # On hosted runners StorSvc, background indexers/telemetry and Windows
           # Defender scanning fresh WebView2 User Data Folders under TEMP contend
-          # with timed native fixtures and BrowserProcessExited cleanup (#1468).
+          # with timed native fixtures and BrowserProcessExited cleanup.
           # Deadlines stay fixed; the host is quiet.
           $ErrorActionPreference = 'Stop'
           foreach ($name in @('StorSvc', 'WSearch', 'SysMain', 'DiagTrack')) {
@@ -320,7 +319,7 @@ jobs:
         run: |
           # On hosted runners StorSvc, background indexers/telemetry and Windows
           # Defender scanning fresh WebView2 User Data Folders under TEMP contend
-          # with timed native fixtures and BrowserProcessExited cleanup (#1468).
+          # with timed native fixtures and BrowserProcessExited cleanup.
           # Deadlines stay fixed; the host is quiet.
           $ErrorActionPreference = 'Stop'
           foreach ($name in @('StorSvc', 'WSearch', 'SysMain', 'DiagTrack')) {
