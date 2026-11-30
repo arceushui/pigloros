@@ -22,12 +22,14 @@ use pos_runtime::{
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+mod confidence;
 pub mod protocol;
 pub mod provider;
 pub mod provider_driver;
 mod reducer;
 pub mod replay;
 
+pub use confidence::{Confidence, InvalidConfidence};
 pub use provider::{AgentDecisionProvider, FixtureAgentDecisionProvider, FixtureProviderCallCount};
 pub use provider_driver::ProviderBackedAgentDriver;
 pub use reducer::AgentReducer;
@@ -51,7 +53,7 @@ pub struct AgentContext {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentAction {
     pub action: String,
-    pub confidence: f64,
+    pub confidence: Confidence,
 }
 
 /// Pluggable policy trait — the seam for AI/LLM/custom logic.
@@ -83,7 +85,7 @@ impl AgentPolicy for RoundRobinPolicy {
         self.cursor = self.cursor.wrapping_add(1);
         AgentAction {
             action,
-            confidence: 1.0,
+            confidence: Confidence::CERTAIN,
         }
     }
 }
@@ -120,7 +122,7 @@ impl AgentPolicy for RandomSeedPolicy {
         let action = self.actions[index].clone();
         AgentAction {
             action,
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         }
     }
 }
@@ -248,7 +250,7 @@ impl Driver for AgentDriver {
 
         let payload = ActionPayload {
             action: decision.action,
-            confidence: decision.confidence,
+            confidence: decision.confidence.get(),
             tick: self.tick,
         };
 
@@ -422,15 +424,15 @@ mod tests {
 
         let d1 = policy.decide(&ctx);
         assert_eq!(d1.action, "a");
-        assert!((d1.confidence - 1.0).abs() < f64::EPSILON);
+        assert_eq!(d1.confidence, Confidence::CERTAIN);
 
         let d2 = policy.decide(&ctx);
         assert_eq!(d2.action, "b");
-        assert!((d2.confidence - 1.0).abs() < f64::EPSILON);
+        assert_eq!(d2.confidence, Confidence::CERTAIN);
 
         let d3 = policy.decide(&ctx);
         assert_eq!(d3.action, "c");
-        assert!((d3.confidence - 1.0).abs() < f64::EPSILON);
+        assert_eq!(d3.confidence, Confidence::CERTAIN);
 
         let d4 = policy.decide(&ctx);
         assert_eq!(d4.action, "a");
@@ -455,7 +457,7 @@ mod tests {
             let d1 = policy1.decide(&ctx);
             let d2 = policy2.decide(&ctx);
             assert_eq!(d1.action, d2.action);
-            assert!((d1.confidence - 0.5).abs() < f64::EPSILON);
+            assert_eq!(d1.confidence, Confidence::HALF);
         }
     }
 
@@ -678,15 +680,15 @@ mod tests {
     fn agent_action_partial_eq() {
         let a1 = AgentAction {
             action: "test".to_owned(),
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         };
         let a2 = AgentAction {
             action: "test".to_owned(),
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         };
         let a3 = AgentAction {
             action: "other".to_owned(),
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         };
         assert_eq!(a1, a2);
         assert_ne!(a1, a3);
