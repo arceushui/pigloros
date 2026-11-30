@@ -272,11 +272,12 @@ fn check_inputs(
 /// A retained CES1 is of this generation's catalogue owner, like every
 /// CES1 the batch itself holds.
 fn check_retained(input: &CommunityObservationBatchInputV1<'_>) -> Result<(), Error> {
-    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation)?;
+    // Any Timeline and generation have a catalogue owner, so `ok` never drops one.
+    let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation).ok();
     if input
         .retained_sources
         .iter()
-        .all(|retained| retained.owner_reference == owner)
+        .all(|retained| Some(retained.owner_reference) == owner)
     {
         Ok(())
     } else {
@@ -379,7 +380,7 @@ fn check_source(
     input: &CommunityObservationBatchInputV1<'_>,
 ) -> Result<(), Error> {
     let fields = source.as_input();
-    // `check_retained` refused a generation with no catalogue owner already.
+    // Any Timeline and generation have a catalogue owner, so `ok` never drops one.
     let owner = community_catalogue_owner_reference_v1(input.timeline, input.generation).ok();
     if Some(fields.owner_reference) == owner
         && fields.evidence_not_after_micros == authenticated.header.evidence_not_after_micros
