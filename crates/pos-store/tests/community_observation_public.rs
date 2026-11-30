@@ -50,7 +50,7 @@ use pos_store::community::{
     CommunityObservationSourceKeyV1, CommunityObservationSourcesV1,
     CommunityObservationStageInputV1, CommunityObservationUnionKeyV1, CommunityProtectedRecordV1,
     CommunityProtectionCohortV1, CommunityRecordEvidenceV1, CommunityRetainedSourceV1,
-    MemoryCommunityDomainV1,
+    CommunityStagedRecordV1, MemoryCommunityDomainV1,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::MemoryTrustedClockAuthorityV1;
@@ -3406,6 +3406,64 @@ fn cmi1_facts(case: &Pipeline, new_sources: std::ops::Range<usize>) -> Vec<Cmi1F
     facts
 }
 
+/// A CMI1 binds its record's magic, logical digest, plaintext length,
+/// producer and scope: a CES1's own source scope, the materialization's CSB1
+/// for every other record (`covers` is `(source scope, CSB1)`).
+fn check_cmi1_identity(
+    cmi: &CommunityMaterializationV1,
+    (magic, logical, length, producer): Cmi1Facts,
+    covers: (Hash, Hash),
+) {
+    let fields = cmi.as_input();
+    assert_eq!(
+        (fields.record_magic, fields.logical_record_digest),
+        (magic, logical)
+    );
+    assert_eq!(fields.plaintext_length, length as u64);
+    assert!(fields.producer == producer);
+    let cover = if magic == *b"CES1" {
+        covers.0
+    } else {
+        covers.1
+    };
+    assert_eq!(fields.scope_binding_digest, cover);
+}
+
+/// A CMI1 names its record's own ARD1, object, owner, class, digest and
+/// horizon, and the COA1 of that record.
+fn check_cmi1_reference(cmi: &CommunityMaterializationV1, record: &CommunityStagedRecordV1) {
+    let fields = cmi.as_input();
+    let reference = fields.materialization;
+    let protected = record.protected();
+    let registration = protected.registration().fields();
+    assert_eq!(reference.owner_reference, registration.owner_reference);
+    assert_eq!(reference.artifact_class, registration.artifact_class);
+    assert_eq!(reference.artifact_digest, registration.artifact_digest);
+    assert_eq!(fields.evidence_not_after_micros, HORIZON);
+    assert_eq!(reference.attestation_address, record.admission().digest());
+    assert_eq!(reference.object_address, protected.object_address());
+    assert_eq!(
+        reference.registration_address,
+        protected.registration().address()
+    );
+}
+
+/// A COA1 admits its record's own object under the CAU1 and the inventory
+/// generation, with the CMI1's horizon.
+fn check_coa1(cmi: &CommunityMaterializationV1, record: &CommunityStagedRecordV1, cau: Hash) {
+    let coa = record.admission().as_input();
+    assert_eq!(
+        coa.protected_object_address,
+        record.protected().object_address()
+    );
+    assert_eq!(coa.authority_evidence_digest, cau);
+    assert_eq!(coa.admission_inventory_generation, 4);
+    assert_eq!(
+        coa.evidence_not_after_micros,
+        cmi.as_input().evidence_not_after_micros
+    );
+}
+
 /// Every staged record's CMI1 binds its own facts, the CAU1 and the COA1 it
 /// names, and the extractor admits the batch (so each CES1's provenance is
 /// its own digest, and every other record's the CPV1).
@@ -3423,44 +3481,11 @@ fn check_staged(
         extract_inputs(case.expect, (&batch, &case.retained), &keys),
         Ok(admitted)
     );
-    for (record, (magic, logical, length, producer)) in staged.records().iter().zip(facts) {
+    for (record, expected) in staged.records().iter().zip(facts) {
         let cmi = CommunityMaterializationV1::from_canonical_cbor(record.materialization())?;
-        let fields = cmi.as_input();
-        assert_eq!(
-            (fields.record_magic, fields.logical_record_digest),
-            (magic, logical)
-        );
-        assert_eq!(fields.plaintext_length, length as u64);
-        assert!(fields.producer == producer);
-        assert_eq!(
-            fields.scope_binding_digest,
-            if magic == *b"CES1" {
-                case.scope
-            } else {
-                case.expect.cover
-            }
-        );
-        let reference = fields.materialization;
-        let protected = record.protected();
-        let registration = protected.registration().fields();
-        assert_eq!(reference.owner_reference, registration.owner_reference);
-        assert_eq!(reference.artifact_class, registration.artifact_class);
-        assert_eq!(reference.artifact_digest, registration.artifact_digest);
-        assert_eq!(fields.evidence_not_after_micros, HORIZON);
-        assert_eq!(reference.attestation_address, record.admission().digest());
-        assert_eq!(reference.object_address, protected.object_address());
-        assert_eq!(
-            reference.registration_address,
-            protected.registration().address()
-        );
-        let coa = record.admission().as_input();
-        assert_eq!(coa.protected_object_address, protected.object_address());
-        assert_eq!(coa.authority_evidence_digest, case.cau);
-        assert_eq!(coa.admission_inventory_generation, 4);
-        assert_eq!(
-            coa.evidence_not_after_micros,
-            fields.evidence_not_after_micros
-        );
+        check_cmi1_identity(&cmi, expected, (case.scope, case.expect.cover));
+        check_cmi1_reference(&cmi, record);
+        check_coa1(&cmi, record, case.cau);
     }
     Ok(())
 }
