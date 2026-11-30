@@ -15,7 +15,6 @@ use serde_json::Value as Json;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// One fixture family: its case payload, auxiliary composite and oracle.
 struct Family {
     name: &'static str,
     input: &'static str,
@@ -80,7 +79,6 @@ fn to_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The members of an `MCS1 = ["MCS1", 1, [* [digest32, member]]]` composite, by digest.
 fn members(composite: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
     let root: Value = ciborium::from_reader(composite)?;
     let fields = root.as_array().ok_or_else(|| missing("an MCS1 array"))?;
@@ -116,8 +114,6 @@ fn text<'a>(value: &'a Json, key: &str) -> Result<&'a str, Box<dyn std::error::E
         .ok_or_else(|| missing(key))
 }
 
-/// The canonical `MTR1`/`MQR1` bytes of each result sub-case, by sub-case id. Entries
-/// without bytes (the generator check `ind.2`) carry no output.
 fn oracle_outputs(oracle: &Json) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
     oracle
         .pointer("/output/subcases")
@@ -130,7 +126,6 @@ fn oracle_outputs(oracle: &Json) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn st
         .collect()
 }
 
-/// What eval's public API produced for one sub-case member.
 enum Produced {
     Bytes(Vec<u8>),
     Failure(MetricFailureV1),
@@ -147,8 +142,6 @@ fn produce(record: &str, member: &[u8]) -> Produced {
     produced.map_or_else(Produced::Failure, Produced::Bytes)
 }
 
-/// Kinds that the subject's metric codecs do not decide: transport, capability, budget,
-/// contract and generator outcomes, and the evaluator's acceptance of a foreign `MTR1`.
 const NOT_SUBJECT_KINDS: [&str; 6] = [
     "denied",
     "transport-rejection",
@@ -218,8 +211,6 @@ fn every_committed_metric_oracle_is_reproduced_by_eval() -> TestResult {
             }
         }
     }
-    // pos.1-pos.8 (15 results), del.1-del.3 (4) and ind.1/ind.3 (2) are reproduced; every
-    // committed MetricErrorV1 oracle (41 at this slice) is decided identically.
     assert!(results >= 21, "{results} results");
     assert!(failures >= 41, "{failures} failures");
     Ok(())

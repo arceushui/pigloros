@@ -276,12 +276,12 @@ class JudgeTests(unittest.TestCase):
             verdict = CHECKER.judge_case(CASE, perfect(CASE), rows)
             self.assertEqual(verdict["failure"], "malformed_evidence", rows)
 
-    def test_a_different_outcome_fails_and_only_it_carries_the_blocker_note(self) -> None:
+    def test_a_different_outcome_fails_with_what_the_report_showed(self) -> None:
         lines = perfect(CASE)
         lines[1] = "outcome\tUnavailableAfterAdmission"
         verdict = CHECKER.judge_case(CASE, lines, CLEAN)
         self.assertEqual((verdict["status"], verdict["failure"]), ("failed", "outcome"))
-        self.assertEqual(verdict["note"], CHECKER.KNOWN_BLOCKER)
+        self.assertNotIn("note", verdict)
         self.assertEqual(verdict["shown"], "executed UnavailableAfterAdmission events 11,12")
         other = CASES["task-exhaustion"]
         wrong_code = CHECKER.judge_case(other, perfect(other, code=4), CLEAN)
@@ -576,7 +576,6 @@ class DirectoryTests(TempTestCase):
         mismatch[1] = "outcome\tCancelled"
         self.write_case(CASE, mismatch, timings="x\n", leftovers=CLEAN_TEXT)
         note = self.judged("filesystem-escape")["note"]
-        self.assertIn(CHECKER.KNOWN_BLOCKER, note)
         self.assertIn("malformed timings", note)
 
 class CommandLineTests(TempTestCase):
