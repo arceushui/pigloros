@@ -778,6 +778,34 @@ class ProducerShellTests(unittest.TestCase):
         # A sibling that only shares the prefix is not the runtime root.
         self.assertEqual(rows("/pro"), ["clean"])
 
+    def test_a_mount_a_case_leaves_is_recorded_then_detached_so_the_next_case_can_start(self):
+        out = self.base / "out"
+        root = self.base / "run-pigloros"
+        attempt = f"{root}/sandbox/attempts/0101/root"
+        # The first case ends with the attempt's root still mounted: removal then fails with
+        # EBUSY, and the next provision_runtime (a plain mkdir) would find the root there.
+        (self.base / "mountinfo").write_text(
+            f"1 2 0:3 / {root}/sandbox rw - tmpfs tmpfs rw\n9 2 0:4 / {attempt} rw - tmpfs tmpfs rw\n"
+            f"9 2 0:5 / {self.base}/run-pigloros-sibling rw - tmpfs tmpfs rw\n")
+        detached = self.base / "detached"
+        self.shell.stub("umount", f'printf "%s\\n" "$*" >>"{detached}"')
+        self.shell.stub(
+            "rm", f'for a in "$@"; do [[ $a == --one-file-system && ! -e "{detached}" ]] && exit 1; done\n'
+                  'exec /bin/rm "$@"')
+        script = self.provider_case_script(out).replace(
+            "\nprovider_case ", f'\nMOUNTINFO="{self.base}/mountinfo"\nprovider_case ', 1)
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        # Deepest first, lazily, and never the sibling that only shares the prefix.
+        first = detached.read_text().splitlines()[:2]
+        self.assertEqual(first, [f"--lazy -- {attempt}", f"--lazy -- {root}/sandbox"])
+        for case in ("work-area-exhaustion", "second"):
+            rows = (out / "provider-cases" / case / "leftovers").read_text().splitlines()
+            self.assertEqual(rows, [f"leak\tmount\t{root}/sandbox", f"leak\tmount\t{attempt}"])
+        self.assertFalse(root.exists())
+        # The attempt units a case leaves loaded are stopped, so the next case can reuse their names.
+        self.assertIn("systemctl stop pigloros-attempt-*", (self.base / "calls").read_text())
+
     def test_a_runtime_root_that_cannot_be_removed_does_not_stop_the_collector(self):
         out = self.base / "out"
         # A mount a killed stager left makes the removal fail; the leak is in `leftovers`.

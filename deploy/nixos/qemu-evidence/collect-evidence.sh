@@ -128,6 +128,7 @@ settled_devices() { # FILE
 # The provider's runtime root, and the guest-tmpfs FIFO that holds the stager.
 RUNTIME_ROOT=/run/pigloros
 STAGE_FIFO=/run/piglor-evidence-stage
+MOUNTINFO=/proc/self/mountinfo
 # How many half-seconds the stager gets to report that it staged: 600 s, because staging
 # verifies the image and the first MountImage under aarch64 TCG has taken over 60 s; a case
 # that never reports costs this much of the job's 345 minutes. The most bytes of one evidence
@@ -295,6 +296,23 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
 
 # --- The provider conformance cases (#216) ---------------------------------
 
+# The mount points of the runtime root itself and of everything below it, not of a sibling that
+# only shares its prefix.
+runtime_mounts() {
+  awk -v root="${RUNTIME_ROOT}" '$5 == root || index($5, root "/") == 1 { print $5 }' "${MOUNTINFO}"
+}
+
+# Stop every attempt unit that is still loaded, then detach every mount under the runtime root,
+# deepest first, so that the root can be removed and the next case, which reuses the attempt
+# names, starts clean. What the provider leaked is already on record in `leftovers`.
+release_runtime_mounts() {
+  local mount
+  systemctl stop 'pigloros-attempt-*' 2>/dev/null || true
+  while read -r mount; do
+    umount --lazy -- "${mount}" || true
+  done < <(runtime_mounts | sort -r)
+}
+
 # The resources the case left behind, written to FILE as the judge reads them
 # (scripts/check_provider_conformance.py): the row `clean`, or one
 # `leak<TAB>KIND<TAB>DETAIL` row each for a loop or device-mapper device or a
@@ -314,9 +332,7 @@ record_leftovers() { # FILE
   {
     # A blank line names no resource, and a row without a detail is malformed to the judge.
     awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
-    # The runtime root itself or anything below it, not a sibling that shares its prefix.
-    awk -v root="${RUNTIME_ROOT}" '$5 == root || index($5, root "/") == 1 { print "leak\tmount\t" $5 }' \
-      /proc/self/mountinfo
+    runtime_mounts | awk 'NF { print "leak\tmount\t" $0 }'
     systemctl list-units --all --plain --no-legend --no-pager 'pigloros-attempt-*' \
       | awk 'NF { print "leak\tunit\t" $1 }'
     awk 'NF { print "leak\tcgroup\t" $0 }' "${walk}"
@@ -398,7 +414,9 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   rm -- "${fifo}"
   record_leftovers "${dir}/leftovers"
   rm -rf -- "${exports}" "${report}"
-  # A mount a killed stager left makes this fail with EBUSY; record_leftovers has recorded it.
+  # A mount that is still there makes the removal fail, and the next case could not provision its
+  # runtime root: detach it first (it is on record), and never stop the collector over it.
+  release_runtime_mounts
   rm -rf --one-file-system "${RUNTIME_ROOT}" || true
 }
 
