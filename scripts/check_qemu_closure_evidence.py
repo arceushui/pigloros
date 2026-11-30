@@ -228,12 +228,8 @@ RUNTIME_STOPPED = re.compile(
 EXECUTE_DIGESTS = ("rqe1", "koe1", "tme1", "agr1")
 EXECUTE_RAW = ("agr1", "spr1", "spy1")
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
-# PID 1's line for a PiglorOS attempt unit (`pigloros-attempt-<32-hex>.service`). "Deactivated
-# successfully" is what systemd v260.5 says for Result=success: the only source of the unit result
-# that R9's table, "to be confirmed against v260.2", needs.
-ATTEMPT_DEACTIVATED = re.compile(
-    r"^\[[^\]]+\] \S+ systemd\[1\]: pigloros-attempt-[0-9a-f]{32}\.service: "
-    r"Deactivated successfully\.$", re.M)
+# PID 1's line for the exact attempt unit derived from the SPY1 identity.
+# "Deactivated successfully" is what systemd v260.5 says for Result=success.
 PROVIDER_BINARY_PATH = re.compile(r"/var/lib/pigloros/sandbox/providers/[0-9a-f]{64}")
 RUNTIME_UNIT_PROPERTIES = {
     "Id": "piglor-sandbox-runtime.service", "ActiveState": "active", "SubState": "running",
@@ -1421,14 +1417,37 @@ def check_network_case(evidence: Evidence, name: str, value: str, init: tuple[st
 
 
 def execute_observations(report: list[str]) -> dict[tuple[str, ...], list[str]]:
-    """The report's lines by exact key: `raw` lines are keyed by their record too, `sau1` by index."""
+    """Parse the closed execute report, including indexed raw SAU1 digests."""
     seen: dict[tuple[str, ...], list[str]] = {}
     for line in report:
         fields = line.split("\t")
+        if not fields or not fields[0]:
+            raise EvidenceError(f"the execute report has a malformed line: {line!r}")
         width = 3 if fields[0] == "raw" and fields[1:2] == ["sau1"] else 2 if fields[0] == "raw" else 1
         key = tuple(fields[:width])
         if len(fields) <= width or key in seen:
             raise EvidenceError(f"the execute report has a malformed or repeated line: {line!r}")
+        if key not in {
+            ("execute",), ("outcome",), ("attempt",), ("events",), ("ready1",), ("release1",),
+            ("rqe1",), ("koe1",), ("tme1",), ("agr1",), ("output",),
+            ("raw", "agr1"), ("raw", "spr1"), ("raw", "spy1"),
+        } and not (
+            len(key) == 3 and key[:2] == ("raw", "sau1")
+            and re.fullmatch(r"0|[1-9][0-9]*", key[2])
+        ):
+            raise EvidenceError(f"the execute report has an unknown key: {line!r}")
+        values = fields[width:]
+        if key == ("attempt",) and (
+            len(values) != 1 or not re.fullmatch(r"[0-9a-f]{32}", values[0])
+        ):
+            raise EvidenceError(f"the execute report has a malformed attempt identity: {line!r}")
+        if key == ("output",) and (
+            len(values) != 2
+            or not re.fullmatch(r"0|[1-9][0-9]*", values[0])
+            or not HEX_DIGEST.fullmatch(values[1])
+            or values[1] == "0" * 64
+        ):
+            raise EvidenceError(f"the execute report has a malformed output line: {line!r}")
         seen[key] = fields[width:]
     return seen
 
@@ -1453,6 +1472,8 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     sau1_keys = [key for key in seen if key[:2] == ("raw", "sau1")]
     if not sau1_keys:
         raise EvidenceError(f"the {name} execute report names no SAU1 record or no events")
+    if {key[2] for key in sau1_keys} != {str(index) for index in range(len(sau1_keys))}:
+        raise EvidenceError(f"the {name} execute report has a gap in its SAU1 records")
     for key in sau1_keys:
         value = seen[key]
         if (len(key) != 3 or not key[2].isdigit() or len(value) != 1
@@ -1461,8 +1482,17 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     events = seen.get(("events",))
     if events is None or len(events) != 1 or not events[0]:
         raise EvidenceError(f"the {name} execute report names no SAU1 record or no events")
-    if not ATTEMPT_DEACTIVATED.search(evidence.text(f"{base}/attempt-journal")):
-        raise EvidenceError(f"the {name} attempt unit has no Deactivated successfully line from systemd[1]")
+    attempt = seen.get(("attempt",))
+    if attempt is None or len(attempt) != 1 or not re.fullmatch(r"[0-9a-f]{32}", attempt[0]):
+        raise EvidenceError(f"the {name} execute report has no valid attempt identity")
+    unit = f"pigloros-attempt-{attempt[0]}.service"
+    deactivated = re.compile(
+        rf"^\[[^\]]+\] \S+ systemd\[1\]: {re.escape(unit)}: Deactivated successfully\.$", re.M
+    )
+    if not deactivated.search(evidence.text(f"{base}/attempt-journal")):
+        raise EvidenceError(
+            f"the {name} attempt unit {unit} has no Deactivated successfully line from systemd[1]"
+        )
     return {"outcome": "Completed", "events": events[0]}
 
 

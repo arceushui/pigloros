@@ -161,7 +161,7 @@ pub trait UnitHost {
 
     /// Whether systemd has ended the unit's main phase: the main process is gone, systemd killed
     /// whatever it left behind, and only the `ExecStopPost=` hold may remain in the cgroup, which
-    /// it keeps (ADR-069 R17-E7). That is the unit's `stop-post` state or a later one.
+    /// it keeps (proposed ADR-069 R17-E7). That is the unit's `stop-post` state or a later one.
     ///
     /// # Errors
     /// Fails if the unit's state cannot be read.
@@ -1680,7 +1680,7 @@ where
 /// Poll until the attempt's processes are gone (`true`) or `deadline` passes (`false`).
 ///
 /// They are gone when systemd reports the unit's main phase ended (`stop-post` or later: the
-/// `ExecStopPost=` hold keeps the cgroup populated, so it is never empty first, ADR-069 R17-E7) or
+/// `ExecStopPost=` hold keeps the cgroup populated, so it is never empty first, proposed ADR-069 R17-E7) or
 /// when the cgroup is observed empty. A state read that fails, or does not return before the
 /// deadline, only leaves the cgroup observation to decide.
 async fn wait_ended<H>(
@@ -1714,11 +1714,25 @@ async fn processes_gone<H>(
 where
     H: UnitHost + Sync,
 {
-    let reported = tokio::time::timeout(within, host.main_ended(unit.clone())).await;
-    Ok(matches!(reported, Ok(Ok(true)))
-        || cgroup
+    let state = tokio::time::timeout(within, host.main_ended(unit.clone()));
+    tokio::pin!(state);
+    loop {
+        if cgroup
             .is_empty()
-            .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?)
+            .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?
+        {
+            return Ok(true);
+        }
+        tokio::select! {
+            reported = &mut state => {
+                return Ok(matches!(reported, Ok(Ok(true)))
+                    || cgroup
+                        .is_empty()
+                        .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?);
+            }
+            () = tokio::time::sleep(EMPTY_POLL) => {}
+        }
+    }
 }
 
 /// Terminate the unit after `error`, retaining any bound cgroup.

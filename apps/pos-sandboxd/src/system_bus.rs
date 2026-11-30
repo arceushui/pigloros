@@ -1156,11 +1156,11 @@ async fn read_command_property(
 ) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
     match kind {
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
-            SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
+            SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
         }),
         SystemdDynamicPropertyKind::ExecStopPost => {
             service.exec_stop_post().await.map(|commands| {
-                SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
+                SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
             })
         }
         _ => service
@@ -1354,7 +1354,7 @@ impl SystemdTransientUnitValue {
                 return self.descriptor_dbus_value()
             }
             Self::TemporaryFileSystem(value) => Variant::from(value),
-            Self::ExecStart(value) => Variant::from(value),
+            Self::ExecCommands(value) => Variant::from(value),
         })
     }
 
@@ -1383,7 +1383,7 @@ fn static_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
 
 fn numeric_dbus_value(value: crate::SystemdTransientUnitNumericValue) -> Variant<'static> {
     match value {
-        crate::SystemdTransientUnitNumericValue::OperatingLimit(value) => Variant::from(value),
+        crate::SystemdTransientUnitNumericValue::U64(value) => Variant::from(value),
         crate::SystemdTransientUnitNumericValue::FileDescriptorStoreMax(value) => {
             Variant::from(value)
         }

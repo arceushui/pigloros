@@ -621,7 +621,7 @@ async fn an_exited_unit_is_measured_read_and_then_unpinned() -> TestResult {
 }
 
 /// The counters, the result and the pin are taken while the `ExecStopPost=` hold keeps the cgroup,
-/// and only then is the hold ended (ADR-069 R17-E7): the kill is the last thing `conclude` does,
+/// and only then is the hold ended (proposed ADR-069 R17-E7): the kill is the last thing `conclude` does,
 /// so neither the result read nor the release of the pin saw it.
 #[tokio::test]
 async fn the_hold_is_ended_after_the_terminal_evidence_was_read() -> TestResult {

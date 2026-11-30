@@ -8,9 +8,10 @@ Two commands, both reproducible from this directory alone:
 `table` runs once, on the kernel's own syscall table: `unistd_64.h` of x86_64 (`asm/unistd_64.h`
 of linux-libc-dev) or `asm-generic/unistd.h` for aarch64, which uses the generic table. The
 source files are named, with their SHA-256, in `syscall-table-sources.txt`. It prints one
-`<number> <name>` line per call. A number the header names twice (the generic header's
-preprocessor branches, such as 84) is printed with both names joined by `|`, and `trace` refuses a
-traced number that is ambiguous.
+`<number> <name>` line per call, excluding `__NR_syscalls` because it is a count and resolving the
+aarch64 `fstatat` alias to the 64-bit native name `newfstatat`. A number the header names twice
+(the generic header's preprocessor branches, such as 84) is printed with both names joined by `|`,
+and `trace` refuses a traced number that is ambiguous.
 
 `trace` reads `guest-syscall-audit-ARCH.txt` (the raw `guest/daemon/start/audit-syscalls` of an
 evidence-lane run whose guest SCS1 allowed every syscall and whose audit rule recorded each syscall
@@ -45,13 +46,18 @@ def read_lines(path):
         return handle.read().splitlines()
 
 
-def parse_table(lines):
-    """The `{number: name}` of the `#define __NR_name number` lines; a clash joins the names."""
+def parse_table(lines, architecture=None):
+    """The `{number: name}` table for an architecture's effective syscall names."""
     names = {}
     for line in lines:
         match = DEFINE.match(line)
         if match is not None:
-            names.setdefault(int(match.group(2)), set()).add(match.group(1))
+            name = match.group(1)
+            if name == "syscalls":
+                continue
+            if architecture == "aarch64" and name == "fstatat":
+                name = "newfstatat"
+            names.setdefault(int(match.group(2)), set()).add(name)
     return {number: "|".join(sorted(found)) for number, found in names.items()}
 
 
@@ -102,7 +108,7 @@ def derive(architecture):
 def main(arguments):
     """Run `table` or `trace`."""
     if len(arguments) == 3 and arguments[0] == "table" and arguments[1] in ARCHITECTURES:
-        table = parse_table(read_lines(arguments[2]))
+        table = parse_table(read_lines(arguments[2]), arguments[1])
         print("\n".join(f"{number} {table[number]}" for number in sorted(table)))
     elif len(arguments) == 2 and arguments[0] == "trace" and arguments[1] in ARCHITECTURES:
         print("\n".join(derive(arguments[1])))

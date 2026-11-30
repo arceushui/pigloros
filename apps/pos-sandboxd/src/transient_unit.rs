@@ -25,7 +25,7 @@ const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
 const TERMINAL_HOLD_ARGUMENT: &str = "terminal-hold";
 /// `TimeoutStopUSec`: twice the hold's own limit (`crate::launcher::TERMINAL_HOLD_LIMIT`, 30 s), so
 /// the hold always ends by itself before systemd's stop timeout would fire, and a stuck or dead
-/// broker never leaves a unit in `stop-post` for systemd's 90 s default (ADR-069 R17-E7).
+/// broker never leaves a unit in `stop-post` for systemd's 90 s default (proposed ADR-069 R17-E7).
 const TIMEOUT_STOP_USEC: u64 = 60_000_000;
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
@@ -362,7 +362,7 @@ impl LauncherInvocation {
 }
 
 impl LauncherInvocation {
-    /// The `ExecStopPost=` value (ADR-069 R17-E7): the same bind-mounted launcher in its
+    /// The `ExecStopPost=` value (proposed ADR-069 R17-E7): the same bind-mounted launcher in its
     /// `terminal-hold` mode, which keeps the unit's cgroup populated until the broker has read it.
     /// A failure of the hold is ignored, so it never changes the unit's result.
     fn exec_stop_post() -> Vec<(String, Vec<String>, bool)> {
@@ -489,8 +489,8 @@ impl TransientUnitLaunchInputs {
 /// An exact D-Bus numeric requested-state value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SystemdTransientUnitNumericValue {
-    /// One exact D-Bus `t` value: an ELM1-derived service limit, or the stop timeout.
-    OperatingLimit(u64),
+    /// One exact D-Bus `t` value.
+    U64(u64),
     /// A D-Bus `u` descriptor-store limit.
     FileDescriptorStoreMax(u32),
 }
@@ -498,7 +498,7 @@ pub enum SystemdTransientUnitNumericValue {
 impl SystemdTransientUnitNumericValue {
     const fn dbus_signature(self) -> &'static str {
         match self {
-            Self::OperatingLimit(_) => "t",
+            Self::U64(_) => "t",
             Self::FileDescriptorStoreMax(_) => "u",
         }
     }
@@ -523,8 +523,8 @@ pub enum SystemdTransientUnitValue {
     ExtraFileDescriptors(Vec<(OwnedFd, String)>),
     /// A D-Bus `a(ss)` array of tmpfs mount path and mount options.
     TemporaryFileSystem(Vec<(String, String)>),
-    /// A D-Bus `a(sasb)` command list: path, argument vector, ignore-failure.
-    ExecStart(Vec<(String, Vec<String>, bool)>),
+    /// The `ExecStart=` or `ExecStopPost=` command list: path, arguments and ignore-failure.
+    ExecCommands(Vec<(String, Vec<String>, bool)>),
     /// A D-Bus `h` standard descriptor of the unit (ADR-069 R10 §4.2).
     ///
     /// The one submission moves it out, so it is `None` afterwards: the
@@ -546,7 +546,7 @@ impl SystemdTransientUnitValue {
             Self::SystemCallFilter(names) | Self::RestrictAddressFamilies(names) => {
                 SystemdTransientUnitReadbackValue::BoolStringArray(names.clone())
             }
-            Self::Numeric(SystemdTransientUnitNumericValue::OperatingLimit(value)) => {
+            Self::Numeric(SystemdTransientUnitNumericValue::U64(value)) => {
                 SystemdTransientUnitReadbackValue::U64(*value)
             }
             Self::Numeric(SystemdTransientUnitNumericValue::FileDescriptorStoreMax(value)) => {
@@ -558,8 +558,8 @@ impl SystemdTransientUnitValue {
             Self::TemporaryFileSystem(mounts) => {
                 SystemdTransientUnitReadbackValue::TemporaryFileSystem(mounts.clone())
             }
-            Self::ExecStart(commands) => {
-                SystemdTransientUnitReadbackValue::ExecStart(commands.clone())
+            Self::ExecCommands(commands) => {
+                SystemdTransientUnitReadbackValue::ExecCommands(commands.clone())
             }
         };
         RequestedConfigurationValue::Typed(typed)
@@ -601,9 +601,10 @@ impl SystemdTransientUnitValue {
                 Self::TemporaryFileSystem(expected),
                 SystemdTransientUnitReadbackValue::TemporaryFileSystem(actual),
             ) => expected == actual,
-            (Self::ExecStart(expected), SystemdTransientUnitReadbackValue::ExecStart(actual)) => {
-                expected == actual
-            }
+            (
+                Self::ExecCommands(expected),
+                SystemdTransientUnitReadbackValue::ExecCommands(actual),
+            ) => expected == actual,
             _ => false,
         }
     }
@@ -632,7 +633,7 @@ impl SystemdTransientUnitValue {
             Self::ExtraFileDescriptors(_) | Self::StandardDescriptor(_) => {
                 self.descriptor_signature()
             }
-            Self::ExecStart(_) => "a(sasb)",
+            Self::ExecCommands(_) => "a(sasb)",
             _ => "a(ss)",
         }
     }
@@ -667,7 +668,7 @@ impl SystemdTransientUnitValue {
     fn clone_lists(&self) -> Result<Self, zbus::Error> {
         match self {
             Self::TemporaryFileSystem(value) => Ok(Self::TemporaryFileSystem(value.clone())),
-            Self::ExecStart(value) => Ok(Self::ExecStart(value.clone())),
+            Self::ExecCommands(value) => Ok(Self::ExecCommands(value.clone())),
             Self::Static(_)
             | Self::RootDirectory(_)
             | Self::BindReadOnlyPaths(_)
@@ -709,15 +710,15 @@ fn tail_properties(
         ),
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStart),
-            SystemdTransientUnitValue::ExecStart(invocation.exec_start()),
+            SystemdTransientUnitValue::ExecCommands(invocation.exec_start()),
         ),
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
-            SystemdTransientUnitValue::ExecStart(LauncherInvocation::exec_stop_post()),
+            SystemdTransientUnitValue::ExecCommands(LauncherInvocation::exec_stop_post()),
         ),
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::TimeoutStopUSec),
-            SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::OperatingLimit(
+            SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
                 TIMEOUT_STOP_USEC,
             )),
         ),
@@ -816,9 +817,9 @@ impl SystemdTransientUnitProperty {
                     SystemdTransientUnitReadbackValue::BoolStringArray(actual),
                 ) => expected == actual,
                 (
-                    SystemdTransientUnitValue::Numeric(
-                        SystemdTransientUnitNumericValue::OperatingLimit(expected),
-                    ),
+                    SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                        expected,
+                    )),
                     SystemdTransientUnitReadbackValue::U64(actual),
                 ) => expected == actual,
                 (expected, actual) => expected.collection_matches(actual),
@@ -967,9 +968,9 @@ pub enum SystemdTransientUnitReadbackValue {
     StringArray(Vec<String>),
     /// A D-Bus `a(ss)` value.
     TemporaryFileSystem(Vec<(String, String)>),
-    /// The path, argument vector and ignore-failure flag of each `ExecStart=`
-    /// command; systemd's timestamps, PID and status fields are not compared.
-    ExecStart(Vec<(String, Vec<String>, bool)>),
+    /// The path, argument vector and ignore-failure flag of each `ExecStart=` or
+    /// `ExecStopPost=` command; systemd's timestamps, PID and status fields are not compared.
+    ExecCommands(Vec<(String, Vec<String>, bool)>),
     /// A D-Bus `u` value.
     U32(u32),
     /// A D-Bus `t` value.
@@ -1102,9 +1103,9 @@ impl TransientUnitRequest {
                 SystemdTransientUnitPropertyKind::Dynamic(
                     SystemdDynamicPropertyKind::OperatingLimit(limit),
                 ),
-                SystemdTransientUnitValue::Numeric(
-                    SystemdTransientUnitNumericValue::OperatingLimit(service_limits.value(limit)),
-                ),
+                SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                    service_limits.value(limit),
+                )),
             )
         }));
         properties.push(SystemdTransientUnitProperty::new(

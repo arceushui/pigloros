@@ -2033,7 +2033,7 @@ fn expected_commands() -> Result<Vec<ExecCommands>, Box<dyn Error>> {
         .requested_properties()
         .iter()
         .filter_map(|property| match property.value() {
-            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
         .collect())

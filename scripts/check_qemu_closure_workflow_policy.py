@@ -42,7 +42,7 @@ PRODUCER_SHA256 = {
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "449dc07df784ccc7f5882e2189367cb90e2caf51f5f7b9ceeefdb0b5e0eb0dd4",
-    "scripts/check_qemu_closure_evidence.py": "2a880d84a8a0f9fbc07eafd657309dd81e5cbb5c124e39339964a05a4f83ec14",
+    "scripts/check_qemu_closure_evidence.py": "6105d9dd2f5666ebec283c60242b249260b52afcd9027b1a4e411305adb6919c",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",

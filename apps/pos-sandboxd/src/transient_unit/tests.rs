@@ -215,7 +215,7 @@ fn exec_start(request: &TransientUnitRequest) -> Vec<(String, Vec<String>, bool)
         .requested_properties()
         .iter()
         .find_map(|property| match property.value() {
-            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
         .unwrap_or_default()
@@ -229,7 +229,7 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
 }
 
 /// The `ExecStopPost=` command is the launcher in its `terminal-hold` mode, with the ignore-failure
-/// flag, right after `ExecStart=` (ADR-069 R17-E7).
+/// flag, right after `ExecStart=` (proposed ADR-069 R17-E7).
 #[test]
 fn exec_stop_post_is_the_terminal_hold_after_exec_start() -> Result<(), Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
@@ -237,7 +237,7 @@ fn exec_stop_post_is_the_terminal_hold_after_exec_start() -> Result<(), Box<dyn 
     assert_eq!(properties[46].name(), "ExecStart");
     assert_eq!(properties[47].name(), "ExecStopPost");
     assert_eq!(properties[47].dbus_signature(), "a(sasb)");
-    let SystemdTransientUnitValue::ExecStart(commands) = properties[47].value() else {
+    let SystemdTransientUnitValue::ExecCommands(commands) = properties[47].value() else {
         return Err("ExecStopPost must hold a command list".into());
     };
     let launcher = "/.pigloros/release-launcher".to_owned();
@@ -255,7 +255,7 @@ fn exec_stop_post_is_the_terminal_hold_after_exec_start() -> Result<(), Box<dyn 
 }
 
 /// The stop timeout is pinned at twice the hold's own limit, so the hold ends first and a lost
-/// broker never wedges the unit for systemd's default (ADR-069 R17-E7).
+/// broker never wedges the unit for systemd's default (proposed ADR-069 R17-E7).
 #[test]
 fn the_stop_timeout_is_pinned_above_the_holds_own_limit() -> Result<(), Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
@@ -264,9 +264,7 @@ fn the_stop_timeout_is_pinned_above_the_holds_own_limit() -> Result<(), Box<dyn 
     assert_eq!(property.dbus_signature(), "t");
     assert!(matches!(
         property.value(),
-        SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::OperatingLimit(
-            60_000_000
-        ))
+        SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(60_000_000))
     ));
     let hold_microseconds = u64::try_from(crate::launcher::TERMINAL_HOLD_LIMIT.as_micros())?;
     assert!(60_000_000 >= 2 * hold_microseconds);
@@ -341,7 +339,7 @@ fn verifier_rejects_a_substituted_exec_start() -> Result<(), Box<dyn Error>> {
         let mut readback = exact.clone();
         readback[46] = SystemdTransientUnitReadback::new(
             "ExecStart",
-            SystemdTransientUnitReadbackValue::ExecStart(substituted),
+            SystemdTransientUnitReadbackValue::ExecCommands(substituted),
         );
         assert_eq!(
             request.verify_readback(&readback),
@@ -357,7 +355,7 @@ fn exec_stop_post(request: &TransientUnitRequest) -> Vec<(String, Vec<String>, b
         .requested_properties()
         .iter()
         .filter_map(|property| match property.value() {
-            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
         .nth(1)
@@ -366,7 +364,7 @@ fn exec_stop_post(request: &TransientUnitRequest) -> Vec<(String, Vec<String>, b
 
 /// Any other path, argument vector, ignore-failure flag or command list read back for
 /// `ExecStopPost=` is refused, as for `ExecStart=`: a hold that is not the launcher's own, or that
-/// can change the unit's result, must not pass (ADR-069 R17-E7).
+/// can change the unit's result, must not pass (proposed ADR-069 R17-E7).
 #[test]
 fn verifier_rejects_a_substituted_exec_stop_post() -> Result<(), Box<dyn Error>> {
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
@@ -395,7 +393,7 @@ fn verifier_rejects_a_substituted_exec_stop_post() -> Result<(), Box<dyn Error>>
         let mut readback = exact.clone();
         readback[47] = SystemdTransientUnitReadback::new(
             "ExecStopPost",
-            SystemdTransientUnitReadbackValue::ExecStart(substituted),
+            SystemdTransientUnitReadbackValue::ExecCommands(substituted),
         );
         assert_eq!(
             request.verify_readback(&readback),
@@ -431,7 +429,7 @@ fn only_list_kinds_clone_without_descriptors() {
     assert!(SystemdTransientUnitValue::RootDirectory(String::new())
         .clone_lists()
         .is_err());
-    assert!(SystemdTransientUnitValue::ExecStart(Vec::new())
+    assert!(SystemdTransientUnitValue::ExecCommands(Vec::new())
         .clone_lists()
         .is_ok());
 }
@@ -516,9 +514,7 @@ fn elm1_service_limit_values_have_exact_dbus_encoding() -> Result<(), Box<dyn Er
             .zip([134_217_728, 0, 16, 500_000, 5_000_000, 64, 4_096])
     {
         match property.value() {
-            SystemdTransientUnitValue::Numeric(
-                SystemdTransientUnitNumericValue::OperatingLimit(value),
-            ) => {
+            SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(value)) => {
                 let encoded = to_bytes(Context::new(LE, 0), value)?;
                 let (decoded, consumed): (u64, usize) = encoded.deserialize()?;
                 assert_eq!(decoded, expected);
@@ -989,9 +985,9 @@ fn exact_readback(
                 SystemdTransientUnitValue::RestrictAddressFamilies(value) => {
                     SystemdTransientUnitReadbackValue::BoolStringArray(value.clone())
                 }
-                SystemdTransientUnitValue::Numeric(
-                    SystemdTransientUnitNumericValue::OperatingLimit(value),
-                ) => SystemdTransientUnitReadbackValue::U64(*value),
+                SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                    value,
+                )) => SystemdTransientUnitReadbackValue::U64(*value),
                 SystemdTransientUnitValue::ExtraFileDescriptors(value) => {
                     SystemdTransientUnitReadbackValue::StringArray(
                         value.iter().map(|(_, name)| name.clone()).collect(),
@@ -1003,8 +999,8 @@ fn exact_readback(
                 SystemdTransientUnitValue::TemporaryFileSystem(value) => {
                     SystemdTransientUnitReadbackValue::TemporaryFileSystem(value.clone())
                 }
-                SystemdTransientUnitValue::ExecStart(value) => {
-                    SystemdTransientUnitReadbackValue::ExecStart(value.clone())
+                SystemdTransientUnitValue::ExecCommands(value) => {
+                    SystemdTransientUnitReadbackValue::ExecCommands(value.clone())
                 }
                 // `…FileDescriptorName` reads back empty (ADR-069 R10 §4.3).
                 SystemdTransientUnitValue::StandardDescriptor(_) => {
@@ -1145,7 +1141,10 @@ fn pinned_signatures() -> Vec<(SystemdTransientUnitValue, &'static str)> {
             SystemdTransientUnitValue::TemporaryFileSystem(Vec::new()),
             "a(ss)",
         ),
-        (SystemdTransientUnitValue::ExecStart(Vec::new()), "a(sasb)"),
+        (
+            SystemdTransientUnitValue::ExecCommands(Vec::new()),
+            "a(sasb)",
+        ),
         (SystemdTransientUnitValue::StandardDescriptor(None), "h"),
     ]
 }
@@ -1161,7 +1160,7 @@ const fn is_value_kind(value: &SystemdTransientUnitValue) -> bool {
         | SystemdTransientUnitValue::Numeric(_)
         | SystemdTransientUnitValue::ExtraFileDescriptors(_)
         | SystemdTransientUnitValue::TemporaryFileSystem(_)
-        | SystemdTransientUnitValue::ExecStart(_)
+        | SystemdTransientUnitValue::ExecCommands(_)
         | SystemdTransientUnitValue::StandardDescriptor(_) => true,
     }
 }

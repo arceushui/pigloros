@@ -639,9 +639,7 @@ fn tme1_rule_2_shape_at_progress_2() -> TestResult {
             (vec![change(&[8], integer(1))], false),
             (vec![change(&[9], null()), change(&[24, 1], null())], false),
             (vec![change(&[10], null())], false),
-            // A null terminal snapshot is missing evidence (code 2), not a shape error: the
-            // counters may be unreadable (R17-E7).
-            (vec![change(&[11], null())], true),
+            (vec![change(&[11], null())], false),
             (vec![change(&[14], null())], false),
             (vec![change(&[15], integer(0))], false),
             (vec![change(&[17], null())], false),

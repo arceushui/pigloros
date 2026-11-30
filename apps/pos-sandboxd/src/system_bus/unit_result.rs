@@ -14,7 +14,7 @@ const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
 const SETTLED_STATES: [&str; 2] = ["inactive", "failed"];
 /// A unit being stopped has run its main process to its end once it is `deactivating` in one of
 /// these `SubState`s: its `Result`, `ExecMainCode` and `ExecMainStatus` are final, and the
-/// `ExecStopPost=` hold may still keep its cgroup (ADR-069 R17-E7).
+/// `ExecStopPost=` hold may still keep its cgroup (proposed ADR-069 R17-E7).
 const DEACTIVATING: &str = "deactivating";
 const STOP_POST_SUB_STATES: [&str; 4] = [
     "stop-post",
@@ -24,7 +24,7 @@ const STOP_POST_SUB_STATES: [&str; 4] = [
 ];
 
 /// Whether a service `SubState` is one in which the unit has no main process left to wait for:
-/// the stop-post states, or a finished unit's (ADR-069 R17-E7).
+/// the stop-post states, or a finished unit's (proposed ADR-069 R17-E7).
 pub(super) fn past_main_phase(sub_state: &str) -> bool {
     STOP_POST_SUB_STATES.contains(&sub_state) || matches!(sub_state, "failed" | "dead")
 }
@@ -249,7 +249,7 @@ pub enum SystemdUnitResultError {
     /// ID was well formed or matched.
     #[error("systemd unit is {active_state:?}, not inactive, failed or past its main process")]
     NotSettled { active_state: String },
-    /// `ActiveState` or `InvocationID` changed while the result was read.
+    /// The unit's active state, substate or invocation changed while the result was read.
     #[error("systemd unit state changed while its result was read")]
     StateChanged,
     /// The unit's `InvocationID` is not exactly 16 bytes, or is all zero.
@@ -295,13 +295,14 @@ impl UnitState {
                 && STOP_POST_SUB_STATES.contains(&self.sub_state.as_str()))
     }
 
-    /// Whether `after` is the same run in the same `ActiveState`; the `SubState` may move on from
-    /// `stop-post` to `final-sigterm` between two snapshots without changing the result.
+    /// Whether `after` is the same run in the same unit state.
     fn same_run(&self, after: &Self) -> bool {
-        self.active_state == after.active_state && self.invocation_id == after.invocation_id
+        self.active_state == after.active_state
+            && self.sub_state == after.sub_state
+            && self.invocation_id == after.invocation_id
     }
 
-    /// Check, in order: a settled `ActiveState`, an identical state in both
+    /// Check, in order: a finished unit, an identical unit state in both
     /// snapshots, and the attempt's `InvocationID`.
     ///
     /// `InvocationMismatch` is reported only when both snapshots carry the
@@ -439,8 +440,8 @@ impl SystemdTransientUnitTransport {
     ///
     /// One `GetAll` of the `Service` interface returns `Result`,
     /// `ExecMainCode` and `ExecMainStatus` together. A `GetAll` of the `Unit`
-    /// interface before and after must report the same settled
-    /// `ActiveState` (`inactive` or `failed`) and `InvocationID`, and that
+    /// interface before and after must report the same finished unit state
+    /// (`ActiveState` and `SubState`) and `InvocationID`, and that
     /// `InvocationID` must equal `invocation_id`, the attempt's invocation
     /// captured at start. A reused unit path therefore cannot substitute a
     /// later run, or a unit that never ran. Every read targets the exact
@@ -576,24 +577,32 @@ mod tests {
         states: Vec<(String, Vec<u8>)>,
         state_reads: AtomicUsize,
         invocation_reads: AtomicUsize,
-        sub_state: &'static str,
+        sub_state_reads: AtomicUsize,
+        sub_states: Vec<&'static str>,
         failing: Option<&'static str>,
     }
 
     impl UnitFixture {
         fn new(states: Vec<(String, Vec<u8>)>) -> Self {
             Self {
+                sub_states: vec!["dead"; states.len()],
                 states,
                 state_reads: AtomicUsize::new(0),
                 invocation_reads: AtomicUsize::new(0),
-                sub_state: "dead",
+                sub_state_reads: AtomicUsize::new(0),
                 failing: None,
             }
         }
 
         /// The same unit, reporting `sub_state` as its `SubState`.
         fn with_sub_state(mut self, sub_state: &'static str) -> Self {
-            self.sub_state = sub_state;
+            self.sub_states.fill(sub_state);
+            self
+        }
+
+        /// The unit states returned by successive unit snapshots.
+        fn with_sub_states(mut self, sub_states: &[&'static str]) -> Self {
+            self.sub_states = sub_states.to_vec();
             self
         }
 
@@ -627,7 +636,10 @@ mod tests {
 
         #[zbus(property, name = "SubState")]
         fn sub_state(&self) -> fdo::Result<String> {
-            self.check("SubState").map(|()| self.sub_state.to_owned())
+            self.check("SubState").map(|()| {
+                let read = self.sub_state_reads.fetch_add(1, Ordering::SeqCst);
+                self.sub_states[read.min(self.sub_states.len() - 1)].to_owned()
+            })
         }
     }
 
@@ -1023,7 +1035,7 @@ mod tests {
     }
 
     /// A unit being stopped has run its main process to its end once it is `deactivating` in
-    /// `stop-post` or later (the hold of ADR-069 R17-E7 may still run); any other `deactivating`
+    /// `stop-post` or later (the hold of proposed ADR-069 R17-E7 may still run); any other `deactivating`
     /// or `active` unit is still running its main process or killing what it left behind.
     #[tokio::test]
     async fn a_deactivating_unit_past_its_main_process_is_settled() -> TestResult {
@@ -1143,6 +1155,16 @@ mod tests {
                 "{after:?}: {observed:?}"
             );
         }
+        let unit = UnitFixture::new(vec![
+            ("deactivating".to_owned(), INVOCATION.to_vec()),
+            ("deactivating".to_owned(), INVOCATION.to_vec()),
+        ])
+        .with_sub_states(&["stop-post", "final-sigterm"]);
+        let observed = read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
+        assert!(matches!(
+            observed,
+            Err(SystemdUnitResultError::StateChanged)
+        ));
         let unit = UnitFixture::new(vec![("active".to_owned(), INVOCATION.to_vec()), settled]);
         let observed = read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
         assert!(matches!(

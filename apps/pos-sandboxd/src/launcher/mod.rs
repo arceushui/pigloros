@@ -56,7 +56,7 @@ use self::{environment::LaunchEnvironment, host::ProcessHost};
 /// The one launcher-mode argument.
 pub const LAUNCH_BARRIER_MODE: &str = "launch-barrier";
 
-/// The argument of the unit's `ExecStopPost=` hold (ADR-069 R17-E7).
+/// The argument of the unit's `ExecStopPost=` hold (proposed ADR-069 R17-E7).
 ///
 /// The binary stays alive, in the attempt cgroup, without touching anything, so that systemd keeps
 /// the cgroup readable in the unit's `stop-post` state until the broker has read its counters and

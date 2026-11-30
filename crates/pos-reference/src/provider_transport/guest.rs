@@ -375,8 +375,8 @@ pub enum GuestWaitError {
     /// The exchange failed.
     #[error("provider execute failed: {0}")]
     Execute(GuestExecuteError),
-    /// The provider refused, with this closed code if its SPE1 decodes. `SandboxUnavailable` (`11`)
-    /// is the last answer when the window ended.
+    /// The final provider refusal, with this closed code if its SPE1 decodes. It may differ from
+    /// an earlier `SandboxUnavailable` (`11`) answer when the retry window ends.
     #[error("provider refused the execute: {0:?}")]
     Refused(Option<SandboxProviderErrorCode>),
 }
@@ -458,10 +458,10 @@ impl GuestExecution {
     /// The guest evidence of this execution: `execute executed`, then one `NAME<TAB>VALUE` line
     /// each.
     ///
-    /// These are the selector's own observations: the SPY1 outcome and SAU1 event codes, whether
-    /// SPR1 names a `ReadyV1` and a `ReleaseV1`, the RQE1, KOE1 and TME1 digests SPR1 carries, the
-    /// BLAKE3 digests of the signed raw bytes and, when the execution staged an output, the length
-    /// and digest of the verified output bytes.
+    /// These are the selector's own observations: the SPY1 attempt identity, outcome and SAU1
+    /// event codes, whether SPR1 names a `ReadyV1` and a `ReleaseV1`, the RQE1, KOE1 and TME1
+    /// digests SPR1 carries, the BLAKE3 digests of the signed raw bytes and, when the execution
+    /// staged an output, the length and digest of the verified output bytes.
     /// The RQE1, KOE1 and TME1 records themselves are not delivered to the selector.
     ///
     /// # Errors
@@ -535,6 +535,7 @@ fn presence(digest: Option<&[u8; 32]>) -> &'static str {
 fn outcome_lines(result: &SandboxProviderResult, receipt: &SandboxProviderReceipt) -> Vec<String> {
     vec![
         format!("outcome\t{:?}", result.outcome),
+        format!("attempt\t{}", lower_hex(&result.attempt_id)),
         format!(
             "events\t{}",
             result

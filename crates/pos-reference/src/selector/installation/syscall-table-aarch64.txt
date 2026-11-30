@@ -77,7 +77,7 @@
 76 splice
 77 tee
 78 readlinkat
-79 fstatat
+79 newfstatat
 80 fstat
 81 sync
 82 fsync
@@ -323,4 +323,3 @@
 446 landlock_restrict_self
 447 memfd_secret
 448 process_mrelease
-449 syscalls

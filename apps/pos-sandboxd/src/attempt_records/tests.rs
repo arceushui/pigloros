@@ -884,30 +884,23 @@ fn a_reversed_snapshot_is_code_2() -> TestResult {
     Ok(())
 }
 
-/// A released attempt whose counters could not be read records a null terminal snapshot, which is
-/// missing evidence, code 2 (ADR-069 R17-E7): the safety net behind the stop-post hold, for
-/// whatever way the unit ended.
+/// A released attempt whose counters could not be read has no representable TME1 (R9 §4.6.3).
 #[test]
-fn a_released_attempt_without_its_terminal_snapshot_is_missing_evidence() -> TestResult {
+fn a_released_attempt_without_its_terminal_snapshot_emits_no_record() -> TestResult {
     for service in [
         Some(("success", 1, 0)),
         Some(("timeout", 2, 15)),
         Some(("exit-code", 1, 203)),
     ] {
-        let records = Released {
+        let result = Released {
             terminal_unreadable: true,
             service,
             ..Released::default()
         }
-        .records()?;
-        assert_recomputed(&records);
-        let fields = records.termination().fields();
-        assert_eq!(fields.progress, AttemptProgressCode::Released);
-        assert!(fields.unit.is_some() && fields.baseline.is_some());
-        assert!(fields.terminal.is_none(), "{service:?}");
-        assert_eq!(
-            records.classification().code(),
-            Some(TerminalCode::CleanupFailed),
+        .ended()?
+        .records();
+        assert!(
+            matches!(result, Err(EvidenceFault::Unrepresentable)),
             "{service:?}"
         );
     }

@@ -458,7 +458,7 @@ fn guest_syscall_lists_hold_only_the_expected_process_names() -> TestResult {
 }
 
 /// The syscalls the `terminal-hold` mode makes after systemd starts it, beyond what the launcher's
-/// startup makes (which the trace holds): the bounded sleep and the exit (ADR-069 R17-E7). A change
+/// startup makes (which the trace holds): the bounded sleep and the exit (proposed ADR-069 R17-E7). A change
 /// of the mode that needs another call is a reviewed change to this list.
 const TERMINAL_HOLD_SYSCALLS: [&str; 3] = ["clock_nanosleep", "exit_group", "execve"];
 

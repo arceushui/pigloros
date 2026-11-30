@@ -571,7 +571,8 @@ LAUNCHER_HEADERS = ("ELF Header:\n  Type:                              EXEC (Exe
                     "  GNU_STACK      0x000000 0x000000\n\nThere is no dynamic section in this file.\n")
 LAUNCHER_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 D1, D2, D3 = "1" * 64, "2" * 64, "3" * 64
-EXECUTE_REPORT = ("execute\texecuted\noutcome\tCompleted\nevents\t1,2,3\nready1\tpresent\n"
+EXECUTE_REPORT = ("execute\texecuted\noutcome\tCompleted\nattempt\t0123456789abcdef0123456789abcdef\n"
+                  "events\t1,2,3\nready1\tpresent\n"
                   "release1\tpresent\n" + f"rqe1\t{D1}\nkoe1\t{D2}\ntme1\t{D3}\nagr1\t{D1}\n"
                   + f"raw\tagr1\t{D2}\nraw\tspr1\t{D3}\nraw\tspy1\t{D1}\nraw\tsau1\t0\t{D2}\n"
                   + f"raw\tsau1\t1\t{D3}\noutput\t6\t{D1}\n")
@@ -1616,6 +1617,14 @@ class EvidenceTests(unittest.TestCase):
             self.verdict(change=lambda f: f.update({"guest/daemon/start/attempt-journal": journal}))
             ["provider_runtime"]["start"]["execution"]["outcome"], "Completed")
 
+    def test_another_attempt_unit_cannot_supply_the_execute_success_line(self):
+        journal = (
+            f"[ 110.0] {HOST} systemd[1]: "
+            "pigloros-attempt-ffffffffffffffffffffffffffffffff.service: Deactivated successfully.\n"
+        )
+        with self.assertRaisesRegex(checker.EvidenceError, "no Deactivated successfully line"):
+            self.verdict(change=lambda f: f.update({"guest/daemon/start/attempt-journal": journal}))
+
     def test_execute_fabrication_fails_closed(self):
         base = "guest/daemon/start"
         report, journal = f"{base}/execute-report", f"{base}/attempt-journal"
@@ -1630,9 +1639,13 @@ class EvidenceTests(unittest.TestCase):
             (lambda f: f.update({f"{base}/execute-status": "1\n"}), "did not execute"),
             (lambda f: f.update({report: "execute\trefused\tSandboxUnavailable\n"}), "did not execute"),
             (lambda f: f.update({report: ""}), "did not execute"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "\n"}), "malformed line"),
             (edit("outcome\tCompleted", "outcome\tCancelled"), "not Completed"),
             (edit("outcome\tCompleted\n", ""), "not Completed"),
             (edit("outcome\tCompleted", "outcome\tCompleted\textra"), "not Completed"),
+            (edit("attempt\t0123456789abcdef0123456789abcdef", "attempt\tbad"),
+             "malformed attempt identity"),
+            (edit("attempt\t0123456789abcdef0123456789abcdef\n", ""), "no valid attempt identity"),
             (edit("ready1\tpresent", "ready1\tabsent"), "no ready1"),
             (edit("release1\tpresent", "release1\tabsent"), "no release1"),
             (edit("release1\tpresent\n", ""), "no release1"),
@@ -1658,6 +1671,15 @@ class EvidenceTests(unittest.TestCase):
             (edit(f"koe1\t{D2}", f"koe1\t{D2}0"), "no nonzero digest for koe1"),
             (edit(f"koe1\t{D2}", f"koe1\t{D2}\n"), "malformed or repeated"),
             (lambda f: f.update({report: EXECUTE_REPORT + "stray\n"}), "malformed or repeated"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "mystery\tvalue\n"}),
+             "unknown key"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "raw\tmystery\t" + D1 + "\n"}),
+             "unknown key"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "output\t0\tbad\n"}),
+             "malformed output line"),
+            (lambda f: f.update({
+                report: EXECUTE_REPORT.replace("raw\tsau1\t1\t" + D3, "raw\tsau1\t2\t" + D3)
+            }), "gap in its SAU1 records"),
             (lambda f: f.update({journal: ""}), "no Deactivated successfully"),
             (lambda f: f.update({journal: DEACTIVATED}), "no Deactivated successfully"),
             (lambda f: f.update({

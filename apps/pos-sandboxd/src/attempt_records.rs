@@ -441,8 +441,8 @@ fn transfers(
 }
 
 /// TME1 `baseline` and `terminal`. Before a release they are recorded as a
-/// pair or not at all (R9 §4.6.3): either one missing leaves both null,
-/// which is missing evidence for a bound unit.
+/// pair or not at all (R9 §4.6.3). After a release both are required; without
+/// either one, the attempt has no representable TME1.
 fn snapshots(
     evidence: Option<&ResourceEvidence>,
     released: bool,
@@ -456,6 +456,9 @@ fn snapshots(
         .and_then(|terminal| terminal.terminal().as_ref().ok())
         .map(sources)
         .transpose()?;
+    if released && (baseline.is_none() || terminal.is_none()) {
+        return Err(EvidenceFault::Unrepresentable);
+    }
     Ok(if released || (baseline.is_some() && terminal.is_some()) {
         (baseline, terminal)
     } else {

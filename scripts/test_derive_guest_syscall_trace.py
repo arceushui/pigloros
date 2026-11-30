@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Re-derive the guest syscall trace names from the committed raw audit traces (ADR-069 R17, #444).
+"""Verify pinned syscall tables and re-derive names from the raw guest traces (ADR-069 R17, #444).
 
-A hand-edited `guest-syscall-trace-*.txt` or `syscall-table-*.txt` fails here, and the derivation's
-own refusals (an unknown or ambiguous number, a malformed line) are exercised.
+The exact table bytes and derived traces are pinned. The derivation's own refusals (an unknown or
+ambiguous number, a malformed line) are exercised too.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -16,6 +17,10 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 DIRECTORY = ROOT / "crates/pos-reference/src/selector/installation"
 SCRIPT = DIRECTORY / "derive-guest-syscall-trace.py"
+TABLE_SHA256 = {
+    "x86_64": "9c6d45e4065d9699172d58ca040098e9cd6447425bd015921e97caa76d6c101d",
+    "aarch64": "1916e95ef88c46183abf3082279d0741ca4d2b1c67561c544727f6918be5e7b6",
+}
 SPEC = importlib.util.spec_from_file_location("derive_guest_syscall_trace", SCRIPT)
 if SPEC is None or SPEC.loader is None:
     raise RuntimeError(f"cannot load {SCRIPT}")
@@ -44,6 +49,11 @@ def names(file: str, justified: bool = False) -> set:
 
 
 class DeriveGuestSyscallTrace(unittest.TestCase):
+    def test_the_committed_syscall_tables_match_their_pinned_bytes(self) -> None:
+        for architecture, expected in TABLE_SHA256.items():
+            contents = (DIRECTORY / f"syscall-table-{architecture}.txt").read_bytes()
+            self.assertEqual(hashlib.sha256(contents).hexdigest(), expected, architecture)
+
     def test_the_committed_trace_names_are_the_derivation_of_the_raw_trace(self) -> None:
         for architecture in DERIVE.ARCHITECTURES:
             committed = (DIRECTORY / f"guest-syscall-trace-{architecture}.txt").read_text()
@@ -69,6 +79,12 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
         self.assertEqual(table, {1: "a", 2: "b|c"})
         with self.assertRaises(SystemExit):
             DERIVE.trace_names([(2, "launcher")], table)
+
+    def test_aarch64_table_uses_the_native_fstatat_name_and_excludes_the_count(self) -> None:
+        table = DERIVE.parse_table(
+            ["#define __NR3264_fstatat 79", "#define __NR_syscalls 449"], "aarch64"
+        )
+        self.assertEqual(table, {79: "newfstatat"})
 
     def test_names_are_sorted_and_distinct_without_the_audit_rules_process(self) -> None:
         table = {1: "write", 2: "read", 3: "close"}

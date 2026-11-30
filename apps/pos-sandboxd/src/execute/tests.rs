@@ -110,6 +110,8 @@ enum Fault {
     Hold,
     /// The unit's state cannot be read.
     StateRead,
+    /// The unit's state call stays pending until its bound expires.
+    HangState,
 }
 
 type ExecCommands = Vec<(String, Vec<String>, bool)>;
@@ -284,7 +286,7 @@ fn exec_start_of(request: &TransientUnitRequest) -> ExecCommands {
         .requested_properties()
         .iter()
         .find_map(|property| match property.value() {
-            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
         .unwrap_or_default()
@@ -535,7 +537,11 @@ impl UnitHost for FakeHost {
         } else {
             Ok(self.faulty(Fault::Hold) && self.adapter_done.load(Ordering::SeqCst))
         };
-        async move { outcome }
+        let hang = self.faulty(Fault::HangState);
+        async move {
+            hang_if(hang).await;
+            outcome
+        }
     }
 
     fn kill(
@@ -2034,7 +2040,7 @@ async fn watched(
 }
 
 /// The `ExecStopPost=` hold keeps the cgroup populated for as long as the broker has not ended it
-/// (ADR-069 R17-E7), so the attempt ends when the unit reports its main phase ended, long before
+/// (proposed ADR-069 R17-E7), so the attempt ends when the unit reports its main phase ended, long before
 /// the watchdog, and nothing is killed.
 #[tokio::test]
 async fn an_attempt_ends_when_the_unit_leaves_its_main_phase_though_the_hold_populates_the_cgroup(
@@ -2053,6 +2059,15 @@ async fn an_attempt_ends_when_the_unit_leaves_its_main_phase_though_the_hold_pop
 async fn an_unreadable_unit_state_leaves_the_cgroup_to_decide() -> TestResult {
     let (scenario, execution, _) = watched(&[Fault::StateRead], 5_000).await?;
     assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    assert_eq!(scenario.cgroup_kills(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_cgroup_is_observed_while_the_unit_state_call_is_pending() -> TestResult {
+    let (scenario, execution, elapsed) = watched(&[Fault::HangState], 5_000).await?;
+    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     assert_eq!(scenario.cgroup_kills(), 0);
     Ok(())
 }

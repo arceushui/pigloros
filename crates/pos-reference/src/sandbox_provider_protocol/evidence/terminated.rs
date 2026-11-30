@@ -458,17 +458,16 @@ impl TerminationEvidenceFields {
             && self.adapter_input.is_none()
     }
 
-    /// Progress 2: a done start job, the unit, the baseline snapshot, an ending and
+    /// Progress 2: a done start job, the unit, both snapshots, an ending and
     /// a capture; no launch or barrier failure. A null `adapter-input` is
     /// missing evidence, not a shape error (R10 §4.8), and so is a null
-    /// start job (owner reading G1, Redmine #443 journal 22723) and a null
-    /// `terminal` snapshot: the counters may be unreadable even though the stop-post hold keeps
-    /// the cgroup (ADR-069 R17-E7), and the classifier selects code 2 for it.
+    /// start job (owner reading G1, Redmine #443 journal 22723).
     const fn released_shape(&self) -> bool {
         self.launch_failure.is_none()
             && matches!(self.start_job, None | Some(StartJobResult::Done))
             && self.unit.is_some()
             && self.baseline.is_some()
+            && self.terminal.is_some()
             && self.ending.is_some()
             && self.barrier_failure.is_none()
             && self.output_capture.is_some()
@@ -480,10 +479,11 @@ impl TerminationEvidenceFields {
     /// snapshot.
     fn ordered(&self) -> bool {
         self.transfers_ordered()
-            && self
-                .terminal
-                .as_ref()
-                .is_none_or(|terminal| self.cleanup.finished_at >= terminal.observed_at)
+            && (self.progress != AttemptProgressCode::Released
+                || self
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| self.cleanup.finished_at >= terminal.observed_at))
     }
 
     /// Each transfer is ordered, the capture is consistent and the stdin
@@ -511,7 +511,7 @@ impl TerminationEvidenceFields {
             && self
                 .terminal
                 .as_ref()
-                .is_none_or(|terminal| feed.finish <= terminal.observed_at)
+                .is_some_and(|terminal| feed.finish <= terminal.observed_at)
     }
 }
 
