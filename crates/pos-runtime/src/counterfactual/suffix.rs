@@ -1,4 +1,4 @@
-//! ADR-064 endogenous suffix recomputation after the first atomic Tick.
+//! Endogenous suffix recomputation after the first atomic Tick.
 //!
 //! [`CounterfactualCoordinatorV1::recompute_suffix`] extends the admission
 //! slice: once [`CounterfactualCoordinatorV1::admit`] committed a generation
@@ -27,8 +27,7 @@
 //!    `ExogenousFrozen` and `FixedPolicy` descriptors and the Interventions
 //!    effective at that Tick), validates its declaration as the Tick's
 //!    dependency record before any store call (every declared node strictly
-//!    after the last committed Tick; see the coordinator module's
-//!    **Dependency records** decision), and appends the Tick's Events
+//!    after the last committed Tick), and appends the Tick's Events
 //!    together with its checkpoint Event as one batch through
 //!    [`pos_core::CounterfactualDependencyRecordingPortV1::append_counterfactual_tick_with_dependencies`],
 //!    or on a classified Fork through
@@ -77,7 +76,7 @@
 //! [`CounterfactualSuffixErrorV1`] is detected before any Tick is staged and
 //! commits nothing.
 //!
-//! # ADR gap decisions
+//! # Generation fencing and checkpoint records
 //!
 //! - **Generation fence.** Every later Tick is appended with
 //!   [`pos_core::CounterfactualDependencyRecordingPortV1::append_counterfactual_tick_with_dependencies`]
@@ -88,7 +87,7 @@
 //!   erasure facts, so a newer generation, an Event appended by any other
 //!   writer, or a changed epoch makes the Tick stale
 //!   ([`CounterfactualSuffixFailureV1::InvalidationConflict`]) and commits
-//!   nothing. This is the ADR's epoch recheck "immediately before commit".
+//!   nothing.
 //! - **Admitted and current facts.** The admitted facts are the receipt's
 //!   committed facts ([`CounterfactualGenerationReceiptV1::facts`]); the
 //!   current ones are the store's persisted basis. No host input is trusted
@@ -105,8 +104,8 @@
 //!   committed by admission, has no checkpoint Event: its range is fixed by
 //!   the `SIV1` commit coordinate and the receipt, and its `RCP1` is
 //!   re-derived on every call.
-//! - **`RCP1` content.** No Plugin or Projection state serialization exists
-//!   yet, so both lists are empty. The one state digest, owned by
+//! - **`RCP1` content.** Plugin and Projection state are not recorded, so both
+//!   lists are empty. The one state digest, owned by
 //!   [`SUFFIX_STATE_OWNER_V1`], chains the `SIV1` digest through every
 //!   committed Tick: `blake3("PiglorOS.CounterfactualSuffixState.v1\0" ||
 //!   previous || trust_be || revocation_be || erasure_be || tick_be ||
@@ -163,7 +162,7 @@
 //! - **`CFR1` content.** The first Tick is the receipt's first recomputation
 //!   Tick; the suffix digest is the final chained state digest; the
 //!   dependency root is the committed `RCF1` frontier digest, which binds the
-//!   dependency-graph digest (recording generated edges is deferred); the
+//!   dependency-graph digest; the
 //!   provenance root is the `SIV1` provenance digest. A completed result keeps
 //!   the plan's replay claim. An incomplete one weakens only the claims CFR1
 //!   forbids for an incomplete suffix, `Exact` and
@@ -198,7 +197,7 @@
 //!   that chain over them (or a writer that bypasses the coordinator and
 //!   appends a whole well-formed Tick at the head between calls) is not
 //!   distinguished from a committed Tick. Keyed or signed checkpoints are not
-//!   part of this slice. Intermediate Ticks are verified on every call by the
+//!   supported. Intermediate Ticks are verified on every call by the
 //!   recovery walk, but only against the chain, never against an independent
 //!   record of what each Tick staged.
 
@@ -359,7 +358,7 @@ pub enum CounterfactualSuffixErrorV1 {
     /// checkpoint Event, violating the port contract. No `CFR1` is sealed.
     #[error("counterfactual store reported another committed head")]
     CommittedHeadMismatch,
-    /// The host's resolver or the store rejected the ADR-099 provenance of a
+    /// The host's resolver or the store rejected the provenance of a
     /// classified Tick append; that Tick committed nothing. No `CFR1` is
     /// sealed; call `recompute_suffix` again with a fresh resolver.
     #[error("counterfactual classified provenance was rejected")]

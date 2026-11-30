@@ -1,4 +1,4 @@
-//! ADR-112 trusted-clock protected-use fence.
+//! Trusted-clock fence for protected use.
 //!
 //! A protected Replay or `ReproManifest` release first commits a durable
 //! reservation sample `t_r` with `synchronous=FULL`, decides against the bound
@@ -13,8 +13,8 @@
 //! rejects implementations outside `pos-store`, `pos-runtime` and `test-support`
 //! fixtures.
 //!
-//! [`PluginTrustWallSourceV1`] is the narrower sealed wall source of the Plugin trust paths
-//! (ADR-061 revision 8). Every [`TrustedWallSourceV1`] satisfies it, and so does the
+//! [`PluginTrustWallSourceV1`] is the narrower sealed wall source for Plugin trust decisions.
+//! Every [`TrustedWallSourceV1`] satisfies it, and so does the
 //! feature-gated fixture source; the fence functions here keep [`TrustedWallSourceV1`].
 //!
 //! The handoff token cannot be constructed outside this module:
@@ -133,14 +133,10 @@ const PRINCIPAL_DIGEST_DOMAIN: &[u8] = b"pigloros.trusted-clock.operator-princip
 
 /// Seal shared with [`crate::staged_install`] and
 /// [`crate::manifest_owner_link_verifier`], whose handoff targets must be
-/// declared beside it (ADR-113 §2).
+/// declared beside it.
 pub(crate) mod sealed {
     pub trait Sealed {}
 }
-
-// ---------------------------------------------------------------------------
-// Outcomes
-// ---------------------------------------------------------------------------
 
 /// Phase charged when the shared 250 ms wait budget runs out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -255,10 +251,6 @@ impl OverrunAckReasonV1 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Operator authority
-// ---------------------------------------------------------------------------
-
 /// Host authorization-provenance digest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct HostAuthorizationProvenanceV1([u8; 32]);
@@ -349,10 +341,6 @@ pub struct TrustedClockOverrunAcknowledgementV1<'a> {
     pub reason: OverrunAckReasonV1,
 }
 
-// ---------------------------------------------------------------------------
-// Time sources
-// ---------------------------------------------------------------------------
-
 /// Convert an epoch duration to trusted wall time, rounding nanoseconds up.
 ///
 /// # Errors
@@ -385,11 +373,11 @@ pub trait TrustedWallSourceV1: sealed::Sealed + Send {
     fn sample(&mut self) -> Result<WallTime, TrustedClockErrorV1>;
 }
 
-/// Sealed wall source accepted by the Plugin trust paths (ADR-061 revision 8 decision 4).
+/// Sealed wall source accepted by Plugin trust decisions.
 ///
 /// Every [`TrustedWallSourceV1`] satisfies it through one blanket implementation. The
 /// feature-gated fixture source implements it without implementing
-/// [`TrustedWallSourceV1`], so the ADR-112 fence functions never accept it.
+/// [`TrustedWallSourceV1`], so fence functions that require that trait reject it.
 ///
 /// The trait is sealed, so no other crate can implement it:
 ///
@@ -445,8 +433,8 @@ impl FixtureEvaluationInstantV1 {
 
 /// Wall source that returns one fixture instant at every sample.
 ///
-/// It satisfies [`PluginTrustWallSourceV1`] only. It is not a [`TrustedWallSourceV1`], so the
-/// ADR-112 fence functions reject it:
+/// It satisfies [`PluginTrustWallSourceV1`] only. It is not a
+/// [`TrustedWallSourceV1`], so fence functions requiring that trait reject it:
 ///
 /// ```compile_fail,E0277
 /// use pos_core::trusted_clock::{
@@ -719,10 +707,6 @@ impl Default for WaitBudgetV1 {
         Self::new()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Durable records and ports
-// ---------------------------------------------------------------------------
 
 /// Raw `trusted_clock_high_water` row as stored.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1005,10 +989,6 @@ fn sample_trusted(wall: &mut dyn TrustedWallSourceV1) -> Result<i64, TrustedCloc
     }
 }
 
-// ---------------------------------------------------------------------------
-// Process-shared pending overrun flags, keyed by authority identity
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug)]
 struct PendingOverrunV1 {
     kind: TrustedClockOverrunKindV1,
@@ -1106,10 +1086,6 @@ fn charge_wait(
         .and_then(|waited| wait.charge(phase, waited))
 }
 
-// ---------------------------------------------------------------------------
-// Reservation
-// ---------------------------------------------------------------------------
-
 /// A committed durable reservation. It cannot be cloned or forged.
 #[derive(Debug)]
 pub struct TrustedClockReservationV1 {
@@ -1154,7 +1130,7 @@ enum ReserveStepV1 {
 /// [`TrustedClockErrorV1::Rollback`] before the lock is requested.
 ///
 /// # Errors
-/// Returns the ADR-112 fail-closed outcome. Nothing changes except a committed
+/// Returns the fail-closed outcome. Nothing changes except a committed
 /// overrun latch for a pending flag of this identity.
 pub fn reserve_trusted_clock(
     store: &mut dyn TrustedClockStorePortV1,
@@ -1286,10 +1262,6 @@ fn migrate_missing_rows(
     }
     Ok((rows, Some(sampled)))
 }
-
-// ---------------------------------------------------------------------------
-// Guard
-// ---------------------------------------------------------------------------
 
 /// The held authority guard. Dropping it rolls back and releases the lock.
 pub struct ReleaseGuardV1<'host> {
@@ -1496,10 +1468,6 @@ fn earliest_expiry(premises: &ExpiryPremisesV1<'_>) -> Result<u64, TrustedClockE
     Ok(consent.chain(references).fold(floor, u64::min))
 }
 
-// ---------------------------------------------------------------------------
-// Handoff
-// ---------------------------------------------------------------------------
-
 /// Proof that the final trusted-time check passed. Only [`handoff_checked`]
 /// mints one, and [`ProtectedHandoffTargetV1::commit`] consumes it.
 #[derive(Debug)]
@@ -1609,10 +1577,6 @@ pub fn handoff_checked<T: ProtectedHandoffTargetV1>(
     drop(guard);
     Ok(AuthorizedArtifactUseV1 { value, overrun })
 }
-
-// ---------------------------------------------------------------------------
-// Latch commit and acknowledgement
-// ---------------------------------------------------------------------------
 
 /// Durably commit this identity's pending overrun latch after teardown.
 ///
