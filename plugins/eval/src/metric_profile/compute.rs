@@ -1,10 +1,3 @@
-//! Section 4.3 integer algorithms and the `MTR1` encoder.
-//!
-//! Every metric is the exact rational value of a closed formula over integers, evaluated in
-//! `i128`, then rounded once, half to even, to micro-units. Under the profile bounds
-//! (2^18 records, probabilities at most 10^6) the largest intermediate, the entity term
-//! numerator `K_e * (n_e - K_e) * n_e * 10^18`, stays below 4.6 * 10^33.
-
 use std::collections::BTreeMap;
 
 use super::cbor::{put_array, put_bytes, put_signed, put_simple, put_text, put_unsigned};
@@ -16,22 +9,16 @@ use super::{
 const INPUT_DOMAIN: &[u8] = b"PiglorOS.MetricInput.v1\0";
 const RESULT_DOMAIN: &[u8] = b"PiglorOS.MetricResult.v1\0";
 const D: i128 = 1_000_000;
-/// The scale of the single intermediate quantization of the personal base rate.
 const ENTITY_SCALE: i128 = 1_000_000_000_000_000_000;
 const BIN_WIDTH: u32 = 100_000;
 
-/// The exact sums of one input.
 #[derive(Default)]
 struct Tally<'a> {
     counts: MetricCountsV1,
-    /// `E = sum (p_i - y_i)^2` over the scored set.
     squared_error: i128,
-    /// `P = sum p_i` over the scored set.
     probability_sum: i128,
-    /// `K`, the number of positive scored outcomes.
     positives: i128,
     bins: [ReliabilityBin; 10],
-    /// `(n_e, K_e)` per scored entity.
     entities: BTreeMap<&'a str, (i128, i128)>,
 }
 
@@ -91,7 +78,6 @@ impl<'a> Tally<'a> {
                 .sum(),
             scored,
         );
-        // sum (P - n*y_i)^2: K positive terms (P - n*D)^2 and n - K negative terms P^2.
         let population = positives * (sum - scored * D).pow(2) + (scored - positives) * sum.pow(2);
         let population_scale = scored.pow(3) * D;
         let persistence = positives * (scored - positives);
@@ -110,8 +96,6 @@ impl<'a> Tally<'a> {
         }
     }
 
-    /// `sum_e floor(T_e * 10^18)`: `T_e = K_e (n_e - K_e) n_e / (n_e - 1)^2` for `n_e >= 2`,
-    /// and `T_e = K_e` for a singleton, whose baseline is 0.
     fn personal_term_sum(&self) -> i128 {
         self.entities
             .values()
@@ -128,7 +112,6 @@ impl<'a> Tally<'a> {
     }
 }
 
-/// Round `numerator / denominator` half to even; `denominator` is positive.
 fn round(numerator: i128, denominator: i128) -> i64 {
     let quotient = numerator.div_euclid(denominator);
     let twice_remainder = 2 * numerator.rem_euclid(denominator);
@@ -171,7 +154,6 @@ fn digest(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// `MTR1` fields 0 to 11, without their array head.
 fn result_fields(result: &MetricResultV1) -> Vec<u8> {
     let mut out = Vec::new();
     put_text(&mut out, "MTR1");
@@ -243,8 +225,6 @@ fn put_values(out: &mut Vec<u8>, values: &MetricValuesV1) {
     }
 }
 
-/// The canonical `MTR1` bytes: the 13-field array whose last field is
-/// `BLAKE3("PiglorOS.MetricResult.v1\0" || encoding of the 12-field array of fields 0..11)`.
 pub(super) fn encode_result(result: &MetricResultV1) -> Vec<u8> {
     let fields = result_fields(result);
     let mut sealed = Vec::with_capacity(fields.len() + 1);
