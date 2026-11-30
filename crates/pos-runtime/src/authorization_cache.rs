@@ -7,10 +7,6 @@ use pos_core::{
 };
 use std::collections::{BTreeSet, HashMap};
 
-// ---------------------------------------------------------------------------
-// AuthorizationCacheV1
-// ---------------------------------------------------------------------------
-
 /// Exact invalidation identity for one cached active authorization decision.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct AuthorizationCacheKeyV1 {
@@ -87,9 +83,8 @@ impl AuthorizationCacheEntryV1 {
     }
 }
 
-/// The bounded hit-class counters of one authorization cache: the operational
-/// cache channel of the ADR-059 row `NI-CACHE-002`. They carry no key, value
-/// or latency.
+/// Bounded hit, miss, and eviction counters for one authorization cache.
+/// They carry no key, value, or latency.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AuthorizationCacheCountsV1 {

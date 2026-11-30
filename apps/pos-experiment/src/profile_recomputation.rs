@@ -1,8 +1,8 @@
 //! `ProfileRecomputation` and `CrossProfileConformance` execution through the
 //! Experiment host.
 //!
-//! ADR-062 Revision 8 slice R3 (#1221). [`execute_profile_recomputation_v1`]
-//! is the execution step after [`preflight_verification_v1`] for a
+//! [`execute_profile_recomputation_v1`] is the execution step after
+//! [`preflight_verification_v1`] for a
 //! recomputation: it recomputes the run from the complete frozen closure
 //! under the named EPF1 on a fresh [`Experiment`] host, compares the
 //! recomputed stream with the expected stream through
@@ -20,8 +20,8 @@
 //!    evidence, so the refusal is its own `ClosureIncomplete` at
 //!    `artifact_closure` (as for `RecordedReplay`).
 //! 2. The preflight; its first error becomes the result's first error. The
-//!    closure members bind the request's `artifact_closure_digest` (slice R4,
-//!    #1222): when the composition of the subject's artifact digest and the
+//!    closure members bind the request's `artifact_closure_digest`: when the
+//!    composition of the subject's artifact digest and the
 //!    licence ([`recomputation_closure_digest_v1`]) is not that digest, the
 //!    closure is refused at `artifact_closure` with `DigestMismatch`
 //!    (`InvalidManifest`), after any earlier preflight coordinate.
@@ -29,7 +29,7 @@
 //!    for a single run, `CrossProfileConformance` for each leg of a
 //!    cross-profile run. Any other class is `IncompatibleProfile` at
 //!    `profile_class`.
-//! 4. The host's checks of the request against the named EPF1 (#1266), each
+//! 4. The host checks the request against the named EPF1, each
 //!    `IncompatibleProfile` with `ProfileUnsupported` at `execution_profile`:
 //!    - a cross-profile leg must name its own EPF1 (`deterministic-local-v1`
 //!      or `deterministic-air-gapped-v1`) and its manifest must be in its
@@ -67,13 +67,11 @@
 //!    `LiveUnverified` run (or a non-exact claim) is never compared and
 //!    never exact: its `VRR1` keeps its class and claim, records the
 //!    recomputed result digest and is `UnverifiableArtifactsMissing` with
-//!    `ProvenanceMissing` at `replay_claim` (ADR-062 Revision 8, Q4).
+//!    `ProvenanceMissing` at `replay_claim`.
 //!
 //! # EPF1 enforcement
 //!
-//! The owner decisions are recorded on the wiki page
-//! `ADR-062_R8_Profile_Recomputation_Enforcement` (2026-11-07). The host
-//! enforces, independently of the subject:
+//! The host enforces, independently of the subject:
 //!
 //! - the network gate on the request inputs (step 4). It is an input check:
 //!   the subject's native Plugins run in the host process, and the host
@@ -88,15 +86,13 @@
 //! It does not enforce `scheduler_driver_order`, `schemas_and_upcasters`,
 //! `capability_ids`, the numeric and architecture rules, or the memory,
 //! fuel, host-call, output, storage and Simulation Time budgets. Until the
-//! Sandbox Provider runs Air-Gapped (Q6), results are Local-relaxation
+//! Sandbox Provider runs Air-Gapped, results are Local-relaxation
 //! engineering evidence.
 //!
 //! # Recomputed stream
 //!
-//! The owner decisions for this slice are recorded on the wiki page
-//! `ADR-062_R8_Recorded_Replay_Digests`, section 6 (2026-10-30), and its
-//! section 2 digest table. The stream uses that accepted `RecordedReplay`
-//! digest scheme, documented in [`crate::verification_execution`], with
+//! The stream uses the `RecordedReplay` digest scheme, documented in
+//! [`crate::verification_execution`], with
 //! tick 0. A recomputed run mints a fresh Timeline id and fresh Event ids
 //! (ULIDs that carry the wall clock), so those identifiers are operational:
 //! the stream is addressed by [`RECOMPUTED_TIMELINE_ID_V1`] and every Event
@@ -112,8 +108,7 @@
 //! big-endian `u16`, then the sub-code as a big-endian `u16` (the
 //! [`RuntimeErrorKindV1`] of a runtime failure, 0 otherwise), never error
 //! text. Its numeric profile digest is 32 zero bytes. The typed failure is
-//! part of the `authoritative_result_digest`. A typed failure the expected
-//! stream also holds verifies as exact (Q4).
+//! part of the `authoritative_result_digest`.
 //!
 //! The store configuration, wall clock and logging are operational: they are
 //! not inputs to the stream, so they cannot change the `VRR1`.
@@ -377,7 +372,7 @@ pub trait RecomputationSubjectV1 {
 ///
 /// `artifact_digest`, composed with the licence
 /// ([`recomputation_closure_digest_v1`]), must be the request's
-/// `artifact_closure_digest` (ADR-062 Revision 8 slice R4).
+/// `artifact_closure_digest`.
 #[derive(Clone, Copy)]
 pub struct RecomputationSubjectMemberV1<'a> {
     /// The frozen subject.

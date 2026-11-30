@@ -1,8 +1,3 @@
-//! Crate-internal vectors of the `SQLite` Plugin trust policy registry (slice #569): T1-T4, E5,
-//! F3, the `SQLite` clauses of E2, and the partial-floor vector of H1; and the in-crate vectors of
-//! the read-only current-release evaluation (ADR-103 revision 5, slice #580): the `SQLite` rows of
-//! EV2 and EV5, EV9, `EV9b`, and EV10 to EV14. They write raw SQL against the adapter's tables and
-//! drive the durability fault hooks of the parent module.
 // The gate below is also what `scripts/check_plugin_trust_registry_impls.py` reads to treat this
 // file as test code, so it is not redundant.
 #![cfg(any(test, feature = "test-support"))]
@@ -94,10 +89,6 @@ fn gated_harness() -> TestResult<(H, Arc<ErasureContainmentGateV1>)> {
         gate,
     ))
 }
-
-// ---------------------------------------------------------------------------
-// T1: durability level
-// ---------------------------------------------------------------------------
 
 #[test]
 fn the_entry_level_is_recorded_and_restored_on_every_exit_path() -> TestResult {
@@ -313,10 +304,6 @@ fn a_failed_probe_of_the_journal_or_the_entry_level_changes_nothing() -> TestRes
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// T2 and F3: indeterminate outcomes, poison, and recovery
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_failed_set_or_read_back_of_full_is_indeterminate_and_restores() -> TestResult {
     let mut h = Harness::<SqliteStore>::open()?;
@@ -490,10 +477,6 @@ fn a_lost_acknowledgement_commits_and_the_retry_replays_the_original() -> TestRe
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// T3: trigger faults at each write
-// ---------------------------------------------------------------------------
-
 fn inject(h: &H, timing: &str, table: &str) -> TestResult {
     raw(
         h,
@@ -616,10 +599,6 @@ fn the_ledger_is_append_only() -> TestResult {
     assert_eq!(h.ledger()?.len(), 1);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// T4: schema and stored-invariant corruption
-// ---------------------------------------------------------------------------
 
 fn assert_reads_corrupt(h: &H) {
     let store = &h.store;
@@ -754,14 +733,6 @@ fn decision_and_pointer_rows_with_a_bad_event_are_corrupt() -> TestResult {
     );
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// E2 (SQLite clauses) and E5: guards and lock order
-//
-// The Memory adapter's fork and hidden-Timeline guard tests (unit tests in its own module) and
-// the SQLite tests below exercise the same shared `guarded_generic_append` chain through
-// adapter-specific setup (private maps there, raw rows here), so they are not a shared vector.
-// ---------------------------------------------------------------------------
 
 fn assert_activation_refused(h: &mut H) -> TestResult {
     let genesis = h.env.genesis()?;
@@ -970,9 +941,7 @@ fn a_reviewed_object_without_its_tables_is_not_an_unprovisioned_store() -> TestR
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Statement failures: SQLite limits make each class of statement fail for real
-// ---------------------------------------------------------------------------
 
 #[test]
 fn a_failing_read_statement_is_storage_failed() -> TestResult {
@@ -1056,10 +1025,6 @@ fn a_failing_schema_creation_is_storage_failed_and_leaves_no_tables() -> TestRes
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// ADR-103 revision 5: the read-only current-release evaluation
-// ---------------------------------------------------------------------------
-
 /// A harness with `release_one` active under the genesis policy at UTC second 50 and Tick 5.
 fn admitted() -> TestResult<H> {
     let mut h = Harness::<SqliteStore>::open()?;
@@ -1134,8 +1099,8 @@ impl Drop for Probe {
     }
 }
 
-// EV2, step 2: a schema difference, a partial table set, and an undecodable scope row are
-// `CorruptState` before the anchor is compared, and the read transaction is rolled back.
+// Schema differences, partial tables and an undecodable scope row return
+// `CorruptState` before the anchor is compared, and the read transaction rolls back.
 #[test]
 fn an_evaluation_reports_schema_and_scope_row_corruption_before_the_anchor() -> TestResult {
     let one = release_one();
@@ -1172,8 +1137,8 @@ fn an_evaluation_reports_schema_and_scope_row_corruption_before_the_anchor() -> 
     Ok(())
 }
 
-// EV2, step 2 and 3: one floor present and the other absent decodes (each pair is whole) and is
-// `CorruptState` after the anchor comparison and before the UTC check.
+// A floor pair with only one value present returns `CorruptState` after the
+// anchor comparison and before the UTC check.
 #[test]
 fn a_single_absent_floor_is_corrupt_after_the_anchor_and_before_the_clock() -> TestResult {
     let one = release_one();
@@ -1201,8 +1166,8 @@ fn a_single_absent_floor_is_corrupt_after_the_anchor_and_before_the_clock() -> T
     Ok(())
 }
 
-// EV2, step 2: an unprovisioned store is `MissingState`, and EV13: a failing work ends with
-// `ROLLBACK`, returns the work's error, and leaves the connection in autocommit.
+// An unprovisioned store returns `MissingState`; a failed operation returns
+// its error after rollback and leaves the connection in autocommit.
 #[test]
 fn a_failing_evaluation_rolls_back_and_returns_the_works_error() -> TestResult {
     let (store, _guard) = SqliteStore::build(Gate::open(), None)?;
@@ -1228,8 +1193,8 @@ fn a_failing_evaluation_rolls_back_and_returns_the_works_error() -> TestResult {
     Ok(())
 }
 
-// EV2, faults: a failing read statement and a failing schema probe are `StorageFailed` and end
-// through `ROLLBACK`; `StorageBusy` fires at the first read of a locked rollback-journal store.
+// A failed read statement or schema probe returns `StorageFailed` after
+// rollback. A locked rollback-journal store returns `StorageBusy` at its first read.
 #[test]
 fn a_failing_read_statement_or_schema_probe_fails_an_evaluation_cleanly() -> TestResult {
     let h = admitted()?;
@@ -1251,8 +1216,8 @@ fn a_failing_read_statement_or_schema_probe_fails_an_evaluation_cleanly() -> Tes
     Ok(())
 }
 
-// EV2, faults for the retained path: its first read is the scope row, so a failing read statement
-// is `StorageFailed` there as well and ends through `ROLLBACK`.
+// The retained path reads the scope row first; a failed read returns
+// `StorageFailed` and rolls back the read transaction.
 #[test]
 fn a_failing_scope_read_fails_a_retained_evaluation_cleanly() -> TestResult {
     let h = admitted()?;
@@ -1298,7 +1263,7 @@ fn a_locked_rollback_journal_store_is_busy_at_the_first_read_and_needs_no_wal() 
     Ok(())
 }
 
-// EV5, corruption rows with the pointer equal to the authorization.
+// Corrupt decision rows are rejected even when the pointer matches the authorization.
 #[test]
 fn an_evaluation_with_a_missing_or_inconsistent_decision_is_corrupt_state() -> TestResult {
     let one = release_one();
@@ -1329,7 +1294,7 @@ fn an_evaluation_with_a_missing_or_inconsistent_decision_is_corrupt_state() -> T
     Ok(())
 }
 
-// EV9: a read-only handle evaluates, and (like any handle) is poisoned by a stuck `ROLLBACK`.
+// A read-only handle evaluates and, like any handle, is poisoned by a stuck `ROLLBACK`.
 #[test]
 fn a_read_only_handle_evaluates_and_is_poisoned_by_a_stuck_rollback() -> TestResult {
     let h = admitted()?;
@@ -1358,7 +1323,7 @@ fn a_read_only_handle_evaluates_and_is_poisoned_by_a_stuck_rollback() -> TestRes
     Ok(())
 }
 
-// EV9b: a read-write handle poisoned by a restore failure refuses an evaluation.
+// A read-write handle poisoned by a restore failure refuses an evaluation.
 #[test]
 fn a_handle_poisoned_by_a_restore_failure_refuses_an_evaluation() -> TestResult {
     let mut h = Harness::<SqliteStore>::open()?;
@@ -1375,8 +1340,8 @@ fn a_handle_poisoned_by_a_restore_failure_refuses_an_evaluation() -> TestResult 
     Ok(())
 }
 
-// EV10: the evaluation reads one committed snapshot. A second handle commits a successor release
-// after the evaluation's schema check; the evaluation does not observe it.
+// The evaluation reads one committed snapshot. A successor release committed
+// by another handle after the schema check appears only on the next call.
 #[test]
 fn an_evaluation_reads_one_snapshot_while_a_second_handle_commits() -> TestResult {
     let h = admitted()?;
@@ -1419,9 +1384,9 @@ fn an_evaluation_reads_one_snapshot_while_a_second_handle_commits() -> TestResul
     Ok(())
 }
 
-// EV10 for the retained path: the scope row, its anchor and TPS1 and the release rows are one
-// committed snapshot. A second handle commits a successor release after the schema check; the
-// retained evaluation does not observe it, and the next one finds the predecessor not active.
+// The retained path reads the scope row, anchor, TPS1 and release rows from one
+// committed snapshot. A successor committed after the schema check appears on
+// the next call, which no longer finds the predecessor active.
 #[test]
 fn a_retained_evaluation_reads_one_snapshot_while_a_second_handle_commits() -> TestResult {
     let h = admitted()?;
@@ -1473,8 +1438,8 @@ fn a_retained_evaluation_reads_one_snapshot_while_a_second_handle_commits() -> T
     Ok(())
 }
 
-// EV10, schema: the schema check is inside the snapshot. A second handle drops a table the
-// evaluation still has to read, after the schema check; the evaluation does not observe it.
+// The schema check is inside the snapshot. If another handle drops a required
+// table after that check, the current evaluation does not observe the change.
 #[test]
 fn an_evaluation_validates_the_schema_inside_its_snapshot() -> TestResult {
     let h = admitted()?;
@@ -1497,8 +1462,8 @@ fn an_evaluation_validates_the_schema_inside_its_snapshot() -> TestResult {
     Ok(())
 }
 
-// EV12: inside a caller's transaction or savepoint the nested `BEGIN` fails with `StorageFailed`,
-// no `ROLLBACK` is issued, the caller's work survives, and the handle is not poisoned.
+// Inside a caller's transaction or savepoint, nested `BEGIN` returns
+// `StorageFailed` without rolling back the caller's work or poisoning the handle.
 #[test]
 fn an_evaluation_inside_a_callers_transaction_fails_and_leaves_it_untouched() -> TestResult {
     let h = admitted()?;
@@ -1525,8 +1490,8 @@ fn an_evaluation_inside_a_callers_transaction_fails_and_leaves_it_untouched() ->
     Ok(())
 }
 
-// EV13: a `COMMIT` that succeeds but reports failure is `StorageFailed`; the `ROLLBACK` that
-// follows is a no-op, the connection ends in autocommit, and the handle keeps working.
+// A `COMMIT` that succeeds but reports failure returns `StorageFailed`; its
+// following `ROLLBACK` is a no-op, and the handle remains usable in autocommit.
 #[test]
 fn a_lost_commit_acknowledgement_fails_an_evaluation_without_poisoning() -> TestResult {
     let h = admitted()?;
@@ -1540,9 +1505,8 @@ fn a_lost_commit_acknowledgement_fails_an_evaluation_without_poisoning() -> Test
     Ok(())
 }
 
-// EV14: a `ROLLBACK` that never runs (the seam holds one fault, so no `COMMIT` failure can be
-// combined) leaves the work's own transaction open: the call returns the work's error and every
-// later call returns `StorePoisoned` until the store is reopened.
+// A `ROLLBACK` failure leaves the operation's transaction open: the call
+// returns its error and later calls return `StorePoisoned` until reopen.
 #[test]
 fn a_stuck_rollback_after_a_failed_evaluation_poisons_every_later_call() -> TestResult {
     let mut h = admitted()?;
