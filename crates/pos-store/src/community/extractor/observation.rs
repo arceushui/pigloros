@@ -514,7 +514,13 @@ fn read_node(
         bundle: content.logical_digest,
         leaves: inputs.clone(),
     });
-    let direct: Vec<Child> = inputs.iter().filter(|_| observation).cloned().collect();
+    // A grouped Observation CPN1 lists its groups, whose leaves `observes`
+    // reads through each group's `InputIndex` CPN1.
+    let direct = if observation && matches!(fields.input_index, CommunityInputIndexV1::Direct(_)) {
+        inputs.clone()
+    } else {
+        Vec::new()
+    };
     let mut children = vec![Child::Plain(content.record_magic, content.logical_digest)];
     children.extend(inputs);
     Ok(Facts {
