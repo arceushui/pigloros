@@ -594,6 +594,7 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         Err(ProtocolError::InconsistentFields)
     );
     for (name, code, payload) in [
+        ("ExecStartPre", 8, empty()),
         ("ExecStopPost", 8, empty()),
         ("TimeoutStopUSec", 2, integer(1)),
     ] {

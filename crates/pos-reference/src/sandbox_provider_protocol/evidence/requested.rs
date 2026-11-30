@@ -380,11 +380,19 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
 /// name.
 fn requested_codes_match(requested: &[DbusProperty]) -> bool {
     requested.iter().all(|property| {
+        let name = property.name.as_str();
         let code = property.value.code();
         property.name != ROOT_IMAGE_POLICY
-            && requested_code(&property.name)
+            && requested_property_name_allowed(name)
+            && requested_code(name)
                 .map_or(code != DbusValue::Descriptor.code(), |fixed| fixed == code)
     })
+}
+
+/// R10 allows `ExecStart` as the only submitted `Exec*` property; R9 does not
+/// define a submitted value for `TimeoutStopUSec`.
+fn requested_property_name_allowed(name: &str) -> bool {
+    (name == "ExecStart" || !name.starts_with("Exec")) && name != "TimeoutStopUSec"
 }
 
 /// Every readback entry has its R9 §4.3 or R10 §4.3 value code:
