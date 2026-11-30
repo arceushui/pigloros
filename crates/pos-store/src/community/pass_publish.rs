@@ -110,10 +110,14 @@ pub(super) struct CommittedReserveV1 {
     /// is expired at or after it (R13.2(4)).
     evidence_not_after_micros: u64,
     /// The sealed CRI1, the CPR1, the metadata key's CCI1 and the failure
-    /// cohort key's CCI1, in that order.
+    /// cohort key's CCI1, then, for a minted materialization, its CSB1,
+    /// CPV1 and CAU1, each CMI1 and each cohort key's CCI1.
     records: Vec<SealedMetadataV1>,
     /// The COA1 of each record of the minted materialization, if any.
     admissions: Vec<CommunityArtifactAdmissionV1>,
+    /// The protection IDs of the minted materialization's cohort keys, which
+    /// the pass's Abort closes (R16); none for a Reserve that reuses.
+    cohort_keys: Vec<[u8; 16]>,
 }
 
 /// A key and its CCI1 key-vault copy descriptor.
@@ -390,7 +394,7 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// The writer's compares before anything is published: the apply's own
-    /// refusals, two fresh key IDs (`Conflict`), and the inventory generation
+    /// refusals, every key ID fresh (`Conflict`), and the inventory generation
     /// and CSI1 the call read still being current (G5).
     ///
     /// The G5 compare cannot fire through [`Self::publish_reserved_pass`],
@@ -466,6 +470,11 @@ impl MemoryCommunityDomainV1 {
         let failure_id = prepared.failure.intent().as_input().protection_operation_id;
         self.keys.insert(metadata_id, prepared.metadata);
         self.keys.insert(failure_id, prepared.failure);
+        let cohort_keys: Vec<[u8; 16]> = prepared
+            .observation
+            .iter()
+            .flat_map(PreparedObservationV1::key_ids)
+            .collect();
         let admissions = self.retain_cohorts(prepared.observation);
         self.selection = Some((metadata_id, prepared.selection));
         self.inventory_generation += 1;
@@ -480,9 +489,44 @@ impl MemoryCommunityDomainV1 {
                     .evidence_not_after_micros,
                 records: prepared.records,
                 admissions,
+                cohort_keys,
             },
         );
         self.publish_reserve(staged);
+    }
+
+    /// The pass is terminal: the cohort keys its Reserve published never
+    /// encrypt again. The pass metadata key and the failure cohort key are
+    /// closed by the Abort itself.
+    pub(super) fn close_reserve_cohort_keys(&mut self, key: (TimelineId, [u8; 16])) {
+        let cohorts = self
+            .reserve_publications
+            .get(&key)
+            .map(|committed| committed.cohort_keys.as_slice())
+            .unwrap_or_default();
+        for (_, vault) in self.keys.iter_mut().filter(|(id, _)| cohorts.contains(id)) {
+            vault.close();
+        }
+    }
+
+    /// Retain `cohort_keys` as the cohort keys of the Reserve `key`, which a
+    /// fixture without a published Reserve has none of. Test seam.
+    #[cfg(test)]
+    pub(super) fn retain_reserve_cohort_keys_for_test(
+        &mut self,
+        key: (TimelineId, [u8; 16]),
+        cohort_keys: Vec<[u8; 16]>,
+    ) {
+        self.reserve_publications.insert(
+            key,
+            CommittedReserveV1 {
+                metadata_key: [0; 16],
+                evidence_not_after_micros: 0,
+                records: Vec::new(),
+                admissions: Vec::new(),
+                cohort_keys,
+            },
+        );
     }
 }
 
