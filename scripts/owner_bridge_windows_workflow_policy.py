@@ -288,7 +288,6 @@ EXPECTED_NATIVE = {'name': 'owner-bridge-windows',
                                                                '}}/owner-windows-ffi-full.json\n',
                                                        'if-no-files-found': 'error'}}]}}}
 
-# Independently reviewed failure-only diagnostics; never accepted by the gates.
 EXPECTED_NATIVE["jobs"]["owner-bridge-windows"]["steps"].extend([{'name': 'Export failed native coverage diagnostics',
   'if': "${{ failure() && !cancelled() && steps.coverage.outcome == 'failure' }}",
   'shell': 'pwsh',
@@ -359,8 +358,6 @@ EXPECTED_NATIVE["jobs"]["owner-bridge-windows"]["steps"].extend([{'name': 'Expor
            'path': '${{ runner.temp }}/owner-windows-failed-diagnostic/',
            'if-no-files-found': 'error'}}])
 
-# The full readiness soak (4 workers x 250 real ceremonies) runs
-# uninstrumented in its own job; the coverage job above drives 4 x 5.
 READINESS_SOAK_COMMAND = """$ErrorActionPreference = 'Stop'
 $test = 'tests::native_window_environment_and_buffers_lifecycle'
 # A renamed test would otherwise filter to zero tests and pass.
@@ -396,7 +393,7 @@ EXPECTED_NATIVE["jobs"]["readiness-soak"] = {
     ],
 }
 
-PRODUCER_SHA256 = {'scripts/check_owner_bridge_unsafe_policy.py': '750b7cbf111643220eade77b75d9639937ffabcd051074505910a499ace64b8c',
+PRODUCER_SHA256 = {'scripts/check_owner_bridge_unsafe_policy.py': '9df8c22af578a4cce84366b02ebba5a05fb1b9be3b781b2a40ae987e476a5116',
  'scripts/owner_bridge_windows_cov_ignore.py': '82f97a7eb43588f05c469fe72d22c78c4a78d56f0033e6b25cc6277a8f3f24a6',
  'scripts/observe-owner-desktop.ps1': '2045bc3d18b34c5508286e1d28b418d4c7fafd6d10fd08d7f1450fa36bb225e4'}
 
