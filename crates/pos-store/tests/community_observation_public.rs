@@ -18,12 +18,12 @@ use pos_core::community_lifecycle::{
     ArtifactRefV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
     CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
-    CommunityDurableProfileV1, CommunityEventSourceInputV1, CommunityEventSourceV1,
-    CommunityInputGroupInputV1, CommunityInputGroupV1, CommunityInputIndexV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1, CommunityMemberSlotsV1,
-    CommunityNativeNodeInputV1, CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1,
-    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityObjectBindingV1,
-    CommunityObservationSourceInputV1, CommunityObservationSourceV1,
+    CommunityDurableProfileV1, CommunityEventSourceInputV1, CommunityEventSourceRefV1,
+    CommunityEventSourceV1, CommunityInputGroupInputV1, CommunityInputGroupV1,
+    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1,
+    CommunityMemberSlotsV1, CommunityNativeNodeInputV1, CommunityNativeNodeKindV1,
+    CommunityNativeNodeReferenceV1, CommunityNativeNodeReferencesV1, CommunityNativeNodeV1,
+    CommunityObjectBindingV1, CommunityObservationSourceInputV1, CommunityObservationSourceV1,
     CommunityObservationValueInputV1, CommunityObservationValueV1, CommunityOriginalProvenanceV1,
     CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
     CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
@@ -2154,17 +2154,22 @@ fn the_observation_extractor_binds_each_record_to_its_cover_kind_children_and_ow
             children: &[],
         },
     )?;
-    // The COV1 is index 3 and the Observation CPN1 index 5 of a whole batch.
-    for (index, variant) in [
-        (3, &cov_in_ces_cover),
-        (3, &cov_as_bundle),
-        (3, &cov_as_provenance),
-        (5, &node_without_children),
-        (3, &other_owner),
+    // The COV1 is index 3 and the Observation CPN1 index 5 of a whole batch;
+    // the cover key is supplied only for the COV1 it protects, so that no
+    // other variant is refused for an unused key.
+    for (index, variant, covered) in [
+        (3, &cov_in_ces_cover, true),
+        (3, &cov_as_bundle, false),
+        (3, &cov_as_provenance, false),
+        (5, &node_without_children, false),
+        (3, &other_owner, false),
     ] {
         let mut records = whole(&minted);
         records[index] = variant;
-        let keys = [&minted.ces_key, &minted.union_key, &cover_key];
+        let mut keys = vec![&minted.ces_key, &minted.union_key];
+        if covered {
+            keys.push(&cover_key);
+        }
         assert_eq!(
             extract_under(minted.expect(), (&records, &[]), &keys),
             Err(Error::InvalidBinding)
@@ -2958,8 +2963,8 @@ fn a_retained_ces1_of_another_class_is_refused() -> TestResult {
     Ok(())
 }
 
-/// An Observation CPN1 with no inputs lists only its COV1, and is admitted
-/// without any CES1.
+/// An Observation CPN1 with no inputs lists only its COV1, and is refused
+/// over a CPE1 that has rows.
 #[test]
 fn an_observation_cpn1_with_an_empty_input_index_is_refused_over_a_cpe1_with_rows() -> TestResult {
     let mut minted = mint_batch()?;
@@ -3099,21 +3104,23 @@ fn the_observation_extractor_binds_each_field_of_the_cpe1() -> TestResult {
 }
 
 /// The COV1 binds the Timeline, generation and `M_id`, each alone: the CPN1
-/// is rebuilt over the changed COV1, so only the COV1's own check refuses.
+/// and the CPE1's value digest are rebuilt over the changed COV1, so only the
+/// COV1's own check refuses. A COV1 of other bytes that the CPE1 does not name
+/// is refused by the CPE1.
 #[test]
 fn the_observation_extractor_binds_each_field_of_the_cov1() -> TestResult {
     let mut minted = mint_batch()?;
     let (cov_bytes, node_bytes) = (minted.cov_bytes.clone(), minted.node_bytes.clone());
     let honest = CommunityObservationValueV1::from_canonical_cbor(&cov_bytes)?;
     let node = CommunityNativeNodeV1::from_canonical_cbor(&node_bytes)?;
-    let edits: [ValueEdit; 4] = [
-        |input| input.timeline = TimelineId::new(),
-        |input| input.generation = [0xee; 16],
-        |input| input.operation_id = [0x42; 16],
+    let edits: [(ValueEdit, bool); 4] = [
+        (|input| input.timeline = TimelineId::new(), true),
+        (|input| input.generation = [0xee; 16], true),
+        (|input| input.operation_id = [0x42; 16], true),
         // The same length, so only the observation the CPE1 names differs.
-        |input| input.observation_bytes = b"observatioN",
+        (|input| input.observation_bytes = b"observatioN", false),
     ];
-    for edit in edits {
+    for (edit, named) in edits {
         let mut value = *honest.as_input();
         edit(&mut value);
         let value = CommunityObservationValueV1::new(value)?;
@@ -3132,8 +3139,18 @@ fn the_observation_extractor_binds_each_field_of_the_cov1() -> TestResult {
             &bytes,
             (minted.provenance, &children),
         )?;
+        let proof = {
+            let honest = CommunityObservationSourceV1::from_canonical_cbor(&minted.proof_bytes)?;
+            let mut fields = honest.as_input().clone();
+            if named {
+                fields.observation_value_digest = value.digest();
+            }
+            let bytes = CommunityObservationSourceV1::new(fields)?.to_canonical_cbor();
+            protect_record(&mut minted.union_key, &bytes, (minted.provenance, &[]))?
+        };
         let mut records = whole(&minted);
         records[3] = &cov;
+        records[4] = &proof;
         records[5] = &rebuilt;
         assert_eq!(
             extract_batch(&minted, &records, &[]),
@@ -3382,19 +3399,50 @@ fn node_over(
     )
 }
 
-/// `minted` with its first CES1 replaced by one `edit`ed, and its Observation
-/// CPN1 rebuilt over that CES1's own ref, so that only what `edit` changed
-/// can differ.
+/// The CPE1 of `minted` with its first row naming the CES1 `reference` names,
+/// protected again.
+fn proof_over(
+    minted: &mut Minted,
+    reference: CommunityTypedInputRefV1<'static>,
+) -> Fallible<CommunityProtectedRecordV1> {
+    let CommunityTypedInputRefV1::Artifact {
+        owner_reference,
+        artifact_digest,
+        registration_address,
+        source_scope_binding_digest,
+        ..
+    } = reference
+    else {
+        return Err("an artifact ref".into());
+    };
+    let honest = CommunityObservationSourceV1::from_canonical_cbor(&minted.proof_bytes)?;
+    let mut input = honest.as_input().clone();
+    input.event_rows[0].source = CommunityEventSourceRefV1 {
+        owner_reference,
+        artifact_digest,
+        registration_address,
+        source_scope_binding_digest,
+    };
+    let bytes = CommunityObservationSourceV1::new(input)?.to_canonical_cbor();
+    protect_record(&mut minted.union_key, &bytes, (minted.provenance, &[]))
+}
+
+/// `minted` with its first CES1 replaced by one `edit`ed, and its CPE1 row and
+/// Observation CPN1 rebuilt over that CES1's own ref, so that only what `edit`
+/// changed can differ: `[ces, proof, node]`.
 fn forged_first_ces1(
     minted: &mut Minted,
     edit: SourceFieldEdit,
-) -> Fallible<(CommunityProtectedRecordV1, CommunityProtectedRecordV1)> {
+) -> Fallible<[CommunityProtectedRecordV1; 3]> {
     let (record, reference) = reprotect_ces1(&mut minted.ces_key, &minted.ces_bytes[0], edit)?;
-    node_over(minted, &record, reference).map(|rebuilt| (record, rebuilt))
+    let proof = proof_over(minted, reference)?;
+    let node = node_over(minted, &record, reference)?;
+    Ok([record, proof, node])
 }
 
 /// A CES1 of another owner, or of another horizon than its header, is
-/// refused with the CPN1 rebuilt over it, so that only that field differs;
+/// refused with the CPE1 row and the CPN1 rebuilt over it, so that only that
+/// field differs;
 /// an edit that changes neither is admitted, proving the rest consistent.
 #[test]
 fn the_observation_extractor_binds_a_ces1_to_its_owner_and_horizon_alone() -> TestResult {
@@ -3411,9 +3459,10 @@ fn the_observation_extractor_binds_a_ces1_to_its_owner_and_horizon_alone() -> Te
         ),
     ];
     for (edit, verdict) in edits {
-        let (ces, node) = forged_first_ces1(&mut minted, edit)?;
+        let [ces, proof, node] = forged_first_ces1(&mut minted, edit)?;
         let mut records = whole(&minted);
         records[0] = &ces;
+        records[4] = &proof;
         records[5] = &node;
         assert_eq!(extract_batch(&minted, &records, &[]), verdict);
     }
@@ -3423,7 +3472,8 @@ fn the_observation_extractor_binds_a_ces1_to_its_owner_and_horizon_alone() -> Te
 /// A CES1 whose CAR1 provenance is not its own logical digest is refused,
 /// with the CPN1 rebuilt over it so that only the provenance differs: the
 /// materialization's CPV1 (the other records' provenance) and a stray digest
-/// are refused, its own digest is admitted.
+/// are refused, its own digest is admitted. The CPE1 row and the CPN1 are
+/// rebuilt over the protected CES1.
 #[test]
 fn the_observation_extractor_binds_a_ces1_to_its_own_digest_as_provenance() -> TestResult {
     let mut minted = mint_batch()?;
@@ -3437,9 +3487,11 @@ fn the_observation_extractor_binds_a_ces1_to_its_own_digest_as_provenance() -> T
     for (provenance, verdict) in cases {
         let ces = protect_record(&mut minted.ces_key, &minted.ces_bytes[0], (provenance, &[]))?;
         let reference = ces_ref(&ces, (own, owner, minted.scope));
+        let proof = proof_over(&mut minted, reference)?;
         let node = node_over(&mut minted, &ces, reference)?;
         let mut records = whole(&minted);
         records[0] = &ces;
+        records[4] = &proof;
         records[5] = &node;
         assert_eq!(extract_batch(&minted, &records, &[]), verdict);
     }
@@ -3563,7 +3615,7 @@ fn pipeline_with(
     };
     let protected = sources.protect_records(&mut union, &evidence, held, &records)?;
     let objects = protected.objects();
-    let rows = [decision_row(1, root)];
+    let rows = [decision_row(0x80, root)];
     let cut = (&registrations[..], &authority[..]);
     let cau = sources
         .authority(&evidence, authority_input(&objects, &rows, cut))?
@@ -3728,13 +3780,19 @@ fn check_staged(
     new_sources: std::ops::Range<usize>,
     admitted: usize,
 ) -> TestResult {
+    let empty = new_sources.is_empty();
     let facts = cmi1_facts(&case, new_sources);
     let staged = case
         .sources
         .stage(&SEAL, case.protected, stage_input(case.cau))?;
     assert_eq!(staged.records().len(), facts.len());
     let batch = staged.batch_records();
-    let keys = [&case.keys[0], &case.keys[1]];
+    // An empty cut protects no CES1, so its CES1 key is not supplied.
+    let keys: Vec<_> = if empty {
+        vec![&case.keys[1]]
+    } else {
+        vec![&case.keys[0], &case.keys[1]]
+    };
     assert_eq!(
         extract_inputs(case.expect, (&batch, &case.retained), &keys),
         Ok(admitted)
