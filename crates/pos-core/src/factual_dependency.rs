@@ -1,5 +1,5 @@
-//! ADR-064 Revision 3 factual Tick dependency contract, with the Revision 4
-//! fold checkpoint nodes behind the snapshot node.
+//! Factual Tick dependency contracts, with fold checkpoint nodes behind the
+//! snapshot node.
 //!
 //! One admitted pipeline batch is one factual Tick. This module is the
 //! `pos-core` half of the factual producer: the declaration that travels in
@@ -9,21 +9,18 @@
 //! constants, the host-local errors, and the read port the host uses to
 //! resolve a Timeline's recorded prefix ([`FactualPrefixReadPortV1`]).
 //!
-//! It names no backend type, reads no store, and changes no store behaviour: the
-//! registry builder and the adapters that consume it land in later slices.
+//! It names no backend type and reads no store. The store adapters consume its
+//! declarations during pipeline admission.
 //!
-//! The two `PipelineOutcomeV1` outcomes `InvalidDependencyDeclaration` and
-//! `DependencySetExhausted` are produced by the store in a later slice (ADR-064
-//! R3.4 and R3.6). Here they are covered by direct tests of the outcome mappers.
+//! The store adapters return `InvalidDependencyDeclaration` and
+//! `DependencySetExhausted`; this module maps them to host-local errors.
 //!
 //! # Derivations
 //!
 //! Every domain-tagged preimage is a domain tag, a zero byte, and fixed-width
 //! big-endian fields. Variable-length fields (owners, rule IDs) carry a
-//! big-endian `u64` length prefix; the ADR amendment of R3.3.3 records this
-//! prefix width. [`factual_step_content_digest`] and
-//! [`factual_ingress_content_digest`] are deliberately untagged: the ADR
-//! (R3.3.2) defines them as a plain digest of their fields.
+//! big-endian `u64` length prefix. [`factual_step_content_digest`] and
+//! [`factual_ingress_content_digest`] are untagged digests of their fields.
 //!
 //! - Owner IDs ([`factual_owner_id`]) are `plugin:` and the lowercase hex of a
 //!   BLAKE3 digest; a slotted and a slotless entry use different preimage tags
@@ -58,14 +55,12 @@ use crate::{
 pub const MAX_FORWARDED_EVENTS_PER_DRIVER_V1: usize = 3_837;
 /// Maximum Driver-declared step-level inputs of one step node.
 pub const MAX_STEP_INPUTS_PER_DRIVER_V1: usize = 255;
-/// Maximum Driver-declared draft-specific inputs of one output node.
-///
-/// ADR-064 R3.4.7: 4,095 plus the one host-derived step node is 4,096.
+/// Maximum Driver-declared draft-specific inputs of one output node; the
+/// host adds one Driver-step input to reach the 4,096-edge limit.
 pub const MAX_OUTPUT_DIRECT_INPUTS_V1: usize = 4_095;
-/// Maximum host-derived non-Event inputs of one step node: the snapshot,
-/// step-chain, verified-prefix, and history nodes.
-///
-/// ADR-064 R3.6.1: 4 + 3,837 + 255 is the 4,096 inputs of one step node.
+/// Maximum host-derived non-Event inputs of one step node: snapshot,
+/// step-chain, verified-prefix, and history nodes. Together with the Event
+/// and Driver-declared limits, these fit the 4,096-edge bound.
 pub const MAX_HOST_DERIVED_STEP_INPUTS_V1: usize = 4;
 /// Maximum distinct Events a pass declares individually on its step nodes.
 pub const MAX_FACTUAL_FORWARDED_EVENTS_PER_TICK_V1: usize = 16_384;
@@ -79,18 +74,16 @@ pub const FACTUAL_SNAPSHOT_SCHEMA_ID_V1: u32 = 2;
 pub const FACTUAL_PREFIX_SCHEMA_ID_V1: u32 = 3;
 /// Schema ID of a consumed-history node.
 pub const FACTUAL_HISTORY_SCHEMA_ID_V1: u32 = 4;
-/// Schema ID of a fold checkpoint node (ADR-064 R4.2).
+/// Schema ID of a fold checkpoint node.
 pub const FACTUAL_FOLD_SCHEMA_ID_V1: u32 = 5;
-/// Schema ID of a fold-history node (ADR-064 R4.2).
+/// Schema ID of a fold-history node.
 pub const FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1: u32 = 6;
 /// Maximum Events one scheduled Tick scans for fold inputs.
 pub const MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1: usize = 65_536;
 /// Maximum fold-input Events one scheduled Tick inputs individually.
 pub const MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1: usize = 16_384;
-/// Maximum fold-input Events of one fold checkpoint node.
-///
-/// ADR-064 R4.2: the head, the fold-history node, and 4,094 Events are the
-/// 4,096 inputs of the first fold checkpoint node.
+/// Maximum fold-input Events of one fold checkpoint node; the first node also
+/// consumes the current head and the fold-history node.
 pub const MAX_FACTUAL_FOLD_EVENTS_PER_CHECKPOINT_V1: usize = 4_094;
 /// Maximum fold checkpoint nodes of one scheduled Tick.
 pub const MAX_FACTUAL_FOLD_CHECKPOINTS_PER_TICK_V1: usize = 5;
@@ -121,14 +114,13 @@ const EDGE_MAGIC: &[u8] = b"IDP1";
 
 /// Closed host-local failures of building or checking a factual declaration.
 ///
-/// These names sit outside the closed ADR-064 error set. They expose only a
-/// safe code, never a payload.
+/// These host-local errors expose only a safe code, never a payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum FactualDependencyErrorV1 {
     /// A declared input names something the Driver could not have read.
     ///
-    /// The registry builder (ADR-064 R3.4) produces it; this module only
-    /// defines the closed name.
+    /// The registry builder produces this error; this module defines its
+    /// closed name.
     #[error("a declared dependency input is not one the Driver could have read")]
     UndeclarableInput,
     /// A declared input resolves to no recorded node.
@@ -156,9 +148,6 @@ pub enum FactualHostOwnerV1 {
     History,
     /// The ingress and human-ingress nodes.
     Ingress,
-    /// The fold checkpoint nodes, owner ID `host.lineage` (ADR-064 R4.3 as
-    /// corrected on 2026-10-19).
-    ///
     /// The owner ID sorts after `host.ingress` and `host.fold-history` and
     /// before `host.observation`, so every edge of the fold part, from an
     /// ingress or fold-history node of the same Tick into a fold node and
@@ -199,7 +188,7 @@ impl FactualOwnerIdV1 {
     /// Production derives IDs through [`factual_owner_id`] or
     /// [`FactualOwnerIdV1::host`]; this constructor exists for hosts and tests
     /// that already hold an ID. It adds no validation: the contract has no
-    /// owner-identity error (R3.8.2).
+    /// owner-identity error.
     #[must_use]
     pub const fn new(owner: String) -> Self {
         Self(owner)
@@ -352,8 +341,7 @@ impl FactualRuleV1 {
 /// `[rule_id, rule_version, class_code]` entries, sorted by rule ID and
 /// version.
 ///
-/// The rule ID is a CBOR text string; the ADR amendment of R3.5.3 records
-/// this encoding.
+/// The rule ID is encoded as a CBOR text string.
 #[must_use]
 pub fn factual_classification_bundle_bytes() -> Vec<u8> {
     let mut rules = FactualRuleV1::ALL;
@@ -496,9 +484,6 @@ pub fn factual_artifact_digest(
 
 /// Derive the provenance digest of a node.
 ///
-/// The length prefixes are big-endian `u64`s; the ADR amendment of R3.3.3
-/// records this width.
-///
 /// `responsible_owner` is the Driver owner ID or the host owner literal, and
 /// `policy_identity` the Driver's replay identity (zero for host nodes).
 #[must_use]
@@ -539,7 +524,7 @@ pub fn factual_output_content_digest(draft: &EventDraft) -> Hash {
 /// Content digest of a step node: the Driver's replay identity and the digest
 /// of its own output vector with wall times cleared.
 ///
-/// The preimage is deliberately untagged, as the ADR defines it (R3.3.2).
+/// The preimage is deliberately untagged.
 #[must_use]
 pub fn factual_step_content_digest(replay_identity: Hash, drafts: &[EventDraft]) -> Hash {
     let cleared: Vec<EventDraft> = drafts.iter().map(without_wall_time).collect();
@@ -551,7 +536,7 @@ pub fn factual_step_content_digest(replay_identity: Hash, drafts: &[EventDraft])
 
 /// Content digest of an ingress node: the payload hash and the Event's `seq`.
 ///
-/// The preimage is deliberately untagged, as the ADR defines it (R3.3.2).
+/// The preimage is deliberately untagged.
 #[must_use]
 pub fn factual_ingress_content_digest(payload_hash: Hash, seq: Seq) -> Hash {
     let mut hasher = blake3::Hasher::new();
@@ -605,7 +590,7 @@ pub fn factual_history_content_digest(
 ///
 /// `previous_artifact` is the artifact digest of the node it chains onto (the
 /// head or the previous fold checkpoint node of the Tick), or the zero digest
-/// when there is none. An empty chunk is allowed (ADR-064 R4.2).
+/// when there is none. An empty chunk is allowed.
 #[must_use]
 pub fn factual_fold_checkpoint_content_digest(
     previous_artifact: Hash,
@@ -631,7 +616,7 @@ pub fn factual_fold_history_content_digest(from_seq: Seq, through_seq: Seq) -> H
     finish(&hasher)
 }
 
-/// Whether a committed Event is a fold input (ADR-064 R4.1).
+/// Whether a committed Event is a fold input.
 ///
 /// Consent Events other than `consent.revoked.v1`, geographic Events, the host
 /// consent-closed marker, and Events bound to a presentation-only node are
@@ -669,10 +654,9 @@ pub struct EventNodeBindingV1 {
 
 /// Names the fold nodes of a factual Tick by their index in the record.
 ///
-/// Both are lists, not options, following the no-presence-tag rule of
-/// R3.7.1: `checkpoints` holds the fold checkpoint nodes in chain order (zero
-/// to five), and `history` the fold-history node (zero or one). A Tick with no
-/// fold node carries the empty binding.
+/// Both are lists: `checkpoints` holds the fold checkpoint nodes in chain
+/// order (zero to five), and `history` holds the fold-history node (zero or
+/// one). A Tick with no fold node carries the empty binding.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FactualFoldBindingV1 {
     /// The fold checkpoint nodes, in chain order.
@@ -869,7 +853,7 @@ pub struct FactualIngressEventV1 {
 }
 
 /// Where a Timeline's fold chain stands before a scheduled Tick: the latest
-/// fold-head row of its inherited prefix (ADR-064 R4.2).
+/// fold-head row of its inherited prefix.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FactualFoldCursorV1 {
     /// The `observed_through` of the Tick that wrote the row.
@@ -963,7 +947,7 @@ pub struct FactualScheduledTickV1 {
     pub drivers: Vec<FactualDriverStepV1>,
     /// The fold cursor and window, or `None` for no fold part: the record
     /// then holds no fold node and an empty fold binding, which the store
-    /// refuses while its own window holds fold inputs (ADR-064 R4.3, (ix)).
+    /// refuses while its own window holds fold inputs.
     /// Boxed, since a window is far larger than the rest of the shape.
     pub fold: Option<Box<FactualFoldSourceV1>>,
 }
@@ -1160,7 +1144,7 @@ struct FoldInput<'a> {
     needs_ingress: bool,
 }
 
-/// The fold inputs of a scheduled Tick's window, before the fit (R4.2).
+/// The fold inputs of a scheduled Tick's window, before fitting the record.
 struct FoldPlan<'a> {
     source: &'a FactualFoldSourceV1,
     /// The cursor `p`.
@@ -1233,8 +1217,8 @@ impl<'a> FoldPlan<'a> {
         (chunks + history + ingress, kept + head + history + chunks)
     }
 
-    /// The largest number of fold inputs the record keeps beside the rest of
-    /// the record, `nodes` and `edges` (R4.2, "Fit to the record").
+    /// The largest number of fold inputs that fit alongside the record's other
+    /// nodes and edges.
     ///
     /// # Errors
     /// Returns `Record(FieldOutOfBounds)` when the rest leaves no room for the
@@ -1334,8 +1318,8 @@ impl<'a> FoldPlan<'a> {
     }
 }
 
-/// One fold checkpoint node of a scheduled Tick (ADR-064 R4.2): its content
-/// digest and its chunk of fold inputs.
+/// One fold checkpoint node of a scheduled Tick: its content digest and its
+/// chunk of fold inputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FactualFoldChunkV1 {
     /// The node's content digest.
@@ -1344,8 +1328,8 @@ pub struct FactualFoldChunkV1 {
     pub events: Vec<usize>,
 }
 
-/// The fold part of a scheduled Tick (ADR-064 R4.2), after the fit to the
-/// record: the fold-history node, if any, and the fold checkpoint chain.
+/// The fold part of a scheduled Tick after fitting the record: the
+/// fold-history node, if any, and the fold checkpoint chain.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FactualFoldLayoutV1 {
     /// The content digest of the fold-history node, if the Tick records one.
@@ -1355,7 +1339,7 @@ pub struct FactualFoldLayoutV1 {
     pub checkpoints: Vec<FactualFoldChunkV1>,
 }
 
-/// The rest of a scheduled record beside its fold part (ADR-064 R4.2).
+/// The rest of a scheduled record beside its fold part.
 ///
 /// It counts every node and edge but the fold checkpoint and fold-history
 /// nodes, the ingress nodes only the fold part needs, and the edges into the
@@ -1372,12 +1356,12 @@ pub struct FactualFoldRestV1 {
 }
 
 /// Derive the fold part of a scheduled Tick at `node` (its Timeline and Tick)
-/// from its fold source and the rest of its record (ADR-064 R4.2).
+/// from its fold source and the rest of its record.
 ///
 /// This is the one derivation of the fold inputs, the fit, the collapse, the
 /// chunks, and the content digests: [`assemble_factual_tick`] records the
 /// fold part it returns, and the store recomputes it from the Events it holds
-/// to check a declared record (R4.3, checks (ix) and (x)).
+/// to check the declared record.
 ///
 /// # Errors
 /// Returns `Record(FieldOutOfBounds)` for a window out of order, outside the
@@ -1489,9 +1473,8 @@ impl<'a> FactualAssembly<'a> {
         Ok(())
     }
 
-    /// Give every verified-prefix and history node the one input the snapshot
-    /// node declares (ADR-064 R6, 4.1): the last fold checkpoint node, else the
-    /// head, else none.
+    /// Give every verified-prefix and history node the one input declared by
+    /// the snapshot node: the last fold checkpoint node, then the head, or none.
     fn feed_coarse_nodes(&mut self, host: &HostNodes) {
         let fold_input = self.specs[host.snapshot].sources.clone();
         for index in host.prefix.iter().chain(&host.history) {
@@ -1508,7 +1491,7 @@ impl<'a> FactualAssembly<'a> {
         }
     }
 
-    /// Add the fold part of a scheduled Tick (ADR-064 R4.2) once every other
+    /// Add the fold part of a scheduled Tick once every other
     /// node is in place, so the fit sees the rest of the record.
     fn fold(
         &mut self,
@@ -1914,8 +1897,8 @@ fn edge_bytes(parts: &EdgeParts<'_>) -> Vec<u8> {
 /// node and an output node its step node), classifies every node by its
 /// rule, and binds drafts and ingress Events to node indexes.
 ///
-/// A scheduled Tick with a fold source also records its fold part (ADR-064
-/// R4.2): the fold inputs of the window, shortened by the fit to the record,
+/// A scheduled Tick with a fold source also records its fold part: the fold
+/// inputs of the window, shortened by fitting the record,
 /// a fold-history node over the collapsed range, the fold checkpoint chain
 /// from the head, an ingress node for each kept fold input without one, and
 /// the snapshot node's input. Without a fold source the record has no fold
@@ -1930,10 +1913,9 @@ fn edge_bytes(parts: &EdgeParts<'_>) -> Vec<u8> {
 /// its scan cap, for a rest of the record beyond the fold reserve, and for
 /// any fault of the record contract.
 ///
-/// The derivation of the host edges (b) to (f) of R3.4.2 and the 255 and
-/// 4,095 caps on the declared input lists belong to the registry builder
-/// (R3.4), which resolves the inputs before this call. Host nodes that no
-/// node consumes are not flagged here.
+/// The registry builder resolves host-derived edges and enforces the caps on
+/// declared input lists before this call. Host nodes that no node consumes
+/// are not flagged here.
 pub fn assemble_factual_tick(
     context: &FactualTickContextV1,
     shape: &FactualTickShapeV1,
@@ -2046,7 +2028,7 @@ pub trait FactualPrefixReadPortV1 {
     /// Return the Timeline's fold cursor, or `None` before its first fold-head row.
     ///
     /// The cursor is the latest fold-head row visible in the inherited prefix,
-    /// at or below each ancestor's cut Tick (ADR-064 R4.2): its
+    /// at or below each ancestor's cut Tick. Its
     /// `scanned_through` is the `p` of the next scheduled Tick, and its `head`
     /// is the fold checkpoint node the row's head digest names, or `None` when
     /// that digest is 32 zero bytes.
@@ -2060,12 +2042,11 @@ pub trait FactualPrefixReadPortV1 {
     /// The read covers the Timeline's logical history through its ancestry and
     /// takes the last at most [`MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1`] Events of
     /// the range by descending `seq`; the window lists them in ascending `seq`
-    /// and sets `truncated` when older Events of the range were left out
-    /// (ADR-064 R4.3): a range of exactly
-    /// [`MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1`] Events is not truncated. Each
-    /// entry carries the Event's type, payload hash, and recorded node and
-    /// class, never its payload. A range with `through <= after` yields an
-    /// empty window.
+    /// and sets `truncated` when older Events of the range were left out. A
+    /// range of exactly [`MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1`] Events is not
+    /// truncated. Each entry carries the Event's type, payload hash, and
+    /// recorded node and class, never its payload. If `through <= after`, the
+    /// window is empty.
     ///
     /// # Errors
     /// Returns the store's error.

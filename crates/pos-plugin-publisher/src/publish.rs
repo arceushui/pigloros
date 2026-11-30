@@ -1,5 +1,3 @@
-//! The sign, assemble, self-check, publish sequence.
-
 use pos_core::{
     KeyIdentityV1, KeyRegistryErrorV1, KeyRegistrySigningPortV1, KeyRoleV1, PublicKey, Signature,
 };
@@ -84,7 +82,7 @@ impl PublishedPluginReleaseV1 {
 }
 
 /// A release signature: the signing epoch and the Ed25519 signature bytes
-/// over the ADR-065 message for the draft's release digest.
+/// over the draft's release digest.
 ///
 /// It carries no key and no authority. [`publish_signed_plugin_release_v1()`]
 /// verifies it under an explicit public key before anything is published.
@@ -125,7 +123,7 @@ impl PluginReleaseSignatureV1 {
 /// published is never signed. The signed payload is exactly the 32 raw bytes
 /// of the field 27 release digest, signed as `(draft owner,
 /// PluginReleaseSigning, epoch)` through the registry's atomic signing
-/// authorization with the ADR-065 role-bound preimage. Nothing is stored.
+/// authorization. Nothing is stored.
 ///
 /// This function does not verify its own output. Callers must publish through
 /// [`publish_plugin_release_v1()`] or [`publish_signed_plugin_release_v1()`],
@@ -143,24 +141,31 @@ pub fn sign_plugin_release_v1<R: KeyRegistrySigningPortV1>(
     draft: &PluginReleaseDraftV1<'_>,
 ) -> Result<PluginReleaseSignatureV1, PluginReleasePublishErrorV1> {
     let unsigned = draft.unsigned()?;
-    // This placeholder assembly copies every artifact once more; that cost is
-    // deliberate, because it is what guarantees an unpublishable draft is never
-    // signed. The composite path therefore assembles twice (pre-sign, final).
-    assemble(draft, &unsigned.with_signature(epoch, [0; 64])?)?;
+    validate_pre_sign_closure(draft, &unsigned, epoch)?;
     let identity = signing_identity(&unsigned, epoch);
     let payload = digest_payload(&unsigned.release_digest());
     let signature = sign_for_registered_role(registry, signing_key, identity, &payload)?;
     Ok(PluginReleaseSignatureV1 { epoch, signature })
 }
 
+fn validate_pre_sign_closure(
+    draft: &PluginReleaseDraftV1<'_>,
+    unsigned: &UnsignedPluginReleaseV1,
+    epoch: u64,
+) -> Result<(), PluginReleasePublishErrorV1> {
+    let placeholder_signature = unsigned.with_signature(epoch, [0; 64])?;
+    assemble(draft, &placeholder_signature).map(|_| ())
+}
+
 /// Publish one release whose signature was already made.
 ///
-/// The signature must verify under `public_key` over the ADR-065 message for
-/// the draft's owner, role 3, `signature.epoch()` and release digest. The
+/// The signature must verify under `public_key` over the role-bound signing
+/// preimage covering the draft's owner, role 3, `signature.epoch()` and
+/// release digest. The
 /// registry is not consulted: a valid signature made before the signing key
 /// was destroyed may be published afterwards, using the public key the
 /// registry retains after destruction. Trust policy, not publication, decides
-/// whether such a release is ever installed (ADR-061 revision 2).
+/// whether such a release is ever installed.
 ///
 /// The final PMF1 and OCI closure are assembled and decoded again with the
 /// strict decoder before the store sees them. A failure at any step publishes
@@ -215,13 +220,10 @@ pub fn publish_plugin_release_v1<R: KeyRegistrySigningPortV1>(
     publish_signed_plugin_release_v1(draft, &signature, &public_key, store)
 }
 
-/// `(draft owner, PluginReleaseSigning, epoch)`.
 const fn signing_identity(unsigned: &UnsignedPluginReleaseV1, epoch: u64) -> KeyIdentityV1 {
     KeyIdentityV1::from_parts(unsigned.owner(), KeyRoleV1::PluginReleaseSigning, epoch)
 }
 
-/// Build the closure of `pmf1` and the draft's artifacts, then decode it
-/// strictly so the draft, its descriptors and the closure agree.
 fn assemble(
     draft: &PluginReleaseDraftV1<'_>,
     pmf1: &[u8],
@@ -246,7 +248,6 @@ fn assemble(
         provenance: draft.provenance.bytes,
         sbom: draft.sbom.bytes,
         licences: draft.licences.iter().map(|item| item.bytes).collect(),
-        // PMF1 V1 field 16 must be empty, so a V1 release has no migration fixtures.
         migration_fixtures: Vec::new(),
     })?;
     ValidatedPluginManifestProjectionV1::from_verified_bundle(&bundle).map(drop)?;

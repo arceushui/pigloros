@@ -1,4 +1,4 @@
-//! ADR-064 counterfactual admission through the first atomic Tick Boundary.
+//! Counterfactual admission through the first atomic Tick boundary.
 //!
 //! [`CounterfactualCoordinatorV1`] is the core `CounterfactualCoordinator`
 //! admission slice. It exclusively owns the Event Store that holds the
@@ -10,10 +10,9 @@
 //! 1. the CFP1 [`CounterfactualPlanV1`] (bounds, Interventions, descriptors,
 //!    and plan digest);
 //! 2. the host-declared Fork append authority, which selects how the commit
-//!    below is made: a Generic Fork through the recording port, an ADR-099
-//!    FAR1-admitted Fork through the classified counterfactual commit under
-//!    an authority the host's [`CounterfactualClassifiedSourceResolverV1`]
-//!    lends (see **ADR-099 classified Forks** below);
+//!    below is made: a Generic Fork through the recording port, or a
+//!    classified Fork through the classified commit under authority lent by
+//!    the host's [`CounterfactualClassifiedSourceResolverV1`];
 //! 3. the authority and consent decision of every Intervention, in plan
 //!    order, through the host [`CounterfactualInterventionAuthorityV1`];
 //! 4. the EPF1 execution-profile and TPS1 trust-policy identities bound by
@@ -40,10 +39,9 @@
 //! 9. the frontier's dependency-graph digest against the persisted basis;
 //! 10. the `SIV1` invalidation built here, with its invalid-artifact index and
 //!     cache/checkpoint eviction set;
-//! 11. the first recomputation Tick and its declared dependencies, staged by
-//!     the [`CounterfactualDeclaringTickStagerV1`] from staged inputs only,
-//!     the declaration validated as the Tick's [`TickDependencyRecordV1`]
-//!     (see **Dependency records** below).
+//! 11. the first recomputation Tick and its dependencies, staged by the
+//!     [`CounterfactualDeclaringTickStagerV1`] from staged inputs only and
+//!     validated here as the Tick's [`TickDependencyRecordV1`].
 //!
 //! Only then does it make exactly one
 //! [`CounterfactualDependencyRecordingPortV1::commit_counterfactual_invalidation_with_dependencies`]
@@ -76,215 +74,6 @@
 //! [`CounterfactualCoordinatorV1::resolve_pending_commit`]; `admit` must not
 //! be retried blindly.
 //!
-//! # ADR gap decisions
-//!
-//! - **Preflight ownership.** ADR-064 admission step 1 lists room, profile
-//!   and trust, composition, artifacts, and `ReplayClaim` checks but not the
-//!   host state they compare with, so the host declares it in
-//!   [`CounterfactualHostPreflightV1`]: the expected Scenario Room identity
-//!   and digest, the expected Plugin composition digest, the frozen-artifact
-//!   availability port, and the host's evaluated `ReplayClaim`. Every check
-//!   runs before the first store call. ADR-064 has no closed error for a
-//!   room mismatch, so [`CounterfactualAdmissionErrorV1::RoomMismatch`] is
-//!   added; the other four names are the ADR-064 closed errors. The checks
-//!   run in the ADR's relative order, and the first error wins, with two
-//!   deliberate deviations from ADR-064.
-//!   First, ADR-064 lists room before profile and trust, but the room,
-//!   composition, artifact, and claim checks are cheap pure comparisons
-//!   against request-supplied host state, so they run after the existing
-//!   profile and trust check, which keeps its position.
-//!   Second, ADR-064 lists the parent head before room, but the parent-head
-//!   check is a store read, so it stays after the preflight and no store
-//!   call precedes a preflight rejection.
-//! - **Frozen artifacts.** The coordinator never reads artifact bytes: the
-//!   host port answers per descriptor, with the exact `artifact_digest`
-//!   the plan reuses, `Present`, `Missing`, or `DigestMismatch`.
-//! - **`ReplayClaim` sufficiency.** ADR-060 lists `Exact`,
-//!   `ExactAuthoritativeWithRedactedViews`, `StructuralOnly`,
-//!   `UnverifiableArtifactsMissing`, and `IncompatibleProfile`, states that a
-//!   weaker claim can never be presented as a stronger one, and calls
-//!   `IncompatibleProfile` orthogonal to erasure, without giving a total
-//!   order that includes it. The host evaluator in `pos-core`
-//!   (`ReplayClaimEvaluatorV1`) ranks the claims in that listed order, with
-//!   `IncompatibleProfile` weakest, and `ReplayClaimV1::is_no_stronger_than` is
-//!   the same order, so this slice follows it without inventing any other
-//!   rule: the plan's requested claim is sufficient when it is not stronger
-//!   than the host's evaluated claim (`ReplayClaimV1::after_artifact_evaluation`
-//!   applied to `Exact`), otherwise
-//!   `ReplayClaimInsufficient`. A host claim of `IncompatibleProfile`
-//!   therefore supports only a plan that requests `IncompatibleProfile`, and
-//!   a host claim of `Exact` supports every request. The evaluation's
-//!   redaction state is not compared: it is orthogonal to the claim.
-//! - **Dependency cycle.** The graph validation and frontier derivation of
-//!   ADR-064 live in `pos-time`, which depends on this crate. The coordinator
-//!   therefore receives them through [`CounterfactualFrontierSourceV1`]: a
-//!   host port that validates the closed dependency graph for the plan and
-//!   derives the sealed `RCF1` frontier, and that reports every provisional
-//!   output of the prior Fork generation. The coordinator never trusts the
-//!   derivation: it re-runs the standalone `RCF1` validation, binds the
-//!   frontier ID, plan, parent cut, classification bundle, provenance, and
-//!   horizon, and checks the global frontier range. The dependency-graph
-//!   digest is compared with the persisted graph digest before staging and
-//!   rechecked by the store at commit.
-//! - **Intervention seeds.** Following the dependency-graph convention, an
-//!   `InterventionAssigned` node's artifact digest is its INT1 record digest.
-//!   The `RCF1` seeds must therefore be exactly one node per plan
-//!   Intervention, with that Intervention's INT1 digest, its effective Tick,
-//!   and its target schema, and every seed must be an affected node;
-//!   otherwise the frontier is `FrontierBindingMismatch`.
-//! - **ADR-099 classified Forks.** Both store adapters reserve every generic
-//!   Event append to a FAR1-admitted Fork for the classifier append
-//!   authority. ADR-099 revision 12 adds a host-internal counterfactual path:
-//!   on a Fork the host declares
-//!   [`CounterfactualForkAppendAuthorityV1::ClassifiedAdmission`], every
-//!   commit goes through [`ClassifiedCounterfactualStorePortV1`], which
-//!   writes each Event as a host-internal `(0,0)` classified Event with its
-//!   `EOR1` and `FOP1` in the same transaction. Right before that one store
-//!   call, after every check and the staging, the coordinator asks the
-//!   host's [`CounterfactualClassifiedSourceResolverV1`] for the
-//!   transaction's [`ClassifiedTickAuthorityV1`], so a resolver failure
-//!   ([`CounterfactualAdmissionErrorV1::ClassifiedProvenance`]) never
-//!   precedes an earlier error, and derives the operation base
-//!   `BLAKE3("pigloros/counterfactual-tick-operation/v1" || fork_id ||
-//!   u64be(generation) || u64be(tick) || plan_digest)` of the committed
-//!   generation and the record Tick. A Generic Fork never calls the
-//!   resolver, so a Generic-only host passes [`GenericForksOnlyV1`]. A wrong
-//!   declaration fails closed in the store: Generic on a classified Fork is
-//!   `Store(StorageFailure)`, and classified on a Generic Fork is
-//!   `ClassifiedProvenance(InvalidRequest)`.
-//! - **Parent Logical Head.** A Fork's parent cut is immutable once the Fork
-//!   exists, so the coordinator validates the CFP1 parent Timeline and cut
-//!   `Seq` against the Fork's recorded parent cut and reads the Fork's moving
-//!   committed Logical Head, which the store rechecks atomically. A failed
-//!   Timeline read is `Store(StorageFailure)`; an absent Timeline, a
-//!   Timeline without a parent cut, or another parent cut is
-//!   `ParentCutNotFound`. The new generation is the prior generation plus
-//!   one; an exhausted generation wraps and is rejected by the `SIV1`
-//!   validation as `Invalidation(PriorGenerationMismatch)`.
-//! - **Recorded parent cut.** Admission (and the suffix slice's
-//!   `recompute_suffix`) also reads the parent's recorded factual prefix
-//!   right after the Fork check: the cut `Seq` must not fall inside a
-//!   recorded Tick, and the plan's `parent_cut_tick` must be the highest
-//!   recorded Tick that ends at or before it; otherwise the cut is
-//!   `ParentCutNotFound` before any frontier derivation or staging, and a
-//!   failed read is `Store(StorageFailure)`.
-//! - **Epochs.** The trust epoch is the TPS1 epoch of the plan, after the
-//!   host TPS1 snapshot is proven to be the plan's. The revocation and erasure
-//!   epochs are the host's current epochs. All three, with the plan digest,
-//!   are compared with the persisted basis before the frontier derivation
-//!   (`InvalidationConflict` on the first difference, in the port's
-//!   canonical order), the frontier's dependency-graph digest after it, and
-//!   all of them are rechecked by the store inside the transaction. Because
-//!   the graph digest is compared after the epochs here, but before them by
-//!   the store's recheck, an admission whose graph digest and an epoch both
-//!   differ reports the epoch conflict.
-//! - **First recomputation Tick.** It is the `RCF1` global frontier Tick:
-//!   Ticks between the parent cut and the frontier are unaffected and are not
-//!   invalidated. The frontier must lie in `first_tick..=` the earliest
-//!   Intervention effective Tick (`FrontierOutOfRange` otherwise). Under
-//!   `FullSuffixFromCut` the global frontier must be exactly
-//!   `(first_tick, 0)`, the first scheduler position of the first Tick after
-//!   the parent cut.
-//! - **Frontier range.** Every provisional output must lie at or before the
-//!   endogenous suffix end Tick, and every affected node at or after the
-//!   global frontier `(tick, scheduler_position)` and at or before the
-//!   endogenous suffix end Tick; otherwise the derivation is rejected as
-//!   `FrontierOutOfRange`.
-//! - **`SIV1` fields.** The invalid range is exact and made of real nodes:
-//!   the invalid start is the lowest and the inclusive invalid end the
-//!   highest node, in `DependencyNodeV1` order, of the union of the `RCF1`
-//!   affected nodes and the invalid-artifact producers. By the range rule
-//!   both lie between the global frontier and the endogenous suffix end
-//!   Tick, and the end is never below the start, as `SIV1` requires; when
-//!   the suffix end equals the frontier Tick, both lie on that Tick. The
-//!   invalid artifacts are, per the complete-suffix rule, every provisional
-//!   `EndogenousRecomputed` output of the prior generation at or after the
-//!   global frontier `(tick, scheduler_position)` through the endogenous
-//!   suffix end Tick, with artifact class `EndogenousRecomputed`, in
-//!   canonical producer order, duplicates merged.
-//!   `PresentationOnly` outputs are excluded from the suffix claim, so
-//!   `SIV1` field 10 never lists them. The
-//!   retained descriptors are the ascending unique artifact digests of every
-//!   `ExogenousFrozen` and `FixedPolicy` descriptor of the plan. The reason
-//!   is `UnknownEdgeFallback` under `FullSuffixFromCut`, otherwise
-//!   `ChangedIntervention` when the plan supersedes a previous plan, and
-//!   `NewIntervention` otherwise. The commit coordinate is the Fork, its
-//!   committed head before the first Tick, and the first recomputation Tick.
-//!   `RCF1` and `SIV1` share the request's provenance digest.
-//! - **Index and eviction set.** The eviction set is the ascending union of
-//!   the prior generation's checkpoint and Projection/snapshot digests of the
-//!   request. The index is the ascending unique digests of the `SIV1` invalid
-//!   artifacts and of every provisional `PresentationOnly` output of the
-//!   prior generation in the same suffix range (at or after the global
-//!   frontier through the endogenous suffix end Tick). Those presentation
-//!   outputs were rendered from state this generation invalidates, so ADR-064
-//!   forbids exposing them as Fork state, cache hits, or export members; they
-//!   are not part of the suffix claim, so they are quarantined through the
-//!   index rather than listed in `SIV1`. This range covers every output of
-//!   `pos-time`'s `affected_presentation_outputs_v1`: an IDP1 edge's source
-//!   coordinate is strictly below its consumer's, so a presentation output
-//!   that consumes an affected node lies after the global frontier and is a
-//!   provisional output, and the fallback set is every provisional
-//!   presentation output, all at or after `(first_tick, 0)`. The frontier
-//!   source must therefore report every provisional output. They are
-//!   artifacts, not caches or checkpoints, so they do not join the eviction
-//!   set, whose bound is the sum of the `SIV1` checkpoint and
-//!   Projection/snapshot limits.
-//! - **Staged inputs.** The stager receives only an immutable
-//!   [`CounterfactualTickInputsV1`]: the new generation coordinate, the Tick,
-//!   the Interventions effective at that Tick, and the plan's frozen
-//!   descriptors. It never receives the store, a prior-generation artifact,
-//!   or uncommitted state, and its drafts become visible only through the
-//!   atomic commit.
-//! - **Reserved Event type.** [`COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1`] is
-//!   reserved for the coordinator-owned checkpoint Event of every
-//!   recomputation Tick. The shared staging seam rejects a staged draft of
-//!   that type as [`CounterfactualAdmissionErrorV1::ReservedEventType`], for
-//!   the first Tick and every later one.
-//! - **Event type bound.** The shared staging seam rejects a staged draft
-//!   whose Event type exceeds [`pos_core::MAX_FORK_EVENT_TYPE_BYTES_V1`] as
-//!   [`CounterfactualAdmissionErrorV1::StagedTickRejected`] with
-//!   `FieldOutOfBounds`, so every committed Tick stays readable under the
-//!   bounded suffix recovery reads.
-//! - **Dependency records.** The dependency record contract
-//!   (`pos_core::counterfactual_dependency`) leaves three rules to this seam
-//!   because no adapter can check them. First, the record Tick is
-//!   stager-asserted: the seam builds every record at the Tick it stages
-//!   the drafts for, so the first Tick's record is at the `RCF1` global
-//!   frontier Tick, which the invalidation command commits, and every later
-//!   record is at the Tick the suffix appends. Second, provisional nodes lie
-//!   strictly after the parent cut and a root node (`InterventionAssigned`,
-//!   `ExogenousFrozen`, `FixedPolicy`) rides the FIRST record at or after its
-//!   effective Tick: the seam requires every declared node to lie strictly
-//!   after the previous recorded Tick, the parent cut for the first Tick
-//!   (CFP1 fixes `first_tick` as the cut plus one) and the last committed
-//!   Tick for every later one, while the record contract already bounds a
-//!   root at or before its record's Tick and every other node at exactly
-//!   that Tick. A root whose effective Tick falls between the cut and the
-//!   first Tick, or on an unrecorded Tick, therefore rides the next record,
-//!   and no later record may repeat it. Third, the last recorded Tick must
-//!   be at or after the plan's maximum root effective Tick: the suffix slice
-//!   records every Tick through the plan horizon, which CFP1 bounds every
-//!   Intervention by, so a completed suffix satisfies it; an incomplete one
-//!   is explicitly incomplete and `pos-time` reads it as
-//!   `InterventionNodeMissing`. Rejections are typed as
-//!   [`CounterfactualAdmissionErrorV1::DependencyDeclarationRejected`] with
-//!   the contract's error, `BindingMismatch` for a node at or before the
-//!   previous recorded Tick. The declaration is validated after the drafts
-//!   and before any store call, so a rejected declaration commits nothing.
-//!   Only the host-side declaration list is defined here: the
-//!   Driver/Plugin declaration API is a separate ticket. Every Tick is
-//!   recorded: there is no unrecorded path.
-//!
-//! # Deferred
-//!
-//! - Proving the committed coverage of the Ticks from `first_tick` up to the
-//!   global frontier.
-//! - The production [`CounterfactualFrontierSourceV1`] (Redmine #536, #553).
-//! - The Driver/Plugin dependency declaration API behind
-//!   [`CounterfactualDeclaringTickStagerV1`].
-//! - Classified Forks whose FAR1 was imported (Redmine #447).
-
 use std::collections::BTreeSet;
 
 use pos_conformance::counterfactual::frontier_artifacts::{
@@ -412,7 +201,7 @@ pub enum CounterfactualAdmissionErrorV1 {
     /// The counterfactual store rejected or failed the operation.
     #[error("counterfactual store operation failed")]
     Store(#[source] CounterfactualStoreErrorV1),
-    /// The host's resolver or the store rejected the ADR-099 provenance of a
+    /// The host's resolver or the store rejected the provenance of a
     /// classified commit; nothing was committed.
     #[error("counterfactual classified provenance was rejected")]
     ClassifiedProvenance(#[source] ClassifiedProvenanceErrorV1),
@@ -451,9 +240,8 @@ pub struct CounterfactualPendingCommitV1 {
 pub enum CounterfactualForkAppendAuthorityV1 {
     /// An ordinary Fork whose Events are appended through the generic path.
     Generic,
-    /// An ADR-099 FAR1-admitted Fork: appends go through the classified
-    /// counterfactual commit with a resolver-supplied authority (ADR-099
-    /// revision 12).
+    /// A host-classified Fork: appends go through the classified
+    /// counterfactual commit with resolver-supplied authority.
     ClassifiedAdmission,
 }
 
@@ -519,7 +307,7 @@ pub trait CounterfactualInterventionAuthorityV1 {
 pub struct CounterfactualProvisionalOutputV1 {
     /// Exact producer node coordinate of the output.
     pub node: DependencyNodeV1,
-    /// Closed ADR-064 class of the output.
+    /// Closed class assigned to the output.
     pub class: DependencyClassV1,
 }
 
@@ -596,9 +384,8 @@ impl<'a> CounterfactualTickInputsV1<'a> {
 
 /// One recomputation Tick's Event drafts with its declared dependencies.
 ///
-/// The declaration is host-supplied and unvalidated as a record: the shared
-/// staging seam validates it as the provisional [`TickDependencyRecordV1`] of
-/// the staged Tick (see the module's **Dependency records** decision). The
+/// The host supplies the declaration, and the shared staging seam validates
+/// it as the provisional [`TickDependencyRecordV1`] for the staged Tick. The
 /// nodes must be strictly ascending by position key and the edges in
 /// canonical `IDP1` order, as [`TickDependencyRecordV1::try_new`] requires.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -742,8 +529,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
     /// recomputation Tick, and that Tick's declared dependency record as one
     /// store transaction.
     ///
-    /// See the module documentation for the validation order and the
-    /// **Dependency records** rules.
+    /// See the module documentation for the validation order.
     ///
     /// # Errors
     /// Returns the first closed safe error, including
@@ -1392,7 +1178,7 @@ fn digest_set(digests: impl Iterator<Item = [u8; 32]>) -> Vec<Hash> {
 /// the staging, the parent cut check, and the two commit calls, so every
 /// check and the commit outcome mapping are shared. [`RecordingSeamV1`]
 /// commits a Generic Fork through the recording port and [`ClassifiedSeamV1`]
-/// an ADR-099 classified Fork through the classified port.
+/// a classified Fork through the classified port.
 pub(crate) trait TickSeamV1<S> {
     /// What a staged Tick carries besides its drafts.
     type Record;
@@ -1489,7 +1275,7 @@ where
     }
 }
 
-/// The seam of an ADR-099 classified Fork: the recording seam's staging and
+/// The seam of a classified Fork: the recording seam's staging and
 /// parent cut check, with every commit made through the classified port under
 /// the authority `resolver` lends for that one call.
 pub(crate) struct ClassifiedSeamV1<'a, T, R> {
@@ -1572,8 +1358,7 @@ where
     }
 }
 
-/// ADR-099 revision 12 domain of one classified counterfactual Tick's
-/// operation base.
+/// Domain tag for one classified counterfactual Tick's operation base.
 const OPERATION_BASE_DOMAIN: &[u8] = b"pigloros/counterfactual-tick-operation/v1";
 
 /// The operation base of the Tick `tick` committed in `generation` under the
@@ -1642,8 +1427,8 @@ fn stage_declared_tick(
 /// all lie strictly after `after_tick`.
 ///
 /// The record contract bounds a root node at or before `tick` and every
-/// other node at exactly `tick`; the window below is the seam's own rule
-/// (see the module's **Dependency records** decision).
+/// other node at exactly `tick`; the coordinator requires every node Tick to
+/// be strictly after `after_tick`.
 fn declared_record(
     tick: u64,
     after_tick: u64,
