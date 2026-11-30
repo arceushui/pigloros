@@ -429,8 +429,10 @@ impl World {
         Ok(())
     }
 
-    /// Release this test's own claim on the store file after a quarantine.
+    /// Close every connection a quarantined context retained and release this
+    /// test's own claim on the store file, as a process restart would.
     fn forget_claim(&self) {
+        crate::sqlite::owner_store_binding::retained::reclaim();
         if let SubjectStoreFileIdV1::Linux { device, inode } = self.key {
             release_identity([device, inode]);
         }

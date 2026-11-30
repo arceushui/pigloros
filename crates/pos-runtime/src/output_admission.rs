@@ -187,8 +187,7 @@ impl OutputPolicyArtifactInputV1 {
 /// than `TypeId`: the runtime cannot depend on the Plugin crates that own
 /// these types, so it cannot name them. `type_name` output is not guaranteed
 /// to be unique or stable across compiler versions, so this check is a
-/// same-build composition guard, not an authenticated identity; authenticated
-/// owner proof is deferred to Redmine #396 and #395.
+/// same-build composition guard, not an authenticated owner identity.
 struct InstalledPluginV1 {
     /// Name reported by the installed Plugin type.
     name: &'static str,
@@ -923,7 +922,7 @@ impl OutputPolicyBindingV1 {
         self.artifacts.retention_policy_artifact()
     }
 
-    /// ADR-088 OPC1 identity of this exact installed source binding.
+    /// OPC1 identity of this exact installed source binding.
     ///
     /// This is a structural hash, not owner authentication or permission to
     /// release retained bytes.
@@ -1149,7 +1148,7 @@ impl OutputPolicyClosureV1 {
         Hash::from_bytes(*hasher.finalize().as_bytes())
     }
 
-    /// ADR-088's exact OPC1 identity for the later scoped native closure leaf.
+    /// Exact OPC1 identity for the later scoped native closure leaf.
     ///
     /// This hash identifies retained bytes; it does not prove owner admission,
     /// native retention, or permission to release protected material.

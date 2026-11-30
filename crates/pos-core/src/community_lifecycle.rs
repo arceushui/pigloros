@@ -27,6 +27,7 @@ mod host_error;
 mod initialization;
 mod input_group;
 mod input_reference;
+mod inventory_commit;
 mod invocation;
 mod key_intent;
 mod materialization;
@@ -71,8 +72,9 @@ pub use annotation_records::{
 };
 pub use authority_catalogue::{
     community_authentication_nonce_v1, community_capability_attestation_digest_v1,
-    CommunityActorRowV1, CommunityAuthorityCatalogueInputV1, CommunityAuthorityCatalogueV1,
-    COMMUNITY_AUD_SCHEMA_V1, COMMUNITY_PRINCIPAL_SCHEMA_V1, MAX_COMMUNITY_ACTOR_ROWS_V1,
+    community_execution_authority_digest_v1, community_execution_nonce_v1, CommunityActorRowV1,
+    CommunityAuthorityCatalogueInputV1, CommunityAuthorityCatalogueV1, COMMUNITY_AUD_SCHEMA_V1,
+    COMMUNITY_PRINCIPAL_SCHEMA_V1, MAX_COMMUNITY_ACTOR_ROWS_V1,
     MAX_COMMUNITY_AUTHORITY_CATALOGUE_BYTES_V1,
 };
 pub use authority_evidence::{
@@ -160,6 +162,7 @@ pub use input_reference::{
     CommunityLocatorProducerV1, CommunityMetadataLocatorV1, CommunityNativeNodeReferenceV1,
     CommunityNativeNodeReferencesV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
 };
+pub use inventory_commit::{community_inventory_commit_digest_v1, CommunityInventoryRefV1};
 pub use invocation::{
     CommunityInvocationEvidenceInputV1, CommunityInvocationEvidenceV1, CommunityOutputUsageV1,
     MeteringV1,

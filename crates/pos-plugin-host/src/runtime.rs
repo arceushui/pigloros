@@ -22,10 +22,10 @@ use wasmtime::Trap;
 
 use crate::lift::widen;
 
-/// Exact Wasmtime release of the host (ADR-061 revision 4, decision 2).
+/// Exact Wasmtime release proposed by ADR-061 revision 15, amending decision 2.
 ///
 /// A new pin is a new execution-profile version.
-pub const WASMTIME_VERSION: &str = "50.0.3";
+pub const WASMTIME_VERSION: &str = "51.0.0";
 
 /// Pinned Wasm stack ceiling, in bytes, for every invocation.
 ///
@@ -56,7 +56,7 @@ pub const PINNED_ENGINE_CONFIG: PinnedEngineConfigV1 = PinnedEngineConfigV1 {
 ///
 /// The trap table has one row for every `wasmtime::Trap` code of the pinned
 /// version, in code order, so it names `OutOfFuel`, `Interrupt` and every
-/// code the revision 4 table does not list.
+/// code the ADR-061 decision 6 table does not list.
 ///
 /// # Errors
 ///
@@ -103,7 +103,7 @@ fn trap_table() -> Vec<TrapTableEntryV1> {
 
 /// The ADR-061 revision 4 decision 6 outcome of one pinned trap code.
 ///
-/// Revision 5 decision 3 applies the table to the codes Wasmtime 50.0.3
+/// Revision 5 decision 3 applies the table to the codes Wasmtime 51.0.0
 /// defines, so `AlwaysTrapAdapter` is absent and every unlisted code is
 /// `other`. A canonical-ABI lift failure of a guest return is not a trap at
 /// all: the host's lift reports it without a trap code, and the engine maps
@@ -137,8 +137,8 @@ mod tests {
 
     use ComponentTrapClassV1 as Class;
 
-    /// Every Wasmtime 50.0.3 trap code, in code order.
-    const PINNED_TRAP_CODES: [&str; 54] = [
+    /// Every Wasmtime 51.0.0 trap code, in code order.
+    const PINNED_TRAP_CODES: [&str; 56] = [
         "StackOverflow",
         "MemoryOutOfBounds",
         "HeapMisaligned",
@@ -193,6 +193,8 @@ mod tests {
         "WriteToDroppedStream",
         "WriteToDroppedFuture",
         "LiftDroppedStream",
+        "TaskReturnOrCancelSyncLifted",
+        "HostcallFuelExhausted",
     ];
 
     /// Every row whose outcome is not the `other` class.
@@ -286,7 +288,7 @@ mod tests {
     #[test]
     fn the_runtime_records_the_pin_features_and_engine_config() {
         let runtime = ok(derived_runtime());
-        assert_eq!(runtime.wasmtime_version(), "50.0.3");
+        assert_eq!(runtime.wasmtime_version(), "51.0.0");
         assert_eq!(runtime.resolved_features(), RESOLVED_WASMTIME_FEATURES);
         assert_eq!(
             runtime.engine(),
