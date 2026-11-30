@@ -3575,9 +3575,9 @@ impl Gateway {
         entity_id: &str,
         signal: &SocietySignal,
     ) -> Result<Event, GatewayError> {
-        let timeline =
-            parse_timeline_id(timeline_id).and_then(|timeline| self.client_timeline(timeline))?;
-        let entity = parse_entity_id(entity_id)?;
+        let (timeline, entity) = parse_timeline_id(timeline_id)
+            .and_then(|timeline| self.client_timeline(timeline))
+            .and_then(|timeline| parse_entity_id(entity_id).map(|entity| (timeline, entity)))?;
         let draft = draft_signal(entity, signal);
         debug_assert_eq!(draft.event_type.as_str(), EVENT_TYPE_SIGNAL);
         self.append_draft(timeline, draft).await
