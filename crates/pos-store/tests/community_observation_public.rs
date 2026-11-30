@@ -1426,7 +1426,6 @@ const fn authority_input<'a>(
     (source_registrations, authority_rows): Cut<'a>,
 ) -> CommunityObservationAuthorityInputV1<'a> {
     CommunityObservationAuthorityInputV1 {
-        store_incarnation: INCARNATION,
         objects,
         inventory_generation: 4,
         current_premise_digest: hash(0x44),
@@ -1454,7 +1453,11 @@ fn the_materialization_cau1_is_a_control_record_over_its_cpe1() -> TestResult {
     let authority = [(history.root, hash(0x90))];
     let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
     let objects = [object(3), object(1), object(2)];
-    let rows = [decision_row(2, history.root), decision_row(1, history.root)];
+    let rows = [
+        decision_row(2, history.root),
+        decision_row(0x80, history.root),
+        decision_row(1, history.root),
+    ];
     let minted = sources.authority(
         &evidence,
         authority_input(&objects, &rows, (&registrations, &authority)),
@@ -1470,7 +1473,11 @@ fn the_materialization_cau1_is_a_control_record_over_its_cpe1() -> TestResult {
     assert_eq!(fields.input_identity, evidence.source_proof_digest);
     let sorted_objects: Vec<_> = [object(1), object(2), object(3)].to_vec();
     assert!(fields.object_bindings == sorted_objects);
-    let sorted_rows = [decision_row(1, history.root), decision_row(2, history.root)];
+    let sorted_rows = [
+        decision_row(1, history.root),
+        decision_row(2, history.root),
+        decision_row(0x80, history.root),
+    ];
     assert!(fields.decision_rows == sorted_rows);
     assert_eq!(fields.inventory_generation, 4);
     assert_eq!(fields.current_premise_digest, hash(0x44));
@@ -1526,7 +1533,8 @@ fn authority_error(
 #[test]
 fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> TestResult {
     let case = authority_case()?;
-    let row = decision_row(1, case.root);
+    // The row whose request digest is the authority row's `read` request.
+    let row = decision_row(0x80, case.root);
     let objects = [object(1)];
     let address = |index: u16| {
         let mut bytes = [1_u8; 32];
@@ -1580,6 +1588,24 @@ fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> Tes
     ] {
         assert_eq!(authority_error(&case, objects, &decisions), Some(expected));
     }
+    Ok(())
+}
+
+/// The CAU1's decision rows hold the R9.5 `read` request digest its CPE1
+/// commits to (the authority row's), each alone: rows of other requests, or no
+/// read row among the execute rows, refuse; the read row is admitted.
+#[test]
+fn the_materialization_cau1_needs_the_read_row_its_cpe1_commits_to() -> TestResult {
+    let case = authority_case()?;
+    let objects = [object(1)];
+    let read = decision_row(0x80, case.root);
+    let other = decision_row(1, case.root);
+    assert_eq!(authority_error(&case, &objects, &[read]), None);
+    assert_eq!(authority_error(&case, &objects, &[read, other]), None);
+    assert_eq!(
+        authority_error(&case, &objects, &[other]),
+        Some(Error::InvalidBinding)
+    );
     Ok(())
 }
 
