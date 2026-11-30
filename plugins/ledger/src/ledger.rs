@@ -171,9 +171,6 @@ impl Ledger {
     }
 }
 
-/// Ordering: unresolved (pending, then overdue interleaved by urgency)
-/// first by `resolve_by` ascending, then resolved by `resolved_at`
-/// descending. Ties break on prediction id for determinism.
 fn compare_entries(a: &LedgerEntry, b: &LedgerEntry) -> Ordering {
     match (a.status, b.status) {
         (Status::Resolved, Status::Resolved) => {
@@ -311,7 +308,6 @@ mod tests {
         assert_eq!(ledger.n_pending(), 1);
         assert_eq!(ledger.n_overdue(), 1);
         assert_eq!(ledger.n_resolved(), 1);
-        // resolve_by equal to today is NOT yet overdue.
         let mut due_today = sample_prediction(ID1);
         due_today.resolve_by = "2026-07-25".to_owned();
         let ledger = Ledger::from_pairs(vec![(due_today, None)], "2026-07-25")?;
@@ -373,13 +369,13 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn mean_brier_over_resolved_only() -> Result<(), Box<dyn std::error::Error>> {
-        let p1 = sample_prediction(ID1); // confidence 0.8
+        let p1 = sample_prediction(ID1);
         let p2 = sample_prediction(ID2);
         let ledger = Ledger::from_pairs(
             vec![
-                (p1, Some(outcome(ID1, "2026-07-24T10:00:00Z", true))), // 0.04
-                (p2, Some(outcome(ID2, "2026-07-24T10:00:00Z", false))), // 0.64
-                (sample_prediction(ID3), None),                         // unscored
+                (p1, Some(outcome(ID1, "2026-07-24T10:00:00Z", true))),
+                (p2, Some(outcome(ID2, "2026-07-24T10:00:00Z", false))),
+                (sample_prediction(ID3), None),
             ],
             "2026-07-25",
         )?;

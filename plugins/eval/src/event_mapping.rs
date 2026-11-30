@@ -78,7 +78,6 @@ impl CalibrationReport {
     }
 }
 
-/// One decoded outcome awaiting its prediction.
 #[derive(Clone, Copy)]
 struct ResolvedOutcome {
     outcome: bool,
@@ -121,7 +120,6 @@ pub fn map_events_to_metric_input(
             _ => {}
         }
     }
-    // The map is keyed by `prediction_id`, so the records are in canonical order.
     let records: Vec<MetricRecordV1> = predictions
         .into_values()
         .map(|(mut record, withheld)| {
@@ -167,8 +165,6 @@ fn add_prediction(
     evidence: EvalEvidenceV1,
 ) -> Result<(), EvalError> {
     let payload: PredictionPayload = decode(event)?;
-    // MTI1 record field-index order: prediction_id and its uniqueness, entity_id, then the
-    // probability, which is read only for an available prediction.
     let probability = check(
         valid_identifier(&payload.prediction_id),
         MetricErrorV1::InvalidIdentifier,
@@ -229,7 +225,6 @@ fn add_outcome(
     }
 }
 
-/// The record state of a prediction withheld as `prediction` and its outcome, if any.
 fn state(prediction: EvalEvidenceV1, outcome: Option<ResolvedOutcome>) -> MetricRecordStateV1 {
     let withheld = outcome.map_or(prediction, |outcome| prediction.max(outcome.evidence));
     match (withheld, outcome) {
