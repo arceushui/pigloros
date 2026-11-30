@@ -32,9 +32,12 @@
 //! A CIB1 records its group (ADR-129 §3): its leaves are the typed inputs of
 //! the `InputIndex` CPN1 whose content it is, and its `consumer_content` is
 //! the Observation CPN1's content, the COV1. The Observation CPN1's
-//! `total_leaf_count` is the number of leaves its groups hold. An
-//! `InputIndex` CPN1 with grouped inputs cannot be built (the CPN1 codec
-//! refuses it), so the extractor never sees one.
+//! groups are consecutive 256-leaf chunks of one strictly ascending list of
+//! `total_leaf_count` leaves, in the order it lists them, and only the last
+//! chunk may be shorter (the CPN1 codec holds the group count to
+//! `ceil(total / 256)`, so 2 to 16). An `InputIndex` CPN1 with grouped inputs
+//! cannot be built (the CPN1 codec refuses it), so the extractor never sees
+//! one.
 //!
 //! The CAR1 host provenance of every record but a CES1 is the Observation
 //! CPN1's `provenance_digest`, the materialization's CPV1 digest; a CES1's is
@@ -57,7 +60,7 @@ use pos_core::community_lifecycle::{
     CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeInputV1,
     CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1, CommunityNativeNodeV1,
     CommunityObservationSourceV1, CommunityObservationValueV1, CommunityTypedInputRefV1,
-    MAX_COMMUNITY_OBJECT_BINDINGS_V1,
+    MAX_COMMUNITY_DIRECT_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
 use pos_core::{ArtifactChildEdgeV1, ErasureArtifactClassV1, Hash, TimelineId};
 
@@ -112,7 +115,7 @@ pub struct CommunityObservationBatchInputV1<'a> {
 }
 
 /// The CES1 a child names: the fields of a mode-2 typed input ref.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SourceRef {
     owner: Hash,
     class: ErasureArtifactClassV1,
@@ -122,7 +125,7 @@ struct SourceRef {
 }
 
 /// A logical child of a record.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Child {
     /// A record named by its family and logical digest.
     Plain([u8; 4], Hash),
@@ -599,10 +602,10 @@ fn check_facts(read: &[Read]) -> Result<(), Error> {
     check_bundles(read)
 }
 
-/// What the resolved children must agree on: the leaf total of a grouped
+/// What the resolved children must agree on: the partition of a grouped
 /// Observation CPN1 and the closure.
 fn check_links(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
-    check_totals(read, edges)?;
+    check_partition(read, edges)?;
     check_closure(read, edges)
 }
 
@@ -655,17 +658,17 @@ fn check_bundles(read: &[Read]) -> Result<(), Error> {
     }
 }
 
-/// A grouped Observation CPN1's `total_leaf_count` is the number of direct
-/// inputs its groups' `InputIndex` CPN1s hold.
-fn check_totals(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
+/// A grouped Observation CPN1's groups partition its leaves (ADR-129 section
+/// 3): see [`partitions`].
+fn check_partition(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
     let holds = read.iter().zip(edges).all(|(node, children)| {
         node.facts.total.is_none_or(|total| {
-            let leaves: usize = children
+            let groups: Vec<&[Child]> = children
                 .iter()
                 .filter_map(|child| read[*child].facts.indexed.as_ref())
-                .map(|indexed| indexed.leaves.len())
-                .sum();
-            leaves as u64 == total
+                .map(|indexed| indexed.leaves.as_slice())
+                .collect();
+            partitions(&groups, total)
         })
     });
     if holds {
@@ -673,6 +676,19 @@ fn check_totals(read: &[Read], edges: &[Vec<usize>]) -> Result<(), Error> {
     } else {
         Err(Error::InvalidBinding)
     }
+}
+
+/// Whether `groups`, in the order the Observation CPN1 lists them, are the
+/// consecutive 256-leaf chunks of one strictly ascending list of `total`
+/// leaves, the last chunk the only one that may be shorter.
+fn partitions(groups: &[&[Child]], total: u64) -> bool {
+    let leaves: Vec<&Child> = groups.iter().flat_map(|group| group.iter()).collect();
+    let full = groups
+        .iter()
+        .rev()
+        .skip(1)
+        .all(|group| group.len() == MAX_COMMUNITY_DIRECT_INPUTS_V1);
+    full && leaves.len() as u64 == total && leaves.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 /// Exactly one COV1, one CPE1 and one Observation CPN1: a second Observation
