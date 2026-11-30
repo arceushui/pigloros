@@ -213,6 +213,12 @@ impl OwnerStoreWitnessesV1 {
             .map(|canonical| canonical.join(main_basename))
     }
 
+    /// Whether `directory` is the very directory object the retained
+    /// descriptor holds.
+    pub(crate) fn is_directory(&self, directory: &OwnedFd) -> bool {
+        same_object(&self.namespace.directory, directory) == Some(true)
+    }
+
     /// Whether `directory` currently names the retained directory object.
     pub(crate) fn names_directory(&self, directory: &Path) -> bool {
         fs::openat(

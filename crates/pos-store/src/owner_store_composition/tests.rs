@@ -13,14 +13,21 @@ use pos_core::{
     GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
     GatewayModeProfileRefV1,
 };
+use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
 
-use super::{OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1};
+use super::{
+    dispose, DispositionV1, OwnerStoreCompositionErrorV1, OwnerStoreOpenRefusalV1,
+    OwnerStoreRootGuardV1, OwnerStoreUnstartedV1, RetirementSlotV1, RETIREMENT_SLOT,
+};
+use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{
     is_claimed, release_identity, OwnerStoreBindingErrorV1, OwnerStoreContextV1,
+    QualifiedSqliteStoreV1,
 };
 use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1::{Exclusive, Shared};
 use crate::sqlite::gateway_consent_lease::{ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1};
 use crate::sqlite::owner_store_binding::{FAIL_MANAGED_CLOSE, PANIC_DISPOSE, PANIC_SETUP};
@@ -86,6 +93,11 @@ fn fixture(bind: bool, setup: &str) -> TestResult<Fixture> {
 
 fn installed() -> TestResult<Fixture> {
     fixture(true, NO_SETUP)
+}
+
+/// The closed refusal of a failed open.
+fn refusal<T>(result: Result<T, OwnerStoreOpenRefusalV1>) -> Option<Refusal> {
+    result.err().map(|refused| refused.error)
 }
 
 fn with_failed_close<T>(action: impl FnOnce() -> T) -> T {
@@ -309,7 +321,7 @@ fn a_leased_mismatch_releases_the_lease_then_the_mode_lock() -> TestResult {
     let guard = fixture.leased()?;
     let replaced = fixture.replace_main()?;
     assert_eq!(
-        guard.open(fixture.context()).err(),
+        refusal(guard.open(fixture.context())),
         Some(Refusal::Lease(
             GatewayConsentLeaseErrorV1::LeaseIdentityMismatch
         ))
@@ -332,7 +344,7 @@ fn a_lease_free_mismatch_is_the_fixed_unavailable_result() -> TestResult {
     let fixture = installed()?;
     let guard = fixture.lease_free()?;
     fixture.replace_main()?;
-    assert_eq!(guard.open(fixture.context()).err(), Some(UNAVAILABLE));
+    assert_eq!(refusal(guard.open(fixture.context())), Some(UNAVAILABLE));
     assert_eq!(fixture.exclusive(KEPT), Ok(()));
     Ok(())
 }
@@ -343,7 +355,7 @@ fn a_mismatch_with_an_unproven_disposal_retains_both_locks() -> TestResult {
     let guard = fixture.leased()?;
     let replaced = fixture.replace_main()?;
     let opened = with_failed_close(|| guard.open(fixture.context()));
-    assert_eq!(opened.err(), Some(QUARANTINED));
+    assert_eq!(refusal(opened), Some(QUARANTINED));
     assert_eq!(fixture.exclusive(KEPT), Err(Refusal::StoreLockUnavailable));
     assert_eq!(fixture.lease_again(KEPT), Err(LEASE_HELD));
     assert!(is_claimed(replaced));
@@ -358,7 +370,7 @@ fn a_lease_free_mismatch_with_an_unproven_disposal_keeps_the_mode_lock() -> Test
     let guard = fixture.lease_free()?;
     let replaced = fixture.replace_main()?;
     let opened = with_failed_close(|| guard.open(fixture.context()));
-    assert_eq!(opened.err(), Some(QUARANTINED));
+    assert_eq!(refusal(opened), Some(QUARANTINED));
     assert_eq!(fixture.exclusive(KEPT), Err(Refusal::StoreLockUnavailable));
     assert_eq!(fixture.lease_again(KEPT), Ok(()));
     release_identity(replaced);
@@ -369,7 +381,7 @@ fn a_lease_free_mismatch_with_an_unproven_disposal_keeps_the_mode_lock() -> Test
 fn another_constructor_refusal_releases_both_locks() -> TestResult {
     let fixture = fixture(false, NO_SETUP)?;
     assert_eq!(
-        fixture.leased()?.open(fixture.context()).err(),
+        refusal(fixture.leased()?.open(fixture.context())),
         Some(Refusal::Store(OwnerStoreBindingErrorV1::ModeBinding(
             GatewayModeBindingErrorV1::Unbound
         )))
@@ -385,7 +397,7 @@ const EXHAUSTED: &str = "INSERT INTO gateway_consent_lease VALUES (1, 1, 9223372
 fn a_refused_l5_closes_the_store_and_releases_both_locks() -> TestResult {
     let fixture = fixture(true, EXHAUSTED)?;
     assert_eq!(
-        fixture.leased()?.open(fixture.context()).err(),
+        refusal(fixture.leased()?.open(fixture.context())),
         Some(Refusal::Lease(
             GatewayConsentLeaseErrorV1::GenerationExhausted
         ))
@@ -405,7 +417,7 @@ fn a_refused_l5_with_an_unproven_close_retains_both_locks() -> TestResult {
     let key = fixture.key(MAIN)?;
     let guard = fixture.leased()?;
     let opened = with_failed_close(|| guard.open(fixture.context()));
-    assert_eq!(opened.err(), Some(QUARANTINED));
+    assert_eq!(refusal(opened), Some(QUARANTINED));
     assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
     assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
     assert!(is_claimed(key));
@@ -455,4 +467,175 @@ fn every_refusal_has_a_fixed_text() {
     ] {
         assert_eq!(refusal.to_string(), text);
     }
+}
+
+const BUSY: Refusal = Refusal::Store(OwnerStoreBindingErrorV1::Admission(
+    SubjectFieldOwnerReadErrorV1::OperationActive,
+));
+
+/// Conclude L5 of `store` as the module does and return the refusal.
+fn conclude_refused(
+    guard: OwnerStoreRootGuardV1,
+    store: QualifiedSqliteStoreV1,
+) -> TestResult<OwnerStoreOpenRefusalV1> {
+    let concluded = guard.commit(store);
+    Ok(guard
+        .finish(Ok(concluded))
+        .err()
+        .ok_or("the open succeeded")?)
+}
+
+/// A leased store whose L5 met a busy admission, so it never started.
+fn busy_unstarted(fixture: &Fixture) -> TestResult<Box<OwnerStoreUnstartedV1>> {
+    let guard = fixture.leased()?;
+    let context = fixture.context();
+    let store = QualifiedSqliteStoreV1::open(Arc::clone(&context), &guard)?;
+    let operation = context
+        .admission()
+        .try_enter()
+        .map_err(|error| format!("{error:?}"))?;
+    let refused = conclude_refused(guard, store);
+    operation.complete_cleanly();
+    let refused = refused?;
+    assert_eq!(refused.error, BUSY);
+    Ok(refused.unstarted.ok_or("the store was not kept")?)
+}
+
+#[test]
+fn an_l5_blocked_by_the_interlock_keeps_the_store_and_the_locks_and_retries() -> TestResult {
+    let fixture = installed()?;
+    let key = fixture.key(MAIN)?;
+    let guard = fixture.leased()?;
+    let store = QualifiedSqliteStoreV1::open(fixture.context(), &guard)?;
+    let other = OwnerStoreAdmissionV1::new();
+    let operation = other.try_enter().map_err(|error| format!("{error:?}"))?;
+    let interlock = OwnerStoreFileInterlockV1::try_acquire(&operation, fixture.path(), MAIN)?;
+    let refused = conclude_refused(guard, store)?;
+    assert_eq!(refused.error, UNAVAILABLE);
+    assert_eq!(refused.to_string(), "protected owner store unavailable");
+    let unstarted = refused.unstarted.ok_or("the store was not kept")?;
+    assert_eq!(format!("{unstarted:?}"), "OwnerStoreUnstartedV1 { .. }");
+    // A retry under the same busy interlock keeps the store again.
+    let again = unstarted.retry().err().ok_or("the retry succeeded")?;
+    assert_eq!(again.error, UNAVAILABLE);
+    let unstarted = again.unstarted.ok_or("the store was not kept")?;
+    drop(interlock);
+    operation.complete_cleanly();
+    // Nothing was quarantined or released: the claim and both locks remain.
+    assert!(is_claimed(key));
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    let composed = unstarted.retry()?;
+    assert_eq!(
+        composed.generation.map(ConsentLeaseGenerationV1::get),
+        Some(1)
+    );
+    composed.store.close()?;
+    assert_eq!(fixture.stored_generations()?, "1");
+    Ok(())
+}
+
+#[test]
+fn an_l5_refused_by_admission_keeps_the_store_and_retries() -> TestResult {
+    let fixture = installed()?;
+    let unstarted = busy_unstarted(&fixture)?;
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    let composed = unstarted.retry()?;
+    assert_eq!(
+        composed.generation.map(ConsentLeaseGenerationV1::get),
+        Some(1)
+    );
+    composed.store.close()?;
+    Ok(())
+}
+
+#[test]
+fn dropping_an_unstarted_store_retires_the_locks() -> TestResult {
+    let fixture = installed()?;
+    let key = fixture.key(MAIN)?;
+    drop(busy_unstarted(&fixture)?);
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert!(is_claimed(key));
+    release_identity(key);
+    Ok(())
+}
+
+#[test]
+fn a_close_refused_by_admission_keeps_the_store_and_retries_the_refusal() -> TestResult {
+    let fixture = fixture(true, EXHAUSTED)?;
+    let guard = fixture.leased()?;
+    let context = fixture.context();
+    let store = QualifiedSqliteStoreV1::open(Arc::clone(&context), &guard)?;
+    let operation = context
+        .admission()
+        .try_enter()
+        .map_err(|error| format!("{error:?}"))?;
+    let exhausted = Refusal::Lease(GatewayConsentLeaseErrorV1::GenerationExhausted);
+    let concluded = dispose(store, exhausted);
+    assert!(matches!(concluded.0, DispositionV1::Resume(_)));
+    operation.complete_cleanly();
+    let refused = guard
+        .finish(Ok(concluded))
+        .err()
+        .ok_or("the open succeeded")?;
+    assert_eq!(refused.error, exhausted);
+    let unstarted = refused.unstarted.ok_or("the store was not kept")?;
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    // The retry meets the same definite L5 refusal and now closes the store.
+    let closed = unstarted.retry().err().ok_or("the retry succeeded")?;
+    assert_eq!(closed.error, exhausted);
+    assert!(closed.unstarted.is_none());
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    assert_eq!(fixture.lease_again(MAIN), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_directory_repointed_after_the_pre_screen_is_refused_and_opens_nothing() -> TestResult {
+    let fixture = installed()?;
+    let other = installed()?;
+    let other_key = other.key(MAIN)?;
+    let holder = private_directory()?;
+    let link = holder.path().join("link");
+    std::os::unix::fs::symlink(fixture.path(), &link)?;
+    let guard = OwnerStoreRootGuardV1::lock_leased(&link, MAIN)?;
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(other.path(), &link)?;
+    assert_eq!(refusal(guard.open(fixture.context())), Some(UNAVAILABLE));
+    assert!(!is_claimed(other_key));
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    assert_eq!(fixture.lease_again(MAIN), Ok(()));
+    assert_eq!(other.exclusive(MAIN), Ok(()));
+    // Admission and the native slot are idle again.
+    let composed = fixture.leased()?.open(fixture.context())?;
+    composed.store.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_retirement_slot_is_bounded_and_returns_a_dropped_guards_place() -> TestResult {
+    static SLOT: RetirementSlotV1 = RetirementSlotV1::new(2);
+    let fixture = installed()?;
+    let lock = || OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false);
+    let first = lock()?;
+    let second = lock()?;
+    assert_eq!(lock().err(), Some(UNAVAILABLE));
+    drop(first);
+    let third = lock()?;
+    assert_eq!(lock().err(), Some(UNAVAILABLE));
+    drop((second, third));
+    assert_eq!(RETIREMENT_SLOT.capacity, 128);
+    Ok(())
+}
+
+#[test]
+fn a_retired_guard_keeps_its_place_in_the_slot() -> TestResult {
+    static SLOT: RetirementSlotV1 = RetirementSlotV1::new(1);
+    let fixture = installed()?;
+    let lock = || OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false);
+    let composed = lock()?.open(fixture.context())?;
+    composed.store.close()?;
+    assert_eq!(lock().err(), Some(UNAVAILABLE));
+    Ok(())
 }

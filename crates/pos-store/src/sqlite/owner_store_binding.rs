@@ -265,6 +265,7 @@ impl QualifiedSqliteStoreV1 {
                 witnesses.directory(),
                 main_basename,
                 witnesses.pre_screen_key(),
+                witnesses.pre_screen_directory(),
             )
             .inspect_err(|step| step.release_refused_slot(&context))
         } else {
@@ -415,7 +416,9 @@ fn conclude<T>(
 
 /// Take one interlock on the caller's path, screen and provision under it,
 /// then prove the interlock's directory object and main file are the screened
-/// ones: a path swapped between the two lookups would otherwise provision
+/// ones and that the directory is the very object the root guard's pre-screen
+/// holds, whose coordination child carries the mode lock and the lease: a path
+/// swapped between the two lookups would otherwise provision
 /// companions in another directory, or bind a file other than the one the
 /// lock is keyed on, under this lock. Both proofs refuse before any claim or
 /// native open. The same interlock stays held through
@@ -425,6 +428,7 @@ fn bind(
     directory: &Path,
     main_basename: &str,
     pre_screen_key: SubjectStoreFileIdV1,
+    pre_screen_directory: &OwnedFd,
 ) -> Result<NativeOwnerV1, StepV1> {
     OwnerStoreFileInterlockV1::try_acquire(admitted, directory, main_basename)
         .ok()
@@ -438,6 +442,7 @@ fn bind(
                 .filter(|witnesses| {
                     witnesses.names_directory(&interlock.directory_path())
                         && witnesses.registry_key() == interlock.main_key()
+                        && witnesses.is_directory(pre_screen_directory)
                 })
                 .map(|witnesses| (interlock, witnesses))
         })

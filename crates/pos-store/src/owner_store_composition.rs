@@ -20,11 +20,20 @@
 //!    moves every lock witness into the process-lifetime retirement slot,
 //!    releasing nothing.
 //!
+//! The guard counts toward a bounded retirement slot from its pre-screen
+//! until it drops, so a process holds at most `RETIREMENT_CAPACITY` guards and
+//! the slot cannot grow without bound; a full slot is the fixed unavailable
+//! result before any lock is taken (ADR-123 §1).
+//!
 //! After a successful step 5 a lease holder commits the ADR-137 L5 generation
 //! inside the qualified store's guarded `BEGIN IMMEDIATE`; the lock witnesses
 //! then live in the retirement slot for the process lifetime. A refused L5
 //! closes the store by managed disposal before the locks are released, and an
-//! unproven close quarantines and retains them.
+//! unproven close quarantines and retains them. An L5 that never started
+//! (admission or the interlock refused before its transaction) and a close
+//! admission refused before any lower lock are definite outcomes: the store
+//! and the guard come back in the refusal's `unstarted` handle to retry, and
+//! nothing is quarantined or dropped (ADR-137 driver 5).
 //!
 //! Every step is nonblocking and the first refusal is the result: no later
 //! step runs. Locks are released only in reverse order of acquisition, only
@@ -36,12 +45,14 @@
 
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
+use rustix::fd::OwnedFd;
 
 use crate::owner_store_binding::{
-    OwnerStoreBindingErrorV1, OwnerStoreContextV1, QualifiedSqliteStoreV1,
+    OwnerStoreBindingErrorV1, OwnerStoreCloseErrorV1, OwnerStoreContextV1, QualifiedSqliteStoreV1,
 };
 use crate::owner_store_mode_lock::{OwnerStoreModeLockKindV1, OwnerStoreModeLockV1};
 use crate::owner_store_pre_screen::OwnerStorePreScreenV1;
@@ -50,10 +61,61 @@ use crate::sqlite::gateway_consent_lease::{
     ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1, GatewayConsentLeaseV1,
 };
 
+/// How many root guards, live or retired, the process holds at most. A guard
+/// is counted from its pre-screen until it is dropped; a retired guard is never
+/// dropped, so the retirement slot cannot outgrow this bound (ADR-123 §1).
+const RETIREMENT_CAPACITY: usize = 128;
+
 /// The process-lifetime retirement slot of the composition root (ADR-123 §1,
 /// §6; ADR-137 L3). A guard moved here is never dropped, so its locks are
 /// released only by process exit.
-static RETIREMENT_SLOT: Mutex<Vec<OwnerStoreRootGuardV1>> = Mutex::new(Vec::new());
+static RETIREMENT_SLOT: RetirementSlotV1 = RetirementSlotV1::new(RETIREMENT_CAPACITY);
+
+/// A bounded retirement slot: `held` counts every guard that was admitted and
+/// not yet dropped, so the retired guards never exceed `capacity`.
+struct RetirementSlotV1 {
+    held: AtomicUsize,
+    capacity: usize,
+    retired: Mutex<Vec<OwnerStoreRootGuardV1>>,
+}
+
+impl RetirementSlotV1 {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            held: AtomicUsize::new(0),
+            capacity,
+            retired: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Admit one more guard, or `None` while the slot is full.
+    fn reserve(&'static self) -> Option<SlotReservationV1> {
+        self.held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < self.capacity).then_some(held + 1)
+            })
+            .ok()
+            .map(|_| SlotReservationV1 { slot: self })
+    }
+
+    fn push(&self, guard: OwnerStoreRootGuardV1) {
+        self.retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(guard);
+    }
+}
+
+/// One admitted place in the retirement slot, given back when the guard drops.
+struct SlotReservationV1 {
+    slot: &'static RetirementSlotV1,
+}
+
+impl Drop for SlotReservationV1 {
+    fn drop(&mut self) {
+        self.slot.held.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// What [`OwnerStoreRootGuardV1::open`] does with the guard after steps 4, 5
 /// and L5 returned.
@@ -62,6 +124,9 @@ enum DispositionV1 {
     Release,
     /// A connection stays open or was quarantined: the guard is retired.
     Retire,
+    /// The store is intact and L5 or its close never ran to a definite end:
+    /// the guard and the store go back to the caller to retry.
+    Resume(Box<QualifiedSqliteStoreV1>),
 }
 
 /// The guard's disposition and the composition result.
@@ -90,6 +155,77 @@ pub enum OwnerStoreCompositionErrorV1 {
     Store(OwnerStoreBindingErrorV1),
 }
 
+/// Why [`OwnerStoreRootGuardV1::open`] refused, and the intact guard and store
+/// when the refusal was definite and nothing ended (ADR-137 driver 5).
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct OwnerStoreOpenRefusalV1 {
+    /// The closed refusal of the step that failed.
+    pub error: OwnerStoreCompositionErrorV1,
+    /// Set when L5 never started, or the close was refused before touching the
+    /// connection: nothing was quarantined or dropped, so the caller retries.
+    pub unstarted: Option<Box<OwnerStoreUnstartedV1>>,
+}
+
+impl OwnerStoreOpenRefusalV1 {
+    const fn refused(error: OwnerStoreCompositionErrorV1) -> Self {
+        Self {
+            error,
+            unstarted: None,
+        }
+    }
+}
+
+/// An opened store that L5 or its close left intact.
+///
+/// The guard still holds every lock and nothing was quarantined.
+///
+/// Dropping it retires the guard, so the locks outlive the retained
+/// connection; only [`OwnerStoreUnstartedV1::retry`] can release them.
+#[must_use = "the unstarted store is the only handle to the bound connection"]
+pub struct OwnerStoreUnstartedV1 {
+    pending: Option<(OwnerStoreRootGuardV1, Box<QualifiedSqliteStoreV1>)>,
+}
+
+impl Drop for OwnerStoreUnstartedV1 {
+    fn drop(&mut self) {
+        if let Some((guard, _store)) = self.pending.take() {
+            retire(guard);
+        }
+    }
+}
+
+impl std::fmt::Debug for OwnerStoreUnstartedV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OwnerStoreUnstartedV1")
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnerStoreUnstartedV1 {
+    /// Run L5 again on the kept store, with the same outcomes as
+    /// [`OwnerStoreRootGuardV1::open`].
+    ///
+    /// # Errors
+    /// Returns the L5 refusal, with the store kept again when it was
+    /// definite and nothing ended.
+    ///
+    /// # Panics
+    /// Resumes a panic of L5 or the managed close after the guard was retired.
+    pub fn retry(mut self) -> Result<OwnerStoreCompositionV1, OwnerStoreOpenRefusalV1> {
+        self.pending.take().map_or(
+            Err(OwnerStoreOpenRefusalV1::refused(
+                OwnerStoreCompositionErrorV1::Store(OwnerStoreBindingErrorV1::Unavailable),
+            )),
+            |(guard, store)| {
+                let concluded = catch_unwind(AssertUnwindSafe(|| guard.commit(*store)));
+                guard.finish(concluded)
+            },
+        )
+    }
+}
+
 /// A composed qualified owner store whose lock witnesses live in the
 /// retirement slot.
 #[derive(Debug)]
@@ -115,6 +251,7 @@ pub struct OwnerStoreRootGuardV1 {
     pre_screen: OwnerStorePreScreenV1,
     directory: PathBuf,
     main_basename: String,
+    reservation: SlotReservationV1,
 }
 
 impl OwnerStoreRootGuardV1 {
@@ -122,8 +259,8 @@ impl OwnerStoreRootGuardV1 {
     /// and the consent lease lock, all on the one pre-screen key.
     ///
     /// # Errors
-    /// Returns `Store(Unavailable)` for a failed pre-screen,
-    /// `StoreLockUnavailable` for a refused mode lock, and
+    /// Returns `Store(Unavailable)` for a failed pre-screen or a full
+    /// retirement slot, `StoreLockUnavailable` for a refused mode lock, and
     /// `Lease(LeaseHeld)` or `Lease(LeaseUnavailable)` for a refused lease;
     /// the mode lock is then released again.
     pub fn lock_leased(
@@ -131,6 +268,7 @@ impl OwnerStoreRootGuardV1 {
         main_basename: &str,
     ) -> Result<Self, OwnerStoreCompositionErrorV1> {
         Self::lock(
+            &RETIREMENT_SLOT,
             test_database_directory,
             main_basename,
             OwnerStoreModeLockKindV1::Shared,
@@ -142,14 +280,20 @@ impl OwnerStoreRootGuardV1 {
     /// the owner): pre-screen and the mode lock of `kind`, with no lease.
     ///
     /// # Errors
-    /// Returns `Store(Unavailable)` for a failed pre-screen and
-    /// `StoreLockUnavailable` for a refused mode lock.
+    /// Returns `Store(Unavailable)` for a failed pre-screen or a full
+    /// retirement slot and `StoreLockUnavailable` for a refused mode lock.
     pub fn lock_lease_free(
         test_database_directory: &Path,
         main_basename: &str,
         kind: OwnerStoreModeLockKindV1,
     ) -> Result<Self, OwnerStoreCompositionErrorV1> {
-        Self::lock(test_database_directory, main_basename, kind, false)
+        Self::lock(
+            &RETIREMENT_SLOT,
+            test_database_directory,
+            main_basename,
+            kind,
+            false,
+        )
     }
 
     /// Run L4 steps 4 and 5 and, for a lease holder, the L5 generation.
@@ -161,7 +305,10 @@ impl OwnerStoreRootGuardV1 {
     /// constructor refusal, and `Lease` with an L5 refusal after the store
     /// was closed; the guard's locks are then released, the lease first. The
     /// quarantine result `Store(Quarantined)`, from the constructor or from an
-    /// unproven close after a refused L5, retains every lock witness.
+    /// unproven close after a refused L5, retains every lock witness. An L5
+    /// that never started (`Store(Unavailable)` or `Store(Admission)`), or a
+    /// close refused by admission, is a definite refusal that keeps the store:
+    /// the refusal's `unstarted` retries it and nothing is quarantined.
     ///
     /// # Panics
     /// Resumes a panic of steps 4, 5, L5 or the managed close after the
@@ -169,15 +316,33 @@ impl OwnerStoreRootGuardV1 {
     pub fn open(
         self,
         context: Arc<OwnerStoreContextV1>,
-    ) -> Result<OwnerStoreCompositionV1, OwnerStoreCompositionErrorV1> {
+    ) -> Result<OwnerStoreCompositionV1, OwnerStoreOpenRefusalV1> {
         let concluded = catch_unwind(AssertUnwindSafe(|| {
             self.conclude(QualifiedSqliteStoreV1::open(context, &self))
         }));
+        self.finish(concluded)
+    }
+
+    /// Dispose of the guard as the concluded step says.
+    fn finish(
+        self,
+        concluded: std::thread::Result<ConcludedV1>,
+    ) -> Result<OwnerStoreCompositionV1, OwnerStoreOpenRefusalV1> {
         match concluded {
-            Ok((DispositionV1::Release, result)) => result,
+            Ok((DispositionV1::Release, result)) => {
+                result.map_err(OwnerStoreOpenRefusalV1::refused)
+            }
             Ok((DispositionV1::Retire, result)) => {
                 retire(self);
-                result
+                result.map_err(OwnerStoreOpenRefusalV1::refused)
+            }
+            Ok((DispositionV1::Resume(store), result)) => {
+                result.map_err(|error| OwnerStoreOpenRefusalV1 {
+                    error,
+                    unstarted: Some(Box::new(OwnerStoreUnstartedV1 {
+                        pending: Some((self, store)),
+                    })),
+                })
             }
             Err(unwind) => {
                 retire(self);
@@ -196,22 +361,29 @@ impl OwnerStoreRootGuardV1 {
         &self.directory
     }
 
+    /// The directory descriptor the guard's pre-screen retains.
+    pub(crate) const fn pre_screen_directory(&self) -> &OwnedFd {
+        &self.pre_screen.namespace().directory
+    }
+
     /// The main basename the guard pre-screened.
     pub(crate) fn main_basename(&self) -> &str {
         &self.main_basename
     }
 
     fn lock(
+        slot: &'static RetirementSlotV1,
         directory: &Path,
         main_basename: &str,
         kind: OwnerStoreModeLockKindV1,
         leased: bool,
     ) -> Result<Self, OwnerStoreCompositionErrorV1> {
-        OwnerStorePreScreenV1::screen(directory, main_basename)
+        slot.reserve()
+            .zip(OwnerStorePreScreenV1::screen(directory, main_basename))
             .ok_or(OwnerStoreCompositionErrorV1::Store(
                 OwnerStoreBindingErrorV1::Unavailable,
             ))
-            .and_then(|pre_screen| {
+            .and_then(|(reservation, pre_screen)| {
                 OwnerStoreModeLockV1::try_acquire(&pre_screen, kind)
                     .map_err(|_| OwnerStoreCompositionErrorV1::StoreLockUnavailable)
                     .and_then(|mode_lock| {
@@ -221,6 +393,7 @@ impl OwnerStoreRootGuardV1 {
                             pre_screen,
                             directory: directory.to_path_buf(),
                             main_basename: main_basename.to_owned(),
+                            reservation,
                         })
                     })
             })
@@ -263,6 +436,9 @@ impl OwnerStoreRootGuardV1 {
                 DispositionV1::Retire,
                 Ok(OwnerStoreCompositionV1 { store, generation }),
             ),
+            Err(error) if never_started(error) => {
+                (DispositionV1::Resume(Box::new(store)), Err(error))
+            }
             Err(error) => dispose(store, error),
         }
     }
@@ -285,14 +461,28 @@ impl OwnerStoreRootGuardV1 {
     }
 }
 
+/// Whether `error` came from a guarded call that never began the L5
+/// transaction: admission or the interlock refused before it.
+const fn never_started(error: OwnerStoreCompositionErrorV1) -> bool {
+    matches!(
+        error,
+        OwnerStoreCompositionErrorV1::Store(
+            OwnerStoreBindingErrorV1::Unavailable | OwnerStoreBindingErrorV1::Admission(_)
+        )
+    )
+}
+
 /// Close the store by managed disposal. A proven close returns `error` and
-/// releases the locks; otherwise the locks are retired and the quarantine
-/// result is returned.
+/// releases the locks. A close admission refused before any lower lock hands
+/// the untouched store back; an unproven close retires the locks and returns
+/// the quarantine result.
 fn dispose(store: QualifiedSqliteStoreV1, error: OwnerStoreCompositionErrorV1) -> ConcludedV1 {
-    if store.close().is_ok() {
-        (DispositionV1::Release, Err(error))
-    } else {
-        quarantined()
+    match store.close() {
+        Ok(()) => (DispositionV1::Release, Err(error)),
+        Err(OwnerStoreCloseErrorV1::Refused { store, .. }) => {
+            (DispositionV1::Resume(store), Err(error))
+        }
+        Err(OwnerStoreCloseErrorV1::Quarantined) => quarantined(),
     }
 }
 
@@ -322,10 +512,8 @@ fn lease_when(
 
 /// Move a guard into the retirement slot: its locks are never released.
 fn retire(guard: OwnerStoreRootGuardV1) {
-    RETIREMENT_SLOT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(guard);
+    let slot = guard.reservation.slot;
+    slot.push(guard);
 }
 
 #[cfg(test)]
