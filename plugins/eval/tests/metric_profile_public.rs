@@ -16,7 +16,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn encode(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
-    // `Vec<u8>` is an infallible sink and every test value is well formed.
     assert!(ciborium::into_writer(value, &mut out).is_ok());
     out
 }
@@ -51,7 +50,6 @@ fn observed(id: &str, micros: u64, outcome: u64) -> Value {
     record(id, "entity", micros, 0, uint(outcome), false)
 }
 
-/// A valid two-record input: header fields, then records `a` and `b`.
 fn fields() -> Vec<Value> {
     vec![
         text("MTI1"),
@@ -81,7 +79,6 @@ fn with_record_field(field: usize, value: Value) -> Vec<u8> {
     encode(&Value::Array(fields))
 }
 
-/// The valid input with the encoding of record `b`'s probability (777777) replaced by `raw`.
 fn splice(raw: &[u8]) -> Vec<u8> {
     let valid = encode(&Value::Array(fields()));
     let marker: [u8; 5] = [0x1a, 0x00, 0x0b, 0xde, 0x31];
@@ -173,32 +170,29 @@ fn structural_defects_are_invalid_encoding_at_the_defective_item() {
     wrong_record[7] = Value::Array(vec![observed("a", 1, 1), five]);
     expect(&encode(&Value::Array(wrong_record)), invalid, "records/1");
     for raw in [
-        &[0xf9, 0x38, 0x00][..],                                     // half float
-        &[0xfa, 0x3f, 0x00, 0x00, 0x00][..],                         // single float
-        &[0xfb, 0x3f, 0xe0, 0, 0, 0, 0, 0, 0][..],                   // double float
-        &[0xf9, 0x7e, 0x00][..],                                     // NaN
-        &[0xf7][..],                                                 // undefined
-        &[0xf8, 0x20][..],                                           // one-byte simple value
-        &[0xc1, 0x01][..],                                           // tag
-        &[0xa0][..],                                                 // map
-        &[0x9f, 0xff][..],                                           // indefinite array
-        &[0x7f, 0xff][..],                                           // indefinite text
-        &[0x18, 0x05][..],                                           // non-preferred one-byte head
-        &[0x19, 0x00, 0x10][..],                                     // non-preferred two-byte head
-        &[0x1a, 0x00, 0x00, 0x00, 0x10][..],                         // non-preferred four-byte head
-        &[0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xde, 0x31][..], // eight-byte head
-        &[0x1c][..], // reserved additional information
+        &[0xf9, 0x38, 0x00][..],
+        &[0xfa, 0x3f, 0x00, 0x00, 0x00][..],
+        &[0xfb, 0x3f, 0xe0, 0, 0, 0, 0, 0, 0][..],
+        &[0xf9, 0x7e, 0x00][..],
+        &[0xf7][..],
+        &[0xf8, 0x20][..],
+        &[0xc1, 0x01][..],
+        &[0xa0][..],
+        &[0x9f, 0xff][..],
+        &[0x7f, 0xff][..],
+        &[0x18, 0x05][..],
+        &[0x19, 0x00, 0x10][..],
+        &[0x1a, 0x00, 0x00, 0x00, 0x10][..],
+        &[0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xde, 0x31][..],
+        &[0x1c][..],
     ] {
         expect(&splice(raw), invalid, "records/1/2");
     }
-    // A byte string is well formed: it is the wrong type when the field is read (G2).
     expect(&splice(&[0x41, 0x00]), invalid, "records/1/2");
-    // A defect inside a nested array carries the nested path.
     expect(&splice(&[0x82, 0x00, 0xa0]), invalid, "records/1/2/1");
     let mut trailing = encode(&Value::Array(fields()));
     trailing.push(0x00);
     expect(&trailing, invalid, "trailing");
-    // A structural defect outranks every header failure before it.
     let mut both = fields();
     both[0] = text("MTI2");
     both[7] = Value::Array(vec![
@@ -211,13 +205,11 @@ fn structural_defects_are_invalid_encoding_at_the_defective_item() {
 #[test]
 fn arrays_nest_to_sixteen_levels_and_no_deeper() {
     let invalid = MetricErrorV1::InvalidEncoding;
-    // A record field is level 4: thirteen arrays reach level 16 and are only the wrong type.
     let deepest = nested(MAX_NESTING_DEPTH - 3, uint(1));
     expect(&with_record_field(2, deepest), invalid, "records/1/2");
     let too_deep = nested(MAX_NESTING_DEPTH - 2, uint(1));
     let coordinate = format!("records/1/2{}", "/0".repeat(MAX_NESTING_DEPTH - 3));
     expect(&with_record_field(2, too_deep), invalid, &coordinate);
-    // A header field is level 2.
     expect(
         &with_field(0, nested(MAX_NESTING_DEPTH - 1, Value::Null)),
         invalid,
@@ -267,12 +259,10 @@ fn header_fields_fail_in_index_order() {
         MetricErrorV1::InconsistentLength,
         "records",
     );
-    // Several header defects: the first in index order wins.
     let mut several = fields();
     several[1] = uint(2);
     several[4] = uint(1);
     expect(&encode(&Value::Array(several)), version, "version");
-    // Invalid UTF-8 in a header text is that field's failure, not a structural one (G12).
     let valid = encode(&Value::Array(fields()));
     let mut magic = valid.clone();
     magic[2] = 0xff;
@@ -327,8 +317,6 @@ fn record_fields_fail_in_index_order() {
         "records/1/1",
     );
     let mut invalid_utf8 = encode(&Value::Array(fields()));
-    // Record `b` ends with its entity text "entity" (6 bytes), probability (5), state,
-    // outcome and flag (1 each).
     let entity = invalid_utf8.len() - 14;
     invalid_utf8[entity] = 0xff;
     expect(&invalid_utf8, identifier, "records/1/1");
@@ -417,7 +405,6 @@ fn every_state_is_counted_and_below_the_minimum_no_metric_is_reported() -> TestR
         [5, 2, 1, 1, 1, 1, 2]
     );
     let bytes = result.encode();
-    // metrics and bins are null, followed by the 32-byte result digest.
     assert_eq!(bytes[bytes.len() - 36..bytes.len() - 34], [0xf6, 0xf6]);
     let computed = computed(records[..3].to_vec(), 1)?;
     assert_eq!(
@@ -451,7 +438,6 @@ fn two_to_the_eighteen_records_compute_without_overflow() -> TestResult {
         .collect();
     let input = MetricInputV1::from_records(1, &records)?;
     let result = input.compute();
-    // Computed with exact fractions by the offline generator's arithmetic.
     let expected = concat!(
         "8d644d5452310178227069676c6f726f732e6d65747269632e62696e6172792d63616c6962726174696f6e01",
         "005820f1e333e6fa3ff76a11808d4ce5ea5966c3ddd12b312f93c53bc5958e2e8424cd00871a000400001a00",
@@ -479,20 +465,20 @@ fn quantization_follows_the_bit_pattern_with_no_clamping() {
         f64::INFINITY.to_bits(),
         f64::NEG_INFINITY.to_bits(),
         (-1.0_f64).to_bits(),
-        0x8000_0000_0000_0001, // the negative smallest subnormal
+        0x8000_0000_0000_0001,
         1.5_f64.to_bits(),
         f64::MAX.to_bits(),
-        0x3ff0_0000_0000_0001, // the next value above 1
+        0x3ff0_0000_0000_0001,
     ] {
         assert_eq!(quantize_probability(bits), invalid, "{bits:#x}");
     }
     for (bits, micros) in [
         (0.5_f64.to_bits(), 500_000),
-        (0x3fef_ffff_ffff_ffff, 1_000_000), // the largest value below 1
-        (0x000f_ffff_ffff_ffff, 0),         // the largest subnormal
+        (0x3fef_ffff_ffff_ffff, 1_000_000),
+        (0x000f_ffff_ffff_ffff, 0),
         (1e-6_f64.to_bits(), 1),
-        (0.000_000_5_f64.to_bits(), 0), // the nearest double rounds down
-        (0.000_001_5_f64.to_bits(), 2), // the nearest double rounds up
+        (0.000_000_5_f64.to_bits(), 0),
+        (0.000_001_5_f64.to_bits(), 2),
         (0.25_f64.to_bits(), 250_000),
     ] {
         assert_eq!(quantize_probability(bits), Ok(micros), "{bits:#x}");
@@ -589,7 +575,6 @@ fn quantization_inputs_are_strictly_decoded() -> TestResult {
         quantization_failure(&trailing),
         (invalid, "trailing".to_owned())
     );
-    // Invalid UTF-8 in the magic is the version failure (G12).
     let mut magic = quantization("MTQ1", uint(1), one());
     magic[2] = 0xff;
     assert_eq!(quantization_failure(&magic), (version, "magic".to_owned()));

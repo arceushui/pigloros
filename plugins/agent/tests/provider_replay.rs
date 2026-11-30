@@ -21,7 +21,6 @@ use pos_runtime::{
 use std::sync::Arc;
 use ulid::Ulid;
 
-/// The one-member Fork ancestry of a fixture Timeline with no parent.
 fn root_ancestry(timeline: pos_core::TimelineId) -> Vec<pos_core::TimelineMeta> {
     vec![pos_core::TimelineMeta {
         id: timeline,
@@ -1296,8 +1295,6 @@ fn live_driver_provider_call_count_does_not_change_during_replay() {
     assert_eq!(calls.get(), 1);
     registry.abort_step();
 }
-
-// ── Coverage-off targeted tests: production regions covered, zero test overhead ──
 
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
