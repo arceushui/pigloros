@@ -32,7 +32,6 @@ PROBLEM_CODES = [entry["code"] for entry in REGISTRY["problem_types"]]
 
 
 def with_problem_code(code: str) -> tuple[dict, dict]:
-    """The description and registry with one more problem type, as a later v1 revision adds it."""
     document, registry = copy.deepcopy(DOCUMENT), copy.deepcopy(REGISTRY)
     registry["problem_types"].append({
         "code": code,
@@ -58,18 +57,16 @@ PREVIEW_EVIDENCE = "/v1/decision-previews/{preview_id}/evidence"
 
 
 def example(name: str) -> dict:
-    return checker.load(checker.EXAMPLES / f"{name}.json")  # type: ignore[return-value]
+    loaded = checker.load(checker.EXAMPLES / f"{name}.json")
+    if not isinstance(loaded, dict):
+        raise TypeError(f"{name}.json must be a JSON object")
+    return loaded
 
 
-# Keywords whose value is data, compared verbatim rather than as a schema.
 DATA_KEYWORDS = {"enum", "const", "default"}
 
 
 def without_nonsemantic_contract_metadata(value: object) -> object:
-    """`value` without schema annotations and limit-source provenance. The compatibility
-    comparison ignores schema annotations, and a description may be updated within v1, while
-    `--append-only` keeps the baseline's frozen text. Limit source text does not change a
-    frozen limit's meaning. A schema map keyed by a property name is kept."""
     if isinstance(value, dict):
         is_limit = set(value) == checker.LIMIT_MEMBERS
         return {
@@ -94,8 +91,6 @@ NEXT_HEAD = "f" * 64
 
 
 def rotated_local_chain():
-    """The rotation chains after a reviewed Local revision appended `NEXT_HEAD`: every body
-    that names today's Local head now names its predecessor."""
     chains = {**checker.MODE_PROFILE_ROTATION_CHAINS}
     chains[LOCAL_MODE] = (*chains[LOCAL_MODE], NEXT_HEAD)
     return mock.patch.dict(checker.MODE_PROFILE_ROTATION_CHAINS, chains)
@@ -304,6 +299,12 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "one family tag"):
             checker.check_description(contract(document=document))
 
+    def test_a_served_operation_has_no_draft_owner(self) -> None:
+        document = copy.deepcopy(DOCUMENT)
+        document["paths"]["/health"]["get"]["x-pigloros-owner"] = "internal-ticket"
+        with self.assertRaisesRegex(checker.ContractError, "exposes internal ticket ownership"):
+            checker.check_description(contract(document=document))
+
     def test_a_draft_read_answers_an_enveloped_resource(self) -> None:
         document = copy.deepcopy(DOCUMENT)
         answer = document["paths"][PREVIEW_EVIDENCE]["get"]["responses"]["200"]["content"]
@@ -414,8 +415,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertTrue(subject.schema_errors(invalid, schema), invalid)
 
     def test_profile_identifiers_are_open_but_namespaced(self) -> None:
-        """The identifiers are open, but the Gateway mode and execution-profile namespaces
-        stay disjoint, and a known mode profile keeps its mode."""
         subject = contract()
         schema = {"$ref": "#/components/schemas/PreferenceRevision"}
         body = example("preference-get")["response"]["body"]
@@ -562,7 +561,6 @@ class CheckGatewayContractTest(unittest.TestCase):
                 for path in checker.FIXTURE_ORACLES.glob("*.json"):
                     if path.name != "positive.json":
                         (Path(only_head) / path.name).write_bytes(path.read_bytes())
-                # The first input naming the Local profile is refused, not an oracle.
                 with self.assertRaisesRegex(
                     checker.ContractError, r"^(?!oracle )[\w-]+\.json: .*head"
                 ):
@@ -723,12 +721,9 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertTrue(subject.schema_errors({**failed, "failure": None}, schema))
         self.assertTrue(subject.schema_errors({**admitted, "failure": code}, schema))
         self.assertTrue(subject.schema_errors({**failed, "failure": {"code": "Deleted"}}, schema))
-        # `failure`, `uncertainty` and `calibration` are guaranteed members.
         for member in ("failure", "uncertainty", "calibration"):
             missing = {key: value for key, value in committed.items() if key != member}
             self.assertTrue(subject.schema_errors(missing, schema), member)
-        # A degraded preview withholds its Recommendation; `withheld` is the fourth variant, so
-        # the served `options_per_spec` pointer keeps naming the computed one.
         self.assertEqual(degraded["recommendation"], {"status": "withheld"})
         self.assertEqual(
             checker.pointer(
@@ -738,7 +733,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             ),
             "withheld",
         )
-        # Calibration is never presented as a calibrated prediction.
         self.assertEqual(
             committed["calibration"], {"status": "unavailable", "reason": "no-resolved-predictions"}
         )
@@ -859,7 +853,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         )
 
     def test_an_unrouted_request_answers_by_its_api_major(self) -> None:
-        # The same table drives the Gateway fallback test in apps/piglor-gateway/src/problem.rs.
         cases = checker.load(UNROUTED_PATHS)["cases"]
         self.assertEqual(
             {case["code"] for case in cases}, {"unsupported-version", "not-found-or-unavailable"}
@@ -969,7 +962,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         dimension = document["components"]["schemas"]["SignalRequest"]["properties"]["dimension"]
         dimension["enum"].append("mobility")
         self.assert_compatible(document)
-        # A frozen fail-closed fixture pins a rejection: world.action.v2 stays unsupported in v1.
         document = copy.deepcopy(DOCUMENT)
         event_type = document["components"]["schemas"]["ActionRequest"]["properties"]["event_type"]
         del event_type["const"]
@@ -1006,7 +998,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         listing = document["paths"][EVENTS]["get"]["parameters"]
         listing[1]["schema"]["minimum"] = -1
         self.assert_compatible(document)
-        # A frozen fail-closed fixture pins a rejection: a page limit over 100 stays invalid.
         document = copy.deepcopy(DOCUMENT)
         document["paths"][EVENTS]["get"]["parameters"][2]["schema"]["maximum"] = 200
         self.assert_breaking(document, "malformed-page-limit.json: request validity")
@@ -1106,7 +1097,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             without_nonsemantic_contract_metadata(fresh),
             without_nonsemantic_contract_metadata(baseline),
         )
-        # A property named like an annotation is a schema, never dropped.
         self.assertEqual(
             without_nonsemantic_contract_metadata(
                 {
@@ -1121,7 +1111,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             without_nonsemantic_contract_metadata({"type": "string"}),
             without_nonsemantic_contract_metadata({"type": "integer"}),
         )
-        # Data is compared verbatim, annotation-named keys inside it included.
         self.assertNotEqual(
             without_nonsemantic_contract_metadata({"const": {"description": "a"}}),
             without_nonsemantic_contract_metadata({"const": {"description": "b"}}),
@@ -1144,7 +1133,6 @@ class CheckGatewayContractTest(unittest.TestCase):
             without_nonsemantic_contract_metadata(checker.freeze(current, None)),
             without_nonsemantic_contract_metadata(frozen),
         )
-        # Once frozen, the new code is as permanent as the others.
         with self.assertRaisesRegex(checker.ContractError, "quota-exhausted was removed"):
             checker.check_compatibility(contract(), baseline=frozen)
 
@@ -1160,7 +1148,6 @@ class CheckGatewayContractTest(unittest.TestCase):
                 code["enum"].remove("revoked")
             if change == "rename":
                 code["enum"].append("withdrawn")
-            # The registry keeps the frozen entry, so only the enumeration rule can reject it.
             with self.assertRaisesRegex(checker.ContractError, "frozen problem code was removed"):
                 checker.check_compatibility(contract(document=document, registry=registry))
         document, registry = with_problem_code("revoked-v2")
@@ -1181,7 +1168,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         for move in (inserted, reordered):
             document, registry = with_problem_code("quota-exhausted")
             move(document["components"]["schemas"]["Problem"]["properties"]["code"]["enum"])
-            # The registry keeps the frozen order, so only the enumeration rule can reject it.
             with self.assertRaisesRegex(checker.ContractError, "code was removed or moved"):
                 checker.check_compatibility(contract(document=document, registry=registry))
             move(registry["problem_types"])
@@ -1272,7 +1258,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         checker.check_appended(baseline, frozen)
         self.assertEqual(checker.freeze(current, frozen), frozen)
         self.assertGreater(checker.check_compatibility(current, baseline=frozen), 0)
-        # A later removal of a merged member is now breaking.
         del document["components"]["schemas"]["EventView"]["properties"]["fork"]
         with self.assertRaisesRegex(checker.ContractError, "frozen member fork was removed"):
             checker.check_compatibility(contract(document=document), baseline=frozen)
@@ -1477,7 +1462,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         ):
             stated = example(name)
             checker.check_example(subject, operations, name, stated)
-            # Names are case-insensitive, and an example without headers asserts none.
             lower = copy.deepcopy(stated)
             lower["response"]["headers"] = {"cache-control": "no-store"}
             checker.check_example(subject, operations, name, lower)
@@ -1497,7 +1481,6 @@ class CheckGatewayContractTest(unittest.TestCase):
                 broken["response"]["headers"] = headers
                 with self.assertRaisesRegex(checker.ContractError, error):
                     checker.check_example(subject, operations, name, broken)
-        # A declared optional header may be stated or left out.
         response = {"headers": {"Retry-After": {"schema": {"type": "integer", "minimum": 1}}}}
         self.assertEqual(subject.header_errors(response, {}), [])
         self.assertEqual(subject.header_errors(response, {"retry-after": 2}), [])
@@ -1543,7 +1526,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         del removed["events_per_timeline"]
         with self.assertRaisesRegex(checker.ContractError, "events_per_timeline was removed"):
             checker.check_frozen_limits(frozen, removed, prefixes)
-        # A Draft keyword of a shared limit is not frozen.
         draft = copy.deepcopy(current)
         draft["page_items"]["enforced_by"]["schema"] = [
             path for path in draft["page_items"]["enforced_by"]["schema"] if "Export" not in path
