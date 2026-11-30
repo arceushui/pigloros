@@ -46,10 +46,11 @@ use super::PreparedReserveV1;
 /// earlier materialization holds is reused only if its own horizon reaches
 /// the pass's (R9.2): nothing in the domain checks a retained CES1's
 /// horizon, because the publication does not carry it, so D3 owns that check
-/// (ADR-129 I76). The staging mints every new record at the materialization's
-/// one horizon; the extractor binds only a CES1's and a CPN1's header to the
-/// horizon of its own fields (not a COV1's, CPE1's or CIB1's), so
-/// `check_counted` itself holds each new record to the token's horizon. The
+/// (ADR-129 I76). A record's horizon is that of its protecting key's intent,
+/// and the pipeline mints the keys at one horizon; the extractor binds only a
+/// CES1's and a CPN1's header to the horizon of its own fields (not a COV1's,
+/// CPE1's or CIB1's), so `check_counted` enforces that every new record ends
+/// at the token's horizon. The
 /// token's `additions`, `graph`, `scope` and
 /// `scope_reference` are the pass pipeline's counted facts (D3): they come
 /// from the planner's quote and closure index, which the publication does
