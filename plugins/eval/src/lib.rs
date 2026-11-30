@@ -217,8 +217,6 @@ impl Plugin for EvalPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory: every protected
-// candidate builds a fresh `EvalReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for EvalPlugin {
     type Configuration = ();
     type Plugin = Self;
@@ -270,8 +268,6 @@ mod tests {
         state::Reducer,
     };
 
-    // ── helpers ──────────────────────────────────────────────────────────────
-
     fn encode_prediction(entity_id: &str, predicted_prob: f64, prediction_id: &str) -> Vec<u8> {
         let p = PredictionPayload {
             entity_id: entity_id.to_owned(),
@@ -312,8 +308,6 @@ mod tests {
         }
     }
 
-    // ── EvalPlugin tests ─────────────────────────────────────────────────────
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_new_and_default_have_same_name() {
@@ -350,8 +344,6 @@ mod tests {
         assert!(cap.has_reducer);
         assert_eq!(plugin.version(), "0.3.0");
     }
-
-    // ── EvalReducer tests ─────────────────────────────────────────────────────
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -519,18 +511,15 @@ mod tests {
         let entity = EntityId::new();
         let mut state = reducer.initial();
 
-        // Bad CBOR payload — reducer should not panic, and count increments.
         let event = make_event(entity, EVENT_TYPE_PREDICTION, vec![0xFF, 0x00], 1);
         reducer.apply(&mut state, &event);
 
-        // n_predictions incremented even though payload was invalid.
         assert_eq!(
             state
                 .get("n_predictions")
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
-        // But no prediction was appended to the array.
         let preds = state
             .get("predictions")
             .and_then(serde_json::Value::as_array)
@@ -560,8 +549,6 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(outcomes.len(), 0);
     }
-
-    // ── EvalError tests ───────────────────────────────────────────────────────
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]

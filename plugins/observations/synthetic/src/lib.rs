@@ -144,7 +144,6 @@ impl Driver for SyntheticDriver {
         };
 
         let mut buf = Vec::new();
-        // `Vec<u8>` is an infallible CBOR sink.
         drop(ciborium::into_writer(&payload, &mut buf));
 
         let draft = pos_core::event::EventDraft::new(
@@ -240,7 +239,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_id_name_capability() {
         let plugin = SyntheticObsPlugin::new();
-        let _id = plugin.id(); // covers Plugin::id()
+        let _id = plugin.id();
         assert_eq!(plugin.name(), "synthetic-obs");
         let cap = plugin.capability();
         assert_eq!(cap.owned_event_types[0].as_str(), EVENT_TYPE);
@@ -358,7 +357,7 @@ mod tests {
             id: EventId::new(),
             entity,
             event_type: Kind::new(EVENT_TYPE),
-            payload: CanonicalBytes::from_vec(vec![0xFF, 0xFE, 0xFD]), // invalid CBOR
+            payload: CanonicalBytes::from_vec(vec![0xFF, 0xFE, 0xFD]),
             wall_time: WallTime::from_micros(0),
             seq: Seq::ZERO,
             causation_id: None,
@@ -411,7 +410,6 @@ mod tests {
             payload_hash: Hash::from_bytes([0u8; 32]),
         };
         reducer.apply(&mut state, &non_matching_event);
-        // observations should still be 0 since the event was ignored
         assert_eq!(
             state
                 .get("observations")
@@ -423,15 +421,10 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn reducer_handles_nan_value_gracefully() {
-        // Covers the `if let Some(n)` path in reducer.apply — when from_f64(NaN) returns None
-        // We create an event with a valid payload but a NaN value to hit that branch.
-        // NaN: serde_json::Number::from_f64(f64::NAN) returns None, so the state.set is skipped.
         let reducer = SyntheticReducer;
         let entity = EntityId::new();
         let mut state = reducer.initial();
 
-        // We build an event with NaN encoded in the CBOR payload.
-        // ciborium encodes NaN as an f64 normally.
         let payload = ObsPayload {
             value: f64::NAN,
             tick: 0,
@@ -455,7 +448,6 @@ mod tests {
             payload_hash: Hash::from_bytes([0u8; 32]),
         };
         reducer.apply(&mut state, &event);
-        // observations incremented even though NaN value was skipped
         assert_eq!(
             state
                 .get("observations")
