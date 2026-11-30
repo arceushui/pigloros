@@ -7,19 +7,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pos_core::community_lifecycle::{
-    community_event_source_authority_digest_v1, ArtifactRefV1, CommunityArtifactKindV1,
-    CommunityArtifactOperationV1, CommunityArtifactPurposeV1, CommunityClockBoundV1,
-    CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
-    CommunityDurableProfileV1, CommunityEventSourceV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMemberSlotsV1, CommunityObjectBindingV1, CommunityPassGraphTermsV1,
-    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
-    CommunityRecordKindsV1, CommunityReducerBindingV1, CommunitySharedCountsV1,
-    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
+    community_catalogue_owner_v1, community_event_source_authority_digest_v1, ArtifactRefV1,
+    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
+    CommunityClockBoundV1, CommunityDecisionRowV1, CommunityDurableBackendV1,
+    CommunityDurableProfileInputV1, CommunityDurableProfileV1, CommunityEventSourceV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1,
+    CommunityObjectBindingV1, CommunityPassGraphTermsV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
+    CommunityReducerBindingV1, CommunitySharedCountsV1, CommunitySourceCatalogueV1,
+    CommunitySourceSchemaRuleV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
-    ArtifactChildEdgeV1, CanonicalBytes, EntityId, ErasureContainmentGateV1, EventDraft, Hash,
-    Kind, Seq, TimelineId,
+    ArtifactChildEdgeV1, ArtifactRegistrationCatalogRowV1, CanonicalBytes, EntityId,
+    ErasureContainmentGateV1, EventDraft, Hash, Kind, Seq, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -587,8 +588,8 @@ fn sealed_bytes(observation: &CommunityObservationPublicationV1) -> Vec<Vec<u8>>
     bytes
 }
 
-/// The Reserve's eleven sealed records open under the metadata key in the
-/// order the pass seals them: the CRI1, the CPR1, the two keys' CCI1s, the
+/// The Reserve's eleven sealed records carry their schema label and open under
+/// the metadata key in the order the pass seals them: the CRI1, the CPR1, the two keys' CCI1s, the
 /// materialization's `expected` records, and its cohort key's CCI1.
 fn check_sealed(
     vault: &VaultKeyV1,
@@ -601,6 +602,8 @@ fn check_sealed(
     ];
     assert_eq!(records.len(), magics.len());
     for (index, (sealed, magic)) in records.iter().zip(magics).enumerate() {
+        let framed = CommunityMetadataEnvelopeV1::from_canonical_cbor(&sealed.envelope)?;
+        assert_eq!(framed.schema().magic(), *magic, "slot {index}");
         let plaintext = vault.open(sealed)?;
         assert_eq!(plaintext[2..6], magic[..], "slot {index}");
         if (4..10).contains(&index) {
@@ -730,8 +733,31 @@ fn a_cohort_key_sharing_an_id_refuses() -> TestResult {
     Ok(())
 }
 
-/// A catalogue `Conflict` inside `publish_reserved_pass`: the same
-/// materialization was catalogued by another publication, the checks all
+/// The catalogue row of the first new record of `observation`, as its own
+/// batch would publish it.
+fn catalogue_row(
+    observation: &CommunityObservationPublicationV1,
+) -> Fallible<ArtifactRegistrationCatalogRowV1> {
+    let record = observation
+        .staged
+        .records()
+        .first()
+        .ok_or("a new record")?
+        .protected();
+    let registration = record.registration();
+    ArtifactRegistrationCatalogRowV1::from_persisted(
+        community_catalogue_owner_v1(target(), GENERATION)?,
+        registration.fields().artifact_class,
+        registration.fields().artifact_digest,
+        registration.address(),
+        record.object().to_vec(),
+        registration.canonical_cbor(),
+    )
+    .map_err(|_| "the catalogue row".into())
+}
+
+/// A catalogue `Conflict` inside `publish_reserved_pass`: a row of the
+/// materialization's own first record is already catalogued, the checks all
 /// pass, and the batch commit refuses. Keys, selection, pass records and
 /// sealed records are unchanged, which would not hold if the batch were
 /// committed after the infallible commit.
@@ -751,18 +777,13 @@ fn a_catalogue_conflict_inside_the_publish_changes_nothing() -> TestResult {
         identified: None,
         retain_first: false,
     };
-    let (first, second) = (
-        publication_of(&case, &sources, plan)?,
-        publication_of(&case, &sources, plan)?,
-    );
+    let first = publication_of(&case, &sources, plan)?;
     let input = minting_input(&case, &first)?;
     let staged = case.domain.world.domain.stage_reserve(input)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    let other = domain
-        .prepare_observation(&SEAL, &staged, Some(second))?
-        .ok_or("prepared")?;
-    domain.store.commit_community_artifact_batch(&other.batch)?;
+    let row = catalogue_row(&first)?;
+    domain.store.bind_erasure_rows_for_test(target(), vec![row]);
     let before = (snapshot(domain), registered(domain)?);
     let refused = domain.publish_reserved_pass(&SEAL, staged, publication, Some(first));
     assert_eq!(refused, Err(Error::Conflict));
