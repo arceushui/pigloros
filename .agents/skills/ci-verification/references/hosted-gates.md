@@ -54,7 +54,9 @@ authorization and repository policy.
 
 - **Give every fixture one owner and lifecycle.** Shipped conformance fixtures, test-only fixtures, public authority bytes, and mutation reports have different audiences and validity. Keep them separate, bind reports to the commit that produced them, and remove embedded sample data when its product owner is removed.
 
-- **Optimize expensive validation from measurements.** For mutation, formatting, sanitizer, and coverage jobs, measure per-case cost, shard balance, artifact size, and runner limits before changing parallelism or timeout. Preserve the gate’s scope and failure semantics; a longer timeout is not a performance fix.
+- **Regenerate linked fixture inventories in dependency order.** When a provider fixture manifest or budget changes, regenerate every derived inventory and digest from its inputs, then verify the complete fixture tree before compiling. Updating one inventory can leave an enclosing inventory digest stale.
+
+- **Measure data movement separately from test execution.** For expensive validation, separate build, upload, download, extraction, discovery, and actual test time; count repeated setup within each job. Measure per-case cost, shard balance, artifact size, and runner limits, then compare end-to-end critical-path savings before changing parallelism, shard count, or timeout. Preserve the gate’s scope and failure semantics; a longer timeout is not a performance fix.
 
 - **Classify a failed signal before editing.** Check requiredness, trigger, and data source first: a policy gate driven by immutable metadata needs a maintainer decision or base policy change, not a speculative patch. An absent downstream status is not drift until its `needs` chain is terminal.
 

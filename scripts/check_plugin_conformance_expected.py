@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Check the evidence-status records of the Plugin conformance layer (ADR-061 r8, R8-F5).
+"""Check evidence-status records in the Plugin conformance layer.
 
-ADR-062 Revision 8 slice N6 (#1234) replaces decision 11: every `expected/plugin-conformance/*.json`
-is `executed`, because the evaluator passes its case in both the Local and the Air-Gapped
-ExecutionProfile run (Local-relaxation engineering evidence; the Rust test
+Every `expected/plugin-conformance/*.json` is `executed`, because the evaluator
+passes its case in both the Local and the Air-Gapped ExecutionProfile run
+(Local-relaxation engineering evidence; the Rust test
 `apps/pos-plugin-worker/tests/provider_dispatch_public.rs` re-executes and requires it). The
 result names each run's outcome and the actual output digest (the BLAKE3 of the oracle member) or
 failure code (the oracle's), both derived here from the oracle alone; the time stays null. The
 record binds the BLAKE3 digest of its payload (`inputs/plugin-conformance/<family>.json`).
 The Local and Air-Gapped bundles are materialized from this one record per family, so their
 digests are equal by construction; the profile must list exactly one `expected` path per family
-and nothing else. The execution matrix holds no Plugin row, and no executed case outside the
-non-interference rows declared in `non_interference_executed_rows.json` (ADR-062 Revision 8
-slices N1-N4); those cases are owned and checked by `generate_non_interference_fixtures.py`.
+and nothing else. The execution matrix holds no Plugin row. Only cases from the rows and modes
+listed in `non_interference_executed_rows.json` may be executed by the non-interference checks in
+`generate_non_interference_fixtures.py`.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ sys.path.insert(0, str(HERE))
 import generate_pmf1_golden_vectors as golden  # noqa: E402
 
 LAYER = "plugin-conformance"
-# The rows whose verifier-accepted cases the non-interference slices flip (owner answer Q9);
+# Only cases from the listed rows and modes may be executed by the non-interference checks;
 # this checker does not own their execution fields.
 NON_INTERFERENCE_EXECUTED_ROWS = tuple(
     json.loads((HERE / "non_interference_executed_rows.json").read_text(encoding="utf-8"))["rows"]

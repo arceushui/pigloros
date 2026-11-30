@@ -1,11 +1,11 @@
-//! The provider's attempt lifecycle (ADR-069 §4 and §8, ADR-087 §2 and §3).
+//! The provider's attempt lifecycle.
 //!
 //! [`AttemptLifecycle`] composes the authenticated `execute`, `cancel` and
 //! `reconcile` operations over one registry owner:
 //!
 //! * [`AttemptLifecycle::claim`] claims an attempt for one exchange before
 //!   its AGR1, and [`ExchangeClaim::convert`] converts the claim as the last
-//!   check before the AGR1 write (ADR-069 R11 Amendment 1, item P8).
+//!   check before the AGR1 write.
 //! * [`AttemptLifecycle::admit`] takes exclusive ownership of one admitted
 //!   attempt. An `AttemptId` has one owner for the whole life of this
 //!   runtime, so a repeated execute never launches a second time.
@@ -19,25 +19,25 @@
 //!   awaiting its input, fences one whose unit start was not requested yet,
 //!   signals a running execution, and waits for its cleanup;
 //!   [`AttemptLifecycle::bind_cancel`] then waits for its signed terminal
-//!   response and binds the SCY1 to it (ADR-069 R15 §3.6 item 2).
+//!   response and binds the SCY1 to it.
 //! * [`AttemptLifecycle::record_failed_input`] records an attempt whose
 //!   input failed after its AGR1 was sent: it ended with nothing committed,
 //!   and stays known until it is reconciled.
 //! * [`AttemptLifecycle::join`] joins an exact repeated execute to the
 //!   attempt it repeats: it waits while the attempt is active and receives
-//!   the stored full response, never a second AGR1 (ADR-069 §4).
+//!   the stored full response, never a second AGR1.
 //! * [`AttemptLifecycle::reconcile`] reports an attempt whose cleanup was
 //!   proved, or that ended with nothing committed, and whose signed terminal
 //!   response is retained: it builds the attempt's `reconciliation-evidence-v1`
 //!   once, releases the retained admission and response, and tombstones the
-//!   attempt with the evidence bytes (ADR-069 R15 §3.3 and §3.4). Later
+//!   attempt with the evidence bytes. Later
 //!   cancel and execute requests for it are unknown; a repeated reconcile
 //!   replays the evidence.
 //!
 //! Only reconcile tombstones an attempt that has an AGR1: one cancelled or
 //! whose owner was dropped before its run ends with nothing committed and a
-//! signed or faulted response (R15 §3.6 item 2). One request ledger, per
-//! runtime, holds the request IDs of SPX1, SCQ1 and SRQ1 alike (R15 N11).
+//! signed or faulted response. One request ledger per runtime holds the
+//! request IDs of SPX1, SCQ1 and SRQ1 alike.
 //!
 //! Every cancel and reconcile request must name the attempt's AGR1 digest.
 //! Any failure to prove cleanup, and any run dropped after it started,
@@ -49,13 +49,6 @@
 //! lifecycle was quarantined, so no grant can use the freed reservation. An
 //! attempt that ended before it started releases its input at once.
 //!
-//! The ownership table and its tombstones live in memory, for this runtime
-//! only (owner decision, 2026-11-11). A restarted provider forgets them; that
-//! is safe because the selector issues a fresh, nonzero `AttemptId` for every
-//! attempt and fences the previous runtime with SIR1 before a new one opens
-//! (ADR-069 §4.1), so a stale grant of a reconciled attempt cannot be replayed
-//! into the new runtime. Restart reconciliation removes every attempt the
-//! previous runtime left behind.
 //!
 //! The attempt steps are ports, so the composition is exercised without
 //! systemd, mountfsd or a kernel mount; production composes
@@ -92,7 +85,7 @@ use crate::{
 };
 use crate::{AdmittedRuntimeKey, KeyFileRuntimeSigner, ResponseFault, RuntimeAttestationSigner};
 
-/// The most live attempts one snapshot carries (ADR-069 §4.1, RCC1).
+/// The most live attempts one snapshot carries (RCC1).
 const MAX_LIVE_ATTEMPTS: usize = 256;
 
 /// One attempt's terminal cleanup budget.
@@ -179,18 +172,16 @@ pub enum AttemptLifecycleError {
     #[error("the attempt's terminal response is unavailable")]
     ResponseUnavailable,
     /// The stored response was already delivered whole, so it is kept and
-    /// not re-issued (base ADR-069 §4: every connection receives the same
-    /// stored response).
+    /// not re-issued: every connection receives the same stored response.
     #[error("the attempt's terminal response was already delivered")]
     ResponseDelivered,
     /// A request reuses a request ID this runtime recorded with other bytes,
     /// or a repeated execute carries other EVR1 or SPX1 bytes than the
-    /// attempt was admitted with (ADR-069 §4, R15 N11; SPE1 16
-    /// `RequestIdentityConflict`).
+    /// attempt was admitted with (`RequestIdentityConflict`).
     #[error("the request differs from the one recorded under its identity")]
     RequestConflict,
     /// The attempt already holds four cancel or reconcile request IDs, and
-    /// this request names a further one (ADR-069 R15 N11; SPE1 12).
+    /// this request names a further one.
     #[error("the attempt holds its four cancel and reconcile request IDs")]
     ControlRequestsExhausted,
 }
@@ -267,7 +258,7 @@ pub type AttemptCleanup = Result<Option<CompletedAttemptCleanup>, AttemptLifecyc
 /// One attempt after its terminal cleanup.
 ///
 /// It is evidence for the attempt's classification and signed terminal
-/// records (#443). Only the lifecycle creates one.
+/// records. Only the lifecycle creates one.
 #[derive(Debug)]
 pub struct EndedAttempt<S> {
     attempt_id: [u8; 16],
@@ -363,7 +354,7 @@ impl ReconciledAttempt {
     }
 
     /// The exact `reconciliation-evidence-v1` bytes the attempt retains,
-    /// built once at its first reconcile (ADR-069 R15 §3.4). No V1
+    /// built once at its first reconcile. No V1
     /// operation sends them; only their digest leaves the provider.
     #[must_use]
     pub const fn evidence(&self) -> &ReconciliationEvidence {
@@ -726,10 +717,8 @@ fn with_release<S, C>(
 
 /// How long an unsettled unit's result may be read again before teardown.
 ///
-/// R9 §4.6.6 reads the result after exit and before `StopUnit`, but leaves
-/// the wait for a settling unit open. The wait takes at most half of the
-/// time left before the stop's grace deadline, so the stop always keeps the
-/// other half for the graceful stop that precedes escalation.
+/// Bound the result-settling wait to half the time remaining before the stop's
+/// grace deadline, leaving the other half for graceful stop before escalation.
 fn settle_deadline(now: Instant, grace: Instant) -> Instant {
     now + grace.saturating_duration_since(now) / 2
 }
@@ -740,8 +729,7 @@ fn settle_deadline(now: Instant, grace: Instant) -> Instant {
 /// binding. Its result, counters and `/work` usage are read, then its pin is
 /// released, so the teardown's absence wait can see it unloaded. The result
 /// is read for the invocation whose cgroup was bound. The provider's `/work`
-/// handle is closed here in every case, before `StopUnit` (ADR-069 R15 §3.6
-/// item 3, N9).
+/// handle is closed here in every case, before `StopUnit`.
 async fn conclude(
     transport: &SystemdTransientUnitTransport,
     progress: &mut AttemptProgress<SystemdVerifiedStart>,
@@ -816,9 +804,9 @@ impl RunState {
 /// One live attempt of a [`LiveAttemptSnapshot`].
 ///
 /// Its identities are as this runtime and its durable record know them. Each
-/// is a claim for the sealed recovery (#349) to correlate with fresh kernel
-/// evidence, never evidence itself. Its [`Self::cleanup_proved`] is the one
-/// fact the live revocation responder reads (ADR-069 R11 §8.5): only a
+/// is a claim for sealed recovery to compare with fresh kernel evidence,
+/// never evidence itself. Its [`Self::cleanup_proved`] is the fact the live
+/// revocation responder reads: only a
 /// snapshot whose every attempt proved its cleanup is acknowledged.
 #[derive(Debug, Eq, PartialEq)]
 pub struct LiveAttemptIdentity {
@@ -831,10 +819,9 @@ pub struct LiveAttemptIdentity {
 }
 
 impl LiveAttemptIdentity {
-    /// Whether the attempt ended with its cleanup proved: its slot is
-    /// `Ended` with the removed intent (ADR-069 R11 §8.5). Only then may the
-    /// live revocation responder acknowledge it as cancelled; any other live
-    /// attempt means no RCA1, and recovery follows (R11 D8).
+    /// Whether cleanup proved that the attempt's slot ended with its intent
+    /// removed. Only then may the live revocation responder acknowledge it as
+    /// cancelled; other live attempts require recovery.
     #[must_use]
     pub const fn cleanup_proved(&self) -> bool {
         self.cleanup_proved
@@ -891,10 +878,9 @@ impl LiveAttemptIdentity {
 
 /// The live attempts of a runtime fenced for recovery.
 ///
-/// This is the exact identity handoff to the sealed recovery (#349), and
-/// the live attempt state of the provider's revocation responder (ADR-069
-/// R11 §8.1): an attempt that never ran (ended before it started, or
-/// ended by a failed input) is never listed.
+/// This is the identity handoff to sealed recovery and the live attempt state
+/// of the provider's revocation responder. An attempt that never ran (it
+/// ended before starting or after a failed input) is never listed.
 ///
 /// Only [`AttemptLifecycle::fence_and_snapshot`] creates one, once per
 /// runtime; it has no public constructor and cannot be cloned.
@@ -932,8 +918,8 @@ impl LiveAttemptSnapshot {
 
 #[derive(Debug)]
 enum Slot<I> {
-    /// Claimed by one exchange before its AGR1 (ADR-069 R11 Amendment 1,
-    /// item P8): `request` is the exchange's SPX1 digest. `changed` wakes
+    /// Claimed by one exchange before its AGR1: `request` is the exchange's
+    /// SPX1 digest. `changed` wakes
     /// the repeats waiting on it when the slot is converted or removed.
     Claimed {
         request: [u8; 32],
@@ -975,7 +961,7 @@ enum Slot<I> {
     },
     /// Reconciled: cancel and execute requests for the attempt are unknown
     /// from now on, and a repeated reconcile that names the same grant
-    /// replays `evidence`, built once (ADR-069 R15 §3.4).
+    /// replays `evidence`, built once.
     Reconciled {
         grant: [u8; 32],
         evidence: ReconciliationEvidence,
@@ -988,9 +974,7 @@ enum Cleaned {
     /// Cleanup was not proved; the lifecycle is quarantined.
     Unproved,
     /// The attempt ended before anything was committed: TME1
-    /// `cleanup.result = 2`. R9 §4.6.1 names only a withdrawal; the owner
-    /// decision of 2026-11-16 (Redmine #443, journal 22592) also uses it for
-    /// a post-AGR1 input failure.
+    /// `cleanup.result = 2`.
     NothingCommitted,
     /// Cleanup was proved and the intent removed.
     Proved,
@@ -1031,8 +1015,8 @@ impl<I> Slot<I> {
 struct Table<I> {
     slots: BTreeMap<[u8; 16], Slot<I>>,
     live: usize,
-    // The request ledger of this runtime (ADR-069 R15 N11): the request
-    // self-digest of each recorded SPX1, SCQ1 and SRQ1 request ID, whose
+    // The request ledger stores the self-digest of each recorded SPX1, SCQ1
+    // and SRQ1 request ID, whose
     // domain names its operation.
     requests: BTreeMap<[u8; 16], [u8; 32]>,
     // How many SCQ1 and SRQ1 entries each attempt holds; they live with its
@@ -1113,7 +1097,7 @@ impl<I> Table<I> {
 /// `Some(Err(attempt_id))` for a claim the fence voids, and `Some(Ok(_))`,
 /// the wait for its end, for a started run. A granted or unstarted attempt
 /// is kept: its ending records the cancellation with nothing committed
-/// (ADR-069 R11 Amendment 1, item P8).
+/// and retains its response.
 fn revoke<I>(
     attempt_id: [u8; 16],
     slot: &mut Slot<I>,
@@ -1153,7 +1137,7 @@ pub struct AttemptLifecycle<I = VerifiedStagedInput> {
     #[cfg(test)]
     before_begin: BeginHook<I>,
     // Test-only: how many reconciliation-evidence tuples were built, so a
-    // test can prove each attempt's is built once (ADR-069 R15 §3.4).
+    // test can prove each attempt's evidence is built once.
     #[cfg(test)]
     evidence_built: std::sync::atomic::AtomicUsize,
 }
@@ -1223,15 +1207,15 @@ impl<I> AttemptLifecycle<I> {
     }
 
     /// Fence this runtime for recovery and snapshot its live attempts: the
-    /// exact identity handoff to the sealed recovery (#349).
+    /// exact identity handoff to sealed recovery.
     ///
     /// Admission closes permanently first: no attempt is admitted afterwards,
     /// the registry commits no new intent and the staging ledger issues no
     /// new grant. Every claim before its AGR1 is voided. An attempt whose
     /// AGR1 was converted but whose run has not started is cancelled by
     /// revocation and kept: its owner records its ending with nothing
-    /// committed, so it still gets a stored response (ADR-069 R11 Amendment
-    /// 1, item P8). Every running attempt is cancelled; the snapshot is
+    /// committed, so it still gets a stored response. Every running attempt is
+    /// cancelled; the snapshot is
     /// taken only once each of those ended, within its watchdog and cleanup
     /// budget, so no unit can
     /// start or directory disappear after it. Every attempt that started and
@@ -1331,7 +1315,7 @@ impl<I> AttemptLifecycle<I> {
 
 /// The claimed SPX1 digest of the granted attempt `attempt_id` whose AGR1
 /// digests to `grant`, and its first cancellation, if any; a fence never
-/// refuses it (ADR-069 R11 Amendment 1, item P8).
+/// refuses it.
 fn granted<I>(
     attempts: &Table<I>,
     attempt_id: [u8; 16],
@@ -1379,9 +1363,6 @@ impl<I> AttemptLifecycle<I> {
         Ok(EndedAttempt {
             attempt_id,
             admission,
-            // The first cancellation source wins (owner decision 2026-11-15,
-            // #443 journal 22319), and outranks every other outcome (ADR-069
-            // §8), even when the input fails afterwards.
             cancel_source,
             progress: AttemptProgress::InputFailed,
             cleanup: Ok(None),
@@ -1391,7 +1372,7 @@ impl<I> AttemptLifecycle<I> {
 
     /// Take exclusive ownership of `input`'s attempt. An owner dropped
     /// before its run signs the attempt's response with `signer` under
-    /// `admitted` (ADR-069 R15 §3.6 item 2(b)).
+    /// `admitted`.
     fn admit_input<'l, R: RuntimeAttestationSigner>(
         &'l self,
         input: I,
@@ -1441,12 +1422,11 @@ impl<I> AttemptLifecycle<I> {
 ///
 /// Dropping it before its run started ends the attempt with nothing
 /// committed and releases its admission, then signs and retains its
-/// terminal response in `Drop` (ADR-069 R15 §3.6 item 2(b)): an
-/// `UnavailableAfterAdmission` by the R9 §4.6.5 code 2 fallback, which
-/// quarantines, unless a cancellation was recorded first. The signer must be
-/// local and CPU-bound, and the owner is never dropped under the attempts
-/// lock. Dropping its run part-way quarantines the lifecycle first, then
-/// records the attempt as ended without proved cleanup and releases its
+/// terminal response in `Drop`. Without a recorded cancellation, the
+/// `UnavailableAfterAdmission` fallback quarantines the lifecycle. The signer
+/// must be local and CPU-bound, and the owner is never dropped under the
+/// attempts lock. Dropping its run part-way quarantines the lifecycle first,
+/// then records the attempt as ended without proved cleanup and releases its
 /// admission.
 #[derive(Debug)]
 pub struct OwnedAttempt<
@@ -1562,11 +1542,10 @@ impl<I, R: RuntimeAttestationSigner> Claim<'_, I, R> {
     }
 
     /// End an owner dropped before its run: nothing was committed, its
-    /// admission is released, and its response is signed and retained here
-    /// (ADR-069 R15 §3.6 item 2(b)). With no cancellation recorded, its
-    /// facts match no R9 §4.6.5 candidate, so it is the code 2 fallback,
-    /// which quarantines; a signing or clock fault is `Faulted` and
-    /// quarantines (R9 Amendment 1 change F). Nothing here panics.
+    /// admission is released, and its response is signed and retained here.
+    /// With no cancellation recorded, the unavailable-after-admission
+    /// fallback quarantines; a signing or clock fault is `Faulted` and also
+    /// quarantines. Nothing here panics.
     fn drop_unstarted(&mut self) {
         self.finished = true;
         let mut attempts = lock(&self.lifecycle.attempts);
@@ -1669,7 +1648,6 @@ impl<I, R: RuntimeAttestationSigner + Sync> OwnedAttempt<'_, I, R> {
             // reconciliation can remove it.
             Err(error) => (AttemptProgress::NotPrepared, Err(error.into())),
         };
-        // The cleanup returned, proved or not (R9 §4.6.6).
         let cleanup_finished_at = finished_at();
         let (progress, cleanup) = ended;
         let cleaned = cleanup
