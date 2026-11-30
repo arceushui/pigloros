@@ -29,6 +29,9 @@
 //! former materialization already holds is listed without being republished.
 //! The CPE1 is in the batch, outside the closure.
 //!
+//! A key no record of the batch names is refused: the keys are exactly the
+//! ones the records need.
+//!
 //! The CPE1 is tied to the Observation CPN1 and the COV1: the CES1 inputs of
 //! the Observation CPN1 (direct, or the leaves of its groups) are exactly the
 //! CES1s of the CPE1's rows, `SourceGenesis` is its sole input exactly when
@@ -47,8 +50,9 @@
 //! cannot be built (the CPN1 codec refuses it), so the extractor never sees
 //! one.
 //!
-//! The CAR1 host provenance of every record but a CES1 is the Observation
-//! CPN1's `provenance_digest`, the materialization's CPV1 digest; a CES1's is
+//! The CAR1 host provenance of every record but a CES1 is the
+//! materialization's CPV1 digest, the batch input's `provenance_digest`, which
+//! the Observation CPN1 carries too; a CES1's is
 //! its own logical digest (erratum item 14: the CPV1 commits to the CSB1,
 //! which holds the CES1 registration addresses, so it cannot be a CES1's
 //! provenance). A CES1's `owner_reference` is the catalogue owner of the
@@ -111,6 +115,9 @@ pub struct CommunityObservationBatchInputV1<'a> {
     /// The materialization's CSB1 digest, the cover of every record but the
     /// CES1s.
     pub scope_cover_digest: Hash,
+    /// The materialization's CPV1 digest: the provenance of the Observation
+    /// CPN1 and the CAR1 provenance of every record but a CES1.
+    pub provenance_digest: Hash,
     /// The CPE1's `authority_request_digest`, which both CPN1 kinds carry as
     /// their `authorization_digest`.
     pub authority_request_digest: Hash,
@@ -213,6 +220,8 @@ struct Read {
     magic: [u8; 4],
     facts: Facts,
     provenance: Hash,
+    /// The key operation that protected the record.
+    operation: CommunityArtifactOperationV1,
     record: CommunityProtectedRecordV1,
 }
 
@@ -256,15 +265,15 @@ const FAMILIES: [([u8; 4], Reader); 5] = [
 
 /// Verify one materialization's batch and prepare it.
 pub(super) fn prepare_observation(
-    input: CommunityObservationBatchInputV1<'_>,
+    input: &CommunityObservationBatchInputV1<'_>,
     keys: &[&CommunityArtifactProtectorV1],
 ) -> Result<CommunityArtifactBatchV1, Error> {
     if input.current_head != input.expected_head {
         return Err(Error::StaleFrontier);
     }
-    check_inputs(&input, keys)?;
-    let read = read_all(&input, keys)?;
-    check_set(&read, &input)?;
+    check_inputs(input, keys)?;
+    let read = read_all(input, keys)?;
+    check_set(&read, (input, keys))?;
     Ok(CommunityArtifactBatchV1 {
         #[cfg(target_os = "linux")]
         timeline: input.timeline,
@@ -351,6 +360,7 @@ fn read_record(
         magic,
         facts,
         provenance: authenticated.provenance,
+        operation: authenticated.header.operation,
         record: authenticated.record,
     })
 }
@@ -659,8 +669,14 @@ const fn ref_child(input: CommunityTypedInputRefV1<'_>) -> Result<Option<Child>,
 /// its ARD1s give (one COV1 and one Observation CPN1 then follow from the
 /// closure: a missing one leaves a child unresolved or no root, a second one
 /// is unreachable).
-fn check_set(read: &[Read], input: &CommunityObservationBatchInputV1<'_>) -> Result<(), Error> {
-    check_facts(read)?;
+fn check_set(
+    read: &[Read],
+    (input, keys): (
+        &CommunityObservationBatchInputV1<'_>,
+        &[&CommunityArtifactProtectorV1],
+    ),
+) -> Result<(), Error> {
+    check_facts(read, (input.provenance_digest, keys))?;
     let known = known_records(read, input)?;
     let edges = read
         .iter()
@@ -671,10 +687,30 @@ fn check_set(read: &[Read], input: &CommunityObservationBatchInputV1<'_>) -> Res
 
 /// What the records themselves must agree on: their roles, the provenance of
 /// the records but the CES1s, and each group's CIB1 and `InputIndex` CPN1.
-fn check_facts(read: &[Read]) -> Result<(), Error> {
+fn check_facts(
+    read: &[Read],
+    (provenance, keys): (Hash, &[&CommunityArtifactProtectorV1]),
+) -> Result<(), Error> {
     check_roles(read)?;
-    check_provenance(read)?;
+    check_provenance(read, provenance)?;
+    check_keys_used(read, keys)?;
     check_bundles(read)
+}
+
+/// Every key the caller supplies protected a record of the batch, so no key
+/// is provisioned beyond what the records need (R11.1(4)).
+fn check_keys_used(read: &[Read], keys: &[&CommunityArtifactProtectorV1]) -> Result<(), Error> {
+    let used = keys.iter().all(|key| {
+        let operation = CommunityArtifactOperationV1::Control(
+            key.key_intent().as_input().protection_operation_id,
+        );
+        read.iter().any(|read| read.operation == operation)
+    });
+    if used {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
 }
 
 /// What the resolved children must agree on: the partition of a grouped
@@ -728,17 +764,14 @@ fn observes(proof: &ProofFacts, node: &Read, (children, read): (&[usize], &[Read
     inputs == rows && (node.facts.genesis == 1) == rows.is_empty()
 }
 
-/// Every record but a CES1 carries the Observation CPN1's CAR1 provenance, the
-/// materialization's CPV1 digest.
-fn check_provenance(read: &[Read]) -> Result<(), Error> {
-    let expected = read
-        .iter()
-        .find(|read| read.facts.observation)
-        .map(|read| read.provenance);
+/// Every record but a CES1 carries the materialization's CPV1 digest as its CAR1
+/// provenance, the Observation CPN1's included (its own `provenance_digest` is
+/// bound to its CAR1's).
+fn check_provenance(read: &[Read], provenance: Hash) -> Result<(), Error> {
     if read
         .iter()
         .filter(|read| read.magic != *b"CES1")
-        .all(|read| Some(read.provenance) == expected)
+        .all(|read| read.provenance == provenance)
     {
         Ok(())
     } else {

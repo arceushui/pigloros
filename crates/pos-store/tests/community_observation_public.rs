@@ -1648,6 +1648,7 @@ struct Expect {
     root: TimelineId,
     operation_id: [u8; 16],
     cover: Hash,
+    provenance: Hash,
     authority: Hash,
 }
 
@@ -1809,6 +1810,7 @@ impl Minted {
             root: self.root,
             operation_id: self.operation_id,
             cover: self.cover,
+            provenance: self.provenance,
             authority: self.authority,
         }
     }
@@ -1905,6 +1907,7 @@ fn extract_inputs(
         operation_id: expect.operation_id,
         owner_binding_digest: COB,
         scope_cover_digest: expect.cover,
+        provenance_digest: expect.provenance,
         authority_request_digest: expect.authority,
         records: inputs,
         retained_sources: retained,
@@ -2097,6 +2100,7 @@ fn the_observation_extractor_refuses_a_stale_head() -> TestResult {
         operation_id: minted.operation_id,
         owner_binding_digest: COB,
         scope_cover_digest: minted.cover,
+        provenance_digest: minted.provenance,
         authority_request_digest: minted.authority,
         records: &inputs,
         retained_sources: &[],
@@ -2208,6 +2212,32 @@ fn the_observation_extractor_refuses_unknown_short_and_malformed_records() -> Te
         .iter()
         .all(|verdict| *verdict == Err(Error::InvalidEncoding)));
     assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(6));
+    Ok(())
+}
+
+/// A key no record names is refused: the keys are exactly the ones the
+/// records need, so a third cohort key beside the two that protected them
+/// refuses, and the two admit.
+#[test]
+fn a_key_no_record_names_is_refused() -> TestResult {
+    let minted = mint_batch()?;
+    let extra = cohort_key(
+        minted.root,
+        minted.operation_id,
+        (hash(0x61), minted.scope),
+        &CES_KINDS,
+    )?;
+    let records = whole(&minted);
+    let keys = [&minted.ces_key, &minted.union_key];
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &keys),
+        Ok(6)
+    );
+    let more = [keys[0], keys[1], &extra];
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &more),
+        Err(Error::InvalidBinding)
+    );
     Ok(())
 }
 
@@ -2356,6 +2386,7 @@ fn grouped_fixture() -> Fallible<Grouped> {
             root,
             operation_id,
             cover,
+            provenance,
             authority: authority_digest(&authority)?,
         },
         key,
@@ -2944,7 +2975,7 @@ fn an_observation_cpn1_with_an_empty_input_index_is_refused_over_a_cpe1_with_row
     )?;
     let records = [&minted.cov, &minted.proof, &node];
     assert_eq!(
-        extract_batch(&minted, &records, &[]),
+        extract_under(minted.expect(), (&records, &[]), &[&minted.union_key]),
         Err(Error::InvalidBinding)
     );
     Ok(())
@@ -3140,7 +3171,12 @@ fn the_observation_extractor_refuses_a_second_observation_or_cov1() -> TestResul
 #[test]
 fn an_empty_cut_is_admitted_by_the_observation_extractor() -> TestResult {
     let minted = mint_with(0, None)?;
-    assert_eq!(extract_batch(&minted, &whole(&minted), &[]), Ok(3));
+    let records = whole(&minted);
+    // No CES1: the CES1 cohort key protected nothing, so it is not supplied.
+    assert_eq!(
+        extract_under(minted.expect(), (&records, &[]), &[&minted.union_key]),
+        Ok(3)
+    );
     Ok(())
 }
 
@@ -3207,6 +3243,7 @@ fn mint_forked(wrong: bool) -> Fallible<Forked> {
         root: child,
         operation_id,
         cover: evidence.scope_binding_digest,
+        provenance: evidence.provenance_digest,
         authority: authority_digest(&authority)?,
     };
     Ok((expect, batch, [root_key, child_key, union_key]))
