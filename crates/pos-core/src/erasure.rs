@@ -1414,9 +1414,7 @@ impl ErasureContainmentGateV1 {
         lift_frozen: bool,
     ) -> Result<(), ErasureContainmentErrorV1> {
         if let Some(inventory) = authority.inventory.as_ref() {
-            return inventory
-                .authorize(timeline)
-                .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen));
+            return Self::inventory_verdict(inventory, timeline, lift_frozen);
         }
         if authority.blocked_timelines.contains(&timeline) {
             return Err(ErasureContainmentErrorV1::RecoveryUnavailable);
@@ -1447,15 +1445,33 @@ impl ErasureContainmentGateV1 {
                 continue;
             }
             matched = true;
-            state
-                .permit_protected_operation(scope)
-                .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))?;
+            Self::state_verdict(state, scope, lift_frozen)?;
         }
         if matched {
             Ok(())
         } else {
             Err(ErasureContainmentErrorV1::RecoveryUnavailable)
         }
+    }
+
+    fn inventory_verdict(
+        inventory: &ErasureVerifiedInventoryV1,
+        timeline: TimelineId,
+        lift_frozen: bool,
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        inventory
+            .authorize(timeline)
+            .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))
+    }
+
+    fn state_verdict(
+        state: &ErasureVerifiedStateV1,
+        scope: ErasureReferenceV1,
+        lift_frozen: bool,
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        state
+            .permit_protected_operation(scope)
+            .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))
     }
 
     fn lift_frozen_refusal(

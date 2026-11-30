@@ -16,6 +16,11 @@
 //! Gateway-signed revocation; this journal append is unsigned, so a frozen
 //! Timeline refuses closed until the signed append lands.
 //!
+//! Nothing in production admits `ConsentRevocationAppend` yet: it is the
+//! ADR-137 E1/E2 seam, covered by tests. A revocation on an `AccessFrozen`
+//! Timeline therefore maps to `Indeterminate` permanently until the
+//! Gateway-signed `consent.revoked.v1` append lands (#1577 remainder).
+//!
 //! Everything here stays test-support gated until owner activation (#1438).
 
 use std::time::Duration;
