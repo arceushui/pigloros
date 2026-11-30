@@ -13,6 +13,8 @@
 //!   which registers, activates and deletes the record in one commit;
 //! - [`SqliteStore::delete_subject_key_staging_record`], the last step of P5
 //!   for one of this store's own attempts;
+//! - [`SqliteStore::read_subject_key_staging_records`], a bounded, non-mutating
+//!   snapshot for adapter evidence;
 //! - [`SqliteStore::recover_subject_key_staging`], the store half of P5 at
 //!   owner start;
 //! - [`SqliteStore::subject_key_lifecycle`] and
@@ -128,6 +130,29 @@ pub struct SubjectKeyStagingRecordV1 {
     pub store_file_id: Vec<u8>,
 }
 
+/// The borrowed identity of a P3a staging record.
+///
+/// Keep the owner, epoch, and bound store encoding together when staging,
+/// registering, or releasing an attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubjectKeyStagingIdentityV1<'a> {
+    owner_id: &'a str,
+    epoch: u64,
+    store_file_id: &'a [u8],
+}
+
+impl<'a> SubjectKeyStagingIdentityV1<'a> {
+    /// Borrow one staging identity; the store validates its fields at use.
+    #[must_use]
+    pub const fn new(owner_id: &'a str, epoch: u64, store_file_id: &'a [u8]) -> Self {
+        Self {
+            owner_id,
+            epoch,
+            store_file_id,
+        }
+    }
+}
+
 /// The owner id of the owner's own signing identity (ADR-137 D4, amended).
 pub const OWNER_SIGNING_OWNER_ID: &str = "piglor-owner";
 
@@ -212,6 +237,28 @@ fn checked_store_file_id(bytes: &[u8]) -> Result<&[u8], CoreError> {
     Some(bytes)
         .filter(|bytes| (1..=MAX_STORE_FILE_ID_BYTES).contains(&bytes.len()))
         .ok_or_else(refusal)
+}
+
+struct CheckedStagingIdentityV1<'a> {
+    owner: OwnerIdV1,
+    stored_epoch: i64,
+    store_file_id: &'a [u8],
+}
+
+fn checked_staging_identity<'a>(
+    identity: &'a SubjectKeyStagingIdentityV1<'a>,
+) -> Result<CheckedStagingIdentityV1<'a>, CoreError> {
+    subject_owner(identity.owner_id)
+        .and_then(|owner| stored_epoch(identity.epoch).map(|epoch| (owner, epoch)))
+        .and_then(|(owner, stored_epoch)| {
+            checked_store_file_id(identity.store_file_id).map(|store_file_id| {
+                CheckedStagingIdentityV1 {
+                    owner,
+                    stored_epoch,
+                    store_file_id,
+                }
+            })
+        })
 }
 
 /// The identity of a `SubjectDataEncryption` owner and epoch.
@@ -380,7 +427,7 @@ impl SqliteStore {
         })
     }
 
-    /// P3 step 3: commit the staging record `(owner_id, epoch, store_file_id)`.
+    /// P3 step 3: commit one staging identity.
     ///
     /// In one `BEGIN IMMEDIATE`, insert the record for the bound store.
     /// `store_file_id` is the SNL1 encoding of the store's proven file
@@ -395,18 +442,21 @@ impl SqliteStore {
     /// transaction, and a failed write. Nothing is staged after a failure.
     pub fn commit_subject_key_staging_record(
         &self,
-        owner_id: &str,
-        epoch: u64,
-        store_file_id_bytes: &[u8],
+        identity: &SubjectKeyStagingIdentityV1<'_>,
     ) -> Result<(), CoreError> {
-        subject_owner(owner_id)
-            .and_then(|_| stored_epoch(epoch))
-            .and_then(|epoch| checked_store_file_id(store_file_id_bytes).map(|id| (epoch, id)))
-            .and_then(|(epoch, id)| {
-                self.staging_transaction(|store| {
-                    stored(store.conn.execute(INSERT_SQL, params![owner_id, epoch, id])).map(|_| ())
-                })
+        checked_staging_identity(identity).and_then(|checked| {
+            self.staging_transaction(|store| {
+                stored(store.conn.execute(
+                    INSERT_SQL,
+                    params![
+                        identity.owner_id,
+                        checked.stored_epoch,
+                        checked.store_file_id
+                    ],
+                ))
+                .map(|_| ())
             })
+        })
     }
 
     /// P3 step 6, the linearization point: register, activate and unstage.
@@ -430,42 +480,42 @@ impl SqliteStore {
     /// nothing and leaves the attempt to P5 at its next start.
     pub fn register_subject_key(
         &self,
-        owner_id: &str,
+        identity: &SubjectKeyStagingIdentityV1<'_>,
         timeline: TimelineId,
-        epoch: u64,
-        store_file_id_bytes: &[u8],
         root_material_digest: Hash,
     ) -> Result<(), CoreError> {
-        subject_owner(owner_id)
-            .and_then(|owner| stored_epoch(epoch).map(|stored| (owner, stored)))
-            .and_then(|(owner, stored)| {
-                checked_store_file_id(store_file_id_bytes).map(|id| (owner, stored, id))
+        checked_staging_identity(identity).and_then(|checked| {
+            self.staging_transaction(|store| {
+                require_no_erasure_fence_rows(&store.conn, timeline)
+                    .map_err(|_| refusal())
+                    .and_then(|()| store.available_subject_registry())
+                    .and_then(|mut registry| {
+                        registry
+                            .highest_epoch(&checked.owner, KeyRoleV1::SubjectDataEncryption)
+                            .is_none_or(|highest| identity.epoch > highest)
+                            .then(|| {
+                                registry.register_key(KeyRegistrationV1::new(
+                                    identity_of(checked.owner, identity.epoch),
+                                    root_material_digest,
+                                    None,
+                                ))
+                            })
+                            .and_then(Result::ok)
+                            .map(|_| registry)
+                            .ok_or_else(refusal)
+                    })
+                    .and_then(|registry| store.save_key_registry_in_transaction(&registry))
+                    .and_then(|()| {
+                        delete_record(
+                            &store.conn,
+                            identity.owner_id,
+                            checked.stored_epoch,
+                            checked.store_file_id,
+                        )
+                    })
+                    .and_then(|deleted| deleted.then_some(()).ok_or_else(refusal))
             })
-            .and_then(|(owner, stored, id)| {
-                self.staging_transaction(|store| {
-                    require_no_erasure_fence_rows(&store.conn, timeline)
-                        .map_err(|_| refusal())
-                        .and_then(|()| store.available_subject_registry())
-                        .and_then(|mut registry| {
-                            registry
-                                .highest_epoch(&owner, KeyRoleV1::SubjectDataEncryption)
-                                .is_none_or(|highest| epoch > highest)
-                                .then(|| {
-                                    registry.register_key(KeyRegistrationV1::new(
-                                        identity_of(owner, epoch),
-                                        root_material_digest,
-                                        None,
-                                    ))
-                                })
-                                .and_then(Result::ok)
-                                .map(|_| registry)
-                                .ok_or_else(refusal)
-                        })
-                        .and_then(|registry| store.save_key_registry_in_transaction(&registry))
-                        .and_then(|()| delete_record(&store.conn, owner_id, stored, id))
-                        .and_then(|deleted| deleted.then_some(()).ok_or_else(refusal))
-                })
-            })
+        })
     }
 
     /// The last step of P5 for one of this store's own attempts: delete the
@@ -484,18 +534,39 @@ impl SqliteStore {
     /// P5 recovery.
     pub fn delete_subject_key_staging_record(
         &self,
-        owner_id: &str,
-        epoch: u64,
-        store_file_id_bytes: &[u8],
+        identity: &SubjectKeyStagingIdentityV1<'_>,
     ) -> Result<(), CoreError> {
-        subject_owner(owner_id)
-            .and_then(|_| stored_epoch(epoch))
-            .and_then(|epoch| checked_store_file_id(store_file_id_bytes).map(|id| (epoch, id)))
-            .and_then(|(epoch, id)| {
-                self.staging_transaction(|store| {
-                    delete_record(&store.conn, owner_id, epoch, id).map(|_| ())
-                })
+        checked_staging_identity(identity).and_then(|checked| {
+            self.staging_transaction(|store| {
+                delete_record(
+                    &store.conn,
+                    identity.owner_id,
+                    checked.stored_epoch,
+                    checked.store_file_id,
+                )
+                .map(|_| ())
             })
+        })
+    }
+
+    /// Read every staging record without applying P5 recovery.
+    ///
+    /// This bounded, read-only snapshot preserves foreign and settled rows so
+    /// callers can inspect the table without changing the recovery state.
+    ///
+    /// # Errors
+    /// Fails closed for an absent or unreadable registry, an unparseable or
+    /// over-bound table, a caller that holds a transaction, and a failed read
+    /// transaction.
+    pub fn read_subject_key_staging_records(
+        &self,
+    ) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
+        self.staging_transaction(|store| {
+            store.available_subject_registry().and_then(|_| {
+                read_staging_rows(&store.conn)
+                    .map(|rows| rows.into_iter().map(|row| row.record).collect())
+            })
+        })
     }
 
     /// The store half of ADR-137 P5 at owner start.
