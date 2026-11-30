@@ -1,4 +1,4 @@
-//! Retained historical verification of one Plugin release (ADR-061 revision 2).
+//! Retained historical verification of one Plugin release.
 //!
 //! A release signed before its key was rotated or destroyed must stay
 //! verifiable: the registry retains the public key forever. This module
@@ -7,7 +7,7 @@
 //!
 //! 1. [`ReleaseSignatureMathV1`]: whether field 26 is a valid signature by the
 //!    registry's retained public key over the exact 32 raw release-digest
-//!    bytes under the ADR-065 role preimage `(owner, role 3, epoch)`.
+//!    bytes for the registry's retained `(owner, role 3, epoch)` key.
 //! 2. [`SigningKeyStateV1`]: what the key registry says about that identity.
 //! 3. [`CurrentAdmissionV1`]: always `NotEvaluated`. The verifier never
 //!    consults trust policy, revocation, the release's validity interval, or
@@ -22,10 +22,6 @@ use pos_plugin_release::VerifiedReleaseBundleV1;
 use crate::{digest_payload, signature_verifies};
 
 /// The signature-math fact. It says nothing about admission.
-///
-/// The enum is deliberately closed (no `#[non_exhaustive]`): the product is
-/// unreleased, so a later slice replaces it in place in a coordinated
-/// breaking change.
 ///
 /// A retained key that is not a usable curve point reports `Invalid`, the
 /// same as a wrong signature; only an absent key is `Unverifiable`.
@@ -42,10 +38,6 @@ pub enum ReleaseSignatureMathV1 {
 }
 
 /// The registry's current record of the claimed signing identity.
-///
-/// The enum is deliberately closed (no `#[non_exhaustive]`): the product is
-/// unreleased, so a later slice replaces it in place in a coordinated
-/// breaking change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SigningKeyStateV1 {
     /// The identity is the owner's active `PluginReleaseSigning` epoch.
@@ -67,10 +59,6 @@ pub enum SigningKeyStateV1 {
 /// validity interval, so the only honest report is that admission was not
 /// evaluated. Only the installer's admission path may decide installability.
 ///
-/// The enum is deliberately closed (no `#[non_exhaustive]`): the installer
-/// (#573) decides admission through its own receipt, and any change here is a
-/// coordinated breaking change, since the product is unreleased and types are
-/// replaced in place.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CurrentAdmissionV1 {
     /// No trust policy, revocation state, interval or clock was consulted.
@@ -132,13 +120,13 @@ impl HistoricalReleaseVerificationV1 {
 /// bytes. The retained public key is the one the registry keeps for
 /// `(owner, PluginReleaseSigning, epoch)`, including after rotation and
 /// destruction. The signed payload is the exact 32 raw release-digest bytes
-/// under the ADR-065 role-bound preimage. No trust policy, revocation record,
-/// validity interval or clock is consulted, so the report carries
+/// with the registry's role-bound verification. No trust policy, revocation
+/// record, validity interval or clock is consulted, so the report carries
 /// [`CurrentAdmissionV1::NotEvaluated`].
 ///
 /// # Errors
-/// Returns the strict decode, closure or digest failure of the closure; the
-/// installer (#573) must treat it as fail-closed. A bad signature or an
+/// Returns the strict decode, closure or digest failure of the closure. A
+/// caller must treat it as fail-closed. A bad signature or an
 /// absent key is a report, not an error.
 pub fn verify_plugin_release_historical_v1(
     bundle: &VerifiedReleaseBundleV1,

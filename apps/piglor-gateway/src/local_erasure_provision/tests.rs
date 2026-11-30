@@ -294,8 +294,6 @@ fn a_malformed_command_line_is_a_usage_error() {
     }
 }
 
-/// #1429 acceptance: provision, sign with the TPS1 root, and `local()`
-/// composes; an exact re-run emits the same bundle.
 #[test]
 fn a_provisioned_bundle_signed_by_its_root_composes() -> TestResult {
     let deployment = Deployment::new(&[])?;
@@ -556,8 +554,6 @@ fn the_unit_refuses_a_tps1_the_clock_has_passed() -> TestResult {
     Ok(())
 }
 
-/// ADR-134 §8: an offline writer refuses an unbound store, a store
-/// `migrate-mode` holds, and a path that is no store.
 #[test]
 fn provisioning_is_an_offline_writer() -> TestResult {
     let trust = Deployment::new(&[])?.trust()?;
@@ -708,10 +704,6 @@ fn refusals_have_stable_operator_messages() {
         assert!(error.to_string().contains(fragment), "{error}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Stores that already hold an erasure request.
-// ---------------------------------------------------------------------------
 
 use pos_core::{
     ErasureAcknowledgementProvenanceV1, ErasureAdministrativeResolutionV1,

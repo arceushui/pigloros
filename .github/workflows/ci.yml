@@ -1,6 +1,6 @@
 # PiglorOS CI — quality gates enforced for Rust-affecting changes and pushes to main.
 #
-# Gate policy (Redmine #100):
+# Gate policy:
 #   fmt          — cargo fmt --check (rustfmt)
 #   rustdoc      — cargo doc with rustdoc warnings denied
 #   test         — cargo nextest --all-features in 3 shards + doctests (no ignored
@@ -11,7 +11,6 @@
 #   cargo-crap   — no CRAP regressions; new functions score ≤30
 #   audit        — cargo-audit (CVE advisories)
 #   deny         — cargo-deny (licenses, bans, sources)
-#   notices      — third-party notice bundle from the locked graphs (#545)
 #   unsafe       — workspace unsafe_code = "forbid" plus the source-based
 #                  owner-bridge unsafe policy (owner-bridge-policies job)
 #   asan         — address sanitizer on nightly
@@ -187,9 +186,6 @@ jobs:
           else
             printf 'conformance=false\n' >> "$GITHUB_OUTPUT"
           fi
-      # The Linux owner U-tier (ADR-110 E20, Redmine #1476) is scoped the same
-      # way as the native Windows lane below: only an explicit 'false' from
-      # successful detection, with no truncated or renamed files, skips it.
       - name: Resolve the owner U-tier scope
         id: owner_uhid
         env:
@@ -842,9 +838,6 @@ jobs:
       - name: Exercise unsupported recipient export decryption boundary
         run: cargo test -p pos-store --test recipient_export_decryption_unsupported_public --locked -- --include-ignored
 
-  # ADR-061 revision 4 compatibility prototype (#539): rebuild the
-  # compatibility Components from source with pinned toolchains and require
-  # the committed fixtures byte for byte.
   plugin-component-fixtures:
     name: plugin-component-fixtures
     needs: ci_change_scope
@@ -878,9 +871,6 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
-  # The third-party notice bundle (#545) from the locked graphs and the
-  # committed third_party/notices texts. The reusable workflow is the one
-  # generator that any future binary release must also call.
   third-party-notices:
     name: third-party-notices
     needs: ci_change_scope
@@ -926,10 +916,6 @@ jobs:
     permissions:
       contents: read
 
-  # The Linux owner U-tier (ADR-110 E20 LG, Redmine #1476) runs a kernel uhid
-  # virtual FIDO device on a hosted runner, beside every other stage. Only
-  # cargo-crap (which merges its LCOV) and ci-gate depend on it. Pull requests
-  # run it only for Linux-owner changes; every other event always runs it.
   owner-ctap-uhid:
     name: owner-ctap-uhid
     needs: [ci_change_scope]
@@ -982,9 +968,6 @@ jobs:
             python scripts/owner_bridge_windows_cov_ignore.py > "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
           test -s "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
 
-  # The provider binary doubles as the ADR-069 release launcher, which must be a
-  # self-contained static ELF: no PT_INTERP, no dynamic section (owner decision
-  # Q9.10). Build it for both supported architectures and inspect the result.
   static-launcher:
     name: static-launcher
     needs: *preflight-stage-needs
@@ -1975,9 +1958,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The image ships the third-party notice bundle (#798), exactly as
-      # deploy.yml builds it; this job never pushes. The bundle lands in the
-      # build context, where the Dockerfile COPYs it.
       - name: Download the third-party notice bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2262,10 +2242,10 @@ jobs:
         run: python scripts/test_rust_test_policy.py
       - name: Test the Air-Gapped test namespace helpers
         run: python scripts/test_air_gapped_seccomp_exec.py
-      - name: Check the community Plugin handoff READMEs
+      - name: Check current community Plugin adapter documentation
         run: |
-          python scripts/check_handoff_readme.py
-          python scripts/test_check_handoff_readme.py
+          python scripts/check_plugin_adapter_docs.py
+          python scripts/test_check_plugin_adapter_docs.py
       - name: Check PMF1 golden vectors match their generator
         run: python scripts/generate_pmf1_golden_vectors.py --check
       - name: Check independent owner-bridge codec vectors

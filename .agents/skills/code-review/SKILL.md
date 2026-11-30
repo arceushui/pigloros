@@ -135,6 +135,10 @@ Send a single message with two `Agent` tool calls. Use the `general-purpose` sub
 - For source-analysis policy, verify cfg/test classification in every consumer,
   including raw coverage and complexity inventories. For security, inspect actual
   alert results and configuration reachability, not only analyzer execution.
+- Flag newly added internal tracking breadcrumbs (`ADR-NNN`, `#NNN` ticket IDs,
+  `Wave N` labels, or historical "until #NNN" narration) in source comments,
+  rustdocs, or client-facing docs/contracts; those belong in commit messages, PR
+  descriptions, and internal docs (`docs/evidence/`, `AGENTS.md`, `CONTEXT.md`).
 
 **Spec sub-agent prompt** — include:
 

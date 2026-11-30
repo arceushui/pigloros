@@ -1,9 +1,8 @@
-//! The Scenario Room resources of Gateway v1 (#1398, parent #303).
+//! Scenario Room resources for Gateway v1.
 //!
-//! A client authors a declarative ADR-041 descriptor; the Gateway decides the
-//! operation through the C3 seam (every `persona` participant must be an
-//! actor the Principal's grant covers, #303 decision 3a), and the store
-//! worker admits it as one immutable revision
+//! A client authors a declarative descriptor. The Gateway checks that each
+//! `persona` participant is covered by the Principal's grant, and the store
+//! worker admits the operation as one immutable revision
 //! ([`crate::executor::scenario_room`]). The response is the
 //! `ScenarioRoomRevision` resource: the frozen envelope, the admitted
 //! descriptor and the committed Event receipt.
@@ -114,7 +113,7 @@ impl From<RoomStoreErrorV1> for ProblemV1 {
     }
 }
 
-/// A refusal of the ADR-041 descriptor seam.
+/// A refusal while validating or admitting a Scenario Room descriptor.
 struct RoomAdmissionErrorV1(ScenarioRoomErrorV1);
 
 impl From<RoomAdmissionErrorV1> for ProblemV1 {
@@ -458,7 +457,7 @@ impl Gateway {
     }
 
     /// The denial of the consent `privacy_export_ref` names, as the
-    /// decision of `permit` pinned it (#303 decision 2a), with the authorizer
+    /// decision of `permit` pinned it, with the authorizer
     /// to record it: a consent the acting Principal does not hold is
     /// `consent-invalid` (ADN1 outcome `ConsentMissing`), a revoked one
     /// `revoked` (`RevokedAtFence`). Only the in-process harness composition
@@ -482,7 +481,7 @@ impl Gateway {
     ///
     /// The consent is read as the decision of `permit` pinned it. This is
     /// the check of [`Self::room_consent_denial`], which a Decision Preview
-    /// also makes on its bound room's consent (ADR-140 D6).
+    /// also applies to its bound room's consent.
     ///
     /// # Errors
     /// A refusal that yields no recordable denial fails closed with
@@ -721,9 +720,9 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The Plugins a room may name: the reviewed host catalogue entry the
-/// Gateway ships, described without registering or running it (#303 owner
-/// decision of 2026-11-15), so rooms work before an EPF1 is installed.
+/// The Plugins a room may name from the Gateway's host catalogue. Describing
+/// this catalogue does not register or run a Plugin, so rooms work before an
+/// EPF1 is installed.
 pub(crate) fn room_catalogue() -> ScenarioRoomCatalogueV1 {
     crate::FrozenGatewayActionConfiguration::resolve(std::iter::empty())
         .ok()

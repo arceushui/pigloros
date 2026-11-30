@@ -42,11 +42,17 @@ const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 /// A Tokio Unix stream whose read half seals descriptors at receipt.
 #[derive(Debug)]
-pub(super) struct SealedUnixSocket(UnixStream);
+pub(super) struct SealedUnixSocket {
+    stream: UnixStream,
+    frame: Frame,
+}
 
 impl SealedUnixSocket {
-    pub(super) const fn new(stream: UnixStream) -> Self {
-        Self(stream)
+    pub(super) fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            frame: Frame::default(),
+        }
     }
 }
 
@@ -57,14 +63,23 @@ impl Socket for SealedUnixSocket {
     const CAN_TRANSFER_FDS: bool = true;
 
     fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
-        let (read, write) = self.0.into_split();
+        let (read, write) = self.stream.into_split();
         (
             SealedReadHalf {
                 stream: read,
-                frame: Frame::default(),
+                frame: self.frame,
             },
             SealedWriteHalf(write),
         )
+    }
+
+    fn join(read: Self::ReadHalf, write: Self::WriteHalf) -> zlink::Result<Self> {
+        let SealedReadHalf { stream, frame } = read;
+        let SealedWriteHalf(write) = write;
+        stream
+            .reunite(write)
+            .map(|stream| Self { stream, frame })
+            .map_err(|error| zlink::Error::from(io::Error::other(error)))
     }
 }
 
@@ -97,7 +112,7 @@ impl ReadHalf for SealedReadHalf {
     }
 }
 
-/// The write half: each zlink message leaves in one `sendmsg`.
+/// The write half: each zlink write leaves in one `sendmsg`.
 #[derive(Debug)]
 pub(super) struct SealedWriteHalf(OwnedWriteHalf);
 
@@ -107,7 +122,7 @@ impl WriteHalf for SealedWriteHalf {
         buf: &[u8],
         fds: &[impl AsFd],
         _credentials: Option<&PassedCredentials>,
-    ) -> impl Future<Output = zlink::Result<()>> {
+    ) -> impl Future<Output = zlink::Result<usize>> {
         // Borrow the descriptors up front so the future holds only Send data.
         let descriptors: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
         let socket: &UnixStream = self.0.as_ref();
@@ -115,7 +130,6 @@ impl WriteHalf for SealedWriteHalf {
             socket
                 .async_io(Interest::WRITABLE, || send(socket, buf, &descriptors))
                 .await
-                .and_then(|sent| whole_message(sent, buf.len()))
                 .map_err(zlink::Error::from)
         }
     }
@@ -222,15 +236,6 @@ fn send(socket: &UnixStream, message: &[u8], descriptors: &[BorrowedFd<'_>]) -> 
     }
 }
 
-/// One message per `sendmsg`: a short write is a transport failure.
-fn whole_message(sent: usize, expected: usize) -> io::Result<()> {
-    if sent == expected {
-        Ok(())
-    } else {
-        Err(io::Error::from(io::ErrorKind::WriteZero))
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -306,13 +311,38 @@ mod tests {
         assert_eq!(frame.state, FrameState::Defective);
     }
 
-    #[test]
-    fn a_short_write_is_a_transport_failure() {
-        assert!(whole_message(7, 7).is_ok());
-        assert_eq!(
-            whole_message(6, 7).err().map(|error| error.kind()),
-            Some(io::ErrorKind::WriteZero)
-        );
+    #[tokio::test]
+    async fn joining_halves_preserves_the_reply_frame() -> TestResult {
+        tokio::task::yield_now().await;
+        let (local, _peer) = StdUnixStream::pair()?;
+        local.set_nonblocking(true)?;
+        let socket = SealedUnixSocket::new(UnixStream::from_std(local)?);
+        let (mut read, write) = socket.split();
+        read.frame.accept(
+            &[b'r', b'e', b'p', b'l', b'y', 0],
+            ReturnFlags::empty(),
+            false,
+            Vec::new(),
+        )?;
+
+        let socket = SealedUnixSocket::join(read, write)?;
+        assert_eq!(socket.frame.state, FrameState::Complete);
+        assert_eq!(socket.frame.message, b"reply");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn joining_halves_from_different_streams_is_rejected() -> TestResult {
+        tokio::task::yield_now().await;
+        let (first, _first_peer) = StdUnixStream::pair()?;
+        let (second, _second_peer) = StdUnixStream::pair()?;
+        first.set_nonblocking(true)?;
+        second.set_nonblocking(true)?;
+        let (read, _) = SealedUnixSocket::new(UnixStream::from_std(first)?).split();
+        let (_, write) = SealedUnixSocket::new(UnixStream::from_std(second)?).split();
+
+        assert!(SealedUnixSocket::join(read, write).is_err());
+        Ok(())
     }
 
     #[tokio::test]

@@ -34,8 +34,6 @@ use rusqlite::{params, Connection};
 
 const HOST_SEED: [u8; 32] = [7; 32];
 
-/// ADR-106 r3: an admitted Fork needs an available bound erasure gate, so
-/// Fork fixtures bind the open test gate (as `LedgerStore::fork` tests do).
 fn bind_open_gate<S: EventStore>(store: &mut S) -> Result<(), Box<dyn Error>> {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     Ok(())
@@ -3244,8 +3242,6 @@ fn sqlite_fcc1_commits_far1_and_rolls_back_rejected_operations() -> Result<(), B
     assert_fcc1_and_atomic_recovery(&mut SqliteStore::open_in_memory()?)
 }
 
-/// ADR-136 §1: an FCC1 child inherits its parent's owner, read in the
-/// commit's transaction, and the child of an unowned parent stays unowned.
 fn assert_fcc1_child_inherits_the_parent_owner<S>(store: &mut S) -> Result<(), Box<dyn Error>>
 where
     S: ForkAdmissionAuthorityBootstrapPortV1 + ForkAdmissionAuthorityPortV1 + EventStore,
@@ -5350,15 +5346,10 @@ fn sqlite_reopen_rejects_a_different_host_key_and_prior_sessions() -> Result<(),
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// ADR-106 revision 3: admitted Fork erasure containment and parent visibility.
-// ---------------------------------------------------------------------------
-
 use pos_core::{ErasureGate as _, ErasureVerifiedInventoryQueryV1 as _};
 
 type AdmissionResult = Result<ForkAdmissionOperationResultV1, pos_core::ForkAdmissionErrorV1>;
 
-/// Every adapter capability the revision 3 acceptance vectors use.
 trait AdmittedForkStore:
     EventStore
     + ForkAdmissionAuthorityBootstrapPortV1
@@ -5471,7 +5462,6 @@ impl AdmittedForkFixture {
         Ok(ForkAdmissionHostCommandV1::from_canonical_cbor(&fac1)?)
     }
 
-    /// Execute through the unfenced ADR-106 method.
     fn execute<S: ForkAdmissionAuthorityPortV1>(
         &self,
         store: &mut S,
@@ -5609,7 +5599,6 @@ fn sqlite_store_at_with(
     Ok((SqliteStore::open_with_options(&path, options)?, path))
 }
 
-/// T1, T7, T8: permit-method containment, publication and exact recovery.
 fn assert_admitted_fork_transition_contract<S: AdmittedForkStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -5695,8 +5684,6 @@ fn admitted_fork_transition_contract_has_adapter_parity() -> Result<(), Box<dyn 
     Ok(())
 }
 
-/// T3: an absent, geographic, or geographic-and-frozen parent is the same
-/// `ParentChanged` on both methods, before any erasure decision.
 fn assert_parent_visibility_precedes_containment<S: AdmittedForkStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -5741,8 +5728,6 @@ fn invisible_parents_are_parent_changed_on_both_adapters() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// T4 and T5: without an available bound gate the unfenced method only
-/// returns exact committed results or `ErasureContainmentUnavailable`.
 fn assert_unfenced_forks_fail_closed_without_an_available_gate<S: AdmittedForkStore>(
     mut stores: impl FnMut(&str) -> Result<S, Box<dyn Error>>,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -5768,20 +5753,17 @@ fn assert_unfenced_forks_fail_closed_without_an_available_gate<S: AdmittedForkSt
     Ok(labels)
 }
 
-/// T4, T5 and T6 on a store whose production gate requires topology permits.
 fn assert_permit_requiring_store_contract<S: AdmittedForkStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let parent = store.create_timeline("r3-permit-parent")?;
     let gate = Arc::new(ErasureContainmentGateV1::new_fail_closed());
     store.bind_erasure_gate(Arc::clone(&gate))?;
-    // T5: POC1 through the unfenced method still commits.
     let fixture = AdmittedForkFixture::open(store, 241, true)?;
     let gate_pair = (gate.as_ref(), gate.as_ref());
     let command = fixture.fork(store, 242, parent.id(), "r3-permit-child", u64::MAX)?;
     let target = (Hash::from_bytes([242; 32]), parent.id());
     let mut labels = Vec::new();
-    // T4: no verified inventory is installed yet.
     let (result, published) = fixture.in_transition(store, gate_pair, target, &command);
     assert!(!published);
     labels.push(admission_label(&result));
@@ -5790,10 +5772,8 @@ fn assert_permit_requiring_store_contract<S: AdmittedForkStore>(
         Arc::new(inventory),
         pos_core::ErasureRecoveryLimitsV1::from_maximum_requests(4)?,
     )?;
-    // T5: an absent FCC1 through the unfenced method writes nothing.
     labels.push(admission_label(&fixture.execute(store, &command)));
     labels.push(admission_label(&fixture.recover(store, 242)?));
-    // T6: POC1 through the permit method is not a topology mutation.
     let principal = principal_command(
         store,
         &fixture.host,
@@ -5809,7 +5789,6 @@ fn assert_permit_requiring_store_contract<S: AdmittedForkStore>(
     let (result, published) = fixture.in_transition(store, gate_pair, target, &command);
     assert!(published);
     labels.push(admission_label(&result));
-    // T5: the committed FCC1 is still exactly recoverable without a permit.
     labels.push(admission_label(&fixture.execute(store, &command)));
     let later = fixture.fork(store, 244, parent.id(), "r3-permit-later", u64::MAX)?;
     labels.push(admission_label(&fixture.execute(store, &later)));
@@ -5881,7 +5860,6 @@ fn permit_requiring_stores_admit_forks_only_inside_a_verified_transition(
     Ok(())
 }
 
-/// T6: the context must bind this FCC1, this gate and a bound store.
 fn assert_context_binds_this_fcc1<S: AdmittedForkStore>(
     store: &mut S,
     unbound: &mut S,
@@ -5949,7 +5927,6 @@ fn admitted_fork_context_binds_one_fcc1_on_both_adapters() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// T10: under a frozen parent every earlier ADR-106 rule still wins.
 fn assert_containment_precedence_under_a_frozen_parent<S: AdmittedForkStore>(
     store: &mut S,
     unbound_owner: &mut S,
@@ -6071,8 +6048,6 @@ fn sqlite_committed_corruption_and_clock_rollback_precede_containment() -> Resul
     Ok(())
 }
 
-/// T11: a busy write lock is reported without a partial graph, the gate
-/// fence is released, and the next transition admits the Fork.
 #[test]
 fn sqlite_admitted_fork_under_an_external_write_lock_releases_the_gate_fence(
 ) -> Result<(), Box<dyn Error>> {
@@ -6115,7 +6090,6 @@ fn sqlite_admitted_fork_under_an_external_write_lock_releases_the_gate_fence(
     Ok(())
 }
 
-/// T12: a committed admitted Fork survives close, reopen and a later freeze.
 #[test]
 fn sqlite_admitted_fork_is_recovered_after_reopen_and_freeze() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
@@ -6153,13 +6127,8 @@ fn sqlite_admitted_fork_is_recovered_after_reopen_and_freeze() -> Result<(), Box
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// ADR-109 revision 9 (A11): permit-bearing delivery execution parity.
-// ---------------------------------------------------------------------------
-
 type DeliveryResult = Result<ForkDeliveryExecutionV1, ForkDeliveryJournalErrorV1>;
 
-/// Every adapter capability the revision 9 delivery vectors use.
 trait AdmittedDeliveryStore: AdmittedForkStore + ForkAdmissionDeliveryJournalPortV1 {}
 
 impl<T> AdmittedDeliveryStore for T where T: AdmittedForkStore + ForkAdmissionDeliveryJournalPortV1 {}
@@ -6191,10 +6160,6 @@ impl AdmittedForkFixture {
         claim_delivery(store, &self.session, tuple, "permit-bearing")
     }
 
-    /// Execute through the ADR-109 r9 permit-bearing delivery method inside
-    /// `gate_pair.0`'s topology transition with a context minted by
-    /// `gate_pair.1` for `target`, then publish the store's verified-empty
-    /// successor inventory after a commit.
     fn deliver_in_transition<S: AdmittedDeliveryStore>(
         &self,
         store: &mut S,
@@ -6264,8 +6229,6 @@ fn delivery_state<S: ForkAdmissionDeliveryJournalPortV1>(
     })
 }
 
-/// ADR-106 r3 T1 and the r9 context-binding vectors through the delivery
-/// journal: every definite rejection deletes Pending and writes nothing.
 fn assert_permit_delivery_rejections<S: AdmittedDeliveryStore>(
     store: &mut S,
     fixture: &AdmittedForkFixture,
@@ -6276,13 +6239,11 @@ fn assert_permit_delivery_rejections<S: AdmittedDeliveryStore>(
     let absent = TimelineId::new();
     let mut labels = Vec::new();
     for (operation, parent, target) in [
-        // T1: a frozen parent is contained.
         (162, frozen, (Hash::from_bytes([162; 32]), frozen)),
         // The context was minted for another operation.
         (163, open, (Hash::from_bytes([200; 32]), open)),
         // The context was minted for another parent.
         (164, open, (Hash::from_bytes([164; 32]), frozen)),
-        // T3: an absent parent is ParentChanged before any erasure decision.
         (167, absent, (Hash::from_bytes([167; 32]), absent)),
     ] {
         let claim = fixture.claim_delivery(store, fork, operation)?;
@@ -6297,8 +6258,6 @@ fn assert_permit_delivery_rejections<S: AdmittedDeliveryStore>(
     Ok(labels)
 }
 
-/// A11: pre-write refusals, the committed T7 path and T8 recovery through
-/// the permit-bearing delivery method.
 fn assert_permit_delivery_contract<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6334,8 +6293,6 @@ fn assert_permit_delivery_contract<S: AdmittedDeliveryStore>(
     labels.push(delivery_state(store, &fixture.session, owner)?);
     store.cancel_pending_fork_delivery(&fixture.session, owner)?;
 
-    // T7: a proven-unaffected parent commits, Pending becomes Uncertain in
-    // the same transaction, and the successor is published first.
     let claim = fixture.claim_delivery(store, pos_core::ForkAdmissionOperationKindV1::Fork, 166)?;
     let admitted = fixture.fork(store, 166, open, "r9-admitted-child", u64::MAX)?;
     let target = (Hash::from_bytes([166; 32]), open);
@@ -6369,7 +6326,6 @@ fn assert_permit_delivery_contract<S: AdmittedDeliveryStore>(
     assert!(!fenced.published);
     labels.push(delivery_label(&fenced.result));
 
-    // T8: after a later freeze FRP1 still returns the original receipt.
     gate.freeze_timeline_for_test(open);
     labels.push(admission_label(&fixture.recover(store, 166)?));
     Ok(labels)
@@ -6409,9 +6365,6 @@ fn permit_bearing_delivery_has_adapter_parity() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// A11 pre-write refusals: a stale session or foreign policy is Corrupt, an
-/// FCC1 for another tuple is Conflict, and an unrepresentable owner fence is
-/// Fenced, all before the write boundary opens.
 fn assert_permit_delivery_refuses_before_writing<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6496,15 +6449,6 @@ impl AdmittedForkFixture {
     }
 }
 
-// ADR-106 r3 T2 (a parent affected by an active request that is not yet
-// frozen) cannot be built through this seam: included scopes exist only once
-// a request's freeze commits them, so a store fixture can only freeze. The
-// verdict is pinned at gate/context level by pos-core
-// `admitted_fork_context_binds_one_fcc1_and_its_fenced_parent_verdict`.
-
-/// A11 T3 through the delivery journal: a geographic parent, and one that is
-/// also frozen, are `ParentChanged` before any erasure decision; Pending is
-/// deleted and nothing is written.
 fn assert_permit_delivery_hides_invisible_parents<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6553,10 +6497,6 @@ fn permit_bearing_delivery_hides_invisible_parents_on_both_adapters() -> Result<
     Ok(())
 }
 
-/// A11 T4 and T5 through the delivery journal on a store whose production
-/// gate requires topology permits: without a verified inventory the permit
-/// method is a definite containment rejection, a new FCC1 through the
-/// unfenced method is too, and a POC1 through the unfenced method commits.
 fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     store: &mut S,
 ) -> Result<Vec<String>, Box<dyn Error>> {
@@ -6567,7 +6507,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     let fork = pos_core::ForkAdmissionOperationKindV1::Fork;
     let mut labels = Vec::new();
 
-    // T4: no verified inventory is installed.
     let claim = fixture.claim_delivery(store, fork, 190)?;
     let command = fixture.fork(store, 190, parent, "r9-permit-child", u64::MAX)?;
     let target = (Hash::from_bytes([190; 32]), parent);
@@ -6576,7 +6515,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     labels.push(delivery_label(&delivered.result));
     labels.push(delivery_state(store, &fixture.session, claim)?);
 
-    // T5: an absent FCC1 through the unfenced method writes nothing.
     let claim = fixture.claim_delivery(store, fork, 190)?;
     labels.push(delivery_label(
         &fixture.deliver_unfenced(store, claim, &command),
@@ -6584,7 +6522,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     labels.push(delivery_state(store, &fixture.session, claim)?);
     labels.push(admission_label(&fixture.recover(store, 190)?));
 
-    // T5: a POC1 through the unfenced method commits.
     let owner = fixture.claim_delivery(
         store,
         pos_core::ForkAdmissionOperationKindV1::PrincipalOwner,
@@ -6607,9 +6544,6 @@ fn assert_permit_requiring_delivery_contract<S: AdmittedDeliveryStore>(
     Ok(labels)
 }
 
-/// A11 T4 on the default unbound store and on a poisoned gate: a context
-/// from a gate the store is not bound to, and the unfenced method under a
-/// poisoned gate, are definite containment rejections that delete Pending.
 fn assert_unavailable_gates_reject_deliveries<S: AdmittedDeliveryStore>(
     unbound: &mut S,
     poisoned: &mut S,
@@ -6680,10 +6614,6 @@ fn permit_requiring_and_unavailable_gates_have_delivery_parity() -> Result<(), B
     Ok(())
 }
 
-/// A11 T10 through the delivery journal: under a frozen parent every earlier
-/// ADR-106 rule still wins, and an exact retry returns the original receipt.
-/// The `SQLite`-only committed-corruption and clock-rollback rows are in
-/// `sqlite_permit_delivery_corruption_and_clock_rollback_precede_containment`.
 fn assert_permit_delivery_precedence<S: AdmittedDeliveryStore>(
     store: &mut S,
     unbound_owner: &mut S,
@@ -6765,9 +6695,6 @@ fn permit_bearing_delivery_keeps_containment_precedence_on_both_adapters(
     Ok(())
 }
 
-/// A11 T10 (`SQLite` rows): committed corruption precedes `Conflict` and
-/// containment, and a clock rollback precedes containment, through the
-/// delivery journal; both delete Pending and write nothing.
 #[test]
 fn sqlite_permit_delivery_corruption_and_clock_rollback_precede_containment(
 ) -> Result<(), Box<dyn Error>> {
@@ -6821,11 +6748,6 @@ fn sqlite_permit_delivery_corruption_and_clock_rollback_precede_containment(
     Ok(())
 }
 
-/// A11 T11 with a real external write lock: another connection holds
-/// `BEGIN IMMEDIATE` while the delivery runs. Pre-write checks answer
-/// without touching the lock, the write boundary fails definitely with
-/// nothing written and Pending retained, and once the lock is gone the gate
-/// fence has been released: the next transition commits and publishes.
 #[test]
 fn sqlite_permit_delivery_under_an_external_write_lock_releases_the_gate_fence(
 ) -> Result<(), Box<dyn Error>> {
