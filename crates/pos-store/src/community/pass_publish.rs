@@ -353,20 +353,15 @@ impl MemoryCommunityDomainV1 {
             metadata.copy.to_canonical_cbor(),
             failure.copy.to_canonical_cbor(),
         ];
-        let mut plaintexts: Vec<(CommunityMetadataSchemaV1, &[u8])> = vec![
-            (CommunityMetadataSchemaV1::Cri1, request.as_slice()),
-            (CommunityMetadataSchemaV1::Cpr1, pass.as_slice()),
-            (CommunityMetadataSchemaV1::Cci1, copies[0].as_slice()),
-            (CommunityMetadataSchemaV1::Cci1, copies[1].as_slice()),
-        ];
-        plaintexts.extend(
-            inputs
-                .observation
-                .unwrap_or(&[])
-                .iter()
-                .map(|(schema, plaintext)| (*schema, plaintext.as_slice())),
+        let plaintexts = reserve_records(
+            [
+                request.as_slice(),
+                pass.as_slice(),
+                copies[0].as_slice(),
+                copies[1].as_slice(),
+            ],
+            inputs,
         );
-        plaintexts.push((CommunityMetadataSchemaV1::Csi1, inputs.successor));
         let mut sealed = seal_records(&mut metadata.key, &scope, &plaintexts)?;
         let selection = sealed.pop().ok_or(Error::EvidenceUnavailable)?;
         Ok((sealed, selection))
@@ -418,6 +413,21 @@ impl MemoryCommunityDomainV1 {
         }
     }
 
+    /// Retain the materialization's cohort keys open in the vault and give
+    /// back its COA1s (none for a Reserve that reuses).
+    fn retain_cohorts(
+        &mut self,
+        observation: Option<PreparedObservationV1>,
+    ) -> Vec<CommunityArtifactAdmissionV1> {
+        observation.map_or_else(Vec::new, |observation| {
+            for cohort in observation.cohorts {
+                let id = cohort.intent().as_input().protection_operation_id;
+                self.keys.insert(id, cohort);
+            }
+            observation.admissions
+        })
+    }
+
     /// The atomic commit: the keys stay open, the successor CSI1 is the
     /// selection from now on, the inventory generation advances once and
     /// the pass state, record and pending entry are applied.
@@ -434,13 +444,7 @@ impl MemoryCommunityDomainV1 {
         let failure_id = prepared.failure.intent().as_input().protection_operation_id;
         self.keys.insert(metadata_id, prepared.metadata);
         self.keys.insert(failure_id, prepared.failure);
-        let admissions = prepared.observation.map_or_else(Vec::new, |observation| {
-            for cohort in observation.cohorts {
-                let id = cohort.intent().as_input().protection_operation_id;
-                self.keys.insert(id, cohort);
-            }
-            observation.admissions
-        });
+        let admissions = self.retain_cohorts(prepared.observation);
         self.selection = Some((metadata_id, prepared.selection));
         self.inventory_generation += 1;
         self.reserve_publications.insert(
@@ -493,6 +497,29 @@ struct SealInputsV1<'a> {
     successor: &'a [u8],
     /// The materialization's metadata plaintexts, if the Reserve mints.
     observation: Option<&'a [MetadataRecordV1]>,
+}
+
+/// The Reserve's metadata records in sealing order: the CRI1, the CPR1, both
+/// keys' CCI1s, the materialization's records and the successor CSI1.
+fn reserve_records<'a>(
+    [request, pass, metadata_copy, failure_copy]: [&'a [u8]; 4],
+    inputs: &'a SealInputsV1<'a>,
+) -> Vec<(CommunityMetadataSchemaV1, &'a [u8])> {
+    let mut plaintexts: Vec<(CommunityMetadataSchemaV1, &[u8])> = vec![
+        (CommunityMetadataSchemaV1::Cri1, request),
+        (CommunityMetadataSchemaV1::Cpr1, pass),
+        (CommunityMetadataSchemaV1::Cci1, metadata_copy),
+        (CommunityMetadataSchemaV1::Cci1, failure_copy),
+    ];
+    plaintexts.extend(
+        inputs
+            .observation
+            .unwrap_or(&[])
+            .iter()
+            .map(|(schema, plaintext)| (*schema, plaintext.as_slice())),
+    );
+    plaintexts.push((CommunityMetadataSchemaV1::Csi1, inputs.successor));
+    plaintexts
 }
 
 /// The pass metadata key and the failure cohort key, each with its CCI1.
