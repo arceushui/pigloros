@@ -39,11 +39,45 @@ impl DurableEnrollmentStore {
                     .save_key_registry(&KeyRegistryStateV1::new())
                     .map(|()| store)
             })
-            .map(|store| Self {
-                store,
-                file,
-                timelines: timelines.into_iter().collect(),
+            .map(|store| Self::over(store, file, timelines))
+    }
+
+    /// A store bound to `file` over the already provisioned `SQLite` file at
+    /// `path`, as an owner restart reopens it.
+    pub(super) fn reopen(
+        path: &str,
+        file: BoundStoreFile,
+        timelines: impl IntoIterator<Item = (EntityId, TimelineId)>,
+    ) -> Result<Self, CoreError> {
+        SqliteStore::open(path).map(|store| Self::over(store, file, timelines))
+    }
+
+    /// A store bound to `file` over a durable file that holds an empty P1
+    /// registry.
+    pub(super) fn create(
+        path: &str,
+        file: BoundStoreFile,
+        timelines: impl IntoIterator<Item = (EntityId, TimelineId)>,
+    ) -> Result<Self, CoreError> {
+        SqliteStore::open(path)
+            .and_then(|mut store| {
+                store
+                    .save_key_registry(&KeyRegistryStateV1::new())
+                    .map(|()| store)
             })
+            .map(|store| Self::over(store, file, timelines))
+    }
+
+    fn over(
+        store: SqliteStore,
+        file: BoundStoreFile,
+        timelines: impl IntoIterator<Item = (EntityId, TimelineId)>,
+    ) -> Self {
+        Self {
+            store,
+            file,
+            timelines: timelines.into_iter().collect(),
+        }
     }
 
     /// The `(owner_id, epoch)` records bound to this store, in order.

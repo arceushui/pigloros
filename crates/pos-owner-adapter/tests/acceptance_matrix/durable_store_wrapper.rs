@@ -8,8 +8,8 @@ use pos_owner_adapter::enrollment::{EnrollmentStore, SubjectKeyRegistration};
 use pos_owner_adapter::unlock::UnlockStore;
 
 use super::{
-    entity, owner, timeline, DurableEnrollmentStore, Registered, SubjectId, TestResult, FILE,
-    OTHER, REGISTRY, SUBJECT,
+    entity, owner, timeline, DurableEnrollmentStore, Registered, Sandbox, SubjectId, TestResult,
+    FILE, OTHER, REGISTRY, SUBJECT,
 };
 
 const DIGEST: [u8; 32] = [3; 32];
@@ -110,6 +110,37 @@ fn registering_consumes_the_record_and_raises_the_ceiling() -> TestResult {
     assert_eq!(
         store.registered_root_material_digest(&owner(SUBJECT), subject, 2),
         Err(REGISTRY)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reopened_store_keeps_its_staging_record_and_registration() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let path = sandbox.0.join("owner.sqlite3");
+    let path = path.to_str().ok_or("non-UTF-8 path")?;
+    let timelines = [(entity(SUBJECT), timeline(SUBJECT))];
+    let mut first = DurableEnrollmentStore::create(path, FILE, timelines)?;
+    assert_eq!(first.commit_staging_record(&owner(SUBJECT), 1), Ok(FILE.id));
+    drop(first);
+
+    // A restart after P3 step 3 finds the record and no registration.
+    let mut second = DurableEnrollmentStore::reopen(path, FILE, timelines)?;
+    assert_eq!(second.staging_records()?, [(owner(SUBJECT), 1)]);
+    assert!(second.registrations()?.is_empty());
+    assert_eq!(second.register(&registration(1)), Ok(()));
+    drop(second);
+
+    // A restart after step 6 finds the registration and no record.
+    let mut third = DurableEnrollmentStore::reopen(path, FILE, timelines)?;
+    assert!(third.staging_records()?.is_empty());
+    assert_eq!(
+        third.registered_root_material_digest(&owner(SUBJECT), entity(SUBJECT), 1),
+        Ok(DIGEST)
+    );
+    assert_eq!(
+        third.registry_epoch_ceiling(&owner(SUBJECT), entity(SUBJECT)),
+        Ok(1)
     );
     Ok(())
 }
