@@ -45,10 +45,6 @@ impl TomlLedgerStore {
             Err(e) => return Err(LedgerError::Io(e)),
         };
         let mut paths: Vec<PathBuf> = rd
-            // Entries that fail mid-iteration are skipped: every collected
-            // path is read explicitly below, so real files still surface
-            // errors loudly — and no untestable branch remains (coverage
-            // policy: delete, don't exempt).
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("toml"))
@@ -193,9 +189,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn resolutions_read_dir_failure_is_io_error() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
-        // Create predictions dir so the first read_dir_toml succeeds.
         std::fs::create_dir_all(tmp.path().join("predictions"))?;
-        // Make resolutions a file so the second read_dir_toml fails.
         std::fs::write(tmp.path().join("resolutions"), "not a dir")?;
         let store = TomlLedgerStore::new(tmp.path());
         let err = store.load("2026-07-25").err().ok_or("expected error")?;
@@ -356,7 +350,6 @@ mod tests {
         }
         let (mut store, tmp) = make_store()?;
         let id = store.register(contract::sample_new_prediction("2026-08-01"))?;
-        // Make resolutions/ read-only so write_toml fails.
         std::fs::create_dir_all(tmp.path().join("resolutions"))?;
         std::fs::set_permissions(
             tmp.path().join("resolutions"),
@@ -371,7 +364,6 @@ mod tests {
             .err()
             .ok_or("expected error")?;
         assert!(matches!(err, LedgerError::Io(_)));
-        // Restore permissions so TempDir cleanup doesn't fail.
         std::fs::set_permissions(
             tmp.path().join("resolutions"),
             std::fs::Permissions::from_mode(0o755),

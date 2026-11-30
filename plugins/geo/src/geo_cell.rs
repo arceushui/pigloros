@@ -252,7 +252,6 @@ impl CanonicalH3Index {
     }
 }
 
-/// Pure-Rust H3 reference adapter. It exposes no h3o types.
 #[derive(Serialize)]
 struct GeoCellWireV1<'a> {
     index: &'a str,

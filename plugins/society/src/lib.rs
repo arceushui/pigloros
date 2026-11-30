@@ -180,8 +180,6 @@ impl Plugin for SocietyPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory: every protected
-// candidate builds a fresh `SocietyReducer` here and keeps only the reducer.
 #[cfg(feature = "installed-factory")]
 impl pos_runtime::InstalledPluginFactoryV1 for SocietyPlugin {
     type Configuration = ();
@@ -414,7 +412,6 @@ mod tests {
             state.get("last.trust").and_then(serde_json::Value::as_f64),
             Some(1.0)
         );
-        // Other dimensions untouched.
         assert_eq!(
             state
                 .get("count.opinion")

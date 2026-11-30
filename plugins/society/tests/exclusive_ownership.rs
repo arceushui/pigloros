@@ -20,7 +20,6 @@ impl<T, E: std::fmt::Debug> TestValueExt<T> for Result<T, E> {
     }
 }
 
-/// A second, independent declarer of one Event type.
 struct Declarer {
     id: PluginId,
     name: &'static str,
