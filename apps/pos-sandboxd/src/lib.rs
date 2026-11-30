@@ -776,8 +776,8 @@ fn recovery_peer_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
     }
 }
 
-/// `terminal-hold`: the unit's `ExecStopPost=` command (proposed ADR-069 R17-E7). It waits, creates
-/// nothing and reads nothing, and exits with status 0 after `TERMINAL_HOLD_LIMIT` unless the broker
+/// `terminal-hold`: the unit's `ExecStopPost=` command. It waits, creates nothing and reads
+/// nothing, and exits with status 0 after `TERMINAL_HOLD_LIMIT` unless the broker
 /// ended it first.
 #[cfg(target_os = "linux")]
 fn terminal_hold_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {

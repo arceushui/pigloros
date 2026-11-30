@@ -2040,8 +2040,8 @@ async fn watched(
 }
 
 /// The `ExecStopPost=` hold keeps the cgroup populated for as long as the broker has not ended it
-/// (proposed ADR-069 R17-E7), so the attempt ends when the unit reports its main phase ended, long before
-/// the watchdog, and nothing is killed.
+/// so the attempt ends when the unit reports its main phase ended, long before the watchdog, and
+/// nothing is killed.
 #[tokio::test]
 async fn an_attempt_ends_when_the_unit_leaves_its_main_phase_though_the_hold_populates_the_cgroup(
 ) -> TestResult {

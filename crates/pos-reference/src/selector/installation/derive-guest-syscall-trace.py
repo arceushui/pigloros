@@ -1,4 +1,4 @@
-"""Resolve the syscall numbers of an audit trace to names (ADR-069 R17, #444).
+"""Resolve syscall numbers in a captured guest audit trace to names.
 
 Two commands, both reproducible from this directory alone:
 

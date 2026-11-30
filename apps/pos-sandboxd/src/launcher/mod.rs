@@ -56,7 +56,7 @@ use self::{environment::LaunchEnvironment, host::ProcessHost};
 /// The one launcher-mode argument.
 pub const LAUNCH_BARRIER_MODE: &str = "launch-barrier";
 
-/// The argument of the unit's `ExecStopPost=` hold (proposed ADR-069 R17-E7).
+/// The argument of the unit's `ExecStopPost=` hold.
 ///
 /// The binary stays alive, in the attempt cgroup, without touching anything, so that systemd keeps
 /// the cgroup readable in the unit's `stop-post` state until the broker has read its counters and
@@ -72,8 +72,8 @@ pub const TERMINAL_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_s
 /// The exit status of a launcher that did not run the adapter: one status from 64 per closed
 /// failure.
 ///
-/// The launcher's standard error is `/dev/null` (ADR-069 R10 section 4.2), so a failure leaves no
-/// diagnostic in the unit. The status is the only trace of the reason, and the unit's
+/// The launcher's standard error is `/dev/null`, so a failure leaves no diagnostic in the unit.
+/// The status is the only trace of the reason, and the unit's
 /// `ExecMainStatus` shows it. The set is closed and carries no path, descriptor or record byte:
 ///
 /// | Status | Failure |

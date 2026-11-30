@@ -14,7 +14,7 @@ const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
 const SETTLED_STATES: [&str; 2] = ["inactive", "failed"];
 /// A unit being stopped has run its main process to its end once it is `deactivating` in one of
 /// these `SubState`s: its `Result`, `ExecMainCode` and `ExecMainStatus` are final, and the
-/// `ExecStopPost=` hold may still keep its cgroup (proposed ADR-069 R17-E7).
+/// `ExecStopPost=` hold may still keep its cgroup.
 const DEACTIVATING: &str = "deactivating";
 const STOP_POST_SUB_STATES: [&str; 4] = [
     "stop-post",
@@ -24,7 +24,7 @@ const STOP_POST_SUB_STATES: [&str; 4] = [
 ];
 
 /// Whether a service `SubState` is one in which the unit has no main process left to wait for:
-/// the stop-post states, or a finished unit's (proposed ADR-069 R17-E7).
+/// the stop-post states, or a finished unit's.
 pub(super) fn past_main_phase(sub_state: &str) -> bool {
     STOP_POST_SUB_STATES.contains(&sub_state) || matches!(sub_state, "failed" | "dead")
 }
@@ -1035,8 +1035,8 @@ mod tests {
     }
 
     /// A unit being stopped has run its main process to its end once it is `deactivating` in
-    /// `stop-post` or later (the hold of proposed ADR-069 R17-E7 may still run); any other `deactivating`
-    /// or `active` unit is still running its main process or killing what it left behind.
+    /// `stop-post` or later (the hold may still run); any other `deactivating` or `active` unit is
+    /// still running its main process or killing what it left behind.
     #[tokio::test]
     async fn a_deactivating_unit_past_its_main_process_is_settled() -> TestResult {
         for sub_state in [

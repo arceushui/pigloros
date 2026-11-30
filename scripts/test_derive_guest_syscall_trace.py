@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify pinned syscall tables and re-derive names from the raw guest traces (ADR-069 R17, #444).
+"""Verify pinned syscall tables and re-derive names from captured guest traces.
 
 The exact table bytes and derived traces are pinned. The derivation's own refusals (an unknown or
 ambiguous number, a malformed line) are exercised too.

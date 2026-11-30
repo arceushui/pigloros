@@ -25,7 +25,7 @@ const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
 const TERMINAL_HOLD_ARGUMENT: &str = "terminal-hold";
 /// `TimeoutStopUSec`: twice the hold's own limit (`crate::launcher::TERMINAL_HOLD_LIMIT`, 30 s), so
 /// the hold always ends by itself before systemd's stop timeout would fire, and a stuck or dead
-/// broker never leaves a unit in `stop-post` for systemd's 90 s default (proposed ADR-069 R17-E7).
+/// broker never leaves a unit in `stop-post` for systemd's 90 s default.
 const TIMEOUT_STOP_USEC: u64 = 60_000_000;
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
@@ -362,7 +362,7 @@ impl LauncherInvocation {
 }
 
 impl LauncherInvocation {
-    /// The `ExecStopPost=` value (proposed ADR-069 R17-E7): the same bind-mounted launcher in its
+    /// The `ExecStopPost=` value: the same bind-mounted launcher in its
     /// `terminal-hold` mode, which keeps the unit's cgroup populated until the broker has read it.
     /// A failure of the hold is ignored, so it never changes the unit's result.
     fn exec_stop_post() -> Vec<(String, Vec<String>, bool)> {

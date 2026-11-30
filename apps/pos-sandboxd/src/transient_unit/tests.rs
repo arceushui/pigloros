@@ -229,7 +229,7 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
 }
 
 /// The `ExecStopPost=` command is the launcher in its `terminal-hold` mode, with the ignore-failure
-/// flag, right after `ExecStart=` (proposed ADR-069 R17-E7).
+/// flag, right after `ExecStart=`.
 #[test]
 fn exec_stop_post_is_the_terminal_hold_after_exec_start() -> Result<(), Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
@@ -255,7 +255,7 @@ fn exec_stop_post_is_the_terminal_hold_after_exec_start() -> Result<(), Box<dyn 
 }
 
 /// The stop timeout is pinned at twice the hold's own limit, so the hold ends first and a lost
-/// broker never wedges the unit for systemd's default (proposed ADR-069 R17-E7).
+/// broker never wedges the unit for systemd's default.
 #[test]
 fn the_stop_timeout_is_pinned_above_the_holds_own_limit() -> Result<(), Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
@@ -364,7 +364,7 @@ fn exec_stop_post(request: &TransientUnitRequest) -> Vec<(String, Vec<String>, b
 
 /// Any other path, argument vector, ignore-failure flag or command list read back for
 /// `ExecStopPost=` is refused, as for `ExecStart=`: a hold that is not the launcher's own, or that
-/// can change the unit's result, must not pass (proposed ADR-069 R17-E7).
+/// can change the unit's result, must not pass.
 #[test]
 fn verifier_rejects_a_substituted_exec_stop_post() -> Result<(), Box<dyn Error>> {
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;

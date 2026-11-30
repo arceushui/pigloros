@@ -160,8 +160,8 @@ pub trait UnitHost {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Whether systemd has ended the unit's main phase: the main process is gone, systemd killed
-    /// whatever it left behind, and only the `ExecStopPost=` hold may remain in the cgroup, which
-    /// it keeps (proposed ADR-069 R17-E7). That is the unit's `stop-post` state or a later one.
+    /// whatever it left behind, and only the `ExecStopPost=` hold may remain in the cgroup. That is
+    /// the unit's `stop-post` state or a later one.
     ///
     /// # Errors
     /// Fails if the unit's state cannot be read.
@@ -1679,9 +1679,8 @@ where
 
 /// Poll until the attempt's processes are gone (`true`) or `deadline` passes (`false`).
 ///
-/// They are gone when systemd reports the unit's main phase ended (`stop-post` or later: the
-/// `ExecStopPost=` hold keeps the cgroup populated, so it is never empty first, proposed ADR-069 R17-E7) or
-/// when the cgroup is observed empty. A state read that fails, or does not return before the
+/// They are gone when systemd reports the unit's main phase ended (`stop-post` or later), or when
+/// the cgroup is observed empty. A state read that fails, or does not return before the
 /// deadline, only leaves the cgroup observation to decide.
 async fn wait_ended<H>(
     host: &H,

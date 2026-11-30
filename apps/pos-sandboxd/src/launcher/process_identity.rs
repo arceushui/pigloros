@@ -1,4 +1,4 @@
-//! Pidfd identities of processes (ADR-069 LPV1 `provider-pidfd-identity`).
+//! Pidfd identities of observed processes.
 //!
 //! The launcher cannot name the provider by uid or pid: with `PrivateUsersEx=self` the provider's
 //! root is unmapped in the unit's user namespace, and with `PrivatePIDs=yes` its pid is not
