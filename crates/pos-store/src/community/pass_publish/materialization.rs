@@ -18,9 +18,9 @@
 
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_event_source_authority_digest_v1,
-    CommunityArtifactAdmissionV1, CommunityAuthorityEvidenceV1, CommunityKeyIntentInputV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1, CommunityNativeNodeReferenceV1,
-    CommunityOriginalProvenanceV1, CommunityScopeBindingV1,
+    CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityAuthorityEvidenceV1,
+    CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1,
+    CommunityNativeNodeReferenceV1, CommunityOriginalProvenanceV1, CommunityScopeBindingV1,
 };
 use pos_core::{
     ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, Hash, OwnerIdV1, TimelineId,
@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 
 use super::super::extractor::{
     prepare_community_artifact_batch_v1, CommunityArtifactBatchFormV1, CommunityArtifactBatchV1,
-    CommunityObservationBatchInputV1, CommunityRetainedSourceV1,
+    CommunityArtifactRecordInputV1, CommunityObservationBatchInputV1, CommunityRetainedSourceV1,
 };
 use super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::observation::{
@@ -248,33 +248,43 @@ impl MemoryCommunityDomainV1 {
         staged: &CommunityStagedReserveV1,
         (observation, request): (&CommunityObservationPublicationV1, Hash),
     ) -> Result<CommunityArtifactBatchV1, Error> {
-        let (timeline, _) = staged.key;
         let head = self
             .pass_states
-            .get(&timeline)
+            .get(&staged.key.0)
             .ok_or(Error::EvidenceUnavailable)?
             .head;
         let records = observation.staged.batch_records();
         let keys: Vec<&CommunityArtifactProtectorV1> = observation.keys.iter().collect();
-        let input = CommunityObservationBatchInputV1 {
+        let input = self.batch_input(staged, (observation, request), (&records, head));
+        prepare_community_artifact_batch_v1(
+            seal,
+            CommunityArtifactBatchFormV1::Observation(input),
+            &keys,
+        )
+    }
+
+    /// The extractor's input: the publication's facts, the domain's head of
+    /// T and the CRI1's expected head.
+    fn batch_input<'a>(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        (observation, request): (&'a CommunityObservationPublicationV1, Hash),
+        (records, head): (&'a [CommunityArtifactRecordInputV1<'a>], Hash),
+    ) -> CommunityObservationBatchInputV1<'a> {
+        CommunityObservationBatchInputV1 {
             store_incarnation: self.store_incarnation,
-            timeline,
+            timeline: staged.key.0,
             generation: staged.record.reserved.reservation.pass_key.generation(),
             operation_id: observation.operation_id,
             owner_binding_digest: observation.owner_binding_digest,
             scope_cover_digest: observation.evidence.scope_binding_digest,
             provenance_digest: observation.evidence.provenance_digest,
             authority_request_digest: request,
-            records: &records,
+            records,
             retained_sources: &observation.retained_sources,
             current_head: head,
             expected_head: staged.request.expected_head_digest,
-        };
-        prepare_community_artifact_batch_v1(
-            seal,
-            CommunityArtifactBatchFormV1::Observation(input),
-            &keys,
-        )
+        }
     }
 
     /// Publish the materialization's ARD1 rows: the one fallible mutating
@@ -406,10 +416,15 @@ fn check_cohort_keys(
     observation: &CommunityObservationPublicationV1,
     union_request: Hash,
 ) -> Result<(), Error> {
+    let bindings = KeyBindingsV1 {
+        union_request,
+        authority_rows: &observation.authority_rows,
+        source_scopes: &observation.source_scopes,
+    };
     let bound = observation
         .keys
         .iter()
-        .all(|key| key_is_bound(observation, union_request, key.key_intent().as_input()));
+        .all(|key| key_is_bound(&bindings, key.key_intent().as_input()));
     if bound {
         Ok(())
     } else {
@@ -417,22 +432,31 @@ fn check_cohort_keys(
     }
 }
 
-/// Whether `intent` is the union key's or one owning Timeline's CES1 key's.
-fn key_is_bound(
-    observation: &CommunityObservationPublicationV1,
-    union_request: Hash,
-    intent: &CommunityKeyIntentInputV1,
-) -> bool {
-    intent.authority_request_digest == union_request
-        || observation
-            .authority_rows
-            .iter()
-            .any(|(timeline, request)| {
-                *request == intent.authority_request_digest
-                    && observation
-                        .source_scopes
-                        .contains(&(*timeline, intent.scope_set_digest))
-            })
+/// What the cohort keys are bound to: the CPE1's authority digest and each
+/// owning Timeline's `read` request digest and source scope.
+pub(super) struct KeyBindingsV1<'a> {
+    pub(super) union_request: Hash,
+    pub(super) authority_rows: &'a [(TimelineId, Hash)],
+    pub(super) source_scopes: &'a [(TimelineId, Hash)],
+}
+
+/// Whether `intent` is bound for its role: a key allowing a
+/// `PreparedInvocation` is the union key and carries the union digest, any
+/// other is a CES1 key and carries the request and scope of the same owning
+/// Timeline.
+pub(super) fn key_is_bound(bound: &KeyBindingsV1<'_>, intent: &CommunityKeyIntentInputV1) -> bool {
+    if intent
+        .allowed_record_kinds
+        .contains(CommunityArtifactKindV1::PreparedInvocation)
+    {
+        return intent.authority_request_digest == bound.union_request;
+    }
+    bound.authority_rows.iter().any(|(timeline, request)| {
+        *request == intent.authority_request_digest
+            && bound
+                .source_scopes
+                .contains(&(*timeline, intent.scope_set_digest))
+    })
 }
 
 /// One metadata record to seal and its plaintext.

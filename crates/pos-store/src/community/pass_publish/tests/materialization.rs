@@ -10,12 +10,12 @@ use pos_core::community_lifecycle::{
     CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
     CommunityAuthorityEvidenceV1, CommunityClockBoundV1, CommunityDecisionRowV1,
     CommunityDurableBackendV1, CommunityDurableProfileInputV1, CommunityDurableProfileV1,
-    CommunityEventSourceV1, CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1,
-    CommunityMetadataEnvelopeV1, CommunityObjectBindingV1, CommunityOriginalProvenanceV1,
-    CommunityPassGraphTermsV1, CommunityProfileMemberV1, CommunityProfileRetentionV1,
-    CommunityProtectionSizesV1, CommunityRecordKindsV1, CommunityReducerBindingV1,
-    CommunityScopeBindingV1, CommunitySharedCountsV1, CommunitySourceCatalogueV1,
-    CommunitySourceSchemaRuleV1,
+    CommunityEventSourceV1, CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1, CommunityObjectBindingV1,
+    CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
+    CommunityReducerBindingV1, CommunityScopeBindingV1, CommunitySharedCountsV1,
+    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -31,6 +31,7 @@ use super::super::super::pass_writer::{
 };
 use super::super::super::sealer::SealedMetadataV1;
 use super::super::super::vault::VaultKeyV1;
+use super::super::materialization::{key_is_bound, KeyBindingsV1};
 use super::abort::{abort, seals};
 use super::{
     hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, FAILURE, HORIZON,
@@ -1027,19 +1028,21 @@ fn spent_attempt(
 
 /// A swap of one sealed record of the publication for another valid record of
 /// the same family, which hashes to another digest.
-fn other_csb1(bytes: &[u8]) -> Fallible<Zeroizing<Vec<u8>>> {
+fn other_csb1(bytes: &[u8]) -> Fallible<(Zeroizing<Vec<u8>>, Hash)> {
     let record = CommunityScopeBindingV1::from_canonical_cbor(bytes)?;
     let mut input = *record.as_input();
     input.evidence_not_after_micros -= 1;
-    Ok(CommunityScopeBindingV1::new(input)?.to_canonical_cbor())
+    let other = CommunityScopeBindingV1::new(input)?;
+    Ok((other.to_canonical_cbor(), other.digest()))
 }
 
 /// [`other_csb1`] for a CPV1.
-fn other_cpv1(bytes: &[u8]) -> Fallible<Zeroizing<Vec<u8>>> {
+fn other_cpv1(bytes: &[u8]) -> Fallible<(Zeroizing<Vec<u8>>, Hash)> {
     let record = CommunityOriginalProvenanceV1::from_canonical_cbor(bytes)?;
     let mut input = *record.as_input();
     input.evidence_not_after_micros -= 1;
-    Ok(CommunityOriginalProvenanceV1::new(input)?.to_canonical_cbor())
+    let other = CommunityOriginalProvenanceV1::new(input)?;
+    Ok((other.to_canonical_cbor(), other.digest()))
 }
 
 /// [`other_csb1`] for a CAU1, with its digest.
@@ -1053,21 +1056,38 @@ fn other_cau1(bytes: &[u8]) -> Fallible<(Zeroizing<Vec<u8>>, Hash)> {
 
 /// What refuses a publication whose sealed evidence is not the batch's: a CSB1,
 /// a CPV1 or a CAU1 that hashes to another digest than the one beside it, a
-/// CAU1 swapped with its digest while the COA1s still name the first, and a
-/// cohort key no record names.
-fn evidence_refusals() -> [Tamper; 5] {
+/// CAU1 swapped with its digest while the COA1s still name the first, a
+/// CSB1 or a CPV1 swapped with its digest while the records still bind the
+/// first, and a cohort key no record names.
+fn evidence_refusals() -> [Tamper; 7] {
     [
         |_, _, observation| {
             if let Some(observation) = observation {
-                if let Ok(bytes) = other_csb1(&observation.evidence.scope_binding) {
+                if let Ok((bytes, _)) = other_csb1(&observation.evidence.scope_binding) {
                     observation.evidence.scope_binding = bytes;
                 }
             }
         },
         |_, _, observation| {
             if let Some(observation) = observation {
-                if let Ok(bytes) = other_cpv1(&observation.evidence.provenance) {
+                if let Ok((bytes, _)) = other_cpv1(&observation.evidence.provenance) {
                     observation.evidence.provenance = bytes;
+                }
+            }
+        },
+        |_, _, observation| {
+            if let Some(observation) = observation {
+                if let Ok((bytes, digest)) = other_csb1(&observation.evidence.scope_binding) {
+                    observation.evidence.scope_binding = bytes;
+                    observation.evidence.scope_binding_digest = digest;
+                }
+            }
+        },
+        |_, _, observation| {
+            if let Some(observation) = observation {
+                if let Ok((bytes, digest)) = other_cpv1(&observation.evidence.provenance) {
+                    observation.evidence.provenance = bytes;
+                    observation.evidence.provenance_digest = digest;
                 }
             }
         },
@@ -1136,10 +1156,27 @@ type KeyedRefusal = (KeyFacts, Tamper, Error);
 /// materialization holds: the union key's authority, a CES1 key's authority
 /// and scope, a scope row of another Timeline, a retained edge of another
 /// class, of another digest and one nobody catalogued.
-fn keyed_refusals() -> [KeyedRefusal; 7] {
+fn keyed_refusals() -> [KeyedRefusal; 9] {
     let wrong = hash(0x44);
+    let union = community_event_source_authority_digest_v1(&authority_rows()).unwrap_or(wrong);
     let none: Tamper = |_, _, _| {};
     [
+        (
+            KeyFacts {
+                ces_authority: Some(union),
+                ..KeyFacts::default()
+            },
+            none,
+            Error::InvalidBinding,
+        ),
+        (
+            KeyFacts {
+                union_authority: Some(READ_REQUEST),
+                ..KeyFacts::default()
+            },
+            none,
+            Error::InvalidBinding,
+        ),
         (
             KeyFacts {
                 union_authority: Some(wrong),
@@ -1226,6 +1263,57 @@ fn a_cut_publication_with_unbound_keys_or_an_uncatalogued_ces_refuses() -> TestR
     Ok(())
 }
 
+/// A key intent allowing `kinds`, bound to `authority` and `scope`.
+fn intent_of(
+    kinds: &[CommunityArtifactKindV1],
+    authority: Hash,
+    scope: Hash,
+) -> CommunityKeyIntentInputV1 {
+    CommunityKeyIntentInputV1 {
+        protection_operation_id: [1; 16],
+        parent_operation: CommunityArtifactOperationV1::Control([2; 16]),
+        timeline: target(),
+        generation: GENERATION,
+        purpose: CommunityArtifactPurposeV1::ExecutionState,
+        scope_set_digest: scope,
+        evidence_not_after_micros: HORIZON,
+        allowed_record_kinds: kinds
+            .iter()
+            .fold(CommunityRecordKindsV1::empty(), |allowed, kind| {
+                allowed.with(*kind)
+            }),
+        member_slots: CommunityMemberSlotsV1::empty(),
+        material_fingerprint: hash(3),
+        authority_request_digest: authority,
+    }
+}
+
+/// With two owning Timelines a CES1 key is bound by the request and the scope
+/// of the same owner, and each role takes only its own pair: the union key
+/// the union digest, a CES1 key an owner's.
+#[test]
+fn a_cohort_key_is_bound_to_one_owner_and_its_role() {
+    let first = target();
+    let second = TimelineId::from_ulid(ulid::Ulid::from_bytes([0x79; 16]));
+    let rows = [(first, hash(0x91)), (second, hash(0x92))];
+    let scopes = [(first, hash(0x81)), (second, hash(0x82))];
+    let bound = KeyBindingsV1 {
+        union_request: hash(0x93),
+        authority_rows: &rows,
+        source_scopes: &scopes,
+    };
+    let ces =
+        |request: Hash, scope: Hash| key_is_bound(&bound, &intent_of(&CES_KINDS, request, scope));
+    let union = |request: Hash| key_is_bound(&bound, &intent_of(&UNION_KINDS, request, hash(0x71)));
+    assert!(ces(hash(0x91), hash(0x81)));
+    assert!(ces(hash(0x92), hash(0x82)));
+    assert!(!ces(hash(0x91), hash(0x82)));
+    assert!(!ces(hash(0x92), hash(0x81)));
+    assert!(!ces(hash(0x93), hash(0x81)));
+    assert!(union(hash(0x93)));
+    assert!(!union(hash(0x91)));
+}
+
 /// An Abort of the pass closes every cohort key its minting Reserve
 /// published, so none seals again (R16): the CES1 cohort key and the union
 /// key, which stay open until then.
@@ -1260,5 +1348,8 @@ fn an_abort_closes_the_cohort_keys_of_the_minted_materialization() -> TestResult
     for id in &ids {
         assert!(!seals(&mut case, *id)?);
     }
+    // The failure cohort key is not among the materialization's: it stays
+    // open, so the close is of the listed keys alone.
+    assert!(seals(&mut case, FAILURE)?);
     Ok(())
 }

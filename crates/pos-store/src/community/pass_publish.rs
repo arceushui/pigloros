@@ -440,17 +440,23 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// Retain the materialization's cohort keys open in the vault and give
-    /// back its COA1s (none for a Reserve that reuses).
+    /// back its COA1s and the keys' protection IDs (none for a Reserve that
+    /// reuses).
     fn retain_cohorts(
         &mut self,
         observation: Option<PreparedObservationV1>,
-    ) -> Vec<CommunityArtifactAdmissionV1> {
-        observation.map_or_else(Vec::new, |observation| {
-            for cohort in observation.cohorts {
-                let id = cohort.intent().as_input().protection_operation_id;
-                self.keys.insert(id, cohort);
-            }
-            observation.admissions
+    ) -> (Vec<CommunityArtifactAdmissionV1>, Vec<[u8; 16]>) {
+        observation.map_or_else(Default::default, |observation| {
+            let ids = observation
+                .cohorts
+                .into_iter()
+                .map(|cohort| {
+                    let id = key_id(&cohort);
+                    self.keys.insert(id, cohort);
+                    id
+                })
+                .collect();
+            (observation.admissions, ids)
         })
     }
 
@@ -462,20 +468,10 @@ impl MemoryCommunityDomainV1 {
         staged: CommunityStagedReserveV1,
         prepared: PreparedReserveV1,
     ) {
-        let metadata_id = prepared
-            .metadata
-            .intent()
-            .as_input()
-            .protection_operation_id;
-        let failure_id = prepared.failure.intent().as_input().protection_operation_id;
+        let (metadata_id, failure_id) = (key_id(&prepared.metadata), key_id(&prepared.failure));
         self.keys.insert(metadata_id, prepared.metadata);
         self.keys.insert(failure_id, prepared.failure);
-        let cohort_keys: Vec<[u8; 16]> = prepared
-            .observation
-            .iter()
-            .flat_map(PreparedObservationV1::key_ids)
-            .collect();
-        let admissions = self.retain_cohorts(prepared.observation);
+        let (admissions, cohort_keys) = self.retain_cohorts(prepared.observation);
         self.selection = Some((metadata_id, prepared.selection));
         self.inventory_generation += 1;
         self.reserve_publications.insert(
@@ -528,6 +524,11 @@ impl MemoryCommunityDomainV1 {
             },
         );
     }
+}
+
+/// The protection ID of `key`.
+const fn key_id(key: &VaultKeyV1) -> [u8; 16] {
+    key.intent().as_input().protection_operation_id
 }
 
 /// The Reserve's original evidence is not expired at `sample_micros`: its
