@@ -503,6 +503,11 @@ class ProducerShellTests(unittest.TestCase):
         # Every file the checker's inventory expects after a successful stage is written.
         self.assertEqual(recorded, checker.DAEMON_STAGE_FILES | checker.DAEMON_RUNTIME_FILES)
         self.assertEqual((case / "start-stderr").read_text(), "start-stderr line\n")
+        stage = next(line for line in calls.read_text().splitlines()
+                     if line.startswith("pos-sandboxd-conformance stage"))
+        self.assertRegex(stage, r"stage image\.raw signer\.der CN: 01 \S+/images/adapter \S+/spi1 "
+                                r"runtime-attestation\.ed25519 \S+/launcher \S+ "
+                                r"134217728 256 120000 1048576 16777216 honest$")
         # The sysctl the runtime starts under is read from the override file, not a constant.
         self.assertEqual((case / "fb-tunnels-sysctl").read_text(), "2\n")
         self.assertEqual((case / "stage-report").read_text(), f"staged\t{installed}\nunstaged\n")
@@ -957,6 +962,19 @@ class ProducerShellTests(unittest.TestCase):
             for case in vector["cases"] if case["runner"] == "single-execute"]
         self.assertEqual(seen, expected)
         self.assertEqual(len(set(ceilings.values())), len(ceilings), "distinct values catch a swap")
+
+    def test_every_stage_call_site_is_covered_and_the_guest_ceilings_are_the_stagers_bounds(self):
+        # Two call sites, each run by a test that checks its whole argument list: the daemon case
+        # above and the provider case. A third one fails here until it has its own test.
+        collector = COLLECTOR.read_text()
+        self.assertEqual(len(re.findall(r"pos-sandboxd-conformance stage ", collector)), 2)
+        # The ceilings the collector gives a case that is not a suite case are the stager's bounds.
+        stager = (ROOT / "apps/pos-sandboxd/src/packaged_conformance/stage.rs").read_text()
+        bounds = re.search(r"const GUEST_BOUNDS: \[u64; 5\] = \[(.*?)\];", stager, re.S).group(1)
+        literal = [int(eval(part.replace("_", ""), {"__builtins__": {}}))  # numbers and `*` only
+                   for part in bounds.replace("\n", " ").split(",") if part.strip()]
+        shown = self.shell.out('printf "%s\\n" "${GUEST_CEILINGS[@]}"', COLLECTOR).split()
+        self.assertEqual([int(value) for value in shown], literal)
 
     def test_a_failing_busctl_leaves_a_partial_line_and_the_collector_finishes(self):
         import check_qemu_closure_evidence as checker

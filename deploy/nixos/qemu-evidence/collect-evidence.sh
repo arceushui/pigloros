@@ -142,6 +142,10 @@ settled_new_devices() { # BEFORE FILE
 RUNTIME_ROOT=/run/pigloros
 STAGE_FIFO=/run/piglor-evidence-stage
 MOUNTINFO=/proc/self/mountinfo
+# The ceilings the stager takes after EXPORT_DIRECTORY for a case that is not a suite case, and
+# the most it accepts (GUEST_BOUNDS in apps/pos-sandboxd/src/packaged_conformance/stage.rs): memory
+# bytes, tasks, attempt watchdog ms, output bytes, work area bytes.
+GUEST_CEILINGS=(134217728 256 120000 1048576 16777216)
 DEVICE_POLLS=60
 # How many half-seconds the stager gets to report that it staged: 600 s, because staging
 # verifies the image and the first MountImage under aarch64 TCG has taken over 60 s; a case
@@ -262,7 +266,8 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
   # The stager writes the selector's side of the staged execution (SPX1, EVR1, EAI1) here.
   exports="$(mktemp -d)"
   pos-sandboxd-conformance stage "$2" "$3" "$4" "${images}/adapter" "${spi1}" "${RUNTIME_KEY_FILE}" \
-    "${launcher}" "${exports}" honest <"${fifo}" >"${dir}/stage-report" 2>"${dir}/stage-stderr" &
+    "${launcher}" "${exports}" "${GUEST_CEILINGS[@]}" honest <"${fifo}" >"${dir}/stage-report" \
+    2>"${dir}/stage-stderr" &
   pid=$!
   exec {control}>"${fifo}"
   for _ in $(seq 600); do
