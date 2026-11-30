@@ -1949,6 +1949,67 @@ fn revocation_exemption_leaves_every_other_operation_refused() -> Result<(), Era
     Ok(())
 }
 
+/// A containment state for request `request_byte` bound to scope member 7.
+fn containment_state_for_request(
+    request_byte: u8,
+    freeze_position: Option<u64>,
+) -> Result<ErasureVerifiedStateV1, ErasureErrorV1> {
+    let mut state = verified_state_for_containment(
+        ErasureLifecycleV1::AccessFrozen,
+        Some(scope()?),
+        Vec::new(),
+    )?;
+    state.state.request = reference(request_byte);
+    state.state.freeze_position = freeze_position;
+    Ok(state)
+}
+
+/// A gate holding one state per `(request, freeze position)`, with a Timeline
+/// bound to scope member 7.
+fn gate_with_containment_states(
+    states: &[(u8, Option<u64>)],
+) -> Result<(ErasureContainmentGateV1, TimelineId), ErasureErrorV1> {
+    let gate = ErasureContainmentGateV1::new_test_open();
+    for (request_byte, freeze_position) in states {
+        gate.publish_verified_state(containment_state_for_request(
+            *request_byte,
+            *freeze_position,
+        )?);
+    }
+    let timeline = TimelineId::new();
+    gate.bind_timeline(timeline, reference(7))
+        .map_err(|_| ErasureErrorV1::ProvenanceMissing)?;
+    Ok((gate, timeline))
+}
+
+#[test]
+fn revocation_append_refuses_when_a_later_state_is_unavailable() -> Result<(), ErasureErrorV1> {
+    let operation = ErasureProtectedOperationV1::ConsentRevocationAppend;
+    let (gate, timeline) = gate_with_containment_states(&[(1, Some(10)), (11, None)])?;
+    assert_eq!(
+        gate.authorize(timeline, operation),
+        Err(ErasureContainmentErrorV1::RecoveryUnavailable)
+    );
+    assert_eq!(
+        gate.authorize(timeline, ErasureProtectedOperationV1::Read),
+        Err(ErasureContainmentErrorV1::AccessFrozen)
+    );
+    Ok(())
+}
+
+#[test]
+fn revocation_append_is_admitted_when_every_state_is_frozen() -> Result<(), ErasureErrorV1> {
+    let (gate, timeline) = gate_with_containment_states(&[(1, Some(10)), (11, Some(12))])?;
+    assert_eq!(
+        gate.authorize(
+            timeline,
+            ErasureProtectedOperationV1::ConsentRevocationAppend
+        ),
+        Ok(())
+    );
+    Ok(())
+}
+
 #[test]
 fn revocation_append_is_admitted_on_a_timeline_marked_frozen() {
     let gate = ErasureContainmentGateV1::new_test_open();

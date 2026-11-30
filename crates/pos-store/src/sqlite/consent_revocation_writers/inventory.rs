@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     chain_coordinates, fence, read_raw, require, run_transaction, with_begin_retry, JournalRow,
-    Refusal, SqliteStore, ROW_COLUMNS, STATE_COMMITTED, STATE_PENDING,
+    Refusal, SqliteStore, ROW_COLUMNS, STATE_ABORTED, STATE_COMMITTED, STATE_PENDING,
 };
 use crate::sqlite::consent_revocation_checks::{
     revocation_binding, sql_integer, stitched_segments, Segment,
@@ -74,6 +74,11 @@ fn timeline_is_frozen(conn: &Connection, row: &JournalRow) -> Result<bool, Refus
 }
 
 /// The Event stored at logical sequence `logical` of the stitched chain, as `(id, type, payload)`.
+///
+/// This reads the `events` table directly and skips the erasure read gate. The
+/// ADR requires a read refused with `ErasureAccessFrozen` and no B6 row to be
+/// an `InventoryIncomplete`; that cannot occur here, because a frozen
+/// Timeline always has its B6 row and is verified without reading an Event.
 fn event_at(
     conn: &Connection,
     segments: &[Segment],
@@ -139,8 +144,26 @@ fn verify_committed_rows(conn: &Connection, rows: &[JournalRow]) -> Result<(), R
         .map_err(|_| Refusal::InventoryIncomplete)
 }
 
-/// I5 step 4: no extra row, no newer generation and no terminal row that contradicts its fields.
+/// I5 step 4 for one `Aborted` row: the revocation Event must not exist at its fence.
+fn reject_contradicted_abort(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+    if row.state != STATE_ABORTED {
+        return Ok(());
+    }
+    revocation_binding(&row.request, row.requested_fence).and_then(|binding| {
+        stored_event(conn, row).and_then(|stored| {
+            require(
+                !stored.is_some_and(|(_, kind, payload)| {
+                    kind == EVENT_TYPE_CONSENT_REVOKED_V1 && payload == binding.payload.as_slice()
+                }),
+                Refusal::Corrupt,
+            )
+        })
+    })
+}
+
+/// I5 step 4: no extra row, no newer generation and no terminal row that contradicts its fields or Event.
 fn reject_extra_rows(
+    conn: &Connection,
     rows: &[JournalRow],
     generation: ConsentLeaseGenerationV1,
 ) -> Result<(), Refusal> {
@@ -153,7 +176,9 @@ fn reject_extra_rows(
         rows.iter()
             .all(|row| row.state == STATE_PENDING || row.receipt().is_ok()),
         Refusal::Corrupt,
-    )
+    )?;
+    rows.iter()
+        .try_for_each(|row| reject_contradicted_abort(conn, row))
 }
 
 /// One I5 readback transaction body.
@@ -161,7 +186,8 @@ fn inventory(conn: &Connection, generation: ConsentLeaseGenerationV1) -> Result<
     fence(conn, generation)
         .and_then(|()| all_rows(conn))
         .and_then(|rows| {
-            verify_committed_rows(conn, &rows).and_then(|()| reject_extra_rows(&rows, generation))
+            verify_committed_rows(conn, &rows)
+                .and_then(|()| reject_extra_rows(conn, &rows, generation))
         })
 }
 

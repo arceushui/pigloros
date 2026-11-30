@@ -1394,35 +1394,29 @@ impl ErasureContainmentGateV1 {
         operation: ErasureProtectedOperationV1,
         authority: &ErasureGateStateV1,
     ) -> Result<(), ErasureContainmentErrorV1> {
-        if operation == ErasureProtectedOperationV1::ConsentRevocationAppend {
-            return self.authorize_revocation_state(timeline, authority);
+        let lift_frozen = operation == ErasureProtectedOperationV1::ConsentRevocationAppend;
+        if !lift_frozen {
+            Self::reject_frozen_timeline(authority, timeline)?;
         }
-        Self::reject_frozen_timeline(authority, timeline)?;
-        self.authorize_unfrozen_state(timeline, authority)
+        self.authorize_unfrozen_state(timeline, authority, lift_frozen)
     }
 
-    /// ADR-137 E1: admit the revocation append from `AccessFrozen` onward.
+    /// Decide the state-derived verdict for `timeline`.
     ///
-    /// Only the frozen refusal is lifted; an unavailable containment state
-    /// still refuses.
-    fn authorize_revocation_state(
-        &self,
-        timeline: TimelineId,
-        authority: &ErasureGateStateV1,
-    ) -> Result<(), ErasureContainmentErrorV1> {
-        match self.authorize_unfrozen_state(timeline, authority) {
-            Err(ErasureContainmentErrorV1::AccessFrozen) => Ok(()),
-            other => other,
-        }
-    }
-
+    /// With `lift_frozen` (ADR-137 E1, the consent revocation append) the
+    /// frozen refusal alone is lifted, per state: every state is still
+    /// evaluated, so an unavailable state later in the set refuses. Only a
+    /// final `AccessFrozen` verdict is admitted.
     fn authorize_unfrozen_state(
         &self,
         timeline: TimelineId,
         authority: &ErasureGateStateV1,
+        lift_frozen: bool,
     ) -> Result<(), ErasureContainmentErrorV1> {
         if let Some(inventory) = authority.inventory.as_ref() {
-            return inventory.authorize(timeline);
+            return inventory
+                .authorize(timeline)
+                .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen));
         }
         if authority.blocked_timelines.contains(&timeline) {
             return Err(ErasureContainmentErrorV1::RecoveryUnavailable);
@@ -1453,12 +1447,25 @@ impl ErasureContainmentGateV1 {
                 continue;
             }
             matched = true;
-            state.permit_protected_operation(scope)?;
+            state
+                .permit_protected_operation(scope)
+                .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))?;
         }
         if matched {
             Ok(())
         } else {
             Err(ErasureContainmentErrorV1::RecoveryUnavailable)
+        }
+    }
+
+    fn lift_frozen_refusal(
+        error: ErasureContainmentErrorV1,
+        lift_frozen: bool,
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        if lift_frozen && error == ErasureContainmentErrorV1::AccessFrozen {
+            Ok(())
+        } else {
+            Err(error)
         }
     }
 
@@ -8318,6 +8325,39 @@ mod coverage_paths {
             gate.authorize(timeline, ErasureProtectedOperationV1::Read),
             Err(ErasureContainmentErrorV1::AccessFrozen)
         );
+    }
+
+    #[test]
+    fn revocation_append_lifts_the_frozen_verdict_of_an_installed_inventory(
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        let gate = ErasureContainmentGateV1::new_fail_closed();
+        let timeline = TimelineId::new();
+        let state = inventory_state_with_timelines(
+            reference(92),
+            reference(93),
+            reference(94),
+            ErasureLifecycleV1::AccessFrozen,
+            vec![timeline],
+        )
+        .map_err(|_| ErasureContainmentErrorV1::RecoveryUnavailable)?;
+        let proof = ErasureVerifiedTopologyProofV1::from_verified_recovery(
+            state.manifest_digest(),
+            vec![(timeline, reference(94))],
+            Vec::new(),
+        );
+        gate.install_verified_state_with_topology(&state, &proof)?;
+        assert_eq!(
+            gate.authorize(timeline, ErasureProtectedOperationV1::Read),
+            Err(ErasureContainmentErrorV1::AccessFrozen)
+        );
+        assert_eq!(
+            gate.authorize(
+                timeline,
+                ErasureProtectedOperationV1::ConsentRevocationAppend
+            ),
+            Ok(())
+        );
+        Ok(())
     }
 
     #[test]

@@ -16,8 +16,8 @@ use pos_core::{
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
 use super::{
-    gate_refusal, run_transaction, with_begin_retry, Attempt, ConsentRevocationAppendRequestV1,
-    Refusal, BACKOFF_MILLIS,
+    fenced, gate_refusal, run_transaction, with_begin_retry, Attempt,
+    ConsentRevocationAppendRequestV1, Refusal, BACKOFF_MILLIS,
 };
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::sqlite::consent_revocation_checks::revocation_binding;
@@ -767,6 +767,20 @@ fn a_gate_refusal_other_than_unavailable_state_is_indeterminate() {
     assert_eq!(
         gate_refusal(pos_core::CoreError::ErasureAccessFrozen),
         Attempt::Failed(Refusal::Indeterminate)
+    );
+}
+
+#[test]
+fn a_fence_keeps_the_value_of_an_effect_that_made_containment_unavailable() {
+    let gate = ErasureContainmentGateV1::new_test_open();
+    let outcome = fenced(&gate, TimelineId::new(), || {
+        gate.poison();
+        7
+    });
+    assert_eq!(outcome, Ok(7));
+    assert_eq!(
+        fenced(&gate, TimelineId::new(), || 8),
+        Err(Attempt::NeverBegan)
     );
 }
 

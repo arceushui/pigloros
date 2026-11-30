@@ -17,10 +17,18 @@ impl World {
     }
 
     /// Run raw SQL with the table constraints off: the writers never store these rows.
+    ///
+    /// The pragma is restored in its own statement, which runs even when `sql` fails.
     fn raw(&self, sql: &str) -> TestResult {
-        self.store.conn.execute_batch(&format!(
-            "PRAGMA ignore_check_constraints = ON; {sql}; PRAGMA ignore_check_constraints = OFF;"
-        ))?;
+        let ran = self
+            .store
+            .conn
+            .execute_batch(&format!("PRAGMA ignore_check_constraints = ON; {sql}"));
+        let restored = self
+            .store
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = OFF");
+        ran.and(restored)?;
         Ok(())
     }
 
@@ -33,10 +41,23 @@ impl World {
         Ok((world, request))
     }
 
+    const FENCE_INSERT: &'static str =
+        "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)";
+
+    /// A B6 row the table's own constraints accept (lifecycle codes 2 to 6).
     fn freeze(&self, timeline: &str, lifecycle: i64) -> TestResult {
+        self.store.conn.execute_batch(&format!(
+            "{} VALUES ('{timeline}', zeroblob(32), {lifecycle})",
+            Self::FENCE_INSERT
+        ))?;
+        Ok(())
+    }
+
+    /// A B6 row no writer stores: the code lies outside the table's range.
+    fn freeze_out_of_range(&self, timeline: &str, lifecycle: i64) -> TestResult {
         self.raw(&format!(
-            "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-             VALUES ('{timeline}', zeroblob(32), {lifecycle})"
+            "{} VALUES ('{timeline}', zeroblob(32), {lifecycle})",
+            Self::FENCE_INSERT
         ))
     }
 
@@ -129,6 +150,26 @@ fn a_frozen_timeline_is_verified_by_its_b6_row_without_reading_the_event() -> Te
 }
 
 #[test]
+fn every_frozen_lifecycle_code_verifies_and_the_boundaries_do_not() -> TestResult {
+    for lifecycle in 3..=6 {
+        let (world, _) = World::revoked()?;
+        world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
+        world.freeze(&world.own_timeline(), lifecycle)?;
+        assert_eq!(world.verify(), Ok(()), "{lifecycle}");
+    }
+    for lifecycle in [1, 7] {
+        let (world, _) = World::revoked()?;
+        world.freeze_out_of_range(&world.own_timeline(), lifecycle)?;
+        assert_eq!(
+            world.verify(),
+            Err(Refusal::InventoryIncomplete),
+            "{lifecycle}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_b6_row_of_another_timeline_does_not_freeze_this_one() -> TestResult {
     let (world, _) = World::revoked()?;
     world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
@@ -140,7 +181,7 @@ fn a_b6_row_of_another_timeline_does_not_freeze_this_one() -> TestResult {
 #[test]
 fn a_b6_row_that_does_not_parse_fails_closed() -> TestResult {
     let (world, _) = World::revoked()?;
-    world.freeze(&world.own_timeline(), 9)?;
+    world.freeze_out_of_range(&world.own_timeline(), 9)?;
     assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
     Ok(())
 }
@@ -151,6 +192,39 @@ fn a_row_of_a_newer_generation_is_corrupt() -> TestResult {
         damaged(&format!("{JOURNAL} generation = 2"))?,
         Err(Refusal::Corrupt)
     );
+    Ok(())
+}
+
+#[test]
+fn step_3_runs_before_step_4_for_an_unverified_newer_row() -> TestResult {
+    assert_eq!(
+        damaged(&format!(
+            "{JOURNAL} generation = 2, requested_fence = requested_fence + 1"
+        ))?,
+        Err(Refusal::InventoryIncomplete)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_aborted_row_whose_revocation_event_exists_is_corrupt() -> TestResult {
+    let aborted = format!("{JOURNAL} state = 3, event_id = NULL, abort_reason = 1");
+    assert_eq!(damaged(&aborted)?, Err(Refusal::Corrupt));
+    Ok(())
+}
+
+#[test]
+fn an_aborted_row_that_no_revocation_event_contradicts_verifies() -> TestResult {
+    let aborted = format!("{JOURNAL} state = 3, event_id = NULL, abort_reason = 1");
+    // The grant sits at the requested fence: another Event type and payload.
+    let other_event = format!("{aborted}, requested_fence = requested_fence - 1");
+    // The revocation Event is there with a payload the row's binding does not match.
+    let other_payload = format!("{aborted}, grant_seq = grant_seq + 1");
+    // The head has not reached the requested fence.
+    let no_event = format!("{aborted}, requested_fence = requested_fence + 5");
+    for damage in [other_event, other_payload, no_event] {
+        assert_eq!(damaged(&damage)?, Ok(()), "{damage}");
+    }
     Ok(())
 }
 
