@@ -79,22 +79,22 @@ fn every_case_is_named_once_in_report_order() {
 }
 
 #[test]
-fn every_driver_is_one_of_the_four() {
+fn every_runner_is_one_of_the_four() {
     let manifest = case_manifest_v1();
-    let drivers: Vec<&str> = manifest["cases"]
+    let runners: Vec<&str> = manifest["cases"]
         .as_array()
         .map(|cases| {
             cases
                 .iter()
-                .filter_map(|case| case["driver"].as_str())
+                .filter_map(|case| case["runner"].as_str())
                 .collect()
         })
         .unwrap_or_default();
-    assert_eq!(drivers.len(), ProviderConformanceCase::ALL.len());
+    assert_eq!(runners.len(), ProviderConformanceCase::ALL.len());
     for name in ["single-execute", "control", "admission", "concurrent"] {
-        assert!(drivers.contains(&name), "{name}");
+        assert!(runners.contains(&name), "{name}");
     }
-    assert!(drivers
+    assert!(runners
         .iter()
         .all(|name| ["single-execute", "control", "admission", "concurrent"].contains(name)));
 }

@@ -6,7 +6,7 @@
 //! and a committed copy of it is the vector that the non-Rust parts read. A
 //! test keeps the copy equal to what the code states.
 //!
-//! Each case names its driver, which tells the runner what it needs besides
+//! Each case names its runner, which tells the guest what it needs besides
 //! the adapter: `single-execute` runs one attempt, `control` also acts on it
 //! (cancel, revoke, broker crash), `admission` is refused before any attempt,
 //! and `concurrent` runs several attempts at once.
@@ -22,9 +22,9 @@ use crate::{
 /// The manifest's version.
 const VERSION: u64 = 1;
 
-/// What the runner needs of a case besides its adapter. Every case is named,
+/// What the guest needs of a case besides its adapter. Every case is named,
 /// so a new case forces a decision here.
-const fn driver(case: ProviderConformanceCase) -> &'static str {
+const fn runner(case: ProviderConformanceCase) -> &'static str {
     match case {
         ProviderConformanceCase::FilesystemEscape
         | ProviderConformanceCase::ReadOnlyRootWrite
@@ -48,7 +48,7 @@ const fn driver(case: ProviderConformanceCase) -> &'static str {
     }
 }
 
-/// The wire name of an SPY1 outcome, as the guest report prints it. The names
+/// The wire name of an SPY1 outcome: the name the guest report must print. The names
 /// are written out so that renaming a variant cannot change the wire.
 const fn outcome_name(outcome: SandboxTerminalOutcomeV1) -> &'static str {
     match outcome {
@@ -60,7 +60,7 @@ const fn outcome_name(outcome: SandboxTerminalOutcomeV1) -> &'static str {
     }
 }
 
-/// The wire name of every SPE1 refusal code, as the guest report prints it,
+/// The wire name of every SPE1 refusal code: the names the guest report must print,
 /// in the order the codes are declared. The names are written out so that
 /// renaming a variant cannot change the wire; a test keeps the order and the
 /// names right for every variant.
@@ -146,9 +146,9 @@ fn entry(case: ProviderConformanceCase) -> Value {
     json!({
         "arguments": case.adapter_plan().arguments(),
         "attempts": case.attempts(),
-        "driver": driver(case),
         "expect": expectation(case.expectation()),
         "id": case.id(),
+        "runner": runner(case),
     })
 }
 
