@@ -6,6 +6,7 @@ mod local_lifecycle;
 mod local_owner;
 #[cfg(target_os = "linux")]
 mod local_projection;
+mod subject_export_reads;
 mod world_replay_read;
 
 #[cfg(target_os = "linux")]

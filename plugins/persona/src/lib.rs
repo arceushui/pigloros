@@ -7,9 +7,8 @@
 //! This plugin represents a calibrated personal preference model as a simulation entity.
 //! It owns event types `"persona.preference"`, `"persona.decision"` and the
 //! versioned prediction source `"persona.prediction"`, and entity kind
-//! `"persona"`. Under exclusive Event-type ownership (ADR-024 Revision 1)
-//! Persona never emits `eval.*`; Eval derives its records from the committed
-//! prediction source.
+//! `"persona"`. Persona never emits `eval.*`; Eval derives its records from
+//! the committed prediction source.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use pos_core::{
@@ -27,26 +26,17 @@ mod reducer;
 
 pub use reducer::PersonaReducer;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /// Event type for preference updates.
 pub const EVENT_TYPE_PREFERENCE: &str = "persona.preference";
 /// Event type for decisions.
 pub const EVENT_TYPE_DECISION: &str = "persona.decision";
-/// Event type for a Persona-owned prediction source (ADR-024 Revision 1
-/// Decision 5). Eval's Driver derives `eval.prediction` / `eval.outcome`
-/// from committed Events of this type.
+/// Event type for a Persona-owned prediction source. Eval's Driver derives
+/// `eval.prediction` and `eval.outcome` from committed Events of this type.
 pub const EVENT_TYPE_PREDICTION_SOURCE: &str = "persona.prediction";
 /// The only prediction source payload version this crate defines.
 pub const PREDICTION_SOURCE_VERSION_V1: u32 = 1;
 /// Entity kind for personas.
 pub const ENTITY_KIND: &str = "persona";
-
-// ---------------------------------------------------------------------------
-// Payload types (CBOR-serialized)
-// ---------------------------------------------------------------------------
 
 /// Payload for a `persona.preference` event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,10 +109,6 @@ pub fn draft_prediction_source(
     )
 }
 
-// ---------------------------------------------------------------------------
-// PersonaPlugin descriptor
-// ---------------------------------------------------------------------------
-
 /// Persona plugin.
 pub struct PersonaPlugin {
     id: PluginId,
@@ -173,7 +159,7 @@ impl Plugin for PersonaPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
+// Reviewed staged Reducer catalogue factory: every protected
 // candidate builds a fresh `PersonaReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for PersonaPlugin {
     type Configuration = ();
@@ -273,10 +259,6 @@ impl PersonaModel {
         )
     }
 }
-
-// ---------------------------------------------------------------------------
-// PersonaEvalDriver — closes the eval loop
-// ---------------------------------------------------------------------------
 
 /// One binary preference question used by [`PersonaEvalDriver`].
 #[derive(Debug, Clone)]

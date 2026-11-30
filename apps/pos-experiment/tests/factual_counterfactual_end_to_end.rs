@@ -1,7 +1,4 @@
 #![cfg(target_os = "linux")]
-//! ADR-064 Revision 3, slice 12 (Redmine #608): a factual history run through
-//! the registry becomes a recorded-prefix counterfactual, end to end, on
-//! `MemoryStore` and `SQLite`.
 //!
 //! The factual history commits real Ticks, with a verified-prefix Driver, one
 //! empty pass and one resume. A Fork runtime is restored at the head and at
@@ -116,10 +113,6 @@ const RESULT_ID: [u8; 16] = [0xa1; 16];
 const EVALUATOR: [u8; 32] = [0xa2; 32];
 /// Recomputation Ticks after the first one, up to the plan horizon.
 const HORIZON_SPAN: u64 = 2;
-
-// ---------------------------------------------------------------------------
-// The registry and its Drivers
-// ---------------------------------------------------------------------------
 
 /// One Driver of the factual history and the Plugin that owns its Event type.
 struct Spec {
@@ -256,10 +249,6 @@ impl Setup {
         Ok(registry)
     }
 }
-
-// ---------------------------------------------------------------------------
-// The store adapters
-// ---------------------------------------------------------------------------
 
 struct Shared<B>(Arc<Mutex<B>>);
 
@@ -534,10 +523,6 @@ impl Backend for SqliteStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The factual history
-// ---------------------------------------------------------------------------
-
 /// Where the factual history can be cut.
 #[derive(Clone, Copy)]
 enum CutChoice {
@@ -671,10 +656,6 @@ fn fork_runtime<B: Backend>(
         owners,
     })
 }
-
-// ---------------------------------------------------------------------------
-// The provisional graph
-// ---------------------------------------------------------------------------
 
 /// What the Fork reads of the recorded prefix at its cut.
 struct Prefix {
@@ -1069,10 +1050,6 @@ impl CounterfactualDeclaringTickStagerV1 for ProvisionalTickStager {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Plan and host records
-// ---------------------------------------------------------------------------
-
 /// The Intervention that assigns the output of the first Driver at `tick`.
 fn intervention(tick: u64) -> InterventionV1 {
     InterventionV1 {
@@ -1219,10 +1196,6 @@ const fn suffix_request(
         evaluator_identity_digest: EVALUATOR,
     }
 }
-
-// ---------------------------------------------------------------------------
-// The scenario
-// ---------------------------------------------------------------------------
 
 /// Everything the counterfactual half needs, read after the Fork exists.
 struct Prepared<B> {
@@ -1399,10 +1372,6 @@ fn check_step_chains<B>(prepared: &Prepared<B>, graph: &ValidatedDependencyGraph
     Ok(())
 }
 
-/// The first step after the resume declares the one history node, which
-/// inputs what its Tick's snapshot node inputs (ADR-064 R6), and the Driver
-/// that reads the verified prefix declares its prefix node; the ingress nodes
-/// are recorded with no input.
 fn check_recorded_nodes<B>(
     prepared: &Prepared<B>,
     graph: &ValidatedDependencyGraphV1,

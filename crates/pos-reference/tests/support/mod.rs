@@ -26,7 +26,7 @@ use pos_reference::evaluator_protocol::{
 };
 use pos_reference::profile::ProviderKey;
 
-/// The deployment-operator key that signs every corpus TPS1 (ADR-069 R8). The
+/// The deployment-operator key that signs every corpus TPS1. The
 /// root-selector installation fixture pins the same key as its TRS1 role 6.
 pub const TRUST_POLICY_OPERATOR_SECRET: [u8; 32] = [12; 32];
 const TRUST_POLICY_OPERATOR_DOMAIN: &[u8] = b"PiglorOS.TPS1.operator-signature.v1\0";
@@ -1538,9 +1538,7 @@ fn mutate_matrix_predicate(
     Ok(())
 }
 
-/// The matrix case every case mutation edits: `NI-TOOL-001-S-A`, an
-/// Air-Gapped case of the first row, which stays non-executed until ADR-062
-/// Revision 8 slice N7 (the row's L, R and F cases are flipped by slice N2).
+/// The first row's unexecuted Air-Gapped case: `NI-TOOL-001-S-A`.
 const OPEN_CASE: usize = 1;
 
 fn mutate_matrix_case(
