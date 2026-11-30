@@ -79,10 +79,12 @@ pub enum ConformanceError {
     Usage,
     /// The stager's arguments are not `stage IMAGE CERTIFICATE_DER
     /// KEY_DESCRIPTION ADAPTER SPI1 KEY_FILE_NAME PROVIDER_BINARY
-    /// EXPORT_DIRECTORY [ADAPTER_ARGUMENT...]`.
+    /// EXPORT_DIRECTORY MEMORY_BYTES TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES
+    /// [ADAPTER_ARGUMENT...]`, or a ceiling is not a positive integer within the guest's bound.
     #[error(
         "usage: pos-sandboxd-conformance stage IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER \
-         SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY [ADAPTER_ARGUMENT...]"
+         SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS WATCHDOG_MS \
+         OUTPUT_BYTES WORK_BYTES [ADAPTER_ARGUMENT...]"
     )]
     StageUsage,
     /// The execute arguments are not `execute EXPORT_DIRECTORY MAIN_PID`.

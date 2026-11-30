@@ -541,6 +541,112 @@ class ProducerShellTests(unittest.TestCase):
         # The runtime root is removed again.
         self.assertFalse((self.base / "run-pigloros").exists())
 
+    def provider_case_script(self, out: pathlib.Path, *, staged: bool = True) -> str:
+        """Stub every command provider_case runs and return the script that calls it."""
+        calls = self.base / "calls"
+        images = self.base / "images"
+        images.mkdir(exist_ok=True)
+        (images / "positive.description").write_text("CN: 01\n")
+        out.mkdir(exist_ok=True)
+        installed = self.base / "installed"
+
+        def log(name: str, body: str = "") -> None:
+            self.shell.stub(name, f'printf "%s %s\\n" "{name}" "$*" >>"{calls}"\n{body}')
+
+        report = f'printf "staged\\t{installed}\\n"\n' if staged else ""
+        tail = "cat >/dev/null\nexit 4" if staged else "exit 4"
+        log("pos-sandboxd-conformance",
+            'if [[ $1 == execute ]]; then printf "execute\\texecuted\\n"; exit 3; fi\n'
+            f"{report}{tail}")
+        log("systemd-run")
+        log("systemctl", 'if [[ $1 == show ]]; then echo 4242; fi')
+        # No loop or device-mapper device, no mount under the runtime root, no attempt unit
+        # or cgroup: the case leaves nothing.
+        log("find", "")
+        script = [
+            f'images="{images}"; spi1="{self.base}/spi1"; launcher="{self.base}/launcher"',
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
+            'settled_devices() { : >"$1"; }',
+            f'cd "{out}"; mkdir provider-cases',
+            "provider_case work-area-exhaustion 67108864 64 30000 1048576 16777216 "
+            "work-area-exhaustion 33554432",
+        ]
+        return "\n".join(script)
+
+    def test_provider_case_stages_with_its_ceilings_executes_once_and_records_raw_files(self):
+        import check_provider_conformance as judge
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()}, set(judge.CASE_FILES))
+        calls = (self.base / "calls").read_text().splitlines()
+        stage = next(line for line in calls if line.startswith("pos-sandboxd-conformance stage"))
+        # The ceilings follow the export directory and come before the adapter arguments.
+        self.assertRegex(
+            stage, r"/images/positive\.raw .*/images/positive\.der CN: 01 .*/images/adapter "
+                   r".*/spi1 runtime-attestation\.ed25519 .*/launcher \S+ "
+                   r"67108864 64 30000 1048576 16777216 work-area-exhaustion 33554432$")
+        # The one execute names the runtime's main PID and the stager's export directory.
+        execute = [line for line in calls if line.startswith("pos-sandboxd-conformance execute")]
+        self.assertEqual(len(execute), 1)
+        self.assertRegex(execute[0], r"^pos-sandboxd-conformance execute \S+ 4242$")
+        self.assertEqual((case / "execute-report").read_text(), "execute\texecuted\n")
+        # A driver that exits non-zero is evidence, not a stop of the collector.
+        self.assertEqual((case / "execute-status").read_text(), "3\n")
+        self.assertRegex((case / "timings").read_text(), r"^execute-seconds\t[0-9]+\.[0-9]{2}\n$")
+        self.assertIn("timings", judge.CASE_FILES)
+        self.assertEqual(judge.parse_leftovers((case / "leftovers").read_text().splitlines()), [])
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+        self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
+        # The unit is stopped after the exchange and the runtime root is removed again.
+        steps = [line.split()[0] + " " + " ".join(line.split()[1:2]) for line in calls]
+        self.assertLess(steps.index("systemd-run --quiet"), steps.index("pos-sandboxd-conformance execute"))
+        self.assertLess(steps.index("pos-sandboxd-conformance execute"), steps.index("systemctl stop"))
+        self.assertFalse((self.base / "run-pigloros").exists())
+
+    def test_a_case_that_did_not_stage_has_no_report_and_never_starts_the_runtime(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, staged=False), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()}, {"execute-stderr", "leftovers"})
+        calls = (self.base / "calls").read_text()
+        self.assertNotIn("systemd-run", calls)
+        self.assertNotIn("conformance execute", calls)
+        self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
+
+    def test_the_leftovers_name_every_leaked_resource_in_the_judges_format(self):
+        import check_provider_conformance as judge
+        devices = self.base / "devices"
+        devices.write_text("loop\tloop0\t/img\t/img\t7:0\tloop0p1\n")
+        self.shell.stub("systemctl", 'echo "pigloros-attempt-0123.service loaded active running x"')
+        self.shell.stub("find", 'echo "leak\tcgroup\tsystem.slice/pigloros-attempt-0123.service"')
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="/proc"; settled_devices() {{ cp "{devices}" "$1"; }}',
+            f'record_leftovers "{out}"',
+        ])
+        self.shell.out(script, COLLECTOR)
+        rows = out.read_text().splitlines()
+        # The mount under the runtime root comes from the real mount table: /proc is mounted.
+        self.assertIn("leak\tmount\tloop loop0 /img /img 7:0 loop0p1", rows)
+        self.assertIn("leak\tmount\t/proc", rows)
+        self.assertIn("leak\tunit\tpigloros-attempt-0123.service", rows)
+        self.assertIn("leak\tcgroup\tsystem.slice/pigloros-attempt-0123.service", rows)
+        leaked = judge.parse_leftovers(rows)
+        self.assertEqual(len(leaked), len(rows))
+
+    def test_the_leftovers_keep_whole_rows_below_the_judges_evidence_limit(self):
+        import check_provider_conformance as judge
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", 'for i in $(seq 20000); do echo "leak\tcgroup\tpigloros-attempt-$i"; done')
+        out = self.base / "leftovers"
+        script = f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ : >"$1"; }}\nrecord_leftovers "{out}"'
+        self.shell.out(script, COLLECTOR)
+        self.assertLess(out.stat().st_size, judge.MAX_EVIDENCE_BYTES)
+        rows = out.read_text().splitlines()
+        self.assertEqual(len(rows), 200)
+        self.assertEqual(len(judge.parse_leftovers(rows)), 200)
+
     def test_a_failing_busctl_leaves_a_partial_line_and_the_collector_finishes(self):
         import check_qemu_closure_evidence as checker
         calls = self.base / "calls"

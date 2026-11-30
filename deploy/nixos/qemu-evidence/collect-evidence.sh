@@ -287,6 +287,82 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
   rm -rf "${RUNTIME_ROOT}"
 }
 
+# --- The provider conformance cases (#216) ---------------------------------
+
+# The resources the case left behind, written to FILE as the judge reads them
+# (scripts/check_provider_conformance.py): the row `clean`, or one
+# `leak<TAB>KIND<TAB>DETAIL` row each for a loop or device-mapper device or a
+# mount under the runtime root (mount), a loaded attempt unit (unit) and an
+# attempt cgroup (cgroup). Called once the runtime is stopped and unstaged.
+record_leftovers() { # FILE
+  local devices found
+  devices="$(mktemp)"
+  found="$(mktemp)"
+  settled_devices "${devices}"
+  {
+    awk '{ gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
+    awk -v root="${RUNTIME_ROOT}" 'index($5, root) == 1 { print "leak\tmount\t" $5 }' /proc/self/mountinfo
+    systemctl list-units --all --plain --no-legend --no-pager 'pigloros-attempt-*' \
+      | awk '{ print "leak\tunit\t" $1 }'
+    find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf 'leak\tcgroup\t%P\n'
+  } >"${found}"
+  if [[ -s ${found} ]]; then
+    head -n 200 "${found}" >"$1"
+  else
+    printf 'clean\n' >"$1"
+  fi
+  rm -- "${devices}" "${found}"
+}
+
+# One single-execute case of the provider conformance suite: stage the
+# installation with the case's own ceilings as the attempt limits and its
+# arguments for the adapter, start the composed runtime as the staged binary,
+# run the selector's one `execute` exchange, then stop and unstage. Everything
+# is raw output under provider-cases/ID (execute-report, execute-stderr,
+# execute-status, timings, leftovers); the judge owns every verdict.
+provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT...
+  local ceilings=("${@:2:5}") arguments=("${@:7}")
+  local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
+  local status=0 execute=0 start
+  mkdir -p "${dir}"
+  provision_runtime
+  # The control FIFO lives on the guest's tmpfs, not on the 9p evidence share.
+  mkfifo -m 0600 "${fifo}"
+  exports="$(mktemp -d)"
+  report="$(mktemp)"
+  pos-sandboxd-conformance stage "${images}/positive.raw" "${images}/positive.der" \
+    "$(cat "${images}/positive.description")" "${images}/adapter" "${spi1}" "${RUNTIME_KEY_FILE}" \
+    "${launcher}" "${exports}" "${ceilings[@]}" "${arguments[@]}" <"${fifo}" >"${report}" \
+    2>"${dir}/execute-stderr" &
+  pid=$!
+  exec {control}>"${fifo}"
+  for _ in $(seq 600); do
+    if [[ -s ${report} ]] || ! kill -0 "${pid}" 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+  line="$(head -n 1 "${report}")"
+  if [[ ${line} == staged$'\t'* ]] && start_runtime "${line#*$'\t'}" 2>>"${dir}/execute-stderr"; then
+    main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+    start="$(cut -d ' ' -f 1 /proc/uptime)"
+    # The exchange's own deadline bounds it; this only keeps a hung driver from hanging the guest.
+    timeout 900 pos-sandboxd-conformance execute "${exports}" "${main_pid}" \
+      >"${dir}/execute-report" 2>>"${dir}/execute-stderr" || execute=$?
+    awk -v start="${start}" '{ printf "execute-seconds\t%.2f\n", $1 - start }' /proc/uptime >"${dir}/timings"
+    printf '%s\n' "${execute}" >"${dir}/execute-status"
+  fi
+  # A stop that fails leaves its trace in the unit's own state, which the leftovers read.
+  systemctl stop "${RUNTIME_UNIT}.service" 2>>"${dir}/execute-stderr" || true
+  exec {control}>&-
+  wait "${pid}" || status=$?
+  printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
+  rm -- "${fifo}"
+  record_leftovers "${dir}/leftovers"
+  rm -rf -- "${exports}" "${report}"
+  rm -rf --one-file-system "${RUNTIME_ROOT}"
+}
+
 # One raw MountImage call with the provider's exact parameters, so that the
 # reply mountfsd sends is recorded verbatim. varlinkctl exits with the reply,
 # closing the returned mount descriptor; the devices must then go away.
@@ -473,6 +549,9 @@ images="${PIGLOR_EVIDENCE_IMAGES:?}"
 spi1="${PIGLOR_EVIDENCE_SPI1:?}"
 # The provider executable: the static pos-sandboxd the stager installs.
 launcher="${PIGLOR_EVIDENCE_LAUNCHER:?}"
+# One row per single-execute provider conformance case, written from the committed vector:
+# ID, the five ceilings (memory, tasks, watchdog ms, output, work) and the adapter arguments.
+provider_cases="${PIGLOR_EVIDENCE_PROVIDER_CASES:?}"
 mkdir cases
 # The raw call runs first. Its first MountImage also loads what mountfsd's
 # probing needs, which under aarch64 TCG took longer than the provider's 60 s
@@ -495,6 +574,13 @@ journalctl --boot --no-pager --output=short-monotonic --unit=systemd-mountfsd.se
 # provider binary, READY, then stopped.
 mkdir daemon
 daemon_case start "${images}/positive.raw" "${images}/positive.der" "$(cat "${images}/positive.description")"
+
+# The provider conformance cases (#216), each on its own staged installation.
+mkdir provider-cases
+while IFS=$'\t' read -r -u 3 id memory tasks watchdog output work arguments; do
+  read -r -a case_arguments <<<"${arguments}"
+  provider_case "${id}" "${memory}" "${tasks}" "${watchdog}" "${output}" "${work}" "${case_arguments[@]}"
+done 3<"${provider_cases}"
 
 # ADR-069 R14: the init namespace and its fallback tunnel devices, then the
 # unit namespace under each value of the fallback-tunnel sysctl. The modules

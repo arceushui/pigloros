@@ -3,7 +3,9 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStringExt as _;
 
-use super::{export_files, run_stage, write_export, StageCase, GUEST_LIMITS};
+use super::{
+    export_files, guest_limits, run_stage, write_export, StageCase, GUEST_BOUNDS, GUEST_LIMITS,
+};
 use crate::packaged_conformance::{describe, release, run_mode, ConformanceError, Mode};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -40,6 +42,11 @@ fn the_stager_reads_its_files_and_adapter_arguments() -> TestResult {
             "runtime.key",
             provider,
             "/export/directory",
+            "67108864",
+            "64",
+            "30000",
+            "1048576",
+            "16777216",
         ];
         values.extend_from_slice(extra);
         arguments(&values)
@@ -54,12 +61,20 @@ fn the_stager_reads_its_files_and_adapter_arguments() -> TestResult {
     assert_eq!(case.key_file_name, "runtime.key");
     assert_eq!(case.provider_binary, std::path::Path::new(provider));
     assert_eq!(case.export, std::path::Path::new("/export/directory"));
+    assert_eq!(
+        case.ceilings,
+        [67_108_864, 64, 30_000, 1_048_576, 16_777_216]
+    );
     assert!(case.adapter_arguments.is_empty());
     let case = StageCase::from_arguments(&full(&["honest", "7"]))?;
     assert_eq!(case.adapter_arguments, ["honest", "7"]);
 
     // Too few arguments, and each text argument that is not UTF-8.
-    let mut wrong = vec![arguments(&[]), full(&[])[..7].to_vec()];
+    let mut wrong = vec![
+        arguments(&[]),
+        full(&[])[..7].to_vec(),
+        full(&[])[..12].to_vec(),
+    ];
     for index in [2, 5] {
         let mut bad = full(&[]);
         bad[index] = OsString::from_vec(vec![0xff]);
@@ -67,7 +82,7 @@ fn the_stager_reads_its_files_and_adapter_arguments() -> TestResult {
     }
     wrong.push({
         let mut bad = full(&["honest"]);
-        bad[8] = OsString::from_vec(vec![0xff]);
+        bad[13] = OsString::from_vec(vec![0xff]);
         bad
     });
     for wrong in wrong {
@@ -89,7 +104,7 @@ fn the_stager_reads_its_files_and_adapter_arguments() -> TestResult {
 
     // A malformed text argument is a usage error before any file is read, even
     // beside a missing file.
-    for index in [2, 5, 8] {
+    for index in [2, 5, 13] {
         let mut bad = full(&["honest"]);
         bad[index] = OsString::from_vec(vec![0xff]);
         bad[0] = directory.path().join("missing").into_os_string();
@@ -152,6 +167,11 @@ fn the_stager_reports_nothing_when_staging_is_refused() -> TestResult {
             "runtime.key".into(),
             provider.clone(),
             directory.path().into(),
+            "134217728".into(),
+            "256".into(),
+            "120000".into(),
+            "1048576".into(),
+            "16777216".into(),
         ],
         io::empty(),
         &mut report,
@@ -175,6 +195,7 @@ fn an_image_that_is_not_a_ddi_is_refused_before_anything_is_staged() -> TestResu
         key_description: "CN: 01".to_owned(),
         adapter: b"adapter".to_vec(),
         adapter_arguments: vec!["honest".to_owned()],
+        ceilings: GUEST_BOUNDS,
         spi1: vec![1],
         key_file_name: "runtime.key".to_owned(),
         provider_binary: binary,
@@ -358,4 +379,74 @@ fn the_guest_case_has_the_limits_of_a_real_attempt() {
         GUEST_LIMITS.watchdog_ms, 300_000,
         "exchange deadline: 5 min"
     );
+}
+
+#[test]
+fn each_ceiling_must_be_a_positive_integer_within_the_guest_bound() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("file");
+    std::fs::write(&file, "bytes")?;
+    let ceilings = ["67108864", "64", "30000", "1048576", "16777216"];
+    let with = |index: usize, value: &str| {
+        let mut values: Vec<OsString> = vec![
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "CN: 01".into(),
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "runtime.key".into(),
+            "/provider/binary".into(),
+            "/export/directory".into(),
+        ];
+        values.extend(ceilings.iter().map(OsString::from));
+        values[8 + index] = value.into();
+        StageCase::from_arguments(&values)
+    };
+    for (index, bound) in GUEST_BOUNDS.iter().enumerate() {
+        // The bound itself and 1 are accepted; each refusal is its own case.
+        assert_eq!(with(index, &bound.to_string())?.ceilings[index], *bound);
+        assert_eq!(with(index, "1")?.ceilings[index], 1);
+        let over = (bound + 1).to_string();
+        for refused in [over.as_str(), "0", "", "-1", "1x", " 1", "0x10", "+"] {
+            assert!(
+                matches!(with(index, refused), Err(ConformanceError::StageUsage)),
+                "ceiling {index}: {refused:?}"
+            );
+        }
+        assert!(matches!(
+            with(index, "18446744073709551616"),
+            Err(ConformanceError::StageUsage)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_ceiling_that_is_not_text_is_a_usage_error() {
+    let mut values: Vec<OsString> = (0..13)
+        .map(|index| OsString::from(if index < 8 { "x" } else { "1" }))
+        .collect();
+    values[10] = OsString::from_vec(vec![0xff]);
+    assert!(matches!(
+        StageCase::from_arguments(&values),
+        Err(ConformanceError::StageUsage)
+    ));
+}
+
+#[test]
+fn the_staged_limits_are_the_ceilings_with_the_fixed_cpu_and_file_limits() {
+    let limits = guest_limits([67_108_864, 64, 30_000, 1_048_576, 16_777_216]);
+    for each in [limits.broker, limits.launch] {
+        assert_eq!(each[0], 67_108_864, "memory");
+        assert_eq!(each[2], 64, "tasks");
+        assert_eq!(each[3], 1_000_000, "one whole CPU");
+        assert_eq!(each[4], 30_000, "attempt watchdog, ms");
+        assert_eq!(each[6], 16_777_216, "files: 16 MiB");
+        assert_eq!(each[8], 1_048_576, "output");
+        assert_eq!(each[9], 16_777_216, "work area");
+    }
+    assert_eq!(limits.budget[0], 67_108_864);
+    assert_eq!(limits.budget[4], 1_048_576);
+    assert_eq!(limits.budget[5], 16_777_216);
+    assert_eq!(limits.watchdog_ms, GUEST_LIMITS.watchdog_ms);
 }

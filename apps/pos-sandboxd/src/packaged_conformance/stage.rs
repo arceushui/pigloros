@@ -1,11 +1,13 @@
 //! The stager mode of the #444 evidence driver (feature `test-support`).
 //!
 //! `pos-sandboxd-conformance stage IMAGE CERTIFICATE_DER KEY_DESCRIPTION
-//! ADAPTER SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY
-//! [ADAPTER_ARGUMENT...]` stages the signed test installation around the
-//! caller's image, adapter and provider binary
-//! ([`StagedInstallation::stage_provider_execution`]), so that the composed
-//! `provider-runtime` can run as the staged binary. It writes the selector's
+//! ADAPTER SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES
+//! TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [ADAPTER_ARGUMENT...]` stages
+//! the signed test installation around the caller's image, adapter and
+//! provider binary ([`StagedInstallation::stage_provider_execution_limited`])
+//! with the five ceilings the caller gives as the attempt's limits, so that
+//! the composed `provider-runtime` can run as the staged binary. It writes the
+//! selector's
 //! side of the staged execution into the existing `EXPORT_DIRECTORY`, one new
 //! private file each: the SPX1 request, the EVR1 evaluation and the EAI1
 //! input, which the `execute` mode reads. Its report is one line, `staged`
@@ -31,24 +33,63 @@ const CPU_LIMIT: usize = 3;
 /// ELM1 limit 6, `LimitFSIZE`: 16 MiB, in place of the default fixture's 2000 bytes.
 const FILE_SIZE_LIMIT: usize = 6;
 
-/// The limits of the attempt that the guest runs: 128 MiB of memory, 256 tasks, a 120 s attempt
-/// watchdog, 1 MiB of output, a 16 MiB work area, one CPU and 16 MiB files, with the case's
-/// exchange deadline of `StagedLimits::EXCHANGE_MS`. The default fixture's tiny limits (2000
-/// bytes, 0.2 % of a CPU) kill or stall any real attempt.
-const GUEST_LIMITS: StagedLimits = {
-    let mut limits = StagedLimits::probing(
-        128 * 1024 * 1024,
-        256,
-        120_000,
-        1024 * 1024,
-        16 * 1024 * 1024,
-    );
+/// The most each ceiling may be: 128 MiB of memory, 256 tasks, a 120 s attempt watchdog, 1 MiB of
+/// output and a 16 MiB work area. A case runs at twice its suite ceiling, so these are twice the
+/// suite's ceilings (`pos-conformance` `provider_case_manifest`), and the guest never stages more.
+const GUEST_BOUNDS: [u64; 5] = [
+    128 * 1024 * 1024,
+    256,
+    120_000,
+    1024 * 1024,
+    16 * 1024 * 1024,
+];
+
+/// The limits of the attempt that the guest runs for the five `ceilings` (memory, tasks, attempt
+/// watchdog in ms, output, work area), with one CPU and 16 MiB files, and the case's exchange
+/// deadline of `StagedLimits::EXCHANGE_MS`. The default fixture's tiny limits (2000 bytes, 0.2 %
+/// of a CPU) kill or stall any real attempt.
+const fn guest_limits(ceilings: [u64; 5]) -> StagedLimits {
+    let [memory, tasks, watchdog, output, work] = ceilings;
+    let mut limits = StagedLimits::probing(memory, tasks, watchdog, output, work);
     limits.broker[CPU_LIMIT] = 1_000_000;
     limits.launch[CPU_LIMIT] = 1_000_000;
     limits.broker[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
     limits.launch[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
     limits
-};
+}
+
+/// The limits at the most the guest stages.
+#[cfg(test)]
+const GUEST_LIMITS: StagedLimits = guest_limits(GUEST_BOUNDS);
+
+/// The five ceiling arguments, in the order of [`GUEST_BOUNDS`].
+fn ceilings(arguments: &[OsString; 5]) -> Result<[u64; 5], ConformanceError> {
+    let mut values = [0; 5];
+    for ((value, argument), bound) in values.iter_mut().zip(arguments).zip(GUEST_BOUNDS) {
+        *value = ceiling(argument, bound)?;
+    }
+    Ok(values)
+}
+
+/// The contents of each of `paths`.
+fn read_all<const N: usize>(paths: [&OsString; N]) -> io::Result<[Vec<u8>; N]> {
+    let mut files = [(); N].map(|()| Vec::new());
+    for (file, path) in files.iter_mut().zip(paths) {
+        *file = fs::read(path)?;
+    }
+    Ok(files)
+}
+
+/// One ceiling argument: a positive integer of at most `bound`.
+fn ceiling(argument: &OsString, bound: u64) -> Result<u64, ConformanceError> {
+    let value: u64 = text(argument)?
+        .parse()
+        .map_err(|_| ConformanceError::StageUsage)?;
+    if value == 0 || value > bound {
+        return Err(ConformanceError::StageUsage);
+    }
+    Ok(value)
+}
 
 /// One stager run's files, read from its arguments.
 #[derive(Debug)]
@@ -58,6 +99,7 @@ struct StageCase {
     key_description: String,
     adapter: Vec<u8>,
     adapter_arguments: Vec<String>,
+    ceilings: [u64; 5],
     spi1: Vec<u8>,
     key_file_name: String,
     provider_binary: PathBuf,
@@ -66,31 +108,37 @@ struct StageCase {
 
 impl StageCase {
     /// Read `IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER SPI1
-    /// KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY [ADAPTER_ARGUMENT...]`.
+    /// KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS
+    /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [ADAPTER_ARGUMENT...]`.
     ///
     /// # Errors
-    /// [`ConformanceError::StageUsage`] for fewer arguments or text
-    /// arguments that are not UTF-8, and [`ConformanceError::Io`] when a
+    /// [`ConformanceError::StageUsage`] for fewer arguments, text
+    /// arguments that are not UTF-8, and a ceiling that is not a positive
+    /// integer within [`GUEST_BOUNDS`], and [`ConformanceError::Io`] when a
     /// file cannot be read.
     fn from_arguments(arguments: &[OsString]) -> Result<Self, ConformanceError> {
-        let Some((
-            [image, certificate, description, adapter, spi1, key_file_name, binary, export],
-            rest,
-        )) = arguments.split_first_chunk()
+        let Some(([image, certificate, description, adapter, spi1, name, binary, export], rest)) =
+            arguments.split_first_chunk()
         else {
+            return Err(ConformanceError::StageUsage);
+        };
+        let Some((limits, rest)) = rest.split_first_chunk() else {
             return Err(ConformanceError::StageUsage);
         };
         // The text arguments first: a malformed one is a usage error before any I/O.
         let key_description = text(description)?;
-        let key_file_name = text(key_file_name)?;
+        let key_file_name = text(name)?;
         let adapter_arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
+        let ceilings = ceilings(limits)?;
+        let [image, certificate, adapter, spi1] = read_all([image, certificate, adapter, spi1])?;
         Ok(Self {
-            image: fs::read(image)?,
-            certificate: fs::read(certificate)?,
+            image,
+            certificate,
             key_description,
-            adapter: fs::read(adapter)?,
+            adapter,
             adapter_arguments,
-            spi1: fs::read(spi1)?,
+            ceilings,
+            spi1,
             key_file_name,
             provider_binary: PathBuf::from(binary),
             export: PathBuf::from(export),
@@ -120,7 +168,7 @@ impl StageCase {
                 installation: &self.spi1,
                 key_file_name: &self.key_file_name,
             },
-            &GUEST_LIMITS,
+            &guest_limits(self.ceilings),
         )
         .map_err(|error| ConformanceError::Stage(error.to_string()))
         .and_then(|staged| {

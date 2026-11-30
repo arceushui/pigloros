@@ -41,13 +41,15 @@ PRODUCER_SHA256 = {
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
-    "scripts/qemu-closure-evidence.sh": "449dc07df784ccc7f5882e2189367cb90e2caf51f5f7b9ceeefdb0b5e0eb0dd4",
-    "scripts/check_qemu_closure_evidence.py": "64990243f725786a25f82042b15f4f14c40e675e1f2372364422deeb55db7dc7",
+    "scripts/qemu-closure-evidence.sh": "f90aafeb24f7f6652fed58ed4cd76b53788ab3c9534065270228382d240f7d59",
+    "scripts/check_provider_conformance.py": "abe32be82bfbd6fcdd985ee74225cd20684d8431b68cbaf668352d3012696387",
+    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "0de632841a6d62ed09c8bf522b9648ed37262aa50d6f3fa6cc4f2b0de110234f",
+    "scripts/check_qemu_closure_evidence.py": "41e086a033c59b4ae7fb3261307fe813fa66ef4af731ccf8c837d49a44433b35",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
-    "deploy/nixos/qemu-evidence/guest.nix": "e7066879731d9f335a00b8d16a7a79fb320476d3b879962a0b6fc1e36e62c57a",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "475f7a7fcaa2431d2d1f42cc05ef81f960ef6cc98f6a2728ef91301527244288",
+    "deploy/nixos/qemu-evidence/guest.nix": "74db2d2e785694a13635cbe93bf879f8f79675100a0365f94eb955d2961acfd2",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "84d52e7a069115d05dc588bee6cddcabd2dbceeb0ec713449776f3086bdc0814",
     "deploy/nixos/qemu-evidence/build-images.sh": "a8be58ad9c58a3cd6ed4d4120aab8a632463c466dff385e1f038edb98e0b9672",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
@@ -74,7 +76,9 @@ EXPECTED = {
             "apps/pos-sandbox-evidence-adapter/**",
             "apps/pos-sandboxd/**",
             "crates/pos-reference/**",
+            "crates/pos-conformance/tests/vectors/provider-cases-v1.json",
             "fixtures/conformance/**",
+            "scripts/check_provider_conformance.py",
             "scripts/check_qemu_closure_evidence.py",
             "scripts/test_check_qemu_closure_evidence.py",
             "scripts/check_qemu_closure_workflow_policy.py",
@@ -155,6 +159,11 @@ EXPECTED = {
                         " --flake-lock deploy/nixos/flake.lock"
                         ' --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"'
                         f" {EVIDENCE}\n"},
+                {"name": "Judge the provider conformance cases",
+                 "run": "python scripts/check_provider_conformance.py"
+                        " --allow-not-run control,admission,concurrent"
+                        " crates/pos-conformance/tests/vectors/provider-cases-v1.json"
+                        ' "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"\n'},
                 {"name": "Hash every evidence file",
                  "run": f"bash scripts/qemu-closure-evidence.sh seal {EVIDENCE}"},
                 {"name": "Publish the hashed evidence", "uses": UPLOAD, "with": {

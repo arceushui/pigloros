@@ -339,6 +339,11 @@ fn stager_arguments(scratch: &Path) -> Result<Vec<OsString>, Box<dyn Error>> {
         "runtime.key".into(),
         provider.into(),
         scratch.join("export").into(),
+        "134217728".into(),
+        "256".into(),
+        "120000".into(),
+        "1048576".into(),
+        "16777216".into(),
         "honest".into(),
     ])
 }
