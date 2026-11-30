@@ -16,7 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/owner-bridge-windows.yml"
 HOST_QUIESCE_COMMAND = r"""# On hosted runners StorSvc, background indexers/telemetry and Windows
 # Defender scanning fresh WebView2 User Data Folders under TEMP contend
-# with timed native fixtures and BrowserProcessExited cleanup (#1468).
+# with timed native fixtures and BrowserProcessExited cleanup.
 # Deadlines stay fixed; the host is quiet.
 $ErrorActionPreference = 'Stop'
 foreach ($name in @('StorSvc', 'WSearch', 'SysMain', 'DiagTrack')) {
@@ -396,7 +396,7 @@ EXPECTED_NATIVE["jobs"]["readiness-soak"] = {
     ],
 }
 
-PRODUCER_SHA256 = {'scripts/check_owner_bridge_unsafe_policy.py': '58f9672e5d7ca1c8876bb1c48bf774a68a01296d3824e001e48096cd71747d34',
+PRODUCER_SHA256 = {'scripts/check_owner_bridge_unsafe_policy.py': '750b7cbf111643220eade77b75d9639937ffabcd051074505910a499ace64b8c',
  'scripts/owner_bridge_windows_cov_ignore.py': '82f97a7eb43588f05c469fe72d22c78c4a78d56f0033e6b25cc6277a8f3f24a6',
  'scripts/observe-owner-desktop.ps1': '2045bc3d18b34c5508286e1d28b418d4c7fafd6d10fd08d7f1450fa36bb225e4'}
 
