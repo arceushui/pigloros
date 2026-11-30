@@ -7,8 +7,8 @@
 //! provider binary ([`StagedInstallation::stage_provider_execution_limited`])
 //! with the five ceilings the caller gives as the attempt's limits, so that
 //! the composed `provider-runtime` can run as the staged binary. It writes the
-//! selector's
-//! side of the staged execution into the existing `EXPORT_DIRECTORY`, one new
+//! selector's side of the staged execution into the existing
+//! `EXPORT_DIRECTORY`, one new
 //! private file each: the SPX1 request, the EVR1 evaluation and the EAI1
 //! input, which the `execute` mode reads. Its report is one line, `staged`
 //! and the installed provider executable's path. It then holds the
@@ -34,8 +34,9 @@ const CPU_LIMIT: usize = 3;
 const FILE_SIZE_LIMIT: usize = 6;
 
 /// The most each ceiling may be: 128 MiB of memory, 256 tasks, a 120 s attempt watchdog, 1 MiB of
-/// output and a 16 MiB work area. A case runs at twice its suite ceiling, so these are twice the
-/// suite's ceilings (`pos-conformance` `provider_case_manifest`), and the guest never stages more.
+/// output and a 16 MiB work area. The guest passes the suite's manifest ceilings (`pos-conformance`
+/// `provider_case_manifest`) unchanged, and these bounds are twice those ceilings, so the stager
+/// never stages more than the largest attempt a suite case may need.
 const GUEST_BOUNDS: [u64; 5] = [
     128 * 1024 * 1024,
     256,
@@ -80,12 +81,20 @@ fn read_all<const N: usize>(paths: [&OsString; N]) -> io::Result<[Vec<u8>; N]> {
     Ok(files)
 }
 
-/// One ceiling argument: a positive integer of at most `bound`.
+/// Whether `text` is a canonical positive count: ASCII digits only (no sign, no space), with no
+/// leading zero, which also refuses zero itself.
+fn is_canonical(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0')
+}
+
+/// One ceiling argument: a canonical positive integer of at most `bound`.
 fn ceiling(argument: &OsString, bound: u64) -> Result<u64, ConformanceError> {
-    let value: u64 = text(argument)?
-        .parse()
-        .map_err(|_| ConformanceError::StageUsage)?;
-    if value == 0 || value > bound {
+    let text = text(argument)?;
+    if !is_canonical(&text) {
+        return Err(ConformanceError::StageUsage);
+    }
+    let value: u64 = text.parse().map_err(|_| ConformanceError::StageUsage)?;
+    if value > bound {
         return Err(ConformanceError::StageUsage);
     }
     Ok(value)

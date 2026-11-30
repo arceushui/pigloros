@@ -150,8 +150,8 @@ the binary instead stages the installation around the real `pos-sandboxd`
 provider binary, an SPI1 file and the runtime key file, with the five ceilings
 (memory, tasks, attempt watchdog, output, work area) it is given as the
 attempt's limits, none above the guest's bound (128 MiB, 256, 120 s, 1 MiB,
-16 MiB), and holds it until its standard input closes, so that the composed `provider-runtime` can run as the
-staged binary; it activates nothing. The feature is never enabled in deployable
+16 MiB), and holds it until its standard input closes, so that the composed
+`provider-runtime` can run as the staged binary; it activates nothing. The feature is never enabled in deployable
 builds.
 
 `/work`, the sole writable mount, is requested as

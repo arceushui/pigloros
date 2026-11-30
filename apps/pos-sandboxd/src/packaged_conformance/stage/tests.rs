@@ -407,7 +407,22 @@ fn each_ceiling_must_be_a_positive_integer_within_the_guest_bound() -> TestResul
         assert_eq!(with(index, &bound.to_string())?.ceilings[index], *bound);
         assert_eq!(with(index, "1")?.ceilings[index], 1);
         let over = (bound + 1).to_string();
-        for refused in [over.as_str(), "0", "", "-1", "1x", " 1", "0x10", "+"] {
+        let refusals = [
+            over.as_str(),
+            "0",
+            "",
+            "-1",
+            "1x",
+            " 1",
+            "0x10",
+            "+",
+            "+1",
+            "01",
+            "0001",
+            "1 ",
+            "1_0",
+        ];
+        for refused in refusals {
             assert!(
                 matches!(with(index, refused), Err(ConformanceError::StageUsage)),
                 "ceiling {index}: {refused:?}"
@@ -449,4 +464,41 @@ fn the_staged_limits_are_the_ceilings_with_the_fixed_cpu_and_file_limits() {
     assert_eq!(limits.budget[4], 1_048_576);
     assert_eq!(limits.budget[5], 16_777_216);
     assert_eq!(limits.watchdog_ms, GUEST_LIMITS.watchdog_ms);
+}
+
+#[test]
+fn the_guest_bounds_are_these_literal_numbers() -> TestResult {
+    // Written out, so that a raised bound is a failure here and not only a changed constant.
+    let literal = [134_217_728_u64, 256, 120_000, 1_048_576, 16_777_216];
+    assert_eq!(GUEST_BOUNDS, literal);
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("file");
+    std::fs::write(&file, "bytes")?;
+    let with = |index: usize, value: u64| {
+        let mut values: Vec<OsString> = vec![
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "CN: 01".into(),
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "runtime.key".into(),
+            "/provider/binary".into(),
+            "/export/directory".into(),
+        ];
+        values.extend(
+            literal
+                .iter()
+                .map(|bound| OsString::from(bound.to_string())),
+        );
+        values[8 + index] = value.to_string().into();
+        StageCase::from_arguments(&values)
+    };
+    for (index, bound) in literal.iter().enumerate() {
+        assert_eq!(with(index, *bound)?.ceilings, literal);
+        assert!(
+            matches!(with(index, bound + 1), Err(ConformanceError::StageUsage)),
+            "ceiling {index}"
+        );
+    }
+    Ok(())
 }

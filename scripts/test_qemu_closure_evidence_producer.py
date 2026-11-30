@@ -541,8 +541,15 @@ class ProducerShellTests(unittest.TestCase):
         # The runtime root is removed again.
         self.assertFalse((self.base / "run-pigloros").exists())
 
-    def provider_case_script(self, out: pathlib.Path, *, staged: bool = True) -> str:
-        """Stub every command provider_case runs and return the script that calls it."""
+    def provider_case_script(self, out: pathlib.Path, *, stager: str = "staged",
+                             start_fails: bool = False, timeout_exit: int | None = None,
+                             case_id: str = "work-area-exhaustion", polls: int = 600,
+                             noisy: bool = False) -> str:
+        """Stub every command provider_case runs and return the script that calls it.
+
+        `stager` is how the stub stager behaves: "staged" reports and holds, "refuses" exits
+        without a report, "wedged" never reports and never exits.
+        """
         calls = self.base / "calls"
         images = self.base / "images"
         images.mkdir(exist_ok=True)
@@ -553,23 +560,26 @@ class ProducerShellTests(unittest.TestCase):
         def log(name: str, body: str = "") -> None:
             self.shell.stub(name, f'printf "%s %s\\n" "{name}" "$*" >>"{calls}"\n{body}')
 
-        report = f'printf "staged\\t{installed}\\n"\n' if staged else ""
-        tail = "cat >/dev/null\nexit 4" if staged else "exit 4"
-        log("pos-sandboxd-conformance",
-            'if [[ $1 == execute ]]; then printf "execute\\texecuted\\n"; exit 3; fi\n'
-            f"{report}{tail}")
-        log("systemd-run")
+        tail = {"staged": f'printf "staged\\t{installed}\\n"\ncat >/dev/null\nexit 4',
+                "refuses": "exit 4", "wedged": "exec sleep 600"}[stager]
+        driver = ('head -c 200000 /dev/zero | tr "\\0" e\nhead -c 200000 /dev/zero | tr "\\0" x >&2\nexit 0'
+                  if noisy else 'printf "execute\\texecuted\\n"\nexit 3')
+        log("pos-sandboxd-conformance", f"if [[ $1 == execute ]]; then\n{driver}\nfi\n{tail}")
+        log("systemd-run", "exit 1" if start_fails else "")
         log("systemctl", 'if [[ $1 == show ]]; then echo 4242; fi')
+        if timeout_exit is not None:
+            # The real `timeout` kills a hung driver and exits 124; the stub is that outcome.
+            log("timeout", f'printf "partial" >&2\nexit {timeout_exit}')
         # No loop or device-mapper device, no mount under the runtime root, no attempt unit
         # or cgroup: the case leaves nothing.
         log("find", "")
         script = [
             f'images="{images}"; spi1="{self.base}/spi1"; launcher="{self.base}/launcher"',
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
+            f"STAGE_POLLS={polls}",
             'settled_devices() { : >"$1"; }',
-            f'cd "{out}"; mkdir provider-cases',
-            "provider_case work-area-exhaustion 67108864 64 30000 1048576 16777216 "
-            "work-area-exhaustion 33554432",
+            f'cd "{out}"; mkdir -p provider-cases',
+            f"provider_case {case_id} 67108864 64 30000 1048576 16777216 work-area-exhaustion 33554432",
         ]
         return "\n".join(script)
 
@@ -594,7 +604,6 @@ class ProducerShellTests(unittest.TestCase):
         # A driver that exits non-zero is evidence, not a stop of the collector.
         self.assertEqual((case / "execute-status").read_text(), "3\n")
         self.assertRegex((case / "timings").read_text(), r"^execute-seconds\t[0-9]+\.[0-9]{2}\n$")
-        self.assertIn("timings", judge.CASE_FILES)
         self.assertEqual(judge.parse_leftovers((case / "leftovers").read_text().splitlines()), [])
         self.assertEqual((case / "leftovers").read_text(), "clean\n")
         self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
@@ -606,7 +615,7 @@ class ProducerShellTests(unittest.TestCase):
 
     def test_a_case_that_did_not_stage_has_no_report_and_never_starts_the_runtime(self):
         out = self.base / "out"
-        self.shell.out(self.provider_case_script(out, staged=False), COLLECTOR)
+        self.shell.out(self.provider_case_script(out, stager="refuses"), COLLECTOR)
         case = out / "provider-cases" / "work-area-exhaustion"
         self.assertEqual({path.name for path in case.iterdir()}, {"execute-stderr", "leftovers"})
         calls = (self.base / "calls").read_text()
@@ -614,12 +623,68 @@ class ProducerShellTests(unittest.TestCase):
         self.assertNotIn("conformance execute", calls)
         self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
 
+    def test_a_stager_that_never_reports_is_killed_and_the_case_still_finishes(self):
+        out = self.base / "out"
+        started = time.monotonic()
+        self.shell.out(self.provider_case_script(out, stager="wedged", polls=2), COLLECTOR)
+        self.assertLess(time.monotonic() - started, 30)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()}, {"execute-stderr", "leftovers"})
+        # SIGKILL, as the shell reports it.
+        self.assertIn("stager exit status 137\n", (case / "execute-stderr").read_text())
+        self.assertNotIn("systemd-run", (self.base / "calls").read_text())
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+
+    def test_a_runtime_that_fails_to_start_leaves_no_report_but_is_stopped_and_checked(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, start_fails=True), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()}, {"execute-stderr", "leftovers"})
+        calls = (self.base / "calls").read_text()
+        self.assertNotIn("conformance execute", calls)
+        self.assertIn("systemctl stop", calls)
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+        self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
+
+    def test_a_driver_the_timeout_killed_is_recorded_with_its_status_and_the_case_goes_on(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, timeout_exit=124), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual((case / "execute-status").read_text(), "124\n")
+        self.assertEqual((case / "execute-report").read_text(), "")
+        self.assertIn("partial", (case / "execute-stderr").read_text())
+        self.assertTrue((case / "timings").exists())
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+        self.assertIn("systemctl stop", (self.base / "calls").read_text())
+
+    def test_a_case_id_that_is_not_a_plain_identifier_is_refused_before_anything_runs(self):
+        out = self.base / "out"
+        for case_id in ("../x", "A", "a_b", "-a", "a--b", "a-", "''"):
+            with self.subTest(case_id=case_id):
+                result = self.shell.run(self.provider_case_script(out, case_id=case_id), COLLECTOR)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("is not a case id", result.stderr)
+                self.assertEqual(list((out / "provider-cases").iterdir()), [])
+                self.assertFalse((self.base / "calls").exists())
+
+    def test_the_guest_bounds_the_report_and_stderr_to_what_the_judge_reads(self):
+        import check_provider_conformance as judge
+        self.assertEqual(
+            self.shell.out('printf "%s" "${EVIDENCE_LIMIT}"', COLLECTOR), str(judge.MAX_EVIDENCE_BYTES))
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, noisy=True), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        # A driver that writes far more than the bound is cut to it, and no temporary file stays.
+        self.assertEqual((case / "execute-report").stat().st_size, judge.MAX_EVIDENCE_BYTES)
+        self.assertEqual((case / "execute-stderr").stat().st_size, judge.MAX_EVIDENCE_BYTES)
+        self.assertEqual({path.name for path in case.iterdir()}, set(judge.CASE_FILES))
+
     def test_the_leftovers_name_every_leaked_resource_in_the_judges_format(self):
         import check_provider_conformance as judge
         devices = self.base / "devices"
         devices.write_text("loop\tloop0\t/img\t/img\t7:0\tloop0p1\n")
         self.shell.stub("systemctl", 'echo "pigloros-attempt-0123.service loaded active running x"')
-        self.shell.stub("find", 'echo "leak\tcgroup\tsystem.slice/pigloros-attempt-0123.service"')
+        self.shell.stub("find", 'echo "system.slice/pigloros-attempt-0123.service"')
         out = self.base / "leftovers"
         script = "\n".join([
             f'RUNTIME_ROOT="/proc"; settled_devices() {{ cp "{devices}" "$1"; }}',
@@ -635,10 +700,29 @@ class ProducerShellTests(unittest.TestCase):
         leaked = judge.parse_leftovers(rows)
         self.assertEqual(len(leaked), len(rows))
 
+    def test_a_blank_line_is_no_leak_and_never_becomes_a_row_without_a_detail(self):
+        import check_provider_conformance as judge
+        devices = self.base / "devices"
+        devices.write_text("\n  \n")
+        self.shell.stub("systemctl", 'printf "\\n   \\n"')
+        self.shell.stub("find", 'printf "\\n\\n"')
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ cp "{devices}" "$1"; }}',
+            f'record_leftovers "{out}"',
+        ])
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "clean\n")
+        self.assertEqual(judge.parse_leftovers(out.read_text().splitlines()), [])
+        # One real leak among blank lines is one row, with its detail.
+        self.shell.stub("find", 'printf "\\nsystem.slice/pigloros-attempt-9.service\\n\\n"')
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-9.service\n")
+
     def test_the_leftovers_keep_whole_rows_below_the_judges_evidence_limit(self):
         import check_provider_conformance as judge
         self.shell.stub("systemctl", "")
-        self.shell.stub("find", 'for i in $(seq 20000); do echo "leak\tcgroup\tpigloros-attempt-$i"; done')
+        self.shell.stub("find", 'for i in $(seq 20000); do echo "pigloros-attempt-$i"; done')
         out = self.base / "leftovers"
         script = f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ : >"$1"; }}\nrecord_leftovers "{out}"'
         self.shell.out(script, COLLECTOR)
@@ -646,6 +730,39 @@ class ProducerShellTests(unittest.TestCase):
         rows = out.read_text().splitlines()
         self.assertEqual(len(rows), 200)
         self.assertEqual(len(judge.parse_leftovers(rows)), 200)
+
+    def test_the_rows_guest_nix_writes_are_the_rows_the_collector_loop_reads(self):
+        vector = json.loads((ROOT / "crates/pos-conformance/tests/vectors/provider-cases-v1.json").read_text())
+        nix = (ROOT / "deploy/nixos/qemu-evidence/guest.nix").read_text()
+        collector = COLLECTOR.read_text()
+        # The columns guest.nix writes: the id, the ceilings in this order, the arguments.
+        names = re.findall(r'"(\w+)"', re.search(r"providerCeilings = .*?\];", nix, re.S).group(0))
+        self.assertEqual(names, ["memory_bytes", "tasks", "watchdog_ms", "output_bytes", "work_bytes"])
+        self.assertIn('"${case.id}\\t${providerCeilings}\\t${lib.concatStringsSep " " case.arguments}\\n"', nix)
+        self.assertIn('lib.concatMapStringsSep "\\t"', nix)
+        self.assertIn('case.driver == "single-execute"', nix)
+        # A white space argument would split into two at the loop, so the build refuses it.
+        self.assertIn('builtins.match "[^[:space:]]+" argument != null', nix)
+        self.assertIn("lib.assertMsg", nix)
+        # The same rows, in Python, fed to the collector's own loop with provider_case stubbed.
+        rows = "".join(
+            "\t".join([case["id"], *(str(vector["ceilings"][name]) for name in names),
+                       " ".join(case["arguments"])]) + "\n"
+            for case in vector["cases"] if case["driver"] == "single-execute")
+        loop = re.search(r"^while IFS=.*?^done 3<\"\$\{provider_cases\}\"$", collector, re.S | re.M).group(0)
+        rows_file = self.base / "rows"
+        rows_file.write_text(rows)
+        seen = self.shell.out(
+            f'provider_cases="{rows_file}"\nprovider_case() {{ printf "%s\\n" "$*"; }}\n{loop}', COLLECTOR
+        ).splitlines()
+        ceilings = vector["ceilings"]
+        expected = [
+            " ".join([case["id"], str(ceilings["memory_bytes"]), str(ceilings["tasks"]),
+                      str(ceilings["watchdog_ms"]), str(ceilings["output_bytes"]),
+                      str(ceilings["work_bytes"]), *case["arguments"]])
+            for case in vector["cases"] if case["driver"] == "single-execute"]
+        self.assertEqual(seen, expected)
+        self.assertEqual(len(set(ceilings.values())), len(ceilings), "distinct values catch a swap")
 
     def test_a_failing_busctl_leaves_a_partial_line_and_the_collector_finishes(self):
         import check_qemu_closure_evidence as checker

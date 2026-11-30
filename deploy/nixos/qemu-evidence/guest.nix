@@ -166,6 +166,9 @@ let
     lib.concatMapStrings (
       case:
       lib.optionalString (case.driver == "single-execute") (
+        assert lib.assertMsg (builtins.all (
+          argument: builtins.match "[^[:space:]]+" argument != null
+        ) case.arguments) "provider case ${case.id}: an argument holds white space or is empty";
         "${case.id}\t${providerCeilings}\t${lib.concatStringsSep " " case.arguments}\n"
       )
     ) providerVector.cases

@@ -128,6 +128,10 @@ settled_devices() { # FILE
 # The provider's runtime root, and the guest-tmpfs FIFO that holds the stager.
 RUNTIME_ROOT=/run/pigloros
 STAGE_FIFO=/run/piglor-evidence-stage
+# How many half-seconds the stager gets to report that it staged, and the most bytes of one
+# evidence file that the judge reads (scripts/check_provider_conformance.py MAX_EVIDENCE_BYTES).
+STAGE_POLLS=600
+EVIDENCE_LIMIT=65536
 
 # The provider's empty private runtime directories, as its startup leaves them.
 provision_runtime() {
@@ -300,11 +304,13 @@ record_leftovers() { # FILE
   found="$(mktemp)"
   settled_devices "${devices}"
   {
-    awk '{ gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
+    # A blank line names no resource, and a row without a detail is malformed to the judge.
+    awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
     awk -v root="${RUNTIME_ROOT}" 'index($5, root) == 1 { print "leak\tmount\t" $5 }' /proc/self/mountinfo
     systemctl list-units --all --plain --no-legend --no-pager 'pigloros-attempt-*' \
-      | awk '{ print "leak\tunit\t" $1 }'
-    find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf 'leak\tcgroup\t%P\n'
+      | awk 'NF { print "leak\tunit\t" $1 }'
+    find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf '%P\n' \
+      | awk 'NF { print "leak\tcgroup\t" $0 }'
   } >"${found}"
   if [[ -s ${found} ]]; then
     head -n 200 "${found}" >"$1"
@@ -312,6 +318,12 @@ record_leftovers() { # FILE
     printf 'clean\n' >"$1"
   fi
   rm -- "${devices}" "${found}"
+}
+
+# Keep at most EVIDENCE_LIMIT bytes of FILE, which the judge reads whole.
+cap_evidence() { # FILE
+  head -c "${EVIDENCE_LIMIT}" "$1" >"$1.cap"
+  mv -- "$1.cap" "$1"
 }
 
 # One single-execute case of the provider conformance suite: stage the
@@ -324,6 +336,11 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   local ceilings=("${@:2:5}") arguments=("${@:7}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
   local status=0 execute=0 start
+  # The id names a directory, and the judge refuses any other name.
+  if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+    printf 'provider_case: %q is not a case id\n' "$1" >&2
+    return 1
+  fi
   mkdir -p "${dir}"
   provision_runtime
   # The control FIFO lives on the guest's tmpfs, not on the 9p evidence share.
@@ -336,12 +353,16 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
     2>"${dir}/execute-stderr" &
   pid=$!
   exec {control}>"${fifo}"
-  for _ in $(seq 600); do
+  for _ in $(seq "${STAGE_POLLS}"); do
     if [[ -s ${report} ]] || ! kill -0 "${pid}" 2>/dev/null; then
       break
     fi
     sleep 0.5
   done
+  # A stager that never reported (wedged before it read its control input) must not hold the wait.
+  if [[ ! -s ${report} ]]; then
+    kill -KILL "${pid}" 2>/dev/null || true
+  fi
   line="$(head -n 1 "${report}")"
   if [[ ${line} == staged$'\t'* ]] && start_runtime "${line#*$'\t'}" 2>>"${dir}/execute-stderr"; then
     main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
@@ -351,12 +372,14 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
       >"${dir}/execute-report" 2>>"${dir}/execute-stderr" || execute=$?
     awk -v start="${start}" '{ printf "execute-seconds\t%.2f\n", $1 - start }' /proc/uptime >"${dir}/timings"
     printf '%s\n' "${execute}" >"${dir}/execute-status"
+    cap_evidence "${dir}/execute-report"
   fi
   # A stop that fails leaves its trace in the unit's own state, which the leftovers read.
   systemctl stop "${RUNTIME_UNIT}.service" 2>>"${dir}/execute-stderr" || true
   exec {control}>&-
   wait "${pid}" || status=$?
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
+  cap_evidence "${dir}/execute-stderr"
   rm -- "${fifo}"
   record_leftovers "${dir}/leftovers"
   rm -rf -- "${exports}" "${report}"
