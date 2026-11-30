@@ -2102,7 +2102,8 @@ async fn a_slow_unit_state_read_keeps_cgroup_polling_until_the_watchdog() -> Tes
 
 #[tokio::test]
 async fn a_failed_second_cgroup_read_is_reported() -> TestResult {
-    let (_, failed) = faulted(&[Fault::Hold, Fault::ReadCgroupAfterFirst]).await?;
+    let (_, failed) =
+        faulted(&[Fault::Hold, Fault::StateRead, Fault::ReadCgroupAfterFirst]).await?;
     assert!(matches!(failed.error, ExecuteError::Cgroup(_)));
     Ok(())
 }
