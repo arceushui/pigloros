@@ -25,12 +25,14 @@
 //! materialization already holds is listed without being republished. The
 //! CPE1 is in the batch, outside the closure.
 //!
-//! Only a CPN1 carries the CAR1 host provenance in its own fields, so only a
-//! CPN1's `provenance_digest` is compared with it; the other records bind
-//! the materialization through their own fields. A CES1's `owner_reference`
-//! is the catalogue owner of the batch's own `(T, G)`, and so is a retained
-//! CES1's. That relies on the minting rule that every CES1 of a pass has owner
-//! `catalogue_owner(input.timeline, pass.generation)`, a fork child's
+//! A CPN1's `provenance_digest` is compared with the CAR1 host provenance of
+//! its record, and so is a CES1's own digest (erratum item 14: the
+//! materialization's CPV1 commits to the CSB1, which holds the CES1
+//! registration addresses, so it cannot be a CES1's provenance); the other
+//! records bind the materialization through their own fields. A CES1's
+//! `owner_reference` is the catalogue owner of the batch's own `(T, G)`, and
+//! so is a retained CES1's. That relies on the minting rule that every CES1
+//! of a pass has owner `catalogue_owner(input.timeline, pass.generation)`, a fork child's
 //! parent-owned CES1s included (they sit under two cohort KEYS, one per
 //! owning Timeline, not under two owners); a minting change that gave a
 //! parent-owned CES1 the parent's owner would fail the fork-child test. A

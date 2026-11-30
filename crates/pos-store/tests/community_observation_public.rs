@@ -20,15 +20,15 @@ use pos_core::community_lifecycle::{
     CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
     CommunityDurableProfileV1, CommunityEventSourceInputV1, CommunityEventSourceV1,
     CommunityInputGroupInputV1, CommunityInputGroupV1, CommunityInputIndexV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityNativeNodeInputV1,
-    CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1, CommunityNativeNodeReferencesV1,
-    CommunityNativeNodeV1, CommunityObjectBindingV1, CommunityObservationSourceInputV1,
-    CommunityObservationSourceV1, CommunityObservationValueInputV1, CommunityObservationValueV1,
-    CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1, CommunityProducerBindingV1,
-    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
-    CommunityRecordKindsV1, CommunityReducerBindingV1, CommunityScopeBindingV1,
-    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
-    CommunityTypedInputRefsV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1, CommunityMemberSlotsV1,
+    CommunityNativeNodeInputV1, CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1,
+    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityObjectBindingV1,
+    CommunityObservationSourceInputV1, CommunityObservationSourceV1,
+    CommunityObservationValueInputV1, CommunityObservationValueV1, CommunityOriginalProvenanceV1,
+    CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
+    CommunityReducerBindingV1, CommunityScopeBindingV1, CommunitySourceCatalogueV1,
+    CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -46,7 +46,9 @@ use pos_store::community::{
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
     CommunityObservationMaterializationV1, CommunityObservationPassV1,
-    CommunityObservationRecordsV1, CommunityObservationSourcesV1, CommunityProtectedRecordV1,
+    CommunityObservationProtectedV1, CommunityObservationRecordsV1,
+    CommunityObservationSourceKeyV1, CommunityObservationSourcesV1,
+    CommunityObservationStageInputV1, CommunityObservationUnionKeyV1, CommunityProtectedRecordV1,
     CommunityProtectionCohortV1, CommunityRecordEvidenceV1, CommunityRetainedSourceV1,
     MemoryCommunityDomainV1,
 };
@@ -703,8 +705,8 @@ fn a_prefix_over_256_events_groups_its_inputs_by_input_index_nodes() -> TestResu
     let authority = [(history.root, hash(0x90))];
     let records = finished(&sources, bindings(&registrations, &authority))?;
     assert_eq!(records.input_groups.len(), 2);
-    for (ordinal, (_group, node)) in (0_u32..).zip(&records.input_groups) {
-        let node = CommunityNativeNodeV1::from_canonical_cbor(node)?;
+    for (ordinal, minted) in (0_u32..).zip(&records.input_groups) {
+        let node = CommunityNativeNodeV1::from_canonical_cbor(&minted.node)?;
         assert!(node.as_input().kind == CommunityNativeNodeKindV1::InputIndex);
         assert_eq!(node.as_input().node_ordinal, ordinal);
     }
@@ -979,8 +981,8 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
         let mut nodes = 1;
         let mut edges = inputs(&observation);
         let mut leaves = Vec::new();
-        for (_group, node) in &records.input_groups {
-            let node = CommunityNativeNodeV1::from_canonical_cbor(node)?;
+        for minted in &records.input_groups {
+            let node = CommunityNativeNodeV1::from_canonical_cbor(&minted.node)?;
             nodes += 1;
             edges += inputs(&node);
             leaves.push(inputs(&node));
@@ -991,7 +993,7 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
             + records
                 .input_groups
                 .iter()
-                .map(|(group, node)| group.len() + node.len())
+                .map(|minted| minted.group.len() + minted.node.len())
                 .sum::<usize>()
             + records.observation_node.len();
         let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
@@ -1015,10 +1017,10 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
             let registered = if events == 0 { 0 } else { inputs(&observation) };
             expected =
                 expected.plus(sizes.record(records.observation_node.len() as u64, 1 + registered));
-            for ((group, node), leaves) in records.input_groups.iter().zip(&leaves) {
+            for (minted, leaves) in records.input_groups.iter().zip(&leaves) {
                 expected = expected
-                    .plus(sizes.record(group.len() as u64, 0))
-                    .plus(sizes.record(node.len() as u64, 1 + leaves));
+                    .plus(sizes.record(minted.group.len() as u64, 0))
+                    .plus(sizes.record(minted.node.len() as u64, 1 + leaves));
             }
             expected.keys = 1;
             assert_eq!(quote.graph, expected);
@@ -2262,7 +2264,8 @@ fn grouped_fixture() -> Fallible<Grouped> {
     let proof = protect_record(&mut key, &records.source_proof, (provenance, &[]))?;
     let mut bundles = Vec::new();
     let mut nodes = Vec::new();
-    for (group, node) in &records.input_groups {
+    for minted in &records.input_groups {
+        let (group, node) = (&minted.group, &minted.node);
         let bundle = protect_kind(
             &mut key,
             CommunityArtifactKindV1::BoundedRecordBundle,
@@ -2300,7 +2303,7 @@ fn grouped_fixture() -> Fallible<Grouped> {
         groups: records
             .input_groups
             .iter()
-            .map(|(group, node)| (group.to_vec(), node.to_vec()))
+            .map(|minted| (minted.group.to_vec(), minted.node.to_vec()))
             .collect(),
         observation_bytes: records.observation_node.to_vec(),
         provenance,
@@ -2902,6 +2905,276 @@ fn a_retained_source_must_be_of_the_batchs_catalogue_owner() -> TestResult {
         records.remove(0);
         records[4] = &node;
         assert_eq!(extract_batch(&minted, &records, &[retained]), verdict);
+    }
+    Ok(())
+}
+
+/// The three facts a record's CMI1 binds beside its identities: magic,
+/// logical digest, plaintext length, and the producer.
+type Cmi1Facts = ([u8; 4], Hash, usize, CommunityProducerBindingV1);
+
+/// A materialization protected through the production API, before its COA1s
+/// and CMI1s.
+struct Pipeline {
+    sources: CommunityObservationSourcesV1,
+    records: CommunityObservationRecordsV1,
+    evidence: CommunityObservationEvidenceV1,
+    protected: CommunityObservationProtectedV1,
+    keys: [CommunityArtifactProtectorV1; 2],
+    expect: Expect,
+    retained: Vec<CommunityRetainedSourceV1>,
+    scope: Hash,
+    cau: Hash,
+}
+
+/// The prepared sources of `events` Events of the root Timeline, with the
+/// CES1 scope set.
+fn minted_sources(events: usize) -> Fallible<(CommunityObservationSourcesV1, TimelineId, Hash)> {
+    let history = history(events, EVENT_TYPE, None)?;
+    let root = history.root;
+    let installed = Installed::new(vec![RULE])?;
+    let members = installed.members()?;
+    let catalogue = installed.catalogue()?;
+    let profile = profile(&members, catalogue.digest())?;
+    let sources = prepare(&history, &installed, honest(&history, root))??;
+    let scope = scope_set(vec![scope_row(hash(0x70), root, root, &profile)?])?;
+    Ok((sources, root, scope))
+}
+
+/// The first CES1 as an earlier materialization registered it, when
+/// `retain_first`.
+fn earlier_sources(
+    sources: &CommunityObservationSourcesV1,
+    key: &mut CommunityArtifactProtectorV1,
+    retain_first: bool,
+    (root, scope): (TimelineId, Hash),
+) -> Fallible<Vec<CommunityRetainedSourceV1>> {
+    let Some(first) = sources.event_sources().next().filter(|_| retain_first) else {
+        return Ok(Vec::new());
+    };
+    let record = protect_ces(key, first)?;
+    Ok(vec![CommunityRetainedSourceV1 {
+        digest: adr_h("CES1", first),
+        edge: edge_of(&record),
+        owner_reference: community_catalogue_owner_reference_v1(root, GENERATION)?,
+        source_scope_binding_digest: scope,
+    }])
+}
+
+/// The three steps of the production staging API up to the CAU1, over
+/// `events` Events, with the first CES1 retained when `retain_first`.
+fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
+    let (sources, root, scope) = minted_sources(events)?;
+    let operation_id = sources.operation_id();
+    let mut ces_key = cohort_key(root, operation_id, (scope, scope), &CES_KINDS)?;
+    let retained = earlier_sources(&sources, &mut ces_key, retain_first, (root, scope))?;
+    let mut ces_keys = [CommunityObservationSourceKeyV1 {
+        timeline: root,
+        key: &mut ces_key,
+    }];
+    let held = sources.protect_sources(&mut ces_keys, &retained, COB)?;
+    let registrations = held.registrations();
+    let authority = [(root, hash(0x90))];
+    let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
+    let records = sources.finish(bound(&evidence, &registrations, &authority))?;
+    let cover = evidence.scope_binding_digest;
+    let mut union_key = cohort_key(root, operation_id, (cover, scope), &UNION_KINDS)?;
+    let mut union = CommunityObservationUnionKeyV1 {
+        key: &mut union_key,
+        owner_binding_digest: COB,
+    };
+    let protected = sources.protect_records(&mut union, &evidence, held, &records)?;
+    let objects = protected.objects();
+    let rows = [decision_row(1, root)];
+    let cut = (&registrations[..], &authority[..]);
+    let cau = sources
+        .authority(&evidence, authority_input(&objects, &rows, cut))?
+        .evidence_digest;
+    Ok(Pipeline {
+        sources,
+        records,
+        evidence,
+        protected,
+        keys: [ces_key, union_key],
+        expect: Expect {
+            root,
+            operation_id,
+            cover,
+            authority: authority_digest(&authority)?,
+        },
+        retained,
+        scope,
+        cau,
+    })
+}
+
+const fn stage_input(authority_evidence_digest: Hash) -> CommunityObservationStageInputV1 {
+    CommunityObservationStageInputV1 {
+        seal: &SEAL,
+        store_incarnation: INCARNATION,
+        inventory_generation: 4,
+        authority_evidence_digest,
+    }
+}
+
+/// What each staged record's CMI1 binds, in staging order: the new CES1s,
+/// the COV1 (produced by the Observation CPN1), the CPE1, each group's CIB1
+/// and `InputIndex` CPN1, and the Observation CPN1 (erratum item 13).
+fn cmi1_facts(case: &Pipeline, new_sources: std::ops::Range<usize>) -> Vec<Cmi1Facts> {
+    let control = CommunityProducerBindingV1::Control(case.evidence.source_proof_digest);
+    let mut facts: Vec<Cmi1Facts> = case
+        .sources
+        .event_sources()
+        .enumerate()
+        .filter(|(index, _)| new_sources.contains(index))
+        .map(|(_, bytes)| (*b"CES1", adr_h("CES1", bytes), bytes.len(), control))
+        .collect();
+    facts.push((
+        *b"COV1",
+        case.sources.observation_value_digest(),
+        case.sources.observation_value().len(),
+        CommunityProducerBindingV1::Native(case.records.observation_reference),
+    ));
+    facts.push((
+        *b"CPE1",
+        case.evidence.source_proof_digest,
+        case.records.source_proof.len(),
+        control,
+    ));
+    for minted in &case.records.input_groups {
+        facts.push((*b"CIB1", minted.group_digest, minted.group.len(), control));
+        facts.push((
+            *b"CPN1",
+            minted.node_reference.node_digest,
+            minted.node.len(),
+            control,
+        ));
+    }
+    facts.push((
+        *b"CPN1",
+        case.records.observation_reference.node_digest,
+        case.records.observation_node.len(),
+        control,
+    ));
+    facts
+}
+
+/// Every staged record's CMI1 binds its own facts, the CAU1 and the COA1 it
+/// names, and the extractor admits the batch (so each CES1's provenance is
+/// its own digest, and every other record's the CPV1).
+fn check_staged(
+    case: Pipeline,
+    new_sources: std::ops::Range<usize>,
+    admitted: usize,
+) -> TestResult {
+    let facts = cmi1_facts(&case, new_sources);
+    let staged = case.sources.stage(case.protected, stage_input(case.cau))?;
+    assert_eq!(staged.records().len(), facts.len());
+    let batch = staged.batch_records();
+    let keys = [&case.keys[0], &case.keys[1]];
+    assert_eq!(
+        extract_inputs(case.expect, (&batch, &case.retained), &keys),
+        Ok(admitted)
+    );
+    for (record, (magic, logical, length, producer)) in staged.records().iter().zip(facts) {
+        let cmi = CommunityMaterializationV1::from_canonical_cbor(record.materialization())?;
+        let fields = cmi.as_input();
+        assert_eq!(
+            (fields.record_magic, fields.logical_record_digest),
+            (magic, logical)
+        );
+        assert_eq!(fields.plaintext_length, length as u64);
+        assert!(fields.producer == producer);
+        assert_eq!(
+            fields.scope_binding_digest,
+            if magic == *b"CES1" {
+                case.scope
+            } else {
+                case.expect.cover
+            }
+        );
+        let reference = fields.materialization;
+        let protected = record.protected();
+        assert_eq!(reference.attestation_address, record.admission().digest());
+        assert_eq!(reference.object_address, protected.object_address());
+        assert_eq!(
+            reference.registration_address,
+            protected.registration().address()
+        );
+        let coa = record.admission().as_input();
+        assert_eq!(coa.protected_object_address, protected.object_address());
+        assert_eq!(coa.authority_evidence_digest, case.cau);
+        assert_eq!(coa.admission_inventory_generation, 4);
+    }
+    Ok(())
+}
+
+/// R9.7 (erratum items 13 and 14): a staged materialization's records are
+/// admitted by the extractor, each new record has a COA1 over its own object
+/// and the CAU1, and a CMI1 that names that COA1 with the producer item 13
+/// gives: the Observation CPN1 for the COV1, the control request `H(CPE1)`
+/// for the rest.
+#[test]
+fn a_staged_materialization_is_admitted_with_its_coa1s_and_cmi1s() -> TestResult {
+    check_staged(pipeline(3, false)?, 0..3, 6)
+}
+
+/// A CES1 an earlier materialization holds is listed as a child, and is
+/// neither protected again nor given a COA1 or a CMI1.
+#[test]
+fn a_retained_ces1_is_not_republished_or_staged() -> TestResult {
+    check_staged(pipeline(3, true)?, 1..3, 5)
+}
+
+/// A cut over 256 Events is staged with its CIB1 groups and `InputIndex`
+/// CPN1s, each over the leaves of its own canonical chunk, and the extractor
+/// admits the 300 CES1s, the COV1, the CPE1, two groups, two `InputIndex`
+/// CPN1s and the Observation CPN1.
+#[test]
+fn a_grouped_cut_is_staged_with_its_groups_and_input_index_nodes() -> TestResult {
+    check_staged(pipeline(300, false)?, 0..300, 307)
+}
+
+/// The empty cut is staged with no CES1: its COV1, CPE1 and Observation
+/// CPN1 over the genesis input.
+#[test]
+fn an_empty_cut_is_staged_without_a_ces1() -> TestResult {
+    check_staged(pipeline(0, false)?, 0..0, 3)
+}
+
+/// A fresh CES1 whose owning Timeline has no key cannot be protected.
+#[test]
+fn a_fresh_ces1_needs_the_key_of_its_owning_timeline() -> TestResult {
+    let (sources, _, _) = minted_sources(3)?;
+    assert_eq!(
+        sources.protect_sources(&mut [], &[], COB).err(),
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// The stage input of a pipeline.
+type InputOf = fn(&Pipeline) -> CommunityObservationStageInputV1;
+
+/// A zero CAU1 digest cannot be admitted, and a zero store incarnation
+/// cannot be bound by a CMI1; the honest input stages.
+#[test]
+fn staging_refuses_a_zero_authority_digest_and_a_zero_store_incarnation() -> TestResult {
+    let cases: [(InputOf, Option<Error>); 3] = [
+        (|case| stage_input(case.cau), None),
+        (|_| stage_input(Hash::zero()), Some(Error::InvalidBinding)),
+        (
+            |case| CommunityObservationStageInputV1 {
+                store_incarnation: [0; 16],
+                ..stage_input(case.cau)
+            },
+            Some(Error::InvalidBinding),
+        ),
+    ];
+    for (input_of, refusal) in cases {
+        let case = pipeline(3, false)?;
+        let input = input_of(&case);
+        assert_eq!(case.sources.stage(case.protected, input).err(), refusal);
     }
     Ok(())
 }
