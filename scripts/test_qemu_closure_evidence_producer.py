@@ -746,7 +746,7 @@ class ProducerShellTests(unittest.TestCase):
             f'record_leftovers "{out}"',
             'echo reached',
         ])
-        # find fails at once (an unreadable /sys/fs/cgroup), or is not found at all.
+        # find fails at once (an unreadable /sys/fs/cgroup), or exits 127 as a missing find does.
         for body in ("exit 1", "exit 127"):
             with self.subTest(body=body):
                 self.shell.stub("find", body)
@@ -754,6 +754,10 @@ class ProducerShellTests(unittest.TestCase):
                 self.assertEqual(out.read_text(), "leak\tcgroup\tcgroup-walk-failed\n")
                 self.assertEqual(
                     judge.parse_leftovers(out.read_text().splitlines()), ["cgroup: cgroup-walk-failed"])
+        # A walk that prints a row and then fails keeps that row, and adds no marker.
+        self.shell.stub("find", 'echo "system.slice/pigloros-attempt-3.service"\nexit 1')
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-3.service\n")
         # A walk that succeeds and finds nothing is clean.
         self.shell.stub("find", "exit 0")
         self.shell.out(script, COLLECTOR)
