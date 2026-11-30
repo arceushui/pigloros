@@ -606,6 +606,31 @@ fn a_panic_while_dropping_an_unstarted_store_retires_the_locks() -> TestResult {
     Ok(())
 }
 
+struct DropsUnstarted(Option<Box<OwnerStoreUnstartedV1>>);
+
+impl Drop for DropsUnstarted {
+    fn drop(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+#[test]
+fn a_close_panic_while_already_unwinding_is_swallowed_and_retires_the_locks() -> TestResult {
+    let fixture = installed()?;
+    let key = fixture.key(MAIN)?;
+    let unstarted = busy_unstarted(&fixture)?;
+    let outcome = with_panic(&PANIC_DISPOSE, move || {
+        let _held = DropsUnstarted(Some(unstarted));
+        std::panic::resume_unwind(Box::new("outer panic"));
+    });
+    assert!(outcome.is_err());
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
+    assert!(is_claimed(key));
+    release_identity(key);
+    Ok(())
+}
+
 #[test]
 fn a_quarantined_context_is_permanent_and_retires_without_a_handle() -> TestResult {
     let fixture = installed()?;

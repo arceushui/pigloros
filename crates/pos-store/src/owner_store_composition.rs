@@ -197,7 +197,10 @@ impl Drop for OwnerStoreUnstartedV1 {
                 Ok(Err(_)) => retire(guard),
                 Err(unwind) => {
                     retire(guard);
-                    resume_unwind(unwind)
+                    // A second panic during unwinding would abort the process.
+                    if !std::thread::panicking() {
+                        resume_unwind(unwind)
+                    }
                 }
             }
         }
