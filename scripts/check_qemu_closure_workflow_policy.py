@@ -49,7 +49,7 @@ PRODUCER_SHA256 = {
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
     "deploy/nixos/qemu-evidence/guest.nix": "69e7ef44f3d7cbb8bb6eba8410c237fd66994c0169ed8c6a370dac8efdde5545",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "72e033e889cee59688fe21a0e32f57b3288d48279c47f52f96f64e7119e36cac",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "9b4ad517c4cf8a6d3026ee4babc6b2bc68a5ef8b7563d8c5e1dee5231cef4b83",
     "deploy/nixos/qemu-evidence/build-images.sh": "a8be58ad9c58a3cd6ed4d4120aab8a632463c466dff385e1f038edb98e0b9672",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",

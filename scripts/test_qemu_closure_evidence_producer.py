@@ -737,6 +737,28 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-7.service\n")
         self.assertEqual(len(judge.parse_leftovers(out.read_text().splitlines())), 1)
 
+    def test_a_cgroup_walk_that_fails_before_printing_is_a_leak_and_never_clean(self):
+        import check_provider_conformance as judge
+        self.shell.stub("systemctl", "")
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="{self.base}/none"; settled_devices() {{ : >"$1"; }}',
+            f'record_leftovers "{out}"',
+            'echo reached',
+        ])
+        # find fails at once (an unreadable /sys/fs/cgroup), or is not found at all.
+        for body in ("exit 1", "exit 127"):
+            with self.subTest(body=body):
+                self.shell.stub("find", body)
+                self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+                self.assertEqual(out.read_text(), "leak\tcgroup\tcgroup-walk-failed\n")
+                self.assertEqual(
+                    judge.parse_leftovers(out.read_text().splitlines()), ["cgroup: cgroup-walk-failed"])
+        # A walk that succeeds and finds nothing is clean.
+        self.shell.stub("find", "exit 0")
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "clean\n")
+
     def test_only_the_runtime_root_and_what_is_below_it_count_as_a_leaked_mount(self):
         self.shell.stub("systemctl", "")
         self.shell.stub("find", "")

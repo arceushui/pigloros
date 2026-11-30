@@ -301,10 +301,16 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
 # mount under the runtime root (mount), a loaded attempt unit (unit) and an
 # attempt cgroup (cgroup). Called once the runtime is stopped and unstaged.
 record_leftovers() { # FILE
-  local devices found
+  local devices found walk
   devices="$(mktemp)"
   found="$(mktemp)"
+  walk="$(mktemp)"
   settled_devices "${devices}"
+  # A directory that vanishes during the walk makes find exit non-zero after it printed what it
+  # found: those rows are still leaks. A walk that fails before it printed anything proves no
+  # absence, so it is recorded as a leak the judge fails, never as `clean`.
+  find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf '%P\n' >"${walk}" 2>/dev/null \
+    || [[ -s ${walk} ]] || printf 'cgroup-walk-failed\n' >"${walk}"
   {
     # A blank line names no resource, and a row without a detail is malformed to the judge.
     awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
@@ -313,20 +319,19 @@ record_leftovers() { # FILE
       /proc/self/mountinfo
     systemctl list-units --all --plain --no-legend --no-pager 'pigloros-attempt-*' \
       | awk 'NF { print "leak\tunit\t" $1 }'
-    # A directory that vanishes during the walk makes find exit non-zero after it printed what it
-    # found; those rows are still leaks, and the walk's failure must not stop the collector.
-    { find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf '%P\n' 2>/dev/null || true; } \
-      | awk 'NF { print "leak\tcgroup\t" $0 }'
+    awk 'NF { print "leak\tcgroup\t" $0 }' "${walk}"
   } >"${found}"
   if [[ -s ${found} ]]; then
     head -n 200 "${found}" >"$1"
   else
     printf 'clean\n' >"$1"
   fi
-  rm -- "${devices}" "${found}"
+  rm -- "${devices}" "${found}" "${walk}"
 }
 
-# Keep at most EVIDENCE_LIMIT bytes of FILE, which the judge reads whole.
+# Keep at most EVIDENCE_LIMIT bytes of FILE. The judge reads execute-report whole, so it must fit;
+# it only checks that execute-stderr is a plain file, and that one exceeds the limit by the
+# stager's status line, which is appended after the cut.
 cap_evidence() { # FILE
   head -c "${EVIDENCE_LIMIT}" "$1" >"$1.cap"
   mv -- "$1.cap" "$1"
