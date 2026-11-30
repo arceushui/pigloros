@@ -3,6 +3,7 @@
 //! 6-9), over a real initialized domain: an empty cut of T's history, and a
 //! cut of its Events with a CES1 cohort key and retained CES1s.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use pos_core::community_lifecycle::{
@@ -17,7 +18,8 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
-    ArtifactChildEdgeV1, CanonicalBytes, EntityId, EventDraft, Hash, Kind, Seq, TimelineId,
+    ArtifactChildEdgeV1, CanonicalBytes, EntityId, ErasureContainmentGateV1, EventDraft, Hash,
+    Kind, Seq, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -173,7 +175,9 @@ fn append_events(case: &mut Case<'_>, count: usize) -> TestResult {
             )
         })
         .collect();
-    case.domain.world.domain.store.append(target(), &drafts)?;
+    let store = &mut case.domain.world.domain.store;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    store.append(target(), &drafts)?;
     Ok(())
 }
 
