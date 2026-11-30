@@ -2,13 +2,11 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
-//! `pos-plugin-ledger` — public Prediction Ledger domain (ADR-017 / Redmine #58, #108).
+//! `pos-plugin-ledger` — Prediction Ledger domain.
 //!
 //! Owns event types `"ledger.prediction"` and `"ledger.outcome"` and the
-//! [`LedgerStore`] port. Two adapters are first-class (ADR-017 Decision 1):
-//! [`TomlLedgerStore`] (curated tier: git + OSF anchoring) and, from #109, an
-//! `EventStore` adapter (live tier: signed, hash-chained events). The same
-//! fold, validation, and view schema serve both.
+//! [`LedgerStore`] port. [`TomlLedgerStore`] and [`EventLedgerStore`] implement
+//! the port. Both use the same fold, validation, and view schema.
 //!
 //! ```rust
 //! use pos_core::ids::EntityId;

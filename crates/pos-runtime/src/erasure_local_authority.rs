@@ -1,10 +1,10 @@
-//! The single-host Local/Air-Gapped erasure authority (ADR-136).
+//! The single-host Local and Air-Gapped erasure authority.
 //!
 //! This module holds the ELP1 policy and the executor binding (ELEXV1)
 //! compiled into this binary, the composition-time verification of the
 //! installed ELB1/ELB1S bundle against the profile's TPS1 anchor and the
-//! store (ADR-136 §4, *Bundle*) with its routine-rotation and compromise
-//! rules (§5), the verify-only `LocalErasureAuthorityV1` that composition
+//! store with its routine-rotation and compromise rules, the verify-only
+//! `LocalErasureAuthorityV1` that composition
 //! installs over the verified bundle, from submission through freeze to
 //! attempt, acknowledgement and receipt admission, the
 //! `LocalErasureExecutorV1` that runs the owner work of dispatched
@@ -76,14 +76,13 @@ const RETAINED_TPS1_TAG: &str = "TPS1";
 /// composition cost rather than adding a streaming read to the store port.
 const MAX_RETAINED_TPS1: usize = ERASURE_MAX_INVENTORY_REQUESTS;
 
-/// The closed, payload-free reasons a Local erasure composition stays
-/// closed (ADR-136 §4a).
+/// The closed, payload-free reasons a Local erasure composition stays closed.
 ///
 /// Composition fails closed on a store it cannot read: an unreadable store
 /// identity or key registry is reported as [`Self::BundleMismatch`], and an
 /// unreadable inventory or retained TPS1 set as
 /// [`Self::ErasureTrustAnchorRotated`], indistinguishable from a store that
-/// differs from the bundle or fails the Q17 rule.
+/// differs from the bundle or has a retained TPS1 record that fails verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalErasureCompositionErrorV1 {
     /// ELB1 or ELB1S is not canonical, ELB1S names another bundle, no TPS1
@@ -95,13 +94,13 @@ pub enum LocalErasureCompositionErrorV1 {
     /// `host_timelines` omit the store's Erasure Host Timeline, the store
     /// identity, key registry or pinned trust cannot be read, or it is a
     /// routine rotation refused while a request pins another bundle the
-    /// installed TPS1 does not revoke (owner decision Q12 on #1431).
+    /// installed TPS1 does not revoke.
     BundleMismatch,
     /// The installed TPS1 revokes the bundle root or the bundle signer.
     TrustRevoked,
     /// The store holds erasure requests and a retained TPS1 the currently
-    /// pinned operator key cannot verify (ADR-136 Q17), or its inventory or
-    /// retained TPS1 set cannot be read.
+    /// pinned operator key cannot verify, or its inventory or retained TPS1
+    /// set cannot be read.
     ErasureTrustAnchorRotated,
 }
 
@@ -127,8 +126,8 @@ pub struct LocalErasureCompositionInputsV1<'a> {
     pub bundle_signature: &'a [u8],
     /// The current TPS1 of the profile's deployment trust state store.
     pub trust: &'a CurrentTrustPolicyV1,
-    /// The operator key pinned in the deployment release configuration
-    /// (ADR-104); retained TPS1 evidence must verify under it (Q17).
+    /// The operator key pinned in the deployment release configuration;
+    /// retained TPS1 evidence must verify under it.
     pub operator_public_key: [u8; 32],
     /// The authority registry digest of the Local Principal the store
     /// records.
@@ -146,8 +145,8 @@ pub struct LocalErasureCompositionInputsV1<'a> {
 }
 
 impl ErasureCoordinatorCompositionV1 {
-    /// Verify the installed Local erasure bundle (ADR-136 §4) and compose
-    /// the root over it, before the host takes ownership of `store`.
+    /// Verify the installed Local erasure bundle and compose the root over
+    /// it before the host takes ownership of `store`.
     ///
     /// The bundle must be signed, over `["ELB1-SIG", 1, CA(ELB1)]`, by the
     /// current TPS1 root its `issued_by` names; neither that root nor the
@@ -164,10 +163,10 @@ impl ErasureCoordinatorCompositionV1 {
     /// an active attempt the bundle that attempt names. A compromise is
     /// always accepted: a pinned bundle whose root or signer the installed
     /// TPS1 revokes can never sign again, so it does not hold the rotation
-    /// back (ADR-136 §5). Expiry is no revocation: a request pinning an
-    /// expired bundle blocks a routine rotation until the TPS1 revokes that
-    /// bundle's root or signer (Q12). When the store holds any erasure request, every
-    /// retained TPS1 must verify under the pinned operator key.
+    /// back. Expiry is not revocation: a request pinning an expired bundle
+    /// blocks a routine rotation until the TPS1 revokes that bundle's root or
+    /// signer. When the store holds any erasure request, every retained TPS1
+    /// must verify under the pinned operator key.
     ///
     /// A composition only admits new work: recovery of committed evidence
     /// verifies against the ELB1 it pins by reference, never this check.
@@ -285,9 +284,9 @@ fn verified_bundle(
         })
 }
 
-/// Whether the TPS1 root `issued_by` names signed `message` (ADR-136 §4:
-/// TPS1 roots carry no role, so the codec-enforced `erasure-bundle/` key id
-/// prefix is the purpose scope).
+/// Whether the TPS1 root named by `bundle.issued_by` signed `message`.
+/// TPS1 roots carry no role, so the codec-enforced `erasure-bundle/` key ID
+/// prefix scopes their use.
 fn root_signed(
     snapshot: &pos_conformance::TrustPolicySnapshotV1,
     bundle: &LocalErasureBundleV1,
@@ -344,9 +343,8 @@ where
         .ok_or(LocalErasureCompositionErrorV1::BundleMismatch)
 }
 
-/// The bundle must list its store's Erasure Host Timeline, the fence of key
-/// destruction for erasure, among its host Timelines (owner decision Q14 of
-/// 2026-11-17 on #1412).
+/// The bundle must list its store's Erasure Host Timeline among its host
+/// Timelines; that Timeline records the fence of key destruction for erasure.
 fn lists_its_host_timeline(
     bundle: LocalErasureBundleV1,
 ) -> Result<LocalErasureBundleV1, LocalErasureCompositionErrorV1> {
@@ -356,12 +354,11 @@ fn lists_its_host_timeline(
         .ok_or(LocalErasureCompositionErrorV1::BundleMismatch)
 }
 
-/// The ADR-136 Q17 interim rule: a store without erasure requests always
-/// passes; one with requests passes only when it can be read and every
-/// retained TPS1 verifies under the pinned operator key.
+/// When requests exist, every retained TPS1 record must verify under the
+/// pinned operator key.
 ///
 /// An empty retained set passes even when requests exist. ERQ1 pins no
-/// trust revision (ADR-136 §5): submission references only ERAZ1, ELP1,
+/// trust revision: submission references only ERAZ1, ELP1,
 /// ELSEL1 and ELIDEM1, and only a freeze retains a TPS1, the one installed
 /// at its preparation. A store whose requests are not frozen therefore
 /// legitimately retains no TPS1, and the check refuses only a retained TPS1
@@ -389,10 +386,9 @@ where
         })
 }
 
-/// The ADR-136 §5 rotation rule: `bundle` is admitted unless a request pins
-/// another bundle that the installed TPS1 does not revoke (owner decision
-/// Q12 on #1431). A store whose inventory or pinned trust cannot be read
-/// admits no rotation.
+/// Admit `bundle` unless a request pins another bundle that the installed
+/// TPS1 does not revoke. A store whose inventory or pinned trust cannot be
+/// read admits no rotation.
 fn rotation_admitted<S>(bundle: &LocalErasureBundleV1, revoked: &[String], store: &mut S) -> bool
 where
     S: ErasureInventoryPersistencePortV1 + ErasurePersistencePortV1 + ?Sized,
@@ -442,8 +438,7 @@ pub enum LocalErasureSignerRotationV1 {
     Compromise,
 }
 
-/// Why a role-2 signer key may not be registered on an erasure store
-/// (owner decision of 2026-11-18 on #1431).
+/// Why a role-2 signer key may not be registered on an erasure store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalErasureRotationRefusalV1 {
     /// A routine rotation while a request pins a bundle, or a store whose
@@ -472,7 +467,7 @@ impl std::fmt::Display for LocalErasureRotationRefusalV1 {
 impl std::error::Error for LocalErasureRotationRefusalV1 {}
 
 /// Whether the store may register `signer_public_key` as a role-2 signer
-/// key of `owner` (owner decision of 2026-11-18 on #1431).
+/// key of `owner`.
 ///
 /// Registering a new epoch makes it the registry's only active signing key
 /// for its owner, so the old signer can sign nothing more, not even for a
@@ -480,7 +475,7 @@ impl std::error::Error for LocalErasureRotationRefusalV1 {}
 /// owner's highest epoch (an exact re-run), or the owner's first key, is
 /// always allowed. Any other key is a rotation:
 /// - a routine rotation is refused while any request pins a bundle (the
-///   `local()` pin rule, ADR-136 §5);
+///   `local()` pin rule);
 /// - a compromise is allowed only when the installed TPS1, whose revoked
 ///   key ids are `revoked`, revokes the old signer key and the root or
 ///   signer of every pinned bundle.
@@ -563,8 +558,8 @@ where
         })
 }
 
-/// The bundle one request pins (ADR-136 §5, *What a pin is*): its active
-/// attempt's, or, frozen before its first attempt, its obligation set's.
+/// The bundle one request pins: its active attempt's, or, if frozen before
+/// its first attempt, its obligation set's.
 /// A request before freeze, or after an attempt with none active, pins
 /// none.
 fn pinned_trust<S>(
@@ -591,7 +586,7 @@ where
 }
 
 /// Whether `trust` names a retained ELB1 whose root or signer the installed
-/// TPS1 revokes (ADR-136 §5, *Compromise*).
+/// TPS1 revokes.
 fn pins_revoked_bundle<S>(store: &S, trust: ErasureReferenceV1, revoked: &[String]) -> bool
 where
     S: ErasurePersistencePortV1 + ?Sized,

@@ -33,8 +33,7 @@ use crate::selector::installation::{
 use crate::selector::InstallationError;
 
 const CONTROL_LIMIT: u64 = 16 * 1024 * 1024;
-// ADR-087 activation step 1: little-endian EROFS superblock magic at byte
-// 1024 of the root partition (EROFS on-disk core format).
+// Little-endian EROFS superblock magic at byte 1024 of the root partition.
 const EROFS_MAGIC_OFFSET: u64 = 1024;
 const EROFS_MAGIC: [u8; 4] = 0xE0F5_E1E2_u32.to_le_bytes();
 // cryptsetup's dm-verity superblock at the start of the hash partition,
@@ -69,7 +68,7 @@ pub struct ProviderImageSnapshot {
     binary: AdmittedProviderBinary,
 }
 
-/// The selected SIC1 provider executable, also the ADR-069 release launcher.
+/// The selected SIC1 provider executable used as the release launcher.
 ///
 /// Only snapshot admission constructs this view. SIC1 has already opened the
 /// root-owned mode-0555 content-addressed file without symlink traversal,
@@ -175,8 +174,7 @@ impl ProviderImageSnapshot {
 
     /// The snapshot of a request whose authority was already checked: the
     /// image and provider-binary identity, then the launch policy, which
-    /// takes the checked image as input (ADR-069 R11 Amendment 1 §7.5, rows
-    /// 11 and 7b).
+    /// takes the checked image as input.
     pub(crate) fn checked(
         admitted: Arc<AdmittedSelectorProvider>,
         request: SandboxExecuteRequest,
@@ -246,7 +244,7 @@ impl ProviderImageSnapshot {
     }
 
     /// The exact canonical LPS1 the launch policy was decoded from, which a
-    /// Local admission binds again (ADR-069 R14 §3.5).
+    /// Local admission binds again.
     #[must_use]
     pub fn launch_policy_bytes(&self) -> &[u8] {
         &self.launch_bytes
@@ -329,8 +327,7 @@ impl ProviderImageSnapshot {
 
     /// The authority half of the held-image join for a request not yet
     /// snapshotted: `request` must name the `admitted` authority retained at
-    /// runtime startup, and then the `current` installation's (ADR-122
-    /// Amendment 1 change C).
+    /// runtime startup, then to the current installation's authority.
     pub(crate) fn join_authority(
         admitted: &AdmittedSelectorProvider,
         request: &SandboxExecuteRequest,
@@ -377,8 +374,8 @@ impl SnapshotFault {
 
 /// The `current` installation's authority for `request`, joined to the
 /// `admitted` installation retained at startup: refused unless the current
-/// SIC1 `installation-digest` is the retained one (ADR-122 Amendment 1
-/// change C), so every held-image recheck makes this check.
+/// SIC1 `installation-digest` is the retained one, so every held-image
+/// recheck makes this check.
 fn current_authority(
     admitted: &AdmittedSelectorProvider,
     request: &SandboxExecuteRequest,
@@ -454,8 +451,7 @@ impl<'snapshot> HeldImageAdmission<'snapshot> {
     }
 
     /// Re-read the installed authority and require it to still be the one
-    /// this admission's request names (ADR-087 §2 step 7, immediately before
-    /// `StartTransientUnit`).
+    /// this admission's request names immediately before `StartTransientUnit`.
     ///
     /// The fixed installation is reopened: a pending SIR1 update rejects, and
     /// the installed APT1, TRS1, RVS1 and provider records must still be the
@@ -611,7 +607,7 @@ fn check_image<'a>(
 ///
 /// SIM1 decoding and GPT admission already require exactly the root,
 /// root-verity and root-verity-sig DPS partitions with signed byte digests.
-/// This adds ADR-087's EROFS superblock magic in the admitted root partition,
+/// This checks the EROFS superblock magic in the admitted root partition,
 /// read from the same retained descriptor. It only rejects unsupported formats
 /// before activation; mountfsd's image policy and kernel readback remain
 /// authoritative for the mounted filesystem type.
@@ -639,8 +635,7 @@ fn check_erofs_root(
 ///
 /// The root-verity partition (SIM1 ordinal 1) must start with a format-1
 /// superblock whose hash algorithm, 4096-byte data and hash block sizes and
-/// exact 32-byte salt equal SIM1. The live dm-verity table salt is checked
-/// again after activation.
+/// exact 32-byte salt equal SIM1.
 fn check_verity_superblock(
     root_image: &File,
     verity: &PartitionDescriptor,
@@ -673,8 +668,6 @@ struct VeritySignatureJson {
     signature: String,
 }
 
-/// ADR-087 Part B.4 object shape (rev 31, accepted in rev 32).
-///
 /// Exactly one `rootHash` and one `signature` key, each with a string value.
 /// Other keys, including `certificateFingerprint`, are skipped without being
 /// interpreted, as systemd v260.2 does. Any duplicate key, or a key that
@@ -744,10 +737,10 @@ fn parse_verity_signature(text: &[u8]) -> Result<VeritySignatureJson, Installati
 ///
 /// systemd reads the root hash and PKCS#7 signature it activates with from
 /// the JSON in SIM1's root-verity-sig partition (ordinal 2), not from SIM1.
-/// ADR-087 Part B.4 (rev 31, accepted in rev 32) requires that partition to
-/// be one JSON object followed only by NUL bytes, within systemd's 4 MiB
-/// bound. `rootHash` must be exactly 64 hexadecimal digits that decode to
-/// SIM1's root hash: equality to its hex encoding, ignoring ASCII case.
+/// The partition must contain one JSON object followed only by NUL bytes,
+/// within systemd's 4 MiB bound. `rootHash` must be exactly 64 hexadecimal
+/// digits that decode to SIM1's root hash: equality to its hex encoding,
+/// ignoring ASCII case.
 /// `signature` must be standard padded base64 without whitespace that
 /// decodes to SIM1's exact PKCS#7 proof bytes: equality to the canonical
 /// encoding of those bytes. Standard base64 with zero pad bits, which
@@ -910,6 +903,23 @@ pub mod tests {
     #[test]
     fn malformed_public_request_fails_before_installation_open() {
         assert!(ProviderImageSnapshot::open(b"SPX1").is_err());
+    }
+
+    #[test]
+    fn provider_control_limit_accepts_sixteen_mib_and_rejects_one_more() -> TestResult {
+        const SIXTEEN_MIB: usize = 16_777_216;
+        let bytes = vec![0xA5; SIXTEEN_MIB];
+        let artifact = crate::selector::installation::tests::held_artifact(0, [9; 32], &bytes)?;
+        let accepted = artifact.read_control(CONTROL_LIMIT)?;
+        assert_eq!(accepted.len(), SIXTEEN_MIB);
+        assert!(accepted.iter().all(|byte| *byte == 0xA5));
+        drop(accepted);
+        drop(bytes);
+
+        let too_large = vec![0xA5; SIXTEEN_MIB + 1];
+        let artifact = crate::selector::installation::tests::held_artifact(0, [9; 32], &too_large)?;
+        assert!(artifact.read_control(CONTROL_LIMIT).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1234,9 +1244,6 @@ pub mod tests {
         Ok(())
     }
 
-    // T3 (ADR-122 Amendment 1): a current SIC1 whose `installation-digest`
-    // alone differs from the retained one, its authority digests unchanged,
-    // is refused at the factory's join and at every later recheck.
     #[test]
     fn a_changed_installation_digest_alone_is_refused_at_every_join() -> TestResult {
         let admitted = Arc::new(
@@ -1494,7 +1501,7 @@ pub mod tests {
         let accepted: Vec<Vec<u8>> = vec![
             // Other keys, certificateFingerprint included, are not
             // interpreted; whitespace inside the object is JSON; hex digits
-            // may be uppercase (ADR-087 Part B.4).
+            // may be uppercase.
             replace_once(json, fingerprint_pair, "")?,
             replace_once(json, fingerprint_pair, ",\"certificateFingerprint\":null")?,
             replace_once(json, fingerprint_pair, ",\"certificateFingerprint\":\"x\"")?,

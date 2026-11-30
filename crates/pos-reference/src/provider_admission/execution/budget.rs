@@ -11,11 +11,11 @@ use crate::provider_admission::AdmittedAuthority;
 /// Provider-owned configuration; per-attempt limits never come from configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StagingLimits {
-    /// Q9.7 aggregate bound for every retained source, input and output byte.
+    /// Maximum total bytes reserved for retained sources, inputs and outputs.
     pub aggregate_bytes: u64,
 }
 
-/// Lowest dispatchable revocation/policy epochs; restored by #442 before activation.
+/// Lowest revocation and policy epochs the runtime permits dispatching.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ControlFloor {
     /// Lowest dispatchable revocation epoch.
@@ -96,7 +96,7 @@ pub struct StagingLedger {
 }
 
 impl StagingLedger {
-    /// Create an empty ledger with the owner's exact Q9.7 aggregate ceiling.
+    /// Create an empty ledger with the configured aggregate byte ceiling.
     #[must_use]
     pub fn new(limits: StagingLimits) -> Self {
         Self {
@@ -125,8 +125,8 @@ impl StagingLedger {
     }
 
     /// Close all admission of this live ledger because an attempt's cleanup
-    /// was not proved (ADR-087 §3): every later grant, reservation and
-    /// dispatch recheck refuses with [`StagingError::CleanupFailed`].
+    /// was not proved: every later grant, reservation and dispatch recheck
+    /// refuses with [`StagingError::CleanupFailed`].
     ///
     /// The ledger never reopens. Restart reconciliation must prove the
     /// previous runtime's attempts clean before a fresh ledger is installed.
