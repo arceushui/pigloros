@@ -49,6 +49,10 @@ fn every_journal_refusal_has_one_fixed_text() {
             "consent revocation outcome indeterminate",
         ),
         (
+            Journal::AdmittedFork,
+            "consent revocation names an admitted fork",
+        ),
+        (
             Journal::RetryBoundExhausted,
             "consent revocation retry bound exhausted",
         ),

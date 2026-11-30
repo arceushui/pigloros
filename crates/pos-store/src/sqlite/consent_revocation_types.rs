@@ -141,6 +141,8 @@ pub enum ConsentRevocationJournalErrorV1 {
     NoConsent,
     /// A `Pending` row already exists.
     JournalBusy,
+    /// The Timeline is an admitted Fork, whose Events need classified append authority.
+    AdmittedFork,
     /// No row carries the operation identity.
     UnknownOperation,
     /// The outcome of the transaction is unknown, or its closure is unproved.
@@ -159,6 +161,7 @@ impl fmt::Display for ConsentRevocationJournalErrorV1 {
             Self::Authority(authority) => authority.fmt(formatter),
             Self::NoConsent => formatter.write_str("consent revocation names no grant"),
             Self::JournalBusy => formatter.write_str("consent revocation journal busy"),
+            Self::AdmittedFork => formatter.write_str("consent revocation names an admitted fork"),
             Self::UnknownOperation => formatter.write_str("consent revocation operation unknown"),
             Self::Indeterminate => formatter.write_str("consent revocation outcome indeterminate"),
             Self::RetryBoundExhausted => {

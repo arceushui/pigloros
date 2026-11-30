@@ -388,9 +388,21 @@ fn record_intent(
         ConsentRevocationPublishedStateV1::Absent => Err(Refusal::NoConsent),
         ConsentRevocationPublishedStateV1::Revoked => Ok(ConsentRevocationIntentV1::AlreadyRevoked),
         ConsentRevocationPublishedStateV1::Active | ConsentRevocationPublishedStateV1::Frozen => {
-            insert_intent(conn, request, generation)
+            require_not_admitted_fork(conn, request.timeline)
+                .and_then(|()| insert_intent(conn, request, generation))
         }
     })
+}
+
+/// Refuse a Timeline that is an admitted Fork (ADR-099), whose Events need classified authority.
+fn require_not_admitted_fork(conn: &Connection, timeline: TimelineId) -> Result<(), Refusal> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM fork_admissions WHERE child_id = ?1)",
+        params![timeline.to_string()],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(Refusal::from)
+    .and_then(|admitted| require(!admitted, Refusal::AdmittedFork))
 }
 
 /// I2 steps 3 to 5: compact the terminal rows, read the head and insert the `Pending` row.
@@ -541,7 +553,9 @@ impl SqliteStore {
     /// revocation as [`ConsentRevocationIntentV1::AlreadyRevoked`] without a
     /// write, compacts the terminal rows (I6), and commits one `Pending` row
     /// at `requested_fence = head + 1`. A `Frozen` Timeline skips the
-    /// published-state check; I3's stitched checks then decide. The caller
+    /// published-state check; I3's stitched checks then decide. An admitted
+    /// Fork is refused with `AdmittedFork` before any row is written, because
+    /// I3 could never commit its Event. The caller
     /// installs `R-1` only after this returns.
     ///
     /// A transaction that never began is retried on the I4 schedule with
@@ -549,7 +563,7 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Returns `Authority(LeaseFenced)` when the lease generation differs,
-    /// `NoConsent`, `JournalBusy` when a `Pending` row exists,
+    /// `NoConsent`, `AdmittedFork` for an admitted Fork, `JournalBusy` when a `Pending` row exists,
     /// `RetryBoundExhausted` when no attempt began, `Corrupt` and
     /// `Indeterminate`.
     pub fn begin_consent_revocation_intent(
@@ -736,16 +750,16 @@ impl SqliteStore {
             Self::timeline_owner_in_transaction(conn, request.timeline).map_err(Refusal::from)
         })
         .and_then(|existing_owner| {
+            // A revocation needs a grant, whose append stored the owner (a Fork copies it).
             crate::ensure_gateway_consent_drafts(
                 std::slice::from_ref(&request.draft),
                 request.timeline,
                 existing_owner,
                 coordinates.logical_head() + 1,
             )
-            .map(|owner| (existing_owner, owner))
             .map_err(Refusal::from)
         })
-        .and_then(|(existing_owner, owner)| {
+        .and_then(|_| {
             Self::append_one_in_transaction(
                 conn,
                 self.hasher.as_ref(),
@@ -761,16 +775,7 @@ impl SqliteStore {
                     params![request.cleanup_scope.as_bytes().as_slice()],
                 )
                 .map_err(Refusal::from)
-                .and_then(|_| {
-                    existing_owner.map_or_else(
-                        || {
-                            Self::persist_timeline_owner(conn, request.timeline, owner)
-                                .map_err(Refusal::from)
-                        },
-                        |_| Ok(()),
-                    )
-                })
-                .map(|()| event.id)
+                .map(|_| event.id)
             })
         })
         .and_then(|event_id| {

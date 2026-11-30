@@ -611,8 +611,10 @@ fn a_grant_naming_another_grantee_is_no_consent_and_resolves_the_row() -> TestRe
     let mut world = World::new()?;
     world.grant_to(world.timeline, EntityId::new())?;
     let request = world.request(1);
-    let outcome = world.revoke(&request)?;
+    let (operation_id, fence) = world.intent(&request)?;
+    let outcome = world.append(&request, operation_id, fence)?;
     assert_eq!(outcome, Err(Refusal::NoConsent));
+    assert_eq!(world.append(&request, operation_id, fence)?, RESOLVED);
     assert_eq!(world.rows()?, vec![(3, Some(2))]);
     assert_eq!(world.revoked_events()?, 0);
     Ok(())
@@ -624,7 +626,9 @@ fn an_existing_revocation_resolves_the_session_without_an_event() -> TestResult 
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     assert!(World::committed(&world.revoke(&request)?));
-    assert_eq!(world.revoke(&request)?, RESOLVED);
+    let (operation_id, fence) = world.intent(&request)?;
+    assert_eq!(world.append(&request, operation_id, fence)?, RESOLVED);
+    assert_eq!(world.append(&request, operation_id, fence)?, RESOLVED);
     assert_eq!(world.revoked_events()?, 1);
     assert_eq!(world.rows()?, vec![(2, None), (3, Some(2))]);
     Ok(())
@@ -781,6 +785,34 @@ fn an_inherited_grant_is_revoked_on_the_fork_child() -> TestResult {
 }
 
 #[test]
+fn an_admitted_fork_is_refused_before_any_row_is_written() -> TestResult {
+    let mut world = World::new()?;
+    let first = world.grant()?;
+    let child = world
+        .store
+        .fork(world.timeline, Seq::from_u64(1), "child")?
+        .id();
+    // Raw SQL: admission needs classified authority that this slice does not have.
+    world.store.conn.execute(
+        "INSERT INTO fork_admissions (child_id, far1_cbor) VALUES (?1, x'00')",
+        [child.to_string()],
+    )?;
+    let request = world.request_on(child, first);
+    for published in [
+        ConsentRevocationPublishedStateV1::Active,
+        ConsentRevocationPublishedStateV1::Frozen,
+    ] {
+        assert_eq!(
+            world.state_intent(&request, published),
+            Err(Refusal::AdmittedFork)
+        );
+    }
+    assert_eq!(world.rows()?, Vec::new());
+    assert_eq!(world.revoked_events()?, 0);
+    Ok(())
+}
+
+#[test]
 fn a_revocation_in_the_inherited_prefix_resolves_the_child() -> TestResult {
     let mut world = World::new()?;
     let first = world.grant()?;
@@ -907,6 +939,19 @@ fn a_restart_restamps_the_pending_row_and_it_then_commits() -> TestResult {
     let append = world.append_request(&request, operation_id, fence)?;
     let outcome = world.append_as(&append, world.g2);
     assert!(World::committed(&outcome));
+    Ok(())
+}
+
+#[test]
+fn a_journal_of_one_committed_and_one_pending_row_restamps() -> TestResult {
+    let mut world = World::new()?;
+    let first = world.grant()?;
+    let second = world.grant()?;
+    assert!(World::committed(&world.revoke(&world.request(first))?));
+    let (operation_id, _) = world.intent(&world.request(second))?;
+    assert_eq!(world.rows()?, vec![(2, None), (1, None)]);
+    bump_lease(&world)?;
+    assert_eq!(restamped(&world), Ok(Some(operation_id)));
     Ok(())
 }
 
