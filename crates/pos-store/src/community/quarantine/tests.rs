@@ -87,6 +87,10 @@ const fn domain(case: &QuarantineCase) -> &MemoryCommunityDomainV1 {
     &case.domain.world.domain
 }
 
+const fn domain_mut(case: &mut QuarantineCase) -> &mut MemoryCommunityDomainV1 {
+    &mut case.domain.world.domain
+}
+
 /// The plaintext of each sealed record of the `SetReason` `control`.
 fn records(case: &QuarantineCase, control: [u8; 16]) -> Fallible<Vec<Vec<u8>>> {
     let domain = domain(case);

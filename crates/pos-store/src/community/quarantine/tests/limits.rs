@@ -15,7 +15,10 @@ use crate::community::erasure_budget::{
 use crate::community::pass_planner::CommunityPassReadPortV1;
 use crate::erasure_budget_rows::{community_rows, erasure_row};
 use pos_core::community_lifecycle::COMMUNITY_ERASURE_TARGET_LINE_V1;
-use pos_core::ArtifactDataClassV1;
+use pos_core::{ArtifactDataClassV1, ArtifactRegistrationCatalogRowV1};
+
+/// The targets line of an actor (`4,096 - R_other` with `R_other = 128`).
+const TARGET_LINE: u64 = 3_968;
 
 /// The rows bound of a Timeline (R13.1(1)).
 const ROW_BOUND: u64 = 4_096;
@@ -23,11 +26,14 @@ const ROW_BOUND: u64 = 4_096;
 /// The rows the rows case's pending reservation holds.
 const PENDING_ROWS: u64 = 3;
 
+/// Synthetic pending-reservation pass identifier for filling the exact limit.
+const PENDING_PASS: [u8; 16] = [9; 16];
+
 /// The parts of what T's actor and T hold, from the domain's own budget:
 /// the actor's committed targets and its quarantine reserve, T's committed
 /// rows and its quarantine rows, and what the pending reservations hold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Parts {
+struct BudgetParts {
     targets: u64,
     reserve: u64,
     rows: u64,
@@ -36,31 +42,42 @@ struct Parts {
     pending_rows: u64,
 }
 
-fn parts(case: &QuarantineCase) -> Fallible<Parts> {
+/// Total targets and rows currently held across committed, reserve, and
+/// pending state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Held {
+    targets: u64,
+    rows: u64,
+}
+
+impl BudgetParts {
+    const fn held(self) -> Held {
+        Held {
+            targets: self.targets + self.reserve + self.pending_targets,
+            rows: self.rows + self.quarantine_rows + self.pending_rows,
+        }
+    }
+}
+
+fn budget_parts(case: &QuarantineCase) -> Fallible<BudgetParts> {
     let domain = domain(case);
     let budget = domain.erasure_budget(target())?;
     let owner = budget.actors.first().ok_or("an actor")?;
     let pending = domain.pending_erasure_demand(owner.actor);
-    let rows = |map: &std::collections::BTreeMap<_, u64>| map.get(&target()).copied().unwrap_or(0);
-    Ok(Parts {
+    let row_count =
+        |map: &std::collections::BTreeMap<_, u64>| map.get(&target()).copied().unwrap_or(0);
+    Ok(BudgetParts {
         targets: owner.targets,
         reserve: owner.quarantine_reserve,
-        rows: rows(&budget.rows),
-        quarantine_rows: rows(&budget.quarantine_rows),
+        rows: row_count(&budget.rows),
+        quarantine_rows: row_count(&budget.quarantine_rows),
         pending_targets: pending.targets,
-        pending_rows: rows(&pending.rows),
+        pending_rows: row_count(&pending.rows),
     })
 }
 
-/// What T's actor holds: its targets with the quarantine reserve and the
-/// pending reservations, and T's rows with its quarantine rows and pending
-/// rows.
-fn held(case: &QuarantineCase) -> Fallible<(u64, u64)> {
-    let parts = parts(case)?;
-    Ok((
-        parts.targets + parts.reserve + parts.pending_targets,
-        parts.rows + parts.quarantine_rows + parts.pending_rows,
-    ))
+fn held(case: &QuarantineCase) -> Fallible<Held> {
+    Ok(budget_parts(case)?.held())
 }
 
 /// The `Revoked` claim of the roster's `member`th entry.
@@ -72,18 +89,9 @@ fn revoked(member: u8) -> Claim<'static> {
     }
 }
 
-/// The roster's members.
-const MEMBERS: u8 = 2;
-
-/// One committed `Revoked` `SetReason` of the roster's `member`th entry.
-fn mint(case: &mut QuarantineCase, member: u8) -> TestResult {
-    set_reason(case, revoked(member))??;
-    Ok(())
-}
-
 /// What one member's committed `SetReason` changes (R13.1(5)): its CFO1 binds
 /// one row and two targets, and its pair's `F_q` share gives the same back.
-fn assert_member_deltas(was: &Parts, now: &Parts, member: u8) {
+fn assert_member_deltas(was: &BudgetParts, now: &BudgetParts, member: u8) {
     assert_eq!(
         now.targets,
         was.targets + 2,
@@ -98,67 +106,95 @@ fn assert_member_deltas(was: &Parts, now: &Parts, member: u8) {
     );
 }
 
-/// One member's `SetReason` commits with those deltas and leaves `held` at
+/// One member's `SetReason` commits with those deltas, a repeat
+/// `AlreadyQuarantined` `SetReason` spends nothing, and `held` stays at
 /// `before`.
-fn member_commits(case: &mut QuarantineCase, member: u8, before: (u64, u64)) -> TestResult {
-    let was = parts(case)?;
-    mint(case, member)?;
-    let now = parts(case)?;
+fn member_commits(case: &mut QuarantineCase, member: u8, before: Held) -> TestResult {
+    let was = budget_parts(case)?;
+    let first = set_reason(case, revoked(member))??;
+    let now = budget_parts(case)?;
     assert_member_deltas(&was, &now, member);
-    let after = held(case)?;
-    assert_eq!(after, before);
+    assert_eq!(now.held(), before);
+
+    let repeat = set_reason(
+        case,
+        Claim {
+            control: [0x60 + member; 16],
+            ledger: Some(first.selected_ledger_digest()),
+            ..revoked(member)
+        },
+    )??;
+    assert!(repeat.disposition() == Disposition::AlreadyQuarantined);
+    assert_eq!(budget_parts(case)?, now);
     Ok(())
 }
 
 /// A `SetReason` for every roster member, each committing and leaving
 /// `held` as it was.
 fn every_member_commits(case: &mut QuarantineCase) -> TestResult {
-    assert_eq!(ENTRIES.len(), usize::from(MEMBERS));
     let before = held(case)?;
-    for member in 0..MEMBERS {
+    let count = u8::try_from(ENTRIES.len()).map_err(|_| "roster fits in u8")?;
+    for member in 0..count {
         member_commits(case, member, before)?;
     }
     Ok(())
 }
 
-/// What T's actor holds in targets.
-fn held_targets(case: &QuarantineCase) -> Fallible<u64> {
-    Ok(held(case)?.0)
-}
-
-/// What T holds in rows.
-fn held_rows(case: &QuarantineCase) -> Fallible<u64> {
-    Ok(held(case)?.1)
-}
-
-/// `read` of the case is exactly `expected`.
-fn assert_held_at(
-    case: &QuarantineCase,
-    read: fn(&QuarantineCase) -> Fallible<u64>,
-    expected: u64,
+/// Inserts synthetic rows and a pending reservation to bring a test case to
+/// an exact boundary, then checks `verify`.
+fn insert_limit_state(
+    case: &mut QuarantineCase,
+    rows: Vec<ArtifactRegistrationCatalogRowV1>,
+    pending: CommunityPendingReservationV1,
+    verify: fn(Held),
 ) -> TestResult {
-    let now = read(case)?;
-    assert_eq!(now, expected);
+    let domain = domain_mut(case);
+    domain.store.bind_erasure_rows_for_test(target(), rows);
+    domain
+        .pending_reservations
+        .insert((target(), PENDING_PASS), pending);
+    verify(held(case)?);
     Ok(())
 }
 
 /// T's actor exactly at the community line: committed targets, `F_q` and a
 /// pending reservation fill it.
 fn fill_targets_line(case: &mut QuarantineCase) -> TestResult {
-    let (targets, _) = held(case)?;
-    let free = COMMUNITY_ERASURE_TARGET_LINE_V1 - targets;
-    let domain = &mut case.domain.world.domain;
-    domain
-        .store
-        .bind_erasure_rows_for_test(target(), community_rows(1_000, free / 2)?);
-    domain.pending_reservations.insert(
-        (target(), [9; 16]),
-        CommunityPendingReservationV1 {
-            targets: free % 2,
-            rows: 0,
-        },
-    );
-    assert_held_at(case, held_targets, COMMUNITY_ERASURE_TARGET_LINE_V1)
+    assert_eq!(COMMUNITY_ERASURE_TARGET_LINE_V1, TARGET_LINE);
+    let free = COMMUNITY_ERASURE_TARGET_LINE_V1 - held(case)?.targets;
+    let rows = community_rows(1_000, free / 2)?;
+    let pending = CommunityPendingReservationV1 {
+        targets: free % 2,
+        rows: 0,
+    };
+    insert_limit_state(case, rows, pending, |now| {
+        assert_eq!(now.targets, TARGET_LINE);
+    })
+}
+
+/// T's rows exactly at the bound: rows of a class that costs no targets fill
+/// T's view list; three of the rows are a pending reservation's, so the held
+/// sum counts the pending side too.
+fn fill_rows_bound(case: &mut QuarantineCase) -> TestResult {
+    let existing_rows = held(case)?.rows;
+    let consented = (0..ROW_BOUND - existing_rows - PENDING_ROWS)
+        .map(|seed| erasure_row("budget", ArtifactDataClassV1::ConsentedSharedData, 0, seed))
+        .collect::<Fallible<Vec<_>>>()?;
+    let pending = CommunityPendingReservationV1 {
+        targets: 0,
+        rows: PENDING_ROWS,
+    };
+    insert_limit_state(case, consented, pending, |now| {
+        assert_eq!(now.rows, ROW_BOUND);
+    })
+}
+
+fn run_limit_case(fill: fn(&mut QuarantineCase) -> TestResult, verify: fn(Held)) -> TestResult {
+    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
+    fill(&mut case)?;
+    every_member_commits(&mut case)?;
+    verify(held(&case)?);
+    Ok(())
 }
 
 /// I136, targets: with T's actor exactly at the community line, a
@@ -167,30 +203,9 @@ fn fill_targets_line(case: &mut QuarantineCase) -> TestResult {
 /// line.
 #[test]
 fn a_set_reason_at_the_targets_line_is_never_refused() -> TestResult {
-    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
-    fill_targets_line(&mut case)?;
-    every_member_commits(&mut case)?;
-    assert_held_at(&case, held_targets, COMMUNITY_ERASURE_TARGET_LINE_V1)
-}
-
-/// T's rows exactly at the bound: rows of a class that costs no targets fill
-/// T's view list; three of the rows are a pending reservation's, so the held
-/// sum counts the pending side too.
-fn fill_rows_bound(case: &mut QuarantineCase) -> TestResult {
-    let (_, rows) = held(case)?;
-    let consented = (0..ROW_BOUND - rows - PENDING_ROWS)
-        .map(|seed| erasure_row("budget", ArtifactDataClassV1::ConsentedSharedData, 0, seed))
-        .collect::<Fallible<Vec<_>>>()?;
-    let domain = &mut case.domain.world.domain;
-    domain.store.bind_erasure_rows_for_test(target(), consented);
-    domain.pending_reservations.insert(
-        (target(), [9; 16]),
-        CommunityPendingReservationV1 {
-            targets: 0,
-            rows: PENDING_ROWS,
-        },
-    );
-    assert_held_at(case, held_rows, ROW_BOUND)
+    run_limit_case(fill_targets_line, |now| {
+        assert_eq!(now.targets, TARGET_LINE);
+    })
 }
 
 /// RN.5 rows case: with T's rows and its `F_q` rows exactly at 4,096, a
@@ -198,8 +213,7 @@ fn fill_rows_bound(case: &mut QuarantineCase) -> TestResult {
 /// 4,096.
 #[test]
 fn a_set_reason_at_the_rows_bound_is_never_refused() -> TestResult {
-    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
-    fill_rows_bound(&mut case)?;
-    every_member_commits(&mut case)?;
-    assert_held_at(&case, held_rows, ROW_BOUND)
+    run_limit_case(fill_rows_bound, |now| {
+        assert_eq!(now.rows, ROW_BOUND);
+    })
 }
