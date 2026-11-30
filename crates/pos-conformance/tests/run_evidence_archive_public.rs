@@ -1,7 +1,3 @@
-//! Public-interface tests of the RVA1 run-evidence archive writer (ADR-127,
-//! Redmine #1284). The independent pos-reference reader imports every
-//! archive the writer produces.
-
 use std::io::{self, Read};
 
 use ciborium::value::Value;
@@ -85,8 +81,6 @@ fn timeline_record(mode: u64, name: Option<&str>, owner: Option<u64>, head: u64)
     ])
 }
 
-/// An independent canonical ustar encoder of `(name, data)` in the given
-/// order (ADR-127 section 1).
 fn ustar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for (name, data) in entries {
@@ -124,10 +118,6 @@ fn members_of(export: &TimelineExport) -> TestResult<Vec<(String, Vec<u8>)>> {
         .map(|member| (member.name, member.data))
         .collect())
 }
-
-// ---------------------------------------------------------------------------
-// Projection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn the_projection_is_position_relative_and_byte_exact() -> TestResult {
@@ -289,10 +279,6 @@ fn the_projection_refuses_forks_gaps_duplicates_and_dangling_causes() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Builder
-// ---------------------------------------------------------------------------
 
 /// The members of a small valid export with an owner.
 fn sample() -> TestResult<Vec<(String, Vec<u8>)>> {

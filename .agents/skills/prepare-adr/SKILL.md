@@ -8,12 +8,14 @@ description: Prepare a decision-ready Architecture Decision Record for PiglorOS.
 This is an internal PiglorOS workflow. Use the canonical ADR wiki on Redmine;
 do not substitute repository documentation for the decision record.
 
-## Required model
+## Model selection
 
-When ADR research or drafting is delegated, use `gpt-5.6-sol` explicitly.
-If it is unavailable, `gpt-5.6-terra` is the only permitted fallback. Do not
-silently substitute a cheaper model; report which model was used before
-publishing or materially revising the ADR.
+When ADR research or drafting is delegated, choose a currently available model
+with the research, critical analysis, and synthesis capabilities the task
+requires. Model names and availability change, so keep model selection in the
+runtime configuration rather than pinning an identifier in this skill. If no
+available model fits the task, report the limitation before publishing or
+materially revising the ADR.
 
 ## 1. Establish the decision boundary
 
@@ -154,8 +156,8 @@ Related: #ticket · [[related ADR]]
 The Sources section must map links to claims, not be a link dump. Add a
 Redmine journal note with the ADR link, selected option, main trade-off, and
 the decision needed from the user. Do not implement a significant new contract
-until the ADR is accepted, unless the user explicitly authorizes proceeding
-while it is Proposed.
+until the ADR is accepted, unless the project owner explicitly authorizes work
+to proceed while it is Proposed.
 
 ## Pre-flight check
 
