@@ -348,7 +348,7 @@ fn requested_code(name: &str) -> Option<u8> {
         .or_else(|| stdio_requested_code(name))
 }
 
-/// The static `SystemdHardeningProperty` signatures from R9 §4.3.
+/// The static hardening signatures. The standard streams use the stdio table.
 fn static_hardening_requested_code(name: &str) -> Option<u8> {
     match name {
         "DynamicUser"
@@ -374,10 +374,7 @@ fn static_hardening_requested_code(name: &str) -> Option<u8> {
         | "ProtectControlGroupsEx"
         | "ProtectProc"
         | "ProcSubset"
-        | "KillMode"
-        | "StandardInput"
-        | "StandardOutput"
-        | "StandardError" => Some(1),
+        | "KillMode" => Some(1),
         "CapabilityBoundingSet" | "AmbientCapabilities" | "RestrictNamespaces" => Some(2),
         "UMask" => Some(3),
         "SystemCallArchitectures" => Some(4),
