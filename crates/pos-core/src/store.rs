@@ -954,6 +954,35 @@ pub trait EventStore: Send {
         ))
     }
 
+    /// List the Timelines of one subject's export scope for the erasure host,
+    /// access-frozen ones included.
+    ///
+    /// The rows are those [`crate::select_subject_timeline_scope`] selects:
+    /// the Timelines `owner` owns and their Fork descendants, whatever the
+    /// owner, without the `excluded` host Timelines, in ascending Timeline
+    /// order and at most `maximum + 1` of them. Each row says whether the
+    /// erasure fence refuses a read of that Timeline; the fence is asked
+    /// without reading an Event, and a frozen Timeline's metadata row is
+    /// reported where [`Self::list_timelines`] hides it. A Timeline holding
+    /// geographic evidence is listed too, since only its Events are withheld.
+    /// The execution host uses it for the subject export cut only; it must
+    /// not be exposed as a generic reader.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the adapter cannot inspect its
+    /// durable topology or does not implement this host read, and the
+    /// containment error of a store without a usable erasure gate.
+    fn list_subject_timeline_scope_for_host(
+        &self,
+        _owner: crate::EntityId,
+        _excluded: &[TimelineId],
+        _maximum: usize,
+    ) -> Result<Vec<crate::HostTimelineScopeRowV1>, CoreError> {
+        Err(CoreError::Storage(
+            "host subject Timeline scope reads are unsupported by this EventStore".to_owned(),
+        ))
+    }
+
     /// Find one Timeline by name for a trusted host topology transition.
     ///
     /// This is the name-based counterpart to
@@ -4504,6 +4533,12 @@ mod tests {
         assert!(read_error.to_string().contains("bounded event reads"));
         let count_error = store.root_timeline_count_bounded(1).test_err()?;
         assert!(count_error.to_string().contains("bounded root Timeline"));
+        let scope_error = store
+            .list_subject_timeline_scope_for_host(crate::EntityId::new(), &[], 1)
+            .test_err()?;
+        assert!(scope_error
+            .to_string()
+            .contains("host subject Timeline scope reads"));
 
         Ok(())
     }

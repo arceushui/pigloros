@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use pos_core::{
     CanonicalBytes, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
-    Event, EventDraft, Hash, Kind, LocalErasureCacheGenerationV1, LocalOwnerEffectV1,
-    LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, Seq, TimelineId, TimelineMeta,
+    Event, EventDraft, Hash, HostTimelineScopeRowV1, Kind, LocalErasureCacheGenerationV1,
+    LocalOwnerEffectV1, LocalOwnerResultBindingV1, PreparedLocalOwnerEffectV1, Seq, Timeline,
+    TimelineId, TimelineMeta,
 };
 use pos_store::StoreConfig;
 
@@ -343,5 +344,108 @@ fn the_deadline_passes_at_the_deadline_itself() {
     assert_eq!(
         check_export_deadline_at(&budget, later),
         Err(ExportReadErrorV1::DeadlineExceeded)
+    );
+}
+
+fn subject_owned_root(host: &mut ErasureExecutionHostV1, owner: EntityId) -> TimelineMeta {
+    let mut commands = ok(host.command_sender());
+    ok(commands.create_owned_timeline("scope root", owner)).meta
+}
+
+fn subject_scope_read(
+    host: &mut ErasureExecutionHostV1,
+    owner: EntityId,
+    host_roots: &[TimelineId],
+    maximum: usize,
+) -> Vec<HostTimelineScopeRowV1> {
+    let mut sender = ok(host.read_sender());
+    ok(sender.export_subject_timeline_scope(owner, host_roots, maximum))
+}
+
+fn subject_scope_ids(rows: &[HostTimelineScopeRowV1]) -> Vec<TimelineId> {
+    rows.iter().map(|row| row.id).collect()
+}
+
+fn subject_scope_frozen_of(rows: &[HostTimelineScopeRowV1], id: TimelineId) -> Option<bool> {
+    rows.iter().find(|row| row.id == id).map(|row| row.frozen)
+}
+
+#[test]
+fn the_subject_scope_lists_a_frozen_owned_root_the_ordinary_listing_hides() {
+    let mut host = host();
+    let owner = EntityId::new();
+    let open = subject_owned_root(&mut host, owner);
+    let frozen = subject_owned_root(&mut host, owner);
+    let foreign = subject_owned_root(&mut host, EntityId::new());
+    host.freeze_timeline_for_test(frozen.id);
+    let rows = subject_scope_read(&mut host, owner, &[], 10);
+    let mut expected = vec![open.id, frozen.id];
+    expected.sort();
+    assert_eq!(subject_scope_ids(&rows), expected);
+    assert_eq!(subject_scope_frozen_of(&rows, open.id), Some(false));
+    assert_eq!(subject_scope_frozen_of(&rows, frozen.id), Some(true));
+    assert_eq!(subject_scope_frozen_of(&rows, foreign.id), None);
+    let listed = subject_listed_timeline_ids(&mut host);
+    assert!(listed.contains(&open.id));
+    assert!(!listed.contains(&frozen.id));
+}
+
+fn subject_listed_timeline_ids(host: &mut ErasureExecutionHostV1) -> Vec<TimelineId> {
+    let mut sender = ok(host.read_sender());
+    let timelines = ok(sender.timelines());
+    timelines.iter().map(Timeline::id).collect()
+}
+
+#[test]
+fn the_subject_scope_lists_a_fork_of_a_frozen_root_with_its_fork_point() {
+    let mut host = host();
+    let owner = EntityId::new();
+    let root = subject_owned_root(&mut host, owner);
+    let child = fork(&mut host, root.id, 0, &[]);
+    host.freeze_timeline_for_test(root.id);
+    let rows = subject_scope_read(&mut host, owner, &[], 10);
+    assert_eq!(subject_scope_frozen_of(&rows, root.id), Some(true));
+    assert_eq!(subject_scope_frozen_of(&rows, child.id), Some(false));
+    let listed = rows.iter().find(|row| row.id == child.id);
+    assert_eq!(listed.map(|row| row.owner), Some(Some(owner)));
+    assert_eq!(
+        listed.map(|row| row.fork_point),
+        Some(Some((root.id, Seq::ZERO)))
+    );
+}
+
+#[test]
+fn the_subject_scope_holds_one_row_past_its_maximum_and_leaves_hosts_out() {
+    let mut host = host();
+    let owner = EntityId::new();
+    let first = subject_owned_root(&mut host, owner);
+    subject_owned_root(&mut host, owner);
+    subject_owned_root(&mut host, owner);
+    assert_eq!(subject_scope_read(&mut host, owner, &[], 3).len(), 3);
+    assert_eq!(subject_scope_read(&mut host, owner, &[], 2).len(), 3);
+    assert_eq!(subject_scope_read(&mut host, owner, &[], 1).len(), 2);
+    let rest = subject_scope_read(&mut host, owner, &[first.id], 10);
+    assert_eq!(rest.len(), 2);
+    assert_eq!(subject_scope_frozen_of(&rest, first.id), None);
+}
+
+#[test]
+fn the_subject_scope_of_an_empty_store_or_a_stranger_is_empty() {
+    let mut host = host();
+    assert!(subject_scope_read(&mut host, EntityId::new(), &[], 10).is_empty());
+    subject_owned_root(&mut host, EntityId::new());
+    assert!(subject_scope_read(&mut host, EntityId::new(), &[], 10).is_empty());
+}
+
+#[test]
+fn a_stale_sender_reads_no_subject_scope() {
+    let mut host = host();
+    let mut stale = ErasureReadSenderV1 {
+        host: &mut host,
+        generation: ErasureReferenceV1::from_digest([129; 32]),
+    };
+    assert_eq!(
+        stale.export_subject_timeline_scope(EntityId::new(), &[], 1),
+        Err(ErasureHostErrorV1::StaleGeneration)
     );
 }

@@ -15,8 +15,8 @@
 use std::time::Instant;
 
 use pos_core::{
-    ErasureHostErrorV1, ErasureProtectedOperationV1, Event, EventReadBounds, Hash, Seq, SeqRange,
-    TimelineId, TimelineMeta,
+    EntityId, ErasureHostErrorV1, ErasureProtectedOperationV1, Event, EventReadBounds, Hash,
+    HostTimelineScopeRowV1, Seq, SeqRange, TimelineId, TimelineMeta,
 };
 
 use super::{map_erasure_error, ErasureReadSenderV1, MapStoreErrorV1};
@@ -70,6 +70,44 @@ impl ErasureReadSenderV1<'_> {
             .host_store()
             .redaction_generation()
             .map_err(map_erasure_error)
+    }
+
+    /// The Timelines of one subject's export scope, access-frozen ones
+    /// included (Redmine #1582, ADR-142 P5, step 7.4).
+    ///
+    /// The scope is every Timeline `owner` owns and every Fork descendant of
+    /// one by `fork_point` lineage, whatever its owner, as the ADR-136
+    /// erasure closure selects them, without the host Timelines `host_roots`.
+    /// A descendant of another owner is part of the scope because ADR-142 D9
+    /// puts it in the export; its row carries that owner and the export
+    /// closes the field. The rows are in ascending Timeline order, and each
+    /// says whether the erasure fence refuses a read of that Timeline. No
+    /// Event, name or head is read: a frozen Timeline contributes its
+    /// metadata row only, which the erasure fence otherwise hides from
+    /// [`Self::timelines`]. A Timeline holding geographic evidence is listed
+    /// too, since only its Events are withheld rows.
+    ///
+    /// At most `maximum + 1` rows come back, so a longer answer than
+    /// `maximum` tells the caller the scope is over its bound. A row is
+    /// fixed-size metadata, so the count is also the byte bound. The read is
+    /// host-only: no Gateway route, client or plugin reaches it, and the
+    /// installed inventory is not consulted because the fence itself decides
+    /// frozen.
+    ///
+    /// # Errors
+    /// A payload-free host error for a stale sender or a failed store read.
+    pub fn export_subject_timeline_scope(
+        &mut self,
+        owner: EntityId,
+        host_roots: &[TimelineId],
+        maximum: usize,
+    ) -> Result<Vec<HostTimelineScopeRowV1>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        self.host
+            .store
+            .host_store()
+            .list_subject_timeline_scope_for_host(owner, host_roots, maximum)
+            .map_store_error()
     }
 
     /// The chain hash of `parent` at `fork_seq`, field 7 of a Fork's `EXE1`.

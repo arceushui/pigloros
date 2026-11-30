@@ -5869,6 +5869,51 @@ impl SqliteStore {
             .transpose()
     }
 
+    fn all_timelines_unfiltered(&self) -> Result<Vec<Timeline>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, mode, parent_id, fork_seq, head_seq FROM timelines")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut rows = match Self::query_prepared(&mut stmt, &[]) {
+            Ok(rows) => rows,
+            Err(error) => return Err(CoreError::Storage(error.to_string())),
+        };
+        let mut timelines = Vec::new();
+        loop {
+            #[cfg(test)]
+            if FAIL_ROWS_NEXT.with(std::cell::Cell::get) {
+                return Err(CoreError::Storage(
+                    "injected row iteration failure".to_owned(),
+                ));
+            }
+            let next = rows.next();
+            let row = match next.map_err(|e| CoreError::Storage(e.to_string())) {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            };
+            let timeline_row =
+                read_timeline_row(row).map_err(|e| CoreError::Storage(e.to_string()))?;
+            timelines.push(self.timeline_from_row_with_owner(timeline_row)?);
+        }
+
+        Ok(timelines)
+    }
+
+    fn host_scope_row(
+        &self,
+        meta: &TimelineMeta,
+    ) -> Result<pos_core::HostTimelineScopeRowV1, CoreError> {
+        self.with_erasure_read_filter(meta.id, ErasureProtectedOperationV1::Read, |_| Ok(()))
+            .map(|open| pos_core::HostTimelineScopeRowV1 {
+                id: meta.id,
+                owner: meta.owner,
+                fork_point: meta.fork_point,
+                frozen: open.is_none(),
+            })
+    }
+
     fn timeline_from_row_with_owner(&self, row: TimelineRow) -> Result<Timeline, CoreError> {
         let mut timeline = timeline_fields_to_timeline(
             &row.id,
@@ -6786,32 +6831,8 @@ impl EventStore for SqliteStore {
     }
 
     fn list_timelines(&self) -> Result<Vec<Timeline>, CoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, mode, parent_id, fork_seq, head_seq FROM timelines")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let mut rows = match Self::query_prepared(&mut stmt, &[]) {
-            Ok(rows) => rows,
-            Err(error) => return Err(CoreError::Storage(error.to_string())),
-        };
         let mut timelines = Vec::new();
-        loop {
-            #[cfg(test)]
-            if FAIL_ROWS_NEXT.with(std::cell::Cell::get) {
-                return Err(CoreError::Storage(
-                    "injected row iteration failure".to_owned(),
-                ));
-            }
-            let next = rows.next();
-            let row = match next.map_err(|e| CoreError::Storage(e.to_string())) {
-                Ok(Some(row)) => row,
-                Ok(None) => break,
-                Err(e) => return Err(e),
-            };
-            let timeline_row =
-                read_timeline_row(row).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let timeline = self.timeline_from_row_with_owner(timeline_row)?;
+        for timeline in self.all_timelines_unfiltered()? {
             let timeline_id = timeline.id();
             let visible = self.with_erasure_read_filter(
                 timeline_id,
@@ -6829,6 +6850,19 @@ impl EventStore for SqliteStore {
         }
 
         Ok(timelines)
+    }
+
+    fn list_subject_timeline_scope_for_host(
+        &self,
+        owner: pos_core::EntityId,
+        excluded: &[TimelineId],
+        maximum: usize,
+    ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
+        self.all_timelines_unfiltered()?
+            .iter()
+            .map(|timeline| self.host_scope_row(&timeline.meta))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|rows| pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum))
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {

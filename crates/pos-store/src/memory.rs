@@ -1733,6 +1733,19 @@ impl MemoryStore {
         .map(Option::flatten)
     }
 
+    fn host_scope_row(
+        &self,
+        meta: &TimelineMeta,
+    ) -> Result<pos_core::HostTimelineScopeRowV1, CoreError> {
+        self.with_erasure_read_filter(meta.id, ErasureProtectedOperationV1::Read, |_| Ok(()))
+            .map(|open| pos_core::HostTimelineScopeRowV1 {
+                id: meta.id,
+                owner: meta.owner,
+                fork_point: meta.fork_point,
+                frozen: open.is_none(),
+            })
+    }
+
     fn timeline_visible_for_read(&self, timeline: TimelineId) -> Result<bool, CoreError> {
         self.with_erasure_read_filter(timeline, ErasureProtectedOperationV1::Read, |store| {
             crate::generic_timeline_is_visible(
@@ -6310,6 +6323,19 @@ impl EventStore for MemoryStore {
             .map(|state| self.visible_timeline_for_read(&state.timeline))
             .collect::<Result<Vec<_>, _>>()
             .map(|timelines| timelines.into_iter().flatten().collect())
+    }
+
+    fn list_subject_timeline_scope_for_host(
+        &self,
+        owner: pos_core::EntityId,
+        excluded: &[TimelineId],
+        maximum: usize,
+    ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
+        self.timelines
+            .values()
+            .map(|state| self.host_scope_row(&state.timeline.meta))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|rows| pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum))
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {

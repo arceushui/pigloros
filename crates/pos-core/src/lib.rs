@@ -46,6 +46,7 @@ pub mod geo_access;
 pub mod geo_admission;
 pub mod geo_cell_admission;
 pub mod hasher;
+pub mod host_timeline_scope;
 pub mod ids;
 pub mod key_registry;
 pub mod local_cut_commit;
@@ -674,6 +675,7 @@ pub use geo_cell_admission::{
     SourceTimeBucket, ValidatedGeoCellV1, ValidatedGeographicAdmissionV1,
 };
 pub use hasher::Hasher;
+pub use host_timeline_scope::{select_subject_timeline_scope, HostTimelineScopeRowV1};
 pub use ids::{CorrelationId, EntityId, EventId, PluginId, RelationshipId, TimelineId};
 pub use key_registry::{
     deletion_receipt, KeyDestructionBeginOutcomeV1, KeyDestructionOutcomeV1, KeyDestructionPortV1,
