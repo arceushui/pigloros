@@ -24,7 +24,6 @@ impl<T, E: std::fmt::Debug> TestValueExt<T> for Result<T, E> {
     }
 }
 
-/// A second, independent declarer of one Event type.
 struct Declarer {
     id: PluginId,
     name: &'static str,
@@ -69,8 +68,6 @@ fn world_after_another_world_action_declarer_fails_closed() {
     registry
         .register_generated(&human_action(), None, None)
         .test_ok();
-    // The shared ownership check runs before every capability check, so the
-    // second claimant is rejected for its Event type alone.
     let error = registry
         .register_generated(&WorldPlugin::new(), None, None)
         .err()

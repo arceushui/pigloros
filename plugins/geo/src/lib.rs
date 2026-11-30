@@ -495,7 +495,6 @@ impl Reducer for GeoReducer {
                 serde_json::Value::Number((location_count + 1).into()),
             );
 
-            // Decode payload to extract last cell coordinates.
             if let Ok(payload) =
                 ciborium::from_reader::<GeoLocationPayload, _>(event.payload.as_slice())
             {
@@ -647,19 +646,16 @@ mod tests {
         const TOLERANCE: f64 = 1e-10;
         let cloaker = SpatialCloaker::new(0.1).test_ok();
 
-        // Test exact grid point
         let point = cloaker.cloak(wgs84_point(37.0, -122.0));
         let (lat, lng) = (point.latitude(), point.longitude());
         assert!((lat - 37.0).abs() < TOLERANCE);
         assert!((lng - (-122.0)).abs() < TOLERANCE);
 
-        // Test rounding down
         let point = cloaker.cloak(wgs84_point(37.03, -122.02));
         let (lat, lng) = (point.latitude(), point.longitude());
         assert!((lat - 37.0).abs() < TOLERANCE);
         assert!((lng - (-122.0)).abs() < TOLERANCE);
 
-        // Test rounding up
         let point = cloaker.cloak(wgs84_point(37.07, -122.08));
         let (lat, lng) = (point.latitude(), point.longitude());
         assert!((lat - 37.1).abs() < TOLERANCE);
@@ -781,7 +777,6 @@ mod tests {
     fn spatial_cloaker_privacy_property() {
         let cloaker = SpatialCloaker::new(0.1).test_ok();
 
-        // Two points within resolution/2 should map to same cell
         let point1 = cloaker.cloak(wgs84_point(37.0, -122.0));
         let point2 = cloaker.cloak(wgs84_point(37.04, -122.03));
         let (lat1, lng1) = (point1.latitude(), point1.longitude());
