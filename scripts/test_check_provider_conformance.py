@@ -28,14 +28,14 @@ SPEC.loader.exec_module(CHECKER)
 AGR1 = "ab" * 32
 MANIFEST = CHECKER.load_manifest(MANIFEST_PATH)
 CASES = {case["id"]: case for case in MANIFEST["cases"]}
-SINGLE = [case for case in MANIFEST["cases"] if case["driver"] == "single-execute"]
-OTHERS = [case for case in MANIFEST["cases"] if case["driver"] != "single-execute"]
+SINGLE = [case for case in MANIFEST["cases"] if case["runner"] == "single-execute"]
+OTHERS = [case for case in MANIFEST["cases"] if case["runner"] != "single-execute"]
 CASE = CASES["filesystem-escape"]
 CLEAN = ["clean"]
 CLEAN_TEXT = "clean\n"
 REFUSAL_CASE = {
     "id": "synthetic",
-    "driver": "single-execute",
+    "runner": "single-execute",
     "attempts": 1,
     "arguments": [],
     "expect": {"kind": "refused", "codes": ["TrustRevoked", "AuthorityMismatch"]},
@@ -125,11 +125,11 @@ def broken_manifest_changes() -> dict:
         "case not object": lambda m: m["cases"].append(3),
         "path id": case_change(lambda c: c.update(id="../escape")),
         "slash id": case_change(lambda c: c.update(id="a/b")),
-        "unknown driver": case_change(lambda c: c.update(driver="mystery")),
+        "unknown runner": case_change(lambda c: c.update(runner="mystery")),
         "two attempts": case_change(lambda c: c.update(attempts=2)),
         "bool attempts": case_change(lambda c: c.update(attempts=True)),
         "no id": case_change(lambda c: c.pop("id")),
-        "no driver": case_change(lambda c: c.pop("driver")),
+        "no runner": case_change(lambda c: c.pop("runner")),
         "no expect": case_change(lambda c: c.pop("expect")),
         "no attempts": case_change(lambda c: c.pop("attempts")),
         "no arguments": case_change(lambda c: c.pop("arguments")),
@@ -344,12 +344,12 @@ class JudgeTests(unittest.TestCase):
         leaked = CHECKER.judge_case(REFUSAL_CASE, refused, ["leak\tunit\tx"])
         self.assertEqual(leaked["failure"], "resource_leak")
 
-    def test_every_other_driver_is_not_run_with_its_reason_and_driver(self) -> None:
+    def test_every_other_runner_is_not_run_with_its_reason_and_runner(self) -> None:
         for case in OTHERS:
             verdict = CHECKER.judge_case(case, perfect(CASE))
             self.assertEqual(verdict["status"], "not run", case["id"])
-            self.assertEqual(verdict["driver"], case["driver"])
-            self.assertEqual(verdict["reason"], CHECKER.NOT_RUN_REASONS[case["driver"]])
+            self.assertEqual(verdict["runner"], case["runner"])
+            self.assertEqual(verdict["reason"], CHECKER.NOT_RUN_REASONS[case["runner"]])
             self.assertIn("S4c", verdict["reason"])
 
     def test_a_single_execute_case_without_a_report_fails_with_no_evidence(self) -> None:
@@ -585,14 +585,14 @@ class CommandLineTests(TempTestCase):
     def run_cli(self, *extra: str) -> tuple[int, str, str]:
         return run_main([str(MANIFEST_PATH), str(self.root), *extra])
 
-    def test_a_fully_passing_directory_exits_zero_when_the_other_drivers_are_allowed(self) -> None:
+    def test_a_fully_passing_directory_exits_zero_when_the_other_runners_are_allowed(self) -> None:
         self.passing_directory()
         status, out, _ = self.run_cli("--allow-not-run", self.ALL)
         self.assertEqual(status, 0, out)
         self.assertEqual(out.count("passed"), 12)
         self.assertEqual(out.count("not run"), 7)
 
-    def test_not_run_cases_fail_the_exit_unless_their_driver_is_allowed(self) -> None:
+    def test_not_run_cases_fail_the_exit_unless_their_runner_is_allowed(self) -> None:
         self.passing_directory()
         self.assertEqual(self.run_cli()[0], 1)
         self.assertEqual(self.run_cli("--allow-not-run", "control,admission")[0], 1)
@@ -662,20 +662,20 @@ class PinTests(TempTestCase):
         added["cases"].append({**added["cases"][0], "id": "extra-case"})
         edited = copy.deepcopy(MANIFEST)
         edited["cases"][0]["expect"]["outcome"] = "Cancelled"
-        redriven = copy.deepcopy(MANIFEST)
-        redriven["cases"][0]["driver"] = "control"
+        relabelled = copy.deepcopy(MANIFEST)
+        relabelled["cases"][0]["runner"] = "control"
         for name, manifest in (
             ("omitted", omitted),
             ("added", added),
             ("edited", edited),
-            ("redriven", redriven),
+            ("relabelled", relabelled),
         ):
             with self.assertRaises(CHECKER.ConformanceError, msg=name) as caught:
                 self.pinned_load(manifest)
             self.assertIn("pinned", str(caught.exception), name)
 
     def test_a_control_only_manifest_judges_nothing_and_is_refused(self) -> None:
-        control = [case for case in MANIFEST["cases"] if case["driver"] == "control"][:1]
+        control = [case for case in MANIFEST["cases"] if case["runner"] == "control"][:1]
         manifest = {"version": 1, "cases": control}
         with self.assertRaises(CHECKER.ConformanceError):
             CHECKER.validate_manifest(manifest)

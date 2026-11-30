@@ -27,7 +27,7 @@ so a manifest that omits, adds or edits a case is refused, and a run must judge
 at least one single-execute case. Changing the vector means changing the pin.
 
 Usage: check_provider_conformance.py MANIFEST CASES_DIRECTORY
-           [--allow-not-run DRIVER,...]   (once)
+           [--allow-not-run RUNNER,...]   (once)
 
 CASES_DIRECTORY must exist and holds one plain directory per single-execute
 case, named by its id, with only these plain files:
@@ -41,8 +41,8 @@ case, named by its id, with only these plain files:
   mount, umount-failure, unit or cgroup). An empty or truncated file is
   malformed. The part-2b collector writes it; absent means `unproven`.
 
-Every case whose driver is not single-execute is listed as `not run` with its
-reason, and a `not run` case fails the exit status unless its driver is named
+Every case whose runner is not single-execute is listed as `not run` with its
+reason, and a `not run` case fails the exit status unless its runner is named
 by --allow-not-run. Exit status: 0 all passed, 1 a case failed, is unproven or
 is not run, 2 the input is unusable.
 """
@@ -65,7 +65,7 @@ MAX_EVIDENCE_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 # The SHA-256 of the canonical JSON (sorted keys, no spaces) of the committed
 # provider-cases-v1.json: the 19 cases this judge is written for.
-PINNED_SHA256 = "05e923005ac7b39cf8d45d0b919964d49266e6cfcde7b7bd679a05d92d93ec6e"
+PINNED_SHA256 = "8faa57ea0af0976f8ece9779b7a43f65a2eef58ba9b596693712cf338af92399"
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 IDENTIFIER = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -74,7 +74,7 @@ LEAK_KINDS = ("mount", "umount-failure", "unit", "cgroup")
 CASE_FILES = ("execute-report", "execute-stderr", "execute-status", "timings", "leftovers")
 
 SINGLE_EXECUTE = "single-execute"
-# The drivers this checker cannot judge today, with the slice that adds each.
+# The runners this checker cannot judge today, with the slice that adds each.
 NOT_RUN_REASONS = {
     "control": "the control exchange (cancel, revoke, broker crash) is not driven yet (S4c)",
     "admission": "the refusal before any attempt (revocation, feature) is not driven yet (S4c)",
@@ -123,7 +123,7 @@ def _validate_expect(case_id: str, expect: Any) -> None:
 
 def _validate_case(case: Any, seen: set[str]) -> None:
     _require(isinstance(case, dict), "a manifest case is not an object")
-    for key in ("id", "driver", "attempts", "arguments", "expect"):
+    for key in ("id", "runner", "attempts", "arguments", "expect"):
         _require(key in case, f"manifest case {case.get('id')!r} lacks {key}")
     case_id = case["id"]
     _require(
@@ -132,15 +132,15 @@ def _validate_case(case: Any, seen: set[str]) -> None:
     )
     _require(case_id not in seen, f"manifest case id {case_id} is not unique")
     seen.add(case_id)
-    driver = case["driver"]
+    runner = case["runner"]
     _require(
-        driver == SINGLE_EXECUTE or driver in NOT_RUN_REASONS,
-        f"case {case_id}: unknown driver {driver!r}",
+        runner == SINGLE_EXECUTE or runner in NOT_RUN_REASONS,
+        f"case {case_id}: unknown runner {runner!r}",
     )
     attempts = case["attempts"]
     _require(type(attempts) is int and attempts >= 1, f"case {case_id}: attempts is not a count")
     _require(
-        driver != SINGLE_EXECUTE or attempts == 1,
+        runner != SINGLE_EXECUTE or attempts == 1,
         f"case {case_id}: a single-execute case is one attempt",
     )
     _require(isinstance(case["arguments"], list), f"case {case_id}: arguments not a list")
@@ -156,7 +156,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     for case in cases:
         _validate_case(case, seen)
     _require(
-        any(case["driver"] == SINGLE_EXECUTE for case in cases),
+        any(case["runner"] == SINGLE_EXECUTE for case in cases),
         "the provider case manifest has no single-execute case to judge",
     )
     return manifest
@@ -355,9 +355,9 @@ def judge_case(
 ) -> dict[str, Any]:
     """The verdict of one case: passed, failed, unproven or not run."""
     verdict: dict[str, Any] = {"id": case["id"]}
-    if case["driver"] != SINGLE_EXECUTE:
-        reason = NOT_RUN_REASONS[case["driver"]]
-        return {**verdict, "status": "not run", "driver": case["driver"], "reason": reason}
+    if case["runner"] != SINGLE_EXECUTE:
+        reason = NOT_RUN_REASONS[case["runner"]]
+        return {**verdict, "status": "not run", "runner": case["runner"], "reason": reason}
     if lines is None:
         return _failed(verdict, "no_evidence", "the guest recorded no execute-report")
     try:
@@ -410,7 +410,7 @@ def _open_directory(name: str | pathlib.Path, *, dir_fd: int | None = None) -> i
 
 def _check_case_directories(manifest: dict[str, Any], root_fd: int) -> None:
     """Refuse a cases directory that is not a plain tree of known single-execute cases."""
-    known = {c["id"] for c in manifest["cases"] if c["driver"] == SINGLE_EXECUTE}
+    known = {c["id"] for c in manifest["cases"] if c["runner"] == SINGLE_EXECUTE}
     try:
         for name in sorted(os.listdir(root_fd)):
             if name not in known:
@@ -462,7 +462,7 @@ def judge_directory(manifest: dict[str, Any], directory: pathlib.Path) -> list[d
 
 
 def _judge_entry(case: dict[str, Any], root_fd: int) -> dict[str, Any]:
-    if case["driver"] != SINGLE_EXECUTE:
+    if case["runner"] != SINGLE_EXECUTE:
         return judge_case(case, None)
     try:
         files = _read_case(root_fd, case["id"])
@@ -496,18 +496,18 @@ def exit_status(verdicts: list[dict[str, Any]], allow_not_run: frozenset[str]) -
     for verdict in verdicts:
         if verdict["status"] in ("failed", "unproven"):
             return 1
-        if verdict["status"] == "not run" and verdict["driver"] not in allow_not_run:
+        if verdict["status"] == "not run" and verdict["runner"] not in allow_not_run:
             return 1
     return 0
 
 
-def _drivers(value: str) -> frozenset[str]:
-    drivers = value.split(",")
-    unknown = [driver for driver in drivers if driver not in NOT_RUN_REASONS]
+def _runners(value: str) -> frozenset[str]:
+    runners = value.split(",")
+    unknown = [runner for runner in runners if runner not in NOT_RUN_REASONS]
     if unknown:
         allowed = ", ".join(sorted(NOT_RUN_REASONS))
         raise argparse.ArgumentTypeError(f"cannot allow {unknown[0]!r}; use {allowed}")
-    return frozenset(drivers)
+    return frozenset(runners)
 
 
 class _Once(argparse.Action):
@@ -535,11 +535,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("cases_directory", type=pathlib.Path)
     parser.add_argument(
         "--allow-not-run",
-        type=_drivers,
+        type=_runners,
         action=_Once,
         default=None,
-        metavar="DRIVER,...",
-        help="drivers whose cases may stay `not run` without failing the exit status",
+        metavar="RUNNER,...",
+        help="runners whose cases may stay `not run` without failing the exit status",
     )
     return parser
 
