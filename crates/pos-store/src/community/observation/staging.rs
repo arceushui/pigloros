@@ -467,7 +467,7 @@ impl CommunityObservationSourcesV1 {
         protected
             .records
             .into_iter()
-            .map(|pending| stage_one(pending, (seal, input), coordinates))
+            .map(|pending| stage_one(pending, seal, input, coordinates))
             .collect::<Result<Vec<_>, Error>>()
             .map(|records| CommunityStagedObservationV1 { records })
     }
@@ -587,10 +587,8 @@ fn materialization(
 /// One pending record with its COA1 and the CMI1 that names it.
 fn stage_one(
     pending: Pending,
-    (seal, input): (
-        &'static AuthorityTrustRootSealV1,
-        CommunityObservationStageInputV1,
-    ),
+    seal: &'static AuthorityTrustRootSealV1,
+    input: CommunityObservationStageInputV1,
     coordinates: (TimelineId, [u8; 16]),
 ) -> Result<CommunityStagedRecordV1, Error> {
     pending
