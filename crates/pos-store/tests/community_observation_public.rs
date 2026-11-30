@@ -3360,7 +3360,6 @@ fn pipeline(events: usize, retain_first: bool) -> Fallible<Pipeline> {
 
 const fn stage_input(authority_evidence_digest: Hash) -> CommunityObservationStageInputV1 {
     CommunityObservationStageInputV1 {
-        seal: &SEAL,
         store_incarnation: INCARNATION,
         inventory_generation: 4,
         authority_evidence_digest,
@@ -3476,7 +3475,9 @@ fn check_staged(
     admitted: usize,
 ) -> TestResult {
     let facts = cmi1_facts(&case, new_sources);
-    let staged = case.sources.stage(case.protected, stage_input(case.cau))?;
+    let staged = case
+        .sources
+        .stage(&SEAL, case.protected, stage_input(case.cau))?;
     assert_eq!(staged.records().len(), facts.len());
     let batch = staged.batch_records();
     let keys = [&case.keys[0], &case.keys[1]];
@@ -3558,7 +3559,10 @@ fn staging_refuses_a_zero_authority_digest_and_a_zero_store_incarnation() -> Tes
     for (input_of, refusal) in cases {
         let case = pipeline(3, false)?;
         let input = input_of(&case);
-        assert_eq!(case.sources.stage(case.protected, input).err(), refusal);
+        assert_eq!(
+            case.sources.stage(&SEAL, case.protected, input).err(),
+            refusal
+        );
     }
     Ok(())
 }
