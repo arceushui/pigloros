@@ -282,6 +282,15 @@ impl Case {
     /// record under a CSM1 cover built like the Reserve's, and a closed key
     /// refuses.
     pub(in crate::community::pass_abort) fn key_seals(&mut self) -> Fallible<bool> {
+        self.key_seals_under(PASS_KEY_ID)
+    }
+
+    /// Whether the key `id` still seals one probe record under the pass
+    /// metadata cover: a closed key refuses.
+    pub(in crate::community::pass_abort) fn key_seals_under(
+        &mut self,
+        id: [u8; 16],
+    ) -> Fallible<bool> {
         let scope = CommunityMetadataScopeV1::new(CommunityMetadataScopeInputV1 {
             store_incarnation: INCARNATION,
             metadata_anchor_timeline: target(),
@@ -290,11 +299,7 @@ impl Case {
             scope_members: CommunityScopeMembersV1::from_members(&[]),
             metadata_not_after_micros: HORIZON,
         })?;
-        let vault = self
-            .domain_mut()
-            .keys
-            .get_mut(&PASS_KEY_ID)
-            .ok_or("no pass key")?;
+        let vault = self.domain_mut().keys.get_mut(&id).ok_or("no key")?;
         Ok(vault
             .seal(&scope, CommunityMetadataSchemaV1::Cab1, b"probe")
             .is_ok())

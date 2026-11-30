@@ -772,6 +772,7 @@ impl MemoryCommunityDomainV1 {
         self.apply_abort(seal, &token).map(|()| {
             self.close_pass_metadata_key(staged.committed.metadata_key);
             self.close_pass_metadata_key(staged.cohort_key);
+            self.close_reserve_cohort_keys(staged.key);
             self.inventory_generation += 1;
             self.retain_quarantine(&mut staged, &sealed);
             staged.committed.records = sealed;
