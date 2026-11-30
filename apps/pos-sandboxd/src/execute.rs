@@ -83,8 +83,8 @@ const MIN_TERMINATION_CALL: Duration = Duration::from_secs(1);
 /// watchdog. An abort is two such calls at worst.
 const MAX_TERMINATION_CALL: Duration = Duration::from_secs(10);
 
-/// How often the attempt is polled for the end of its processes.
-const EMPTY_POLL: Duration = Duration::from_millis(10);
+/// How often the attempt cgroup is polled for emptiness.
+const CGROUP_EMPTY_POLL: Duration = Duration::from_millis(10);
 
 /// How long after the watchdog deadline `D` the broker escalates (ADR-069 R9
 /// §4.6.5, `G`): systemd's `RuntimeMaxUSec` stops the unit at `D`, so a kill
@@ -1674,7 +1674,7 @@ where
         if remaining.is_zero() {
             return Ok(false);
         }
-        tokio::time::sleep(EMPTY_POLL.min(remaining)).await;
+        tokio::time::sleep(CGROUP_EMPTY_POLL.min(remaining)).await;
     }
 }
 
