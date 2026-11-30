@@ -3932,14 +3932,9 @@ fn sqlite_exact_fork_retry_survives_later_request_including_child(
     )
 }
 
-// ---------------------------------------------------------------------------
-// ADR-106 revision 3: admitted Forks run inside the host topology transition.
-// ---------------------------------------------------------------------------
-
 type AdmissionResult =
     Result<pos_core::ForkAdmissionOperationResultV1, pos_core::ForkAdmissionErrorV1>;
 
-/// Host-side FAC1 and FRP1 signer bound to one opened ADR-106 session.
 struct HostForkAuthority {
     signer: pos_crypto::fork_authentication::ForkHostSigningKeyV1,
     adapter: pos_crypto::fork_authentication::ForkAuthenticationAdapterSigningKeyV1,
@@ -4137,7 +4132,6 @@ fn admitted_fork_host(
         ),
     )?;
     let forks = HostForkAuthority::provision(&mut host)?;
-    // T5: POC1 is not a topology mutation and commits without a transition.
     assert!(matches!(
         forks.execute(&mut host, &forks.command(1, None)?),
         Ok(pos_core::ForkAdmissionOperationResultV1::PrincipalOwner(_))
@@ -4174,7 +4168,6 @@ fn admitted_fork_host(
     })
 }
 
-/// T1, T4, T7, T8 and T9 through the erasure host.
 fn assert_host_admitted_fork_contract(
     config: StoreConfig,
 ) -> Result<(AdmittedForkHostV1, pos_core::ForkAdmissionReceiptV1), Box<dyn std::error::Error>> {
@@ -4187,7 +4180,6 @@ fn assert_host_admitted_fork_contract(
         other,
         request,
     } = &mut fixture;
-    // T7: the child is classified and published before the receipt returns.
     let admitted = forks.command(2, Some(*parent))?;
     let receipt = admitted_receipt(forks.execute(host, &admitted))?;
     assert_eq!(host.status(), ErasureHostStatusV1::Ready);
@@ -4201,11 +4193,9 @@ fn assert_host_admitted_fork_contract(
         "freeze request",
         commands.freeze_access(*request, &freeze_transition()),
     )?;
-    // T2 (affected but not yet frozen) cannot be reached from durable
-    // coordinator state: a request's scope is committed by its access freeze,
-    // so every included classification a host recovers is already frozen.
-    // The pos-core gate/context tests build that inventory directly.
-    // T1: a frozen parent is contained without a write or a poisoned host.
+    // A durable host cannot recover an affected-but-unfrozen classification:
+    // the access freeze commits the request's scope. The pos-core gate/context
+    // tests construct that inventory directly.
     let contained = forks.command(3, Some(*parent))?;
     assert_eq!(
         forks.execute(host, &contained),
@@ -4216,11 +4206,9 @@ fn assert_host_admitted_fork_contract(
         Err(pos_core::ForkAdmissionErrorV1::OperationMissing)
     );
     assert_eq!(host.status(), ErasureHostStatusV1::Ready);
-    // T8: exact FAC1 retry and FRP1 after the later freeze.
     let original = Ok(pos_core::ForkAdmissionOperationResultV1::Fork(receipt));
     assert_eq!(forks.execute(host, &admitted), original);
     assert_eq!(forks.recover(host, 2)?, original);
-    // T9: the commit succeeds but its successor publication fails.
     authority.deny_topology.store(true, Ordering::Release);
     assert_eq!(
         forks.execute(host, &forks.command(4, Some(*other))?),
@@ -4228,7 +4216,6 @@ fn assert_host_admitted_fork_contract(
     );
     assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
     let recovered = admitted_receipt(forks.recover(host, 4)?)?;
-    // T4: a poisoned host falls back to the unfenced method.
     assert_eq!(forks.execute(host, &admitted), original);
     assert_eq!(
         forks.execute(host, &forks.command(5, Some(*other))?),
@@ -4289,8 +4276,6 @@ fn sqlite_host_recovers_an_admitted_fork_after_publication_failure_and_restart(
     Ok(())
 }
 
-/// T7 with no active request: the verified-empty successor classifies the
-/// child before the receipt returns.
 fn assert_verified_empty_host_admits_a_fork(
     config: StoreConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -4337,9 +4322,6 @@ fn admitted_fork_rows(path: &str) -> Result<(i64, i64), Box<dyn std::error::Erro
     ))
 }
 
-/// T11 through the erasure host: a write lock held by another connection is
-/// a definite pre-write failure. Nothing is written, the host stays Ready,
-/// and the next freeze transition succeeds.
 #[test]
 fn sqlite_host_stays_ready_when_a_write_lock_blocks_an_admitted_fork(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -4422,15 +4404,10 @@ fn sqlite_host_stays_ready_after_a_rolled_back_marker_read_failure(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// ADR-106 revision 4 / ADR-109 revision 9: claimed deliveries through the host.
-// ---------------------------------------------------------------------------
-
 type DeliveryResult =
     Result<pos_store::ForkDeliveryExecutionV1, pos_store::ForkDeliveryJournalErrorV1>;
 
 impl HostForkAuthority {
-    /// Claim one fresh ADR-109 delivery tuple of `kind` (1 POC1, 2 FCC1).
     fn claim_delivery(
         &self,
         host: &mut ErasureExecutionHostV1,
@@ -4566,10 +4543,6 @@ fn assert_host_delivery_lifecycle(
     Ok(receipt)
 }
 
-/// ADR-109 r9 A2/A10/A11 through the host: a frozen parent is a definite
-/// rejection that deletes Pending, a POC1 bypasses the transition, a
-/// failed successor publication is `Uncertain` and poisons the host, and a
-/// poisoned host fails new Forks closed while FRP1 still recovers.
 fn assert_host_delivery_contract(config: StoreConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = admitted_fork_host(config)?;
     assert_host_delivery_lifecycle(&mut fixture)?;

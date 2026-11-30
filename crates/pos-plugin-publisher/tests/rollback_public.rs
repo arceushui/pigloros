@@ -1,12 +1,3 @@
-//! The production Plugin release rollback entry at the public seam (ADR-103 revision 7,
-//! vector R7-T8).
-//!
-//! Releases are signed and published by the #571 publisher into a real local OCI store, trust
-//! evidence is built from independently encoded PTR1, PRV1, and TPS1 records, and both the
-//! installs and the rollback run against the Memory adapter of the Plugin trust policy registry
-//! through a call-recording spy. Every refusal before the registry is checked against an
-//! observable-state-identical registry, an empty `rollback` log, and an unconsumed trusted wall
-//! source.
 #![cfg(target_os = "linux")]
 
 use pos_conformance::{PluginFloorKindV1, PluginTrustBridgeErrorV1};
@@ -36,10 +27,6 @@ use pos_store::plugin_trust_registry::{
 };
 
 type TestResult = BoxResult<()>;
-
-// ---------------------------------------------------------------------------
-// Shared setup and assertions
-// ---------------------------------------------------------------------------
 
 /// A world with R1 installed (activation tag 1) and its successor R2 installed (tag 2), so R2
 /// is active and R1 is a retained rollback target.
@@ -97,10 +84,6 @@ const fn signature_error() -> PluginReleaseRollbackErrorV1 {
 const fn registry_error(error: PluginTrustPolicyRegistryErrorV1) -> PluginReleaseRollbackErrorV1 {
     PluginReleaseRollbackErrorV1::Registry(error)
 }
-
-// ---------------------------------------------------------------------------
-// Positive rollback and replay
-// ---------------------------------------------------------------------------
 
 #[test]
 fn signed_malformed_rollback_target_refuses_before_time_or_registry() -> TestResult {
@@ -243,10 +226,6 @@ fn the_retry_after_a_lost_acknowledgement_is_an_idempotent_replay() -> TestResul
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Registry refusals pass through typed
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_never_admitted_target_is_an_unknown_rollback_target() -> TestResult {
     let mut world = World::new()?;
@@ -346,10 +325,6 @@ fn an_unavailable_trusted_clock_refuses_before_the_registry() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Refusals before the registry
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_target_with_a_tampered_signature_is_refused_before_the_registry() -> TestResult {
     let (mut world, _, _) = two_installed()?;
@@ -434,10 +409,6 @@ fn a_noncanonical_target_pmf1_is_refused_before_the_registry() -> TestResult {
     assert_eq!(source.remaining(), 1);
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// The closed error
-// ---------------------------------------------------------------------------
 
 #[test]
 fn every_rollback_error_displays_its_cause_transparently() {

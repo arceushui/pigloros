@@ -1,28 +1,3 @@
-//! The ADR-069 R9 §4.6.5 totality obligation for the public terminal
-//! classifier, with the R10 §4.8 rows for the stdin feed and launch failures
-//! 3 to 5, and the R14 §3.4 rows for launch failures 6 and 7.
-//!
-//! An independent oracle restates R9's candidate table and R10's added rows, the D5 contradiction
-//! order and the literal `Completed` conditions with the closed numeric codes,
-//! which a literal table pins to the R9 numbers.
-//!
-//! R9's "every point" is the full Cartesian product of the coded and null
-//! dimensions, about 2 x 10^9 points, so it is covered by decomposition. The
-//! code is `select(contradiction, candidates, completed)`; each candidate row
-//! reads a few fields, and selection reads only the candidate set, the
-//! contradiction and the `Completed` conditions. The tests therefore:
-//!
-//! * enumerate, in counted groups, the full product of the fields that
-//!   interact within one or more rows (including a cross group of service,
-//!   ending, cleanup, cancel and contradiction), checking every point against
-//!   the oracle and the exact fallback condition;
-//! * realize all 1024 candidate sets, with and without a contradiction, and
-//!   check the selected code;
-//! * draw seeded random concrete facts over every field at once, so any
-//!   interaction between groups is checked against the oracle, and require
-//!   every class-preserving change of the concrete values to keep the
-//!   classification.
-
 use std::num::NonZeroU64;
 
 use pos_reference::sandbox_provider_protocol::{
@@ -35,9 +10,8 @@ use pos_reference::sandbox_provider_protocol::{
 };
 
 const GRACE: u64 = 1_000_000_000;
-/// `SIGXFSZ` on `x86_64` and `aarch64` (R9 code 7).
+/// `SIGXFSZ` on `x86_64` and `aarch64`.
 const SIGXFSZ: u8 = 25;
-/// Every terminal code, in R9 precedence order.
 const CODES: [TerminalCode; 10] = [
     TerminalCode::Cancelled,
     TerminalCode::CleanupFailed,
@@ -193,7 +167,6 @@ const CAPTURES: [Option<OutputCaptureFacts>; 5] = [
     Some(capture(true, true)),
 ];
 const OUTPUT_TRANSFERS: [Option<bool>; 3] = [None, Some(true), Some(false)];
-/// `adapter-input` null, complete or incomplete (R10 §4.8 totality).
 const FEEDS: [Option<bool>; 3] = [None, Some(true), Some(false)];
 const BOOLS: [bool; 2] = [false, true];
 
@@ -275,9 +248,6 @@ const fn unstarted() -> TerminationFacts {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The independent oracle, restated from R9 with numeric codes.
-
 #[derive(Debug, Eq, PartialEq)]
 struct Expected {
     contradiction: Option<u8>,
@@ -353,7 +323,6 @@ const fn counter_values(counters: &CgroupCounters) -> [u64; 6] {
     ]
 }
 
-/// Missing evidence (R9 O6), §4.6.3's required fields and R10's
 /// `adapter-input` at progress 2.
 const fn oracle_missing(facts: &TerminationFacts) -> bool {
     let progress = facts.progress as u8;
@@ -375,10 +344,6 @@ const fn oracle_missing(facts: &TerminationFacts) -> bool {
         || oracle_unit_evidence_missing(facts)
 }
 
-/// R9 §4.6.3, read row by row: `baseline` is present only if `unit` is
-/// (else missing evidence); `terminal` is present iff `baseline` is; and an
-/// unreadable `ActiveEnterTimestampMonotonic` is missing evidence (§4.6.5:
-/// `D` is read once the start job is done).
 const fn oracle_unit_evidence_missing(facts: &TerminationFacts) -> bool {
     let done = matches!(facts.start_job, Some(StartJobResult::Done));
     let has_unit = facts.unit.is_some();
@@ -402,8 +367,6 @@ fn oracle_watchdog_reached(facts: &TerminationFacts) -> bool {
 fn oracle_code_two(facts: &TerminationFacts, contradiction: Option<u8>) -> bool {
     let result = code_of(facts.service, |service| service.result as u8);
     let ending = code_of(facts.ending, |ending| ending as u8);
-    // A zero (absent) `D` is no deadline to time out before (R9 Amendment 1
-    // change G).
     let enforcement = (in_set(ending, &[1, 2, 6, 7]) && result != Some(3))
         || (result == Some(3)
             && facts.terminal.is_some()
@@ -495,7 +458,6 @@ fn oracle_candidates(facts: &TerminationFacts, contradiction: Option<u8>) -> [bo
     ]
 }
 
-/// R9 §4.6.5's literal `Completed` conditions, all six of them.
 fn oracle_completed(facts: &TerminationFacts) -> bool {
     facts.progress as u8 == 2
         && code_of(facts.start_job, |job| job as u8) == Some(0)
@@ -532,7 +494,6 @@ fn oracle(facts: &TerminationFacts) -> Expected {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Comparison and enumeration.
 
 fn observed(classification: &TerminalClassification) -> Expected {
@@ -686,7 +647,6 @@ fn with_observation(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Exhaustive tests.
 
 /// The lifecycle dimensions with `launch` as the launch failures.
@@ -711,8 +671,6 @@ fn every_lifecycle_code_and_status_is_placed_exactly_once() {
     let (points, fallbacks) = lifecycle(&LAUNCH);
     assert_eq!(points, 3 * 9 * 7 * 14 * 3 * 3 * 4 * 3);
     assert!(fallbacks > 0);
-    // R14 §5 invariant 8: launch failures 6 and 7 are candidates at every
-    // point, so they add no fallback point.
     let (r10_points, r10_fallbacks) = lifecycle(&LAUNCH[..7]);
     assert_eq!(r10_points, 3 * 7 * 7 * 14 * 3 * 3 * 4 * 3);
     assert_eq!(fallbacks, r10_fallbacks);
@@ -948,7 +906,6 @@ fn every_candidate_set_selects_its_strictest_code_unless_contradicted() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Property tests: concrete values, deterministic seed.
 
 struct SplitMix(u64);
@@ -1163,9 +1120,6 @@ fn random_concrete_facts_classify_as_the_oracle_and_only_by_their_class() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// R9 §7 vectors, the previously unplaced examples and named rules.
 
 #[test]
 fn tme1_a_is_completed() {
@@ -1592,8 +1546,6 @@ fn an_unreadable_activation_is_missing_evidence_once_a_unit_exists() {
     assert!(classification
         .candidates()
         .contains(TerminalCode::CleanupFailed));
-    // A failed start job may leave the activation unset: no `D`, still the
-    // protocol failure R9 row 10 names, with no missing evidence.
     let failed_start = TerminationFacts {
         progress: AttemptProgressCode::StartedNotReleased,
         start_job: Some(StartJobResult::Failed),
@@ -1619,9 +1571,6 @@ fn an_unreadable_activation_is_missing_evidence_once_a_unit_exists() {
     assert_eq!(revoked.classify().code(), Some(TerminalCode::Cancelled));
 }
 
-// R9 Amendment 1 change G: a zero `watchdog-deadline` is missing evidence
-// only after a done start job with `unit` present; otherwise it selects no
-// code of its own, and it is never an enforcement disagreement.
 #[test]
 fn a_zero_watchdog_deadline_is_missing_evidence_only_after_a_done_start_with_a_unit() {
     let started = |start_job| TerminationFacts {
@@ -1809,7 +1758,6 @@ fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
         ),
         (launch(LaunchFailure::StdioChannelFailed), vec![9], false),
         (launch(LaunchFailure::AdmissionClosed), vec![2], true),
-        // R14 §4.6: TME1-G and TME1-H.
         (launch(LaunchFailure::NetworkSetupFailed), vec![9], false),
         (launch(LaunchFailure::ReplayUnavailable), vec![10], false),
     ] {

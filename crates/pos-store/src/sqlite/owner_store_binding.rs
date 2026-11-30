@@ -727,7 +727,7 @@ fn retain<T: 'static>(value: T) -> Retained<T> {
 /// never runs the destructor.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod retained {
+pub(super) mod retained {
     use std::any::Any;
     use std::cell::RefCell;
     use std::ops::{Deref, DerefMut};
@@ -775,7 +775,7 @@ mod retained {
 
     /// Really drop every parked value, closing its connection. Dropping one
     /// value can park another, so repeat until none remain.
-    pub(super) fn reclaim() {
+    pub(in crate::sqlite) fn reclaim() {
         loop {
             let batch = PARKED
                 .try_with(|parked| std::mem::take(&mut *parked.borrow_mut()))
@@ -858,8 +858,12 @@ mod tests {
         /// install a new store, optionally bound, at its name. Returns the new
         /// main file's registry key.
         fn replace_main(&self, bind: bool) -> TestResult<[u64; 2]> {
+            // The ordinary open refuses a protected directory, so the new
+            // store is created elsewhere and renamed into place.
+            let staging = private_directory()?;
+            create_store(staging.path(), bind)?;
             std::fs::rename(self.path(""), self.path(".kept"))?;
-            create_store(self.directory.path(), bind)?;
+            std::fs::rename(staging.path().join(MAIN), self.path(""))?;
             std::fs::set_permissions(self.path(""), std::fs::Permissions::from_mode(0o600))?;
             install_owner_store_namespace_v1(self.directory.path(), MAIN)?;
             let metadata = std::fs::metadata(self.path(""))?;

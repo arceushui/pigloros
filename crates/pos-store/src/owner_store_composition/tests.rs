@@ -144,8 +144,17 @@ impl Fixture {
     /// A rename race after the guard's pre-screen: move the main file to
     /// `KEPT` and install a new bound store at `MAIN`. Returns its key.
     fn replace_main(&self) -> TestResult<[u64; 2]> {
+        // The ordinary open refuses a protected directory, so the new store
+        // is created elsewhere and renamed into place.
+        let staging = private_directory()?;
+        create_store(&staging.path().join(MAIN), true)?;
         std::fs::rename(self.path().join(MAIN), self.path().join(KEPT))?;
-        create_installed(self.path(), true, NO_SETUP)?;
+        std::fs::rename(staging.path().join(MAIN), self.path().join(MAIN))?;
+        std::fs::set_permissions(
+            self.path().join(MAIN),
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+        install_owner_store_namespace_v1(self.path(), MAIN)?;
         self.key(MAIN)
     }
 

@@ -192,8 +192,8 @@ case "${matrix_lifecycle}" in
     ;;
 esac
 
-# ADR-062 Revision 8 slices N1-N4: the rows whose verifier-accepted cases may be flipped, and the
-# modes they may be flipped in, are declared once in scripts/non_interference_executed_rows.json.
+# The rows and modes whose cases may be marked executed are declared once in
+# scripts/non_interference_executed_rows.json.
 executed_rows_declaration="$(dirname -- "${BASH_SOURCE[0]}")/non_interference_executed_rows.json"
 jq -e '(.rows | type == "array" and all(type == "string")) and .modes == ["L", "R", "F"]' \
   "${executed_rows_declaration}" >/dev/null || {
@@ -250,9 +250,8 @@ jq -e --arg matrix_lifecycle "${matrix_lifecycle}" \
     if .executed == false then
       .expected_result_digest == null and .expected_result == null
     else
-      # ADR-062 Revision 8 slices N1-N4: only a case of a declared executed row in a declared
-      # mode is ever flipped, and only over its checked-in NIA1 (owner answer Q9). Executed never
-      # implies a pass.
+      # Only a case from a declared row and mode may be flipped, and only over its checked-in
+      # NIA1. An executed case does not imply a pass.
       .executed == true and
       (.fixture_id | IN($executed_rows[0].rows[])) and
       (.mode | IN($executed_rows[0].modes[])) and
@@ -316,10 +315,9 @@ jq -e '
   echo "invalid #172 expected-authority inventory lifecycle or entries" >&2
   exit 1
 }
-# ADR-062 Revision 8 slice R4 (#1222): every W8H1 entry is materialized, never executed. Its
-# fixture bytes and expected result are the payload and oracle of one replay-conformance family;
-# both digests are the BLAKE3 of those files, and the payload and oracle carry a sub-case with the
-# entry's id.
+# Every W8H1 entry is materialized, never executed. Its fixture bytes and expected result are the
+# payload and oracle of one replay-conformance family; both digests are the BLAKE3 of those files,
+# and the payload and oracle carry a sub-case with the entry's id.
 while IFS=$'\t' read -r fixture_id fixture_bytes_path fixture_bytes_digest expected_result_path expected_result_digest; do
   for pair in "${fixture_bytes_path}:${fixture_bytes_digest}" "${expected_result_path}:${expected_result_digest}"; do
     member="${fixture_root}/${pair%%:*}"
@@ -671,12 +669,10 @@ if ! diff -u \
   exit 1
 fi
 
-# ADR-062 Revision 8 slice N1 (#1229), owner note ADR-062_R8_NonInterference_Executions: the
-# non-interference evidence is one repository test-fixture-only executor key declaration and the
-# checked-in NIA1, each named by its content address (the BLAKE3 of the NIA1 artifact domain, a
-# zero byte and the artifact bytes). The executed matrix cases name exactly those artifacts. The
-# pos-reference verifier's acceptance of each file is checked by the Rust test
-# apps/pos-experiment/tests/non_interference_evidence.rs.
+# Non-interference evidence consists of a repository-test-only executor key declaration and the
+# checked-in NIA1 artifacts, each named by its content address (the BLAKE3 of the artifact domain,
+# a zero byte and the artifact bytes). Executed matrix cases name exactly those artifacts. The
+# public verifier test checks that each file is accepted.
 non_interference_root="${fixture_root}/non-interference"
 jq -e '
   (keys | sort) == (["algorithm", "authority_kind", "evidence", "key_id", "public_key_hex"] | sort) and
@@ -716,11 +712,10 @@ for address in "${executed_addresses[@]}"; do
   }
 done
 
-# ADR-062 Revision 8 slice N5 (#1233), owner note ADR-062_R8_Erasure_Cases: the erasure cases are
-# the generator-written cases.json and ERQ1 requests, one recorded executions.json and the recorded
-# ERS1/ERC1/ERRJ1 artifacts, each named by its BLAKE3. The generator's --check verifies the
-# records against the independently derived projection; the Rust test
-# apps/pos-experiment/tests/erasure_conformance.rs re-executes every case.
+# Erasure cases consist of generator-written cases.json and ERQ1 requests, one recorded
+# executions.json and the recorded ERS1/ERC1/ERRJ1 artifacts, each named by its BLAKE3. The
+# generator's --check verifies the records against the independently derived projection, and the
+# public erasure conformance test re-executes every case.
 erasure_root="${fixture_root}/erasure"
 [[ -s "${erasure_root}/cases.json" && -s "${erasure_root}/executions.json" ]] || {
   echo "missing erasure conformance cases or recorded executions" >&2

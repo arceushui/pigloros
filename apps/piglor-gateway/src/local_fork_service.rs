@@ -1,7 +1,3 @@
-//! Process-private lifecycle for the ADR-109 pathname listener and the one
-//! erasure host it shares with the HTTP Gateway (ADR-109 revision 9,
-//! Decision 1 items 7 and 8).
-
 use std::{
     fs,
     future::Future,
@@ -58,8 +54,8 @@ struct LocalForkAdmissionCredentialsV1 {
     profile: ForkClassifierProfileV1,
 }
 
-/// Load and validate the managed credentials in the validated systemd
-/// credential directory (ADR-107 r6 startup step 1).
+/// Load and validate the managed credentials in the systemd credential
+/// directory.
 fn load_local_fork_admission_credentials(
     credential_directory: &Path,
     alongside: &[&str],
@@ -83,8 +79,8 @@ struct LocalForkAdmissionStartV1 {
 
 /// One managed local Fork-admission deployment of `serve`.
 ///
-/// Its TCP bind and its ADR-109 pathname socket are the composition's: the
-/// listeners bind only what the startup predicates verified.
+/// The TCP and Unix socket listeners bind only addresses accepted by the
+/// startup predicates.
 pub struct ManagedLocalForkAdmissionV1<'a> {
     /// The one `SQLite` database the HTTP Gateway and the listener share.
     pub sqlite_path: &'a str,
@@ -105,9 +101,10 @@ pub struct ManagedLocalForkAdmissionV1<'a> {
     pub local_erasure_trust_state: Option<&'a Path>,
 }
 
-/// The decoded managed credentials of `deployment`, read with the Local
-/// erasure credentials alongside under `--require-local-erasure`, and its
-/// erasure composition: the Local one then, else the closed one.
+/// Read the managed Fork-admission credentials and select the erasure
+/// composition. Load Local erasure credentials and select the Local authority
+/// when `--require-local-erasure` is configured; otherwise select the closed
+/// authority.
 fn managed_credentials_and_erasure(
     deployment: &ManagedLocalForkAdmissionV1<'_>,
 ) -> Result<(LocalForkAdmissionCredentialsV1, LocalErasureServeV1), ServeError> {
@@ -132,11 +129,10 @@ fn managed_credentials_and_erasure(
 
 /// Serve a managed local Fork-admission deployment.
 ///
-/// ADR-134 §4 order after the lock: decode the managed credentials before
-/// the database opens (ADR-107 r6), compose the erasure authority (the
-/// Local one with `--require-local-erasure`, else the closed one), recover
-/// the host with it and bind it to its execution mode, run the Local
-/// startup sweep, load the ledger, then serve.
+/// Decode managed credentials before the database opens, compose the erasure
+/// authority (Local with `--require-local-erasure`, otherwise closed), recover
+/// the host with it and bind it to its execution mode, run the Local startup
+/// sweep, load the ledger, then serve.
 ///
 /// # Errors
 /// Returns the first credential, erasure composition, store, binding,
@@ -185,23 +181,18 @@ pub(super) struct LocalForkAdmissionListenerV1 {
     socket_path: Option<PathBuf>,
 }
 
-/// How long shutdown waits for the listener thread to finish its in-flight
-/// request (ADR-109 revision 9, Decision 1 item 8 step 2).
-///
-/// It covers one worst-case request so a legitimate one is not truncated: the
-/// 5 s frame read, up to four 5 s executor admission waits (claim, execute,
-/// cancel or recover, mark), and the 5 s response write.
+/// How long graceful shutdown waits for the listener worker before unlinking
+/// its socket.
 const LISTENER_STOP_DEADLINE: Duration = Duration::from_secs(30);
 
 impl LocalForkAdmissionListenerV1 {
     /// Stop accepting new local admission requests, join the worker, and
-    /// unlink the socket pathname this listener bound (ADR-109 revision 9,
-    /// Decision 1 item 8 step 2).
+    /// unlink the socket pathname this listener bound.
     ///
     /// An in-flight request finishes its remaining commands first, because
     /// the executor is still open, and a started executor command is awaited
-    /// to completion (Decision 1 item 5). Only this join is bounded: it runs on
-    /// a detached joiner thread, so a wedged worker cannot hang process
+    /// to completion. Only this join is bounded: it runs on a detached joiner
+    /// thread, so a wedged worker cannot hang process
     /// shutdown; after `LISTENER_STOP_DEADLINE` the socket is unlinked anyway
     /// and the stop reports `TimedOut`.
     pub(super) async fn stop(self) -> io::Result<()> {
@@ -260,9 +251,9 @@ impl Drop for LocalForkAdmissionListenerV1 {
 /// Returns an error when the credentials are unavailable or invalid, or when
 /// the store cannot be opened or provisioned.
 ///
-/// An offline writer (ADR-134 §8): it holds the store's shared mode lock and
-/// attaches the store's execution-mode binding before it writes, so an
-/// unbound store and a store `migrate-mode` holds are refused.
+/// As an offline writer, it holds the store's shared mode lock and attaches
+/// the store's execution-mode binding before writing. It refuses an unbound
+/// store and a store held by `migrate-mode`.
 pub fn provision_local_fork_admission_authority(
     sqlite_path: &str,
     credential_directory: &Path,
@@ -303,19 +294,19 @@ fn provision_with_credentials(
 }
 
 /// Serve the HTTP Gateway and the local Fork-admission listener over the one
-/// erasure host of the deployment's store (ADR-109 revision 9, Decision 1).
+/// erasure host of the deployment's store.
 ///
 /// Startup fails closed in this order, and no listener binds before its
 /// last step: the caller decodes the three managed credentials (FACR1, FAHK1,
 /// and the FCP1 classifier profile) with
 /// [`load_local_fork_admission_credentials`] before the database opens, then
 /// recovers the host with its erasure composition and binds it to its
-/// execution mode ([`crate::mode_profile::bind_gateway_mode_v1`], ADR-134
-/// §4); this function runs the read-only FCP1 preflight and then the FAO1
+/// execution mode with [`crate::mode_profile::bind_gateway_mode_v1`]; this
+/// function runs the read-only FCP1 preflight and then the FAO1
 /// open proof on the host's own adapter, reconciles the journal there, moves
 /// the host and the Fork-admission slot, which alone holds the session's
 /// permit issuer and the profile, into one `StoreExecutor`, and binds TCP
-/// and, last, the Unix pathname socket (ADR-109 revision 12). Fork admission
+/// and, last, the Unix pathname socket. Fork admission
 /// therefore never runs unbound. Shutdown stops TCP, then the listener, then
 /// drains the executor; a stale-binding refusal stops it the same way and
 /// the call then fails.
@@ -339,10 +330,9 @@ async fn serve_local_fork_admission(
     serve_started(started, mode, shutdown, ledger, start.erasure).await
 }
 
-/// Startup steps 2a to 5 on the recovered host: preflight the FCP1 profile
-/// and open the ADR-106 session on its adapter, reconcile the journal there,
-/// and move the host with its Fork-admission slot into the Gateway's
-/// `StoreExecutor`.
+/// Preflight the FCP1 profile and open the Fork-admission session on the
+/// recovered host's adapter, reconcile the journal there, and move the host
+/// with its Fork-admission slot into the Gateway's `StoreExecutor`.
 fn open_with_credentials(
     mut host: ErasureExecutionHostV1,
     (credentials, profile): (
@@ -368,8 +358,6 @@ fn open_with_credentials(
         credentials.policy().clone(),
         profile.into_sources(),
     );
-    // D1 on #302: the Local Principal the store records protects every
-    // HTTP route of this Gateway; an unprovisioned store answers them `401`.
     let (gateway, submitter) = crate::local_principal::load_host_local_principal(&mut host, mode)
         .and_then(|authorization| {
         Gateway::new_with_fork_admission_erasure_host(
@@ -391,9 +379,8 @@ fn open_with_credentials(
     Ok((gateway, coordinator))
 }
 
-/// ADR-109 revision 12 startup steps 2a and 3: run the read-only FCP1
-/// preflight on the host adapter, then the FAO1 open proof, and take the new
-/// session's one permit issuer for the executor slot.
+/// Run the read-only FCP1 preflight on the host adapter before the FAO1 open
+/// proof, then take the new session's permit issuer for the executor slot.
 fn open_profiled_session(
     host: &mut ErasureExecutionHostV1,
     credentials: &LocalForkAuthenticationCredentialsV1,
@@ -428,16 +415,6 @@ const fn preflight_error(error: ForkEventAuthorityErrorV1) -> LocalForkAuthentic
     }
 }
 
-/// Startup step 6 and the shutdown order of Decision 1 item 8.
-///
-/// The Local erasure driver of `erasure` starts once both listeners are
-/// bound and stops before the listener and the executor.
-///
-/// The shutdown order (TCP, listener, executor) is this function's linear
-/// sequence of awaits; no test seam observes its interleaving inside
-/// `axum::serve`. The load-bearing property, that the listener finishes an
-/// in-flight request while the executor is still open, is asserted on the
-/// same two calls by the A8 test.
 async fn serve_started(
     (gateway, coordinator): (Gateway, LocalForkAdmissionCoordinatorV1),
     mode: &GatewayModeBindingV1,
@@ -516,7 +493,8 @@ fn credentials(directory: &Path) -> io::Result<LocalForkAuthenticationCredential
         .map_err(io::Error::other)
 }
 
-/// ADR-107 r6 startup step 1: exactly FACR1, FAHK1, and the FCP1 profile.
+/// Load the Fork-admission credentials together with any caller-supplied
+/// managed credentials.
 fn managed_credentials(
     directory: &Path,
     alongside: &[&str],
@@ -663,10 +641,6 @@ pub mod tests {
         vec![0x84, 0x65, b'F', b'A', b'R', b'L', b'1', 1, code, 0xf6]
     }
 
-    // -----------------------------------------------------------------
-    // Credentials, sockets, and FAL1 frames.
-    // -----------------------------------------------------------------
-
     fn protected_credential_file(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         let path = directory.join(name);
         if path.exists() {
@@ -723,12 +697,12 @@ pub mod tests {
         Ok((current_peer_credentials()?, profile_from(&[7])?))
     }
 
-    /// Add the ADR-107 r6 third managed credential, the FCP1 profile.
+    /// Write the FCP1 classifier profile credential.
     fn install_profile(directory: &Path, profile: &[u8]) -> io::Result<()> {
         protected_credential_file(directory, CLASSIFIER_PROFILE_CREDENTIAL_NAME, profile)
     }
 
-    /// The ADR-107 r6 managed-service directory: FACR1, FAHK1, and FCP1.
+    /// Write the Fork-admission credentials and classifier profile.
     fn managed_credentials(
         directory: &Path,
         (adapter_seed, host_seed): ([u8; 32], [u8; 32]),
@@ -876,11 +850,6 @@ pub mod tests {
         ))
     }
 
-    // -----------------------------------------------------------------
-    // The managed Local Fork admission serve mode of ADR-136 acceptance
-    // test 11, shared with the served erasure suite (#1471).
-    // -----------------------------------------------------------------
-
     /// The three managed credentials by name, as `serve` loads them.
     ///
     /// FACR1 and FAHK1 are those of this process's service uid under the
@@ -953,10 +922,6 @@ pub mod tests {
         let listener = start_listener(coordinator, socket)?;
         Ok((gateway, listener, erasure))
     }
-
-    // -----------------------------------------------------------------
-    // One provisioned database and its independent observers.
-    // -----------------------------------------------------------------
 
     struct World {
         _directory: tempfile::TempDir,
@@ -1153,10 +1118,8 @@ pub mod tests {
         Ok(page.inventory_generation)
     }
 
-    // -----------------------------------------------------------------
     // Test-only erasure authority (equivalent to the Gateway integration
     // test `HealthAuthority`), injected only through the startup seam.
-    // -----------------------------------------------------------------
 
     const fn reference(value: u8) -> ErasureReferenceV1 {
         ErasureReferenceV1::from_digest([value; 32])
@@ -1655,28 +1618,6 @@ pub mod tests {
         Ok((world, parents, authority, composition))
     }
 
-    // -----------------------------------------------------------------
-    // ADR-109 revision 9 acceptance vectors A1 to A12 (Gateway part).
-    //
-    // A3 ("parent affected by an active, not yet frozen request") is not
-    // constructible through durable state: an erasure request's included
-    // scope is committed only by its access freeze, and pos-core
-    // `validate_committed_scope_timeline_bindings` rejects included bindings
-    // before it, so every included classification a host recovers is
-    // frozen. The verdict for an affected-but-unfrozen parent is covered
-    // only at gate/context level: pos-core
-    // `admitted_fork_context_binds_one_fcc1_and_its_fenced_parent_verdict`
-    // (ADR-106 r3 T2; see also the #474 note in pos-runtime
-    // `erasure_coordinator_host_public::assert_host_admitted_fork_contract`).
-    // A11 is covered by the pos-store and pos-runtime delivery tests, and
-    // A12 by the unchanged ADR-109 golden tests in `local_fork_listener`.
-    // -----------------------------------------------------------------
-
-    /// A1: a proven-unaffected parent on a Ready host (closed composition,
-    /// verified-empty inventory) is admitted with code 0; the successor is
-    /// published before the response, so the child is readable over HTTP at
-    /// once, and the journal ends Delivered. An exact retry returns the same
-    /// receipt through FRP1.
     #[tokio::test]
     async fn listener_creates_one_fork_and_retries_its_result_for_the_same_principal() -> TestResult
     {
@@ -1699,9 +1640,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// A2: a parent in a frozen scope is code 5 with zero child, FAR1,
-    /// operation-row or wall-fence change; Pending is deleted atomically, the
-    /// installed inventory generation is unchanged, and the host stays Ready.
     #[tokio::test]
     async fn listener_rejects_a_frozen_parent_without_writes_or_generation_change() -> TestResult {
         let (world, parents, _authority, composition) =
@@ -1730,11 +1668,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// ADR-136 §4a and acceptance test 2 at the socket: a Fork naming the
-    /// recorded Erasure Host Timeline, or the recorded `decision-previews`
-    /// Timeline (ADR-140 P10), as its parent is answered code 4, the answer
-    /// of a parent the store does not hold, before any FAC1 runs. It writes
-    /// nothing, and its retry answers the same bytes.
     #[tokio::test]
     async fn listener_refuses_the_erasure_host_timeline_as_a_fork_parent() -> TestResult {
         let (world, _) = provisioned_world(&[])?;
@@ -1789,7 +1722,7 @@ pub mod tests {
             assert!(!source.contains("SqliteStore"));
             assert!(!source.contains("MemoryStore"));
         }
-        // Only one-shot provisioning (ADR-107) opens a store on the path.
+        // Only one-shot provisioning opens a store by path.
         assert_eq!(service.matches("SqliteStore::open").count(), 1);
     }
 
@@ -1802,10 +1735,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// A4 (`data_version` regression): a Bind, a committed Fork, a code-5
-    /// rejection, and every journal transition leave HTTP protected reads
-    /// and appends on a pre-existing Timeline available, because the serve
-    /// path opens exactly one read-write adapter per database.
     #[tokio::test]
     async fn listener_writes_leave_http_protected_operations_available() -> TestResult {
         assert_single_host_connection_structure();
@@ -1846,9 +1775,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// A5: commit, then freeze the parent, then an exact FAL1 retry returns
-    /// the original receipt through FRP1 with zero writes; a new Fork of the
-    /// now-frozen parent is contained.
     #[tokio::test]
     async fn exact_retry_returns_the_original_receipt_after_the_parent_is_frozen() -> TestResult {
         let (world, parents) = provisioned_world(&["a5 parent", "a5 other"])?;
@@ -1919,9 +1845,6 @@ pub mod tests {
         Ok((world, parents, authority, composition, (gateway, listener)))
     }
 
-    /// A6: a post-commit successor publication failure is code 6 and poisons
-    /// the host; after a restart the exact retry returns the original
-    /// receipt with code 0 and the host is Ready again.
     #[tokio::test]
     async fn publication_failure_is_uncertain_and_recovers_after_restart() -> TestResult {
         let (world, parents, authority, composition, (gateway, listener)) =
@@ -1941,9 +1864,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// A10: with no Ready host a new FCC1 fails closed with code 5 and its
-    /// Pending tuple deleted, a POC1 still commits with code 0, and an exact
-    /// retry of a committed Fork returns code 0 through fence-free FRP1.
     #[tokio::test]
     async fn production_listener_fails_new_forks_closed_without_an_erasure_gate() -> TestResult {
         let (world, parents, _authority, _composition, (gateway, listener)) =
@@ -1996,7 +1916,7 @@ pub mod tests {
             claim: pos_store::ForkDeliveryClaimV1,
             command: &pos_core::ForkAdmissionHostCommandV1,
         ) -> ForkAdmissionSubmissionV1<pos_store::ForkDeliveryExecutionV1> {
-            // A7 saturates only a Fork (FCC1) execute; a POC1 Bind passes through.
+            // Saturate Fork execution while leaving POC1 Bind requests available.
             if command.validated_command_facts().fork_target().is_none() {
                 return self.inner.execute(claim, command);
             }
@@ -2035,9 +1955,6 @@ pub mod tests {
         }
     }
 
-    /// A7: an executor saturated before the claim, or between the claim and
-    /// the execute (test gate on the worker), answers code 6 after the
-    /// bounded admission wait; no journal row and no FAC1 remain.
     #[tokio::test]
     async fn saturated_executor_answers_busy_without_journal_rows() -> TestResult {
         let (world, parents) = provisioned_world(&["a7 parent"])?;
@@ -2080,10 +1997,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// A8: a request in flight when shutdown starts completes with its real
-    /// code before the executor drains; the socket is unlinked and executor
-    /// shutdown succeeds. A submission to a closed executor is code 5 with
-    /// zero writes.
     #[tokio::test]
     async fn shutdown_completes_in_flight_requests_and_closed_submissions_are_code_five(
     ) -> TestResult {
@@ -2145,10 +2058,6 @@ pub mod tests {
         rows.collect()
     }
 
-    /// A9: a host that cannot open (a non-empty inventory with the closed
-    /// composition, or an unopenable file), an absent FAH1, and a failed
-    /// journal reconciliation all stop startup before any bind, with no FAO1,
-    /// journal, or topology mutation from the failed step onward.
     #[tokio::test]
     async fn startup_fails_closed_before_any_bind() -> TestResult {
         let closed = ErasureCoordinatorCompositionV1::closed();
@@ -2206,12 +2115,6 @@ pub mod tests {
         rusqlite::Connection::open(&world.database)?.query_row(query, [], |row| row.get(0))
     }
 
-    // -----------------------------------------------------------------
-    // Credential, lifecycle, and framing boundaries.
-    // -----------------------------------------------------------------
-
-    /// ADR-134 §8: provisioning is an offline writer. It refuses an unbound
-    /// store and a store `migrate-mode` holds, and never binds.
     #[test]
     fn provisioning_is_an_offline_writer_of_a_bound_store() -> TestResult {
         let world = unprovisioned_world()?;
@@ -2298,8 +2201,6 @@ pub mod tests {
         .await
     }
 
-    /// Step 1 and step 3: missing credentials fail before the database is
-    /// opened, and an uninitialized or unequal FAH1 fails before any bind.
     #[tokio::test]
     async fn serve_rejects_missing_credentials_and_uninitialized_or_mismatched_authority(
     ) -> TestResult {
@@ -2318,7 +2219,7 @@ pub mod tests {
         assert!(!world.socket.exists());
 
         // FCP1 is not a provisioning input: the provisioner accepts only the
-        // two key credentials (ADR-107 r6).
+        // two key credentials.
         assert!(provision_local_fork_admission_authority(world.path()?, &credentials).is_err());
         fs::remove_file(credentials.join(CLASSIFIER_PROFILE_CREDENTIAL_NAME))?;
         provision_local_fork_admission_authority(world.path()?, &credentials)?;
@@ -2353,10 +2254,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// ADR-134 §8 on the Fork listener: after another process migrates the
-    /// served store, a Bind through the socket commits nothing and answers
-    /// FARL1 code 8, which fires the stale signal; the serve loop then stops
-    /// on its own, unlinks the socket, and fails.
     #[tokio::test]
     async fn a_cross_process_migration_stops_the_fork_listener() -> TestResult {
         use pos_core::{
@@ -2437,8 +2334,6 @@ pub mod tests {
         Ok(())
     }
 
-    /// Step 6: a TCP or Unix bind failure stops the executor and leaves no
-    /// socket.
     #[tokio::test]
     async fn bind_failures_stop_what_was_started() -> TestResult {
         let (world, _) = provisioned_world(&[])?;
@@ -2580,7 +2475,7 @@ pub mod tests {
     async fn listener_rejects_a_fork_before_principal_ownership_is_bound() -> TestResult {
         let (world, parents) = provisioned_world(&["unbound Fork parent"])?;
         let (gateway, listener) = start(&world, &ErasureCoordinatorCompositionV1::closed())?;
-        // An unbound Principal is a semantic rejection (#465 InvalidRequest).
+        // An unbound Principal is rejected as an invalid request.
         assert_eq!(
             request(&world.socket, &fork_payload(6, parents[0])?, false)?,
             rejected(7)
@@ -2636,10 +2531,6 @@ pub mod tests {
         };
         assert!(listener.stop().await.is_err());
     }
-
-    // -----------------------------------------------------------------
-    // ADR-109 revision 12: FCP1 startup and classifier registration.
-    // -----------------------------------------------------------------
 
     fn classifier_rows(world: &World) -> rusqlite::Result<[i64; 2]> {
         Ok([
@@ -2759,11 +2650,10 @@ pub mod tests {
         .await
     }
 
-    /// #1448: with `--require-local-erasure` the unit's one directory holds
-    /// the Fork-admission and the four Local erasure credentials. A
-    /// directory without the erasure credentials, and invalid erasure
-    /// credentials, both refuse startup before the database opens. The
-    /// loader checks the release trust credential before the signer.
+    /// With `--require-local-erasure`, the systemd credential directory holds
+    /// both the Fork-admission and Local erasure credentials. Missing or
+    /// invalid erasure credentials refuse startup before the database opens.
+    /// The loader checks the release trust credential before the signer.
     #[tokio::test]
     async fn serve_with_local_erasure_reads_both_credential_sets_before_database_open() -> TestResult
     {
@@ -2808,9 +2698,9 @@ pub mod tests {
         fs::set_permissions(directory.join(name), fs::Permissions::from_mode(0o600))
     }
 
-    /// ADR-107 r6 startup step 1: a missing, extra, renamed, unreadable,
-    /// oversized, or malformed managed credential fails before the database
-    /// is opened or created and before any listener binds.
+    /// Missing, extra, renamed, unreadable, oversized, or malformed managed
+    /// credentials fail before the database is opened or created and before
+    /// any listener binds.
     #[tokio::test]
     async fn serve_rejects_each_invalid_managed_credential_set_before_database_open() -> TestResult
     {

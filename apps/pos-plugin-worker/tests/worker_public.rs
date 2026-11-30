@@ -1,7 +1,7 @@
-//! The Component worker program driven through the supervisor (ADR-061 r4).
+//! The Component worker program driven through the supervisor.
 //!
 //! Each invocation launches the real `pos-plugin-worker` binary as a fresh,
-//! confined subprocess and runs one #539 compatibility fixture in it. The
+//! confined subprocess and runs one compatibility fixture in it. The
 //! supervisor's process, framing and watchdog cases are tested against its
 //! probe worker in `crates/pos-plugin-supervisor`.
 
@@ -147,12 +147,8 @@ fn bytes_that_do_not_implement_the_world_are_incompatible() {
     assert_eq!(incompatible, Err(Error::IncompatibleAbi));
 }
 
-/// R7-P4: on the real `rust-guest.wasm`, Local and Air-Gapped launches give
-/// the same results, and the two records differ only in the recorded mode.
-///
-/// The receipt half of the vector (the Driver adapter's receipts differing only
-/// in the recorded mode) is deferred to the adapter ticket (#583/#584); this
-/// test compares the negotiated records the receipts embed.
+/// On the real `rust-guest.wasm`, Local and Air-Gapped launches give the same
+/// results, and the negotiated records differ only in the recorded mode.
 #[test]
 fn local_and_air_gapped_launches_produce_identical_results() {
     let run = |mode| {

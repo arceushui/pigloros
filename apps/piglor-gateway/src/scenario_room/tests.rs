@@ -1,5 +1,5 @@
-//! The provenance digests of the Scenario Room golden examples come from
-//! the Gateway's own derivation (#1398).
+//! The golden examples carry provenance digests produced by the Gateway's
+//! own derivation.
 
 use super::*;
 
@@ -81,9 +81,8 @@ mod served {
         Ok(EntityId::from_ulid(Ulid::from_string(text)?))
     }
 
-    /// The Principal of the room tests: `operations`, the Session read and
-    /// consent revocation, and one consent (#309) that governs Timeline
-    /// creation, so it can be named as a room's `privacy_export_ref`.
+    /// The Principal used by these room tests, with the supplied operations,
+    /// Session read, consent revocation and consent for Timeline creation.
     fn provision(
         operations: &[GatewayOperationV1],
         governance: Option<EntityId>,
@@ -351,9 +350,8 @@ mod served {
         Ok(())
     }
 
-    /// Revision 2 of `room`, derived from revision 1, its section 7
-    /// duplicate and a stale derive, then the room Timeline read through the
-    /// events route and derives of an unknown or malformed room.
+    /// Exercise valid, duplicate and stale revision derivations, Timeline
+    /// reads, and derivations for unknown or malformed rooms.
     async fn derive_over_http(served: &Served, room: &str, created: &Value) -> TestResult {
         let app = &served.app;
         let revisions = format!("/v1/scenario-rooms/{room}/revisions");
@@ -609,11 +607,9 @@ mod served {
         Ok(())
     }
 
-    /// #303 decision 2a: `privacy_export_ref` must name a consent the acting
-    /// Principal holds; a consent it does not hold is `403 consent-invalid`
-    /// and a revoked one `403 revoked`, for a create and a derive alike. A
-    /// revocation racing an admitted create waits for its permit, so the
-    /// create commits and the next one is refused.
+    /// A room write requires a consent held by the acting Principal, and that
+    /// consent must remain unrevoked. An admitted create commits before a
+    /// racing revocation; later writes, retries and derives are refused.
     #[tokio::test]
     async fn a_room_names_a_held_unrevoked_consent() -> TestResult {
         let directory = tempfile::tempdir()?;
