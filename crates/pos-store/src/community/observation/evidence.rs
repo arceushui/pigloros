@@ -36,6 +36,14 @@ use zeroize::Zeroizing;
 
 use super::{distinct_members, scope_set_digest, CommunityObservationSourcesV1};
 
+/// Whether the decision rows hold the request digest of every authority row:
+/// the R9.5 `read` decisions the CPE1 commits to.
+fn holds_reads(authority: &[(TimelineId, Hash)], decisions: &[CommunityDecisionRowV1]) -> bool {
+    authority
+        .iter()
+        .all(|(_, request)| decisions.iter().any(|row| row.request_digest == *request))
+}
+
 /// The canonical rows of the empty scope: the empty array.
 const EMPTY_SCOPE_ROWS: [u8; 1] = [0x80];
 
@@ -59,8 +67,6 @@ pub struct CommunityObservationEvidenceInputV1<'a> {
 /// Reserve's transaction under its guard, so it reads the one current view.
 #[derive(Clone, Copy)]
 pub struct CommunityObservationAuthorityInputV1<'a> {
-    /// The domain's store incarnation.
-    pub store_incarnation: [u8; 16],
     /// The COW1 objects of the materialization's records, in any order.
     pub objects: &'a [CommunityObjectBindingV1],
     /// The inventory generation the verifier read.
@@ -90,6 +96,9 @@ pub struct CommunityObservationAuthorityV1 {
 
 /// The materialization's CSB1 and CPV1 with their digests.
 pub struct CommunityObservationEvidenceV1 {
+    /// The domain's store incarnation the CSB1 and CPV1 bind, which the CAU1
+    /// binds too: it is carried once.
+    pub store_incarnation: [u8; 16],
     /// Canonical CSB1.
     pub scope_binding: Zeroizing<Vec<u8>>,
     /// `H(CSB1)`, the Observation CPN1's `scope_binding_digest`.
@@ -125,6 +134,7 @@ impl CommunityObservationSourcesV1 {
         let refs = self.input_refs(rows);
         let provenance = self.provenance(input, identity, (&refs, scope_binding_digest))?;
         Ok(CommunityObservationEvidenceV1 {
+            store_incarnation: input.store_incarnation,
             scope_binding,
             scope_binding_digest,
             provenance: provenance.0,
@@ -137,7 +147,13 @@ impl CommunityObservationSourcesV1 {
     ///
     /// Its objects and decision rows are sorted here, so the caller's order
     /// does not matter; a repeated row or a repeated object address is
-    /// refused.
+    /// refused. It binds the store incarnation of `evidence`.
+    ///
+    /// The decision rows must hold the R9.5 `read` row of every owning
+    /// Timeline, the request digests the CPE1 commits to. The pass's execute
+    /// rows have no input here (the `ExecutionAuthority` of R8.1(6) is the
+    /// pass pipeline's), so this trusts the caller for the execute half and
+    /// D3 binds it.
     ///
     /// # Errors
     /// The checks run in this order, and the first failing one answers:
@@ -146,45 +162,62 @@ impl CommunityObservationSourcesV1 {
     /// give), or a repeated object address; then the CAU1 record's own
     /// refusals, `BoundsExceeded` for more than 2048 objects, no decision
     /// row or more than 2048 of them, and `InvalidBinding` for a zero or
-    /// repeated row or identity. So 2049 objects holding a repeated address
-    /// give `InvalidBinding`, and 2049 distinct ones `BoundsExceeded`.
+    /// repeated row or identity; last, `InvalidBinding` for decision rows that
+    /// miss the request digest of an authority row. So 2049 objects holding a
+    /// repeated address give `InvalidBinding`, and 2049 distinct ones
+    /// `BoundsExceeded`.
     pub fn authority(
         &self,
         evidence: &CommunityObservationEvidenceV1,
         input: CommunityObservationAuthorityInputV1<'_>,
     ) -> Result<CommunityObservationAuthorityV1, Error> {
-        let (proof, _, _) = self.proof(input.source_registrations, input.authority_rows)?;
-        if proof.digest() != evidence.source_proof_digest {
+        self.check_evidence_cut(evidence, &input)?;
+        let object_bindings = distinct_objects(input.objects)?;
+        let authority = CommunityAuthorityEvidenceV1::new(self.authority_fields(
+            evidence,
+            &input,
+            object_bindings,
+        ))?;
+        if !holds_reads(input.authority_rows, input.decision_rows) {
             return Err(Error::InvalidBinding);
         }
-        let object_bindings = distinct_objects(input.objects)?;
-        CommunityAuthorityEvidenceV1::new(self.authority_fields(
-            evidence.source_proof_digest,
-            input,
-            object_bindings,
-        ))
-        .map(|authority| CommunityObservationAuthorityV1 {
+        Ok(CommunityObservationAuthorityV1 {
             evidence: authority.to_canonical_cbor(),
             evidence_digest: authority.digest(),
         })
+    }
+
+    /// The evidence is this cut's: the input's registrations and authority
+    /// rows give its `H(CPE1)`.
+    fn check_evidence_cut(
+        &self,
+        evidence: &CommunityObservationEvidenceV1,
+        input: &CommunityObservationAuthorityInputV1<'_>,
+    ) -> Result<(), Error> {
+        let (proof, _, _) = self.proof(input.source_registrations, input.authority_rows)?;
+        if proof.digest() == evidence.source_proof_digest {
+            Ok(())
+        } else {
+            Err(Error::InvalidBinding)
+        }
     }
 
     /// The CAU1 fields over `identity`, with `object_bindings` already
     /// sorted and the decision rows sorted here.
     fn authority_fields(
         &self,
-        identity: Hash,
-        input: CommunityObservationAuthorityInputV1<'_>,
+        evidence: &CommunityObservationEvidenceV1,
+        input: &CommunityObservationAuthorityInputV1<'_>,
         object_bindings: Vec<CommunityObjectBindingV1>,
     ) -> CommunityAuthorityEvidenceInputV1 {
         let mut decision_rows = input.decision_rows.to_vec();
         decision_rows.sort();
         CommunityAuthorityEvidenceInputV1 {
-            store_incarnation: input.store_incarnation,
+            store_incarnation: evidence.store_incarnation,
             timeline: self.timeline,
             generation: self.generation,
             operation: self.control(),
-            input_identity: identity,
+            input_identity: evidence.source_proof_digest,
             object_bindings,
             inventory_generation: input.inventory_generation,
             current_premise_digest: input.current_premise_digest,
