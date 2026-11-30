@@ -413,12 +413,11 @@ fn staged_of(
     let input = authority_input(domain, (&objects, &registrations), &rows);
     let authority = sources.authority(evidence, input)?;
     let stage = CommunityObservationStageInputV1 {
-        seal: &SEAL,
         store_incarnation: domain.store_incarnation,
         inventory_generation: domain.inventory_generation,
         authority_evidence_digest: authority.evidence_digest,
     };
-    let staged = sources.stage(protected, stage)?;
+    let staged = sources.stage(&SEAL, protected, stage)?;
     Ok((authority, staged))
 }
 
