@@ -31,7 +31,6 @@ use pos_runtime::{
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
-/// The one-member Fork ancestry of a fixture Timeline with no parent.
 fn root_ancestry(timeline: pos_core::TimelineId) -> Vec<pos_core::TimelineMeta> {
     vec![pos_core::TimelineMeta {
         id: timeline,
@@ -72,8 +71,6 @@ fn quiet_pair() -> PreferencePair {
     }
 }
 
-/// Register Eval with its source mapping and per-pass budget bound into its
-/// pinned configuration identity.
 fn register_eval_plugin(
     registry: &mut PluginRegistry,
     eval: &EvalPlugin,
@@ -111,9 +108,6 @@ fn gated_registry(authority: &ConsentAuthority) -> PluginRegistry {
         .with_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
 }
 
-/// A Persona-modality consent capability for `subject` on `timeline`. Eval's
-/// subscriptions are consent-gated, so a pass observes only this subject's
-/// sources.
 fn persona_token(
     authority: &ConsentAuthority,
     timeline: TimelineId,
@@ -157,7 +151,6 @@ fn persona_and_eval(
     registry
 }
 
-/// Stage one protected anchored pass over the complete committed prefix.
 fn stage(
     registry: &mut PluginRegistry,
     store: &dyn ScheduledAdmissionStoreV1,
@@ -179,7 +172,6 @@ fn stage(
         .map(|drafts| (head, drafts))
 }
 
-/// Stage and atomically admit one scheduled pass; returns committed drafts.
 fn pass(
     registry: &mut PluginRegistry,
     store: &mut dyn ScheduledAdmissionStoreV1,
@@ -212,8 +204,6 @@ fn of_type<'a>(events: &'a [Event], event_type: &str) -> Vec<&'a Event> {
         .collect()
 }
 
-/// Every source is derived exactly once, caused by the source, carrying its
-/// entity and its domain-separated prediction id.
 fn assert_exactly_once(events: &[Event], name: &str) {
     for source in of_type(events, EVENT_TYPE_PREDICTION_SOURCE) {
         let predictions: Vec<&Event> = of_type(events, EVENT_TYPE_PREDICTION)
@@ -243,7 +233,6 @@ fn assert_exactly_once(events: &[Event], name: &str) {
     }
 }
 
-/// Every committed Event is authoritative evaluator input in these seams.
 const fn available(_: &Event) -> EvalEvidenceV1 {
     EvalEvidenceV1::Available
 }
@@ -278,8 +267,6 @@ fn persona_sources_are_derived_by_eval_in_a_later_pass_exactly_once() {
         let diagnostics = EvalDiagnosticsV1::default();
         let mut registry = persona_and_eval(&authority, entity, &diagnostics);
 
-        // Pass 1 commits only Persona's decision and source; Eval sees no
-        // committed source yet.
         assert_eq!(pass(&mut registry, store.as_mut(), timeline, &token), 2);
         for _ in 0..5 {
             assert_eq!(pass(&mut registry, store.as_mut(), timeline, &token), 4);
@@ -288,7 +275,6 @@ fn persona_sources_are_derived_by_eval_in_a_later_pass_exactly_once() {
         let committed = events(store.as_ref(), timeline);
         let sources = of_type(&committed, EVENT_TYPE_PREDICTION_SOURCE);
         assert_eq!(sources.len(), 6, "{name}");
-        // The newest source waits for the next eligible pass.
         let pending = sources[5].id;
         assert!(committed
             .iter()
@@ -351,7 +337,6 @@ fn a_legacy_persona_emitted_eval_timeline_folds_and_reports_unchanged() {
         assert_eq!(before.result.counts.scored, 2, "{name}");
         assert_eq!(before.result.counts.predictor_supplied, 0, "{name}");
 
-        // The new composition folds the legacy records into Eval's reducer.
         let token = persona_token(&authority, timeline, entity);
         let diagnostics = EvalDiagnosticsV1::default();
         let mut registry = persona_and_eval(&authority, entity, &diagnostics);
@@ -378,8 +363,6 @@ fn a_legacy_persona_emitted_eval_timeline_folds_and_reports_unchanged() {
             });
         assert_eq!(folded, Some((Some(3), Some(2))), "{name}");
 
-        // A scheduled pass commits only Persona's own Events: Eval never
-        // re-derives a legacy record, and the report is unchanged.
         assert_eq!(pass(&mut registry, store.as_mut(), timeline, &token), 2);
         let committed = events(store.as_ref(), timeline);
         assert_eq!(
@@ -412,8 +395,6 @@ fn restart_discard_and_fork_never_derive_a_source_twice_or_skip_one() {
             .test_ok();
         let token = persona_token(&authority, timeline, entity);
 
-        // A discarded pass commits nothing; the next pass derives again from
-        // its own prefix.
         let diagnostics = EvalDiagnosticsV1::default();
         let mut discarded = gated_registry(&authority);
         register_eval(&mut discarded, 64, &diagnostics);
@@ -422,13 +403,10 @@ fn restart_discard_and_fork_never_derive_a_source_twice_or_skip_one() {
         discarded.abort_step();
         assert_eq!(events(store.as_ref(), timeline).len(), 2, "{name}");
 
-        // Fork at the boundary before derivation: each branch derives the
-        // inherited sources in its own next eligible pass.
         let head = store.logical_head(timeline).test_ok();
         let fork = store.fork(timeline, head, "fork").test_ok().id();
         let fork_token = persona_token(&authority, fork, entity);
 
-        // A restarted Driver (a fresh registry) derives from the prefix alone.
         for (branch, branch_token) in [(timeline, &token), (fork, &fork_token)] {
             let mut restarted = gated_registry(&authority);
             register_eval(&mut restarted, 64, &diagnostics);
@@ -517,13 +495,11 @@ fn a_source_behind_another_subjects_consent_is_not_observed() {
         let mut registry = gated_registry(&authority);
         register_eval(&mut registry, 64, &diagnostics);
 
-        // The subject's pass derives only the subject's source.
         assert_eq!(
             pass(&mut registry, store.as_mut(), timeline, &subject_token),
             1,
             "{name}"
         );
-        // The other source is derived only inside its own subject's pass.
         assert_eq!(
             pass(&mut registry, store.as_mut(), timeline, &other_token),
             2,
@@ -533,7 +509,6 @@ fn a_source_behind_another_subjects_consent_is_not_observed() {
     }
 }
 
-/// A second Driver whose output must still commit beside a quarantine.
 struct WitnessPlugin {
     id: PluginId,
 }
@@ -612,20 +587,17 @@ fn an_injected_orphan_outcome_is_quarantined_without_blocking_the_pass() {
             "{name}"
         );
         let committed = events(store.as_ref(), timeline);
-        // (a) The other source still derives.
         let healthy: Vec<Event> = committed
             .iter()
             .filter(|event| event.id != orphaned && event.causation_id != Some(orphaned))
             .cloned()
             .collect();
         assert_exactly_once(&healthy, name);
-        // (b) No second outcome and no repair for the quarantined source.
         let caused_by_orphaned = committed
             .iter()
             .filter(|event| event.causation_id == Some(orphaned))
             .count();
         assert_eq!(caused_by_orphaned, 1, "{name}");
-        // (c) The other Driver's output in the same pass commits.
         assert_eq!(of_type(&committed, "witness.tick").len(), 1, "{name}");
         assert_eq!(
             diagnostics.findings(),
@@ -635,7 +607,6 @@ fn an_injected_orphan_outcome_is_quarantined_without_blocking_the_pass() {
             }]
         );
 
-        // The quarantine recurs while the prefix is unchanged.
         assert_eq!(
             pass(&mut registry, store.as_mut(), timeline, &token),
             1,
@@ -645,7 +616,6 @@ fn an_injected_orphan_outcome_is_quarantined_without_blocking_the_pass() {
     }
 }
 
-/// A Persona-registered Driver that still tries to emit `eval.*`.
 struct LegacyPersonaDriver {
     entity: EntityId,
 }

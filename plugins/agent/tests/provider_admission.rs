@@ -29,7 +29,6 @@ use pos_runtime::{
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use ulid::Ulid;
 
-/// The one-member Fork ancestry of a fixture Timeline with no parent.
 fn root_ancestry(timeline: pos_core::TimelineId) -> Vec<pos_core::TimelineMeta> {
     vec![pos_core::TimelineMeta {
         id: timeline,
@@ -54,7 +53,6 @@ const fn hash(value: u8) -> Hash {
     Hash::from_bytes([value; 32])
 }
 
-/// The one authority grant every admission in this file runs under.
 const GRANT: Hash = hash(1);
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -134,7 +132,6 @@ fn publish<S: PipelineAdmissionFencePublisherV1>(
     ok(store.set_pipeline_admission_fence(timeline, ok(fence)));
 }
 
-/// Bind the erasure gate and persisted authority, then publish the fence.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn admission_store<S>(
     mut store: S,
@@ -181,7 +178,6 @@ fn admission<S: EventStore>(
         ),
         provider_validation: ok(PipelineEvidenceRefV1::try_new(hash(60))),
         security_revisions: revisions,
-        // The grant `publish` names in the Timeline's fence.
         authority_grant: GRANT,
         commit_head: ok(store.logical_head(timeline)),
         commit_now_secs: 1,
@@ -217,17 +213,14 @@ impl Plugin for AgentBindingPlugin {
     }
 }
 
-/// Minimal `PDP1` acceptance of catalogue index 0, encoded independently.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn accepted_proposal() -> ProviderAttempt {
-    // [ "PDP1", 1, 0, index 0, confidence 900000 ]
     let bytes = vec![
         0x85, 0x44, b'P', b'D', b'P', b'1', 0x01, 0x00, 0x00, 0x1a, 0x00, 0x0d, 0xbb, 0xa0,
     ];
     ProviderAttempt::Response(ok(BoundedProviderBytes::try_from(bytes)))
 }
 
-/// Register the provider-backed Driver under a verified output policy.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn provider_registry(
     gate: Arc<ErasureContainmentGateV1>,
@@ -255,7 +248,6 @@ fn provider_registry(
     registry
 }
 
-/// Assert each committed Event is an output node of the Driver's last step.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn assert_step_outputs<S: FactualPrefixReadPortV1>(
     store: &S,
@@ -330,8 +322,6 @@ where
     );
     let mut registry = provider_registry(gate, &plugin, driver);
 
-    // A validated provider proposal is still tentative: a stale basis
-    // discards it and commits nothing.
     ok(registry.step_all_anchored(timeline, &root_ancestry(timeline), Seq::ZERO));
     publish(
         &mut store,
@@ -360,7 +350,6 @@ where
         "a committed batch",
     );
 
-    // Event identity and Timeline Order come only from the store transaction.
     let events = ok(store.read(timeline, SeqRange::all()));
     let kinds: Vec<&str> = events
         .iter()
@@ -376,11 +365,9 @@ where
     let stored: Vec<_> = events.iter().map(|event| (event.id, event.seq)).collect();
     assert_eq!(identities, stored);
 
-    // The PDR1 record and the action are output nodes of the provider-backed step.
     let seqs: Vec<Seq> = events.iter().map(|event| event.seq).collect();
     assert_step_outputs(&store, &registry, plugin.id, timeline, &seqs);
 
-    // Replay reads committed evidence and never calls the provider again.
     let verifier = ok(AgentDecisionReplayVerifier::try_new_with_timeline_ancestry(
         vec![TimelineHistorySegment::new(timeline, Seq::from_u64(32))],
         agent,
