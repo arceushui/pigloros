@@ -2642,7 +2642,10 @@ mod cases {
                 let mut reader = reader;
                 let mut byte = [0; 1];
                 // Held open until `conclude`.
-                assert!(reader.read(&mut byte).is_err());
+                assert!(matches!(
+                    reader.read(&mut byte),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
                 let mut progress = AttemptProgress::Executed {
                     started: SystemdVerifiedStart::for_test(
                         TransientServiceUnitName::from_attempt_id([1; 16])?,
@@ -2662,12 +2665,25 @@ mod cases {
                     Instant::now() + Duration::from_millis(100),
                 )
                 .await;
-                assert_eq!(reader.read(&mut byte)?, 0, "bound: {bound}");
                 let AttemptProgress::Executed { evidence, .. } = progress else {
                     return Err("the progress changed".into());
                 };
                 assert!(evidence.release().work().is_none());
                 assert_eq!(evidence.terminal().is_some(), bound);
+                // A concurrent test can fork while the writer is open. Its
+                // close-on-exec copy may keep EOF pending briefly.
+                let bytes_read = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match reader.read(&mut byte) {
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            result => return result,
+                        }
+                    }
+                })
+                .await??;
+                assert_eq!(bytes_read, 0, "bound: {bound}");
             }
             Ok(())
         }
