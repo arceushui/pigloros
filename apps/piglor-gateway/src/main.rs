@@ -750,7 +750,7 @@ async fn serve_gateway(
     let addr = mode.tcp_addr();
     // Action admission is held before any route exists and released by the
     // first completed receipt purge.
-    let held = hold_action_admission(&gateway)?;
+    let held = hold_action_admission(&gateway);
     let app = bound_router(
         router_for_addr(
             addr,

@@ -120,6 +120,11 @@ impl ActionAdmissionReadinessV1 {
         !self.latched.load(Ordering::Acquire)
     }
 
+    /// The identity of this Gateway and its clones.
+    pub(crate) fn family(&self) -> usize {
+        Arc::as_ptr(&self.claimed).addr()
+    }
+
     /// Whether this call is the first claim of the receipt maintenance of
     /// this Gateway and its clones.
     pub(crate) fn claim(&self) -> bool {

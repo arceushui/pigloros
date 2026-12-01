@@ -359,62 +359,63 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
     }
 }
 
-/// The receipt maintenance of this Gateway was already claimed.
-#[derive(Debug, thiserror::Error)]
-#[error("receipt maintenance already runs for this Gateway")]
-pub struct ReceiptMaintenanceClaimedV1;
-
-/// The proof that a Gateway's action admission is held unready: the one way
-/// to spawn its receipt maintenance. It is issued once per Gateway and its
-/// clones.
+/// The proof that a Gateway's action admission is held unready.
+///
+/// It is the one way to spawn that Gateway's receipt maintenance, and it names
+/// the Gateway and its clones. Dropping it unspawned leaves admission held
+/// and the Gateway unclaimed, so a later hold can still spawn.
 #[must_use]
-pub struct ReceiptMaintenanceHeldV1(());
+pub struct ReceiptMaintenanceHeldV1 {
+    family: usize,
+}
 
 /// Hold `gateway`'s action admission unready until the supervisor's first
 /// pass succeeds. The supervisor does not run yet.
-///
-/// # Errors
-/// [`ReceiptMaintenanceClaimedV1`] when this Gateway or one of its clones
-/// already holds its receipt maintenance.
-pub fn hold_action_admission(
-    gateway: &Gateway,
-) -> Result<ReceiptMaintenanceHeldV1, ReceiptMaintenanceClaimedV1> {
-    if !gateway.action_readiness.claim() {
-        return Err(ReceiptMaintenanceClaimedV1);
-    }
+pub fn hold_action_admission(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
     gateway.action_readiness.set_ready(false);
-    Ok(ReceiptMaintenanceHeldV1(()))
+    ReceiptMaintenanceHeldV1 {
+        family: gateway.action_readiness.family(),
+    }
 }
 
 /// Spawn the one worker of `gateway` once its admission is held; it ends with
 /// the Gateway's executor or when [`ReceiptMaintenanceTaskV1::stop`] aborts it.
+///
+/// A token of another Gateway, or a second spawn for a Gateway that already
+/// has its worker, runs no worker: admission stays held.
 #[must_use]
 pub fn spawn_receipt_maintenance(
     gateway: &Gateway,
-    ReceiptMaintenanceHeldV1(()): ReceiptMaintenanceHeldV1,
+    ReceiptMaintenanceHeldV1 { family }: ReceiptMaintenanceHeldV1,
 ) -> ReceiptMaintenanceTaskV1 {
+    let readiness = &gateway.action_readiness;
+    let admitted = family == readiness.family() && readiness.claim();
     let executor = gateway.store.downgrade();
     let source = move || executor.upgrade().filter(StoreExecutor::is_ready);
+    let supervisor = supervise(
+        source,
+        readiness.clone(),
+        (RECEIPT_PURGE_INTERVAL, PassBudgetsV1::RELEASE),
+    );
     ReceiptMaintenanceTaskV1 {
-        task: tokio::spawn(supervise(
-            source,
-            gateway.action_readiness.clone(),
-            (RECEIPT_PURGE_INTERVAL, PassBudgetsV1::RELEASE),
-        )),
+        task: admitted.then(|| tokio::spawn(supervisor)),
     }
 }
 
-/// The running worker of the receipt maintenance.
+/// The running worker of the receipt maintenance, if one was admitted.
 pub struct ReceiptMaintenanceTaskV1 {
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl ReceiptMaintenanceTaskV1 {
     /// Stop the worker before the executor drains, and report on standard
     /// error whether it had panicked.
     pub async fn stop(self) {
-        self.task.abort();
-        let panicked = self.task.await.is_err_and(|error| error.is_panic());
+        let Some(task) = self.task else {
+            return;
+        };
+        task.abort();
+        let panicked = task.await.is_err_and(|error| error.is_panic());
         announce(&format!(
             "piglor-gateway receipt maintenance: state=stopped panicked={panicked}"
         ));

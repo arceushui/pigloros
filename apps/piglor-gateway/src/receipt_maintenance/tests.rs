@@ -105,10 +105,10 @@ async fn a_pass_deletes_batches_until_none_remain() {
 #[tokio::test(start_paused = true)]
 async fn a_pass_starts_inside_its_jitter_budget_or_fails() {
     let port = ScriptedPort::of([]);
-    let inside = Instant::now() - BUDGETS.jitter;
+    let inside = scheduled_late(BUDGETS.jitter).await;
     let report = run_pass(&port, inside, BUDGETS).await;
     assert_eq!(report.failure, None);
-    let past = Instant::now() - BUDGETS.jitter - MS;
+    let past = scheduled_late(BUDGETS.jitter + MS).await;
     let report = run_pass(&port, past, BUDGETS).await;
     assert_eq!(report.failure, Some(PassFailureV1::Jitter));
     assert_eq!(report.batches, 1);
@@ -313,7 +313,7 @@ async fn wait_ready(gateway: &Gateway) -> bool {
 #[tokio::test]
 async fn the_installed_worker_releases_a_gateway_after_its_first_pass() -> Result<(), String> {
     let gateway = memory_gateway()?;
-    let held = ok_held(&gateway);
+    let held = hold_action_admission(&gateway);
     assert!(!gateway.action_readiness.admission_ready());
     let running = spawn_receipt_maintenance(&gateway, held);
     assert!(wait_ready(&gateway).await);
@@ -330,35 +330,70 @@ async fn the_worker_ends_with_its_executor() -> Result<(), String> {
         .shutdown()
         .await
         .map_err(|error| error.to_string())?;
-    let held = ok_held(&gateway);
+    let held = hold_action_admission(&gateway);
     let running = spawn_receipt_maintenance(&gateway, held);
     sleep(Duration::from_millis(50)).await;
-    assert!(running.task.is_finished());
+    assert!(running.task.as_ref().is_some_and(JoinHandle::is_finished));
     assert!(!gateway.action_readiness.admission_ready());
     running.stop().await;
     drop(gateway);
     Ok(())
 }
 
-/// The held token of `gateway`, which must not be claimed yet.
-fn ok_held(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
-    hold_action_admission(gateway)
-        .unwrap_or_else(|_| std::panic::resume_unwind(Box::new("claimed")))
+/// Give the token up without spawning.
+fn discard(ReceiptMaintenanceHeldV1 { .. }: ReceiptMaintenanceHeldV1) {}
+
+/// Shut `gateway` down and drop it.
+async fn finish(gateway: Gateway) -> Result<(), String> {
+    let shut = gateway.shutdown().await;
+    drop(gateway);
+    shut.map_err(|error| error.to_string())
 }
 
 #[tokio::test]
-async fn the_receipt_maintenance_of_a_gateway_is_claimed_once() -> Result<(), String> {
+async fn a_token_of_another_gateway_runs_no_worker() -> Result<(), String> {
+    let (first, second) = (memory_gateway()?, memory_gateway()?);
+    let refused = spawn_receipt_maintenance(&second, hold_action_admission(&first));
+    assert!(refused.task.is_none());
+    assert!(!first.action_readiness.admission_ready());
+    assert!(second.action_readiness.admission_ready());
+    refused.stop().await;
+    let running = spawn_receipt_maintenance(&second, hold_action_admission(&second));
+    assert!(running.task.is_some());
+    running.stop().await;
+    finish(first).await?;
+    finish(second).await
+}
+
+#[tokio::test]
+async fn a_gateway_and_its_clones_run_one_worker() -> Result<(), String> {
     let gateway = memory_gateway()?;
-    let held = ok_held(&gateway);
-    assert!(hold_action_admission(&gateway).is_err());
-    assert!(hold_action_admission(&gateway.clone()).is_err());
-    drop(held);
-    gateway
-        .shutdown()
-        .await
-        .map_err(|error| error.to_string())?;
-    drop(gateway);
-    Ok(())
+    let first = spawn_receipt_maintenance(&gateway, hold_action_admission(&gateway));
+    let clone = gateway.clone();
+    let second = spawn_receipt_maintenance(&clone, hold_action_admission(&clone));
+    assert!(first.task.is_some() && second.task.is_none());
+    second.stop().await;
+    first.stop().await;
+    drop(clone);
+    finish(gateway).await
+}
+
+#[tokio::test]
+async fn a_discarded_token_leaves_admission_held_and_the_gateway_unclaimed() -> Result<(), String> {
+    let gateway = memory_gateway()?;
+    discard(hold_action_admission(&gateway));
+    assert!(!gateway.action_readiness.admission_ready());
+    let running = spawn_receipt_maintenance(&gateway, hold_action_admission(&gateway));
+    assert!(wait_ready(&gateway).await);
+    running.stop().await;
+    finish(gateway).await
+}
+
+/// The instant a pass was scheduled `by` ago, on the paused clock.
+async fn scheduled_late(by: Duration) -> Instant {
+    let scheduled = Instant::now();
+    sleep(by).await;
+    scheduled
 }
 
 #[tokio::test(start_paused = true)]
@@ -370,14 +405,15 @@ async fn a_pass_using_every_budget_still_finishes_and_one_more_tick_does_not() {
         steps.extend([more(minute * 4), done(last)]);
         steps
     };
-    let late = Instant::now() - BUDGETS.jitter;
     let inside = ScriptedPort::of(steps(minute * 2));
+    let late = scheduled_late(BUDGETS.jitter).await;
     let report = run_pass(&inside, late, BUDGETS).await;
     assert_eq!(
         (report.failure, report.batches, report.attempts),
         (None, 3, 12)
     );
     let past = ScriptedPort::of(steps(minute * 2 + MS));
+    let late = scheduled_late(BUDGETS.jitter).await;
     let report = run_pass(&past, late, BUDGETS).await;
     assert_eq!(report.failure, Some(PassFailureV1::Drain));
 }
