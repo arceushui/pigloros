@@ -285,6 +285,36 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
     Ok(())
 }
 
+#[test]
+fn tme2_rejects_malformed_shared_fields_and_timeout_observations() -> TestResult {
+    use ProtocolError::{FieldOutOfBounds, InvalidEncoding};
+
+    let (fields, proof) = timed_out_fields()?;
+    let record = TerminationEvidence::new_systemd(&fields, Some(proof))?;
+    for (path, value, error) in [
+        (&[6][..], Value::Null, InvalidEncoding),
+        (&[28, 0][..], filled(0, 16), FieldOutOfBounds),
+        (&[28, 1, 0][..], Value::Null, InvalidEncoding),
+        (&[28, 1, 1][..], integer(0), FieldOutOfBounds),
+        (&[28, 2, 0][..], integer(0), FieldOutOfBounds),
+        (
+            &[28, 2, 2][..],
+            integer(u64::from(u32::MAX) + 1),
+            FieldOutOfBounds,
+        ),
+        (&[28, 2, 3][..], Value::Array(Vec::new()), InvalidEncoding),
+        (&[28, 3][..], integer(0), FieldOutOfBounds),
+    ] {
+        let malformed = with(record.canonical_bytes(), path, value)?;
+        assert_eq!(
+            TerminationEvidence::from_systemd_canonical_cbor(&malformed),
+            Err(error),
+            "malformed evidence field {path:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The R9 §7.6 and §7.6a fields: TME1-A, cancelled.
 fn cancelled_fields(status: u8) -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {

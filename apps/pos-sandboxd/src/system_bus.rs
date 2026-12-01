@@ -2,6 +2,8 @@
 
 use std::future::Future;
 
+#[cfg(target_os = "linux")]
+use futures_util::TryFutureExt as _;
 use futures_util::{Stream, StreamExt};
 use zbus::{
     address::{transport::Transport, Address},
@@ -862,11 +864,11 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> Result<(), SystemdTransientUnitTransportError> {
-        let proxy = ManagerProxy::new(&self.connection)
+        ManagerProxy::new(&self.connection)
+            .map_err(SystemdTransientUnitTransportError::Proxy)
+            .and_then(|proxy| async move { submit_stop_job(&proxy, unit_name.as_str()).await })
             .await
-            .map_err(SystemdTransientUnitTransportError::Proxy)?;
-        let submitted = submit_stop_job(&proxy, unit_name.as_str()).await;
-        submitted.map(drop)
+            .map(drop)
     }
 
     fn kill(

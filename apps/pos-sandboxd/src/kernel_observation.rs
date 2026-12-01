@@ -548,12 +548,11 @@ impl KernelObservation {
     }
 }
 
-/// One observation with the original main process's pidfd and the retained
-/// `/work` handle.
+/// One observation and the `/work` handle it opened, retained for the
+/// terminal `work-after` reading.
 #[derive(Debug)]
 pub struct ObservedUnit {
     observation: KernelObservation,
-    main_pidfd: Option<OwnedFd>,
     work: Option<File>,
 }
 
@@ -563,7 +562,6 @@ impl ObservedUnit {
     pub(crate) fn new(observation: &KernelObservation) -> Self {
         Self {
             observation: observation.clone(),
-            main_pidfd: None,
             work: None,
         }
     }
@@ -574,7 +572,6 @@ impl ObservedUnit {
     pub(crate) fn with_work_for_test(observation: &KernelObservation, work: File) -> Self {
         Self {
             observation: observation.clone(),
-            main_pidfd: None,
             work: Some(work),
         }
     }
@@ -583,22 +580,6 @@ impl ObservedUnit {
     #[must_use]
     pub const fn observation(&self) -> &KernelObservation {
         &self.observation
-    }
-
-    /// Check exit of the original process through the pidfd opened during observation.
-    ///
-    /// # Errors
-    /// Fails if the pidfd is unavailable or the kernel cannot report its exit state.
-    pub fn main_has_exited(&self) -> Result<bool, KernelObservationError> {
-        let pidfd = self
-            .main_pidfd
-            .as_ref()
-            .ok_or(KernelObservationError::NoMainProcess)?;
-        match alive(pidfd.as_fd()) {
-            Ok(()) => Ok(false),
-            Err(KernelObservationError::Exited) => Ok(true),
-            Err(error) => Err(error),
-        }
     }
 
     /// The `/work` handle the observation opened, if a `/work` was requested.
@@ -1127,7 +1108,6 @@ fn observe_unit_in(
             work,
             network: readback,
         },
-        main_pidfd: Some(anchor.pidfd),
         work: handle,
     })
 }

@@ -315,7 +315,8 @@ impl RequestedConfigurationEvidence {
     /// # Errors
     /// Rejects invalid fields or a property outside the submission table.
     pub fn new(fields: &RequestedConfigurationEvidenceFields) -> Result<Self> {
-        let record = Self::from_canonical_cbor(&seal(MAGIC, fields.unsigned())?)?;
+        let record =
+            seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_canonical_cbor(&bytes))?;
         consistent(
             record
                 .fields

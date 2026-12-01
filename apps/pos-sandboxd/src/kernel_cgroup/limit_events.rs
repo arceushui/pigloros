@@ -608,6 +608,40 @@ mod tests {
     }
 
     #[test]
+    fn terminal_capture_rejects_missing_sources_or_cgroup_before_reading_work(
+    ) -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let (bound, directory) = fixture(temporary.path())?;
+        let pid = NonZeroU32::new(42).ok_or("control PID")?;
+        fs::write(directory.join("cgroup.stat"), b"nr_descendants 0\n")?;
+        fs::write(directory.join("cgroup.procs"), b"42\n")?;
+        let work_reads = std::cell::Cell::new(0);
+        let read_work = || work_reads.set(work_reads.get() + 1);
+
+        for property in ["cgroup.stat", "cgroup.procs", "pids.events.local"] {
+            let path = directory.join(property);
+            let bytes = fs::read(&path)?;
+            fs::remove_file(&path)?;
+            assert!(matches!(
+                bound.capture_terminal_events(pid, read_work),
+                Err(AttemptCgroupError::CgroupSourceOpen {
+                    property: missing,
+                    error: Errno::NOENT
+                }) if missing == property
+            ));
+            fs::write(path, bytes)?;
+        }
+
+        fs::rename(&directory, directory.with_extension("retired"))?;
+        assert!(matches!(
+            bound.capture_terminal_events(pid, read_work),
+            Err(AttemptCgroupError::PathOpen(Errno::NOENT))
+        ));
+        assert_eq!(work_reads.get(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn unchanged_and_cpu_throttling_only_snapshots_do_not_claim_exhaustion(
     ) -> Result<(), Box<dyn Error>> {
         let temporary = tempfile::tempdir()?;
