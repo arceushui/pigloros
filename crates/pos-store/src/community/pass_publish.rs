@@ -207,10 +207,20 @@ impl MemoryCommunityDomainV1 {
         observation: Option<CommunityObservationPublicationV1>,
     ) -> Result<(), Error> {
         let prepared = self.prepare_reserve_records(seal, &staged, publication, observation)?;
-        self.check_reserve_publication(&staged, &prepared)?;
-        self.commit_observation_batch(&prepared)?;
+        self.admit_reserve_publication(&staged, &prepared)?;
         self.commit_reserve_publication(staged, prepared);
         Ok(())
+    }
+
+    /// The apply's checks, then the materialization's batch commit, the one
+    /// fallible mutating step.
+    fn admit_reserve_publication(
+        &mut self,
+        staged: &CommunityStagedReserveV1,
+        prepared: &PreparedReserveV1,
+    ) -> Result<(), Error> {
+        self.check_reserve_publication(staged, prepared)?;
+        self.commit_observation_batch(prepared)
     }
 
     /// The original CRI1 and CPR1 of the Reserve of `(timeline,

@@ -231,8 +231,8 @@ impl MemoryCommunityDomainV1 {
         .ok()
         .flatten()
         .ok_or(Error::EvidenceUnavailable)?;
-        if row.artifact_class() == edge.artifact_class
-            && row.artifact_digest() == edge.artifact_digest
+        if (row.artifact_class(), row.artifact_digest())
+            == (edge.artifact_class, edge.artifact_digest)
         {
             Ok(())
         } else {
