@@ -862,7 +862,11 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> Result<(), SystemdTransientUnitTransportError> {
-        Self::stop_job(self, unit_name).await.map(|_completed| ())
+        let proxy = ManagerProxy::new(&self.connection)
+            .await
+            .map_err(SystemdTransientUnitTransportError::Proxy)?;
+        let submitted = submit_stop_job(&proxy, unit_name.as_str()).await;
+        submitted.map(drop)
     }
 
     fn kill(
@@ -904,12 +908,19 @@ where
     S: Stream<Item = Result<SystemdJobCompletion, SystemdTransientUnitTransportError>> + Unpin,
 {
     let name = unit_name.as_str().to_owned();
-    let job = proxy
-        .stop_unit(name.clone(), STOP_JOB_MODE.to_owned())
-        .await
-        .map_err(SystemdTransientUnitTransportError::StopCall)?;
+    let job = submit_stop_job(proxy, &name).await?;
     await_job_completion(completions, job.as_str(), name).await?;
     Ok(SystemdStopJobCompleted { unit_name, job })
+}
+
+async fn submit_stop_job(
+    proxy: &ManagerProxy<'_>,
+    name: &str,
+) -> Result<OwnedObjectPath, SystemdTransientUnitTransportError> {
+    proxy
+        .stop_unit(name.to_owned(), STOP_JOB_MODE.to_owned())
+        .await
+        .map_err(SystemdTransientUnitTransportError::StopCall)
 }
 
 async fn force_kill_with_proxy(

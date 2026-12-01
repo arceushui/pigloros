@@ -146,7 +146,7 @@ pub trait UnitHost {
     /// so `ReleaseV1` is not sent (ADR-069 R9 Amendment 1 change F).
     fn evidence_timed(evidence: &Self::Evidence) -> bool;
 
-    /// Stop the unit, replacing a queued start job.
+    /// Request a stop, replacing a queued start job. The caller observes termination.
     fn stop(
         &self,
         unit_name: TransientServiceUnitName,

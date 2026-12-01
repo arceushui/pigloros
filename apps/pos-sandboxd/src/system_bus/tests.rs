@@ -1542,6 +1542,31 @@ async fn the_execute_path_port_delegates_to_the_typed_transport() -> Result<(), 
     Ok(())
 }
 
+#[tokio::test]
+async fn execution_stop_returns_before_the_stop_job_completes() -> Result<(), Box<dyn Error>> {
+    let behavior = ManagerBehavior {
+        emit_completion: false,
+        ..ManagerBehavior::default()
+    };
+    let calls = Arc::clone(&behavior.control_calls);
+    let service = RecordingService::exact(expected_system_call_filter()?);
+    let (transport, _server) = transport(Arc::new(Mutex::new(None)), behavior, service).await?;
+    let name = TransientServiceUnitName::from_attempt_id([0x20; 16])?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::UnitHost::stop(&transport, name.clone()),
+    )
+    .await??;
+    assert_eq!(
+        calls.lock().map_err(|error| error.to_string())?.as_slice(),
+        &[ObservedControl::Stop {
+            name: name.as_str().to_owned(),
+            mode: "replace".to_owned(),
+        }],
+    );
+    Ok(())
+}
+
 async fn identity_transport(
     mutate: impl FnOnce(&mut RecordingService),
     behavior: ManagerBehavior,

@@ -56,6 +56,21 @@ use self::{environment::LaunchEnvironment, host::ProcessHost};
 /// The one launcher-mode argument.
 pub const LAUNCH_BARRIER_MODE: &str = "launch-barrier";
 
+/// The launcher argument that keeps the terminal cgroup available for capture.
+pub const TERMINAL_HOLD_MODE: &str = "terminal-hold";
+
+/// The hold duration on the monotonic clock.
+const TERMINAL_HOLD_SECONDS: i64 = 30;
+
+pub(crate) fn hold_terminal_cgroup() {
+    use rustix::thread::clock_nanosleep_absolute;
+    use rustix::time::{clock_gettime, ClockId};
+
+    let mut deadline = clock_gettime(ClockId::Monotonic);
+    deadline.tv_sec = deadline.tv_sec.saturating_add(TERMINAL_HOLD_SECONDS);
+    clock_nanosleep_absolute(ClockId::Monotonic, &deadline).unwrap_or_default();
+}
+
 /// The exit status of a launcher that did not run the adapter: one status from 64 per closed
 /// failure.
 ///

@@ -664,8 +664,8 @@ impl SystemCallFilter {
 
 /// Run the binary for `arguments` (without the program name).
 ///
-/// The modes are `launch-barrier <lpv1-hex>`, `provider-runtime` and
-/// `recovery-peer <endpoint-id-hex>`. A released adapter replaces the
+/// The modes are `launch-barrier <lpv1-hex>`, `terminal-hold`,
+/// `provider-runtime` and `recovery-peer <endpoint-id-hex>`. A released adapter replaces the
 /// launcher's process image, and the provider runtime serves until a
 /// listener invariant fails, so neither returns success. The recovery peer
 /// exits with status 0 after it acknowledged its one exchange (ADR-069 R12
@@ -688,7 +688,7 @@ pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::proc
 enum ModeOutcome {
     /// The arguments name no mode: exit status 2.
     Usage,
-    /// The recovery peer acknowledged its one exchange: exit status 0.
+    /// The mode completed with exit status 0.
     Succeeded,
     /// A mode failed with this diagnostic and exit status (1, except for the launcher, see
     /// `launcher::failure_status`).
@@ -712,7 +712,7 @@ impl ModeOutcome {
         match self {
             Self::Usage => {
                 report(
-                    "usage: pos-sandboxd launch-barrier <lpv1-hex> | provider-runtime \
+                    "usage: pos-sandboxd launch-barrier <lpv1-hex> | terminal-hold | provider-runtime \
                      | recovery-peer <endpoint-id-hex>",
                 );
                 std::process::ExitCode::from(2)
@@ -732,10 +732,11 @@ type Mode = fn(&[std::ffi::OsString]) -> Option<ModeOutcome>;
 
 /// Every mode the binary has, tried in order.
 #[cfg(target_os = "linux")]
-const MODES: [Mode; 3] = [
+const MODES: [Mode; 4] = [
     provider_runtime_mode,
     recovery_peer_mode,
     launch_barrier_mode,
+    terminal_hold_mode,
 ];
 
 /// `provider-runtime`: serve until a listener invariant fails.
@@ -775,6 +776,18 @@ fn launch_barrier_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> 
             );
             let status = launcher::failure_status(&error);
             Some(ModeOutcome::failed_with(error, status))
+        }
+        _ => None,
+    }
+}
+
+/// Wait until the hold deadline while systemd keeps the cgroup readable.
+#[cfg(target_os = "linux")]
+fn terminal_hold_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
+    match arguments {
+        [mode] if mode == launcher::TERMINAL_HOLD_MODE => {
+            launcher::hold_terminal_cgroup();
+            Some(ModeOutcome::Succeeded)
         }
         _ => None,
     }
