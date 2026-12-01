@@ -1151,6 +1151,32 @@ fn append_sealed(
 }
 
 #[test]
+fn another_subjects_value_of_the_same_field_is_never_the_predecessor() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    let first = seed.append(timeline, "first")?;
+    let input = other_field_input(timeline, seed.owner.1);
+    let payload = sealed_payload(&input, (OTHER_SUBJECT, TAG)).ok_or("payload")?;
+    seed.store.append(
+        timeline,
+        &[EventDraft::new(
+            OTHER_SUBJECT,
+            Kind::new(SUBJECT_DATA_EVENT_TYPE),
+            payload,
+        )],
+    )?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let second = weight_set("second");
+    assert_eq!(
+        world.append(&mut store, &write(timeline, &second, 1, None)),
+        Err(Refusal::PredecessorChanged)
+    );
+    committed(world.append(&mut store, &write(timeline, &second, 1, Some(first.id))))?;
+    closed(store)
+}
+
+#[test]
 fn a_payload_sealing_the_requested_subject_and_tag_commits() -> TestResult {
     let world = seed()?.install()?;
     let mut store = world.open()?;
