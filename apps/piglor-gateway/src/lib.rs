@@ -1920,7 +1920,6 @@ fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> Ga
         executor::ActionCommandError::Executor(error) => error.into(),
         executor::ActionCommandError::Authorization(error) => map_authorization_error(&error),
         executor::ActionCommandError::Admission(error) => human_admission_failure(error, maximum),
-        executor::ActionCommandError::Unavailable => GatewayError::ActionAdmissionUnavailable,
         #[cfg(test)]
         executor::ActionCommandError::AdmissionUnavailable => {
             GatewayError::ActionAuthorizationUnavailable
@@ -3378,32 +3377,43 @@ impl Gateway {
                 WallTime::now(),
             ),
         ) {
-            Ok(_) if !self.action_readiness.admission_ready() => {
-                Err(executor::ActionCommandError::Unavailable)
-            }
             Ok(decision) => {
-                self.store
-                    .admit_action(
-                        timeline,
-                        Arc::clone(&self.action_registry),
-                        request.proposal,
-                        executor::AuthorizedActionContext::new(
-                            Arc::clone(&authorization),
-                            decision,
-                            self.bus.clone(),
-                        ),
-                        executor::ActionAttemptRequest::new(
-                            request.idempotency_key,
-                            request.observed_through,
-                        ),
-                        maximum,
-                    )
+                self.admit_when_ready((timeline, maximum), request, (&authorization, decision))
                     .await
             }
             Err(error) => Err(executor::ActionCommandError::Authorization(error)),
         };
         drop(fence);
         self.admission_outcome(&authorization, admitted, maximum)
+            .await
+    }
+
+    /// Admit the decided action unless receipt maintenance holds admission.
+    async fn admit_when_ready(
+        &self,
+        (timeline, maximum): (TimelineId, u64),
+        request: HumanActionRequest<'_>,
+        (authorization, decision): (&Arc<GatewayAuthorization>, GatewayAuthorizationDecision),
+    ) -> Result<(AdmittedAction, GatewayAuthorizationDecision), executor::ActionCommandError> {
+        if !self.action_readiness.admission_ready() {
+            return Err(executor::ActionCommandError::unavailable());
+        }
+        self.store
+            .admit_action(
+                timeline,
+                Arc::clone(&self.action_registry),
+                request.proposal,
+                executor::AuthorizedActionContext::new(
+                    Arc::clone(authorization),
+                    decision,
+                    self.bus.clone(),
+                ),
+                executor::ActionAttemptRequest::new(
+                    request.idempotency_key,
+                    request.observed_through,
+                ),
+                maximum,
+            )
             .await
     }
 

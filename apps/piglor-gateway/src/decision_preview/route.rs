@@ -43,7 +43,9 @@ use crate::{
     problem::{ProblemCodeV1, ProblemV1},
     revision::{canonical_ulid, revision_number},
     scenario_room::digest_bytes,
-    simulated_action::{route::committed_receipt_json, LastSimulatedActionV1},
+    simulated_action::{
+        route::committed_receipt_json, DecisionPreviewActionsV1, LastSimulatedActionV1,
+    },
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
 
@@ -360,7 +362,7 @@ fn preview_json(preview: &DecisionPreviewV1) -> Value {
     members
         .withheld
         .extend(withheld_last_action(&actions.last_action));
-    let mut resource = json!({
+    let resource = json!({
         "schema_id": DECISION_PREVIEW_SCHEMA_ID,
         "id": preview.preview_id.to_string(),
         "generation": preview.state.generation(),
@@ -382,7 +384,7 @@ fn preview_json(preview: &DecisionPreviewV1) -> Value {
             "preference": revision_ref_json(&claim.request.preference),
             "option_spec": revision_ref_json(&claim.request.option_spec),
         },
-        "factual_timeline_id": actions.factual_timeline_id.map(|timeline| timeline.to_string()),
+        "factual_timeline_id": factual_timeline_json(actions),
         "recommendation": members.recommendation,
         "committed": members.committed,
         "failure": members.failure,
@@ -391,7 +393,19 @@ fn preview_json(preview: &DecisionPreviewV1) -> Value {
         "proposals": "inert",
         "actuation": "none",
     });
-    if let LastSimulatedActionV1::Receipt(receipt) = &actions.last_action {
+    with_last_action(resource, &actions.last_action)
+}
+
+/// The `factual_timeline_id` member: the Timeline's ID once opened, else null.
+fn factual_timeline_json(actions: &DecisionPreviewActionsV1) -> Value {
+    actions
+        .factual_timeline_id
+        .map_or(Value::Null, |timeline| json!(timeline.to_string()))
+}
+
+/// `resource` with the `last_action` receipt when the read shows one.
+fn with_last_action(mut resource: Value, last_action: &LastSimulatedActionV1) -> Value {
+    if let LastSimulatedActionV1::Receipt(receipt) = last_action {
         resource["last_action"] = committed_receipt_json(receipt);
     }
     resource

@@ -401,7 +401,10 @@ fn a_failed_committed_read_is_indeterminate_unless_the_binding_is_stale() {
     ] {
         let answer = committed_read_failure(failure);
         assert!(
-            matches!(answer, ActionCommandError::Unavailable),
+            matches!(
+                answer,
+                ActionCommandError::Admission(HumanActionAdmissionErrorV1::HostContract(_))
+            ),
             "{failure:?}"
         );
     }
@@ -423,7 +426,12 @@ fn an_unreadable_committed_event_is_unavailable() -> TestResult {
     let unknown = TimelineId::new();
     for timeline in [held, unknown] {
         let read = crate::executor::committed_event(&mut sender, timeline, EventId::new());
-        assert!(matches!(read, Err(ActionCommandError::Unavailable)));
+        assert!(matches!(
+            read,
+            Err(ActionCommandError::Admission(
+                HumanActionAdmissionErrorV1::HostContract(_)
+            ))
+        ));
     }
     Ok(())
 }

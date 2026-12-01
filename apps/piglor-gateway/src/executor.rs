@@ -927,14 +927,23 @@ pub(crate) enum ActionCommandError {
     Executor(StoreExecutorError),
     Authorization(GatewayAuthorizationError),
     Admission(HumanActionAdmissionErrorV1),
-    /// The action path cannot answer now: receipt maintenance holds admission,
-    /// or the committed Event its receipt names could not be read. The action
-    /// may still have committed, so an identical retry resolves it.
-    Unavailable,
     /// A test store has no host-owned admission port, so no human action can
     /// commit through it.
     #[cfg(test)]
     AdmissionUnavailable,
+}
+
+impl ActionCommandError {
+    /// The action path cannot answer now: receipt maintenance holds
+    /// admission, or the committed Event its receipt names could not be read.
+    /// The action may still have committed, so an identical retry resolves
+    /// it. It is answered as the admission's host-contract failure, a
+    /// retryable `503`.
+    pub(crate) const fn unavailable() -> Self {
+        Self::Admission(HumanActionAdmissionErrorV1::HostContract(
+            pos_core::PipelineContractErrorV1::Incomplete,
+        ))
+    }
 }
 
 struct ActionCommandContext<'a> {
@@ -3818,7 +3827,7 @@ fn committed_receipt_action(
     receipt
         .committed_events()
         .first()
-        .ok_or(ActionCommandError::Unavailable)
+        .ok_or(ActionCommandError::unavailable())
         .and_then(|committed| committed_event(sender, timeline, committed.event_id()))
         .map(|event| AdmittedAction::new(receipt.clone(), event, recovered))
 }
@@ -3832,7 +3841,7 @@ fn committed_event(
     sender
         .event_by_id(timeline, event)
         .map_err(committed_read_failure)
-        .and_then(|found| found.ok_or(ActionCommandError::Unavailable))
+        .and_then(|found| found.ok_or(ActionCommandError::unavailable()))
 }
 
 /// The answer to a failed read of a committed Event: a stale mode binding
@@ -3840,7 +3849,7 @@ fn committed_event(
 const fn committed_read_failure(error: ErasureHostErrorV1) -> ActionCommandError {
     match error {
         ErasureHostErrorV1::ModeBindingStale => stale_binding_error(),
-        _ => ActionCommandError::Unavailable,
+        _ => ActionCommandError::unavailable(),
     }
 }
 

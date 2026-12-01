@@ -565,7 +565,7 @@ async fn an_exceeded_command_deadline_is_a_retryable_503() {
 
 #[test]
 fn an_unreadable_committed_event_is_a_retryable_503() {
-    let error = crate::action_command_error(ActionCommandError::Unavailable, 1);
+    let error = crate::action_command_error(ActionCommandError::unavailable(), 1);
     let answer = simulated_action_problem(SimulatedActionErrorV1::Gateway(error));
     let problem = answer.extensions().get::<ProblemV1>().map(ProblemV1::code);
     let retryable = answer
