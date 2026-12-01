@@ -36,6 +36,7 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 type TestResult = Fallible<()>;
 
 mod limits;
+mod retry;
 
 /// The staged commit of a new `SetReason` for `claim` under the default
 /// profile.
