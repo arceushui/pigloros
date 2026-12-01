@@ -175,7 +175,7 @@ fn reset_evidence(
 /// The administrative and metadata `write` decisions' rows, sorted.
 fn decision_rows(authority: &ResetAuthorityV1) -> Vec<CommunityDecisionRowV1> {
     let metadata = &authority.metadata;
-    let mut rows = vec![
+    ordered_rows([
         decision_row(
             &authority.administrative_request,
             Hash::from_bytes(authority.authorization_ref.digest),
@@ -186,7 +186,11 @@ fn decision_rows(authority: &ResetAuthorityV1) -> Vec<CommunityDecisionRowV1> {
             metadata.decision_digest,
             metadata.leaf_grant_id,
         ),
-    ];
+    ])
+}
+
+/// `rows` in ascending order.
+pub(super) fn ordered_rows(mut rows: [CommunityDecisionRowV1; 2]) -> Vec<CommunityDecisionRowV1> {
     rows.sort_unstable();
-    rows
+    rows.to_vec()
 }

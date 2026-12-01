@@ -717,44 +717,46 @@ impl MemoryCommunityDomainV1 {
     /// successor ledger, the retry index entry, the re-armed `F_q` shares and
     /// the advanced inventory generation.
     fn retain_reset(&mut self, staged: StagedResetV1) -> CommunityQuarantineReceiptV1 {
-        let StagedResetV1 {
-            key,
-            control,
-            bound,
-            authority,
-            premises,
-            sealed,
-            ..
-        } = staged;
-        let ResetPremisesV1 { records, spent, .. } = premises;
-        let receipt = CommunityQuarantineReceiptV1 {
-            timeline: control.0,
-            control_operation_id: control.1,
-            request_digest: records.request_digest,
-            selected_ledger_digest: records.ledger.head,
-            already_quarantined: false,
-            outcome: records.outcome,
-        };
-        self.count_quarantine_pairs(control.0, spent, 0);
-        let metadata_key = sealed.key.intent().as_input().protection_operation_id;
-        self.keys.insert(metadata_key, sealed.key);
+        let receipt = reset_receipt(&staged);
+        self.count_quarantine_pairs(staged.control.0, staged.premises.spent, 0);
+        let metadata_key = staged
+            .sealed
+            .key
+            .intent()
+            .as_input()
+            .protection_operation_id;
+        self.keys.insert(metadata_key, staged.sealed.key);
         self.inventory_generation += 1;
-        self.quarantine_index.insert(key, records.ledger);
+        self.quarantine_index
+            .insert(staged.key, staged.premises.records.ledger);
         self.quarantine_controls.insert(
-            control,
+            staged.control,
             CommittedQuarantineControlV1 {
                 kind: RetainedControlV1::Reset(RetainedResetV1 {
-                    bound,
-                    leaf_grant_id: authority.leaf_grant_id,
+                    bound: staged.bound,
+                    leaf_grant_id: staged.authority.leaf_grant_id,
                     sealed: SealedControlV1 {
                         metadata_key,
-                        records: sealed.records,
+                        records: staged.sealed.records,
                     },
                 }),
                 receipt: receipt.clone(),
             },
         );
         receipt
+    }
+}
+
+/// The receipt of the staged reset.
+fn reset_receipt(staged: &StagedResetV1) -> CommunityQuarantineReceiptV1 {
+    let records = &staged.premises.records;
+    CommunityQuarantineReceiptV1 {
+        timeline: staged.control.0,
+        control_operation_id: staged.control.1,
+        request_digest: records.request_digest,
+        selected_ledger_digest: records.ledger.head,
+        already_quarantined: false,
+        outcome: records.outcome.clone(),
     }
 }
 

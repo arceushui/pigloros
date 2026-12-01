@@ -250,7 +250,7 @@ pub(super) struct ResetBoundV1 {
     pub(super) expected_head: Hash,
 }
 
-/// One committed reset, retained for its retry (A5.3(5)): its bound
+/// One committed reset, retained for its retry: its bound
 /// content, the administrative decision's leaf grant, whose grantee is the
 /// principal that may retry, and its sealed metadata records.
 pub(super) struct RetainedResetV1 {

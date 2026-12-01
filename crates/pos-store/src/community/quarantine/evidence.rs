@@ -416,7 +416,7 @@ impl MemoryCommunityDomainV1 {
         })
     }
 
-    /// The member's CAV1 trust row (R6.5), read now from this domain's own
+    /// The member's CAV1 trust row, read now from this domain's own
     /// registry. Its active release must be the member's.
     pub(super) fn trust_row(
         &self,
