@@ -664,14 +664,14 @@ impl SystemCallFilter {
 
 /// Run the binary for `arguments` (without the program name).
 ///
-/// The modes are `launch-barrier <lpv1-hex>`, `terminal-hold`,
-/// `provider-runtime` and `recovery-peer <endpoint-id-hex>`. A released adapter replaces the
-/// launcher's process image, and the provider runtime serves until a
-/// listener invariant fails, so neither returns success. The recovery peer
-/// exits with status 0 after it acknowledged its one exchange (ADR-069 R12
-/// §5). Any other argument vector exits with status 2; a failure of any mode
-/// ends with one fixed diagnostic on standard error and status 1, except for the launcher, whose
-/// status says which closed failure it was (`launcher::failure_status`).
+/// The launcher replaces its process image with the released adapter. The
+/// provider runtime serves until a listener invariant fails. The recovery peer
+/// exits with status 0 after acknowledging one exchange.
+///
+/// `terminal-hold` exits silently with status 0 after sleeping, or status 1
+/// if the sleep fails. Invalid arguments print usage and exit with status 2.
+/// Other mode failures print a fixed diagnostic. The launcher uses the closed
+/// statuses in `launcher::failure_status`, and the other modes use status 1.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
@@ -688,8 +688,8 @@ pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::proc
 enum ModeOutcome {
     /// The arguments name no mode: exit status 2.
     Usage,
-    /// The mode completed with exit status 0.
-    Succeeded,
+    /// The mode exits without a diagnostic.
+    Silent(u8),
     /// A mode failed with this diagnostic and exit status (1, except for the launcher, see
     /// `launcher::failure_status`).
     Failed(String, u8),
@@ -717,7 +717,7 @@ impl ModeOutcome {
                 );
                 std::process::ExitCode::from(2)
             }
-            Self::Succeeded => std::process::ExitCode::SUCCESS,
+            Self::Silent(status) => std::process::ExitCode::from(status),
             Self::Failed(diagnostic, status) => {
                 report(&diagnostic);
                 std::process::ExitCode::from(status)
@@ -757,7 +757,7 @@ fn recovery_peer_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
         [mode, endpoint_id] if mode == provider_runtime::recovery_peer::RECOVERY_PEER_ARGUMENT => {
             Some(
                 provider_runtime::recovery_peer::serve_recovery_peer(endpoint_id)
-                    .map_or_else(ModeOutcome::failed, |()| ModeOutcome::Succeeded),
+                    .map_or_else(ModeOutcome::failed, |()| ModeOutcome::Silent(0)),
             )
         }
         _ => None,
@@ -786,8 +786,8 @@ fn launch_barrier_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> 
 fn terminal_hold_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
     match arguments {
         [mode] if mode == launcher::TERMINAL_HOLD_MODE => {
-            launcher::hold_terminal_cgroup();
-            Some(ModeOutcome::Succeeded)
+            let status = u8::from(launcher::hold_terminal_cgroup().is_err());
+            Some(ModeOutcome::Silent(status))
         }
         _ => None,
     }

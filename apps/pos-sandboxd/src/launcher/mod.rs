@@ -62,13 +62,26 @@ pub const TERMINAL_HOLD_MODE: &str = "terminal-hold";
 /// The hold duration on the monotonic clock.
 const TERMINAL_HOLD_SECONDS: i64 = 30;
 
-pub(crate) fn hold_terminal_cgroup() {
+pub(crate) fn hold_terminal_cgroup() -> rustix::io::Result<()> {
     use rustix::thread::clock_nanosleep_absolute;
     use rustix::time::{clock_gettime, ClockId};
 
-    let mut deadline = clock_gettime(ClockId::Monotonic);
+    sleep_terminal_hold(clock_gettime(ClockId::Monotonic), |deadline| {
+        clock_nanosleep_absolute(ClockId::Monotonic, deadline)
+    })
+}
+
+fn sleep_terminal_hold(
+    mut deadline: rustix::time::Timespec,
+    mut sleep: impl FnMut(&rustix::time::Timespec) -> rustix::io::Result<()>,
+) -> rustix::io::Result<()> {
     deadline.tv_sec = deadline.tv_sec.saturating_add(TERMINAL_HOLD_SECONDS);
-    clock_nanosleep_absolute(ClockId::Monotonic, &deadline).unwrap_or_default();
+    loop {
+        let waited = sleep(&deadline);
+        if waited != Err(rustix::io::Errno::INTR) {
+            return waited;
+        }
+    }
 }
 
 /// The exit status of a launcher that did not run the adapter: one status from 64 per closed

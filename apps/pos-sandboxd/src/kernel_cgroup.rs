@@ -93,24 +93,24 @@ pub enum AttemptCgroupError {
     ControlProcessNotAlone,
     /// A source could not be opened beneath the retained cgroup.
     #[error("failed to open attempt cgroup source {property}")]
-    LimitEventOpen {
+    CgroupSourceOpen {
         property: &'static str,
         #[source]
         error: Errno,
     },
     /// A cgroup source could not be read completely.
     #[error("failed to read attempt cgroup source {property}")]
-    LimitEventRead {
+    CgroupSourceRead {
         property: &'static str,
         #[source]
         error: std::io::Error,
     },
     /// A cgroup source exceeded the closed read bound.
     #[error("attempt cgroup source {property} exceeded the read bound")]
-    LimitEventTooLong { property: &'static str },
+    CgroupSourceTooLong { property: &'static str },
     /// A source had malformed, duplicate, or missing required counters.
     #[error("attempt cgroup source {property} was malformed")]
-    MalformedLimitEvents { property: &'static str },
+    CgroupSourceMalformed { property: &'static str },
     /// Two snapshots did not refer to the exact same bound attempt cgroup.
     #[error("attempt cgroup limit-event snapshots have different identities")]
     LimitEventIdentityMismatch,

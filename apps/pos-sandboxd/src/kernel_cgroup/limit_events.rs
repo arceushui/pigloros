@@ -328,7 +328,7 @@ impl BoundAttemptCgroup {
         let counters = parse_flat_counters(&stat, STAT)?;
         let descendants = counters
             .get("nr_descendants")
-            .ok_or(AttemptCgroupError::MalformedLimitEvents { property: STAT })?;
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: STAT })?;
         let processes = self.read_cgroup_source("cgroup.procs")?;
         if *descendants != 0 || processes != format!("{control_pid}\n").into_bytes() {
             return Err(AttemptCgroupError::ControlProcessNotAlone);
@@ -349,7 +349,7 @@ impl BoundAttemptCgroup {
             let parsed = parse_flat_counters(&bytes, source.file_name())?;
             for &counter in spec.required_counters {
                 let Some(&value) = parsed.get(counter.key()) else {
-                    return Err(AttemptCgroupError::MalformedLimitEvents {
+                    return Err(AttemptCgroupError::CgroupSourceMalformed {
                         property: source.file_name(),
                     });
                 };
@@ -391,14 +391,14 @@ impl BoundAttemptCgroup {
             RESOLVE_CHILD,
         )
         .map(File::from)
-        .map_err(|error| AttemptCgroupError::LimitEventOpen { property, error })?;
+        .map_err(|error| AttemptCgroupError::CgroupSourceOpen { property, error })?;
         let mut raw = Vec::new();
         (&mut file)
             .take(MAX_SOURCE_BYTES + 1)
             .read_to_end(&mut raw)
-            .map_err(|error| AttemptCgroupError::LimitEventRead { property, error })?;
+            .map_err(|error| AttemptCgroupError::CgroupSourceRead { property, error })?;
         if raw.len() as u64 > MAX_SOURCE_BYTES {
-            return Err(AttemptCgroupError::LimitEventTooLong { property });
+            return Err(AttemptCgroupError::CgroupSourceTooLong { property });
         }
         Ok(raw)
     }
@@ -408,7 +408,7 @@ fn parse_flat_counters<'a>(
     raw: &'a [u8],
     property: &'static str,
 ) -> Result<BTreeMap<&'a str, u64>, AttemptCgroupError> {
-    let malformed = || AttemptCgroupError::MalformedLimitEvents { property };
+    let malformed = || AttemptCgroupError::CgroupSourceMalformed { property };
     let text = std::str::from_utf8(raw).map_err(|_| malformed())?;
     if !raw.ends_with(b"\n") {
         return Err(malformed());
@@ -598,7 +598,7 @@ mod tests {
             fs::write(&stat, row)?;
             assert!(matches!(
                 bound.capture_terminal_events(pid, read_work),
-                Err(AttemptCgroupError::MalformedLimitEvents {
+                Err(AttemptCgroupError::CgroupSourceMalformed {
                     property: "cgroup.stat"
                 })
             ));
@@ -660,7 +660,7 @@ mod tests {
                 fs::write(&path, bytes)?;
                 assert!(matches!(
                     bound.capture_limit_events(),
-                    Err(AttemptCgroupError::MalformedLimitEvents { property })
+                    Err(AttemptCgroupError::CgroupSourceMalformed { property })
                         if property == source.file_name()
                 ));
             }
@@ -680,13 +680,13 @@ mod tests {
             fs::remove_file(&path)?;
             assert!(matches!(
                 bound.capture_limit_events(),
-                Err(AttemptCgroupError::LimitEventOpen { property, .. })
+                Err(AttemptCgroupError::CgroupSourceOpen { property, .. })
                     if property == source.file_name()
             ));
             symlink(&outside, &path)?;
             assert!(matches!(
                 bound.capture_limit_events(),
-                Err(AttemptCgroupError::LimitEventOpen { property, .. })
+                Err(AttemptCgroupError::CgroupSourceOpen { property, .. })
                     if property == source.file_name()
             ));
             fs::remove_file(&path)?;
@@ -698,7 +698,7 @@ mod tests {
         fs::create_dir(&memory)?;
         assert!(matches!(
             bound.capture_limit_events(),
-            Err(AttemptCgroupError::LimitEventRead {
+            Err(AttemptCgroupError::CgroupSourceRead {
                 property: "memory.events.local",
                 ..
             })
@@ -707,7 +707,7 @@ mod tests {
         fs::write(&memory, vec![b'0'; usize::try_from(MAX_SOURCE_BYTES)? + 1])?;
         assert!(matches!(
             bound.capture_limit_events(),
-            Err(AttemptCgroupError::LimitEventTooLong {
+            Err(AttemptCgroupError::CgroupSourceTooLong {
                 property: "memory.events.local"
             })
         ));

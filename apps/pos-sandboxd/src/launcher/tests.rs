@@ -50,6 +50,35 @@ fn nonce() -> [u8; 32] {
 }
 const SIM1: [u8; 32] = [3; 32];
 
+#[test]
+fn terminal_hold_retries_interruptions_without_extending_the_deadline() {
+    use rustix::{io::Errno, time::Timespec};
+
+    let start = Timespec {
+        tv_sec: 17,
+        tv_nsec: 3,
+    };
+    let mut replies = [Err(Errno::INTR), Err(Errno::INTR), Ok(())].into_iter();
+    let mut calls = 0;
+    let result = super::sleep_terminal_hold(start, |deadline| {
+        calls += 1;
+        assert_eq!(deadline.tv_sec, 47);
+        assert_eq!(deadline.tv_nsec, 3);
+        replies.next().unwrap_or(Err(Errno::IO))
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, 3);
+
+    let mut calls = 0;
+    let failed = super::sleep_terminal_hold(start, |_| {
+        calls += 1;
+        assert_eq!(calls, 1, "a permanent sleep failure was retried");
+        Err(Errno::ACCESS)
+    });
+    assert_eq!(failed, Err(Errno::ACCESS));
+    assert_eq!(calls, 1);
+}
+
 fn pair(kind: SocketType) -> Result<(OwnedFd, OwnedFd), Box<dyn Error>> {
     Ok(socketpair(
         AddressFamily::UNIX,
