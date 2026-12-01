@@ -36,7 +36,6 @@ use common::{
     envelope_only, finding, naming_drafts, raw_source, unreadable, TestOptionExt, TestValueExt,
 };
 
-/// The one-member Fork ancestry of a fixture Timeline with no parent.
 fn root_ancestry(timeline: pos_core::TimelineId) -> Vec<pos_core::TimelineMeta> {
     vec![pos_core::TimelineMeta {
         id: timeline,
@@ -63,7 +62,6 @@ fn mapping(max_drafts: u32, versions: &[u32]) -> EvalDerivationConfigV1 {
         .with_source_versions(versions.iter().copied())
 }
 
-/// A second Driver whose output must still commit beside a quarantine.
 struct WitnessPlugin {
     id: PluginId,
 }
@@ -102,8 +100,6 @@ impl Driver for WitnessDriver {
     }
 }
 
-/// A consent-gated registry with Eval under `config` and the witness Driver,
-/// fenced by `gate`.
 fn registry(
     authority: &ConsentAuthority,
     gate: Arc<ErasureContainmentGateV1>,
@@ -179,7 +175,6 @@ fn persona_token(
     )
 }
 
-/// Stage one protected anchored pass over `prefix` at the Logical Head.
 fn stage_over(
     registry: &mut PluginRegistry,
     store: &dyn ScheduledAdmissionStoreV1,
@@ -199,8 +194,6 @@ fn stage_over(
     )
 }
 
-/// Stage and atomically admit one scheduled pass; returns the committed
-/// draft types in pass order.
 fn pass(
     registry: &mut PluginRegistry,
     store: &mut dyn ScheduledAdmissionStoreV1,
@@ -240,7 +233,6 @@ fn ids(
         .collect()
 }
 
-/// Committed `eval.*` Events caused by `source`, by type.
 fn derived_for(events: &[Event], source: EventId) -> Vec<&str> {
     events
         .iter()
@@ -276,8 +268,6 @@ fn each_bad_eligible_source_is_quarantined_while_the_pass_commits_and_recurs() {
         );
         let token = persona_token(&authority, timeline, entity);
         let diagnostics = EvalDiagnosticsV1::default();
-        // Three drafts admit exactly the two good units, so a quarantined
-        // source that consumed any budget would push the last one out.
         let mut registry = open_registry(&authority, mapping(3, &[1]), &diagnostics);
 
         let committed = pass(&mut registry, store.as_mut(), timeline, &token);
@@ -310,8 +300,6 @@ fn each_bad_eligible_source_is_quarantined_while_the_pass_commits_and_recurs() {
             assert!(derived_for(&history, *bad).is_empty(), "{name}");
         }
 
-        // The quarantine recurs: the bad sources stay eligible and are
-        // checked again; the complete pair is not decoded again.
         let again = pass(&mut registry, store.as_mut(), timeline, &token);
         assert_eq!(again, vec!["witness.tick".to_owned()], "{name}");
         assert_eq!(diagnostics.findings(), quarantined, "{name}");
@@ -405,7 +393,6 @@ fn a_later_mapping_derives_a_quarantined_source_exactly_once() {
             "{name}"
         );
 
-        // A later pinned configuration adds the mapping for version 2.
         let mut later = open_registry(&authority, mapping(64, &[1, 2]), &diagnostics);
         assert_eq!(
             eval_drafts(&pass(&mut later, store.as_mut(), timeline, &token)),
@@ -476,7 +463,6 @@ fn a_mapping_rollback_records_findings_only_and_never_rederives() {
             )],
         )[0];
 
-        // A later configuration drops the version 1 mapping.
         let mut rolled_back = open_registry(&authority, mapping(64, &[]), &diagnostics);
         assert_eq!(
             eval_drafts(&pass(&mut rolled_back, store.as_mut(), timeline, &token)),
@@ -486,13 +472,11 @@ fn a_mapping_rollback_records_findings_only_and_never_rederives() {
         assert_eq!(
             diagnostics.findings(),
             vec![
-                // Derived with a prediction and no outcome: decoded, unsupported.
                 finding(derived[1], UnsupportedSourceVersion),
                 finding(eligible, UnsupportedSourceVersion),
             ],
             "{name}"
         );
-        // The complete pair is never decoded and records nothing.
         assert_eq!(
             diagnostics.decoded_sources(),
             vec![derived[1], eligible],
@@ -505,9 +489,6 @@ fn a_mapping_rollback_records_findings_only_and_never_rederives() {
     }
 }
 
-/// The host commits a pass whose only Eval output is diagnostics, and
-/// publishes which sources it decoded. The full precedence scenario is a
-/// pure-function test in `derivation.rs`.
 #[test]
 fn the_host_publishes_partial_pair_findings_and_the_decoded_sources() {
     for (name, mut store) in stores() {
@@ -547,7 +528,6 @@ fn the_host_publishes_partial_pair_findings_and_the_decoded_sources() {
             ],
             "{name}"
         );
-        // Neither the orphan nor the complete pair is decoded.
         assert_eq!(diagnostics.decoded_sources(), vec![sources[2]], "{name}");
     }
 }
@@ -572,7 +552,6 @@ fn an_invalid_verified_prefix_still_discards_the_pass() {
         let mut registry = open_registry(&authority, mapping(64, &[1]), &diagnostics);
         let complete = events(store.as_ref(), timeline);
 
-        // The prefix handed to the host lacks its first Event.
         let error = stage_over(
             &mut registry,
             store.as_ref(),
@@ -615,8 +594,6 @@ fn a_timeline_inside_a_frozen_erasure_scope_never_reaches_eval() {
         );
         gate.freeze_timeline_for_test(frozen);
 
-        // The host's ADR-060 fence refuses the whole pass before any Driver
-        // observes the frozen Timeline: no drafts, no finding, nothing decoded.
         let frozen_token = persona_token(&authority, frozen, entity);
         let prefix = events(store.as_ref(), frozen);
         let error = stage_over(
@@ -634,7 +611,6 @@ fn a_timeline_inside_a_frozen_erasure_scope_never_reaches_eval() {
         assert!(diagnostics.findings().is_empty(), "{name}");
         assert!(diagnostics.decoded_sources().is_empty(), "{name}");
 
-        // The same sources on an authorized Timeline do reach Eval.
         let open_token = persona_token(&authority, open, entity);
         assert_eq!(
             eval_drafts(&pass(&mut registry, store.as_mut(), open, &open_token)),

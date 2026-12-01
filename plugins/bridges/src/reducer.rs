@@ -52,7 +52,6 @@ impl Reducer for BridgeReducer {
             serde_json::Value::Number((observations + 1).into()),
         );
 
-        // Decode the CBOR payload and update last_* fields.
         if let Ok(observation) =
             ciborium::from_reader::<BridgeObservation, _>(event.payload.as_slice())
         {
