@@ -150,6 +150,8 @@ mod composition_fallback_registry;
 mod composition_fallback_registry_rows;
 mod composition_fallback_registry_schema;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod consent_authority_fence;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_journal;
 mod counterfactual_store;
 mod erasure_admissions;
