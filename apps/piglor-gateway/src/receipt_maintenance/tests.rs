@@ -583,7 +583,9 @@ async fn a_panicked_worker_is_reported_as_panicked() {
     let task = tokio::spawn(async {
         std::panic::resume_unwind(Box::new("worker failed"));
     });
-    sleep(Duration::from_millis(20)).await;
+    while !task.is_finished() {
+        tokio::task::yield_now().await;
+    }
     let mut out = Vec::new();
     ReceiptMaintenanceTaskV1 { task: Some(task) }
         .stop_to(&mut out)
