@@ -50,7 +50,7 @@ use pos_store::community::{
     CommunityObservationSourceKeyV1, CommunityObservationSourcesV1,
     CommunityObservationStageInputV1, CommunityObservationUnionKeyV1, CommunityProtectedRecordV1,
     CommunityProtectionCohortV1, CommunityRecordEvidenceV1, CommunityRetainedSourceV1,
-    CommunityStagedRecordV1, MemoryCommunityDomainV1,
+    CommunityStagedObservationV1, CommunityStagedRecordV1, MemoryCommunityDomainV1,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::MemoryTrustedClockAuthorityV1;
@@ -3805,6 +3805,25 @@ fn check_coa1(cmi: &CommunityMaterializationV1, record: &CommunityStagedRecordV1
     );
 }
 
+/// The objects step 2 hands the CAU1 are the COW1 and ARD1 bindings of the
+/// staged records, in step 2's order.
+fn check_objects(objects: &[CommunityObjectBindingV1], staged: &CommunityStagedObservationV1) {
+    let expected: Vec<_> = staged
+        .records()
+        .iter()
+        .map(|record| {
+            let protected = record.protected();
+            CommunityObjectBindingV1 {
+                object_address: protected.object_address(),
+                artifact_digest: protected.registration().fields().artifact_digest,
+                registration_address: protected.registration().address(),
+            }
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    assert!(objects == expected);
+}
+
 /// Every staged record's CMI1 binds its own facts, the CAU1 and the COA1 it
 /// names, and the extractor admits the batch (so each CES1's provenance is
 /// its own digest, and every other record's the CPV1).
@@ -3815,10 +3834,12 @@ fn check_staged(
 ) -> TestResult {
     let empty = new_sources.is_empty();
     let facts = cmi1_facts(&case, new_sources);
+    let objects = case.protected.objects();
     let staged = case
         .sources
         .stage(&SEAL, case.protected, stage_input(case.cau))?;
     assert_eq!(staged.records().len(), facts.len());
+    check_objects(&objects, &staged);
     let batch = staged.batch_records();
     // An empty cut protects no CES1, so its CES1 key is not supplied.
     let keys: Vec<_> = if empty {
