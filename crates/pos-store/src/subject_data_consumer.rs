@@ -6,7 +6,8 @@
 //! combined two-identity prepared append, the owner field read with its five
 //! callback outcomes, and confirmed key destruction.
 //!
-//! It is deliberately not the protected owner adapter, and it claims none of:
+//! This module is deliberately not the protected owner adapter. Its own read
+//! path is a consumer over ordinary `EventStore` adapters and claims none of:
 //!
 //! - an implementation, constructor or bound context of
 //!   [`SubjectFieldOwnerReadPortV1`](pos_crypto::subject_field_read::SubjectFieldOwnerReadPortV1);
@@ -15,11 +16,20 @@
 //! - the ADR-123 native file binding, the Gateway lease, the durable
 //!   intent/receipt protocol, or activation;
 //! - one `BEGIN IMMEDIATE` covering the erasure check, Event lookup, decrypt
-//!   and callback; the erasure boundary here is the store's existing
-//!   containment gate on the Timeline read, and no ADR-097 B6 fence row exists;
+//!   and callback; the erasure boundary of this read is the store's existing
+//!   containment gate on the Timeline read, and it consults no ADR-097 B6
+//!   fence row;
 //! - durable nonce reservation under the ADR-110 E16 lock; reservations go
 //!   through [`SubjectNonceReservationPortV1`], and the only implementation
 //!   here is volatile.
+//!
+//! The child module `owner_write` is different. It writes over the qualified
+//! owner store (`QualifiedSqliteStoreV1`): the native file binding comes from
+//! that store, and the append runs in one guarded `BEGIN IMMEDIATE` that checks
+//! the ADR-097 B6 fence rows (the owner's erasure check), looks up the
+//! predecessor, authorizes, encrypts, signs, appends and records the receipt.
+//! It still has no Gateway lease, durable intent protocol, durable nonce
+//! reservation or activation.
 //!
 //! Both append and read enforce the ADR-097 B4 plaintext grammar of
 //! [`pos_crypto::preference_weights`], which includes the inherited 8,192-byte
@@ -59,10 +69,13 @@ use zeroize::Zeroizing;
 /// The accepted field tag of [`SubjectFieldSelectorV1::PersonaPreferenceWeights`].
 pub const PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG: &str = "persona.preference_weights";
 
+pub mod owner_write;
+
 /// A closed, payload-free refusal of this consumer's key and write operations.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SubjectDataConsumerErrorV1 {
-    /// The nil subject has no ADR-091 subject key owner.
+    /// The nil subject has no ADR-091 subject key owner; this is also the
+    /// answer to a refused bind of a nil subject.
     #[error("subject has no subject key owner")]
     InvalidSubject,
     /// The wrap names a subject other than the keyring's.
@@ -97,7 +110,8 @@ pub enum SubjectDataConsumerErrorV1 {
     /// The combined prepared append failed; no Event was committed and the
     /// reserved counter stays spent. Every cause collapses here without
     /// distinction: a registry that changed since it was loaded, a refused
-    /// encryption or signing authorization, a missing Timeline, erasure
+    /// encryption or signing authorization, a missing Timeline or one the
+    /// generic visibility check refuses for geographic evidence, erasure
     /// containment, a refused encryption or signature, and any insertion or
     /// commit failure of the store.
     #[error("subject data append was refused")]
@@ -105,6 +119,25 @@ pub enum SubjectDataConsumerErrorV1 {
     /// The request names another owner or the registry refused it.
     #[error("subject key destruction was refused")]
     DestructionRefused,
+    /// The owner write API refused the `field_tag`: it breaks the SDP1 rules
+    /// (1 to 128 ASCII bytes) or is not a registered field. Raised before any
+    /// nonce reservation and before the transaction (ADR-137 A2 as amended).
+    #[error("subject field tag is invalid")]
+    InvalidFieldTag,
+    /// A receipt for the operation key holds a different request; no
+    /// callback ran and the reserved counter stays spent (ADR-137 A2).
+    #[error("subject data operation conflicts with its receipt")]
+    OperationConflict,
+    /// The latest committed value of the field is not the expected
+    /// predecessor; no callback ran and the reserved counter stays spent
+    /// (ADR-137 A3).
+    #[error("subject field predecessor changed")]
+    PredecessorChanged,
+    /// The guarded operation quarantined the owner store context, so the
+    /// commit result is unknown or unproved: restart the owner and retry with
+    /// the same retry identity (ADR-137 A4).
+    #[error("subject data append outcome is indeterminate")]
+    AppendIndeterminate,
 }
 
 /// The unlocked subject roots of one subject, with the pinned owner-process
