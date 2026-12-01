@@ -1,6 +1,6 @@
-//! TME1, the termination evidence of ADR-069 R9 §4.6, with the R10 §4.8
-//! stdin feed `adapter-input` and launch failures 3 to 5, and the R14 §3.4
-//! launch failures 6 and 7.
+//! Termination evidence, including the runtime timeout proof of TME2.
+
+mod runtime_timeout;
 
 use std::num::NonZeroU64;
 
@@ -18,11 +18,14 @@ use crate::sandbox_provider_protocol::{
     AttemptProgressCode, BarrierFailure, CancelSource, CgroupCounters, CgroupIdentity,
     CgroupSnapshot, CleanupResult, Contradiction, EndingCode, LaunchFailure,
     LocalNetworkTerminationCode, MainExitCode, OutputCaptureFacts, SandboxProviderProtocolError,
-    ServiceFacts, StartJobResult, TerminalCode, TerminationFacts, UnitIdentity, WorkMountFacts,
-    WorkStatfsFacts,
+    ServiceFacts, ServiceResultCode, StartJobResult, TerminalCode, TerminationFacts, UnitIdentity,
+    WorkMountFacts, WorkStatfsFacts,
 };
 
-const MAGIC: &str = "TME1";
+pub use runtime_timeout::RuntimeTimeoutProof;
+
+const HISTORICAL_MAGIC: &str = "TME1";
+const SYSTEMD_MAGIC: &str = "TME2";
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_SOURCE_BYTES: usize = 4096;
 /// ELM1's byte ceiling for one transfer or capture.
@@ -331,9 +334,9 @@ pub struct TerminationEvidenceFields {
 type Snapshots = (Option<CgroupSnapshot>, Option<CgroupSnapshot>);
 
 impl TerminationEvidenceFields {
-    fn unsigned(&self) -> Vec<Value> {
+    fn unsigned(&self, magic: &str) -> Vec<Value> {
         vec![
-            text_value(MAGIC),
+            text_value(magic),
             uint_value(1),
             bytes_value(&self.attempt_id),
             digest_value(&self.agr1_digest),
@@ -515,23 +518,30 @@ impl TerminationEvidenceFields {
     }
 }
 
-/// One TME1: its validated fields, parsed counters, self-digest and
-/// canonical bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EvidenceFormat {
+    Historical,
+    Systemd(Option<RuntimeTimeoutProof>),
+}
+
+/// One termination record with validated fields, parsed counters, and canonical bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminationEvidence {
     fields: TerminationEvidenceFields,
     snapshots: Snapshots,
+    format: EvidenceFormat,
     digest: [u8; 32],
     bytes: Vec<u8>,
 }
 
 impl TerminationEvidence {
-    /// Encode and seal `fields`.
+    /// Encode a historical TME1 record.
     ///
     /// # Errors
     /// Any R9 rule the decoded record would fail.
     pub fn new(fields: &TerminationEvidenceFields) -> Result<Self> {
-        seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_canonical_cbor(&bytes))
+        seal(HISTORICAL_MAGIC, fields.unsigned(HISTORICAL_MAGIC))
+            .and_then(|bytes| Self::from_canonical_cbor(&bytes))
     }
 
     /// Decode and validate exact canonical TME1 bytes.
@@ -542,16 +552,59 @@ impl TerminationEvidence {
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         open(
             bytes,
-            MAGIC,
+            HISTORICAL_MAGIC,
             MAX_RECORD_BYTES,
             TerminationEvidenceFields::decode,
         )
         .map(|((fields, snapshots), digest)| Self {
             fields,
             snapshots,
+            format: EvidenceFormat::Historical,
             digest,
             bytes: bytes.to_vec(),
         })
+    }
+
+    /// Encode a TME2 record. A released runtime timeout requires its manager proof.
+    ///
+    /// # Errors
+    /// Rejects invalid fields, missing required proof, or an inconsistent proof.
+    pub fn new_systemd(
+        fields: &TerminationEvidenceFields,
+        runtime_timeout: Option<RuntimeTimeoutProof>,
+    ) -> Result<Self> {
+        let mut unsigned = fields.unsigned(SYSTEMD_MAGIC);
+        unsigned.push(optional_value(runtime_timeout, RuntimeTimeoutProof::value));
+        seal(SYSTEMD_MAGIC, unsigned).and_then(|bytes| Self::from_systemd_canonical_cbor(&bytes))
+    }
+
+    /// Decode TME2 for an attempt whose trusted profile requires it.
+    ///
+    /// # Errors
+    /// Rejects other record formats, invalid fields, and any inconsistent timeout proof.
+    pub fn from_systemd_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        open(bytes, SYSTEMD_MAGIC, MAX_RECORD_BYTES, decode_systemd).map(
+            |((fields, snapshots, runtime_timeout), digest)| Self {
+                fields,
+                snapshots,
+                format: EvidenceFormat::Systemd(runtime_timeout),
+                digest,
+                bytes: bytes.to_vec(),
+            },
+        )
+    }
+
+    pub(super) const fn is_systemd(&self) -> bool {
+        matches!(self.format, EvidenceFormat::Systemd(_))
+    }
+
+    /// The runtime timeout proof carried by a released TME2 timeout.
+    #[must_use]
+    pub const fn runtime_timeout(&self) -> Option<RuntimeTimeoutProof> {
+        match self.format {
+            EvidenceFormat::Historical => None,
+            EvidenceFormat::Systemd(proof) => proof,
+        }
     }
 
     /// The fields.
@@ -560,7 +613,7 @@ impl TerminationEvidence {
         &self.fields
     }
 
-    /// The self-digest under `PiglorOS.TME1.v1\0`.
+    /// The self-digest under the record's format domain.
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
@@ -625,8 +678,27 @@ impl TerminationEvidence {
             && successor
                 .output_transfer
                 .is_some_and(|transfer| !transfer.complete)
+            && self.format == previous.format
             && copied == *successor
     }
+}
+
+type SystemdFields = (
+    TerminationEvidenceFields,
+    Snapshots,
+    Option<RuntimeTimeoutProof>,
+);
+
+fn decode_systemd(encoded: &[Value; 29]) -> Result<SystemdFields> {
+    let [shared @ .., proof] = encoded;
+    let (fields, snapshots) = TerminationEvidenceFields::decode(shared)?;
+    let proof = optional(proof, RuntimeTimeoutProof::decode)?;
+    let needs_proof = fields.progress == AttemptProgressCode::Released
+        && fields
+            .service
+            .is_some_and(|facts| facts.result == ServiceResultCode::Timeout);
+    consistent(proof.is_some() == needs_proof && proof.is_none_or(|proof| proof.matches(&fields)))?;
+    Ok((fields, snapshots, proof))
 }
 
 /// `attempt-id`, `agr1-digest`, `elm1-digest` and `koe1-digest`.

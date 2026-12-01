@@ -62,7 +62,8 @@ pub use requested::{
 };
 pub use terminated::{
     AdmissionLedger, CgroupEmptyBasis, CgroupSources, CleanupRecord, LocalNetworkRecord,
-    OutputCaptureRecord, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
+    OutputCaptureRecord, RuntimeTimeoutProof, TerminationEvidence, TerminationEvidenceFields,
+    TransferRecord,
 };
 
 type Result<T> = std::result::Result<T, SandboxProviderProtocolError>;
@@ -339,21 +340,54 @@ impl AttemptEvidence {
         previous: Option<&Self>,
         context: &AttemptEvidenceContext<'_>,
     ) -> Result<Self> {
-        let evidence = Self {
+        consistent(!requested.is_systemd() && !termination.is_systemd())?;
+        Self {
             requested,
             observed,
             termination,
-        };
+        }
+        .verify_records(previous, context)
+    }
+
+    /// Verify evidence for an attempt whose trusted provider profile requires TME2.
+    ///
+    /// # Errors
+    /// Rejects mismatched formats, failed bindings, or inconsistent evidence.
+    pub fn verify_systemd(
+        requested: RequestedConfigurationEvidence,
+        observed: KernelObservationEvidence,
+        termination: TerminationEvidence,
+        previous: Option<&Self>,
+        context: &AttemptEvidenceContext<'_>,
+    ) -> Result<Self> {
+        consistent(requested.is_systemd() && termination.is_systemd())?;
+        consistent(
+            termination.runtime_timeout().is_none()
+                || requested.fields().status == RequestedConfigurationStatus::Verified,
+        )?;
+        Self {
+            requested,
+            observed,
+            termination,
+        }
+        .verify_records(previous, context)
+    }
+
+    fn verify_records(
+        self,
+        previous: Option<&Self>,
+        context: &AttemptEvidenceContext<'_>,
+    ) -> Result<Self> {
         let limits = Limits::of(&context.limits, context.elm1_digest)?;
         consistent(
-            evidence.bound(context)
-                && evidence.observation_bound(context, limits.work)
-                && evidence.termination_shaped(context.mode, limits.work)
-                && evidence.ledger_within(limits)
-                && evidence.classified()
-                && evidence.chained(previous),
+            self.bound(context)
+                && self.observation_bound(context, limits.work)
+                && self.termination_shaped(context.mode, limits.work)
+                && self.ledger_within(limits)
+                && self.classified()
+                && self.chained(previous),
         )
-        .map(|()| evidence)
+        .map(|()| self)
     }
 
     /// Verify that SPR1 binds these records (R9 §6 rules 5 and 6): the

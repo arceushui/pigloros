@@ -101,7 +101,7 @@ pub use evidence::{
     ObservedKernelState, OutputCaptureRecord, ReadbackFirewallBase, ReadbackFirewallChain,
     ReadbackFirewallHook, ReadbackFirewallPolicy, ReadbackFirewallRule, ReadbackPrefix,
     ReadbackRoute, ReadbackVethEnd, RequestedConfigurationEvidence,
-    RequestedConfigurationEvidenceFields, RootMount, TerminationEvidence,
+    RequestedConfigurationEvidenceFields, RootMount, RuntimeTimeoutProof, TerminationEvidence,
     TerminationEvidenceFields, TransferRecord,
 };
 pub use execution::{

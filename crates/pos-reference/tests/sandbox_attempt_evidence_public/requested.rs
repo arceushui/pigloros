@@ -672,7 +672,7 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
 }
 
 #[test]
-fn rqe1_static_hardening_properties_enforce_signatures() -> TestResult {
+fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
     for (name, code) in [
         ("Type", 1),
         ("DynamicUser", 0),
@@ -711,7 +711,7 @@ fn rqe1_static_hardening_properties_enforce_signatures() -> TestResult {
         assert_eq!(
             decode(&requested_only(vec![entry(name, valid)])?),
             Ok(()),
-            "{name} accepts its R9 signature"
+            "{name} accepts its specified D-Bus signature"
         );
 
         let wrong_code = if code == 2 { 1 } else { 2 };
@@ -719,7 +719,7 @@ fn rqe1_static_hardening_properties_enforce_signatures() -> TestResult {
         assert_eq!(
             decode(&requested_only(vec![entry(name, invalid.clone())])?),
             Err(ProtocolError::InconsistentFields),
-            "{name} rejects a different R9 signature"
+            "{name} rejects a different D-Bus signature"
         );
         for status in [0, 2] {
             let requested = sorted(vec![entry(name, invalid.clone())])?;
@@ -734,6 +734,115 @@ fn rqe1_static_hardening_properties_enforce_signatures() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+pub(super) fn with_terminal_hold(
+    fields: &RequestedConfigurationEvidenceFields,
+) -> RequestedConfigurationEvidenceFields {
+    let mut fields = fields.clone();
+    for properties in [&mut fields.requested, &mut fields.readback]
+        .into_iter()
+        .flatten()
+    {
+        let path = "/.pigloros/release-launcher";
+        properties.extend([
+            property(
+                "ExecStopPost",
+                DbusValue::Commands(vec![(
+                    path.to_owned(),
+                    strings(&[path, "terminal-hold"]),
+                    true,
+                )]),
+            ),
+            property("TimeoutStopUSec", DbusValue::U64(60_000_000)),
+        ]);
+        properties.sort_by(|left, right| {
+            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
+        });
+    }
+    fields
+}
+
+#[test]
+fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> TestResult {
+    use RequestedConfigurationStatus as Status;
+    let fields = with_terminal_hold(&vector_a_fields());
+    let accepted = RequestedConfigurationEvidence::new_systemd(&fields)?;
+    assert_eq!(
+        RequestedConfigurationEvidence::from_systemd_canonical_cbor(accepted.canonical_bytes())?,
+        accepted
+    );
+    assert_eq!(
+        decode(accepted.canonical_bytes()),
+        Err(ProtocolError::InconsistentFields)
+    );
+    assert_eq!(
+        RequestedConfigurationEvidence::new_systemd(&vector_a_fields()),
+        Err(ProtocolError::InconsistentFields)
+    );
+
+    for status in [
+        Status::Verified,
+        Status::Mismatch,
+        Status::ReadbackUnavailable,
+    ] {
+        let mut request = fields.clone();
+        request.status = status;
+        if status == Status::ReadbackUnavailable {
+            request.readback = None;
+        }
+        RequestedConfigurationEvidence::new_systemd(&request)?;
+        for name in ["ExecStopPost", "TimeoutStopUSec"] {
+            let mut missing = request.clone();
+            missing
+                .requested
+                .as_mut()
+                .ok_or("request")?
+                .retain(|property| property.name != name);
+            assert_eq!(
+                RequestedConfigurationEvidence::new_systemd(&missing),
+                Err(ProtocolError::InconsistentFields)
+            );
+        }
+        for (name, value) in [
+            ("ExecStopPost", DbusValue::Commands(Vec::new())),
+            ("TimeoutStopUSec", DbusValue::U64(59_999_999)),
+        ] {
+            let mut changed = request.clone();
+            changed
+                .requested
+                .as_mut()
+                .and_then(|list| list.iter_mut().find(|property| property.name == name))
+                .ok_or("request property")?
+                .value = value;
+            assert_eq!(
+                RequestedConfigurationEvidence::new_systemd(&changed),
+                Err(ProtocolError::InconsistentFields)
+            );
+        }
+    }
+
+    let mut mismatch = fields;
+    mismatch
+        .readback
+        .as_mut()
+        .and_then(|list| {
+            list.iter_mut()
+                .find(|property| property.name == "TimeoutStopUSec")
+        })
+        .ok_or("stop timeout readback")?
+        .value = DbusValue::U64(1);
+    assert_eq!(
+        RequestedConfigurationEvidence::new_systemd(&mismatch),
+        Err(ProtocolError::InconsistentFields)
+    );
+    mismatch.status = Status::Mismatch;
+    RequestedConfigurationEvidence::new_systemd(&mismatch)?;
+
+    let not_requested = RequestedConfigurationEvidence::from_canonical_cbor(&unhex(RQE1_B)?)?;
+    let systemd = RequestedConfigurationEvidence::new_systemd(not_requested.fields())?;
+    assert_eq!(systemd.canonical_bytes(), not_requested.canonical_bytes());
     Ok(())
 }
 
