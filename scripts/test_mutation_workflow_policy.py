@@ -80,7 +80,7 @@ BASELINE_STEPS = [
         "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
     },
     {
-        "uses": "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
+        "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
         "with": {"shared-key": "mutation"},
     },
     {
@@ -145,7 +145,7 @@ def shared_harness_arguments(arguments: list[str]) -> list[str]:
     return shared
 
 
-MUTATION_RUST_CACHE_ACTION = "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266"
+MUTATION_RUST_CACHE_ACTION = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 
 
 def check_contract(workflow: dict, canary_script: str | None = None) -> None:
@@ -289,7 +289,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
             },
             {
-                "uses": "taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519",
+                "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
                 "with": {"tool": "cargo-mutants@27.1.0"},
             },
             {
@@ -367,7 +367,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             "with": {"shared-key": "mutation", "save-if": "false"},
         },
         {
-            "uses": "taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519",
+            "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
             "with": {"tool": "cargo-mutants@27.1.0"},
         },
         {"name": "Capture pull-request diff", "run": MUTATION_DIFF_RUN},

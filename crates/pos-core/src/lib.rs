@@ -22,6 +22,7 @@ pub mod clock;
 pub mod community_lifecycle;
 pub mod composition_fallback;
 pub mod consent;
+pub mod consent_authority;
 pub mod counterfactual_dependency;
 pub mod counterfactual_store;
 pub mod crypto;
@@ -46,6 +47,7 @@ pub mod geo_access;
 pub mod geo_admission;
 pub mod geo_cell_admission;
 pub mod hasher;
+pub mod host_timeline_scope;
 pub mod ids;
 pub mod key_registry;
 pub mod local_cut_commit;
@@ -407,6 +409,10 @@ pub use consent::{
     MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION, MODALITY_MODEL_FIT,
     MODALITY_PERSONA,
 };
+pub use consent_authority::{
+    ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
+    ConsentLeaseGenerationV1,
+};
 pub use counterfactual_dependency::{
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
     CounterfactualDependencyRecordingPortV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
@@ -674,6 +680,9 @@ pub use geo_cell_admission::{
     SourceTimeBucket, ValidatedGeoCellV1, ValidatedGeographicAdmissionV1,
 };
 pub use hasher::Hasher;
+pub use host_timeline_scope::{
+    select_subject_timeline_scope, HostTimelineReadPermitV1, HostTimelineScopeRowV1,
+};
 pub use ids::{CorrelationId, EntityId, EventId, PluginId, RelationshipId, TimelineId};
 pub use key_registry::{
     deletion_receipt, KeyDestructionBeginOutcomeV1, KeyDestructionOutcomeV1, KeyDestructionPortV1,

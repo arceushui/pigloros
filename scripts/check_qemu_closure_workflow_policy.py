@@ -35,14 +35,14 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}"
 # imported policy modules are pinned too: they supply EXPECTED's headroom step
 # (with the CI stage conditions that module imports) and the graph comparison.
 PRODUCER_SHA256 = {
-    "scripts/check_asan_ci_policy.py": "61afc86e6fce87e35f9257d085e2f4337125786ee9e9fc3e01ec4eb5cf1f2a2e",
+    "scripts/check_asan_ci_policy.py": "38c9cfe3e02ad74607790c59d2981943a772e6fcd5c67ff83c26bbdd974420e4",
     "scripts/ci_stage_policy.py": "1ff0e611958501bfef1bfb54ea4016c129ed717d01de23a51cf8f7bf2cfd373e",
     "scripts/check_owner_runtime_custody_policy.py": "560aed1fd4634593a4027525642315740f7525a80cacb880249fd595e38fe02c",
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "f90aafeb24f7f6652fed58ed4cd76b53788ab3c9534065270228382d240f7d59",
-    "scripts/check_provider_conformance.py": "9f428afa3112105cd99a482db7e44e75946c62dd583a1646b2933af785bf1d41",
+    "scripts/check_provider_conformance.py": "6d41f18a0d15e1fa597e4b454d835f74bee09ea19f5ba8e786b658ed79956455",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "83f27f3a9f680f22a3c783912fe507ff0e3fc59dbe2bc2af567145ff6e170b4c",
     "scripts/check_qemu_closure_evidence.py": "41e086a033c59b4ae7fb3261307fe813fa66ef4af731ccf8c837d49a44433b35",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
@@ -50,7 +50,7 @@ PRODUCER_SHA256 = {
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
     "deploy/nixos/qemu-evidence/guest.nix": "2f4a9f3d302b7255000da5f3f059c3a4a769dbff7562eb5978f5aad595531aca",
     "deploy/nixos/qemu-evidence/collect-evidence.sh": "c0da8a46935223aa48c1968b0ec7e5d71c1d9ae604c63009856f7d67b582c3e1",
-    "deploy/nixos/qemu-evidence/build-images.sh": "a8be58ad9c58a3cd6ed4d4120aab8a632463c466dff385e1f038edb98e0b9672",
+    "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt": "baf9bb141cf6c289964a6bf0e07cb5490be7ecc78bba27cdca484c3a73ba547d",

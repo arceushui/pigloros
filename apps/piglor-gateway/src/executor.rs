@@ -15,7 +15,7 @@ use pos_core::{
     clock::WallTime,
     event::{Event, EventDraft, Kind},
     geo_admission::{GeoLocationAdmissionOutcome, GeoLocationAdmissionRequestV1},
-    ids::{EntityId, TimelineId},
+    ids::{EntityId, EventId, TimelineId},
     store::{AppendDedupScope, EventReadBounds, EventStore, PurgeOutcome, SeqRange},
     timeline::Timeline,
     AuthorityErrorV1, AuthorityPersistenceErrorV1, AuthorizationOutcomeV1, ConsentAppendPermit,
@@ -24,8 +24,8 @@ use pos_core::{
     ForkAdmissionHostCommandV1, ForkAdmissionOperationResultV1, ForkAdmissionRecoveryProofV1,
     ForkAuthenticationPolicyV1, ForkClassifierSourceV1, GatewayRevisionErrorV1,
     GatewayRevisionPortV1, Hash, OwnTracksIngressInputV1, OwnTracksIngressRateKeyV1,
-    PersistedAuthorityV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1, ProposedAction, Seq,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    PersistedAuthorityV1, PipelineCommitReceiptV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1,
+    ProposedAction, Seq, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 #[cfg(test)]
 use pos_core::{
@@ -84,6 +84,7 @@ macro_rules! submit {
 pub mod decision_preview;
 pub mod erasure;
 pub mod scenario_room;
+pub mod simulated_action;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -341,6 +342,8 @@ pub(crate) struct AuthorizedActionContext {
     authorization: Arc<GatewayAuthorization>,
     decision: GatewayAuthorizationDecision,
     bus: broadcast::Sender<EventNotice>,
+    /// The clock the commit fence re-authorizes at.
+    clock: fn() -> WallTime,
 }
 
 impl AuthorizedActionContext {
@@ -353,7 +356,14 @@ impl AuthorizedActionContext {
             authorization,
             decision,
             bus,
+            clock: WallTime::now,
         }
+    }
+
+    /// This context with `clock` as the commit fence's clock.
+    pub(crate) const fn with_clock(mut self, clock: fn() -> WallTime) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -388,6 +398,7 @@ impl ActionCommand {
                 bus: &self.authorized.bus,
                 attempt: self.attempt,
                 maximum: self.maximum,
+                clock: self.authorized.clock,
             },
             self.reply,
         );
@@ -922,6 +933,23 @@ pub(crate) enum ActionCommandError {
     AdmissionUnavailable,
 }
 
+impl ActionCommandError {
+    /// The action path cannot answer now: receipt maintenance holds
+    /// admission, or the committed Event its receipt names could not be read.
+    /// The action may still have committed, so an identical retry resolves
+    /// it.
+    ///
+    /// It borrows the admission's host-contract failure with its `Incomplete`
+    /// payload only because that failure is already answered as a retryable
+    /// `503`; nothing else depends on the choice, and the payload does not say
+    /// the pipeline contract was incomplete.
+    pub(crate) const fn unavailable() -> Self {
+        Self::Admission(HumanActionAdmissionErrorV1::HostContract(
+            pos_core::PipelineContractErrorV1::Incomplete,
+        ))
+    }
+}
+
 struct ActionCommandContext<'a> {
     timeline: TimelineId,
     registry: &'a PluginRegistry,
@@ -931,6 +959,7 @@ struct ActionCommandContext<'a> {
     bus: &'a broadcast::Sender<EventNotice>,
     attempt: ActionAttemptRequest,
     maximum: u64,
+    clock: fn() -> WallTime,
 }
 
 impl From<StoreExecutorError> for ActionCommandError {
@@ -1327,6 +1356,32 @@ impl StoreExecutor {
                 command_deadline,
                 shutdown_deadline,
                 host_timelines: HostTimelinesV1::new(None),
+            }),
+        }
+    }
+
+    /// This executor's queue and worker with `deadline` as the time one
+    /// command may wait before it runs.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn with_command_deadline_for_test(&self, deadline: Duration) -> Self {
+        let control = &self.control;
+        let (join_completion, _join_receiver) = watch::channel(None);
+        Self {
+            control: Arc::new(ExecutorControl {
+                tx: control.tx.clone(),
+                global_budget: Arc::clone(&control.global_budget),
+                read_budget: Arc::clone(&control.read_budget),
+                next_admission_ordinal: Mutex::new(0),
+                observer: None,
+                state: Arc::clone(&control.state),
+                shutdown: Arc::clone(&control.shutdown),
+                join: Mutex::new(None),
+                join_task: Mutex::new(None),
+                join_completion,
+                command_deadline: deadline,
+                shutdown_deadline: control.shutdown_deadline,
+                host_timelines: control.host_timelines,
             }),
         }
     }
@@ -3627,11 +3682,20 @@ fn execute_host_action_admission(
         Result<(AdmittedAction, GatewayAuthorizationDecision), ActionCommandError>,
     >,
 ) {
+    drop(reply.send(admit_host_action(host, context)));
+}
+
+/// The #319 admission sequence of [`execute_host_action_admission`]; a
+/// simulated action runs it inside its own commit command (ADR-141 P14).
+fn admit_host_action(
+    host: &mut ErasureExecutionHostV1,
+    context: &ActionCommandContext<'_>,
+) -> Result<(AdmittedAction, GatewayAuthorizationDecision), ActionCommandError> {
     let result = open_action_fence(host, context.timeline)
         .and_then(|()| persisted_action_authority(host, context.authorization, context.decision))
         .and_then(|authority| {
             with_host_action_fence(host, context.timeline, |sender| {
-                reauthorize_action(context.authorization, context.decision).and_then(|decision| {
+                reauthorize_action(context).and_then(|decision| {
                     admission_state(sender, context.timeline).and_then(
                         |(owned_head, logical_head)| {
                             let admission = GatewayActionAdmission {
@@ -3661,7 +3725,7 @@ fn execute_host_action_admission(
             })
         });
     retain_admitted_action_release(context, &result);
-    drop(reply.send(result));
+    result
 }
 
 /// Prove the Timeline's erasure fence admits the action before the authority
@@ -3753,18 +3817,49 @@ fn committed_action(
     timeline: TimelineId,
     admitted: &HumanActionReceiptV1,
 ) -> Result<AdmittedAction, ActionCommandError> {
-    admitted
-        .receipt()
+    committed_receipt_action(sender, timeline, admitted.receipt(), admitted.recovered())
+}
+
+/// Read the committed Event `receipt` names; `recovered` marks a retained
+/// receipt of an exact retry.
+fn committed_receipt_action(
+    sender: &mut pos_runtime::ErasureCommandSenderV1<'_>,
+    timeline: TimelineId,
+    receipt: &PipelineCommitReceiptV1,
+    recovered: bool,
+) -> Result<AdmittedAction, ActionCommandError> {
+    receipt
         .committed_events()
         .first()
-        .ok_or_else(missing_committed_event)
-        .and_then(|committed| {
-            sender
-                .event_by_id(timeline, committed.event_id())
-                .map_err(host_action_error)
-        })
-        .and_then(|event| event.ok_or_else(missing_committed_event))
-        .map(|event| AdmittedAction::new(admitted.receipt().clone(), event, admitted.recovered()))
+        .ok_or(ActionCommandError::unavailable())
+        .and_then(|committed| committed_event(sender, timeline, committed.event_id()))
+        .map(|event| AdmittedAction::new(receipt.clone(), event, recovered))
+}
+
+/// Read the committed Event `event` of `timeline`.
+fn committed_event(
+    sender: &mut pos_runtime::ErasureCommandSenderV1<'_>,
+    timeline: TimelineId,
+    event: EventId,
+) -> Result<Event, ActionCommandError> {
+    sender
+        .event_by_id(timeline, event)
+        .map_err(committed_read_failure)
+        .and_then(|found| found.ok_or(ActionCommandError::unavailable()))
+}
+
+/// The answer to a failed read of a committed Event: a stale mode binding
+/// keeps its own answer, any other failure leaves the commit indeterminate.
+const fn committed_read_failure(error: ErasureHostErrorV1) -> ActionCommandError {
+    match error {
+        ErasureHostErrorV1::ModeBindingStale => stale_binding_error(),
+        _ => ActionCommandError::unavailable(),
+    }
+}
+
+/// A stale mode binding refused the command.
+const fn stale_binding_error() -> ActionCommandError {
+    ActionCommandError::Executor(StoreExecutorError::Store(CoreError::ModeBindingStale))
 }
 
 fn publish_action_notice(
@@ -3853,24 +3948,18 @@ pub(crate) const fn commit_fence_authority(
 }
 
 fn reauthorize_action(
-    authorization: &GatewayAuthorization,
-    decision: &GatewayAuthorizationDecision,
+    context: &ActionCommandContext<'_>,
 ) -> Result<GatewayAuthorizationDecision, ActionCommandError> {
-    let mut request = decision.request().clone();
-    request.at_time = WallTime::now();
-    authorization
+    let mut request = context.decision.request().clone();
+    request.at_time = (context.clock)();
+    context
+        .authorization
         .authorize(request)
         .map_err(ActionCommandError::Authorization)
 }
 
 fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
     ActionCommandError::Executor(StoreExecutorError::Store(host_error_to_core(error)))
-}
-
-fn missing_committed_event() -> ActionCommandError {
-    ActionCommandError::Executor(StoreExecutorError::Store(CoreError::Storage(
-        "admitted receipt names a missing Event".to_owned(),
-    )))
 }
 
 fn execute_append_consent_grant_command(
@@ -4116,10 +4205,9 @@ mod tests {
     use super::ActionAttemptRequest;
     use super::{
         execute_admit_action_command, execute_append_command,
-        execute_append_consent_revocation_command, missing_committed_event,
-        prepare_owntracks_ingress, ActionCommand, ActionCommandContext, ActionCommandError,
-        AuthorizedActionContext, Command, ExecutorState, ExecutorStore, GatewayExecutorStore,
-        OwnTracksRateLimiter,
+        execute_append_consent_revocation_command, prepare_owntracks_ingress, ActionCommand,
+        ActionCommandContext, ActionCommandError, AuthorizedActionContext, Command, ExecutorState,
+        ExecutorStore, GatewayExecutorStore, OwnTracksRateLimiter,
     };
     use crate::authorization::{
         test_authorization_for, GatewayAuthorizationDecision, GatewayAuthorizationRequest,
@@ -4170,6 +4258,7 @@ mod tests {
             bus,
             attempt: ActionAttemptRequest::new(Some("executor-test"), None),
             maximum: 1,
+            clock: WallTime::now,
         }
     }
 
@@ -5263,10 +5352,6 @@ mod tests {
         assert!(matches!(
             ActionCommandError::from(super::StoreExecutorError::Unhealthy),
             ActionCommandError::Executor(super::StoreExecutorError::Unhealthy)
-        ));
-        assert!(matches!(
-            missing_committed_event(),
-            ActionCommandError::Executor(super::StoreExecutorError::Store(CoreError::Storage(_)))
         ));
     }
 

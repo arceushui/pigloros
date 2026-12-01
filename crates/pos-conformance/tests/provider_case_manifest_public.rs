@@ -91,10 +91,13 @@ fn every_runner_is_one_of_the_four() {
         })
         .unwrap_or_default();
     assert_eq!(runners.len(), ProviderConformanceCase::ALL.len());
-    for name in ["single-execute", "control", "admission", "concurrent"] {
-        assert!(runners.contains(&name), "{name}");
+    for (name, expected) in [
+        ("single-execute", 12),
+        ("control", 4),
+        ("admission", 2),
+        ("concurrent", 1),
+    ] {
+        let count = runners.iter().filter(|runner| **runner == name).count();
+        assert_eq!(count, expected, "{name}");
     }
-    assert!(runners
-        .iter()
-        .all(|name| ["single-execute", "control", "admission", "concurrent"].contains(name)));
 }

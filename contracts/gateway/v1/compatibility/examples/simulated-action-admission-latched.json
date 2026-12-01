@@ -1,12 +1,12 @@
 {
-  "name": "draft-simulated-action-approval-rejected",
+  "name": "simulated-action-admission-latched",
   "operation_id": "submitSimulatedAction",
   "request": {
     "path": {
       "preview_id": "01JC0GATEWAYW90PREV1EW0001"
     },
     "headers": {
-      "Idempotency-Key": "client-1-7",
+      "Idempotency-Key": "client-1-50",
       "content-type": "application/json"
     },
     "body": {
@@ -22,7 +22,7 @@
           0.25
         ],
         "action_scope": 0,
-        "catalogue_version": 9,
+        "catalogue_version": 1,
         "tick": 3
       },
       "observed_seq": 2
@@ -30,16 +30,16 @@
   },
   "request_valid": true,
   "response": {
-    "status": 422,
+    "status": 503,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:approval-rejected",
-      "title": "Approval rejected",
-      "status": 422,
-      "detail": "the action approver rejected the action",
+      "type": "urn:pigloros:gateway:v1:problem:temporarily-unavailable",
+      "title": "Temporarily unavailable",
+      "status": 503,
+      "detail": "action receipt maintenance is not ready",
       "instance": "/v1/decision-previews/{preview_id}/actions",
-      "code": "approval-rejected",
+      "code": "temporarily-unavailable",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
-      "retryable": false
+      "retryable": true
     }
   }
 }

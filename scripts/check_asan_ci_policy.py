@@ -173,11 +173,11 @@ EXPECTED_BUILD_JOB = {
         },
         {
             "name": "Install cargo-nextest for the ASan archive",
-            "uses": "taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32",
+            "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
             "with": {"tool": "cargo-nextest@0.9.146", "fallback": "none"},
         },
         {
-            "uses": "Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16",
+            "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
             "with": {
                 "shared-key": "asan-nightly-2026-07-01",
                 "save-if": "${{ github.ref == 'refs/heads/main' }}",
@@ -310,7 +310,7 @@ EXPECTED_SETUP_STEPS = [
     },
     {
         "name": "Install cargo-nextest for partitioned ASan tests",
-        "uses": "taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32",
+        "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
         "with": {"tool": "cargo-nextest@0.9.146", "fallback": "none"},
     },
     {

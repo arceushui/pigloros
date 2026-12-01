@@ -80,6 +80,7 @@ pos-plugin-agent = { path = "../../plugins/agent" }
 pos-plugin-eval = { path = "../../plugins/eval" }
 pos-plugin-persona = { path = "../../plugins/persona" }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
 

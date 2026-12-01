@@ -108,6 +108,7 @@ ROOM_GRANTS = [
     "scenario-room.read",
     "session.read",
     "timeline.create",
+    "world.action.v1.submit",
 ]
 # The single-participant governance record the `authorized-rooms` Principal document records.
 GOVERNANCE = "01JC0GATEWAYW90G0VERN00001"
@@ -132,15 +133,25 @@ ROUTE_CAPABILITY = {
     "revision": "scenario-room.read",
     "previews": "decision-preview.create",
     "preview": "decision-preview.read",
+    "preview-actions": "world.action.v1.submit",
 }
-CAPABILITIES = tuple(sorted(ROUTE_CAPABILITY.values()))
+CAPABILITIES = tuple(sorted(set(ROUTE_CAPABILITY.values())))
 # The Events a `201` response of a route commits (requirements section 5): a room create or
 # derive appends its request claim and the revision.
-COMMITTED_EVENTS = {"signals": 1, "actions": 1, "revoke": 1, "rooms": 2, "revisions": 2}
+COMMITTED_EVENTS = {
+    "signals": 1,
+    "actions": 1,
+    "preview-actions": 1,
+    "revoke": 1,
+    "rooms": 2,
+    "revisions": 2,
+}
 MAX_TIMELINES = 64  # README "Timeline bound"
 PREVIEWS_PATH = "/v1/decision-previews"
 # The problem `instance` of the getDecisionPreview route: its route template.
 PREVIEW_INSTANCE = f"{PREVIEWS_PATH}/{{preview_id}}"
+# The problem `instance` of the submitSimulatedAction route: its route template.
+PREVIEW_ACTIONS_INSTANCE = f"{PREVIEW_INSTANCE}/actions"
 # A Decision Preview ID no fixture Gateway holds.
 UNKNOWN_PREVIEW = "01JC0GATEWAYW90PREV1EW0099"
 EVENT_LIMIT = 100  # README "Polling": limit defaults to and may not exceed 100
@@ -169,6 +180,8 @@ def route_of(path: str) -> str | None:
         return "revision"
     if base == PREVIEWS_PATH:
         return "previews"
+    if re.fullmatch(r"/v1/decision-previews/[^/]+/actions", base):
+        return "preview-actions"
     if re.fullmatch(r"/v1/decision-previews/[^/]+", base):
         return "preview"
     return "rooms" if base == "/v1/scenario-rooms" else None
@@ -845,6 +858,32 @@ def read_preview(expect: dict) -> Exchange:
     return Exchange("loopback", "GET", f"{PREVIEWS_PATH}/{UNKNOWN_PREVIEW}", expect, actor=True)
 
 
+def preview_action(
+    expect: dict,
+    actor: bool = True,
+    event_type: str = "world.action.v1",
+    capability: str = "world.action.v1.submit",
+) -> Exchange:
+    """`submitSimulatedAction` on a Decision Preview no fixture Gateway holds; every
+    request carries the sub-case ID as its Idempotency-Key."""
+    body = {
+        "entity_id": ACTOR,
+        "event_type": event_type,
+        "capability": capability,
+        "payload": world_action([0.5, 0.25]),
+        "observed_seq": 0,
+    }
+    return Exchange(
+        "loopback",
+        "POST",
+        f"{PREVIEWS_PATH}/{UNKNOWN_PREVIEW}/actions",
+        expect,
+        actor=actor,
+        body=body,
+        has_body=True,
+    )
+
+
 # --- Sub-cases, one list per family ---
 
 
@@ -1070,6 +1109,18 @@ def denied_subcases() -> list[SubCase]:
             "authorized-rooms",
             [read_preview(problem(404, "not-found-or-unavailable", PREVIEW_INSTANCE))],
         ),
+        SubCase(
+            "den.16",
+            "a simulated action without a host authorizer is unauthenticated",
+            "open",
+            [preview_action(problem(401, "unauthenticated", PREVIEW_ACTIONS_INSTANCE), actor=False)],
+        ),
+        SubCase(
+            "den.17",
+            "without the simulated action grant a request is unauthorized",
+            "authorized",
+            [preview_action(problem(403, "unauthorized", PREVIEW_ACTIONS_INSTANCE))],
+        ),
     ]
 
 
@@ -1149,6 +1200,17 @@ def malformed_subcases() -> list[SubCase]:
             [
                 create_preview(problem(400, "invalid-request", PREVIEWS_PATH), profile_id=None),
                 create_preview(problem(400, "unsupported-version", PREVIEWS_PATH), version=2),
+            ],
+        ),
+        SubCase(
+            "mal.8",
+            "a simulated action naming another capability is refused before the authority decision",
+            "authorized-rooms",
+            [
+                preview_action(
+                    problem(400, "invalid-request", PREVIEW_ACTIONS_INSTANCE),
+                    capability="device.actuate",
+                )
             ],
         ),
     ]
@@ -1241,6 +1303,23 @@ def downgrade_subcases() -> list[SubCase]:
                     problem(409, "incompatible-profile", PREVIEWS_PATH),
                     profile_id="deterministic-air-gapped-v1",
                 ),
+            ],
+        ),
+        SubCase(
+            "dgr.4",
+            "a simulated action of a host with no installed World catalogue is refused",
+            "authorized-rooms",
+            [preview_action(problem(409, "incompatible-profile", PREVIEW_ACTIONS_INSTANCE))],
+        ),
+        SubCase(
+            "dgr.5",
+            "a simulated action of another world.action version is refused with no fallback",
+            "authorized-rooms",
+            [
+                preview_action(
+                    problem(400, "unsupported-version", PREVIEW_ACTIONS_INSTANCE),
+                    event_type="world.action.v2",
+                )
             ],
         ),
     ]
