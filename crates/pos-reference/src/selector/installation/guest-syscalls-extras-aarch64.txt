@@ -1,0 +1,52 @@
+accept4 # untrimmed pending lane trial: no listening socket in the launcher; the adapter may accept
+bind # untrimmed pending lane trial: no listening socket in the launcher; the adapter may bind
+clone # untrimmed pending lane trial: the launcher is single-threaded; the adapter may create threads
+clone3 # untrimmed pending lane trial: the launcher is single-threaded; the adapter may create threads (glibc 2.34+)
+close_range # untrimmed pending lane trial: the launcher scans /proc/self/fd and closes by number
+connect # untrimmed pending lane trial: no connect in the launcher; the adapter may use FD 3 only
+dup # untrimmed pending lane trial: no descriptor duplication is named
+dup3 # untrimmed pending lane trial: no descriptor duplication is named
+epoll_create1 # untrimmed pending lane trial: the launcher uses no event loop; the adapter may
+epoll_ctl # untrimmed pending lane trial: the launcher uses no event loop; the adapter may
+epoll_pwait # untrimmed pending lane trial: the launcher uses no event loop; the adapter may
+eventfd2 # untrimmed pending lane trial: the launcher uses no event loop; the adapter may
+execveat # launcher exec.rs replaces its image with the held adapter descriptor (execveat, AT_EMPTY_PATH); not in the trace
+faccessat # systemd executor path check before exec; untrimmed pending lane trial
+faccessat2 # systemd executor path check before exec (glibc 2.33+ access); untrimmed pending lane trial
+fchdir # untrimmed pending lane trial: no chdir by descriptor in the launcher
+fchmod # untrimmed pending lane trial: no mode change is named
+fchmodat # untrimmed pending lane trial: no mode change is named
+flock # untrimmed pending lane trial: no file lock is named
+ftruncate # untrimmed pending lane trial: the adapter writes /work files; the launcher does not truncate
+getcwd # untrimmed pending lane trial: the launcher does not read its working directory
+getpeername # untrimmed pending lane trial: the launcher peer check uses SO_PEERPIDFD (getsockopt, in the trace)
+getsockname # untrimmed pending lane trial: the launcher peer check uses SO_PEERPIDFD (getsockopt, in the trace)
+ioctl # untrimmed pending lane trial: the unit has no terminal; the adapter and systemd executor may probe one
+kill # untrimmed pending lane trial: no signal is sent by the launcher; the adapter may signal its children
+listen # untrimmed pending lane trial: no listening socket in the launcher; the adapter may listen
+lseek # launcher rewinds the held adapter descriptor between hashing and the ELF header read; not in the trace
+madvise # allocator of the static launcher and adapter (musl/glibc malloc); untrimmed pending lane trial
+mkdirat # untrimmed pending lane trial: the launcher and adapter create no directory
+mremap # allocator of the static launcher and adapter (realloc of large blocks); untrimmed pending lane trial
+newfstatat # fstatat/stat of the adapter path on aarch64 and glibc/musl stat of a path; untrimmed pending lane trial
+openat2 # the launcher walks with openat since RestrictSUIDSGID makes systemd answer openat2 with ENOSYS; untrimmed pending lane trial
+pipe2 # untrimmed pending lane trial: the launcher creates no pipe
+pread64 # launcher hashes and reads the adapter ELF header from the held descriptor; not in the trace
+pselect6 # untrimmed pending lane trial: the launcher does not select; systemd executor fallback only
+pwrite64 # untrimmed pending lane trial: the launcher writes no file
+readv # untrimmed pending lane trial: the launcher reads with read(2)
+recvfrom # recv(2) of the release channel on libc; untrimmed pending lane trial (recvmsg is the traced-by-code path)
+recvmsg # launcher barrier receives ReleaseV1 on the release channel; not in the trace
+rt_sigprocmask # Rust std thread and signal setup of the static launcher and adapter; untrimmed pending lane trial (in systemd @default on some architectures)
+sendmsg # launcher barrier sends ReadyV1 with SCM_CREDENTIALS on the release channel; not in the trace
+sendto # send(2) of the release channel on libc; untrimmed pending lane trial (sendmsg is the traced-by-code path)
+setsockopt # the launcher sets SO_PASSCRED on the release channel so that ReadyV1 carries SCM_CREDENTIALS; observed: without it the launcher dies with SIGSYS, audit syscall=54 on x86_64 and syscall=208 on aarch64, diag run 46175759284
+shutdown # untrimmed pending lane trial: the launcher closes the release channel instead of shutting it down
+socket # untrimmed pending lane trial: the launcher adopts inherited sockets; the Local proxy and adapter may create one
+socketpair # untrimmed pending lane trial: the launcher adopts inherited sockets; Local mode creates them in the provider, not the unit
+sysinfo # untrimmed pending lane trial: no sysinfo use is named
+tgkill # Rust std abort path and the adapter's thread signals; untrimmed pending lane trial
+umask # untrimmed pending lane trial: the unit sets UMask, the launcher does not call umask
+unlinkat # untrimmed pending lane trial: the launcher and adapter remove no file
+wait4 # untrimmed pending lane trial: the launcher creates no process; the adapter may wait for children
+writev # untrimmed pending lane trial: the launcher writes with write(2)
