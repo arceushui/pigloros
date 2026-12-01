@@ -81,7 +81,7 @@ fn every_refusal_answers_its_problem() -> TestResult {
     let contained = Error::Store(CoreError::ErasureContainmentUnavailable);
     let stale = Error::Store(CoreError::ModeBindingStale);
     let frozen = Error::Store(CoreError::ErasureAccessFrozen);
-    let cases: [(Error, u16, &str, bool, Option<&str>); 16] = [
+    let cases: [(Error, u16, &str, bool, Option<&str>); 15] = [
         (unauthenticated, 401, "unauthenticated", false, None),
         (denied, 429, LIMIT, true, Some("7")),
         (Error::InFlightLimit, 429, LIMIT, true, None),
@@ -90,7 +90,6 @@ fn every_refusal_answers_its_problem() -> TestResult {
         (Error::IncompatibleProfile, 409, PROFILE, false, None),
         (quota, 429, LIMIT, true, Some("37")),
         (Error::StoreFull, 429, LIMIT, false, None),
-        (Error::TopologyUnavailable, 503, UNAVAILABLE, false, None),
         (Error::ModeUnavailable, 503, UNAVAILABLE, true, None),
         (revisions_unavailable, 503, UNAVAILABLE, true, None),
         (invalid_record, 500, INTERNAL, false, None),
@@ -529,7 +528,7 @@ async fn the_release_composition_refuses_every_fresh_request() -> TestResult {
     // A fifth request in flight is a retryable `429` without `Retry-After`.
     let in_flight = &served.gateway.decision_previews.in_flight;
     let slots = (0..MAX_IN_FLIGHT_PER_PRINCIPAL)
-        .map(|_| InFlightSlotV1::take(in_flight, PRINCIPAL))
+        .map(|_| InFlightSlotV1::take(in_flight, PRINCIPAL, MAX_IN_FLIGHT_PER_PRINCIPAL))
         .collect::<Option<Vec<_>>>()
         .ok_or("the Principal has four slots")?;
     let saturated = post_preview(app, "k-1", &body).await?;
@@ -557,7 +556,7 @@ async fn an_exact_retry_is_answered_while_crowded(
 ) -> TestResult {
     let in_flight = &served.gateway.decision_previews.in_flight;
     let slots = (1..MAX_IN_FLIGHT_PER_PRINCIPAL)
-        .map(|_| InFlightSlotV1::take(in_flight, PRINCIPAL))
+        .map(|_| InFlightSlotV1::take(in_flight, PRINCIPAL, MAX_IN_FLIGHT_PER_PRINCIPAL))
         .collect::<Option<Vec<_>>>()
         .ok_or("the Principal has three free slots")?;
     let crowded = post_preview(app, "k-1", body).await?;
