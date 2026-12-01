@@ -391,7 +391,7 @@ fn results(host: &mut ErasureExecutionHostV1) -> Result<usize, String> {
 
 /// Append one Event to the `decision-previews` Timeline outside every
 /// check, as a store fault or another writer would.
-fn raw(
+pub(crate) fn raw(
     host: &mut ErasureExecutionHostV1,
     entity: EntityId,
     kind: &str,
@@ -1297,25 +1297,21 @@ fn a_host_refusal_is_a_store_failure() -> TestResult {
     Ok(())
 }
 
-/// ADR-140 P30: an `AuthorizationDenied` topology refusal is the
-/// non-retryable unavailability, any other host refusal a store failure.
-/// (A host recovered through `open_with_authority`, even with the closed
-/// composition, always holds an authority and a coordinator, so the
-/// refusal cannot be provoked through a recovered store.)
+/// A host refusal is a store failure (ADR-141 P7 removed the ADR-140 P30
+/// arm, which no recovered host can reach), and a room lookup failure keeps
+/// its owner.
 #[test]
 fn host_and_room_errors_map_to_their_preview_errors() {
     assert_eq!(
         format!(
             "{:?}",
-            topology_error(ErasureHostErrorV1::AuthorizationDenied)
+            DecisionPreviewErrorV1::from(ErasureHostErrorV1::AuthorizationDenied)
         ),
-        "TopologyUnavailable"
-    );
-    assert_eq!(
-        format!("{:?}", topology_error(ErasureHostErrorV1::Conflict)),
         format!(
             "{:?}",
-            DecisionPreviewErrorV1::Store(host_error_to_core(ErasureHostErrorV1::Conflict))
+            DecisionPreviewErrorV1::Store(host_error_to_core(
+                ErasureHostErrorV1::AuthorizationDenied
+            ))
         )
     );
     assert_eq!(
