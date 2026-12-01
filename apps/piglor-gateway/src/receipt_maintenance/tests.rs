@@ -662,3 +662,26 @@ async fn dropping_a_worker_handle_aborts_the_worker() {
     };
     assert!(timeout(Duration::from_secs(5), wait).await.is_ok());
 }
+
+#[test]
+fn repeated_holds_and_changes_keep_the_latch_and_the_claim() {
+    let readiness = ActionAdmissionReadinessV1::default();
+    readiness.hold();
+    readiness.hold();
+    assert!(!readiness.admission_ready());
+    readiness.set_ready(false);
+    assert!(!readiness.admission_ready());
+    readiness.set_ready(true);
+    readiness.set_ready(true);
+    assert!(readiness.admission_ready());
+    readiness.hold();
+    readiness.hold();
+    assert!(!readiness.admission_ready());
+    assert!(readiness.claim());
+    assert!(!readiness.claim());
+    assert!(!readiness.claim());
+    assert!(!readiness.admission_ready());
+    readiness.set_ready(true);
+    assert!(readiness.admission_ready());
+    assert!(!readiness.claim());
+}
