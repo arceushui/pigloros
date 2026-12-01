@@ -711,8 +711,13 @@ fn a_denial_record_bound_is_a_retryable_429_with_retry_after() {
         retry_after_seconds: 7,
     };
     let answer = simulated_action_problem(SimulatedActionErrorV1::Gateway(bound));
+    let retryable = answer
+        .extensions()
+        .get::<ProblemV1>()
+        .map(|p| p.body("/")["retryable"].clone());
     assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(answer.headers()[header::RETRY_AFTER], "7");
+    assert_eq!(retryable, Some(json!(true)));
 }
 
 #[tokio::test]
@@ -752,12 +757,19 @@ async fn reading_served(directory: &tempfile::TempDir) -> (Served, EventId) {
 }
 
 /// The `listEvents` answer of the factual Timeline of `preview_id` from
-/// `cursor`.
+/// `cursor`, which must be answered `200`.
 async fn events_from(served: &Served, preview_id: EventId, cursor: &Value) -> Value {
     let timeline = factual_timeline_id(preview_id);
     let cursor = cursor.as_str().unwrap_or_default();
     let uri = format!("/v1/timelines/{timeline}/events?cursor={cursor}");
-    ok(send(&served.app, "GET", &uri, None, None).await).1
+    let (status, page) = ok(send(&served.app, "GET", &uri, None, None).await);
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page
+}
+
+/// The Event ID of a receipt or an Event list entry, which must be a string.
+fn event_id_of(id: &Value) -> &str {
+    ok(id.as_str().ok_or_else(|| format!("no Event ID in {id}")))
 }
 
 #[tokio::test]
@@ -766,24 +778,34 @@ async fn a_receipt_cursor_continues_the_event_list_after_the_event() {
     let (served, preview_id) = reading_served(&directory).await;
     let first = act(&served.app, preview_id, "a-1", &body_of(1, 1, 0)).await;
     let second = act(&served.app, preview_id, "a-2", &body_of(2, 1, 1)).await;
+    assert_eq!(
+        (first.status, second.status),
+        (StatusCode::CREATED, StatusCode::CREATED)
+    );
     let before = events_from(&served, preview_id, &first.body["next_cursor"]).await;
     ok(served.gateway.create_timeline("another-root", None).await);
     let retry = act(&served.app, preview_id, "a-1", &body_of(1, 1, 0)).await;
+    assert_eq!(retry.status, StatusCode::OK);
     let after = events_from(&served, preview_id, &retry.body["next_cursor"]).await;
+    let expected = event_id_of(&second.body["event_id"]);
     for page in [before, after] {
-        assert_eq!(page["events"][0]["id"], second.body["event_id"], "{page}");
+        assert_eq!(event_id_of(&page["events"][0]["id"]), expected, "{page}");
     }
     stop_served(&served).await;
     drop(served);
 }
 
-/// The response body of the frozen example `name`.
-fn example_body(name: &str) -> Value {
-    let path = format!(
-        "{}/../../contracts/gateway/v1/examples/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let example: Value = ok(serde_json::from_str(&ok(std::fs::read_to_string(path))));
+/// The committed and exact-retry examples' texts.
+const COMMITTED_EXAMPLE: &str =
+    include_str!("../../../../../contracts/gateway/v1/examples/simulated-action-committed.json");
+const RETRY_EXAMPLE: &str =
+    include_str!("../../../../../contracts/gateway/v1/examples/simulated-action-exact-retry.json");
+/// The Gateway contract.
+const OPENAPI: &str = include_str!("../../../../../contracts/gateway/v1/openapi.json");
+
+/// The response body of the frozen example in `text`.
+fn example_body(text: &str) -> Value {
+    let example: Value = ok(serde_json::from_str(text));
     example["response"]["body"].clone()
 }
 
@@ -791,21 +813,17 @@ fn example_body(name: &str) -> Value {
 fn the_examples_name_the_derived_factual_timeline() {
     let preview = ok(canonical_ulid("01JC0GATEWAYW90PREV1EW0001").ok_or("preview id"));
     let timeline = factual_timeline_id(EventId::from_ulid(preview)).to_string();
-    for name in ["simulated-action-committed", "simulated-action-exact-retry"] {
-        let body = example_body(name);
-        assert_eq!(body["timeline_id"], timeline, "{name}");
+    for text in [COMMITTED_EXAMPLE, RETRY_EXAMPLE] {
+        let body = example_body(text);
+        assert_eq!(body["timeline_id"], timeline);
         let cursor = body["next_cursor"].as_str().unwrap_or_default();
-        assert!(cursor.contains(&format!(".{timeline}.")), "{name}");
+        assert!(cursor.contains(&format!(".{timeline}.")), "{cursor}");
     }
 }
 
 #[test]
 fn the_contract_limits_are_the_gateway_constants() {
-    let path = format!(
-        "{}/../../contracts/gateway/v1/openapi.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let contract: Value = ok(serde_json::from_str(&ok(std::fs::read_to_string(path))));
+    let contract: Value = ok(serde_json::from_str(OPENAPI));
     let limit = |name: &str| contract["x-pigloros-limits"][name]["value"].clone();
     let concurrent = limit("simulated_action_concurrent_operations");
     assert_eq!(concurrent, MAX_SIMULATED_ACTIONS_IN_FLIGHT);
