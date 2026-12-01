@@ -15,7 +15,7 @@ use pos_core::{
     clock::WallTime,
     event::{Event, EventDraft, Kind},
     geo_admission::{GeoLocationAdmissionOutcome, GeoLocationAdmissionRequestV1},
-    ids::{EntityId, TimelineId},
+    ids::{EntityId, EventId, TimelineId},
     store::{AppendDedupScope, EventReadBounds, EventStore, PurgeOutcome, SeqRange},
     timeline::Timeline,
     AuthorityErrorV1, AuthorityPersistenceErrorV1, AuthorizationOutcomeV1, ConsentAppendPermit,
@@ -3818,14 +3818,35 @@ fn committed_receipt_action(
     receipt
         .committed_events()
         .first()
-        .and_then(|committed| {
-            sender
-                .event_by_id(timeline, committed.event_id())
-                .ok()
-                .flatten()
-        })
         .ok_or(ActionCommandError::Unavailable)
+        .and_then(|committed| committed_event(sender, timeline, committed.event_id()))
         .map(|event| AdmittedAction::new(receipt.clone(), event, recovered))
+}
+
+/// Read the committed Event `event` of `timeline`.
+fn committed_event(
+    sender: &mut pos_runtime::ErasureCommandSenderV1<'_>,
+    timeline: TimelineId,
+    event: EventId,
+) -> Result<Event, ActionCommandError> {
+    sender
+        .event_by_id(timeline, event)
+        .map_err(committed_read_failure)
+        .and_then(|found| found.ok_or(ActionCommandError::Unavailable))
+}
+
+/// The answer to a failed read of a committed Event: a stale mode binding
+/// keeps its own answer, any other failure leaves the commit indeterminate.
+const fn committed_read_failure(error: ErasureHostErrorV1) -> ActionCommandError {
+    match error {
+        ErasureHostErrorV1::ModeBindingStale => stale_binding_error(),
+        _ => ActionCommandError::Unavailable,
+    }
+}
+
+/// A stale mode binding refused the command.
+const fn stale_binding_error() -> ActionCommandError {
+    ActionCommandError::Executor(StoreExecutorError::Store(CoreError::ModeBindingStale))
 }
 
 fn publish_action_notice(

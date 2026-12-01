@@ -864,7 +864,7 @@ def preview_action(
     event_type: str = "world.action.v1",
     capability: str = "world.action.v1.submit",
 ) -> Exchange:
-    """`submitSimulatedAction` (#306) on a Decision Preview no fixture Gateway holds; every
+    """`submitSimulatedAction` on a Decision Preview no fixture Gateway holds; every
     request carries the sub-case ID as its Idempotency-Key."""
     body = {
         "entity_id": ACTOR,

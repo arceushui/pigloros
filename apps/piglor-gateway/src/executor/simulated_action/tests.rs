@@ -382,3 +382,42 @@ fn assert_chunk_withheld_as_deleted(
     );
     Ok(())
 }
+
+/// A failed read of a committed Event leaves the commit indeterminate,
+/// except a stale mode binding, which keeps its own answer.
+#[test]
+fn a_failed_committed_read_is_indeterminate_unless_the_binding_is_stale() {
+    use crate::executor::{committed_read_failure, StoreExecutorError};
+    let stale = committed_read_failure(ErasureHostErrorV1::ModeBindingStale);
+    assert!(matches!(
+        stale,
+        ActionCommandError::Executor(StoreExecutorError::Store(
+            pos_core::CoreError::ModeBindingStale
+        ))
+    ));
+    for failure in [
+        ErasureHostErrorV1::AccessFrozen,
+        ErasureHostErrorV1::AdapterFailure,
+    ] {
+        let answer = committed_read_failure(failure);
+        assert!(
+            matches!(answer, ActionCommandError::Unavailable),
+            "{failure:?}"
+        );
+    }
+}
+
+/// An Event the Timeline does not hold, and a Timeline the store does not
+/// hold, both leave the commit indeterminate.
+#[test]
+fn an_unreadable_committed_event_is_unavailable() -> TestResult {
+    let mut host = host()?;
+    let mut sender = host.command_sender()?;
+    let held = sender.create_timeline("held")?.id();
+    let unknown = TimelineId::new();
+    for timeline in [held, unknown] {
+        let read = crate::executor::committed_event(&mut sender, timeline, EventId::new());
+        assert!(matches!(read, Err(ActionCommandError::Unavailable)));
+    }
+    Ok(())
+}

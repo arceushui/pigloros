@@ -430,8 +430,8 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
 The rules below define the Gateway's cache behavior and the client behavior required by v1. A
 *managed representation* is any response body of a protected loopback operation: a Timeline's
 Events, a Session, a consent, a Scenario Room, Preference or OptionSpec
-revision, a Decision Preview or its admission receipt, an erasure receipt or projection, and every
-problem.
+revision, a Decision Preview or its admission receipt, a simulated-action receipt, an erasure
+receipt or projection, and every problem.
 
 1. **The Gateway marks every answer `no-store`.** Every response of every operation, problems
    included, carries `Cache-Control: no-store` (the required `CacheControl` response header of
@@ -457,8 +457,10 @@ problem.
 4. **Withheld members.** A representation that mixes erased and kept members reports each
    erased member in `availability.withheld` as `{member, reason: "deleted"}`, with
    `availability.state` `partial`, or `unavailable` when nothing is left to show. A `degraded`
-   Decision Preview withholds `/recommendation` with reason `deleted` and state `partial`; every
-   other erased resource is wholly refused as in rule 3, so its `availability` withholds nothing.
+   Decision Preview withholds `/recommendation` with reason `deleted` and state `partial`, and
+   a Decision Preview whose factual Timeline is erased withholds `/last_action` the same way;
+   every other erased resource is wholly refused as in rule 3, so its `availability` withholds
+   nothing.
 5. **`Clear-Site-Data` is not sent.** The `Clear-Site-Data` response header (W3C) is a browser
    mechanism and only a precedent for rule 3: the Gateway never sends it, and a client must not
    wait for it.

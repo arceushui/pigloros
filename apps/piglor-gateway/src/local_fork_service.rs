@@ -424,7 +424,7 @@ async fn serve_started(
     erasure: LocalErasureStartV1,
 ) -> Result<(), ServeError> {
     let addr = mode.tcp_addr();
-    hold_action_admission(&gateway);
+    let held = hold_action_admission(&gateway);
     let app = bound_router(
         router_for_addr(
             addr,
@@ -448,7 +448,7 @@ async fn serve_started(
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
-    let maintenance = spawn_receipt_maintenance(&gateway);
+    let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(addr);
     let serve_result = axum::serve(tcp, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))

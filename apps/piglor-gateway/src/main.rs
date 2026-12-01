@@ -750,7 +750,7 @@ async fn serve_gateway(
     let addr = mode.tcp_addr();
     // Action admission is held before any route exists and released by the
     // first completed receipt purge.
-    hold_action_admission(&gateway);
+    let held = hold_action_admission(&gateway);
     let app = bound_router(
         router_for_addr(
             addr,
@@ -769,7 +769,7 @@ async fn serve_gateway(
     // The Local erasure driver and the receipt maintenance run once the
     // listener is bound and stop before the executor drains.
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
-    let maintenance = spawn_receipt_maintenance(&gateway);
+    let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(addr);
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))

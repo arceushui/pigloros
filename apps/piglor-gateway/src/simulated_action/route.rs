@@ -99,7 +99,7 @@ fn event_type_problem(event_type: &str) -> ProblemV1 {
         ProblemV1::new(
             ProblemCodeV1::UnsupportedVersion,
             StatusCode::BAD_REQUEST,
-            "unsupported world.action version",
+            "unknown event type",
         )
     } else {
         invalid_request("event_type must be world.action.v1")
@@ -118,7 +118,7 @@ fn checked_body(body: &Value) -> Result<SimulatedActionBodyV1, ProblemV1> {
         return Err(event_type_problem(&body.event_type));
     }
     if body.capability != SIMULATED_ACTION_CAPABILITY {
-        return Err(invalid_request("capability must be world.action.v1.submit"));
+        return Err(invalid_request("only simulated actions are accepted"));
     }
     Ok(body)
 }

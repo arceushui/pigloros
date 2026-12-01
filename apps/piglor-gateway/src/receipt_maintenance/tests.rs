@@ -24,21 +24,21 @@ struct Step {
     ends: Result<bool, ()>,
 }
 
-fn done(takes: Duration) -> Step {
+const fn done(takes: Duration) -> Step {
     Step {
         takes,
         ends: Ok(false),
     }
 }
 
-fn more(takes: Duration) -> Step {
+const fn more(takes: Duration) -> Step {
     Step {
         takes,
         ends: Ok(true),
     }
 }
 
-fn failed() -> Step {
+const fn failed() -> Step {
     Step {
         takes: Duration::ZERO,
         ends: Err(()),
@@ -93,15 +93,11 @@ async fn pass_of(port: &ScriptedPort) -> PassReportV1 {
     run_pass(port, Instant::now(), BUDGETS).await
 }
 
-fn failure_of(report: &PassReportV1) -> Option<PassFailureV1> {
-    report.failure
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_pass_deletes_batches_until_none_remain() {
     let port = ScriptedPort::of([more(MS), more(MS), done(MS)]);
     let report = pass_of(&port).await;
-    assert_eq!(failure_of(&report), None);
+    assert_eq!(report.failure, None);
     assert_eq!((report.batches, report.removed, report.attempts), (3, 3, 3));
     assert!(!report.more_may_remain);
 }
@@ -111,20 +107,20 @@ async fn a_pass_starts_inside_its_jitter_budget_or_fails() {
     let port = ScriptedPort::of([]);
     let inside = Instant::now() - BUDGETS.jitter;
     let report = run_pass(&port, inside, BUDGETS).await;
-    assert_eq!(failure_of(&report), None);
+    assert_eq!(report.failure, None);
     let past = Instant::now() - BUDGETS.jitter - MS;
     let report = run_pass(&port, past, BUDGETS).await;
-    assert_eq!(failure_of(&report), Some(PassFailureV1::Jitter));
+    assert_eq!(report.failure, Some(PassFailureV1::Jitter));
     assert_eq!(report.batches, 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_batch_gets_the_store_inside_its_lock_wait_budget_or_fails() {
     let inside = ScriptedPort::of([done(Duration::from_millis(299_999))]);
-    assert_eq!(failure_of(&pass_of(&inside).await), None);
+    assert_eq!(pass_of(&inside).await.failure, None);
     let past = ScriptedPort::of([done(BUDGETS.lock_wait + MS)]);
     let report = pass_of(&past).await;
-    assert_eq!(failure_of(&report), Some(PassFailureV1::LockWait));
+    assert_eq!(report.failure, Some(PassFailureV1::LockWait));
     assert_eq!(report.batches, 0);
 }
 
@@ -132,10 +128,10 @@ async fn a_batch_gets_the_store_inside_its_lock_wait_budget_or_fails() {
 async fn the_batches_drain_inside_their_budget_or_fail() {
     let minute = Duration::from_mins(1);
     let inside = ScriptedPort::of([more(minute * 4), more(minute * 4), done(minute * 2)]);
-    assert_eq!(failure_of(&pass_of(&inside).await), None);
+    assert_eq!(pass_of(&inside).await.failure, None);
     let past = ScriptedPort::of([more(minute * 4), more(minute * 4), done(minute * 2 + MS)]);
     let report = pass_of(&past).await;
-    assert_eq!(failure_of(&report), Some(PassFailureV1::Drain));
+    assert_eq!(report.failure, Some(PassFailureV1::Drain));
     assert_eq!(report.batches, 3);
 }
 
@@ -144,33 +140,42 @@ async fn failed_batches_retry_with_backoff_inside_their_budget() {
     let port = ScriptedPort::of([failed(), failed(), failed(), done(MS)]);
     let started = Instant::now();
     let report = pass_of(&port).await;
-    assert_eq!(failure_of(&report), None);
+    assert_eq!(report.failure, None);
     assert_eq!((report.batches, report.attempts), (1, 4));
     assert_eq!(started.elapsed(), Duration::from_secs(1 + 2 + 4) + MS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_calls_count_toward_the_retry_budget() {
+    let slow = Step {
+        takes: Duration::from_mins(4),
+        ends: Err(()),
+    };
+    let port = ScriptedPort::of([slow, slow, slow]);
+    let report = pass_of(&port).await;
+    assert_eq!(report.failure, Some(PassFailureV1::Retry));
+    assert_eq!(report.attempts, 2);
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_retry_budget_ends_a_pass_that_keeps_failing() {
     let port = ScriptedPort::of(std::iter::repeat_n(failed(), 40));
     let report = pass_of(&port).await;
-    assert_eq!(failure_of(&report), Some(PassFailureV1::Retry));
+    assert_eq!(report.failure, Some(PassFailureV1::Retry));
     assert_eq!((report.batches, report.attempts), (0, 10));
     let tight = PassBudgetsV1 {
         retry: Duration::from_secs(1 + 2 + 4),
         ..BUDGETS
     };
     let inside = ScriptedPort::of([failed(), failed(), failed(), done(MS)]);
-    assert_eq!(
-        failure_of(&run_pass(&inside, Instant::now(), tight).await),
-        None
-    );
+    assert_eq!(run_pass(&inside, Instant::now(), tight).await.failure, None);
     let tighter = PassBudgetsV1 {
         retry: Duration::from_secs(1 + 2 + 3),
         ..BUDGETS
     };
     let past = ScriptedPort::of([failed(), failed(), failed(), done(MS)]);
     let report = run_pass(&past, Instant::now(), tighter).await;
-    assert_eq!(failure_of(&report), Some(PassFailureV1::Retry));
+    assert_eq!(report.failure, Some(PassFailureV1::Retry));
 }
 
 #[test]
@@ -261,13 +266,14 @@ fn the_status_line_names_only_the_enumerated_fields() {
          attempts=3 batches=2 removed=5 more_may_remain=false \
          last_success_age_secs=90 readiness=unready"
     );
-    assert_eq!(
-        status
-            .after(&failure, now)
-            .line(&failure, "startup", now)
-            .matches("last_success_age_secs=never")
-            .count(),
-        1
+    let unfinished = status.after(&failure, now).line(&failure, "startup", now);
+    assert!(
+        unfinished.contains("state=startup_catch_up"),
+        "{unfinished}"
+    );
+    assert!(
+        unfinished.contains("last_success_age_secs=never"),
+        "{unfinished}"
     );
 }
 
@@ -307,9 +313,9 @@ async fn wait_ready(gateway: &Gateway) -> bool {
 #[tokio::test]
 async fn the_installed_worker_releases_a_gateway_after_its_first_pass() -> Result<(), String> {
     let gateway = memory_gateway()?;
-    hold_action_admission(&gateway);
+    let held = hold_action_admission(&gateway);
     assert!(!gateway.action_readiness.admission_ready());
-    let running = spawn_receipt_maintenance(&gateway);
+    let running = spawn_receipt_maintenance(&gateway, held);
     assert!(wait_ready(&gateway).await);
     running.stop().await;
     let shut = gateway.shutdown().await;
@@ -324,8 +330,8 @@ async fn the_worker_ends_with_its_executor() -> Result<(), String> {
         .shutdown()
         .await
         .map_err(|error| error.to_string())?;
-    hold_action_admission(&gateway);
-    let running = spawn_receipt_maintenance(&gateway);
+    let held = hold_action_admission(&gateway);
+    let running = spawn_receipt_maintenance(&gateway, held);
     sleep(Duration::from_millis(50)).await;
     assert!(running.task.is_finished());
     assert!(!gateway.action_readiness.admission_ready());

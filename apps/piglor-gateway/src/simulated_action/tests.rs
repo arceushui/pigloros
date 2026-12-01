@@ -196,7 +196,7 @@ fn the_factual_timeline_identity_is_derived_from_the_preview() -> TestResult {
 
 /// The value of `result`; a fixture failure ends the test with its Debug
 /// text (these tests end with an explicit shutdown, so they cannot use `?`).
-pub(super) fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| {
         use std::io::Write as _;
         // `resume_unwind` skips the panic hook, so the text is written first.
@@ -235,7 +235,7 @@ async fn submit_on(
 }
 
 /// The outcome of an action the Gateway must commit or recover.
-pub(super) async fn commit_on(
+async fn commit_on(
     gateway: &Gateway,
     preview_id: EventId,
     key: &str,

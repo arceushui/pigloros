@@ -136,7 +136,7 @@ struct PassV1<'port, P> {
     report: PassReportV1,
     /// The failed batches so far.
     failures: u32,
-    /// The time spent waiting after failed batches.
+    /// The time spent in failed batches and waiting after them.
     retry_spent: Duration,
 }
 
@@ -145,16 +145,18 @@ impl<P: ReceiptPurgeV1> PassV1<'_, P> {
     /// retry, or the failure that ends the pass.
     async fn attempt(&mut self) -> Result<Option<PurgeOutcome>, PassFailureV1> {
         self.report.attempts += 1;
+        let began = Instant::now();
         match timeout(self.budgets.lock_wait, self.port.purge(BATCH_ROWS)).await {
             Err(_) => Err(PassFailureV1::LockWait),
             Ok(Ok(outcome)) => Ok(Some(outcome)),
-            Ok(Err(_)) => self.back_off().await.map(|()| None),
+            Ok(Err(_)) => self.back_off(began).await.map(|()| None),
         }
     }
 
-    /// Wait before the next attempt, unless that wait would use more than
-    /// the retry budget.
-    async fn back_off(&mut self) -> Result<(), PassFailureV1> {
+    /// Wait before the next attempt, unless the failed call that began at
+    /// `began` and that wait would use more than the retry budget.
+    async fn back_off(&mut self, began: Instant) -> Result<(), PassFailureV1> {
+        self.retry_spent += began.elapsed();
         let doublings = self.failures.min(BACKOFF_DOUBLINGS);
         let wait = INITIAL_BACKOFF
             .saturating_mul(1 << doublings)
@@ -229,7 +231,7 @@ pub(crate) async fn run_pass<P: ReceiptPurgeV1>(
 /// The worker's place in its life, as a status line names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerStateV1 {
-    /// No pass has succeeded yet.
+    /// The startup pass has not succeeded yet.
     StartupCatchUp,
     /// The last pass succeeded.
     Ready,
@@ -279,13 +281,21 @@ impl SupervisorStatusV1 {
     const fn after(self, report: &PassReportV1, now: Instant) -> Self {
         let ready = report.failure.is_none();
         Self {
-            state: if ready {
-                WorkerStateV1::Ready
-            } else {
-                WorkerStateV1::Retrying
-            },
+            state: self.next_state(ready),
             startup: false,
             last_success: if ready { Some(now) } else { self.last_success },
+        }
+    }
+
+    /// The state after a pass that was `ready` or not: a worker that has
+    /// not yet succeeded is still catching up.
+    const fn next_state(&self, ready: bool) -> WorkerStateV1 {
+        if ready {
+            WorkerStateV1::Ready
+        } else if self.startup {
+            WorkerStateV1::StartupCatchUp
+        } else {
+            WorkerStateV1::Retrying
         }
     }
 
@@ -349,16 +359,26 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
     }
 }
 
+/// The proof that a Gateway's action admission is held unready: the one way
+/// to spawn its receipt maintenance.
+#[must_use]
+pub struct ReceiptMaintenanceHeldV1(());
+
 /// Hold `gateway`'s action admission unready until the supervisor's first
 /// pass succeeds. The supervisor does not run yet.
-pub fn hold_action_admission(gateway: &Gateway) {
+pub fn hold_action_admission(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
     gateway.action_readiness.set_ready(false);
+    ReceiptMaintenanceHeldV1(())
 }
 
-/// Spawn the one worker of `gateway`; it ends with the Gateway's executor or
-/// when [`ReceiptMaintenanceTaskV1::stop`] aborts it.
+/// Spawn the one worker of `gateway` once its admission is held; it ends with
+/// the Gateway's executor or when [`ReceiptMaintenanceTaskV1::stop`] aborts it.
 #[must_use]
-pub fn spawn_receipt_maintenance(gateway: &Gateway) -> ReceiptMaintenanceTaskV1 {
+pub fn spawn_receipt_maintenance(
+    gateway: &Gateway,
+    held: ReceiptMaintenanceHeldV1,
+) -> ReceiptMaintenanceTaskV1 {
+    drop(held);
     let executor = gateway.store.downgrade();
     let source = move || executor.upgrade().filter(StoreExecutor::is_ready);
     ReceiptMaintenanceTaskV1 {

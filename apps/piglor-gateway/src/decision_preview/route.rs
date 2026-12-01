@@ -334,7 +334,7 @@ fn withheld_member(member: &str, reason: &str) -> Value {
 }
 
 /// The `availability` report of the withheld members `withheld`.
-fn availability_json(withheld: &[Value]) -> Value {
+pub(crate) fn availability_json(withheld: &[Value]) -> Value {
     let state = if withheld.is_empty() {
         "available"
     } else {
@@ -344,7 +344,7 @@ fn availability_json(withheld: &[Value]) -> Value {
 }
 
 /// The withheld `/last_action` of a last action the read cannot show.
-fn withheld_last_action(last_action: &LastSimulatedActionV1) -> Option<Value> {
+pub(crate) fn withheld_last_action(last_action: &LastSimulatedActionV1) -> Option<Value> {
     match last_action {
         LastSimulatedActionV1::Absent | LastSimulatedActionV1::Receipt(_) => None,
         LastSimulatedActionV1::Unavailable => Some(withheld_member("/last_action", "unavailable")),
