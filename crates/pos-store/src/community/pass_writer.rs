@@ -72,7 +72,7 @@ use zeroize::Zeroizing;
 
 use super::erasure_budget::{CommunityErasureBudgetPortV1, CommunityPendingReservationV1};
 use super::memory_domain::MemoryCommunityDomainV1;
-use super::observation::{fork_segments, EVENT_READ_BOUNDS};
+use super::observation::{fork_cuts, fork_segments, CommunityObservationCutV1, EVENT_READ_BOUNDS};
 use super::pass_install::{reservation_horizons, CommunityReservationHorizonsV1};
 use super::pass_planner::{
     admit_caps, decision_bound, trace_room, CommunityPassCapsV1, CommunityPassReadPortV1,
@@ -99,7 +99,9 @@ pub struct CommunityMintedObservationV1 {
     /// Its Observation CPN1.
     pub reference: CommunityNativeNodeReferenceV1,
     /// What its records add to T's selected closure until a Commit binds
-    /// them (R11.3(3)).
+    /// them (R11.3(3)). It is the quote's, measured at the 9-byte
+    /// unallocated producer ordinal, an upper bound, while `additions` are
+    /// the actual counts of the records minted at the allocated ordinal.
     pub graph: CommunityPassGraphTermsV1,
     /// Its actual additions to the recorded set, added in the Reserve
     /// transaction and kept when the pass Aborts (R10.3(6)).
@@ -117,19 +119,6 @@ pub struct CommunityMintedObservationV1 {
     /// The cut its CPE1 observes: the writer compares it with the store
     /// (R9.7 step 6) and keeps it with the observation for a later reuse.
     pub cut: CommunityObservationCutV1,
-}
-
-/// The Event history a materialization's CPE1 observes (ADR-129 R9.3, R9.7).
-#[derive(Clone)]
-pub struct CommunityObservationCutV1 {
-    /// `through_seq`, which must still be T's Logical Head.
-    pub through_seq: u64,
-    /// The chain hash at each owning Timeline's cut: T at `through_seq` and
-    /// every Fork-prefix source at its immutable Fork cut. The writer
-    /// derives which are required from the topology, so a missing entry
-    /// refuses; an entry for any other Timeline or sequence is inert and is
-    /// never compared.
-    pub chain_heads: Vec<(TimelineId, u64, Hash)>,
 }
 
 /// One Reserve's writer inputs, from the planner's quote and the call.
@@ -548,12 +537,7 @@ impl MemoryCommunityDomainV1 {
             .logical_head(timeline)
             .is_ok_and(|head| head.as_u64() == cut.through_seq);
         fork_segments(events, timeline, EVENT_READ_BOUNDS.max_fork_depth()).and_then(|segments| {
-            // A segment starts one after its Fork cut, so a source's cut is
-            // the next segment's start less one.
-            let prefix_holds = segments
-                .iter()
-                .zip(segments.iter().skip(1))
-                .all(|(source, child)| observed(source.0, child.1 - 1));
+            let prefix_holds = fork_cuts(&segments).all(|(source, seq)| observed(source, seq));
             if head_holds && observed(timeline, cut.through_seq) && prefix_holds {
                 Ok(())
             } else {

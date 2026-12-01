@@ -14,12 +14,13 @@ use pos_core::store::EventStore;
 use pos_core::{AuthorityTrustRootSealV1, Hash};
 use zeroize::Zeroizing;
 
+use super::super::observation::CommunityObservationCutV1;
 use super::super::pass_install::{CommunityHorizonPolicyV1, CommunityOwnerHorizonsV1};
 use super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassStatusV1};
 use super::super::pass_state::CommunityRetainedObservationV1;
 use super::super::pass_writer::{
-    community_reserve_selection_v1, CommunityObservationCutV1, CommunityReserveInputV1,
-    CommunityReservePassFactsV1, CommunityStagedReserveV1,
+    community_reserve_selection_v1, CommunityReserveInputV1, CommunityReservePassFactsV1,
+    CommunityStagedReserveV1,
 };
 use super::super::private_hash::scope_set_digest;
 use super::super::sealer::SealedMetadataV1;

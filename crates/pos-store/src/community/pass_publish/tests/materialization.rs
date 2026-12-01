@@ -25,9 +25,9 @@ use pos_core::{
 use zeroize::Zeroizing;
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
+use super::super::super::observation::CommunityObservationCutV1;
 use super::super::super::pass_writer::{
-    CommunityMintedObservationV1, CommunityObservationCutV1, CommunityReserveInputV1,
-    CommunityStagedReserveV1,
+    CommunityMintedObservationV1, CommunityReserveInputV1, CommunityStagedReserveV1,
 };
 use super::super::super::sealer::SealedMetadataV1;
 use super::super::super::vault::VaultKeyV1;
