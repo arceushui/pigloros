@@ -42,7 +42,7 @@ use crate::{
     simulated_action::{
         factual_timeline_id, DecisionPreviewActionsV1, LastSimulatedActionV1,
         SimulatedActionErrorV1, SimulatedActionOutcomeV1, SimulatedActionReceiptV1,
-        FACTUAL_TIMELINE_NAME, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
+        SimulatedRefusalV1, FACTUAL_TIMELINE_NAME, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
     },
     AdmittedAction, GatewayError, EVENT_TYPE_ACTION, MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES,
 };
@@ -451,7 +451,7 @@ fn open_factual(
     let held = factual_timelines_of(host, events, commit.principal_id)?;
     if held >= MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
         return Err(SimulatedCommitErrorV1::Refused(
-            SimulatedActionErrorV1::FactualTimelineLimit,
+            SimulatedRefusalV1::FactualTimelineLimit.into(),
         ));
     }
     require_factual_root_headroom(host, &commit.limits)?;

@@ -29,7 +29,9 @@ code currently does.
 | **Scenario Room** | `apps/piglor-gateway`, `pos-runtime` | A user-configured simulation context with explicit inputs and immutable revisions. |
 | **Preference** | `apps/piglor-gateway`, `pos-plugin-persona` | A set of weighted dimensions used to score options. |
 | **OptionSpec** | `apps/piglor-gateway` | A user-authored option with a label, tags, lean hint, and optional coordinates. |
-| **Decision Preview** | `apps/piglor-gateway`, `pos-runtime` | A Gateway resource that scores OptionSpec revisions against a Preference and Scenario Room. The release composition currently has no installed execution profile, so fresh preview creation fails closed. |
+| **Decision Preview** | `apps/piglor-gateway`, `pos-runtime` | A Gateway resource that scores OptionSpec revisions against a Preference and Scenario Room. The release composition currently has no installed execution profile, so fresh preview creation fails closed. A committed preview also owns a Factual Timeline, to which Simulated Actions are submitted; the release composition installs no World catalogue, so every Simulated Action is refused. |
+| **Factual Timeline** | `apps/piglor-gateway` | The per-preview, actor-owned root Timeline whose ID is derived from the preview. The first `submitSimulatedAction` attempt creates it, and Simulated Actions are appended to it. |
+| **Simulated Action** | `apps/piglor-gateway`, `pos-runtime` | A `world.action.v1` ProposedAction admitted by `submitSimulatedAction`. It changes simulation state only and is never Actuation. |
 | **Match Score** | `pos-runtime` | An integer micro-unit score from matching an option's tags to Preference dimensions. |
 | **Recommendation** | `pos-runtime` | The option with the strongest Match Score. The Gateway reports a toss-up when the score margin is below 20,000 micro-units and insufficient evidence when no dimension matches. |
 | **Society Signal** | `plugins/society` | A `society.signal` Event that records a value for a social dimension. |
