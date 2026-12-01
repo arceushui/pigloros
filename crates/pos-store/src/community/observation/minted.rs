@@ -16,8 +16,8 @@ impl CommunityObservationSourcesV1 {
     /// The token a Reserve that mints this materialization carries.
     ///
     /// `retained` is the set of CES1s an earlier materialization holds, the
-    /// same slice given to [`Self::protect_sources`]; the caller filters it by
-    /// horizon first, as nothing here judges a retained CES1's horizon.
+    /// same slice given to [`Self::protect_sources`]. The writer judges each
+    /// one's horizon against the pass's.
     /// `sizes` is the pass quote's ([`Self::quote_terms`]) and `records` are
     /// the stage-2 records minted from this same value at the allocated
     /// producer ordinal.

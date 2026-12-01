@@ -114,8 +114,8 @@ pub struct CommunityMintedObservationV1 {
     /// Its scope rows (R11.4(3)).
     pub scope: Vec<CommunityScopeMemberV1>,
     /// The horizon of the new records alone, which every one of them ends
-    /// at, kept for a later reuse. A retained CES1's own horizon is the
-    /// caller's check.
+    /// at, kept for a later reuse. A retained CES1's own horizon is judged
+    /// at publication.
     pub not_after_micros: u64,
     /// The cut its CPE1 observes: the writer compares it with the store
     /// (R9.7 step 6) and keeps it with the observation for a later reuse.

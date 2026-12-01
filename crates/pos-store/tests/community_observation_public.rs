@@ -1060,6 +1060,7 @@ fn held(
         edge: edge(digest, hash(0xd0)),
         owner_reference: hash(0xd1),
         source_scope_binding_digest: hash(0xd2),
+        evidence_not_after_micros: u64::MAX,
     })
 }
 
@@ -1194,6 +1195,23 @@ fn a_retained_ces1_that_is_no_row_of_the_cut_is_refused() -> TestResult {
         sources.minted(&sizes, &[stranger], &records).err(),
         Some(Error::InvalidBinding)
     );
+    Ok(())
+}
+
+#[test]
+fn a_cohort_key_is_supplied_only_for_a_timeline_with_a_fresh_ces1() -> TestResult {
+    let installed = Installed::new(vec![RULE])?;
+    let full = history(3, EVENT_TYPE, None)?;
+    let sources = prepare(&full, &installed, cheap(&full))??;
+    let every: Vec<_> = (0..3)
+        .map(|index| held(&sources, index))
+        .collect::<Fallible<_>>()?;
+    assert_eq!(sources.fresh_timelines(&[]), [full.root]);
+    assert_eq!(sources.fresh_timelines(&every[..2]), [full.root]);
+    assert!(sources.fresh_timelines(&every).is_empty());
+    let empty = history(0, EVENT_TYPE, None)?;
+    let none = prepare(&empty, &installed, cheap(&empty))??;
+    assert!(none.fresh_timelines(&[]).is_empty());
     Ok(())
 }
 
@@ -2230,6 +2248,7 @@ fn retained_source(minted: &Minted, index: usize) -> Fallible<CommunityRetainedS
         edge: edge_of(&minted.ces[index]),
         owner_reference: community_catalogue_owner_reference_v1(minted.root, GENERATION)?,
         source_scope_binding_digest: minted.scope,
+        evidence_not_after_micros: u64::MAX,
     })
 }
 
@@ -2632,6 +2651,7 @@ fn grouped_fixture() -> Fallible<Grouped> {
             edge: edge(adr_h("CES1", bytes), *registration),
             owner_reference: owner,
             source_scope_binding_digest: scope,
+            evidence_not_after_micros: u64::MAX,
         })
         .collect();
     let operation_id = sources.operation_id();
@@ -3893,6 +3913,7 @@ fn earlier_sources(
         edge: edge_of(&record),
         owner_reference: community_catalogue_owner_reference_v1(root, GENERATION)?,
         source_scope_binding_digest: scope,
+        evidence_not_after_micros: u64::MAX,
     }])
 }
 

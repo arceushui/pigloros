@@ -53,6 +53,7 @@ use pos_core::{
 };
 use zeroize::Zeroizing;
 
+use super::extractor::CommunityRetainedSourceV1;
 use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
@@ -876,6 +877,23 @@ impl CommunityObservationSourcesV1 {
     #[must_use]
     pub fn owning_timelines(&self) -> &[TimelineId] {
         &self.owning_timelines
+    }
+
+    /// The sorted owning Timelines with a CES1 not in `retained`: the only
+    /// ones whose cohort key a Reserve supplies, as a key no record names is
+    /// refused.
+    #[must_use]
+    pub fn fresh_timelines(&self, retained: &[CommunityRetainedSourceV1]) -> Vec<TimelineId> {
+        self.owning_timelines
+            .iter()
+            .copied()
+            .filter(|timeline| {
+                self.sources.iter().any(|source| {
+                    source.member.source_timeline == *timeline
+                        && retained.iter().all(|held| held.digest != source.digest)
+                })
+            })
+            .collect()
     }
 
     /// The materialization's share of the pass quote (ADR-129 revisions 10

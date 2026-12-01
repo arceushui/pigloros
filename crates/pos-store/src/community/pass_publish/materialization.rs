@@ -38,8 +38,9 @@ use super::PreparedReserveV1;
 /// inventory generation of the CAU1 and every COA1, the sealed records' bindings to the
 /// batch, the decision each cohort key is bound to, and the catalogue rows of retained
 /// CES1s. It cannot recompute the token's `additions`, `graph`, `scope` and
-/// `scope_reference`, the CSB1, CPV1 and CAU1 fields derived from the planner, profile
-/// and budget, or a retained CES1's horizon; the caller must derive and check those.
+/// `scope_reference`, or the CSB1, CPV1 and CAU1 fields derived from the planner, profile
+/// and budget; the caller must derive and check those. It judges each retained CES1's
+/// horizon against the pass's.
 ///
 /// No CNT1 or counter row is sealed here.
 pub struct CommunityObservationPublicationV1 {
@@ -105,6 +106,7 @@ impl MemoryCommunityDomainV1 {
     /// that is not the batch's (its coordinates, operation, objects, horizon,
     /// decision rows or `input_identity`), a cohort key bound to no decision,
     /// and a retained CES1 whose catalogue row is of another class or digest.
+    /// `EvidenceExpired` for a retained CES1 whose horizon is below the pass's.
     /// `EvidenceUnavailable` for a CAU1 or a COA1 of another inventory
     /// generation (the first of the binding checks, so a generation that
     /// moved is never a misbinding of the records), a retained CES1 nobody catalogued and a Timeline without
@@ -155,6 +157,7 @@ impl MemoryCommunityDomainV1 {
         let request = check_facts(minted, observation, &sealed)?;
         self.check_authority((staged, minted), observation, &sealed)?;
         self.check_catalogued(staged, observation)?;
+        check_retained_horizon(staged, observation)?;
         Ok(request)
     }
 
@@ -360,6 +363,26 @@ fn check_counted(
         Ok(())
     } else {
         Err(Error::InvalidBinding)
+    }
+}
+
+/// Every retained CES1 outlives the pass: its horizon is at least the pass's.
+///
+/// # Errors
+/// Returns `EvidenceExpired` for one that ends before it.
+fn check_retained_horizon(
+    staged: &CommunityStagedReserveV1,
+    observation: &CommunityObservationPublicationV1,
+) -> Result<(), Error> {
+    let horizon = staged.record.reserved.generation_horizon_micros;
+    if observation
+        .retained_sources
+        .iter()
+        .all(|retained| retained.evidence_not_after_micros >= horizon)
+    {
+        Ok(())
+    } else {
+        Err(Error::EvidenceExpired)
     }
 }
 

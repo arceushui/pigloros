@@ -427,6 +427,7 @@ fn retained_of(
         },
         owner_reference: fields.owner_reference,
         source_scope_binding_digest: fields.source_scope_binding_digest,
+        evidence_not_after_micros: HORIZON,
     };
     Ok((retained, catalogue_row_of(&record)?))
 }
@@ -1356,6 +1357,29 @@ fn a_cut_with_events_publishes_its_cohort_keys_and_the_quoted_count() -> TestRes
         // The failure cohort key joins the materialization's keys.
         assert_eq!(domain.keys.len() as u64, before.0 as u64 + 1 + keys);
         assert_eq!(registered(domain)?, held + rows_published);
+    }
+    Ok(())
+}
+
+/// A retained CES1 is reused only when it reaches the pass's horizon.
+#[test]
+fn a_retained_ces_must_reach_the_pass_horizon() -> TestResult {
+    for (shortfall, verdict) in [(0, Ok(())), (1, Err(Error::EvidenceExpired))] {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        append_events(&mut case, 2)?;
+        let (staged, mut observation, _) = minted_over(&mut case, &rows, (None, true))?;
+        let horizon = staged.record.reserved.generation_horizon_micros;
+        observation.retained_sources[0].evidence_not_after_micros = horizon - shortfall;
+        let publication = publication(&case.profile, &case.policy);
+        let domain = &mut case.domain.world.domain;
+        let before = (snapshot(domain), registered(domain)?);
+        let published = domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation));
+        assert_eq!(published, verdict, "shortfall {shortfall}");
+        if verdict.is_err() {
+            assert_eq!((snapshot(domain), registered(domain)?), before);
+        }
     }
     Ok(())
 }
