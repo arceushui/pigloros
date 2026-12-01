@@ -937,8 +937,12 @@ impl ActionCommandError {
     /// The action path cannot answer now: receipt maintenance holds
     /// admission, or the committed Event its receipt names could not be read.
     /// The action may still have committed, so an identical retry resolves
-    /// it. It is answered as the admission's host-contract failure, a
-    /// retryable `503`.
+    /// it.
+    ///
+    /// It borrows the admission's host-contract failure with its `Incomplete`
+    /// payload only because that failure is already answered as a retryable
+    /// `503`; nothing else depends on the choice, and the payload does not say
+    /// the pipeline contract was incomplete.
     pub(crate) const fn unavailable() -> Self {
         Self::Admission(HumanActionAdmissionErrorV1::HostContract(
             pos_core::PipelineContractErrorV1::Incomplete,

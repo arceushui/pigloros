@@ -400,14 +400,18 @@ fn a_failed_committed_read_is_indeterminate_unless_the_binding_is_stale() {
         ErasureHostErrorV1::AdapterFailure,
     ] {
         let answer = committed_read_failure(failure);
-        assert!(
-            matches!(
-                answer,
-                ActionCommandError::Admission(HumanActionAdmissionErrorV1::HostContract(_))
-            ),
-            "{failure:?}"
-        );
+        assert!(is_unavailable(&answer), "{failure:?}");
     }
+}
+
+/// Whether `error` is the unavailable action path.
+fn is_unavailable(error: &ActionCommandError) -> bool {
+    matches!(
+        error,
+        ActionCommandError::Admission(HumanActionAdmissionErrorV1::HostContract(
+            PipelineContractErrorV1::Incomplete
+        ))
+    )
 }
 
 /// A host that holds one Timeline.
@@ -426,12 +430,7 @@ fn an_unreadable_committed_event_is_unavailable() -> TestResult {
     let unknown = TimelineId::new();
     for timeline in [held, unknown] {
         let read = crate::executor::committed_event(&mut sender, timeline, EventId::new());
-        assert!(matches!(
-            read,
-            Err(ActionCommandError::Admission(
-                HumanActionAdmissionErrorV1::HostContract(_)
-            ))
-        ));
+        assert!(read.err().is_some_and(|error| is_unavailable(&error)));
     }
     Ok(())
 }
