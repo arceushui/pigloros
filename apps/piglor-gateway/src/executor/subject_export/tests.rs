@@ -5,22 +5,26 @@
 use std::{fmt::Debug, io::Write};
 
 use pos_core::{
-    ErasureRecoveryLimitsV1, ErasureReplayClaimV1, GatewayModeBindingHostV1,
+    ErasureRecoveryLimitsV1, ErasureReplayClaimV1, EventStore, GatewayModeBindingHostV1,
     GatewayModeProfileRefV1, GatewayRevisionKindV1,
 };
+use pos_runtime::ErasureCoordinatorCompositionV1;
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
     export_claim_entity_v1, subject_export_claim_key_v1, ExportWithheldReasonV1,
     SubjectExportLifecycleV1, EXPORT_READ_CHUNK_EVENTS_V1, MAX_EXPORT_MEMBER_BYTES_V1,
 };
-use pos_store::StoreConfig;
+use pos_store::{sqlite::SqliteStore, StoreConfig};
 use ulid::Ulid;
 
 use super::*;
 use crate::{
     executor::decision_preview::tests::{erase, raw_revision},
     host_timelines::HostTimelinesV1,
-    mode_profile::{test_attach_host, test_binding, test_bound_host, GatewayModeProfileIdV1},
+    mode_profile::{
+        bind_test_store, test_attach_host, test_binding, test_bound_host, GatewayModeProfileIdV1,
+    },
+    startup::{open_recovered_erasure_host, GatewayHostStoreV1},
 };
 
 /// The Principal of every fixture claim.
@@ -526,8 +530,8 @@ fn a_freeze_before_the_cut_pins_the_member_unavailable() {
     );
 }
 
-/// A Fork of a frozen root is still part of the cut, and the frozen root is
-/// pinned unavailable.
+/// A Fork of a frozen root stays in the cut, in ascending order, and both
+/// are pinned unavailable: the Fork's read runs inside its frozen ancestry.
 #[test]
 fn a_fork_of_a_frozen_root_stays_in_the_cut() {
     let mut host = export_host();
@@ -546,24 +550,107 @@ fn a_fork_of_a_frozen_root_stays_in_the_cut() {
         &export_admission_of(ExportLimitsV1::SERVED),
     ))
     .must();
-    let mut ids: Vec<TimelineId> = admitted
-        .claim
+    let mut ascending = [root, fork];
+    ascending.sort();
+    assert_eq!(pinned_ids(&admitted.claim), ascending);
+    assert_pinned_unavailable(&admitted.claim, root, 0);
+    assert_pinned_unavailable(&admitted.claim, fork, 0);
+}
+
+/// The identifiers of a claim's pinned Timelines, in claim order.
+fn pinned_ids(claim: &ExportClaimV1) -> Vec<TimelineId> {
+    claim
         .timelines
         .iter()
         .map(|timeline| timeline.timeline_id)
-        .collect();
-    ids.sort();
-    let mut expected = vec![root, fork];
-    expected.sort();
-    assert_eq!(ids, expected);
-    let pinned_root = admitted
-        .claim
+        .collect()
+}
+
+/// Assert that `claim` pins `id` unavailable at creation with `head`.
+fn assert_pinned_unavailable(claim: &ExportClaimV1, id: TimelineId, head: u64) {
+    let pinned = claim
         .timelines
         .iter()
-        .find(|timeline| timeline.timeline_id == root)
-        .ok_or("the root is pinned")
+        .find(|timeline| timeline.timeline_id == id)
+        .ok_or("the Timeline is pinned")
         .must();
-    assert!(!pinned_root.available_at_creation);
+    assert_eq!(
+        (pinned.local_head, pinned.available_at_creation),
+        (head, false)
+    );
+}
+
+/// A `SQLite` host whose store holds a root of `actor` and a Fork of it that
+/// `other` owns, with one Event of `other`; the host APIs give a Fork its
+/// parent's owner, so only a store seeded before the host opens can hold it.
+fn foreign_fork_host(
+    directory: &tempfile::TempDir,
+    actor: EntityId,
+    other: EntityId,
+) -> (ErasureExecutionHostV1, TimelineId) {
+    let path = directory
+        .path()
+        .join("foreign.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")
+        .must()
+        .to_owned();
+    let mut store = SqliteStore::open(&path).must();
+    bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
+    let root = store
+        .create_timeline_with_meta(TimelineMeta::root_owned("r", actor))
+        .must()
+        .id();
+    let meta = TimelineMeta::forked_from_owned(root, Seq::ZERO, "f", other);
+    let fork = store.create_timeline_with_meta(meta).must().id();
+    let draft = EventDraft::new(other, Kind::new("note"), CanonicalBytes::from_vec(vec![1]));
+    store.append(fork, &[draft]).must();
+    drop(store);
+    let host = open_recovered_erasure_host(
+        StoreConfig::Sqlite { path },
+        GatewayHostStoreV1::Standard,
+        &ErasureCoordinatorCompositionV1::closed(),
+    )
+    .must();
+    (host, fork)
+}
+
+/// A descendant Fork of another owner is in the cut, its owner is closed in
+/// the member and its foreign Event is a withheld row.
+#[test]
+fn a_descendant_fork_of_another_owner_is_exported_with_a_closed_owner() {
+    let directory = tempfile::tempdir().must();
+    let actor = EntityId::new();
+    let (mut host, fork) = foreign_fork_host(&directory, actor, EntityId::new());
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    assert!(pinned_ids(&admitted.claim).contains(&fork));
+    let index = 1 + pinned_ids(&admitted.claim)
+        .iter()
+        .position(|id| *id == fork)
+        .ok_or("the Fork is pinned")
+        .must();
+    let bytes = export_ok(member_bytes_of(
+        &mut host,
+        actor,
+        admitted.export_id,
+        u64::try_from(index).must(),
+    ))
+    .must();
+    let decoded = decode_export_events_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
+    assert!(!decoded.actor_owned);
+    assert_eq!(
+        decoded.rows,
+        [ExportEventRowV1::Withheld(
+            ExportWithheldReasonV1::OtherEntity
+        )]
+    );
 }
 
 /// A frozen or withheld scope row is pinned without any read.
