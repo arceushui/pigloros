@@ -794,7 +794,7 @@ fn a_failure_abort_during_another_call_gives_15_before_the_shape() -> TestResult
 
 #[test]
 fn a_failure_abort_releases_the_guard_after_an_error_and_after_success() -> TestResult {
-    let mut scene = Scene::new(false)?;
+    let mut scene = Scene::new(true)?;
     assert_eq!(
         scene.abort(no_failures())?.err(),
         Some(Error::InvalidBinding)
