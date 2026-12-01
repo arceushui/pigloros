@@ -40,6 +40,7 @@ use piglor_gateway::mode_profile::{
     GatewayModeBindingV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1, GatewayNetworkGrantV1,
     GatewayServeCompositionV1,
 };
+use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance};
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
@@ -747,6 +748,9 @@ async fn serve_gateway(
     erasure: LocalErasureStartV1,
 ) -> Result<(), RunError> {
     let addr = mode.tcp_addr();
+    // Action admission is held before any route exists and released by the
+    // first completed receipt purge.
+    let held = hold_action_admission(&gateway);
     let app = bound_router(
         router_for_addr(
             addr,
@@ -762,14 +766,16 @@ async fn serve_gateway(
         Ok(listener) => listener,
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
-    // The Local erasure driver runs once the listener is bound and stops
-    // before the executor drains.
+    // The Local erasure driver and the receipt maintenance run once the
+    // listener is bound and stop before the executor drains.
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
+    let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(addr);
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))
         .await;
     driver.stop().await;
+    maintenance.stop().await;
     let shutdown_result = gateway.shutdown().await;
     drop(gateway);
     finish_run(serve_result, shutdown_result)
