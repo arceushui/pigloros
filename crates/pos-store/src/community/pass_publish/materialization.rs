@@ -50,7 +50,8 @@ use super::PreparedReserveV1;
 /// The publication is checked against the staged token for what it can
 /// recompute: the Observation CPN1, the number of new records (the token's
 /// `rows`), their horizon (`not_after_micros`) and the inventory generation
-/// of every COA1. The horizon is that of the new records alone: a CES1 an
+/// of the CAU1 and of every COA1 (`EvidenceUnavailable` when it moved). The
+/// horizon is that of the new records alone: a CES1 an
 /// earlier materialization holds is reused only if its own horizon reaches
 /// the pass's (R9.2): nothing in the domain checks a retained CES1's
 /// horizon, because the publication does not carry it, so D3 owns that check
@@ -76,8 +77,8 @@ use super::PreparedReserveV1;
 /// record names is refused by the extractor.
 ///
 /// The CAU1 is compared with what the domain holds of the batch: its
-/// incarnation, Timeline, generation, `Control(operation_id)` operation and
-/// inventory generation, its objects with the COW1 and ARD1 of the new
+/// incarnation, Timeline, generation and `Control(operation_id)` operation,
+/// its objects with the COW1 and ARD1 of the new
 /// records, and its `input_identity` with the logical digest the CPE1's CMI1
 /// names; that digest is read from the CMI1 the staging step made from the
 /// CPE1's own digest. Each of the CSB1, CPV1 and CAU1 also binds the pass
@@ -149,11 +150,12 @@ impl MemoryCommunityDomainV1 {
     /// publication: a different Observation CPN1, a count or horizon other
     /// than the token's, a sealed CSB1, CPV1 or CAU1 that hashes to another
     /// digest than the one beside it or that the COA1s do not name, a CAU1
-    /// that is not the batch's (its coordinates, operation, inventory
-    /// generation, objects or `input_identity`), a cohort key bound to no
-    /// decision, and a retained CES1 whose catalogue row is of another class
-    /// or digest. `EvidenceUnavailable` for a COA1 of another inventory
-    /// generation, a retained CES1 nobody catalogued and a Timeline without
+    /// that is not the batch's (its coordinates, operation, objects, horizon,
+    /// decision rows or `input_identity`), a cohort key bound to no decision,
+    /// and a retained CES1 whose catalogue row is of another class or digest.
+    /// `EvidenceUnavailable` for a CAU1 or a COA1 of another inventory
+    /// generation (checked first, so a generation that moved is never a
+    /// misbinding), a retained CES1 nobody catalogued and a Timeline without
     /// pass state. `StaleFrontier` (the extractor's) for a head that is not
     /// the CRI1's expected head, and the extractor's other refusals.
     pub(super) fn prepare_observation(
@@ -195,7 +197,6 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<Hash, Error> {
         let request = check_facts(minted, observation)?;
         self.check_authority((staged, minted), observation)?;
-        self.check_generation(observation)?;
         self.check_catalogued(staged, observation)?;
         Ok(request)
     }
@@ -204,8 +205,8 @@ impl MemoryCommunityDomainV1 {
     /// carries the domain's store incarnation, the Reserve's Timeline and
     /// generation, the `Control` operation `M_id`, the pass horizon and one
     /// `input_identity`, which the CPE1's CMI1 names. The CAU1 also carries
-    /// the domain's inventory generation, the COW1 and ARD1 of the new
-    /// records and a decision row for each authority row's request digest.
+    /// the COW1 and ARD1 of the new records and a decision row for each
+    /// authority row's request digest.
     ///
     /// The CAU1's `current_premise_digest`, `recipient_identity_digest`,
     /// `clock_bound` and the rest of its decision rows are not recomputable
@@ -227,10 +228,11 @@ impl MemoryCommunityDomainV1 {
         let sealed =
             CommunityAuthorityEvidenceV1::from_canonical_cbor(&observation.authority.evidence)?;
         let found = sealed.as_input();
+        self.check_generation(found, observation)?;
         let identity = found.input_identity;
         let expected = self.expected_binding((staged, minted), observation.operation_id, identity);
         check_sealed_bindings(observation, &expected, found)?;
-        ensure(self.follows_batch(found, observation))
+        ensure(Self::follows_batch(found, observation))
     }
 
     /// What the batch binds in every sealed record of the materialization.
@@ -250,32 +252,33 @@ impl MemoryCommunityDomainV1 {
         }
     }
 
-    /// Whether the CAU1 `found` is at the domain's inventory generation,
-    /// binds the staged records' objects and holds a decision row for the
-    /// request digest of every authority row.
+    /// Whether the CAU1 `found` binds the staged records' objects and holds
+    /// a decision row for the request digest of every authority row.
     fn follows_batch(
-        &self,
         found: &CommunityAuthorityEvidenceInputV1,
         observation: &CommunityObservationPublicationV1,
     ) -> bool {
-        found.inventory_generation == self.inventory_generation
-            && found.object_bindings == observation.staged.objects()
+        found.object_bindings == observation.staged.objects()
             && holds_reads(&observation.authority_rows, &found.decision_rows)
     }
 
-    /// Every COA1 admits at the domain's inventory generation the Reserve
-    /// read, which is the CAU1's (erratum item 5).
+    /// The CAU1 `found` and every COA1 are at the domain's inventory
+    /// generation the Reserve read (erratum item 5): a generation that moved
+    /// is stale evidence, not a misbinding.
     ///
     /// # Errors
-    /// Returns `EvidenceUnavailable` for a COA1 of another generation.
+    /// Returns `EvidenceUnavailable` for a CAU1 or a COA1 of another
+    /// generation.
     fn check_generation(
         &self,
+        found: &CommunityAuthorityEvidenceInputV1,
         observation: &CommunityObservationPublicationV1,
     ) -> Result<(), Error> {
-        let current = observation.staged.records().iter().all(|record| {
-            record.admission().as_input().admission_inventory_generation
-                == self.inventory_generation
-        });
+        let current = found.inventory_generation == self.inventory_generation
+            && observation.staged.records().iter().all(|record| {
+                record.admission().as_input().admission_inventory_generation
+                    == self.inventory_generation
+            });
         if current {
             Ok(())
         } else {

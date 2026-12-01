@@ -342,6 +342,8 @@ struct Plan {
     retain_first: bool,
     keys: KeyFacts,
     cau1: Cau1Tamper,
+    /// Added to the inventory generation the COA1s are staged at.
+    coa1_offset: u64,
 }
 
 /// A change to the CAU1 fields before the COA1s are staged over its digest.
@@ -500,7 +502,7 @@ fn staged_of(
         &mut CommunityArtifactProtectorV1,
         CommunityObservationProtectedSourcesV1,
     ),
-    cau1: Cau1Tamper,
+    (cau1, coa1_offset): (Cau1Tamper, u64),
 ) -> Fallible<(
     CommunityObservationAuthorityV1,
     CommunityStagedObservationV1,
@@ -516,7 +518,7 @@ fn staged_of(
     let authority = retamper(&sources.authority(evidence, input)?, cau1)?;
     let stage = CommunityObservationStageInputV1 {
         store_incarnation: domain.store_incarnation,
-        inventory_generation: domain.inventory_generation,
+        inventory_generation: domain.inventory_generation + coa1_offset,
         authority_evidence_digest: authority.evidence_digest,
     };
     let staged = sources.stage(&SEAL, protected, stage)?;
@@ -558,7 +560,7 @@ fn built_publication(
         sources,
         (&evidence, &records),
         (&mut key, ces.held),
-        plan.cau1,
+        (plan.cau1, plan.coa1_offset),
     )?;
     let publication = CommunityObservationPublicationV1 {
         reference: records.observation_reference,
@@ -680,6 +682,7 @@ fn minting_plan(
         retain_first,
         keys,
         cau1: keep,
+        coa1_offset: 0,
     };
     Ok((sources, plan))
 }
@@ -890,13 +893,12 @@ fn a_misbound_publication_refuses_and_changes_nothing() -> TestResult {
 }
 
 /// What a CAU1 that is not the batch's changes, one field each: an object
-/// row, the `input_identity`, the inventory generation, the store
+/// row, the `input_identity`, the store
 /// incarnation, the Timeline, the generation and the operation.
-fn cau1_refusals() -> [Cau1Tamper; 9] {
+fn cau1_refusals() -> [Cau1Tamper; 8] {
     [
         |input| input.object_bindings[0].registration_address = hash(0x5e),
         |input| input.input_identity = hash(0x5f),
-        |input| input.inventory_generation += 1,
         |input| input.store_incarnation[0] ^= 1,
         |input| input.timeline = TimelineId::new(),
         |input| input.generation[0] ^= 1,
@@ -962,6 +964,18 @@ fn restamp_scope(
     let rebuilt = CommunityScopeBindingV1::new(input)?;
     observation.evidence.scope_binding = rebuilt.to_canonical_cbor();
     observation.evidence.scope_binding_digest = rebuilt.digest();
+    name_scope(observation, rebuilt.digest())
+}
+
+/// The publication's CPV1 rebuilt to name the CSB1 `digest`, beside its own
+/// new digest.
+fn name_scope(observation: &mut CommunityObservationPublicationV1, digest: Hash) -> TestResult {
+    let bytes = observation.evidence.provenance.clone();
+    let mut input = *CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?.as_input();
+    input.scope_binding_digest = digest;
+    let rebuilt = CommunityOriginalProvenanceV1::new(input)?;
+    observation.evidence.provenance = rebuilt.to_canonical_cbor();
+    observation.evidence.provenance_digest = rebuilt.digest();
     Ok(())
 }
 
@@ -1045,6 +1059,35 @@ fn a_cau1_that_is_not_the_batchs_refuses_though_its_coa1s_name_it() -> TestResul
     Ok(())
 }
 
+/// The CAU1 at the next inventory generation.
+fn later_generation(input: &mut CommunityAuthorityEvidenceInputV1) {
+    input.inventory_generation += 1;
+}
+
+/// An inventory generation that moved is stale evidence (`EvidenceUnavailable`,
+/// erratum item 5), whether it is the CAU1's alone or the COA1s' alone, and
+/// nothing changes.
+#[test]
+fn a_cau1_or_coa1s_at_another_inventory_generation_refuse_as_unavailable() -> TestResult {
+    let cases = [(later_generation as Cau1Tamper, 0), (keep as Cau1Tamper, 1)];
+    for (index, (cau1, coa1_offset)) in cases.into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        let (sources, mut plan) =
+            minting_plan(&mut case, &rows, (None, false), KeyFacts::default())?;
+        (plan.cau1, plan.coa1_offset) = (cau1, coa1_offset);
+        let (staged, observation) = staged_minting(&mut case, &sources, plan)?;
+        let publication = publication(&case.profile, &case.policy);
+        let domain = &mut case.domain.world.domain;
+        let before = (snapshot(domain), registered(domain)?);
+        let refused = domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation));
+        assert_eq!(refused, Err(Error::EvidenceUnavailable), "case {index}");
+        assert_eq!((snapshot(domain), registered(domain)?), before);
+    }
+    Ok(())
+}
+
 /// A CPV1 that names another CSB1 by digest refuses, though it is a valid
 /// record beside its own digest and every shared field is the batch's.
 #[test]
@@ -1058,12 +1101,7 @@ fn a_cpv1_naming_another_csb1_refuses_though_its_digest_is_its_own() -> TestResu
     assert!(domain
         .check_publication((&staged, token), &observation)
         .is_ok());
-    let bytes = observation.evidence.provenance.clone();
-    let mut input = *CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?.as_input();
-    input.scope_binding_digest = hash(0x5c);
-    let rebuilt = CommunityOriginalProvenanceV1::new(input)?;
-    observation.evidence.provenance = rebuilt.to_canonical_cbor();
-    observation.evidence.provenance_digest = rebuilt.digest();
+    name_scope(&mut observation, hash(0x5c))?;
     let refused = domain.check_publication((&staged, token), &observation);
     assert_eq!(refused, Err(Error::InvalidBinding));
     Ok(())
@@ -1143,6 +1181,7 @@ fn a_catalogue_conflict_inside_the_publish_changes_nothing() -> TestResult {
         retain_first: false,
         keys: KeyFacts::default(),
         cau1: keep,
+        coa1_offset: 0,
     };
     let first = publication_of(&mut case, &sources, plan)?;
     let input = minting_input(&case, &first)?;
@@ -1228,6 +1267,7 @@ fn a_consumed_cohort_key_is_not_reused_and_a_fresh_key_publishes() -> TestResult
         retain_first: false,
         keys: KeyFacts::default(),
         cau1: keep,
+        coa1_offset: 0,
     };
     let observation = publication_of(&mut case, &sources, plan)?;
     let fresh = observation.keys[0]
