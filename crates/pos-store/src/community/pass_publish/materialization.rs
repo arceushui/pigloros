@@ -13,13 +13,15 @@
 //! - the artifact batch is the one fallible mutating step of the commit
 //!   (`Conflict` for a registration already catalogued), so a refusal leaves
 //!   the domain unchanged; the infallible commit that follows retains the
-//!   cohort keys open (R16 closes every cohort key of the pass at Commit or
-//!   Abort) and the COA1s.
+//!   cohort keys open and the COA1s. Only an Abort closes the cohort keys
+//!   (R16); no Commit closes any key of the pass yet, the metadata key
+//!   included, which is the Commit path's (D3 and A5).
 
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_event_source_authority_digest_v1,
-    CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityAuthorityEvidenceV1,
-    CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1,
+    CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
+    CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityKeyIntentInputV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1, CommunityMetadataSchemaV1,
     CommunityNativeNodeReferenceV1, CommunityOriginalProvenanceV1, CommunityScopeBindingV1,
 };
 use pos_core::{
@@ -70,6 +72,19 @@ use super::PreparedReserveV1;
 /// be catalogued under this `(T, G)` owner, with the class and digest of its
 /// edge: R9.2 reuses only a CES1 committed in this domain. A key that no
 /// record names is refused by the extractor.
+///
+/// The CAU1 is compared with what the domain holds of the batch: its
+/// incarnation, Timeline, generation, `Control(operation_id)` operation and
+/// inventory generation, its objects with the COW1 and ARD1 of the new
+/// records, and its `input_identity` with the logical digest the CPE1's CMI1
+/// names; that digest is read from the CMI1, which the domain does not
+/// check against the CPE1's bytes.
+///
+/// What the domain cannot recompute is D3's, as the retained horizon is
+/// (ADR-129 I76): of a retained CES1 the catalogue row binds only the class
+/// and the artifact digest of its edge, so the `digest` (`H(CES1)`),
+/// `owner_reference` and `source_scope_binding_digest` of its
+/// [`CommunityRetainedSourceV1`] are the caller's.
 pub struct CommunityObservationPublicationV1 {
     /// The Observation CPN1 the Reserve's minted observation names.
     pub reference: CommunityNativeNodeReferenceV1,
@@ -128,10 +143,16 @@ impl MemoryCommunityDomainV1 {
     ///
     /// # Errors
     /// Returns `InvalidBinding` for a missing, unexpected or mismatched
-    /// publication, `EvidenceUnavailable` for a Timeline without pass state
-    /// and for a retained CES1 nobody catalogued,
-    /// `StaleFrontier` for a head that is not the CRI1's expected head, and
-    /// the extractor's refusals.
+    /// publication: a different Observation CPN1, a count or horizon other
+    /// than the token's, a sealed CSB1, CPV1 or CAU1 that hashes to another
+    /// digest than the one beside it or that the COA1s do not name, a CAU1
+    /// that is not the batch's (its coordinates, operation, inventory
+    /// generation, objects or `input_identity`), a cohort key bound to no
+    /// decision, and a retained CES1 whose catalogue row is of another class
+    /// or digest. `EvidenceUnavailable` for a COA1 of another inventory
+    /// generation, a retained CES1 nobody catalogued and a Timeline without
+    /// pass state. `StaleFrontier` (the extractor's) for a head that is not
+    /// the CRI1's expected head, and the extractor's other refusals.
     pub(super) fn prepare_observation(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -170,9 +191,60 @@ impl MemoryCommunityDomainV1 {
         observation: &CommunityObservationPublicationV1,
     ) -> Result<Hash, Error> {
         let request = check_facts(minted, observation)?;
+        self.check_authority(staged, observation)?;
         self.check_generation(observation)?;
         self.check_catalogued(staged, observation)?;
         Ok(request)
+    }
+
+    /// The sealed CAU1 is the one the batch calls for: the domain's store
+    /// incarnation and inventory generation, the Reserve's Timeline and
+    /// generation, the `Control` operation `M_id`, the COW1 and ARD1 of
+    /// the new records, and the `input_identity` the CPE1's CMI1 names.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` for any other value and the codec's refusal
+    /// for bytes that are not a CAU1.
+    fn check_authority(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        observation: &CommunityObservationPublicationV1,
+    ) -> Result<(), Error> {
+        let sealed =
+            CommunityAuthorityEvidenceV1::from_canonical_cbor(&observation.authority.evidence)?;
+        let found = sealed.as_input();
+        let bound = self.is_coordinated(staged, observation.operation_id, found)
+            && found.object_bindings == observation.staged.objects()
+            && names_proof(observation, found.input_identity)?;
+        if bound {
+            Ok(())
+        } else {
+            Err(Error::InvalidBinding)
+        }
+    }
+
+    /// Whether the CAU1 `found` names the domain's store incarnation and
+    /// inventory generation and the Reserve's Timeline and generation, under
+    /// the `Control` operation `operation_id`.
+    fn is_coordinated(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        operation_id: [u8; 16],
+        found: &CommunityAuthorityEvidenceInputV1,
+    ) -> bool {
+        (
+            found.store_incarnation,
+            found.timeline,
+            found.generation,
+            found.operation,
+            found.inventory_generation,
+        ) == (
+            self.store_incarnation,
+            staged.key.0,
+            staged.record.reserved.reservation.pass_key.generation(),
+            CommunityArtifactOperationV1::Control(operation_id),
+            self.inventory_generation,
+        )
     }
 
     /// Every COA1 admits at the domain's inventory generation the Reserve
@@ -324,6 +396,26 @@ fn check_counted(
     } else {
         Err(Error::InvalidBinding)
     }
+}
+
+/// Whether every CPE1 among the staged records names `identity` as its
+/// logical digest: the `input_identity` of the CSB1, CPV1 and CAU1 is the
+/// `H(CPE1)`. The extractor refuses a batch with no CPE1 or more than one.
+///
+/// # Errors
+/// Returns the codec's refusal for a CMI1 that is not a record.
+fn names_proof(
+    observation: &CommunityObservationPublicationV1,
+    identity: Hash,
+) -> Result<bool, Error> {
+    let mut named = true;
+    for record in observation.staged.records() {
+        let materialization =
+            CommunityMaterializationV1::from_canonical_cbor(record.materialization())?;
+        let input = materialization.as_input();
+        named &= input.record_magic != *b"CPE1" || input.logical_record_digest == identity;
+    }
+    Ok(named)
 }
 
 /// The facts of the publication the domain recomputes without its state: the
