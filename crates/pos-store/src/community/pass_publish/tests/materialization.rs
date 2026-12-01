@@ -30,7 +30,7 @@ use super::super::super::pass_writer::{
 };
 use super::super::super::sealer::SealedMetadataV1;
 use super::super::super::vault::VaultKeyV1;
-use super::super::materialization::{key_is_bound, KeyBindingsV1};
+use super::super::materialization::{check_evidence, key_is_bound, KeyBindingsV1, SealedV1};
 use super::abort::{abort, seals};
 use super::{
     hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, FAILURE, HORIZON,
@@ -1112,23 +1112,57 @@ fn a_cau1_or_coa1s_at_another_inventory_generation_refuse_as_unavailable() -> Te
     Ok(())
 }
 
-/// A minting Reserve and its publication, the records staged by the
-/// materialization's own sources or, with `staging_generation`, by another
-/// materialization's at that generation.
-fn staged_by(
+/// A minting Reserve and its publication, the records staged by another
+/// materialization's sources at `generation`.
+fn staged_at(
     case: &mut Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
-    staging_generation: Option<[u8; 16]>,
+    generation: [u8; 16],
 ) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
     let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
-    let later = staging_generation
-        .map(|generation| observed_sources_at(case, rows, generation))
-        .transpose()?;
-    let (observation, _) =
-        built_publication_by(case, &sources, plan, later.as_ref().unwrap_or(&sources))?;
+    let later = observed_sources_at(case, rows, generation)?;
+    let (observation, _) = built_publication_by(case, &sources, plan, &later)?;
+    stage_built(case, observation)
+}
+
+/// The Reserve that stages `observation`'s materialization.
+fn stage_built(
+    case: &Case<'_>,
+    observation: CommunityObservationPublicationV1,
+) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
     let input = minting_input(case, &observation)?;
     let staged = case.domain.world.domain.stage_reserve(input)?;
     Ok((staged, observation))
+}
+
+/// A claimed digest that is not the digest of the sealed record beside it
+/// refuses though the record is the batch's.
+#[test]
+fn a_claimed_digest_that_is_not_its_records_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (_, mut observation) = minted(&mut case, &rows, None)?;
+    assert!(check_evidence(&observation, &SealedV1::decode(&observation)?).is_ok());
+    observation.evidence.scope_binding_digest = hash(0x5d);
+    let refused = check_evidence(&observation, &SealedV1::decode(&observation)?);
+    assert_eq!(refused, Err(Error::InvalidBinding));
+    Ok(())
+}
+
+/// A CAU1 whose digest is its own but that the COA1s do not name refuses.
+#[test]
+fn a_cau1_that_the_coa1s_do_not_name_refuses_the_evidence() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (_, mut observation) = minted(&mut case, &rows, None)?;
+    let (bytes, digest) = other_cau1(&observation.authority.evidence)?;
+    observation.authority.evidence = bytes;
+    observation.authority.evidence_digest = digest;
+    let refused = check_evidence(&observation, &SealedV1::decode(&observation)?);
+    assert_eq!(refused, Err(Error::InvalidBinding));
+    Ok(())
 }
 
 /// A CMI1 of another generation refuses (`InvalidBinding`) though every sealed
@@ -1141,7 +1175,7 @@ fn a_cmi1_of_another_generation_refuses() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let mut later = GENERATION;
     later[0] ^= 1;
-    let (staged, observation) = staged_by(&mut case, &rows, Some(later))?;
+    let (staged, observation) = staged_at(&mut case, &rows, later)?;
     let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
     let domain = &case.domain.world.domain;
     let refused = domain.check_publication((&staged, token), &observation);
@@ -1157,7 +1191,7 @@ fn a_cov1_produced_by_another_node_refuses() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let (mut staged, mut observation) = staged_by(&mut case, &rows, None)?;
+    let (mut staged, mut observation) = minted(&mut case, &rows, None)?;
     observation.reference.node_ordinal += 1;
     let token = staged.minted.as_mut().ok_or("a minting Reserve")?;
     token.reference.node_ordinal += 1;
