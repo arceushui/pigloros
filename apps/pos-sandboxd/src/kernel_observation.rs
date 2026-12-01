@@ -548,11 +548,12 @@ impl KernelObservation {
     }
 }
 
-/// One observation and the `/work` handle it opened, retained for the
-/// terminal `work-after` reading.
+/// One observation with the original main process's pidfd and the retained
+/// `/work` handle.
 #[derive(Debug)]
 pub struct ObservedUnit {
     observation: KernelObservation,
+    main_pidfd: Option<OwnedFd>,
     work: Option<File>,
 }
 
@@ -562,6 +563,7 @@ impl ObservedUnit {
     pub(crate) fn new(observation: &KernelObservation) -> Self {
         Self {
             observation: observation.clone(),
+            main_pidfd: None,
             work: None,
         }
     }
@@ -572,6 +574,7 @@ impl ObservedUnit {
     pub(crate) fn with_work_for_test(observation: &KernelObservation, work: File) -> Self {
         Self {
             observation: observation.clone(),
+            main_pidfd: None,
             work: Some(work),
         }
     }
@@ -580,6 +583,18 @@ impl ObservedUnit {
     #[must_use]
     pub const fn observation(&self) -> &KernelObservation {
         &self.observation
+    }
+
+    /// Check exit of the original process through the pidfd opened during observation.
+    ///
+    /// # Errors
+    /// Fails if the pidfd is unavailable or the kernel cannot report its exit state.
+    pub fn main_has_exited(&self) -> Result<bool, KernelObservationError> {
+        let pidfd = self
+            .main_pidfd
+            .as_ref()
+            .ok_or(KernelObservationError::NoMainProcess)?;
+        pidfd_exited(pidfd.as_fd())
     }
 
     /// The `/work` handle the observation opened, if a `/work` was requested.
@@ -836,6 +851,14 @@ fn procfs(procdir: BorrowedFd<'_>) -> Result<(), KernelObservationError> {
 
 /// The pidfd has not signalled exit.
 fn alive(pidfd: BorrowedFd<'_>) -> Result<(), KernelObservationError> {
+    pidfd_exited(pidfd).and_then(|exited| {
+        (!exited)
+            .then_some(())
+            .ok_or(KernelObservationError::Exited)
+    })
+}
+
+fn pidfd_exited(pidfd: BorrowedFd<'_>) -> Result<bool, KernelObservationError> {
     let mut polled = [PollFd::from_borrowed_fd(pidfd, PollFlags::IN)];
     let now = Timespec {
         tv_sec: 0,
@@ -843,11 +866,7 @@ fn alive(pidfd: BorrowedFd<'_>) -> Result<(), KernelObservationError> {
     };
     poll(&mut polled, Some(&now))
         .map_err(KernelObservationError::Pidfd)
-        .and_then(|ready| {
-            (ready == 0)
-                .then_some(())
-                .ok_or(KernelObservationError::Exited)
-        })
+        .map(|ready| ready != 0)
 }
 
 /// One namespace: open the magic link's target, then `fstat` it.
@@ -1108,6 +1127,7 @@ fn observe_unit_in(
             work,
             network: readback,
         },
+        main_pidfd: Some(anchor.pidfd),
         work: handle,
     })
 }

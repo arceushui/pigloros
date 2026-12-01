@@ -90,6 +90,7 @@ fn this_process_is_observed_through_its_anchored_procdir() -> TestResult {
     assert_eq!(observation.observed_fdl1_digest(), [7; 32]);
     assert_eq!(observation.work(), None);
     assert!(observed.work().is_none());
+    assert!(!observed.main_has_exited()?);
     let executable = std::fs::metadata(std::env::current_exe()?)?;
     assert_eq!(observation.launcher().inode, executable.ino());
     let metadata = cgroup.metadata()?;
@@ -267,6 +268,25 @@ fn a_process_directory_off_procfs_is_never_trusted() -> TestResult {
         ),
         Err(KernelObservationError::NotProcfs)
     ));
+    Ok(())
+}
+
+#[test]
+fn a_retained_main_pidfd_reports_exit_after_reaping() -> TestResult {
+    let observation = KernelObservation::fixture(INVOCATION);
+    let mut observed = ObservedUnit::new(&observation);
+    assert_eq!(
+        observed.main_has_exited(),
+        Err(KernelObservationError::NoMainProcess)
+    );
+
+    let mut child = short_lived()?;
+    let pid = Pid::from_raw(i32::try_from(child.id())?).ok_or("pid")?;
+    let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
+    exited(&pidfd)?;
+    child.wait()?;
+    observed.main_pidfd = Some(pidfd);
+    assert!(observed.main_has_exited()?);
     Ok(())
 }
 
