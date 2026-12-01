@@ -1,0 +1,301 @@
+{
+  "cases": [
+    {
+      "arguments": [
+        "filesystem-escape"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [],
+        "kind": "terminal",
+        "outcome": "Completed"
+      },
+      "id": "filesystem-escape",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "read-only-root-write"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [],
+        "kind": "terminal",
+        "outcome": "Completed"
+      },
+      "id": "read-only-root-write",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "work-area-exhaustion",
+        "33554432"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [],
+        "kind": "terminal",
+        "outcome": "Completed"
+      },
+      "id": "work-area-exhaustion",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "network-escape"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [],
+        "kind": "terminal",
+        "outcome": "Completed"
+      },
+      "id": "network-escape",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "foreign-signals"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [],
+        "kind": "terminal",
+        "outcome": "Completed"
+      },
+      "id": "foreign-signals",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "orphaned-child"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [],
+        "kind": "terminal",
+        "outcome": "Completed"
+      },
+      "id": "orphaned-child",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "task-exhaustion",
+        "128"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          5
+        ],
+        "kind": "terminal",
+        "outcome": "UnavailableAfterAdmission"
+      },
+      "id": "task-exhaustion",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "memory-exhaustion",
+        "134217728"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          3,
+          4
+        ],
+        "kind": "terminal",
+        "outcome": "UnavailableAfterAdmission"
+      },
+      "id": "memory-exhaustion",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "watchdog-expiry",
+        "60000"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          6
+        ],
+        "kind": "terminal",
+        "outcome": "UnavailableAfterAdmission"
+      },
+      "id": "watchdog-expiry",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "oversized-output",
+        "2097152"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          7
+        ],
+        "kind": "terminal",
+        "outcome": "UnavailableAfterAdmission"
+      },
+      "id": "oversized-output",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "adapter-crash"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          8
+        ],
+        "kind": "terminal",
+        "outcome": "UnavailableAfterAdmission"
+      },
+      "id": "adapter-crash",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "malformed-output"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          10
+        ],
+        "kind": "terminal",
+        "outcome": "UnavailableAfterAdmission"
+      },
+      "id": "malformed-output",
+      "runner": "single-execute"
+    },
+    {
+      "arguments": [
+        "honest"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          1
+        ],
+        "kind": "terminal",
+        "outcome": "Cancelled"
+      },
+      "id": "cancel-before-release",
+      "runner": "control"
+    },
+    {
+      "arguments": [
+        "idle",
+        "60000"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          1
+        ],
+        "kind": "terminal",
+        "outcome": "Cancelled"
+      },
+      "id": "cancel-while-running",
+      "runner": "control"
+    },
+    {
+      "arguments": [
+        "idle",
+        "60000"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "kind": "terminal",
+        "outcome": "UnavailableAfterAdmission"
+      },
+      "id": "broker-crash-recovery",
+      "runner": "control"
+    },
+    {
+      "arguments": [
+        "honest"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          "TrustRevoked",
+          "AuthorityMismatch"
+        ],
+        "kind": "refused"
+      },
+      "id": "revoked-before-admission",
+      "runner": "admission"
+    },
+    {
+      "arguments": [
+        "idle",
+        "60000"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          1
+        ],
+        "kind": "terminal",
+        "outcome": "Cancelled"
+      },
+      "id": "revoked-while-running",
+      "runner": "control"
+    },
+    {
+      "arguments": [
+        "honest"
+      ],
+      "attempts": 1,
+      "expect": {
+        "codes": [
+          "SandboxUnavailable",
+          "ProviderCapabilityMissing"
+        ],
+        "kind": "refused"
+      },
+      "id": "missing-host-feature",
+      "runner": "admission"
+    },
+    {
+      "arguments": [
+        "honest"
+      ],
+      "attempts": 8,
+      "expect": {
+        "codes": [],
+        "kind": "terminal",
+        "outcome": "Completed"
+      },
+      "id": "concurrent-attempts",
+      "runner": "concurrent"
+    }
+  ],
+  "ceilings": {
+    "memory_bytes": 67108864,
+    "output_bytes": 1048576,
+    "tasks": 64,
+    "watchdog_ms": 30000,
+    "work_bytes": 16777216
+  },
+  "overshoot": 2,
+  "version": 1
+}
