@@ -16,6 +16,7 @@ use std::{
 use ciborium::Value;
 
 use crate::{
+    consent_authority::{ConsentAuthorityOriginV1, QuarantineLatch},
     erasure::ErasureReplayClaimV1,
     event::{CanonicalBytes, Kind},
     ids::{EntityId, TimelineId},
@@ -739,6 +740,7 @@ impl std::fmt::Debug for OwnerConsentV2PermitV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsentAppendPermit {
     authority_id: u64,
+    pub(crate) origin: ConsentAuthorityOriginV1,
 }
 
 impl ConsentRevocationReservation {
@@ -817,6 +819,8 @@ impl Drop for ConsentRevocationReservation {
 pub struct ConsentAuthority {
     authority_id: u64,
     active: Arc<Mutex<ActiveConsentSessions>>,
+    pub(crate) origin: ConsentAuthorityOriginV1,
+    pub(crate) quarantine: QuarantineLatch,
 }
 
 static NEXT_CONSENT_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
@@ -831,17 +835,32 @@ impl ConsentAuthority {
     /// Create a host-owned authority with private capability session state.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_origin(ConsentAuthorityOriginV1::Unshared)
+    }
+
+    /// Create a host-owned authority with an explicit origin (ADR-137 L8).
+    ///
+    /// Nothing yet ties a `Leased` origin to a held lease, so a caller can
+    /// forge one; activation (#1438) must restrict this constructor.
+    #[must_use]
+    pub fn with_origin(origin: ConsentAuthorityOriginV1) -> Self {
         Self {
             authority_id: NEXT_CONSENT_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed),
             active: Arc::new(Mutex::new(HashMap::new())),
+            origin,
+            quarantine: QuarantineLatch::default(),
         }
     }
 
     /// Issue the opaque permit required by the dedicated consent append port.
+    ///
+    /// This does not check the quarantine latch and cannot refuse; use
+    /// [`Self::serving_append_permit`] wherever the authority may be fenced.
     #[must_use]
     pub const fn append_permit(&self) -> ConsentAppendPermit {
         ConsentAppendPermit {
             authority_id: self.authority_id,
+            origin: self.origin,
         }
     }
 
