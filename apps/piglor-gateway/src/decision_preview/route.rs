@@ -453,12 +453,6 @@ fn preview_problem(error: DecisionPreviewErrorV1) -> Response {
             "the store holds its maximum number of Decision Previews; a retry cannot succeed",
             false,
         ),
-        DecisionPreviewErrorV1::TopologyUnavailable => (
-            Code::TemporarilyUnavailable,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this Gateway cannot open the Decision Preview store under an active erasure",
-            false,
-        ),
         DecisionPreviewErrorV1::ModeUnavailable => (
             Code::TemporarilyUnavailable,
             StatusCode::SERVICE_UNAVAILABLE,
