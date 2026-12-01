@@ -276,6 +276,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_agent_command_guard.py",
         },
         {
+            "name": "Test provider conformance judge",
+            "run": "python scripts/test_check_provider_conformance.py",
+        },
+        {
             "name": "Check ASan CI policy",
             "run": "bash scripts/check-asan-ci-policy.sh",
         },
