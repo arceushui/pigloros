@@ -902,6 +902,8 @@ fn cau1_refusals() -> [Cau1Tamper; 9] {
         |input| input.generation[0] ^= 1,
         |input| input.operation = CommunityArtifactOperationV1::Control(SECOND),
         |input| input.evidence_not_after_micros -= 1,
+        // One decision row keeps the rows ascending; a roster of several would
+        // need the row re-sorted.
         |input| input.decision_rows[0].request_digest = hash(0x5d),
     ]
 }
@@ -1040,6 +1042,30 @@ fn a_cau1_that_is_not_the_batchs_refuses_though_its_coa1s_name_it() -> TestResul
         assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
         assert_eq!((snapshot(domain), registered(domain)?), before);
     }
+    Ok(())
+}
+
+/// A CPV1 that names another CSB1 by digest refuses, though it is a valid
+/// record beside its own digest and every shared field is the batch's.
+#[test]
+fn a_cpv1_naming_another_csb1_refuses_though_its_digest_is_its_own() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (staged, mut observation) = minted(&mut case, &rows, None)?;
+    let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
+    let domain = &case.domain.world.domain;
+    assert!(domain
+        .check_publication((&staged, token), &observation)
+        .is_ok());
+    let bytes = observation.evidence.provenance.clone();
+    let mut input = *CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?.as_input();
+    input.scope_binding_digest = hash(0x5c);
+    let rebuilt = CommunityOriginalProvenanceV1::new(input)?;
+    observation.evidence.provenance = rebuilt.to_canonical_cbor();
+    observation.evidence.provenance_digest = rebuilt.digest();
+    let refused = domain.check_publication((&staged, token), &observation);
+    assert_eq!(refused, Err(Error::InvalidBinding));
     Ok(())
 }
 
