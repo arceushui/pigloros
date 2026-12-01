@@ -24,8 +24,8 @@ use pos_core::{
     ForkAdmissionHostCommandV1, ForkAdmissionOperationResultV1, ForkAdmissionRecoveryProofV1,
     ForkAuthenticationPolicyV1, ForkClassifierSourceV1, GatewayRevisionErrorV1,
     GatewayRevisionPortV1, Hash, OwnTracksIngressInputV1, OwnTracksIngressRateKeyV1,
-    PersistedAuthorityV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1, ProposedAction, Seq,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    PersistedAuthorityV1, PipelineCommitReceiptV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1,
+    ProposedAction, Seq, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 #[cfg(test)]
 use pos_core::{
@@ -84,6 +84,7 @@ macro_rules! submit {
 pub mod decision_preview;
 pub mod erasure;
 pub mod scenario_room;
+pub mod simulated_action;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -341,6 +342,8 @@ pub(crate) struct AuthorizedActionContext {
     authorization: Arc<GatewayAuthorization>,
     decision: GatewayAuthorizationDecision,
     bus: broadcast::Sender<EventNotice>,
+    /// The clock the commit fence re-authorizes at.
+    clock: fn() -> WallTime,
 }
 
 impl AuthorizedActionContext {
@@ -353,7 +356,14 @@ impl AuthorizedActionContext {
             authorization,
             decision,
             bus,
+            clock: WallTime::now,
         }
+    }
+
+    /// This context with `clock` as the commit fence's clock.
+    pub(crate) const fn with_clock(mut self, clock: fn() -> WallTime) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -388,6 +398,7 @@ impl ActionCommand {
                 bus: &self.authorized.bus,
                 attempt: self.attempt,
                 maximum: self.maximum,
+                clock: self.authorized.clock,
             },
             self.reply,
         );
@@ -931,6 +942,7 @@ struct ActionCommandContext<'a> {
     bus: &'a broadcast::Sender<EventNotice>,
     attempt: ActionAttemptRequest,
     maximum: u64,
+    clock: fn() -> WallTime,
 }
 
 impl From<StoreExecutorError> for ActionCommandError {
@@ -3627,11 +3639,20 @@ fn execute_host_action_admission(
         Result<(AdmittedAction, GatewayAuthorizationDecision), ActionCommandError>,
     >,
 ) {
+    drop(reply.send(admit_host_action(host, context)));
+}
+
+/// The #319 admission sequence of [`execute_host_action_admission`]; a
+/// simulated action runs it inside its own commit command (ADR-141 P14).
+fn admit_host_action(
+    host: &mut ErasureExecutionHostV1,
+    context: &ActionCommandContext<'_>,
+) -> Result<(AdmittedAction, GatewayAuthorizationDecision), ActionCommandError> {
     let result = open_action_fence(host, context.timeline)
         .and_then(|()| persisted_action_authority(host, context.authorization, context.decision))
         .and_then(|authority| {
             with_host_action_fence(host, context.timeline, |sender| {
-                reauthorize_action(context.authorization, context.decision).and_then(|decision| {
+                reauthorize_action(context).and_then(|decision| {
                     admission_state(sender, context.timeline).and_then(
                         |(owned_head, logical_head)| {
                             let admission = GatewayActionAdmission {
@@ -3661,7 +3682,7 @@ fn execute_host_action_admission(
             })
         });
     retain_admitted_action_release(context, &result);
-    drop(reply.send(result));
+    result
 }
 
 /// Prove the Timeline's erasure fence admits the action before the authority
@@ -3753,8 +3774,18 @@ fn committed_action(
     timeline: TimelineId,
     admitted: &HumanActionReceiptV1,
 ) -> Result<AdmittedAction, ActionCommandError> {
-    admitted
-        .receipt()
+    committed_receipt_action(sender, timeline, admitted.receipt(), admitted.recovered())
+}
+
+/// Read the committed Event `receipt` names; `recovered` marks a retained
+/// receipt of an exact retry.
+fn committed_receipt_action(
+    sender: &mut pos_runtime::ErasureCommandSenderV1<'_>,
+    timeline: TimelineId,
+    receipt: &PipelineCommitReceiptV1,
+    recovered: bool,
+) -> Result<AdmittedAction, ActionCommandError> {
+    receipt
         .committed_events()
         .first()
         .ok_or_else(missing_committed_event)
@@ -3764,7 +3795,7 @@ fn committed_action(
                 .map_err(host_action_error)
         })
         .and_then(|event| event.ok_or_else(missing_committed_event))
-        .map(|event| AdmittedAction::new(admitted.receipt().clone(), event, admitted.recovered()))
+        .map(|event| AdmittedAction::new(receipt.clone(), event, recovered))
 }
 
 fn publish_action_notice(
@@ -3853,12 +3884,12 @@ pub(crate) const fn commit_fence_authority(
 }
 
 fn reauthorize_action(
-    authorization: &GatewayAuthorization,
-    decision: &GatewayAuthorizationDecision,
+    context: &ActionCommandContext<'_>,
 ) -> Result<GatewayAuthorizationDecision, ActionCommandError> {
-    let mut request = decision.request().clone();
-    request.at_time = WallTime::now();
-    authorization
+    let mut request = context.decision.request().clone();
+    request.at_time = (context.clock)();
+    context
+        .authorization
         .authorize(request)
         .map_err(ActionCommandError::Authorization)
 }
@@ -4170,6 +4201,7 @@ mod tests {
             bus,
             attempt: ActionAttemptRequest::new(Some("executor-test"), None),
             maximum: 1,
+            clock: WallTime::now,
         }
     }
 
