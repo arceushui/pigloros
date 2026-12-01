@@ -251,12 +251,12 @@ pub(super) struct ResetBoundV1 {
 }
 
 /// One committed reset, retained for its retry (A5.3(5)): its bound
-/// content and the administrative decision's leaf grant, whose grantee is
-/// the principal that may retry (A5.3(6)). Slice R15-6b adds its sealed
-/// records.
+/// content, the administrative decision's leaf grant, whose grantee is the
+/// principal that may retry (A5.3(6)), and its sealed metadata records.
 pub(super) struct RetainedResetV1 {
     pub(super) bound: ResetBoundV1,
     pub(super) leaf_grant_id: Hash,
+    pub(super) sealed: SealedControlV1,
 }
 
 /// One CQK1's current ledger head in the domain-private quarantine index
@@ -327,8 +327,7 @@ pub(super) struct RetainedSetReasonV1 {
 }
 
 /// What a committed control retains for its retry, by operation kind: the
-/// key `(T, control_operation_id)` fixes the rest. A reset keeps its bound
-/// content only, since its records are R15-6's.
+/// key `(T, control_operation_id)` fixes the rest.
 pub(super) enum RetainedControlV1 {
     /// A `SetReason`, in or out of a failure Abort.
     SetReason(Box<RetainedSetReasonV1>),
@@ -357,6 +356,10 @@ impl CommittedQuarantineControlV1 {
                     expected_head: Hash::from_bytes([30; 32]),
                 },
                 leaf_grant_id: Hash::from_bytes([3; 32]),
+                sealed: SealedControlV1 {
+                    metadata_key: [0; 16],
+                    records: Vec::new(),
+                },
             }),
             receipt: CommunityQuarantineReceiptV1 {
                 timeline,
@@ -710,11 +713,25 @@ impl MemoryCommunityDomainV1 {
                 )
             })
         });
+        if published {
+            self.resolve_sealed(&original.sealed, receipt)
+        } else {
+            Err(Error::EvidenceUnavailable)
+        }
+    }
+
+    /// The receipt, when the last record of `sealed` still opens under its
+    /// metadata key as the receipt's CQO1 (12 otherwise).
+    fn resolve_sealed(
+        &self,
+        sealed: &SealedControlV1,
+        receipt: &CommunityQuarantineReceiptV1,
+    ) -> Result<CommunityQuarantineReceiptV1, Error> {
         self.keys
-            .get(&original.sealed.metadata_key)
-            .zip(original.sealed.records.last())
-            .and_then(|(key, sealed)| key.open(sealed).ok())
-            .filter(|outcome| published && outcome.as_slice() == receipt.outcome())
+            .get(&sealed.metadata_key)
+            .zip(sealed.records.last())
+            .and_then(|(key, record)| key.open(record).ok())
+            .filter(|outcome| outcome.as_slice() == receipt.outcome())
             .map(|_| receipt.clone())
             .ok_or(Error::EvidenceUnavailable)
     }
