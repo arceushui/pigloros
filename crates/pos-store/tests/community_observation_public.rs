@@ -1259,7 +1259,9 @@ fn a_minted_token_keeps_the_cut_stage_one_read() -> TestResult {
     // R9.7 step 6: T's chain hash at its cut and every Fork-prefix source's
     // at its immutable Fork cut, read from the domain's own history.
     let history = history(3, EVENT_TYPE, None)?;
-    let (_, _, token) = minted_token_of(&history, honest(&history, history.root), &[])?;
+    let (sources, _, token) = minted_token_of(&history, honest(&history, history.root), &[])?;
+    assert_eq!(sources.cut().through_seq, token.cut.through_seq);
+    assert_eq!(sources.cut().chain_heads, token.cut.chain_heads);
     assert_eq!(token.cut.through_seq, 3);
     assert_eq!(token.cut.chain_heads, [(history.root, 3, history.chain[3])]);
     let forked = self::history(2, EVENT_TYPE, Some(2))?;
