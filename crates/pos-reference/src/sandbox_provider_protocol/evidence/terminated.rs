@@ -678,8 +678,7 @@ impl TerminationEvidence {
             && successor
                 .output_transfer
                 .is_some_and(|transfer| !transfer.complete)
-            && self.format == previous.format
-            && copied == *successor
+            && (self.format, successor) == (previous.format, &copied)
     }
 }
 

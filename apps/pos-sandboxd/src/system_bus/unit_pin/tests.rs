@@ -657,6 +657,22 @@ async fn a_pending_service_read_cannot_consume_the_teardown_window() -> TestResu
     Ok(())
 }
 
+#[test]
+fn a_result_received_at_the_deadline_is_too_late() {
+    let completed_at = Instant::now();
+    let read = || Some(Err(SystemdUnitResultError::InvocationMismatch));
+    assert!(matches!(
+        accept_settled_result(read(), completed_at, completed_at),
+        Err(TerminalServiceError::SettleDeadline)
+    ));
+    assert!(matches!(
+        accept_settled_result(read(), completed_at, completed_at + Duration::from_nanos(1)),
+        Err(TerminalServiceError::Read(
+            SystemdUnitResultError::InvocationMismatch
+        ))
+    ));
+}
+
 #[tokio::test]
 async fn a_failure_before_a_verified_start_has_no_result_to_read() -> TestResult {
     let fixture = Fixture::new(&["inactive"]).await?;

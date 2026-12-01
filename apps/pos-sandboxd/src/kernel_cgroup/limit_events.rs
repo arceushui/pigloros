@@ -738,7 +738,18 @@ mod tests {
             })
         ));
         fs::remove_dir(&memory)?;
-        fs::write(&memory, vec![b'0'; usize::try_from(MAX_SOURCE_BYTES)? + 1])?;
+        let limit = usize::try_from(MAX_SOURCE_BYTES)?;
+        let mut maximum = b"max 5\noom_kill 5\n".to_vec();
+        maximum.resize(limit - 3, b'x');
+        maximum.extend_from_slice(b" 0\n");
+        fs::write(&memory, &maximum)?;
+        let snapshot = bound.capture_limit_events()?;
+        assert_eq!(
+            snapshot.raw(AttemptLimitEventSource::MemoryEventsLocal),
+            maximum
+        );
+        maximum.push(b'\n');
+        fs::write(&memory, maximum)?;
         assert!(matches!(
             bound.capture_limit_events(),
             Err(AttemptCgroupError::CgroupSourceTooLong {

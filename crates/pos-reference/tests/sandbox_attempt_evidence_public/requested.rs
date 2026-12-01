@@ -717,9 +717,11 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
         ("StandardError", 1),
     ] {
         let valid = dbus(code, payload_for_dbus_code(code));
+        let valid_bytes = requested_only(vec![entry(name, valid)])?;
+        let decoded = RequestedConfigurationEvidence::from_canonical_cbor(&valid_bytes)?;
         assert_eq!(
-            decode(&requested_only(vec![entry(name, valid)])?),
-            Ok(()),
+            RequestedConfigurationEvidence::new(decoded.fields())?.canonical_bytes(),
+            valid_bytes.as_slice(),
             "{name} accepts its specified D-Bus signature"
         );
 

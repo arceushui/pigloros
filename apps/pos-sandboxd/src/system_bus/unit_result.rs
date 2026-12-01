@@ -463,10 +463,20 @@ async fn read_with_proxy(
     invocation_id: [u8; 16],
 ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
     let properties = properties.map_err(SystemdUnitResultError::Proxy)?;
-    let before = read_unit_state(&properties).await?.require_settled()?;
-    let mut service = snapshot(&properties, SERVICE_INTERFACE).await?;
+    let before = read_unit_state(&properties)
+        .await
+        .and_then(UnitState::require_settled)?;
+    let service = snapshot(&properties, SERVICE_INTERFACE).await?;
     let after = read_unit_state(&properties).await?;
     let state = before.confirm(&after, invocation_id)?;
+    decode_service_snapshot(service, started, state)
+}
+
+fn decode_service_snapshot(
+    mut service: PropertySnapshot,
+    started: &SystemdVerifiedStart,
+    state: UnitState,
+) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
     let result: String = take(&mut service, "Result")?;
     let code = take(&mut service, "ExecMainCode")?;
     let status = take(&mut service, "ExecMainStatus")?;

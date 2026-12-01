@@ -266,32 +266,35 @@ impl RequestedConfigurationEvidenceFields {
             requested: optional(&fields[5], properties)?,
             readback: optional(&fields[6], properties)?,
         };
-        decoded.validate(systemd).map(|()| decoded)
+        decoded.validate_profile(systemd).map(|()| decoded)
+    }
+
+    fn validate_profile(&self, systemd: bool) -> Result<()> {
+        if systemd {
+            self.validate(systemd_requested_codes_match, systemd_readback_verified)
+        } else {
+            self.validate(historical_requested_codes_match, readback_verified)
+        }
     }
 
     /// The status decides which lists exist; a readback carries the R9
     /// §4.3 value code of each property, and a verified one exactly the
     /// requested names and `RootImagePolicy`, with the R10 §4.3 value of
     /// every stdio property.
-    fn validate(&self, systemd: bool) -> Result<()> {
+    fn validate(
+        &self,
+        requested_valid: impl Fn(&[DbusProperty]) -> bool,
+        verified_readback: impl Fn(&[DbusProperty], &[DbusProperty]) -> bool,
+    ) -> Result<()> {
         use RequestedConfigurationStatus as Status;
-        let requested_valid = |properties: &[DbusProperty]| {
-            if systemd {
-                requested_codes_match(properties, true)
-            } else {
-                historical_requested_codes_match(properties)
-            }
-        };
         match (self.status, &self.requested, &self.readback) {
             (Status::NotRequested, None, None) => Ok(()),
             (Status::ReadbackUnavailable, Some(requested), None) => {
                 consistent(requested_valid(requested))
             }
-            (Status::Verified, Some(requested), Some(readback)) => consistent(
-                requested_valid(requested)
-                    && readback_verified(requested, readback)
-                    && (!systemd || contains_terminal_hold(readback)),
-            ),
+            (Status::Verified, Some(requested), Some(readback)) => {
+                consistent(requested_valid(requested) && verified_readback(requested, readback))
+            }
             (Status::Mismatch, Some(requested), Some(readback)) => {
                 consistent(requested_valid(requested) && readback_codes_match(requested, readback))
             }
@@ -315,16 +318,18 @@ impl RequestedConfigurationEvidence {
     /// # Errors
     /// Rejects invalid fields or a property outside the submission table.
     pub fn new(fields: &RequestedConfigurationEvidenceFields) -> Result<Self> {
-        let record =
-            seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_canonical_cbor(&bytes))?;
-        consistent(
-            record
-                .fields
-                .requested
-                .as_deref()
-                .is_none_or(|properties| requested_codes_match(properties, false)),
-        )
-        .map(|()| record)
+        seal(MAGIC, fields.unsigned())
+            .and_then(|bytes| Self::from_canonical_cbor(&bytes))
+            .and_then(|record| {
+                consistent(
+                    record
+                        .fields
+                        .requested
+                        .as_deref()
+                        .is_none_or(requested_codes_match),
+                )
+                .map(|()| record)
+            })
     }
 
     /// Decode and validate exact canonical RQE1 bytes.
@@ -483,17 +488,24 @@ fn historical_requested_codes_match(requested: &[DbusProperty]) -> bool {
 }
 
 /// Only names and signatures in the submission table may be encoded for new attempts.
-fn requested_codes_match(requested: &[DbusProperty], systemd: bool) -> bool {
-    (!systemd || contains_terminal_hold(requested))
-        && requested.iter().all(|property| {
-            let name = property.name.as_str();
-            let code = property.value.code();
-            if systemd && matches!(name, STOP_POST | STOP_TIMEOUT) {
-                true // The exact values, including their signatures, were checked above.
-            } else {
-                requested_code(name).is_some_and(|fixed| fixed == code)
-            }
-        })
+fn requested_codes_match(requested: &[DbusProperty]) -> bool {
+    requested.iter().all(submission_code_matches)
+}
+
+fn submission_code_matches(property: &DbusProperty) -> bool {
+    requested_code(&property.name).is_some_and(|fixed| fixed == property.value.code())
+}
+
+fn systemd_requested_codes_match(requested: &[DbusProperty]) -> bool {
+    contains_terminal_hold(requested)
+        && requested
+            .iter()
+            .filter(|property| !matches!(property.name.as_str(), STOP_POST | STOP_TIMEOUT))
+            .all(submission_code_matches)
+}
+
+fn systemd_readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
+    readback_verified(requested, readback) && contains_terminal_hold(readback)
 }
 
 fn contains_terminal_hold(properties: &[DbusProperty]) -> bool {

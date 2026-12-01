@@ -147,12 +147,29 @@ fn systemd_evidence_requires_verified_configuration_at_release() -> TestResult {
             fixture.rqe1 = requested.canonical_bytes().to_vec();
             fixture.rebind()?;
             fixture.accepts()?;
-            let (_, observed, historical, _) = fixture.records()?;
+            let (historical_request, observed, historical, _) = fixture.records()?;
             let termination = TerminationEvidence::new_systemd(historical.fields(), None)?;
             let installed = AttemptEvidenceContext {
                 provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
                 ..fixture.context()?
             };
+            if progress == 2 && status == Status::Verified {
+                for (mixed_request, mixed_termination) in [
+                    (historical_request, termination.clone()),
+                    (requested.clone(), historical),
+                ] {
+                    assert_eq!(
+                        AttemptEvidence::verify(
+                            mixed_request,
+                            observed.clone(),
+                            mixed_termination,
+                            None,
+                            &installed,
+                        ),
+                        Err(ProtocolError::InconsistentFields)
+                    );
+                }
+            }
             let checked =
                 AttemptEvidence::verify(requested, observed, termination, None, &installed);
             if progress == 1 || status == Status::Verified {
