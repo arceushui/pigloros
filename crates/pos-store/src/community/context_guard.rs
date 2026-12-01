@@ -46,6 +46,7 @@ impl ContextGuardV1 {
 /// One lifecycle call's hold on its context; dropping it ends the call.
 ///
 /// The latch it can set survives the drop.
+#[must_use]
 pub struct ContextCallV1 {
     guard: Arc<ContextGuardV1>,
 }

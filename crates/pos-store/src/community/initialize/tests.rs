@@ -81,9 +81,33 @@ fn request(
     )?)
 }
 
+fn context_of<'a>(
+    profile: &'a CommunityDurableProfileV1<'_>,
+    policy: &'a CommunityMetadataPolicyV1,
+    owner: &'a CommunityInitializerOwnerV1,
+) -> CommunityInitializationContextV1<'a> {
+    CommunityInitializationContextV1 {
+        installation: CommunityInitializationInstallationV1 {
+            store_incarnation: INCARNATION,
+            profile,
+            native_profile_digest: NATIVE_PROFILE,
+            installed_owner_catalogue_digest: hash(0x62),
+            installation_id: [0x63; 16],
+            state_limit_bytes: &STATE_LIMITS,
+        },
+        binding: CommunityDomainBindingV1 {
+            metadata_policy: policy,
+            installed_catalogue_digest: INSTALLED_CATALOGUE,
+            native_profile_digest: NATIVE_PROFILE,
+        },
+        initializer: owner,
+    }
+}
+
 struct Case {
     domain: Bootstrapped,
     state: Vec<u8>,
+    members: usize,
 }
 
 impl Case {
@@ -91,6 +115,7 @@ impl Case {
         Ok(Self {
             domain: Bootstrapped::new(&SEAL, roster, admit, true)?,
             state: roster.state.clone(),
+            members: 2,
         })
     }
 
@@ -114,22 +139,8 @@ impl Case {
             vec![Zeroizing::new(self.state.clone()); 2],
         )?;
         let policy = CommunityMetadataPolicyV1::new(*self.domain.policy.as_input())?;
-        let context = CommunityInitializationContextV1 {
-            installation: CommunityInitializationInstallationV1 {
-                store_incarnation: INCARNATION,
-                profile,
-                native_profile_digest: NATIVE_PROFILE,
-                installed_owner_catalogue_digest: hash(0x62),
-                installation_id: [0x63; 16],
-                state_limit_bytes: &STATE_LIMITS,
-            },
-            binding: CommunityDomainBindingV1 {
-                metadata_policy: &policy,
-                installed_catalogue_digest: INSTALLED_CATALOGUE,
-                native_profile_digest: NATIVE_PROFILE,
-            },
-            initializer: &owner,
-        };
+        let context = context_of(profile, &policy, &owner);
+        let member_leaves = vec![DATA_LEAF; self.members];
         let world = &mut self.domain.world;
         Ok(run(
             &mut world.domain,
@@ -141,7 +152,7 @@ impl Case {
                 form: form(profile, operation),
                 administrative_leaf: DATA_LEAF,
                 initializer_leaves: &[DATA_LEAF],
-                member_leaves: &[DATA_LEAF, DATA_LEAF],
+                member_leaves: &member_leaves,
             },
         ))
     }
@@ -334,21 +345,39 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
 /// three are asserted against the history; the byte counter is asserted
 /// against the initialization's own plaintext total alone.
 #[test]
-fn the_context_guard_gives_15_then_17_and_is_released_after_a_call() -> TestResult {
+fn the_context_guard_gates_every_initialize() -> TestResult {
     let roster = Roster::release_one()?;
     let mut case = Case::new(&roster, true)?;
     let rows = roster.rows()?;
     let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+    case.members = 1;
     let held = case.domain.world.domain.enter_context()?;
     assert_eq!(
         case.initialize(&profile, OPERATION)?.err(),
         Some(Error::OperationActive)
     );
     drop(held);
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::InvalidBinding)
+    );
+    assert!(case.domain.world.domain.enter_context().is_ok());
+    case.members = 2;
     case.initialize(&profile, OPERATION)??;
+    assert!(case.domain.world.domain.enter_context().is_ok());
     let held = case.domain.world.domain.enter_context()?;
     held.latch();
+    case.members = 1;
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::ContextClosed)
+    );
     drop(held);
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::ContextClosed)
+    );
+    case.members = 2;
     assert_eq!(
         case.initialize(&profile, OPERATION)?.err(),
         Some(Error::ContextClosed)
@@ -666,6 +695,7 @@ impl Case {
         let mut case = Self {
             domain: Bootstrapped::new(&SEAL, roster, true, false)?,
             state: roster.state.clone(),
+            members: 2,
         };
         case.domain
             .world

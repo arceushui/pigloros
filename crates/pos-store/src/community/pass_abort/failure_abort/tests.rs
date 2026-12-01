@@ -776,6 +776,23 @@ fn the_unreachable_reasons_give_12_and_change_nothing() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn the_context_guard_gates_every_failure_abort() -> TestResult {
+    let mut scene = Scene::new(false)?;
+    let bad = || input(Reason::AuthenticatedCancellation, &[]);
+    let held = scene.case.domain().enter_context()?;
+    assert_eq!(scene.abort(bad())?.err(), Some(Error::OperationActive));
+    drop(held);
+    assert_eq!(scene.abort(bad())?.err(), Some(Error::InvalidBinding));
+    assert!(scene.case.domain().enter_context().is_ok());
+    let held = scene.case.domain().enter_context()?;
+    held.latch();
+    assert_eq!(scene.abort(bad())?.err(), Some(Error::ContextClosed));
+    drop(held);
+    assert_eq!(scene.abort(bad())?.err(), Some(Error::ContextClosed));
+    Ok(())
+}
+
 /// Step 1 refuses with 3 before any clock use: the reasons that are not a
 /// failure input, no failures, and a member that is not due.
 #[test]

@@ -168,6 +168,19 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: CommunityPassAbortFailureCallV1<'_>,
     ) -> Result<CommunityPassAbortReceiptV1, Error> {
+        let _call = self.enter_context()?;
+        self.abort_failure_in_context(seal, context, lifecycle, metadata, call)
+    }
+
+    /// The call itself, inside the context's guard.
+    fn abort_failure_in_context(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        context: CommunityQuarantineContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        call: CommunityPassAbortFailureCallV1<'_>,
+    ) -> Result<CommunityPassAbortReceiptV1, Error> {
         match self.prepare_failure_abort(seal, context, lifecycle, metadata, call)? {
             PreparedFailureV1::Original(receipt) => Ok(receipt),
             PreparedFailureV1::Staged(staged, reservation, bound) => lifecycle

@@ -430,21 +430,22 @@ fn a_reset_applies_from_the_index_alone() -> TestResult {
     Ok(())
 }
 
-/// A reset of a ledger the earlier reset emptied is a new reset: it needs
-/// the same premises, and it appends one more empty revision.
 #[test]
-fn the_context_guard_gives_15_then_17_and_is_released_after_a_call() -> TestResult {
+fn the_context_guard_gates_every_reset() -> TestResult {
     let mut case = seeded(Revocation::None)?;
+    let bad = Claim::of_seeded().with(|c| c.control = [0; 16]);
     let held = case.domain.world.domain.enter_context()?;
-    assert_eq!(
-        reset(&mut case, &Claim::of_seeded())?.err(),
-        Some(Error::OperationActive)
-    );
+    assert_eq!(reset(&mut case, &bad)?.err(), Some(Error::OperationActive));
     drop(held);
+    assert_eq!(reset(&mut case, &bad)?.err(), Some(Error::InvalidBinding));
+    assert!(case.domain.world.domain.enter_context().is_ok());
     reset(&mut case, &Claim::of_seeded())??;
+    assert!(case.domain.world.domain.enter_context().is_ok());
     let held = case.domain.world.domain.enter_context()?;
     held.latch();
+    assert_eq!(reset(&mut case, &bad)?.err(), Some(Error::ContextClosed));
     drop(held);
+    assert_eq!(reset(&mut case, &bad)?.err(), Some(Error::ContextClosed));
     assert_eq!(
         reset(&mut case, &Claim::of_seeded())?.err(),
         Some(Error::ContextClosed)
@@ -452,6 +453,8 @@ fn the_context_guard_gives_15_then_17_and_is_released_after_a_call() -> TestResu
     Ok(())
 }
 
+/// A reset of a ledger the earlier reset emptied is a new reset: it needs
+/// the same premises, and it appends one more empty revision.
 #[test]
 fn a_reset_of_an_empty_ledger_appends_another_revision() -> TestResult {
     let mut case = seeded(Revocation::None)?;

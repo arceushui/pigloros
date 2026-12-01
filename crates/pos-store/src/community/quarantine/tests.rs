@@ -220,18 +220,36 @@ fn a_new_reason_commits_every_record_in_one_transaction() -> TestResult {
 }
 
 #[test]
-fn the_context_guard_gives_15_then_17_and_is_released_after_a_call() -> TestResult {
+fn the_context_guard_gates_every_set_reason() -> TestResult {
     let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
+    let bad = || Claim {
+        control: [0; 16],
+        ..claim(Basis::Artifact)
+    };
     let held = domain(&case).enter_context()?;
     assert_eq!(
-        set_reason(&mut case, claim(Basis::Artifact))?.err(),
+        set_reason(&mut case, bad())?.err(),
         Some(Error::OperationActive)
     );
     drop(held);
+    assert_eq!(
+        set_reason(&mut case, bad())?.err(),
+        Some(Error::InvalidBinding)
+    );
+    assert!(domain(&case).enter_context().is_ok());
     set_reason(&mut case, claim(Basis::Artifact))??;
+    assert!(domain(&case).enter_context().is_ok());
     let held = domain(&case).enter_context()?;
     held.latch();
+    assert_eq!(
+        set_reason(&mut case, bad())?.err(),
+        Some(Error::ContextClosed)
+    );
     drop(held);
+    assert_eq!(
+        set_reason(&mut case, bad())?.err(),
+        Some(Error::ContextClosed)
+    );
     assert_eq!(
         set_reason(&mut case, claim(Basis::Artifact))?.err(),
         Some(Error::ContextClosed)
