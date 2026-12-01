@@ -523,6 +523,9 @@ impl MemoryCommunityDomainV1 {
     /// the original outcome of a retry.
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for a reason other than
     /// `Revoked`, a host failure other than `ArtifactRevoked`, a zero
     /// control identity, an invalid CQK1 or a profile other than the

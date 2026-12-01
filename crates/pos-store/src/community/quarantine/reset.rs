@@ -276,6 +276,9 @@ impl MemoryCommunityDomainV1 {
     /// ```
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the R16.7 order: `InvalidBinding` for an invalid CQK1, an invalid
     /// `expected_reasons` set, a zero Timeline or control identity and a CDP1
     /// other than the generation's;

@@ -207,6 +207,9 @@ impl MemoryCommunityDomainV1 {
     /// (ADR-129 R15 O6; as A4e-1's `SetReason`).
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for a reason other than 0 or 4 or
     /// a zero identity or reservation, and for a CDP1 other than the one the
     /// pass was reserved under; `EvidenceUnavailable` for every authority

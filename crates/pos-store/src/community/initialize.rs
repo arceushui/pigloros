@@ -310,6 +310,9 @@ impl MemoryCommunityDomainV1 {
     /// ```
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for a refused caller form, a
     /// locator count other than the roster's or its distinct initializers',
     /// or an installation of another domain; `EvidenceUnavailable` for every

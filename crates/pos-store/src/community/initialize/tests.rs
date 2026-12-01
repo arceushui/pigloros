@@ -81,6 +81,21 @@ fn request(
     )?)
 }
 
+fn call_of<'a>(
+    profile: &CommunityDurableProfileV1<'_>,
+    operation: [u8; 16],
+    credential: &'a [u8],
+    member_leaves: &'a [Hash],
+) -> CommunityInitializeCallV1<'a> {
+    CommunityInitializeCallV1 {
+        credential,
+        form: form(profile, operation),
+        administrative_leaf: DATA_LEAF,
+        initializer_leaves: &[DATA_LEAF],
+        member_leaves,
+    }
+}
+
 fn context_of<'a>(
     profile: &'a CommunityDurableProfileV1<'_>,
     policy: &'a CommunityMetadataPolicyV1,
@@ -147,13 +162,7 @@ impl Case {
             context,
             &mut world.authority,
             &mut self.domain.metadata,
-            CommunityInitializeCallV1 {
-                credential: &credential,
-                form: form(profile, operation),
-                administrative_leaf: DATA_LEAF,
-                initializer_leaves: &[DATA_LEAF],
-                member_leaves: &member_leaves,
-            },
+            call_of(profile, operation, &credential, &member_leaves),
         ))
     }
 
@@ -335,17 +344,8 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
     Ok(())
 }
 
-/// ADR-129 revision 10, R10.3(6) and I90, with the byte counter limited to
-/// what the store reports (revision 14 erratum candidate: the store counts
-/// no history bytes): the CBQ1 `prior_shared_counts` and the seeded
-/// counters carry T's recorded-set nodes, edges and declared inputs, and the
-/// initialization adds its own two CPN1 nodes and edges per member. The
-/// selected graph is the CGR1's, and the key reads count the three retained
-/// keys. The history seeds only nodes, edges and declared inputs, so those
-/// three are asserted against the history; the byte counter is asserted
-/// against the initialization's own plaintext total alone.
 #[test]
-fn the_context_guard_gates_every_initialize() -> TestResult {
+fn an_initialize_during_another_call_gives_15_before_the_shape() -> TestResult {
     let roster = Roster::release_one()?;
     let mut case = Case::new(&roster, true)?;
     let rows = roster.rows()?;
@@ -357,6 +357,16 @@ fn the_context_guard_gates_every_initialize() -> TestResult {
         Some(Error::OperationActive)
     );
     drop(held);
+    Ok(())
+}
+
+#[test]
+fn an_initialize_releases_the_guard_after_an_error_and_after_success() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+    case.members = 1;
     assert_eq!(
         case.initialize(&profile, OPERATION)?.err(),
         Some(Error::InvalidBinding)
@@ -365,6 +375,15 @@ fn the_context_guard_gates_every_initialize() -> TestResult {
     case.members = 2;
     case.initialize(&profile, OPERATION)??;
     assert!(case.domain.world.domain.enter_context().is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_latched_context_gives_an_initialize_17_before_the_shape() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
     let held = case.domain.world.domain.enter_context()?;
     held.latch();
     case.members = 1;
@@ -373,18 +392,25 @@ fn the_context_guard_gates_every_initialize() -> TestResult {
         Some(Error::ContextClosed)
     );
     drop(held);
-    assert_eq!(
-        case.initialize(&profile, OPERATION)?.err(),
-        Some(Error::ContextClosed)
-    );
-    case.members = 2;
-    assert_eq!(
-        case.initialize(&profile, OPERATION)?.err(),
-        Some(Error::ContextClosed)
-    );
+    for members in [1, 2] {
+        case.members = members;
+        assert_eq!(
+            case.initialize(&profile, OPERATION)?.err(),
+            Some(Error::ContextClosed)
+        );
+    }
     Ok(())
 }
 
+/// ADR-129 revision 10, R10.3(6) and I90, with the byte counter limited to
+/// what the store reports (revision 14 erratum candidate: the store counts
+/// no history bytes): the CBQ1 `prior_shared_counts` and the seeded
+/// counters carry T's recorded-set nodes, edges and declared inputs, and the
+/// initialization adds its own two CPN1 nodes and edges per member. The
+/// selected graph is the CGR1's, and the key reads count the three retained
+/// keys. The history seeds only nodes, edges and declared inputs, so those
+/// three are asserted against the history; the byte counter is asserted
+/// against the initialization's own plaintext total alone.
 #[test]
 fn the_history_seeds_the_quote_and_the_pass_state() -> TestResult {
     let roster = Roster::release_one()?;

@@ -149,6 +149,9 @@ impl MemoryCommunityDomainV1 {
     /// `Expired` registry confirmation land (ADR-129 R15.3(3)).
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for the shape refusals, for a
     /// pass that is not Reserved with its call live, for scope bytes that do
     /// not match the pass and for a CDP1 other than the one the pass was
