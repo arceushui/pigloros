@@ -77,18 +77,19 @@ impl Fixture {
         self.directory.path()
     }
 
+    /// The pre-screen of the fixture's main file.
+    fn pre_screen(&self) -> Result<OwnerStorePreScreenV1, Box<dyn std::error::Error>> {
+        Ok(OwnerStorePreScreenV1::screen(self.path(), MAIN).ok_or("pre-screen refused")?)
+    }
+
     /// Pre-screen the fixture's main file and take its lease lock.
-    fn acquire(&self) -> Result<GatewayConsentLeaseV1, Box<dyn std::error::Error>> {
-        let pre_screen =
-            OwnerStorePreScreenV1::screen(self.path(), MAIN).ok_or("pre-screen refused")?;
-        Ok(acquire_gateway_consent_lease(&pre_screen)?)
+    fn take_lease(&self) -> Result<GatewayConsentLeaseV1, Box<dyn std::error::Error>> {
+        Ok(acquire_gateway_consent_lease(&self.pre_screen()?)?)
     }
 
     /// The lock refusal of a pre-screened acquisition.
     fn refusal(&self) -> Result<Option<Refusal>, Box<dyn std::error::Error>> {
-        let pre_screen =
-            OwnerStorePreScreenV1::screen(self.path(), MAIN).ok_or("pre-screen refused")?;
-        Ok(acquire_gateway_consent_lease(&pre_screen).err())
+        Ok(acquire_gateway_consent_lease(&self.pre_screen()?).err())
     }
 }
 
@@ -232,7 +233,7 @@ fn an_incompatible_table_refuses_a_writable_open() -> TestResult {
 #[test]
 fn the_lease_is_keyed_on_the_pre_screen_and_commits_nothing() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let lease = fixture.acquire()?;
+    let lease = fixture.take_lease()?;
     assert_eq!(lease.store_file_id(), fixture.identity);
     assert!(format!("{lease:?}").contains("GatewayConsentLeaseV1"));
     Ok(())
@@ -260,7 +261,7 @@ fn each_generation_increments_the_stored_one() -> TestResult {
 #[test]
 fn contention_refuses_at_once_until_the_holder_releases() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let held = fixture.acquire()?;
+    let held = fixture.take_lease()?;
     assert_eq!(fixture.refusal()?, Some(Refusal::LeaseHeld));
     drop(held);
     assert_eq!(fixture.refusal()?, None);
@@ -291,7 +292,7 @@ fn an_unsafe_entry_is_unavailable_not_held() -> TestResult {
 #[test]
 fn an_unsafe_entry_locked_elsewhere_is_unavailable_not_held() -> TestResult {
     let fixture = Fixture::new(true)?;
-    let other = fixture.acquire()?;
+    let other = fixture.take_lease()?;
     fs::set_permissions(&fixture.entry, fs::Permissions::from_mode(0o644))?;
     assert_eq!(fixture.refusal()?, Some(Refusal::LeaseUnavailable));
     drop(other);

@@ -64,10 +64,38 @@ fn profile() -> TestResult<GatewayModeProfileRefV1> {
 
 /// Create an ordinary store at `path`, optionally bound, and close it.
 fn create_store(path: &Path, bind: bool) -> TestResult {
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+    let mut store = open_plain(path)?;
     if bind {
-        store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile()?))?;
+        bind_mode(&mut store)?;
     }
+    Ok(())
+}
+
+/// A private directory holding a new bound store at `MAIN`.
+fn stage_bound_store() -> TestResult<tempfile::TempDir> {
+    let staging = private_directory()?;
+    create_store(&staging.path().join(MAIN), true)?;
+    Ok(staging)
+}
+
+fn open_plain(path: &Path) -> TestResult<SqliteStore> {
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+fn bind_mode(store: &mut SqliteStore) -> TestResult {
+    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile()?))?;
+    Ok(())
+}
+
+fn run_setup(path: &Path, setup: &str) -> TestResult {
+    Connection::open(path)?.execute_batch(setup)?;
+    Ok(())
+}
+
+/// Make the store at `path` private and install the namespace around it.
+fn install_private(directory: &Path, path: &Path) -> TestResult {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    install_owner_store_namespace_v1(directory, MAIN)?;
     Ok(())
 }
 
@@ -76,10 +104,8 @@ fn create_store(path: &Path, bind: bool) -> TestResult {
 fn create_installed(directory: &Path, bind: bool, setup: &str) -> TestResult {
     let path = directory.join(MAIN);
     create_store(&path, bind)?;
-    Connection::open(&path)?.execute_batch(setup)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    install_owner_store_namespace_v1(directory, MAIN)?;
-    Ok(())
+    run_setup(&path, setup)?;
+    install_private(directory, &path)
 }
 
 fn fixture(bind: bool, setup: &str) -> TestResult<Fixture> {
@@ -158,16 +184,16 @@ impl Fixture {
     fn replace_main(&self) -> TestResult<[u64; 2]> {
         // The ordinary open refuses a protected directory, so the new store
         // is created elsewhere and renamed into place.
-        let staging = private_directory()?;
-        create_store(&staging.path().join(MAIN), true)?;
-        std::fs::rename(self.path().join(MAIN), self.path().join(KEPT))?;
-        std::fs::rename(staging.path().join(MAIN), self.path().join(MAIN))?;
-        std::fs::set_permissions(
-            self.path().join(MAIN),
-            std::fs::Permissions::from_mode(0o600),
-        )?;
-        install_owner_store_namespace_v1(self.path(), MAIN)?;
+        let staging = stage_bound_store()?;
+        self.swap_in(staging.path())?;
         self.key(MAIN)
+    }
+
+    /// Keep the main file as `KEPT`, move the staged one in and install it.
+    fn swap_in(&self, staging: &Path) -> TestResult {
+        std::fs::rename(self.path().join(MAIN), self.path().join(KEPT))?;
+        std::fs::rename(staging.join(MAIN), self.path().join(MAIN))?;
+        install_private(self.path(), &self.path().join(MAIN))
     }
 
     /// The stored lease generations, as text so no row is read as a number.
@@ -485,18 +511,33 @@ fn conclude_refused(
         .ok_or("the open succeeded")?)
 }
 
-/// A leased store whose L5 met a busy admission, so it never started.
-fn busy_unstarted(fixture: &Fixture) -> TestResult<Box<OwnerStoreUnstartedV1>> {
+/// A leased guard and the store opened under it.
+fn open_leased(fixture: &Fixture) -> TestResult<(OwnerStoreRootGuardV1, QualifiedSqliteStoreV1)> {
     let guard = fixture.leased()?;
+    let store = QualifiedSqliteStoreV1::open(fixture.context(), &guard)?;
+    Ok((guard, store))
+}
+
+/// Conclude L5 while another operation holds the admission.
+fn conclude_while_busy(
+    fixture: &Fixture,
+    guard: OwnerStoreRootGuardV1,
+    store: QualifiedSqliteStoreV1,
+) -> TestResult<OwnerStoreOpenRefusalV1> {
     let context = fixture.context();
-    let store = QualifiedSqliteStoreV1::open(Arc::clone(&context), &guard)?;
     let operation = context
         .admission()
         .try_enter()
         .map_err(|error| format!("{error:?}"))?;
     let refused = conclude_refused(guard, store);
     operation.complete_cleanly();
-    let refused = refused?;
+    refused
+}
+
+/// A leased store whose L5 met a busy admission, so it never started.
+fn busy_unstarted(fixture: &Fixture) -> TestResult<Box<OwnerStoreUnstartedV1>> {
+    let (guard, store) = open_leased(fixture)?;
+    let refused = conclude_while_busy(fixture, guard, store)?;
     assert_eq!(refused.error, BUSY);
     Ok(refused.unstarted.ok_or("the store was not kept")?)
 }
@@ -730,6 +771,16 @@ fn the_retirement_slot_is_bounded_and_returns_a_dropped_guards_place() -> TestRe
     drop((second, third));
     assert_eq!(RETIREMENT_SLOT.capacity, 128);
     Ok(())
+}
+
+#[test]
+fn a_slot_built_at_run_time_refuses_when_full() {
+    let slot: &'static RetirementSlotV1 = Box::leak(Box::new(RetirementSlotV1::new(1)));
+    let held = slot.reserve();
+    assert!(held.is_some());
+    assert!(slot.reserve().is_none());
+    drop(held);
+    assert!(slot.reserve().is_some());
 }
 
 #[test]
