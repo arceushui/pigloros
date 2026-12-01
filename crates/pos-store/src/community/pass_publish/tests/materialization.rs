@@ -892,7 +892,7 @@ fn a_misbound_publication_refuses_and_changes_nothing() -> TestResult {
 /// What a CAU1 that is not the batch's changes, one field each: an object
 /// row, the `input_identity`, the inventory generation, the store
 /// incarnation, the Timeline, the generation and the operation.
-fn cau1_refusals() -> [Cau1Tamper; 7] {
+fn cau1_refusals() -> [Cau1Tamper; 9] {
     [
         |input| input.object_bindings[0].registration_address = hash(0x5e),
         |input| input.input_identity = hash(0x5f),
@@ -901,7 +901,123 @@ fn cau1_refusals() -> [Cau1Tamper; 7] {
         |input| input.timeline = TimelineId::new(),
         |input| input.generation[0] ^= 1,
         |input| input.operation = CommunityArtifactOperationV1::Control(SECOND),
+        |input| input.evidence_not_after_micros -= 1,
+        |input| input.decision_rows[0].request_digest = hash(0x5d),
     ]
+}
+
+/// What the CSB1, CPV1 and CAU1 repeat: the store incarnation, Timeline,
+/// generation, operation, `input_identity` and horizon.
+type Shared = (
+    [u8; 16],
+    TimelineId,
+    [u8; 16],
+    CommunityArtifactOperationV1,
+    Hash,
+    u64,
+);
+
+/// A change to the fields the sealed records repeat.
+type SharedTamper = fn(&mut Shared);
+
+/// One change to each field the sealed records repeat.
+fn shared_refusals() -> [SharedTamper; 6] {
+    [
+        |shared| shared.0[0] ^= 1,
+        |shared| shared.1 = TimelineId::new(),
+        |shared| shared.2[0] ^= 1,
+        |shared| shared.3 = CommunityArtifactOperationV1::Control(SECOND),
+        |shared| shared.4 = hash(0x5f),
+        |shared| shared.5 -= 1,
+    ]
+}
+
+/// The publication's CSB1 rebuilt with `tamper` applied to its shared fields,
+/// beside its own new digest.
+fn restamp_scope(
+    observation: &mut CommunityObservationPublicationV1,
+    tamper: SharedTamper,
+) -> TestResult {
+    let bytes = observation.evidence.scope_binding.clone();
+    let mut input = *CommunityScopeBindingV1::from_canonical_cbor(&bytes)?.as_input();
+    let mut shared = (
+        input.store_incarnation,
+        input.timeline,
+        input.generation,
+        input.operation,
+        input.input_identity,
+        input.evidence_not_after_micros,
+    );
+    tamper(&mut shared);
+    (
+        input.store_incarnation,
+        input.timeline,
+        input.generation,
+        input.operation,
+        input.input_identity,
+        input.evidence_not_after_micros,
+    ) = shared;
+    let rebuilt = CommunityScopeBindingV1::new(input)?;
+    observation.evidence.scope_binding = rebuilt.to_canonical_cbor();
+    observation.evidence.scope_binding_digest = rebuilt.digest();
+    Ok(())
+}
+
+/// [`restamp_scope`] for the CPV1.
+fn restamp_provenance(
+    observation: &mut CommunityObservationPublicationV1,
+    tamper: SharedTamper,
+) -> TestResult {
+    let bytes = observation.evidence.provenance.clone();
+    let mut input = *CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?.as_input();
+    let mut shared = (
+        input.store_incarnation,
+        input.timeline,
+        input.generation,
+        input.operation,
+        input.input_identity,
+        input.evidence_not_after_micros,
+    );
+    tamper(&mut shared);
+    (
+        input.store_incarnation,
+        input.timeline,
+        input.generation,
+        input.operation,
+        input.input_identity,
+        input.evidence_not_after_micros,
+    ) = shared;
+    let rebuilt = CommunityOriginalProvenanceV1::new(input)?;
+    observation.evidence.provenance = rebuilt.to_canonical_cbor();
+    observation.evidence.provenance_digest = rebuilt.digest();
+    Ok(())
+}
+
+/// A CSB1 or CPV1 whose field is not the batch's refuses, though it is a
+/// valid record beside its own digest: the domain's checks of the publication
+/// refuse it (`InvalidBinding`) before the extractor reads any record, and
+/// the same publication unchanged passes them.
+#[test]
+fn a_csb1_or_cpv1_that_is_not_the_batchs_refuses_though_its_digest_is_its_own() -> TestResult {
+    let restampers: [fn(&mut CommunityObservationPublicationV1, SharedTamper) -> TestResult; 2] =
+        [restamp_scope, restamp_provenance];
+    for (index, tamper) in shared_refusals().into_iter().enumerate() {
+        for restamp in restampers {
+            let roster = Roster::release_one()?;
+            let rows = roster.rows()?;
+            let mut case = Case::new(&roster, &rows)?;
+            let (staged, mut observation) = minted(&mut case, &rows, None)?;
+            let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
+            let domain = &case.domain.world.domain;
+            assert!(domain
+                .check_publication((&staged, token), &observation)
+                .is_ok());
+            restamp(&mut observation, tamper)?;
+            let refused = domain.check_publication((&staged, token), &observation);
+            assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+        }
+    }
+    Ok(())
 }
 
 /// A CAU1 whose field is not the batch's refuses, though it is a valid CAU1
