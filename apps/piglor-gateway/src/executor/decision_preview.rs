@@ -91,8 +91,8 @@ impl From<ErasureHostErrorV1> for DecisionPreviewErrorV1 {
 /// The per-Principal fixed-window quota of new claims (ADR-140 step 12.3).
 ///
 /// It is held in memory and checked and counted only inside the commit
-/// command, so the count is exact. Exact retries and refused requests are
-/// not counted. A simulated action keeps its own quota of this shape with
+/// command, so the count is exact. Exact retries and requests refused
+/// before the count are not counted. A simulated action keeps its own quota of this shape with
 /// its own maximum; it counts a fresh attempt that passed the preview and
 /// Timeline checks even when a ceiling, the approver or the commit later
 /// refuses it (ADR-141 P21).
