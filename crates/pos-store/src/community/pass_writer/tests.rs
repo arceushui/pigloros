@@ -222,6 +222,7 @@ fn pass_state() -> CommunityPassStateV1 {
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::new(),
         highest_pass_ordinal: 0,
+        committed_tick: 0,
         retained: BTreeMap::new(),
     }
 }

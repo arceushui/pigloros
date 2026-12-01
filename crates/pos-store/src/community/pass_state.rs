@@ -85,6 +85,9 @@ pub(super) struct CommunityPassStateV1 {
     /// Abort: the in-memory mirror of the CSI1 floor row (R15, annex "Identity
     /// floor").
     pub(super) highest_pass_ordinal: u64,
+    /// The host Tick of T's selected CST1: 0 for the initial `[0]`, replaced
+    /// by each Commit.
+    pub(super) committed_tick: u64,
     /// Every observation a Reserve minted, kept for reuse after its Commit
     /// (R9.2).
     pub(super) retained: BTreeMap<CommunityNativeNodeReferenceV1, CommunityRetainedObservationV1>,
@@ -143,6 +146,7 @@ impl CommunityPassStateV1 {
             scope_rows: BTreeMap::new(),
             generations: BTreeMap::new(),
             highest_pass_ordinal: 0,
+            committed_tick: 0,
             retained: BTreeMap::new(),
         }
     }

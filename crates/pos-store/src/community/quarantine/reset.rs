@@ -39,9 +39,8 @@
 //! It re-arms only the `F_q` shares a pre-execution `SetReason` spent
 //! (R15.3(6)).
 //!
-//! This domain has no context-wide operation guard (17, or 15): neither the
-//! `SetReason` nor the authenticated Abort has one, and the pass's own live
-//! call is judged by the pass planner. A reset's guard lands with A5.
+//! The reset runs under the context guard (17, or 15), and its trust
+//! evaluation reads T's committed host Tick under it.
 //!
 //! The commit advances the inventory generation once, as every committed
 //! control does. The reset's CAV1, CAU1, metadata key and sealed records are
@@ -77,11 +76,6 @@ use crate::community::metadata_authority::{CommunityMetadataAuthorityV1, Metadat
 use crate::community::store_domain::CommunityStoreDomainV1;
 #[cfg(target_os = "linux")]
 use crate::plugin_trust_registry::{PluginTrustPolicyRegistryV1, TrustedUtcSecondV1};
-
-/// The Tick of the reset's trust evaluation: T's committed host Tick from
-/// the selected CST1, which is 0 while CST1 holds `[0]` (R16.6). No Commit
-/// exists yet, so every CST1 holds `[0]`; A5 Commit supplies the real Tick.
-const RESET_TRUST_TICK: u64 = 0;
 
 /// One quarantine reset caller form (R16.6).
 ///
@@ -581,7 +575,7 @@ impl MemoryCommunityDomainV1 {
                 evidence.prv1_histories,
                 evidence.projection,
                 TrustedUtcSecondV1::from_micros(sample_micros),
-                RESET_TRUST_TICK,
+                self.committed_host_tick(call.timeline),
             )
             .map(|evaluation| Hash::from_bytes(evaluation.tps1_digest()))
             .or(Err(Error::EvidenceUnavailable))
