@@ -56,7 +56,7 @@ pub(crate) struct PassBudgetsV1 {
     pub(crate) lock_wait: Duration,
     /// How long the batches of one pass may take, retries left out.
     pub(crate) drain: Duration,
-    /// How long one pass may wait between failed batches.
+    /// How long failed batches and the waits after them may take in one pass.
     pub(crate) retry: Duration,
 }
 
@@ -112,7 +112,7 @@ pub(crate) struct PassReportV1 {
 }
 
 /// The port a pass deletes through.
-pub(crate) trait ReceiptPurgeV1: Sync {
+pub(crate) trait ReceiptPurgeV1: Send + Sync {
     /// Delete at most `limit` expired receipts.
     ///
     /// # Errors
@@ -241,7 +241,7 @@ enum WorkerStateV1 {
 
 impl WorkerStateV1 {
     /// The label of the state in a status line.
-    const fn label(self) -> &'static str {
+    const fn state_label(self) -> &'static str {
         match self {
             Self::StartupCatchUp => "startup_catch_up",
             Self::Ready => "ready",
@@ -282,7 +282,7 @@ impl SupervisorStatusV1 {
         let ready = report.failure.is_none();
         Self {
             state: self.next_state(ready),
-            startup: false,
+            startup: self.startup && !ready,
             last_success: if ready { Some(now) } else { self.last_success },
         }
     }
@@ -322,7 +322,7 @@ impl SupervisorStatusV1 {
             "piglor-gateway receipt maintenance: state={} phase={phase} error={error} \
              attempts={} batches={} removed={} more_may_remain={} \
              last_success_age_secs={age} readiness={readiness}",
-            self.state.label(),
+            self.state.state_label(),
             report.attempts,
             report.batches,
             report.removed,
@@ -359,16 +359,31 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
     }
 }
 
+/// The receipt maintenance of this Gateway was already claimed.
+#[derive(Debug, thiserror::Error)]
+#[error("receipt maintenance already runs for this Gateway")]
+pub struct ReceiptMaintenanceClaimedV1;
+
 /// The proof that a Gateway's action admission is held unready: the one way
-/// to spawn its receipt maintenance.
+/// to spawn its receipt maintenance. It is issued once per Gateway and its
+/// clones.
 #[must_use]
 pub struct ReceiptMaintenanceHeldV1(());
 
 /// Hold `gateway`'s action admission unready until the supervisor's first
 /// pass succeeds. The supervisor does not run yet.
-pub fn hold_action_admission(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
+///
+/// # Errors
+/// [`ReceiptMaintenanceClaimedV1`] when this Gateway or one of its clones
+/// already holds its receipt maintenance.
+pub fn hold_action_admission(
+    gateway: &Gateway,
+) -> Result<ReceiptMaintenanceHeldV1, ReceiptMaintenanceClaimedV1> {
+    if !gateway.action_readiness.claim() {
+        return Err(ReceiptMaintenanceClaimedV1);
+    }
     gateway.action_readiness.set_ready(false);
-    ReceiptMaintenanceHeldV1(())
+    Ok(ReceiptMaintenanceHeldV1(()))
 }
 
 /// Spawn the one worker of `gateway` once its admission is held; it ends with
@@ -376,9 +391,8 @@ pub fn hold_action_admission(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
 #[must_use]
 pub fn spawn_receipt_maintenance(
     gateway: &Gateway,
-    held: ReceiptMaintenanceHeldV1,
+    ReceiptMaintenanceHeldV1(()): ReceiptMaintenanceHeldV1,
 ) -> ReceiptMaintenanceTaskV1 {
-    drop(held);
     let executor = gateway.store.downgrade();
     let source = move || executor.upgrade().filter(StoreExecutor::is_ready);
     ReceiptMaintenanceTaskV1 {

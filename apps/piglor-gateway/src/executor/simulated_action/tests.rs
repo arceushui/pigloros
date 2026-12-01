@@ -407,13 +407,19 @@ fn a_failed_committed_read_is_indeterminate_unless_the_binding_is_stale() {
     }
 }
 
+/// A host that holds one Timeline.
+fn host_with_timeline() -> TestResult<(ErasureExecutionHostV1, TimelineId)> {
+    let mut host = host()?;
+    let held = host.command_sender()?.create_timeline("held")?.id();
+    Ok((host, held))
+}
+
 /// An Event the Timeline does not hold, and a Timeline the store does not
 /// hold, both leave the commit indeterminate.
 #[test]
 fn an_unreadable_committed_event_is_unavailable() -> TestResult {
-    let mut host = host()?;
+    let (mut host, held) = host_with_timeline()?;
     let mut sender = host.command_sender()?;
-    let held = sender.create_timeline("held")?.id();
     let unknown = TimelineId::new();
     for timeline in [held, unknown] {
         let read = crate::executor::committed_event(&mut sender, timeline, EventId::new());

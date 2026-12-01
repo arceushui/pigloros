@@ -566,8 +566,13 @@ fn an_unreadable_committed_event_is_a_retryable_503() {
     let error = crate::action_command_error(ActionCommandError::Unavailable, 1);
     let answer = simulated_action_problem(SimulatedActionErrorV1::Gateway(error));
     let problem = answer.extensions().get::<ProblemV1>().map(ProblemV1::code);
+    let retryable = answer
+        .extensions()
+        .get::<ProblemV1>()
+        .map(|p| p.body("/")["retryable"].clone());
     assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(problem, Some(ProblemCodeV1::TemporarilyUnavailable));
+    assert_eq!(retryable, Some(json!(true)));
 }
 
 /// A served Gateway whose store clock reads `micros`, which starts at the

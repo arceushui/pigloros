@@ -154,7 +154,7 @@ async fn failed_calls_count_toward_the_retry_budget() {
     let port = ScriptedPort::of([slow, slow, slow]);
     let report = pass_of(&port).await;
     assert_eq!(report.failure, Some(PassFailureV1::Retry));
-    assert_eq!(report.attempts, 2);
+    assert_eq!(report.attempts, 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -313,7 +313,7 @@ async fn wait_ready(gateway: &Gateway) -> bool {
 #[tokio::test]
 async fn the_installed_worker_releases_a_gateway_after_its_first_pass() -> Result<(), String> {
     let gateway = memory_gateway()?;
-    let held = hold_action_admission(&gateway);
+    let held = ok_held(&gateway);
     assert!(!gateway.action_readiness.admission_ready());
     let running = spawn_receipt_maintenance(&gateway, held);
     assert!(wait_ready(&gateway).await);
@@ -330,7 +330,7 @@ async fn the_worker_ends_with_its_executor() -> Result<(), String> {
         .shutdown()
         .await
         .map_err(|error| error.to_string())?;
-    let held = hold_action_admission(&gateway);
+    let held = ok_held(&gateway);
     let running = spawn_receipt_maintenance(&gateway, held);
     sleep(Duration::from_millis(50)).await;
     assert!(running.task.is_finished());
@@ -338,4 +338,75 @@ async fn the_worker_ends_with_its_executor() -> Result<(), String> {
     running.stop().await;
     drop(gateway);
     Ok(())
+}
+
+/// The held token of `gateway`, which must not be claimed yet.
+fn ok_held(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
+    hold_action_admission(gateway)
+        .unwrap_or_else(|_| std::panic::resume_unwind(Box::new("claimed")))
+}
+
+#[tokio::test]
+async fn the_receipt_maintenance_of_a_gateway_is_claimed_once() -> Result<(), String> {
+    let gateway = memory_gateway()?;
+    let held = ok_held(&gateway);
+    assert!(hold_action_admission(&gateway).is_err());
+    assert!(hold_action_admission(&gateway.clone()).is_err());
+    drop(held);
+    gateway
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_using_every_budget_still_finishes_and_one_more_tick_does_not() {
+    let minute = Duration::from_mins(1);
+    let steps = |last: Duration| {
+        let mut steps = vec![more(minute * 4)];
+        steps.extend(std::iter::repeat_n(failed(), 9));
+        steps.extend([more(minute * 4), done(last)]);
+        steps
+    };
+    let late = Instant::now() - BUDGETS.jitter;
+    let inside = ScriptedPort::of(steps(minute * 2));
+    let report = run_pass(&inside, late, BUDGETS).await;
+    assert_eq!(
+        (report.failure, report.batches, report.attempts),
+        (None, 3, 12)
+    );
+    let past = ScriptedPort::of(steps(minute * 2 + MS));
+    let report = run_pass(&past, late, BUDGETS).await;
+    assert_eq!(report.failure, Some(PassFailureV1::Drain));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_failed_pass_is_still_the_startup_catch_up() {
+    let readiness = ActionAdmissionReadinessV1::default();
+    readiness.set_ready(false);
+    let port = ScriptedPort::of(std::iter::repeat_n(failed(), 20));
+    let task = supervised(&port, &readiness, 2);
+    sleep(Duration::from_mins(50)).await;
+    assert!(!readiness.admission_ready());
+    assert!(task.await.is_ok());
+}
+
+#[test]
+fn a_failing_pass_after_a_success_is_periodic_and_retrying() {
+    let now = Instant::now();
+    let report = PassReportV1::default();
+    let failure = PassReportV1 {
+        failure: Some(PassFailureV1::Drain),
+        ..report
+    };
+    let first = SupervisorStatusV1::new().after(&failure, now);
+    let second = first.after(&failure, now);
+    assert_eq!((first.phase(), second.phase()), ("startup", "startup"));
+    assert_eq!(second.state.state_label(), "startup_catch_up");
+    let ready = second.after(&report, now);
+    let later = ready.after(&failure, now);
+    assert_eq!((ready.phase(), later.phase()), ("periodic", "periodic"));
+    assert_eq!(later.state.state_label(), "retrying");
 }

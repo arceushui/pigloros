@@ -111,12 +111,19 @@ impl InstalledActionCatalogueV1 for NoInstalledActionCatalogueV1 {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ActionAdmissionReadinessV1 {
     latched: Arc<AtomicBool>,
+    claimed: Arc<AtomicBool>,
 }
 
 impl ActionAdmissionReadinessV1 {
     /// Whether action admission may proceed.
     pub(crate) fn admission_ready(&self) -> bool {
         !self.latched.load(Ordering::Acquire)
+    }
+
+    /// Whether this call is the first claim of the receipt maintenance of
+    /// this Gateway and its clones.
+    pub(crate) fn claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::AcqRel)
     }
 
     /// Let action admission proceed, or hold it until the next call.

@@ -424,7 +424,7 @@ async fn serve_started(
     erasure: LocalErasureStartV1,
 ) -> Result<(), ServeError> {
     let addr = mode.tcp_addr();
-    let held = hold_action_admission(&gateway);
+    let held = hold_action_admission(&gateway)?;
     let app = bound_router(
         router_for_addr(
             addr,
