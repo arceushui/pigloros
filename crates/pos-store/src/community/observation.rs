@@ -201,7 +201,7 @@ pub struct CommunityObservationSourcesV1 {
     observation_value_digest: Hash,
     evidence_not_after_micros: u64,
     /// The chain hash at each owning Timeline's cut, as stage 1 read them:
-    /// what the Reserve writer compares (R9.7 step 6).
+    /// what the Reserve writer compares.
     cut: CommunityObservationCutV1,
     /// The CDP1 `source_catalogue_digest`, the CSB1 `policy_revision`.
     policy_revision: Hash,
@@ -493,8 +493,8 @@ fn prefix_agrees(
 }
 
 /// The chain hash at T's cut (`tip`, already read) and at every Fork-prefix
-/// source's immutable Fork cut: the compare the Reserve writer repeats (R9.7
-/// step 6). `None` when a source's hash cannot be read; a store that served
+/// source's immutable Fork cut: the compare the Reserve writer repeats.
+/// `None` when a source's hash cannot be read; a store that served
 /// every other read of this prefix gives no such case, so it is the same
 /// refusal as an unreadable tip.
 fn observed_cut(
@@ -823,7 +823,7 @@ fn owning_timelines(input: &CommunityObservationMaterializationInputV1) -> Vec<T
 
 impl CommunityObservationSourcesV1 {
     /// The chain hashes stage 1 read at T's cut and at every Fork-prefix
-    /// source's cut: what the Reserve writer compares (R9.7 step 6).
+    /// source's cut: what the Reserve writer compares.
     #[must_use]
     pub const fn cut(&self) -> &CommunityObservationCutV1 {
         &self.cut
