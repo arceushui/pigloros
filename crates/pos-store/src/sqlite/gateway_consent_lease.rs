@@ -37,7 +37,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU64;
 
-use pos_core::CoreError;
+use pos_core::{ConsentLeaseGenerationV1, CoreError};
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
 use rustix::fd::OwnedFd;
@@ -117,27 +117,6 @@ const LOCK_FLAGS: OFlags = OFlags::RDWR
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
-
-/// A non-zero lease generation, the `G` of ADR-137 L5.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ConsentLeaseGenerationV1(NonZeroU64);
-
-impl ConsentLeaseGenerationV1 {
-    /// The generation `value`, or `None` for zero.
-    #[must_use]
-    pub const fn new(value: u64) -> Option<Self> {
-        match NonZeroU64::new(value) {
-            Some(generation) => Some(Self(generation)),
-            None => None,
-        }
-    }
-
-    /// The generation as an integer, always at least one.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
 
 /// Why acquiring or fencing the Gateway consent lease refused.
 ///
@@ -337,7 +316,9 @@ fn next_generation(
                 .map_err(GatewayConsentLeaseErrorV1::from)
                 .map(|_| {
                     // `stored` is never negative here, so this equals `next`.
-                    ConsentLeaseGenerationV1(NonZeroU64::MIN.saturating_add(stored.unsigned_abs()))
+                    ConsentLeaseGenerationV1::from_non_zero(
+                        NonZeroU64::MIN.saturating_add(stored.unsigned_abs()),
+                    )
                 })
         })
 }

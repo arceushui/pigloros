@@ -22,6 +22,7 @@ pub mod clock;
 pub mod community_lifecycle;
 pub mod composition_fallback;
 pub mod consent;
+pub mod consent_authority;
 pub mod counterfactual_dependency;
 pub mod counterfactual_store;
 pub mod crypto;
@@ -407,6 +408,10 @@ pub use consent::{
     EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1, HOST_CONSENT_CLOSED_EVENT_TYPE,
     MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION, MODALITY_MODEL_FIT,
     MODALITY_PERSONA,
+};
+pub use consent_authority::{
+    ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
+    ConsentLeaseGenerationV1,
 };
 pub use counterfactual_dependency::{
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
