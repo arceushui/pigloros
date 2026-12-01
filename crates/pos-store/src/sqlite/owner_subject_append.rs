@@ -31,8 +31,8 @@
 //! Gateway `ErasureContainmentGateV1`, so the append writes through the
 //! store's committed-row writer, not through `append_committed`.
 //!
-//! The A3 lookup is the one tag-aware lookup of `owner_subject_field_lookup`,
-//! shared with the ADR-121 owner field read: it visits each segment of the
+//! The predecessor lookup is the tag-aware `owner_subject_field_lookup`,
+//! shared with the owner field read: it visits each segment of the
 //! stitched Fork chain newest first, through `idx_events_entity_type` with
 //! `INDEXED BY` (a missing index refuses instead of scanning), skips another
 //! field's Events and refuses on a candidate whose SDP1 payload does not

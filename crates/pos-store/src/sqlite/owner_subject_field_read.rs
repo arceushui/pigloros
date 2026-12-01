@@ -11,8 +11,8 @@
 //!    or malformed refuses with `ErasureFenced` before any Event is read or
 //!    any key is touched;
 //! 2. the latest committed `subject.data.v1` Event of the subject and the
-//!    requested field tag in Timeline Order, without fallback (ADR-137 A3:
-//!    the one tag-aware lookup the owner append also uses, one query per
+//!    requested field tag in Timeline Order, without fallback (the
+//!    one tag-aware lookup the owner append also uses, one query per
 //!    segment of the stitched Fork chain, newest segment first, through
 //!    `idx_events_entity_type`, never a scan); an Event of another field is
 //!    skipped, and a candidate that does not parse is handed on to
@@ -215,7 +215,7 @@ fn read_in_transaction(
 ///
 /// A keyring reads only its own subject, so another subject's requester skips
 /// the lookup and always meets `Integrity` in `deliver_latest`, whatever the
-/// store holds (ADR-121 context-first rule). An unparsable candidate is handed
+/// store holds (the context check comes first). An unparsable candidate is handed
 /// on too: `deliver_latest` answers it with the payload-free `Integrity`.
 fn reader_latest(
     conn: &rusqlite::Connection,

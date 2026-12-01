@@ -1,29 +1,15 @@
 #![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-//! The one tag-aware ADR-137 A3 lookup of the owner read and the owner write (#1575).
+//! The one tag-aware lookup of the latest value of a subject field.
 //!
 //! `latest_subject_field_event` finds the latest committed `subject.data.v1`
 //! Event of one subject and one `field_tag` in Timeline Order over the
-//! stitched Fork chain. The ADR-121 owner field read
-//! (`owner_subject_field_read`) and the A3 predecessor gate of the owner
-//! append (`owner_subject_append`) both call it, so they cannot disagree on
-//! which Event is the latest value of a field.
+//! stitched Fork chain. The owner field read and the owner append both call
+//! it, so they cannot disagree on the latest value. A candidate whose payload
+//! does not parse ends the walk as an unparsed hit; an unreadable row refuses
+//! the lookup, since an older segment's value would be stale.
 //!
-//! The walk visits each segment of the chain newest first and keeps the first
-//! hit. Within a segment it reads the candidates newest first through
-//! `idx_events_entity_type`, named with `INDEXED BY`: a store without that
-//! index refuses instead of scanning. Each candidate's SDP1 payload is
-//! parsed for its `field_tag`; an Event of another field is skipped. A
-//! candidate that does not parse ends the walk as an unparsed hit
-//! ([`FieldHit::parsed`] is false): the latest value is that corrupt Event, and
-//! each caller decides, the read handing it on to its payload-free `Integrity`
-//! outcome and the append refusing. A candidate row that cannot be read, a found row
-//! whose Event cannot be read or is missing, or a failed chain or length read,
-//! refuses the lookup: an older segment's value would be a stale latest.
-//!
-//! The lookup reads clear metadata and the SDP1 header only: no key is
-//! touched and nothing is decrypted. It runs on the caller's connection, so
-//! the caller's transaction covers it. Everything here stays test-support
-//! gated until owner activation (#1438).
+//! It reads clear metadata and the SDP1 header only, on the caller's
+//! connection and transaction.
 
 use pos_core::clock::Seq;
 use pos_core::{EntityId, Event, TimelineId};
