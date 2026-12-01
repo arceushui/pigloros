@@ -188,8 +188,10 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// Every check the domain makes on the publication itself, before the
-    /// extractor reads its records; the CPE1's `authority_request_digest` it
-    /// derives is the extractor's.
+    /// extractor reads its records, in this order: the counts and sealed
+    /// evidence, the CAU1's generation and the sealed records' bindings, then
+    /// the catalogued retained CES1s. The CPE1's `authority_request_digest`
+    /// it derives is the extractor's.
     pub(super) fn check_publication(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
@@ -218,8 +220,9 @@ impl MemoryCommunityDomainV1 {
     /// (only the CES1 CMI1s and the retained edges).
     ///
     /// # Errors
-    /// Returns `InvalidBinding` for any other value and the codec's refusal
-    /// for bytes that are not the record.
+    /// Returns `EvidenceUnavailable` for a CAU1 or COA1 of another inventory
+    /// generation (checked first), `InvalidBinding` for any other value, and
+    /// the codec's refusal for bytes that are not the record.
     fn check_authority(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
