@@ -42,8 +42,8 @@ mod unit_absence;
 pub use unit_absence::SystemdAttemptUnitAbsenceObservation;
 mod unit_result;
 pub use unit_result::{
-    SystemdMainExit, SystemdServiceResult, SystemdUnitOutcome, SystemdUnitResultError,
-    SystemdUnitResultObservation,
+    SystemdMainExit, SystemdServiceResult, SystemdStopPostObservation, SystemdUnitOutcome,
+    SystemdUnitResultError, SystemdUnitResultObservation,
 };
 #[cfg(target_os = "linux")]
 mod unit_pin;

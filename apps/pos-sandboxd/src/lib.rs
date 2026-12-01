@@ -440,8 +440,8 @@ pub use kernel_cgroup::{AttemptShutdownDeadlines, AttemptShutdownError};
 pub use system_bus::{
     SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation, SystemdJobFailure,
     SystemdMainExit, SystemdServiceResult, SystemdStartJob, SystemdStopJobCompleted,
-    SystemdTransientUnitTransport, SystemdTransientUnitTransportError, SystemdUnitOutcome,
-    SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
+    SystemdStopPostObservation, SystemdTransientUnitTransport, SystemdTransientUnitTransportError,
+    SystemdUnitOutcome, SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
     TransientServiceUnitName, TransientServiceUnitNameError,
 };
 #[cfg(target_os = "linux")]

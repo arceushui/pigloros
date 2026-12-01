@@ -1,7 +1,9 @@
 //! Typed terminal-result readback of the exact systemd attempt service object.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
+use futures_util::TryFutureExt as _;
 use rustix::process::Signal;
 use zbus::{fdo::PropertiesProxy, names::InterfaceName, OwnedVariant};
 
@@ -243,6 +245,9 @@ pub enum SystemdUnitResultError {
     /// The unit is running a different invocation than the attempt started.
     #[error("systemd unit InvocationID differs from the attempt's invocation")]
     InvocationMismatch,
+    /// The stop-post state reported no control process.
+    #[error("systemd stop-post has no control process")]
+    MissingStopPostControlPid,
     /// systemd reported a `Result` outside its `service_result_table`.
     #[error("systemd returned unknown service Result {0:?}")]
     UnknownResult(String),
@@ -335,9 +340,7 @@ impl SystemdUnitResultObservation {
         code: i32,
         status: i32,
     ) -> Result<Self, SystemdUnitResultError> {
-        let result = SystemdServiceResult::parse(result)
-            .ok_or_else(|| SystemdUnitResultError::UnknownResult(result.to_owned()))?;
-        let main = SystemdMainExit::decode(code, status)?;
+        let (result, main) = service_facts(result, code, status)?;
         SystemdUnitOutcome::combine(result, main)
             .map(|outcome| Self {
                 unit_name: started.unit_name.clone(),
@@ -411,6 +414,17 @@ impl SystemdUnitResultObservation {
     }
 }
 
+/// The manager's report of the control process and main exit during stop-post.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SystemdStopPostObservation {
+    /// The control process in the manager's PID namespace.
+    pub control_pid: NonZeroU32,
+    /// The service result before the control process was retired.
+    pub result: SystemdServiceResult,
+    /// The recorded exit of the main process.
+    pub main_exit: SystemdMainExit,
+}
+
 type PropertySnapshot = HashMap<String, OwnedVariant>;
 
 impl SystemdTransientUnitTransport {
@@ -448,13 +462,77 @@ impl SystemdTransientUnitTransport {
         started: &SystemdVerifiedStart,
         invocation_id: [u8; 16],
     ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
-        let properties = PropertiesProxy::builder(&self.connection)
+        read_with_proxy(
+            self.attempt_properties(started).await,
+            started,
+            invocation_id,
+        )
+        .await
+    }
+
+    /// Read the stop-post report for the retained unit and expected invocation.
+    ///
+    /// The manager's PID is a lookup key for the separate process and cgroup checks.
+    ///
+    /// # Errors
+    /// Rejects unreadable or changing state, a different invocation, or invalid service facts.
+    pub async fn read_stop_post(
+        &self,
+        started: &SystemdVerifiedStart,
+        invocation_id: [u8; 16],
+    ) -> Result<Option<SystemdStopPostObservation>, SystemdUnitResultError> {
+        self.attempt_properties(started)
+            .map_err(SystemdUnitResultError::Proxy)
+            .and_then(|properties| async move {
+                read_stop_post_with_proxy(&properties, invocation_id).await
+            })
+            .await
+    }
+
+    async fn attempt_properties(
+        &self,
+        started: &SystemdVerifiedStart,
+    ) -> zbus::Result<PropertiesProxy<'_>> {
+        PropertiesProxy::builder(&self.connection)
             .destination(SYSTEMD_DESTINATION)
             .path(started.unit_path.clone())
             .build()
-            .await;
-        read_with_proxy(properties, started, invocation_id).await
+            .await
     }
+}
+
+async fn read_stop_post_with_proxy(
+    properties: &PropertiesProxy<'_>,
+    invocation: [u8; 16],
+) -> Result<Option<SystemdStopPostObservation>, SystemdUnitResultError> {
+    let before = read_unit_state(properties).await?;
+    if before.invocation_id != invocation {
+        return Err(SystemdUnitResultError::InvocationMismatch);
+    }
+    if before.active_state != "deactivating" || before.sub_state != "stop-post" {
+        return Ok(None);
+    }
+    let service = snapshot(properties, SERVICE_INTERFACE).await?;
+    let after = read_unit_state(properties).await?;
+    if before.same_run(&after) {
+        stop_post_observation(service).map(Some)
+    } else {
+        Err(SystemdUnitResultError::StateChanged)
+    }
+}
+
+fn stop_post_observation(
+    mut service: PropertySnapshot,
+) -> Result<SystemdStopPostObservation, SystemdUnitResultError> {
+    let control_pid = NonZeroU32::new(take(&mut service, "ControlPID")?)
+        .ok_or(SystemdUnitResultError::MissingStopPostControlPid)?;
+    let (result, code, status) = service_fields(&mut service)?;
+    let (result, main_exit) = service_facts(&result, code, status)?;
+    Ok(SystemdStopPostObservation {
+        control_pid,
+        result,
+        main_exit,
+    })
 }
 
 async fn read_with_proxy(
@@ -477,10 +555,28 @@ fn decode_service_snapshot(
     started: &SystemdVerifiedStart,
     state: UnitState,
 ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
-    let result: String = take(&mut service, "Result")?;
-    let code = take(&mut service, "ExecMainCode")?;
-    let status = take(&mut service, "ExecMainStatus")?;
+    let (result, code, status) = service_fields(&mut service)?;
     SystemdUnitResultObservation::decode(started, state, &result, code, status)
+}
+
+fn service_fields(
+    service: &mut PropertySnapshot,
+) -> Result<(String, i32, i32), SystemdUnitResultError> {
+    Ok((
+        take(service, "Result")?,
+        take(service, "ExecMainCode")?,
+        take(service, "ExecMainStatus")?,
+    ))
+}
+
+fn service_facts(
+    result: &str,
+    code: i32,
+    status: i32,
+) -> Result<(SystemdServiceResult, SystemdMainExit), SystemdUnitResultError> {
+    let result = SystemdServiceResult::parse(result)
+        .ok_or_else(|| SystemdUnitResultError::UnknownResult(result.to_owned()))?;
+    SystemdMainExit::decode(code, status).map(|main| (result, main))
 }
 
 async fn read_unit_state(
@@ -635,6 +731,7 @@ mod tests {
         result: String,
         code: i32,
         status: i32,
+        control_pid: u32,
         failing: Option<&'static str>,
     }
 
@@ -644,6 +741,7 @@ mod tests {
                 result: result.to_owned(),
                 code,
                 status,
+                control_pid: 0,
                 failing: None,
             }
         }
@@ -659,6 +757,11 @@ mod tests {
 
     #[zbus::interface(name = "org.freedesktop.systemd1.Service")]
     impl ServiceFixture {
+        #[zbus(property, name = "ControlPID")]
+        fn control_pid(&self) -> fdo::Result<u32> {
+            self.read("ControlPID", self.control_pid)
+        }
+
         #[zbus(property, name = "Result")]
         fn result(&self) -> fdo::Result<String> {
             self.read("Result", self.result.clone())
@@ -792,6 +895,110 @@ mod tests {
             Some(ServiceFixture::new(result, code, status)),
         )
         .await
+    }
+
+    async fn read_stop_post_from(
+        unit: UnitFixture,
+        service: Option<ServiceFixture>,
+    ) -> TestResult<Result<Option<SystemdStopPostObservation>, SystemdUnitResultError>> {
+        let (_server, client) = peer_connections(|server| {
+            service
+                .into_iter()
+                .fold(server.serve_at(UNIT_PATH, unit), |server, service| {
+                    server.serve_at(UNIT_PATH, service)
+                })
+        })
+        .await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let started = started()?;
+        let observed = transport.read_stop_post(&started, INVOCATION).await;
+        Ok(observed)
+    }
+
+    fn stopping() -> UnitFixture {
+        UnitFixture::new(vec![("deactivating".to_owned(), INVOCATION.to_vec())])
+            .with_sub_state("stop-post")
+    }
+
+    fn exited_service() -> ServiceFixture {
+        ServiceFixture {
+            control_pid: 42,
+            ..ServiceFixture::new("success", CLD_EXITED, 0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_report_is_bound_to_the_started_invocation() -> TestResult {
+        let observed = read_stop_post_from(stopping(), Some(exited_service()))
+            .await??
+            .ok_or("missing stop-post report")?;
+        assert_eq!(observed.control_pid.get(), 42);
+        assert_eq!(observed.result, SystemdServiceResult::Success);
+        assert_eq!(observed.main_exit, SystemdMainExit::Exited { status: 0 });
+
+        for (active, substate) in [("active", "stop-post"), ("deactivating", "stop-sigterm")] {
+            let unit = UnitFixture::new(vec![(active.to_owned(), INVOCATION.to_vec())])
+                .with_sub_state(substate);
+            assert_eq!(read_stop_post_from(unit, None).await??, None);
+        }
+
+        let wrong = UnitFixture::new(vec![("deactivating".to_owned(), vec![7; 16])])
+            .with_sub_state("stop-post");
+        assert!(matches!(
+            read_stop_post_from(wrong, None).await?,
+            Err(SystemdUnitResultError::InvocationMismatch)
+        ));
+
+        let mut changing = stopping().with_sub_states(&["stop-post", "dead"]);
+        changing.states.push(changing.states[0].clone());
+        assert!(matches!(
+            read_stop_post_from(changing, Some(exited_service())).await?,
+            Err(SystemdUnitResultError::StateChanged)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_post_rejects_unreadable_state_and_service_fields() -> TestResult {
+        let mut malformed = stopping();
+        malformed.states[0].1.fill(0);
+        assert!(matches!(
+            read_stop_post_from(malformed, None).await?,
+            Err(SystemdUnitResultError::InvocationIdMalformed)
+        ));
+        let mut changed = stopping().with_sub_states(&["stop-post", "stop-post"]);
+        changed
+            .states
+            .push(("deactivating".to_owned(), vec![0; 16]));
+        assert!(matches!(
+            read_stop_post_from(changed, Some(exited_service())).await?,
+            Err(SystemdUnitResultError::InvocationIdMalformed)
+        ));
+        assert!(matches!(
+            read_stop_post_from(stopping(), None).await?,
+            Err(SystemdUnitResultError::PropertyRead { .. })
+        ));
+        for property in ["ControlPID", "Result"] {
+            let mut service = exited_service();
+            service.failing = Some(property);
+            assert!(matches!(
+                read_stop_post_from(stopping(), Some(service)).await?,
+                Err(SystemdUnitResultError::PropertyRead { property: name, .. }) if name == property
+            ));
+        }
+        let mut service = exited_service();
+        service.control_pid = 0;
+        assert!(matches!(
+            read_stop_post_from(stopping(), Some(service)).await?,
+            Err(SystemdUnitResultError::MissingStopPostControlPid)
+        ));
+        let mut service = exited_service();
+        service.result = "unknown".to_owned();
+        assert!(matches!(
+            read_stop_post_from(stopping(), Some(service)).await?,
+            Err(SystemdUnitResultError::UnknownResult(_))
+        ));
+        Ok(())
     }
 
     fn assert_property(read: &Read, expected: &str) {
