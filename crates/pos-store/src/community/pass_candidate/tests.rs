@@ -66,7 +66,7 @@ fn native(ordinal: u8) -> Reference {
     }
 }
 
-fn metadata_ref() -> Typed<'static> {
+fn metadata_ref(slot: u16) -> Typed<'static> {
     Typed::Metadata {
         schema: CommunityMetadataSchemaV1::Cmb1,
         locator: CommunityMetadataLocatorV1 {
@@ -74,7 +74,7 @@ fn metadata_ref() -> Typed<'static> {
             generation: G,
             producer: CommunityLocatorProducerV1::Control([4; 16]),
             record_role: 11,
-            slot: 0,
+            slot,
         },
         envelope_address: hash(14),
         private_record_digest: hash(15),
@@ -97,7 +97,7 @@ struct Shape {
     roster_index: usize,
     natives: u8,
     artifacts: usize,
-    metadata: bool,
+    metadata: u16,
 }
 
 const fn shape(roster_index: usize, natives: u8, artifacts: usize) -> Shape {
@@ -105,7 +105,7 @@ const fn shape(roster_index: usize, natives: u8, artifacts: usize) -> Shape {
         roster_index,
         natives,
         artifacts,
-        metadata: false,
+        metadata: 0,
     }
 }
 
@@ -115,7 +115,7 @@ fn refs(shape: &Shape) -> Vec<Typed<'static>> {
     (0..shape.natives)
         .map(|ordinal| Typed::Native(native(ordinal)))
         .chain((0..shape.artifacts).map(|index| artifact(index, class)))
-        .chain(shape.metadata.then(metadata_ref))
+        .chain((0..shape.metadata).map(metadata_ref))
         .collect()
 }
 
@@ -480,6 +480,18 @@ fn candidate_input<'a>(
     })
 }
 
+fn fixture_parts(owned: &Owned, fault: Fault) -> Result<Parts<'_>, Error> {
+    let bindings = bindings(owned)?;
+    let closures = closures(owned, fault)?;
+    let prepared = prepared(owned, (&bindings, &closures), fault)?;
+    Ok(Parts {
+        owned,
+        bindings,
+        closures,
+        prepared,
+    })
+}
+
 /// Builds the fixture for `shapes` and `kept` roster members and hands the
 /// candidate input to `test`.
 fn with_input<R>(
@@ -489,15 +501,7 @@ fn with_input<R>(
     test: &Probe<'_, R>,
 ) -> Result<R, Box<dyn std::error::Error>> {
     let owned = owned(shapes, tweak)?;
-    let bindings = bindings(&owned)?;
-    let closures = closures(&owned, tweak.fault)?;
-    let prepared = prepared(&owned, (&bindings, &closures), tweak.fault)?;
-    let parts = Parts {
-        owned: &owned,
-        bindings,
-        closures,
-        prepared,
-    };
+    let parts = fixture_parts(&owned, tweak.fault)?;
     let members = member_inputs(shapes, &parts, tweak);
     let kept_members = retained(kept);
     let size = shapes.len() + kept.len();
@@ -771,19 +775,24 @@ fn the_revision_and_measurement_nodes_carry_their_horizons() -> TestResult {
     })
 }
 
+/// The inputs of a node whose input index is direct.
+fn direct_refs(
+    record: &CommunityCandidateRecordV1,
+) -> Result<Vec<Typed<'_>>, Box<dyn std::error::Error>> {
+    let node = node_of(record)?;
+    let CommunityInputIndexV1::Direct(inputs) = node.as_input().input_index else {
+        return Err("direct index".into());
+    };
+    Ok(inputs.iter().collect::<Result<_, _>>()?)
+}
+
 #[test]
 fn the_step_node_is_the_only_input_of_the_revision_and_the_measurement() -> TestResult {
     run(&[shape(0, 1, 1)], &[1, 2], normal(), &|_, candidate| {
         let all = records(candidate);
-        let step = decode(all[3])?;
-        for at in [4, 6] {
-            let node = node_of(all[at])?;
-            let CommunityInputIndexV1::Direct(inputs) = node.as_input().input_index else {
-                return Err("direct index".into());
-            };
-            let listed: Vec<Typed<'_>> = inputs.iter().collect::<Result<_, _>>()?;
-            assert!(listed == [Typed::Native(step)]);
-        }
+        let step = [Typed::Native(decode(all[3])?)];
+        assert!(direct_refs(all[4])? == step);
+        assert!(direct_refs(all[6])? == step);
         Ok(())
     })
 }
@@ -936,22 +945,29 @@ fn exactly_256_inputs_are_direct_and_257_are_grouped() -> TestResult {
     })
 }
 
+/// The groups and leaf count of a step whose input index is grouped.
+fn grouped_refs(
+    record: &CommunityCandidateRecordV1,
+) -> Result<(Vec<Reference>, u64), Box<dyn std::error::Error>> {
+    let node = node_of(record)?;
+    let CommunityInputIndexV1::Grouped {
+        groups,
+        total_leaf_count,
+    } = node.as_input().input_index
+    else {
+        return Err("grouped index".into());
+    };
+    Ok((groups.iter().collect::<Result<_, _>>()?, total_leaf_count))
+}
+
 #[test]
 fn more_than_256_inputs_are_grouped_at_the_first_slots() -> TestResult {
     run(&[shape(1, 0, 300)], &[0, 2], normal(), &|_, candidate| {
         let all = records(candidate);
         assert_eq!((ordinal_of(all[1])?, ordinal_of(all[3])?), (32, 33));
-        let step = node_of(all[7])?;
-        let CommunityInputIndexV1::Grouped {
-            groups,
-            total_leaf_count,
-        } = step.as_input().input_index
-        else {
-            return Err("grouped index".into());
-        };
-        assert_eq!(total_leaf_count, 300);
-        let listed: Vec<Reference> = groups.iter().collect::<Result<_, _>>()?;
-        assert!(listed == [decode(all[1])?, decode(all[3])?]);
+        let (groups, leaves) = grouped_refs(all[7])?;
+        assert_eq!(leaves, 300);
+        assert!(groups == [decode(all[1])?, decode(all[3])?]);
         Ok(())
     })
 }
@@ -992,7 +1008,7 @@ fn a_group_records_the_step_content_as_its_consumer() -> TestResult {
 #[test]
 fn a_metadata_input_is_recorded_but_is_not_a_child() -> TestResult {
     let member = Shape {
-        metadata: true,
+        metadata: 1,
         ..shape(0, 1, 0)
     };
     run(&[member], &[], normal(), &|_, candidate| {
@@ -1298,40 +1314,58 @@ fn evidence_of(
         .collect()
 }
 
-fn rebuilt_recording(
-    input: &Input<'_>,
-    candidate: &CommunityPassCandidateV1,
-    plan: &CommunityAnnotationPlanV1,
-    bytes: &[u8],
-) -> Result<(), Error> {
-    let evidence = evidence_of(candidate)?;
+/// The CRR1 bindings and rows the pass should have, in binding order.
+fn replay_rows(input: &Input<'_>) -> Vec<(Hash, usize)> {
     let mut rows: Vec<(Hash, usize)> = (input.members.iter())
         .map(|member| member.binding.digest())
         .zip(0..)
         .collect();
     rows.sort_by_key(|row| row.0);
-    let roster: Vec<CommunityReplayMemberBindingV1> = rows
-        .iter()
+    rows
+}
+
+fn replay_roster(rows: &[(Hash, usize)]) -> Vec<CommunityReplayMemberBindingV1> {
+    rows.iter()
         .map(|row| CommunityReplayMemberBindingV1 {
             member_binding_digest: row.0,
             negotiated_tuple_digest: hash(21),
         })
-        .collect();
-    let members: Vec<CommunityReplayMemberV1<'_>> = rows
-        .iter()
+        .collect()
+}
+
+fn replay_members<'a>(
+    rows: &[(Hash, usize)],
+    evidence: &'a [CommunityInvocationEvidenceV1],
+    plan: &CommunityAnnotationPlanV1,
+) -> Vec<CommunityReplayMemberV1<'a>> {
+    rows.iter()
         .map(|row| CommunityReplayMemberV1 {
             invocation: &evidence[row.1],
             retained_annotation_count: plan.retained[row.1].len() as u64,
             omissions: plan.omissions[row.1],
         })
-        .collect();
+        .collect()
+}
+
+/// The identity of the CRR1 that `bytes` must equal, rebuilt independently.
+fn rebuilt_recording(
+    input: &Input<'_>,
+    candidate: &CommunityPassCandidateV1,
+    plan: &CommunityAnnotationPlanV1,
+    bytes: &[u8],
+) -> Result<Hash, Error> {
+    let evidence = evidence_of(candidate)?;
+    let rows = replay_rows(input);
+    let roster = replay_roster(&rows);
+    let members = replay_members(&rows, &evidence, plan);
     let expected = CommunityReplayRecordingInputV1 {
         pass_key: input.reservation.pass_key,
         due_roster: &roster,
         members: &members,
         evidence_not_after_micros: RECORDING_HORIZON,
     };
-    CommunityReplayRecordingV1::validate_canonical_cbor(bytes, expected).map(drop)
+    CommunityReplayRecordingV1::validate_canonical_cbor(bytes, expected)
+        .map(|record| CommunityReplayRecordingV1::digest(&record))
 }
 
 #[test]
@@ -1385,7 +1419,8 @@ fn the_replay_recording_binds_each_members_retained_count_and_omissions() -> Tes
         tweak,
         &|input, candidate| {
             let recording = candidate.replay_recording(&mixed_plan())?;
-            rebuilt_recording(input, candidate, &mixed_plan(), recording.bytes())?;
+            let digest = rebuilt_recording(input, candidate, &mixed_plan(), recording.bytes())?;
+            assert_eq!(recording.logical_digest(), digest);
             let retained = vec![vec![0, 1, 2], vec![0, 1]];
             let swapped = CommunityAnnotationPlanV1 {
                 retained,
@@ -1397,6 +1432,16 @@ fn the_replay_recording_binds_each_members_retained_count_and_omissions() -> Tes
     )
 }
 
+/// Plans whose lengths differ from the two members', in both directions.
+fn broken_plans() -> [CommunityAnnotationPlanV1; 4] {
+    let with = |omissions: usize, retained: usize| CommunityAnnotationPlanV1 {
+        omissions: plan(omissions).omissions,
+        retained: plan(retained).retained,
+        records: None,
+    };
+    [with(1, 2), with(3, 2), with(2, 1), with(2, 3)]
+}
+
 #[test]
 fn a_plan_that_does_not_match_the_members_is_refused() -> TestResult {
     run(
@@ -1404,29 +1449,9 @@ fn a_plan_that_does_not_match_the_members_is_refused() -> TestResult {
         &[2],
         normal(),
         &|_, candidate| {
-            let broken = [
-                CommunityAnnotationPlanV1 {
-                    omissions: plan(1).omissions,
-                    ..plan(2)
-                },
-                CommunityAnnotationPlanV1 {
-                    omissions: plan(3).omissions,
-                    ..plan(2)
-                },
-                CommunityAnnotationPlanV1 {
-                    retained: plan(1).retained,
-                    ..plan(2)
-                },
-                CommunityAnnotationPlanV1 {
-                    retained: plan(3).retained,
-                    ..plan(2)
-                },
-            ];
-            for bad in broken {
-                assert_eq!(
-                    candidate.replay_recording(&bad).err(),
-                    Some(Error::InvalidBinding)
-                );
+            for bad in broken_plans() {
+                let refused = candidate.replay_recording(&bad).err();
+                assert_eq!(refused, Some(Error::InvalidBinding));
             }
             Ok(())
         },
@@ -1476,7 +1501,7 @@ fn a_member_fact_that_differs_from_the_pass_is_refused() -> TestResult {
         Fault::ForeignClass,
     ];
     let member = Shape {
-        metadata: true,
+        metadata: 1,
         ..shape(0, 1, 0)
     };
     for fault in faults {
@@ -1527,19 +1552,22 @@ fn a_trace_horizon_out_of_range_is_refused() -> TestResult {
 }
 
 #[test]
-fn horizons_that_do_not_exceed_32_bits_are_refused() -> TestResult {
-    let narrow = u64::from(u32::MAX);
-    for (execution, recording) in [(narrow, RECORDING_HORIZON), (GENERATION_HORIZON, narrow)] {
-        let refused = change_error(&|input| {
-            let evidence = CommunityPassEvidenceV1 {
-                execution_horizon_micros: execution,
-                recording_horizon_micros: recording,
-                ..input.evidence
-            };
-            CommunityPassCandidateV1::build(&Input { evidence, ..*input }).err()
-        })?;
-        assert_eq!(refused, Some(Error::InvalidBinding));
-    }
+fn narrow_horizons_are_accepted_and_size_the_artifacts_exactly() -> TestResult {
+    let narrow = 9_000;
+    let changed = |input: &Input<'_>| {
+        let evidence = CommunityPassEvidenceV1 {
+            execution_horizon_micros: narrow,
+            recording_horizon_micros: narrow,
+            ..input.evidence
+        };
+        let candidate = CommunityPassCandidateV1::build(&Input { evidence, ..*input })?;
+        let sizes = CommunityProtectionSizesV1::for_horizon(T, G, narrow)?;
+        let wide = CommunityProtectionSizesV1::new(T, G)?;
+        assert!(sizes.record(100, 1).artifact_bytes < wide.record(100, 1).artifact_bytes);
+        Ok(candidate.graph_counts().artifact_bytes)
+    };
+    let bytes = with_input(&[shape(0, 1, 0)], &[], normal(), &changed)?;
+    assert!(bytes > prior_counts().artifact_bytes);
     Ok(())
 }
 
@@ -1592,41 +1620,57 @@ fn with_required(nodes: &[Reference]) -> Result<Option<Error>, Box<dyn std::erro
 #[test]
 fn a_required_node_that_is_not_sound_is_refused() -> TestResult {
     let refused = Some(Error::InvalidBinding);
-    let other_store = Reference {
-        store_incarnation: [8; 16],
-        ..native(1)
-    };
-    let zero_digest = Reference {
-        node_digest: Hash::zero(),
-        ..native(1)
-    };
-    let zero_producer = Reference {
-        producer_ordinal: 0,
-        ..native(1)
-    };
-    let conflicting = Reference {
-        node_digest: hash(0xee),
-        ..native(1)
-    };
-    assert_eq!(with_required(&[other_store])?, refused);
-    assert_eq!(with_required(&[zero_digest])?, refused);
-    assert_eq!(with_required(&[zero_producer])?, refused);
-    assert_eq!(with_required(&[native(1), conflicting])?, refused);
+    let bad = [
+        vec![Reference {
+            store_incarnation: [8; 16],
+            ..native(1)
+        }],
+        vec![Reference {
+            node_digest: Hash::zero(),
+            ..native(1)
+        }],
+        vec![Reference {
+            producer_ordinal: 0,
+            ..native(1)
+        }],
+        vec![
+            native(1),
+            Reference {
+                node_digest: hash(0xee),
+                ..native(1)
+            },
+        ],
+    ];
+    for nodes in bad {
+        assert_eq!(with_required(&nodes)?, refused);
+    }
     assert_eq!(with_required(&[native(1), native(1)])?, None);
     Ok(())
 }
 
 #[test]
-fn more_required_nodes_than_a_cpd1_lists_are_refused() -> TestResult {
-    let many: Vec<Reference> = (0..=MAX_COMMUNITY_REQUIRED_NODES_V1)
+fn exactly_the_most_required_nodes_a_cpd1_lists_are_accepted() -> TestResult {
+    let nodes = distinct_nodes(MAX_COMMUNITY_REQUIRED_NODES_V1 - 2);
+    assert_eq!(with_required(&nodes)?, None);
+    Ok(())
+}
+
+/// `count` prior nodes at distinct coordinates.
+fn distinct_nodes(count: usize) -> Vec<Reference> {
+    (0..count)
         .zip(0_u32..)
         .map(|(at, ordinal)| Reference {
             node_ordinal: ordinal,
             node_digest: indexed(at),
             ..native(1)
         })
-        .collect();
-    assert_eq!(with_required(&many)?, Some(Error::BoundsExceeded));
+        .collect()
+}
+
+#[test]
+fn more_required_nodes_than_a_cpd1_lists_are_refused() -> TestResult {
+    let nodes = distinct_nodes(MAX_COMMUNITY_REQUIRED_NODES_V1 - 1);
+    assert_eq!(with_required(&nodes)?, Some(Error::BoundsExceeded));
     Ok(())
 }
 
@@ -1635,4 +1679,103 @@ fn a_registration_that_is_not_a_ces1_is_refused() -> TestResult {
     let refused = build_error(&[shape(0, 1, 0)], &[], faulty(Fault::ForeignClass))?;
     assert_eq!(refused, Some(Error::InvalidBinding));
     Ok(())
+}
+
+fn trace_error(trace: u64, outcome: u64) -> Result<Option<Error>, Box<dyn std::error::Error>> {
+    let tweak = Tweak {
+        trace_horizon: trace,
+        ..normal()
+    };
+    with_input(&[shape(0, 1, 0)], &[], tweak, &|input| {
+        let reservation = CommunityReservationInputV1 {
+            evidence_not_after_micros: outcome,
+            ..input.reservation
+        };
+        Ok(CommunityPassCandidateV1::build(&Input {
+            reservation,
+            ..*input
+        })
+        .err())
+    })
+}
+
+#[test]
+fn the_trace_horizon_bounds_are_inclusive() -> TestResult {
+    let maximum = u64::MAX / 2;
+    assert_eq!(trace_error(1, OUTCOME_HORIZON)?, None);
+    assert_eq!(trace_error(maximum, maximum)?, None);
+    assert_eq!(
+        trace_error(0, OUTCOME_HORIZON)?,
+        Some(Error::InvalidBinding)
+    );
+    assert_eq!(
+        trace_error(maximum + 1, u64::MAX)?,
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_predecessor_of_height_one_is_accepted_and_sets_the_revision_heights() -> TestResult {
+    let tweak = Tweak {
+        predecessor_height: 1,
+        ..normal()
+    };
+    run(&[shape(0, 1, 0)], &[], tweak, &|_, candidate| {
+        let all = records(candidate);
+        assert_eq!(all[2].height(), 4);
+        assert_eq!(all[4].height(), 5);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_full_roster_is_accepted() -> TestResult {
+    let shapes: Vec<Shape> = (0..COMMUNITY_MAXIMUM_ROSTER_V1)
+        .map(|at| shape(at, 1, 0))
+        .collect();
+    assert_eq!(build_error(&shapes, &[], normal())?, None);
+    Ok(())
+}
+
+#[test]
+fn a_group_of_metadata_leaves_is_two_high() -> TestResult {
+    let member = Shape {
+        metadata: 44,
+        ..shape(0, 0, 256)
+    };
+    run(&[member], &[], normal(), &|_, candidate| {
+        let all = records(candidate);
+        assert_eq!(all[3].children().len(), 1);
+        assert_eq!(all[3].height(), 2);
+        assert_eq!(all[1].height(), 6);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_cpi1_binds_the_generation_horizon_and_the_rule_bundle() -> TestResult {
+    run(&[shape(0, 1, 0)], &[], normal(), &|input, candidate| {
+        let member = &input.members[0];
+        let all = records(candidate);
+        let step = |rule: Hash, horizon: u64| {
+            CommunityInvocationStepV1::new(
+                input.reservation.pass_key,
+                member.binding,
+                member.prepared,
+                rule,
+                horizon,
+            )
+        };
+        assert!(step(hash(73), GENERATION_HORIZON)?
+            .validate_canonical_cbor(all[0].bytes())
+            .is_ok());
+        assert!(step(hash(73), OUTCOME_HORIZON)?
+            .validate_canonical_cbor(all[0].bytes())
+            .is_err());
+        assert!(step(hash(74), GENERATION_HORIZON)?
+            .validate_canonical_cbor(all[0].bytes())
+            .is_err());
+        Ok(())
+    })
 }

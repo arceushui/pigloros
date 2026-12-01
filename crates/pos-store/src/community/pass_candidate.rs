@@ -52,6 +52,9 @@ use zeroize::Zeroizing;
 use super::pass_seal::{CommunityAnnotationPlanV1, CommunitySealCandidateV1};
 use super::private_hash::private_digest;
 
+/// The length of the canonical empty Event draft vector.
+const EMPTY_VECTOR_BYTES: u32 = 1;
+
 /// The largest horizon a record can carry.
 const MAXIMUM_HORIZON: u64 = u64::MAX / 2;
 
@@ -186,10 +189,9 @@ pub struct CommunityPassEvidenceV1 {
     /// The rule bundle of the invocation steps.
     pub rule_bundle_digest: Hash,
     /// The generation horizon: the horizon of the records a selected State
-    /// needs and of the graph root. It must exceed `u32::MAX` so that the
-    /// protected sizes, which assume the widest encoding, are exact.
+    /// needs and of the graph root. The protected sizes are computed for it.
     pub execution_horizon_micros: u64,
-    /// The horizon of the recording records, above `u32::MAX` as well.
+    /// The horizon of the recording records.
     pub recording_horizon_micros: u64,
 }
 
@@ -442,12 +444,7 @@ const fn key(magic: [u8; 4], logical_digest: Hash) -> CommunityRecordKeyV1 {
 
 /// `1 +` the tallest child.
 fn height(children: &[u64]) -> u64 {
-    children
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
+    children.iter().copied().fold(0, u64::max).saturating_add(1)
 }
 
 impl Frame {
@@ -916,9 +913,9 @@ fn step_children(
 /// The tallest registration among the step's inputs or groups.
 fn step_reach(member: &CommunityPassMemberInputV1<'_>, groups: &[GroupBuild]) -> u64 {
     if groups.is_empty() {
-        member.input_heights.iter().copied().max().unwrap_or(0)
+        member.input_heights.iter().copied().fold(0, u64::max)
     } else {
-        groups.iter().map(|group| group.height).max().unwrap_or(0)
+        groups.iter().map(|group| group.height).fold(0, u64::max)
     }
 }
 
@@ -1101,14 +1098,24 @@ fn member_records(
     records
 }
 
+/// The member's step inputs and the plaintexts it mints, after its facts
+/// are checked.
+fn member_pieces<'a>(
+    frame: &Frame,
+    member: &CommunityPassMemberInputV1<'a>,
+) -> Result<(Vec<CommunityTypedInputRefV1<'a>>, Pieces), Error> {
+    let inputs = step_inputs(member.closure)?;
+    check_member(frame, member, &inputs)?;
+    let pieces = mint_pieces(frame, member, &inputs)?;
+    Ok((inputs, pieces))
+}
+
 /// Everything one invoked member mints.
 fn build_member(
     frame: &Frame,
     member: &CommunityPassMemberInputV1<'_>,
 ) -> Result<MemberBuild, Error> {
-    let inputs = step_inputs(member.closure)?;
-    check_member(frame, member, &inputs)?;
-    let mut pieces = mint_pieces(frame, member, &inputs)?;
+    let (inputs, mut pieces) = member_pieces(frame, member)?;
     let shape = heights(member, &pieces.groups);
     let records = member_records(member, &inputs, &mut pieces, shape);
     Ok(MemberBuild {
@@ -1159,7 +1166,7 @@ fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> 
         .iter()
         .map(|member| member.roster_index)
         .collect();
-    let ascending = invoked.windows(2).all(|pair| pair[0] < pair[1]);
+    let ascending = invoked.is_sorted();
     let mut covered: Vec<usize> = invoked
         .iter()
         .copied()
@@ -1178,29 +1185,21 @@ fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> 
     }
 }
 
-/// The horizons of the pass encode at their widest width, which the
-/// protected sizes assume.
-fn horizons_are_wide(evidence: &CommunityPassEvidenceV1) -> bool {
-    let narrow = u64::from(u32::MAX);
-    evidence.execution_horizon_micros > narrow && evidence.recording_horizon_micros > narrow
-}
-
 fn frame(input: &CommunityPassCandidateInputV1<'_>) -> Result<Frame, Error> {
     let pass_key = input.reservation.pass_key;
-    if !horizons_are_wide(&input.evidence) {
-        return Err(Error::InvalidBinding);
-    }
-    CommunityProtectionSizesV1::new(pass_key.timeline(), pass_key.generation()).map(|sizes| Frame {
-        store_incarnation: input.store_incarnation,
-        timeline: pass_key.timeline(),
-        generation: pass_key.generation(),
-        producer_ordinal: input.reservation.native_producer_ordinal,
-        pass_key,
-        evidence: input.evidence,
-        simulation_time: input.host.simulation_time,
-        outcome_horizon: input.reservation.evidence_not_after_micros,
-        sizes,
-    })
+    let horizon = input.evidence.execution_horizon_micros;
+    CommunityProtectionSizesV1::for_horizon(pass_key.timeline(), pass_key.generation(), horizon)
+        .map(|sizes| Frame {
+            store_incarnation: input.store_incarnation,
+            timeline: pass_key.timeline(),
+            generation: pass_key.generation(),
+            producer_ordinal: input.reservation.native_producer_ordinal,
+            pass_key,
+            evidence: input.evidence,
+            simulation_time: input.host.simulation_time,
+            outcome_horizon: input.reservation.evidence_not_after_micros,
+            sizes,
+        })
 }
 
 /// The CEB1 and CED1 of the empty Event draft vector, with the vector
@@ -1214,7 +1213,7 @@ fn empty_drafts(
     let fragment = CommunityEventDraftFragmentV1::new(CommunityEventDraftFragmentInputV1 {
         pass_key,
         byte_offset: 0,
-        total_plaintext_bytes: vector.len() as u64,
+        total_plaintext_bytes: u64::from(EMPTY_VECTOR_BYTES),
         fragment_bytes: &vector,
     })?;
     let vector_digest = pipeline_draft_vector_digest_v1(empty);
@@ -1222,11 +1221,11 @@ fn empty_drafts(
         pass_key,
         fragments: vec![CommunityEventDraftFragmentReferenceV1 {
             byte_offset: 0,
-            fragment_length: u32::try_from(vector.len()).unwrap_or(u32::MAX),
+            fragment_length: EMPTY_VECTOR_BYTES,
             fragment_digest: fragment.digest(),
             materialization: input.event_draft_materialization,
         }],
-        total_plaintext_bytes: vector.len() as u64,
+        total_plaintext_bytes: u64::from(EMPTY_VECTOR_BYTES),
         draft_count: 0,
         draft_vector_digest: vector_digest,
     })?;
@@ -1491,19 +1490,24 @@ impl CommunityPassCandidateV1 {
     /// Build every record of the pass except its Replay recording.
     ///
     /// # Errors
-    /// Returns `InvalidBinding` for horizons that do not exceed `u32::MAX`, a
-    /// closure of another Timeline or generation, a trace horizon outside
-    /// `1..=i64::MAX` or above the outcome horizon, a height that is not
-    /// nonzero exactly for a registration, a zero predecessor height, a
-    /// required node of another store, with a zero producer or digest, or
-    /// with two digests at one coordinate, `BoundsExceeded` for more required
-    /// nodes than a CPD1 lists, and `InvalidBinding` for a roster that the
-    /// invoked and retained members do not cover exactly, a roster index at or above the roster
-    /// maximum, a prepared invocation whose source closure, Simulation Time
-    /// or State schema differs from the member's, a step input that is a
-    /// registration other than a native node or a CES1, a height list of
-    /// another length than the step's inputs, and the codec errors of every
-    /// record, including a zero predecessor revision.
+    /// Returns `InvalidBinding` for:
+    /// - a roster that the invoked and retained members do not cover
+    ///   exactly, or a roster index at or above the roster maximum;
+    /// - a closure of another Timeline or generation, a prepared invocation
+    ///   whose source closure, Simulation Time or State schema differs from
+    ///   the member's, or a trace horizon outside `1..=i64::MAX` or above the
+    ///   outcome horizon;
+    /// - a height that is not nonzero exactly for a registration, a zero
+    ///   predecessor height, or a height list of another length than the
+    ///   step's inputs;
+    /// - a step input that is a registration other than a native node or a
+    ///   CES1;
+    /// - a required node of another store, with a zero producer or digest,
+    ///   or with two digests at one coordinate;
+    /// - the codec errors of every record, including a zero predecessor
+    ///   revision or an invalid horizon.
+    ///
+    /// Returns `BoundsExceeded` for more required nodes than a CPD1 lists.
     pub fn build(input: &CommunityPassCandidateInputV1<'_>) -> Result<Self, Error> {
         check_roster(input)?;
         Self::assemble(&frame(input)?, input)
