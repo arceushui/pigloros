@@ -88,25 +88,28 @@ pub enum AttemptCgroupError {
     /// A missing path did not prove that the retained cgroup itself was deleted.
     #[error("the attempt cgroup path disappeared without proven deletion")]
     DeletionUnproven,
-    /// An exact limit-event source could not be opened beneath the retained cgroup.
-    #[error("failed to open attempt cgroup limit-event source {property}")]
+    /// The verified control process was absent or was not alone in the cgroup.
+    #[error("the control process is not the sole process in the original cgroup")]
+    ControlProcessNotAlone,
+    /// A source could not be opened beneath the retained cgroup.
+    #[error("failed to open attempt cgroup source {property}")]
     LimitEventOpen {
         property: &'static str,
         #[source]
         error: Errno,
     },
-    /// An exact limit-event source could not be read completely.
-    #[error("failed to read attempt cgroup limit-event source {property}")]
+    /// A cgroup source could not be read completely.
+    #[error("failed to read attempt cgroup source {property}")]
     LimitEventRead {
         property: &'static str,
         #[source]
         error: std::io::Error,
     },
-    /// An exact limit-event source exceeded the closed read bound.
-    #[error("attempt cgroup limit-event source {property} exceeded the read bound")]
+    /// A cgroup source exceeded the closed read bound.
+    #[error("attempt cgroup source {property} exceeded the read bound")]
     LimitEventTooLong { property: &'static str },
     /// A source had malformed, duplicate, or missing required counters.
-    #[error("attempt cgroup limit-event source {property} was malformed")]
+    #[error("attempt cgroup source {property} was malformed")]
     MalformedLimitEvents { property: &'static str },
     /// Two snapshots did not refer to the exact same bound attempt cgroup.
     #[error("attempt cgroup limit-event snapshots have different identities")]

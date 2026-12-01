@@ -37,6 +37,7 @@ struct Bus {
     activated_us: u64,
     invocation: [u8; 16],
     result: &'static str,
+    result_delay: Duration,
     /// `ExecMainCode` and `ExecMainStatus`.
     main_exit: (i32, i32),
     /// How often the service's `Result` was read.
@@ -130,10 +131,14 @@ struct Service(Shared);
 #[zbus::interface(name = "org.freedesktop.systemd1.Service")]
 impl Service {
     #[zbus(property, name = "Result")]
-    fn result(&self) -> fdo::Result<String> {
-        let mut bus = self.0.lock().map_err(failed)?;
-        bus.result_reads += 1;
-        Ok(bus.result.to_owned())
+    async fn result(&self) -> fdo::Result<String> {
+        let (result, delay) = {
+            let mut bus = self.0.lock().map_err(failed)?;
+            bus.result_reads += 1;
+            (bus.result, bus.result_delay)
+        };
+        tokio::time::sleep(delay).await;
+        Ok(result.to_owned())
     }
 
     #[zbus(property, name = "ExecMainCode")]
@@ -626,12 +631,29 @@ async fn a_unit_that_never_settles_has_no_result() -> TestResult {
     assert!(waited < Duration::from_millis(200) + 30 * SETTLE_POLL);
     assert!(matches!(
         terminal.service(),
-        Err(TerminalServiceError::Read(
-            SystemdUnitResultError::NotSettled { .. }
-        ))
+        Err(TerminalServiceError::SettleDeadline)
     ));
     // The pin is released all the same, so the teardown can see it unloaded.
     assert!(terminal.unpinned().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_service_read_cannot_consume_the_teardown_window() -> TestResult {
+    let fixture = Fixture::new(&["inactive"]).await?;
+    fixture.set(|bus| bus.result_delay = Duration::from_secs(5))?;
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.conclude(Some(&fixture.started)),
+    )
+    .await?;
+    assert_eq!(fixture.bus.lock().map_err(|_| "poisoned")?.result_reads, 1);
+    assert!(matches!(
+        terminal.service(),
+        Err(TerminalServiceError::SettleDeadline)
+    ));
+    assert!(terminal.unpinned().is_ok());
+    assert_eq!(fixture.calls()?, [named("unref", fixture.unit())]);
     Ok(())
 }
 

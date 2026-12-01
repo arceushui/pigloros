@@ -116,10 +116,7 @@ impl SystemdTransientUnitTransport {
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 
-    /// The unit's result once it settled, or the last failure at `settle_by`.
-    ///
-    /// A result that is not settled yet, or whose state changed between its two snapshots (the
-    /// unit moved from `deactivating` to `inactive`), is read again.
+    /// Read the settled result before `settle_by`, including time spent on the bus.
     async fn settled_result(
         &self,
         started: Option<(&SystemdVerifiedStart, [u8; 16])>,
@@ -128,18 +125,25 @@ impl SystemdTransientUnitTransport {
         let Some((started, invocation)) = started else {
             return Err(TerminalServiceError::Unstarted);
         };
-        let mut read = self.read_unit_result(started, invocation).await;
-        while matches!(
-            read,
-            Err(SystemdUnitResultError::NotSettled { .. } | SystemdUnitResultError::StateChanged)
-        ) && !settle_by
-            .saturating_duration_since(Instant::now())
-            .is_zero()
-        {
-            tokio::time::sleep(SETTLE_POLL).await;
-            read = self.read_unit_result(started, invocation).await;
-        }
-        read.map_err(TerminalServiceError::from)
+        let read_until_settled = async {
+            loop {
+                let read = self.read_unit_result(started, invocation).await;
+                if !matches!(
+                    read,
+                    Err(SystemdUnitResultError::NotSettled { .. }
+                        | SystemdUnitResultError::StateChanged)
+                ) {
+                    return read;
+                }
+                tokio::time::sleep(SETTLE_POLL).await;
+            }
+        };
+        tokio::time::timeout_at(settle_by, read_until_settled)
+            .await
+            .ok()
+            .filter(|_| Instant::now() < settle_by)
+            .ok_or(TerminalServiceError::SettleDeadline)?
+            .map_err(TerminalServiceError::from)
     }
 }
 
