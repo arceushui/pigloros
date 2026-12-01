@@ -80,7 +80,7 @@ BASELINE_STEPS = [
         "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
     },
     {
-        "uses": "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
+        "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
         "with": {"shared-key": "mutation"},
     },
     {
