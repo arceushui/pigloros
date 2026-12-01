@@ -396,14 +396,20 @@ impl Drop for World {
 
 impl World {
     fn open(&self) -> TestResult<QualifiedSqliteStoreV1> {
+        let (store, guard) = self.open_guarded()?;
+        self.guards.borrow_mut().push(guard);
+        Ok(store)
+    }
+
+    /// A store opened under a fresh shared lease-free root guard.
+    fn open_guarded(&self) -> TestResult<(QualifiedSqliteStoreV1, OwnerStoreRootGuardV1)> {
         let guard = OwnerStoreRootGuardV1::lock_lease_free(
             self.directory.path(),
             MAIN,
             OwnerStoreModeLockKindV1::Shared,
         )?;
         let store = QualifiedSqliteStoreV1::open(Arc::clone(&self.context), &guard)?;
-        self.guards.borrow_mut().push(guard);
-        Ok(store)
+        Ok((store, guard))
     }
 
     fn locked_keys(&self) -> TestResult<SubjectKeyringV1> {
