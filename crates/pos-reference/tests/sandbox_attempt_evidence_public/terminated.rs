@@ -878,14 +878,16 @@ fn tme1_rule_9_transfers_and_cleanup_are_ordered() -> TestResult {
         decode(&with(&vector, &[18], transfer([2, 1, 3, 4, 4], false))?),
         Err(ProtocolError::InconsistentFields)
     );
-    assert_eq!(
-        decode(&with(&vector, &[24, 2], integer(TERMINAL_AT))?),
-        Ok(())
-    );
-    assert_eq!(
-        decode(&with(&vector, &[24, 2], integer(TERMINAL_AT - 1))?),
-        Err(ProtocolError::InconsistentFields)
-    );
+    for terminal_record in [at_progress(1)?, vector] {
+        assert_eq!(
+            decode(&with(&terminal_record, &[24, 2], integer(TERMINAL_AT))?),
+            Ok(())
+        );
+        assert_eq!(
+            decode(&with(&terminal_record, &[24, 2], integer(TERMINAL_AT - 1))?),
+            Err(ProtocolError::InconsistentFields)
+        );
+    }
     Ok(())
 }
 

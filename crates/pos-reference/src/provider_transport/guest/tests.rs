@@ -379,18 +379,8 @@ fn every_control_failure_has_its_guest_class() {
 
 const FIXTURE_ADMISSION_TIME: u64 = 1_800_000_000;
 
-fn lower_hex_of(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| {
-            let byte = *byte;
-            [
-                char::from(DIGITS[usize::from(byte >> 4)]),
-                char::from(DIGITS[usize::from(byte & 0x0f)]),
-            ]
-        })
-        .collect()
+fn lower_hex_of(bytes: &[u8; 32]) -> String {
+    blake3::Hash::from(*bytes).to_hex().to_string()
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
@@ -764,7 +754,6 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
     let mut expected = vec![
         "execute\texecuted".to_owned(),
         format!("outcome\t{:?}", result.outcome),
-        format!("attempt\t{}", lower_hex_of(&result.attempt_id)),
         format!(
             "events\t{}",
             result

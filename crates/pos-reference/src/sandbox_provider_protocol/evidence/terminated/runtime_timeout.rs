@@ -109,7 +109,7 @@ fn monotonic(value: &Value) -> Result<NonZeroU64> {
 /// The effective service settings required for the timer ordering inference.
 fn profile() -> Value {
     Value::Array(vec![
-        text_value("exec"),
+        text_value(super::super::TERMINAL_HOLD_SERVICE_TYPE),
         text_value("main"),
         text_value("none"),
         text_value("no"),

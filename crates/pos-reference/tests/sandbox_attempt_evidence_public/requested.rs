@@ -320,8 +320,8 @@ fn rqe1_property_lists_are_bounded() -> TestResult {
     };
     assert_eq!(
         decode(&requested_only(named(128))?),
-        Err(ProtocolError::InconsistentFields),
-        "128 entries pass the list bound but contain unlisted names"
+        Ok(()),
+        "the historical decoder accepts 128 well-formed entries"
     );
     assert_eq!(
         decode(&requested_only(named(129))?),
@@ -336,15 +336,15 @@ fn rqe1_property_lists_are_bounded() -> TestResult {
 
 #[test]
 fn rqe1_property_names_follow_the_cddl_rule() -> TestResult {
-    use ProtocolError::{FieldOutOfBounds, InconsistentFields};
+    use ProtocolError::FieldOutOfBounds;
 
     let longest = format!("A{}", "b".repeat(63));
     let too_long = format!("{longest}c");
     for (name, expected) in [
         ("TasksMax", Ok(())),
-        ("A", Err(InconsistentFields)),
-        ("Z9", Err(InconsistentFields)),
-        (longest.as_str(), Err(InconsistentFields)),
+        ("A", Ok(())),
+        ("Z9", Ok(())),
+        (longest.as_str(), Ok(())),
         (too_long.as_str(), Err(FieldOutOfBounds)),
         ("", Err(FieldOutOfBounds)),
         ("aB", Err(FieldOutOfBounds)),
@@ -622,35 +622,6 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         )])?),
         Err(ProtocolError::InconsistentFields)
     );
-    for (name, code, payload) in [
-        ("ExecStartPre", 8, empty()),
-        ("ExecStopPost", 8, empty()),
-        ("TimeoutStopUSec", 2, integer(1)),
-        ("WorkingDirectory", 1, text("/work")),
-    ] {
-        assert_eq!(
-            decode(&requested_only(vec![entry(name, dbus(code, payload))])?),
-            Err(ProtocolError::InconsistentFields),
-            "{name} is not in the accepted RQE1 property table"
-        );
-    }
-    // A static hardening property keeps its own signature.
-    assert_eq!(
-        decode(&requested_only(vec![entry("Type", dbus(1, text("exec")))])?),
-        Ok(())
-    );
-    for status in [0, 2] {
-        let requested = sorted(vec![entry("WorkingDirectory", dbus(1, text("/work")))])?;
-        let readback = sorted(vec![
-            entry("WorkingDirectory", dbus(1, text("/work"))),
-            entry("RootImagePolicy", dbus(1, text("root=verity"))),
-        ])?;
-        assert_eq!(
-            decode(&record(status, Some(requested), Some(readback))?),
-            Err(ProtocolError::InconsistentFields),
-            "status {status} rejects an unlisted requested property"
-        );
-    }
     for status in [0, 2] {
         let (mut requested, mut readback) = every_code()?;
         for list in [&mut requested, &mut readback] {
@@ -666,6 +637,44 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
             decode(&record(status, Some(requested), Some(readback))?),
             Err(ProtocolError::InconsistentFields),
             "status {status}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rqe1_historical_decoder_can_read_names_outside_the_submission_table() -> TestResult {
+    let empty = || Value::Array(Vec::new());
+    for (name, code, payload) in [
+        ("ExecStartPre", 8, empty()),
+        ("ExecStopPost", 8, empty()),
+        ("TimeoutStopUSec", 2, integer(1)),
+        ("WorkingDirectory", 1, text("/work")),
+    ] {
+        let historical = RequestedConfigurationEvidence::from_canonical_cbor(&requested_only(
+            vec![entry(name, dbus(code, payload))],
+        )?)?;
+        assert_eq!(
+            RequestedConfigurationEvidence::new(historical.fields()),
+            Err(ProtocolError::InconsistentFields),
+            "{name} cannot be submitted by a new attempt"
+        );
+    }
+    for status in [0, 2] {
+        let requested = sorted(vec![entry("WorkingDirectory", dbus(1, text("/work")))])?;
+        let readback = sorted(vec![
+            entry("WorkingDirectory", dbus(1, text("/work"))),
+            entry("RootImagePolicy", dbus(1, text("root=verity"))),
+        ])?;
+        let historical = RequestedConfigurationEvidence::from_canonical_cbor(&record(
+            status,
+            Some(requested),
+            Some(readback),
+        )?)?;
+        assert_eq!(
+            RequestedConfigurationEvidence::new(historical.fields()),
+            Err(ProtocolError::InconsistentFields),
+            "status {status} rejects an unlisted requested property"
         );
     }
     Ok(())
@@ -716,22 +725,27 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
 
         let wrong_code = if code == 2 { 1 } else { 2 };
         let invalid = dbus(wrong_code, payload_for_dbus_code(wrong_code));
-        assert_eq!(
-            decode(&requested_only(vec![entry(name, invalid.clone())])?),
-            Err(ProtocolError::InconsistentFields),
-            "{name} rejects a different D-Bus signature"
-        );
-        for status in [0, 2] {
-            let requested = sorted(vec![entry(name, invalid.clone())])?;
-            let readback = sorted(vec![
-                entry(name, invalid.clone()),
-                entry("RootImagePolicy", dbus(1, text("root=verity"))),
-            ])?;
-            assert_eq!(
-                decode(&record(status, Some(requested), Some(readback))?),
-                Err(ProtocolError::InconsistentFields),
-                "status {status} rejects a wrong signature for {name}"
-            );
+        for status in [0, 2, 3] {
+            let requested = vec![entry(name, invalid.clone())];
+            let readback = (status != 3)
+                .then(|| {
+                    sorted(vec![
+                        entry(name, invalid.clone()),
+                        entry("RootImagePolicy", dbus(1, text("root=verity"))),
+                    ])
+                })
+                .transpose()?;
+            let bytes = record(status, Some(requested), readback)?;
+            if name.starts_with("Standard") {
+                assert_eq!(decode(&bytes), Err(ProtocolError::InconsistentFields));
+            } else {
+                let historical = RequestedConfigurationEvidence::from_canonical_cbor(&bytes)?;
+                assert_eq!(
+                    RequestedConfigurationEvidence::new(historical.fields()),
+                    Err(ProtocolError::InconsistentFields),
+                    "status {status} rejects a wrong submission signature for {name}"
+                );
+            }
         }
     }
     Ok(())
@@ -739,6 +753,7 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
 
 pub(super) fn with_terminal_hold(
     fields: &RequestedConfigurationEvidenceFields,
+    service_type: &str,
 ) -> RequestedConfigurationEvidenceFields {
     let mut fields = fields.clone();
     for properties in [&mut fields.requested, &mut fields.readback]
@@ -747,6 +762,7 @@ pub(super) fn with_terminal_hold(
     {
         let path = "/.pigloros/release-launcher";
         properties.extend([
+            property("Type", DbusValue::String(service_type.to_owned())),
             property(
                 "ExecStopPost",
                 DbusValue::Commands(vec![(
@@ -782,14 +798,14 @@ pub(super) fn shorten_stop_timeout_readback(
 #[test]
 fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> TestResult {
     use RequestedConfigurationStatus as Status;
-    let fields = with_terminal_hold(&vector_a_fields());
+    let fields = with_terminal_hold(&vector_a_fields(), "exec");
     let accepted = RequestedConfigurationEvidence::new_systemd(&fields)?;
     assert_eq!(
         RequestedConfigurationEvidence::from_systemd_canonical_cbor(accepted.canonical_bytes())?,
         accepted
     );
     assert_eq!(
-        decode(accepted.canonical_bytes()),
+        RequestedConfigurationEvidence::new(accepted.fields()),
         Err(ProtocolError::InconsistentFields)
     );
     assert_eq!(

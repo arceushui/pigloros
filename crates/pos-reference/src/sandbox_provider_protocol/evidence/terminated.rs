@@ -483,11 +483,10 @@ impl TerminationEvidenceFields {
     /// snapshot.
     fn ordered(&self) -> bool {
         self.transfers_ordered()
-            && (self.progress != AttemptProgressCode::Released
-                || self
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|terminal| self.cleanup.finished_at >= terminal.observed_at))
+            && self
+                .terminal
+                .as_ref()
+                .is_none_or(|terminal| self.cleanup.finished_at >= terminal.observed_at)
     }
 
     /// Each transfer is ordered, the capture is consistent and the stdin

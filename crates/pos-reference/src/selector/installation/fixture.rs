@@ -279,8 +279,8 @@ pub(crate) enum SyscallPolicy {
 // - the extras `guest-syscalls-extras-*.txt`, one justification per name (what code path needs it,
 //   or that it is untrimmed pending a lane trial);
 // They are an allow-list of names, not code. The call families that create threads or processes,
-// `ioctl`, `prctl` and the socket family are unrestricted here only because this is the test-only
-// guest installation: a production SCS1 narrows each of them by argument.
+// `ioctl`, `prctl` and the socket family are included in this test-only guest policy. SCS1 lists
+// syscall names and carries no argument predicates.
 const GUEST_SYSCALLS_X86_64: &str = include_str!("guest-syscalls-x86_64.txt");
 const GUEST_SYSCALLS_AARCH64: &str = include_str!("guest-syscalls-aarch64.txt");
 

@@ -52,12 +52,13 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
         Err(ProtocolError::InconsistentFields)
     );
 
-    let mut requested_fields = with_terminal_hold(historical_requested.fields());
-    for status in [
-        RequestedConfigurationStatus::Verified,
-        RequestedConfigurationStatus::Mismatch,
+    for (status, service_type, accepted) in [
+        (RequestedConfigurationStatus::Verified, "exec", true),
+        (RequestedConfigurationStatus::Verified, "simple", false),
+        (RequestedConfigurationStatus::Mismatch, "exec", false),
     ] {
         let mut fixture = Fixture::released(TME1_A)?;
+        let mut requested_fields = with_terminal_hold(historical_requested.fields(), service_type);
         requested_fields.status = status;
         if status == RequestedConfigurationStatus::Mismatch {
             shorten_stop_timeout_readback(&mut requested_fields)?;
@@ -82,9 +83,7 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
             None,
             &installed,
         );
-        if status == RequestedConfigurationStatus::Mismatch {
-            assert_eq!(checked, Err(ProtocolError::InconsistentFields));
-        } else {
+        if accepted {
             checked?;
             assert_eq!(
                 AttemptEvidence::verify(
@@ -116,6 +115,55 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
                 ),
                 Err(ProtocolError::InconsistentFields)
             );
+        } else {
+            assert_eq!(checked, Err(ProtocolError::InconsistentFields));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn systemd_evidence_requires_verified_configuration_at_release() -> TestResult {
+    use RequestedConfigurationStatus as Status;
+    for progress in [1, 2] {
+        for status in [
+            Status::Verified,
+            Status::Mismatch,
+            Status::ReadbackUnavailable,
+        ] {
+            let mut fixture = Fixture::observed(at_progress(progress)?)?;
+            let (historical_request, ..) = fixture.records()?;
+            let mut fields = with_terminal_hold(historical_request.fields(), "exec");
+            fields.status = status;
+            match status {
+                Status::Mismatch => shorten_stop_timeout_readback(&mut fields)?,
+                Status::ReadbackUnavailable => fields.readback = None,
+                _ => {}
+            }
+            if progress == 2 && status != Status::Verified {
+                fixture.tme1 = with(&fixture.tme1, &[26], integer(10))?;
+            }
+            let requested = RequestedConfigurationEvidence::new_systemd(&fields)?;
+            fixture.rqe1 = requested.canonical_bytes().to_vec();
+            fixture.rebind()?;
+            fixture.accepts()?;
+            let (_, observed, historical, _) = fixture.records()?;
+            let termination = TerminationEvidence::new_systemd(historical.fields(), None)?;
+            let installed = AttemptEvidenceContext {
+                provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+                ..fixture.context()?
+            };
+            let checked =
+                AttemptEvidence::verify(requested, observed, termination, None, &installed);
+            if progress == 1 || status == Status::Verified {
+                checked?;
+            } else {
+                assert_eq!(
+                    checked,
+                    Err(ProtocolError::InconsistentFields),
+                    "{status:?}"
+                );
+            }
         }
     }
     Ok(())

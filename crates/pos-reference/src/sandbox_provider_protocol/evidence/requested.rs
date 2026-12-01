@@ -275,20 +275,26 @@ impl RequestedConfigurationEvidenceFields {
     /// every stdio property.
     fn validate(&self, systemd: bool) -> Result<()> {
         use RequestedConfigurationStatus as Status;
+        let requested_valid = |properties: &[DbusProperty]| {
+            if systemd {
+                requested_codes_match(properties, true)
+            } else {
+                historical_requested_codes_match(properties)
+            }
+        };
         match (self.status, &self.requested, &self.readback) {
             (Status::NotRequested, None, None) => Ok(()),
             (Status::ReadbackUnavailable, Some(requested), None) => {
-                consistent(requested_codes_match(requested, systemd))
+                consistent(requested_valid(requested))
             }
             (Status::Verified, Some(requested), Some(readback)) => consistent(
-                requested_codes_match(requested, systemd)
+                requested_valid(requested)
                     && readback_verified(requested, readback)
                     && (!systemd || contains_terminal_hold(readback)),
             ),
-            (Status::Mismatch, Some(requested), Some(readback)) => consistent(
-                requested_codes_match(requested, systemd)
-                    && readback_codes_match(requested, readback),
-            ),
+            (Status::Mismatch, Some(requested), Some(readback)) => {
+                consistent(requested_valid(requested) && readback_codes_match(requested, readback))
+            }
             _ => Err(SandboxProviderProtocolError::InconsistentFields),
         }
     }
@@ -307,9 +313,17 @@ impl RequestedConfigurationEvidence {
     /// Encode and seal `fields`.
     ///
     /// # Errors
-    /// Any R9 rule the decoded record would fail.
+    /// Rejects invalid fields or a property outside the submission table.
     pub fn new(fields: &RequestedConfigurationEvidenceFields) -> Result<Self> {
-        seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_canonical_cbor(&bytes))
+        let record = Self::from_canonical_cbor(&seal(MAGIC, fields.unsigned())?)?;
+        consistent(
+            record
+                .fields
+                .requested
+                .as_deref()
+                .is_none_or(|properties| requested_codes_match(properties, false)),
+        )
+        .map(|()| record)
     }
 
     /// Decode and validate exact canonical RQE1 bytes.
@@ -350,6 +364,18 @@ impl RequestedConfigurationEvidence {
 
     pub(super) const fn is_systemd(&self) -> bool {
         self.systemd
+    }
+
+    /// The timeout inference depends on the service type recorded at submission and readback.
+    pub(super) fn matches_terminal_hold_service(&self) -> bool {
+        [&self.fields.requested, &self.fields.readback]
+            .into_iter()
+            .all(|properties| {
+                matches!(
+                    properties.as_deref().and_then(|list| property_value(list, "Type")),
+                    Some(DbusValue::String(value)) if value == super::TERMINAL_HOLD_SERVICE_TYPE
+                )
+            })
     }
 
     /// The fields.
@@ -444,6 +470,18 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
 /// `RootImagePolicy` is never requested, every requested property the
 /// table fixes has its submitted code, and code 10 appears under no other
 /// name.
+fn historical_requested_codes_match(requested: &[DbusProperty]) -> bool {
+    requested.iter().all(|property| {
+        let name = property.name.as_str();
+        let code = property.value.code();
+        name != ROOT_IMAGE_POLICY
+            && r9_requested_code(name)
+                .or_else(|| stdio_requested_code(name))
+                .map_or(code != DbusValue::Descriptor.code(), |fixed| fixed == code)
+    })
+}
+
+/// Only names and signatures in the submission table may be encoded for new attempts.
 fn requested_codes_match(requested: &[DbusProperty], systemd: bool) -> bool {
     (!systemd || contains_terminal_hold(requested))
         && requested.iter().all(|property| {

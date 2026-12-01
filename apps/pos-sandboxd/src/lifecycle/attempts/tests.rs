@@ -2730,7 +2730,7 @@ mod cases {
                 &mut progress,
                 &unit,
                 Some(&fixture.bound),
-                Instant::now(),
+                Instant::now() + Duration::from_secs(5),
             )
             .await;
             let AttemptProgress::Failed {
@@ -2741,10 +2741,15 @@ mod cases {
                 return Err("the progress changed".into());
             };
             let terminal = evidence.terminal().ok_or("not concluded")?;
-            // The exact unit was read; the fake manager serves no result.
+            // The fake manager serves the unit but omits its invocation property.
             assert!(matches!(
                 terminal.service(),
-                Err(TerminalServiceError::Read(_))
+                Err(TerminalServiceError::Read(
+                    crate::SystemdUnitResultError::PropertyRead {
+                        property: "InvocationID",
+                        ..
+                    }
+                ))
             ));
             // TME1 `unit` is the bound invocation and cgroup.
             assert_eq!(

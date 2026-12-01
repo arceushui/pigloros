@@ -68,6 +68,8 @@ pub use terminated::{
 
 type Result<T> = std::result::Result<T, SandboxProviderProtocolError>;
 
+const TERMINAL_HOLD_SERVICE_TYPE: &str = "exec";
+
 /// ELM1 limit IDs the verifier reads (ADR-069 §8).
 const OUTPUT_BYTES_LIMIT: u8 = 8;
 const WORK_BYTES_LIMIT: u8 = 9;
@@ -355,8 +357,12 @@ impl AttemptEvidence {
         let systemd = context.provider_profile == AttemptEvidenceProfile::SystemdTerminalHold;
         consistent(requested.is_systemd() == systemd && termination.is_systemd() == systemd)?;
         consistent(
-            termination.runtime_timeout().is_none()
+            !systemd
+                || termination.fields().progress != AttemptProgressCode::Released
                 || requested.fields().status == RequestedConfigurationStatus::Verified,
+        )?;
+        consistent(
+            termination.runtime_timeout().is_none() || requested.matches_terminal_hold_service(),
         )?;
         let evidence = Self {
             requested,
