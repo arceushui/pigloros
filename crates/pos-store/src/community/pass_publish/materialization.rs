@@ -97,8 +97,9 @@ use super::PreparedReserveV1;
 ///   generation `c` (`check_generation`) and its authority digest `c`
 ///   (`check_evidence`); its owner binding is the COW1's `x`.
 /// - CMI1: store incarnation, Timeline, generation, horizon and producer `c`
-///   and a CPE1's logical digest `c` (`names_batch`); the other families'
-///   logical digests, lengths, magic, class, ARD1 references and attestation
+///   `c` (`names_batch`); the CPE1's logical digest is enforced through its
+///   `Control(H(CPE1))` producer, which staging sets from the same value;
+///   the other families' logical digests, lengths, magic, class, ARD1 references and attestation
 ///   address come from the same protected record, COA1 and own bytes (private
 ///   fields, built by `stage`), and its scope cover is its COW1's `x`.
 /// - COW1 and ARD1 (the batch): owner binding, scope cover, provenance,
@@ -228,9 +229,10 @@ impl MemoryCommunityDomainV1 {
     /// The sealed CSB1, CPV1 and CAU1 are the ones the batch calls for. Each
     /// carries the domain's store incarnation, the Reserve's Timeline and
     /// generation, the `Control` operation `M_id`, the pass horizon and one
-    /// `input_identity`, which the CPE1's CMI1 names; every CMI1 binds the
-    /// same coordinates and horizon and the producer its record has. The CAU1 also carries
-    /// the COW1 and ARD1 of the new records and a decision row for each
+    /// `input_identity`, which every non-COV1 CMI1 names as its `Control`
+    /// producer (the CPE1's CMI1 among them, whose producer staging sets from
+    /// its own logical digest); every CMI1 binds the same coordinates and
+    /// horizon. The CAU1 also carries the COW1 and ARD1 of the new records and a decision row for each
     /// authority row's request digest.
     ///
     /// The CAU1's `current_premise_digest`, `recipient_identity_digest`,
@@ -528,14 +530,15 @@ fn check_sealed_bindings(
 /// Whether every staged CMI1 binds the batch: the store incarnation,
 /// Timeline, generation and horizon of `expected`, the producer its record
 /// has (the COV1 the Observation CPN1 `reference`, every other record the
-/// `Control` request `H(CPE1)`), and for the CPE1 itself the logical digest
-/// `H(CPE1)`. It stops at the first CMI1 that does not.
+/// `Control` request `H(CPE1)`; the CPE1's own producer is set by staging
+/// from its logical digest, so that digest is enforced through it). It stops
+/// at the first CMI1 that does not.
 ///
 /// A CMI1's other fields come from the protected record, its COA1 or the
 /// bytes the staging step hashed (`protect_records` refuses a digest that is
 /// not its record's own), and the record's fields are private, so the
-/// CMI1s here come from that step. A batch with no CPE1 passes, and the
-/// extractor refuses it (exactly one CPE1).
+/// CMI1s here come from that step. The extractor refuses a batch without
+/// exactly one CPE1.
 ///
 /// # Errors
 /// Returns the codec's refusal for a CMI1 that is not a record.
@@ -577,7 +580,7 @@ fn names_record(
         expected.generation,
         expected.not_after_micros,
         producer,
-    ) && (input.record_magic != *b"CPE1" || input.logical_record_digest == expected.input_identity)
+    )
 }
 
 /// The facts of the publication the domain recomputes without its state: the
