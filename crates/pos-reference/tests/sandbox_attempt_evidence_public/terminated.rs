@@ -225,6 +225,14 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
         TerminationEvidence::new_systemd(&vector_a_fields()?, Some(proof)),
         Err(ProtocolError::InconsistentFields)
     );
+    for path in [&[28][..], &[28, 1][..], &[28, 2][..]] {
+        let mutated = with(record.canonical_bytes(), path, Value::Array(Vec::new()))?;
+        assert_eq!(
+            TerminationEvidence::from_systemd_canonical_cbor(&mutated),
+            Err(ProtocolError::InvalidEncoding),
+            "wrong array length at {path:?}",
+        );
+    }
     for (path, value) in [
         (&[28, 0][..], filled(0x78, 16)),
         (&[28, 1, 0][..], integer(TERMINAL_AT + 2)),

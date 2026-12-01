@@ -19,7 +19,7 @@ use super::observed::provider_namespaces;
 use super::oracle::{
     edit, filled, integer, self_digest, set, text, unhex, with, wrapped_digest, TestResult,
 };
-use super::requested::with_terminal_hold;
+use super::requested::{shorten_stop_timeout_readback, with_terminal_hold};
 use super::response::{runtime_key, sign};
 use super::terminated::{at_progress, timed_out_fields};
 use super::vectors::{
@@ -59,6 +59,9 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
     ] {
         let mut fixture = Fixture::released(TME1_A)?;
         requested_fields.status = status;
+        if status == RequestedConfigurationStatus::Mismatch {
+            shorten_stop_timeout_readback(&mut requested_fields)?;
+        }
         let requested = RequestedConfigurationEvidence::new_systemd(&requested_fields)?;
         fixture.rqe1 = requested.canonical_bytes().to_vec();
         fixture.rebind()?;

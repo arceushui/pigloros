@@ -764,6 +764,21 @@ pub(super) fn with_terminal_hold(
     fields
 }
 
+pub(super) fn shorten_stop_timeout_readback(
+    fields: &mut RequestedConfigurationEvidenceFields,
+) -> TestResult {
+    fields
+        .readback
+        .as_mut()
+        .and_then(|list| {
+            list.iter_mut()
+                .find(|property| property.name == "TimeoutStopUSec")
+        })
+        .ok_or("stop timeout readback")?
+        .value = DbusValue::U64(1);
+    Ok(())
+}
+
 #[test]
 fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> TestResult {
     use RequestedConfigurationStatus as Status;
@@ -782,16 +797,19 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
         Err(ProtocolError::InconsistentFields)
     );
 
-    for status in [
-        Status::Verified,
-        Status::Mismatch,
-        Status::ReadbackUnavailable,
-    ] {
-        let mut request = fields.clone();
-        request.status = status;
-        if status == Status::ReadbackUnavailable {
-            request.readback = None;
-        }
+    let mut mismatch = fields.clone();
+    shorten_stop_timeout_readback(&mut mismatch)?;
+    assert_eq!(
+        RequestedConfigurationEvidence::new_systemd(&mismatch),
+        Err(ProtocolError::InconsistentFields)
+    );
+    mismatch.status = Status::Mismatch;
+    let unavailable = RequestedConfigurationEvidenceFields {
+        status: Status::ReadbackUnavailable,
+        readback: None,
+        ..fields.clone()
+    };
+    for request in [fields, mismatch, unavailable] {
         RequestedConfigurationEvidence::new_systemd(&request)?;
         for name in ["ExecStopPost", "TimeoutStopUSec"] {
             let mut missing = request.clone();
@@ -822,23 +840,6 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
             );
         }
     }
-
-    let mut mismatch = fields;
-    mismatch
-        .readback
-        .as_mut()
-        .and_then(|list| {
-            list.iter_mut()
-                .find(|property| property.name == "TimeoutStopUSec")
-        })
-        .ok_or("stop timeout readback")?
-        .value = DbusValue::U64(1);
-    assert_eq!(
-        RequestedConfigurationEvidence::new_systemd(&mismatch),
-        Err(ProtocolError::InconsistentFields)
-    );
-    mismatch.status = Status::Mismatch;
-    RequestedConfigurationEvidence::new_systemd(&mismatch)?;
 
     let not_requested = RequestedConfigurationEvidence::from_canonical_cbor(&unhex(RQE1_B)?)?;
     let systemd = RequestedConfigurationEvidence::new_systemd(not_requested.fields())?;
