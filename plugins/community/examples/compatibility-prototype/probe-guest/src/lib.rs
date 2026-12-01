@@ -22,7 +22,6 @@
 //! `migrate_state` mirror it, so that unselected observations give identical
 //! results.
 
-// `build-fixtures.sh` writes these bindings with the pinned wit-bindgen CLI.
 include!("../generated/community_plugin.rs");
 
 use exports::pigloros::plugin::guest_v1::Guest;
@@ -36,27 +35,18 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const RANDOM_BYTES: u32 = 16;
 const TRAP_OBSERVATION: &[u8] = b"trap";
-/// Selects the reserved host Event type for the output's draft.
 const RESERVED_SELECTOR: &[u8] = b"reserved";
-/// Selects a zeroed, mismatching output digest.
 const BAD_DIGEST_SELECTOR: &[u8] = b"bad-digest";
-/// The host-owned Event type that no Plugin may draft.
 const RESERVED_EVENT_TYPE: &str = "pigloros.plugin.release-activated";
-/// Selects the ADR-119 fallback declaration type for the output's draft.
 const FALLBACK_DECLARED_SELECTOR: &[u8] = b"fallback-declared";
-/// Selects the ADR-119 fallback activation type for the output's draft.
 const FALLBACK_ACTIVATED_SELECTOR: &[u8] = b"fallback-activated";
-/// The ADR-119 host-owned fallback declaration Event type.
 const FALLBACK_DECLARED_EVENT_TYPE: &str = "pigloros.composition.fallback-declared";
-/// The ADR-119 host-owned fallback activation Event type.
 const FALLBACK_ACTIVATED_EVENT_TYPE: &str = "pigloros.composition.fallback-activated";
-/// Each type selector and the host-owned Event type its draft carries.
 const TYPE_SELECTORS: [(&[u8], &str); 3] = [
     (RESERVED_SELECTOR, RESERVED_EVENT_TYPE),
     (FALLBACK_DECLARED_SELECTOR, FALLBACK_DECLARED_EVENT_TYPE),
     (FALLBACK_ACTIVATED_SELECTOR, FALLBACK_ACTIVATED_EVENT_TYPE),
 ];
-/// The host's V1 `output-digest` domain, including its NUL.
 const OUTPUT_DIGEST_DOMAIN: &[u8] = b"PiglorOS.Plugin.Output.v1\0";
 
 struct Prototype;
@@ -97,7 +87,6 @@ fn put_digests(hasher: &mut blake3::Hasher, digests: &[Digest32]) {
     }
 }
 
-/// The V1 `output-digest` over fields 0-5 of `output`.
 fn output_digest(output: &PluginOutput) -> Digest32 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(OUTPUT_DIGEST_DOMAIN);

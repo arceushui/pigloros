@@ -1,7 +1,3 @@
-//! Fixtures shared by Eval's derivation tests: Persona prediction source
-//! drafts, good or deliberately bad, and the `eval.*` drafts an earlier pass
-//! would have committed for a source.
-
 use pos_core::{
     event::{CanonicalBytes, EventDraft, Kind},
     ids::{EntityId, EventId},
@@ -42,7 +38,6 @@ fn source_draft(entity: EntityId, payload: CanonicalBytes) -> EventDraft {
     EventDraft::new(entity, Kind::new(EVENT_TYPE_PREDICTION_SOURCE), payload)
 }
 
-/// A source with an explicit version, probability and outcome.
 #[must_use]
 pub fn raw_source(
     entity: EntityId,
@@ -60,7 +55,6 @@ pub fn raw_source(
     )
 }
 
-/// A source with a readable envelope and version but no prediction fields.
 #[must_use]
 pub fn envelope_only(entity: EntityId, version: u32) -> EventDraft {
     #[derive(serde::Serialize)]
@@ -70,14 +64,11 @@ pub fn envelope_only(entity: EntityId, version: u32) -> EventDraft {
     source_draft(entity, encoded(&Envelope { version }))
 }
 
-/// A source whose payload is not CBOR at all.
 #[must_use]
 pub fn unreadable(entity: EntityId) -> EventDraft {
     source_draft(entity, CanonicalBytes::from_vec(vec![0xff]))
 }
 
-/// The `eval.prediction` and/or `eval.outcome` drafts naming `source`, as an
-/// earlier pass would have committed them.
 #[must_use]
 pub fn naming_drafts(source: EventId, prediction: bool, outcome: bool) -> Vec<EventDraft> {
     let prediction_id = format!("eval:src:{source}");
