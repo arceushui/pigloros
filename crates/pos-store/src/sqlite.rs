@@ -153,6 +153,7 @@ mod composition_fallback_registry_schema;
 mod consent_revocation_journal;
 mod counterfactual_store;
 mod erasure_admissions;
+pub mod erasure_fence_ready;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod erasure_fence_reconcile;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -207,6 +208,8 @@ mod registry_durability;
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_key_deletion;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod subject_key_staging;
 
 use fork_code_two_read::{
     sqlite_retained_key_evidence, sqlite_validated_admission, sqlite_validated_graph,
@@ -2385,6 +2388,8 @@ impl SqliteStore {
                     self.prepare_subject_append_receipts_schema()?;
                     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                     self.prepare_gateway_consent_lease_schema()?;
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    self.prepare_subject_key_staging_schema()?;
                     self.prepare_authority_schema()
                         .and_then(|()| self.prepare_fork_admission_authority_schema())
                         .and_then(|()| self.prepare_pipeline_admission_schema())
@@ -5869,6 +5874,41 @@ impl SqliteStore {
             .transpose()
     }
 
+    fn all_timelines_unfiltered(&self) -> Result<Vec<Timeline>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, mode, parent_id, fork_seq, head_seq FROM timelines")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut rows = Self::query_prepared(&mut stmt, &[])
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        self.timelines_from_rows(&mut rows)
+    }
+
+    fn timelines_from_rows(
+        &self,
+        rows: &mut rusqlite::Rows<'_>,
+    ) -> Result<Vec<Timeline>, CoreError> {
+        let mut timelines = Vec::new();
+        while let Some(row) = Self::next_timeline_row(rows)? {
+            timelines.push(self.timeline_from_row_with_owner(row)?);
+        }
+        Ok(timelines)
+    }
+
+    fn next_timeline_row(rows: &mut rusqlite::Rows<'_>) -> Result<Option<TimelineRow>, CoreError> {
+        #[cfg(test)]
+        if FAIL_ROWS_NEXT.with(std::cell::Cell::get) {
+            return Err(CoreError::Storage(
+                "injected row iteration failure".to_owned(),
+            ));
+        }
+        rows.next()
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .map(read_timeline_row)
+            .transpose()
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
     fn timeline_from_row_with_owner(&self, row: TimelineRow) -> Result<Timeline, CoreError> {
         let mut timeline = timeline_fields_to_timeline(
             &row.id,
@@ -6786,32 +6826,8 @@ impl EventStore for SqliteStore {
     }
 
     fn list_timelines(&self) -> Result<Vec<Timeline>, CoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, mode, parent_id, fork_seq, head_seq FROM timelines")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let mut rows = match Self::query_prepared(&mut stmt, &[]) {
-            Ok(rows) => rows,
-            Err(error) => return Err(CoreError::Storage(error.to_string())),
-        };
         let mut timelines = Vec::new();
-        loop {
-            #[cfg(test)]
-            if FAIL_ROWS_NEXT.with(std::cell::Cell::get) {
-                return Err(CoreError::Storage(
-                    "injected row iteration failure".to_owned(),
-                ));
-            }
-            let next = rows.next();
-            let row = match next.map_err(|e| CoreError::Storage(e.to_string())) {
-                Ok(Some(row)) => row,
-                Ok(None) => break,
-                Err(e) => return Err(e),
-            };
-            let timeline_row =
-                read_timeline_row(row).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let timeline = self.timeline_from_row_with_owner(timeline_row)?;
+        for timeline in self.all_timelines_unfiltered()? {
             let timeline_id = timeline.id();
             let visible = self.with_erasure_read_filter(
                 timeline_id,
@@ -6829,6 +6845,40 @@ impl EventStore for SqliteStore {
         }
 
         Ok(timelines)
+    }
+
+    fn list_subject_timeline_scope_for_host(
+        &self,
+        permit: &pos_core::HostTimelineReadPermitV1,
+        owner: pos_core::EntityId,
+        excluded: &[TimelineId],
+        maximum: usize,
+    ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
+        crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
+        let rows = self
+            .all_timelines_unfiltered()?
+            .iter()
+            .map(|timeline| pos_core::HostTimelineScopeRowV1 {
+                id: timeline.meta.id,
+                owner: timeline.meta.owner,
+                fork_point: timeline.meta.fork_point,
+                frozen: false,
+                withheld: false,
+            })
+            .collect();
+        pos_core::select_subject_timeline_scope(rows, owner, excluded, maximum)
+            .into_iter()
+            .map(|row| {
+                let fence = self.with_erasure_read_filter(
+                    row.id,
+                    ErasureProtectedOperationV1::Read,
+                    |_| Ok(()),
+                );
+                let geographic = self.timeline_contains_geographic_evidence(row.id);
+                crate::subject_scope_row_with_flags(row, fence, geographic)
+            })
+            .collect()
     }
 
     fn root_timeline_count_bounded(&self, maximum: usize) -> Result<usize, CoreError> {
@@ -22489,6 +22539,95 @@ mod tests {
         let tl = store.create_timeline("main").test_ok();
         FAIL_ROWS_NEXT.with(|f| f.set(true));
         let result = store.read(tl.id(), SeqRange::all());
+        FAIL_ROWS_NEXT.with(|f| f.set(false));
+        assert_storage_err(result.map(|_| ()));
+    }
+
+    #[test]
+    fn sqlite_subject_scope_flags_geographic_and_frozen_timelines() {
+        let mut store = new_store();
+        let owner = EntityId::new();
+        let mut make_root = |name: &str| {
+            let meta = TimelineMeta::root_owned(name, owner);
+            store.create_timeline_with_meta(meta).test_ok().id()
+        };
+        let plain = make_root("plain");
+        let geo = make_root("geo");
+        let frozen = make_root("frozen");
+        let both = make_root("both");
+        for id in [geo, both] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO geographic_presence (timeline_id, has_evidence) VALUES (?1, 1)",
+                    params![id.to_string()],
+                )
+                .test_ok();
+        }
+        let gate = store
+            .erasure_gate
+            .clone()
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
+        gate.freeze_timeline_for_test(frozen);
+        gate.freeze_timeline_for_test(both);
+        let permit = gate.host_timeline_read_permit();
+        let rows = store
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .test_ok();
+        let flags = rows
+            .iter()
+            .map(|row| (row.id, (row.frozen, row.withheld)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(flags.len(), 4);
+        assert_eq!(flags.get(&plain), Some(&(false, false)));
+        assert_eq!(flags.get(&geo), Some(&(false, true)));
+        assert_eq!(flags.get(&frozen), Some(&(true, false)));
+        assert_eq!(flags.get(&both), Some(&(true, true)));
+    }
+
+    #[test]
+    fn sqlite_subject_scope_withholds_a_fork_made_before_its_parent_gained_evidence() {
+        let mut store = new_store();
+        let owner = EntityId::new();
+        let parent = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("parent", owner))
+            .test_ok()
+            .id();
+        let child = store.fork(parent, Seq::ZERO, "child").test_ok().id();
+        store
+            .conn
+            .execute(
+                "INSERT INTO geographic_presence (timeline_id, has_evidence) VALUES (?1, 1)",
+                params![parent.to_string()],
+            )
+            .test_ok();
+        let gate = store
+            .erasure_gate
+            .clone()
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
+        let permit = gate.host_timeline_read_permit();
+        let rows = store
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .test_ok();
+        let withheld = rows
+            .iter()
+            .map(|row| (row.id, row.withheld))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(withheld.get(&parent), Some(&true));
+        assert_eq!(withheld.get(&child), Some(&true));
+    }
+
+    #[test]
+    fn subject_scope_listing_fails_when_rows_next_injected() {
+        let mut store = new_store();
+        store.create_timeline("main").test_ok();
+        FAIL_ROWS_NEXT.with(|f| f.set(true));
+        let gate = store
+            .erasure_gate
+            .clone()
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
+        let permit = gate.host_timeline_read_permit();
+        let result = store.list_subject_timeline_scope_for_host(&permit, EntityId::new(), &[], 1);
         FAIL_ROWS_NEXT.with(|f| f.set(false));
         assert_storage_err(result.map(|_| ()));
     }
