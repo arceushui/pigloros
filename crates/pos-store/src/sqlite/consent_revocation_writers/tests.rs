@@ -841,6 +841,32 @@ fn an_admitted_fork_is_refused_before_any_row_is_written() -> TestResult {
 }
 
 #[test]
+fn the_published_state_decides_before_the_admitted_fork_check() -> TestResult {
+    let mut world = World::new()?;
+    let first = world.grant()?;
+    let child = world
+        .store
+        .fork(world.timeline, Seq::from_u64(1), "child")?
+        .id();
+    world.store.conn.execute(
+        "INSERT INTO fork_admissions (child_id, far1_cbor) VALUES (?1, x'00')",
+        [child.to_string()],
+    )?;
+    let request = world.request_on(child, first);
+    assert_eq!(
+        world.state_intent(&request, ConsentRevocationPublishedStateV1::Absent),
+        Err(Refusal::NoConsent)
+    );
+    assert_eq!(
+        world.state_intent(&request, ConsentRevocationPublishedStateV1::Revoked),
+        Ok(ConsentRevocationIntentV1::AlreadyRevoked)
+    );
+    assert_eq!(world.rows()?, Vec::new());
+    assert_eq!(world.revoked_events()?, 0);
+    Ok(())
+}
+
+#[test]
 fn a_revocation_in_the_inherited_prefix_resolves_the_child() -> TestResult {
     let mut world = World::new()?;
     let first = world.grant()?;
