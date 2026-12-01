@@ -129,6 +129,18 @@ pub(crate) async fn served(directory: &tempfile::TempDir) -> TestResult<Served> 
     .await
 }
 
+/// The store clock of a served Gateway: the microseconds its admissions read.
+#[derive(Clone)]
+pub(crate) struct StoreClock(pub(crate) Arc<std::sync::atomic::AtomicU64>);
+
+impl pos_core::AdmissionClock for StoreClock {
+    fn now(&mut self) -> Result<pos_core::WallTime, pos_core::CoreError> {
+        Ok(pos_core::WallTime::from_micros(
+            self.0.load(std::sync::atomic::Ordering::Acquire),
+        ))
+    }
+}
+
 /// [`served`] with the `extra` operations granted and the World action
 /// registry `catalogue` answers for the bound mode.
 pub(crate) async fn served_with(
@@ -139,16 +151,49 @@ pub(crate) async fn served_with(
         &[EntityId],
     ),
 ) -> TestResult<Served> {
+    served_on(directory, extra, catalogue, None).await
+}
+
+/// The host over the store at `path` whose admissions read `clock`.
+fn clocked_host(path: &str, clock: &StoreClock) -> std::io::Result<ErasureExecutionHostV1> {
+    SqliteStore::open_with_clock(path, Box::new(clock.clone()))
+        .map_err(std::io::Error::other)
+        .and_then(|store| {
+            ErasureExecutionHostV1::recover_sqlite_fixture_with_authority(
+                store,
+                &ErasureCoordinatorCompositionV1::closed(),
+                pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+            )
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))
+        })
+}
+
+/// [`served_with`] over a store whose admissions read `clock` when one is
+/// given.
+pub(crate) async fn served_on(
+    directory: &tempfile::TempDir,
+    extra: &[GatewayOperationV1],
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+    clock: Option<StoreClock>,
+) -> TestResult<Served> {
     let path = store_path(directory)?;
     bind_test_store(
         &mut SqliteStore::open(&path)?,
         GatewayModeProfileIdV1::Local,
     )?;
     let host = || {
-        open_recovered_erasure_host(
-            StoreConfig::Sqlite { path: path.clone() },
-            GatewayHostStoreV1::Standard,
-            &ErasureCoordinatorCompositionV1::closed(),
+        clock.as_ref().map_or_else(
+            || {
+                open_recovered_erasure_host(
+                    StoreConfig::Sqlite { path: path.clone() },
+                    GatewayHostStoreV1::Standard,
+                    &ErasureCoordinatorCompositionV1::closed(),
+                )
+            },
+            |clock| clocked_host(&path, clock),
         )
     };
     provision_on_host(&mut host()?, &provision(extra)?)?;

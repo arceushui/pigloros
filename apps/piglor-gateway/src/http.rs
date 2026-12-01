@@ -187,6 +187,10 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
             "/v1/decision-previews/{preview_id}",
             get(get_decision_preview),
         )
+        .route(
+            "/v1/decision-previews/{preview_id}/actions",
+            post(post_simulated_action),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             reject_unprovisioned,
@@ -236,6 +240,7 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ),
     ("POST", "/v1/decision-previews"),
     ("GET", "/v1/decision-previews/{preview_id}"),
+    ("POST", "/v1/decision-previews/{preview_id}/actions"),
 ];
 
 async fn reject_unprovisioned(
@@ -864,6 +869,21 @@ async fn get_decision_preview(
     authority: OperationAuthority<ReadDecisionPreviewOperation>,
 ) -> Response {
     route::read_decision_preview_route(&state.gateway, authority, &preview_id).await
+}
+
+async fn post_simulated_action(
+    State(state): State<AppState>,
+    ContractPath(preview_id): ContractPath<String>,
+    IdempotencyKey(key): IdempotencyKey,
+    ContractJson(body): ContractJson<serde_json::Value>,
+) -> Response {
+    crate::simulated_action::route::submit_simulated_action_route(
+        &state.gateway,
+        &preview_id,
+        key,
+        &body,
+    )
+    .await
 }
 
 async fn post_ledger_prediction(

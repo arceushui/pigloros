@@ -204,7 +204,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 15] = [
+const ROUTES: [RouteV2; 16] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -279,6 +279,11 @@ const ROUTES: [RouteV2; 15] = [
         path: "/v1/decision-previews/{preview}",
         capability: "decision-preview.read",
         events: 0,
+    },
+    RouteV2 {
+        path: "/v1/decision-previews/{preview}/actions",
+        capability: "world.action.v1.submit",
+        events: 1,
     },
 ];
 
@@ -453,6 +458,7 @@ mod tests {
             .map(|(_, value)| value.trim_end_matches(',').trim_matches('"').to_owned())
             .collect::<Vec<_>>();
         capabilities.sort_unstable();
+        capabilities.dedup();
         capabilities
     }
 
@@ -475,10 +481,11 @@ mod tests {
         }
         let mut capabilities = ROUTES.map(RouteV2::capability).map(str::to_owned).to_vec();
         capabilities.sort_unstable();
+        capabilities.dedup();
         assert_eq!(generator_capabilities(), capabilities);
         assert_eq!(
             ROUTES.map(RouteV2::events),
-            [0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 2, 2, 0, 0, 0]
+            [0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 2, 2, 0, 0, 0, 1]
         );
     }
 
