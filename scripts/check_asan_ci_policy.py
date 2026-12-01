@@ -147,7 +147,6 @@ for ci_sdk_path in /usr/local/lib/android/sdk /usr/share/dotnet/sdk; do
   ci_sdk_device="$(stat -c '%d' -- "${ci_sdk_path}")"
   printf 'CI SDK device: %s root=%s sdk=%s\\n' "${ci_sdk_path}" "${ci_root_device}" "${ci_sdk_device}"
   test "${ci_sdk_device}" = "${ci_root_device}"
-  sudo du -sx -B1 -- "${ci_sdk_path}"
   sudo rm -rf --one-file-system -- "${ci_sdk_path}"
   printf 'CI SDK removed: %s\\n' "${ci_sdk_path}"
 done
@@ -178,7 +177,7 @@ EXPECTED_BUILD_JOB = {
             "with": {"tool": "cargo-nextest@0.9.146", "fallback": "none"},
         },
         {
-            "uses": "Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16",
+            "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
             "with": {
                 "shared-key": "asan-nightly-2026-07-01",
                 "save-if": "${{ github.ref == 'refs/heads/main' }}",

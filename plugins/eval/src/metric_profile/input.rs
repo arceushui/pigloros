@@ -1,5 +1,3 @@
-//! The `MTI1` codec: section 4.6 decode order and the canonical encoder.
-
 use std::cmp::Ordering;
 
 use super::cbor::{
@@ -31,10 +29,8 @@ const OBSERVED: u64 = 0;
 const PENDING: u64 = 1;
 const REDACTED: u64 = 2;
 const UNAVAILABLE: u64 = 3;
-/// The encoding of `null`.
 const NULL: u8 = 0xf6;
 
-/// The two well-typed forms of an `outcome` field.
 #[derive(Clone, Copy)]
 enum OutcomeField {
     Unsigned(u64),
@@ -103,7 +99,6 @@ fn minimum(reader: &mut Reader<'_>) -> Result<u32, MetricFailureV1> {
         .ok_or_else(|| at.failure(MetricErrorV1::InvalidMinimum))
 }
 
-/// Read a 1..=64-byte UTF-8 identifier (G1).
 fn identifier(reader: &mut Reader<'_>, at: &Coordinate<'_>) -> Result<String, MetricFailureV1> {
     let bytes = reader.field(at, text)?;
     std::str::from_utf8(bytes)
@@ -142,7 +137,6 @@ fn read_record(
     })
 }
 
-/// Read `outcome_state`, `outcome` and `predictor_supplied` (G3, G4).
 fn read_state(
     reader: &mut Reader<'_>,
     at: &Coordinate<'_>,
@@ -173,7 +167,6 @@ fn read_state(
     })
 }
 
-/// The canonical `MTI1` bytes of `records`, written without validation.
 pub(super) fn encode(minimum_scored_records: u32, records: &[MetricRecordV1]) -> Vec<u8> {
     let mut out = Vec::new();
     put_array(&mut out, 8);
@@ -187,7 +180,6 @@ pub(super) fn encode(minimum_scored_records: u32, records: &[MetricRecordV1]) ->
     put_unsigned(&mut out, count);
     put_array(&mut out, count);
     for record in records {
-        // The outcome is the one-byte unsigned integer 0 or 1, or `null`.
         let (state, outcome, supplied) = match record.state {
             MetricRecordStateV1::Observed {
                 outcome,

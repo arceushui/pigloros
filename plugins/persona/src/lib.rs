@@ -7,9 +7,8 @@
 //! This plugin represents a calibrated personal preference model as a simulation entity.
 //! It owns event types `"persona.preference"`, `"persona.decision"` and the
 //! versioned prediction source `"persona.prediction"`, and entity kind
-//! `"persona"`. Under exclusive Event-type ownership (ADR-024 Revision 1)
-//! Persona never emits `eval.*`; Eval derives its records from the committed
-//! prediction source.
+//! `"persona"`. Persona never emits `eval.*`; Eval derives its records from
+//! the committed prediction source.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use pos_core::{
@@ -27,26 +26,17 @@ mod reducer;
 
 pub use reducer::PersonaReducer;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /// Event type for preference updates.
 pub const EVENT_TYPE_PREFERENCE: &str = "persona.preference";
 /// Event type for decisions.
 pub const EVENT_TYPE_DECISION: &str = "persona.decision";
-/// Event type for a Persona-owned prediction source (ADR-024 Revision 1
-/// Decision 5). Eval's Driver derives `eval.prediction` / `eval.outcome`
-/// from committed Events of this type.
+/// Event type for a Persona-owned prediction source. Eval's Driver derives
+/// `eval.prediction` and `eval.outcome` from committed Events of this type.
 pub const EVENT_TYPE_PREDICTION_SOURCE: &str = "persona.prediction";
 /// The only prediction source payload version this crate defines.
 pub const PREDICTION_SOURCE_VERSION_V1: u32 = 1;
 /// Entity kind for personas.
 pub const ENTITY_KIND: &str = "persona";
-
-// ---------------------------------------------------------------------------
-// Payload types (CBOR-serialized)
-// ---------------------------------------------------------------------------
 
 /// Payload for a `persona.preference` event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +100,6 @@ pub fn draft_prediction_source(
         outcome,
     };
     let mut buf = Vec::new();
-    // `Vec<u8>` is an infallible CBOR sink.
     drop(ciborium::into_writer(&payload, &mut buf));
     EventDraft::new(
         entity,
@@ -118,10 +107,6 @@ pub fn draft_prediction_source(
         CanonicalBytes::from_vec(buf),
     )
 }
-
-// ---------------------------------------------------------------------------
-// PersonaPlugin descriptor
-// ---------------------------------------------------------------------------
 
 /// Persona plugin.
 pub struct PersonaPlugin {
@@ -153,8 +138,6 @@ impl Plugin for PersonaPlugin {
         "persona"
     }
 
-    /// Version 0.2.0 drops `eval.*` ownership for the prediction source, so
-    /// its pinned identity never matches an earlier Persona pin.
     fn version(&self) -> &'static str {
         "0.2.0"
     }
@@ -173,8 +156,6 @@ impl Plugin for PersonaPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `PersonaReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for PersonaPlugin {
     type Configuration = ();
     type Plugin = Self;
@@ -229,7 +210,6 @@ impl PersonaModel {
             return 0.5;
         }
 
-        // Normalize: scores are in [-1, 1], map to [0, 1].
         let avg = total / f64::from(u32::try_from(count).unwrap_or(u32::MAX));
         f64::midpoint(avg, 1.0)
     }
@@ -250,9 +230,6 @@ impl PersonaModel {
             (option_b.to_owned(), score_b - score_a)
         };
 
-        // regret_prob: map diff (0.0 to 1.0) to regret (0.5 to 0.0).
-        // Closer scores (diff near 0) → higher regret (near 0.5).
-        // Large diff (near 1.0) → low regret (near 0.0).
         let regret_prob = (1.0 - diff) * 0.5;
 
         let payload = DecisionPayload {
@@ -263,7 +240,6 @@ impl PersonaModel {
         };
 
         let mut buf = Vec::new();
-        // `Vec<u8>` is an infallible CBOR sink.
         drop(ciborium::into_writer(&payload, &mut buf));
 
         EventDraft::new(
@@ -273,10 +249,6 @@ impl PersonaModel {
         )
     }
 }
-
-// ---------------------------------------------------------------------------
-// PersonaEvalDriver — closes the eval loop
-// ---------------------------------------------------------------------------
 
 /// One binary preference question used by [`PersonaEvalDriver`].
 #[derive(Debug, Clone)]
@@ -394,8 +366,6 @@ mod tests {
         }
     }
 
-    // ── PersonaPlugin tests ──────────────────────────────────────────────────
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_new_and_default_have_same_name() {
@@ -448,8 +418,6 @@ mod tests {
                 if event_type == EVENT_TYPE_DECISION
         ));
     }
-
-    // ── PersonaReducer tests ──────────────────────────────────────────────────
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -695,7 +663,6 @@ mod tests {
         let entity = EntityId::new();
         let mut state = reducer.initial();
 
-        // Bad CBOR payload — decision_count increments, but last_regret_prob stays 0.0.
         let event = make_event(entity, EVENT_TYPE_DECISION, vec![0xFF, 0x00], 1);
         reducer.apply(&mut state, &event);
 
@@ -713,14 +680,11 @@ mod tests {
         );
     }
 
-    // ── PersonaModel tests ────────────────────────────────────────────────────
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn model_score_option_with_match() {
         let model = PersonaModel::new(vec![("spicy".to_owned(), 1.0)]);
         let score = model.score_option("spicy pizza");
-        // score = 1.0, normalized to [0, 1]: (1.0 + 1.0) / 2.0 = 1.0
         assert!((score - 1.0).abs() < 1e-10);
     }
 
@@ -729,7 +693,7 @@ mod tests {
     fn model_score_option_no_match() {
         let model = PersonaModel::new(vec![("spicy".to_owned(), 1.0)]);
         let score = model.score_option("bland soup");
-        assert!((score - 0.5).abs() < 1e-10); // default score
+        assert!((score - 0.5).abs() < 1e-10);
     }
 
     #[test]
@@ -737,7 +701,6 @@ mod tests {
     fn model_score_option_multiple_matches() {
         let model = PersonaModel::new(vec![("spicy".to_owned(), 1.0), ("sweet".to_owned(), -1.0)]);
         let score = model.score_option("spicy and sweet dessert");
-        // avg = (1.0 + (-1.0)) / 2 = 0.0, normalized: (0.0 + 1.0) / 2.0 = 0.5
         assert!((score - 0.5).abs() < 1e-10);
     }
 
@@ -746,7 +709,6 @@ mod tests {
     fn model_score_option_negative_preference() {
         let model = PersonaModel::new(vec![("bitter".to_owned(), -0.5)]);
         let score = model.score_option("bitter coffee");
-        // score = -0.5, normalized: (-0.5 + 1.0) / 2.0 = 0.25
         assert!((score - 0.25).abs() < 1e-10);
     }
 
@@ -760,7 +722,6 @@ mod tests {
         assert_eq!(draft.event_type.as_str(), EVENT_TYPE_DECISION);
         assert_eq!(draft.entity, entity);
 
-        // Decode payload
         let payload: DecisionPayload = ciborium::from_reader(draft.payload.as_slice()).test_ok();
         assert_eq!(payload.chosen, "spicy pizza");
         assert_eq!(payload.option_a, "spicy pizza");
@@ -786,7 +747,6 @@ mod tests {
         let entity = EntityId::new();
         let draft = model.to_draft(entity, "a", "b");
 
-        // Both options score 0.5 (no match) → diff=0.0 → regret=0.5
         let payload: DecisionPayload = ciborium::from_reader(draft.payload.as_slice()).test_ok();
         assert!((payload.regret_prob - 0.5).abs() < 1e-10);
     }
@@ -798,7 +758,6 @@ mod tests {
         let entity = EntityId::new();
         let draft = model.to_draft(entity, "best option", "worst option");
 
-        // score_a = 1.0, score_b = 0.5, diff = 0.5 → regret = (1.0 - 0.5) * 0.5 = 0.25
         let payload: DecisionPayload = ciborium::from_reader(draft.payload.as_slice()).test_ok();
         assert!((payload.regret_prob - 0.25).abs() < 1e-10);
     }
@@ -810,7 +769,6 @@ mod tests {
         let entity = EntityId::new();
         let draft = model.to_draft(entity, "option a", "option b");
 
-        // Both score 0.5 → tie, chooses option_a due to `>=` in comparison
         let payload: DecisionPayload = ciborium::from_reader(draft.payload.as_slice()).test_ok();
         assert_eq!(payload.chosen, "option a");
     }
@@ -830,7 +788,6 @@ mod tests {
         let entity = EntityId::new();
         let draft = model.to_draft(entity, "good choice", "bad choice");
 
-        // Verify CBOR round-trip
         let payload: DecisionPayload = ciborium::from_reader(draft.payload.as_slice()).test_ok();
         let mut buf2 = Vec::new();
         ciborium::into_writer(&payload, &mut buf2).test_ok();
@@ -880,7 +837,6 @@ mod tests {
     fn model_multiple_preferences_averaging() {
         let model = PersonaModel::new(vec![("spicy".to_owned(), 1.0), ("hot".to_owned(), 0.8)]);
         let score = model.score_option("spicy hot wings");
-        // avg = (1.0 + 0.8) / 2 = 0.9, normalized: (0.9 + 1.0) / 2.0 = 0.95
         assert!((score - 0.95).abs() < 1e-10);
     }
 
@@ -894,8 +850,6 @@ mod tests {
         let payload: DecisionPayload = ciborium::from_reader(draft.payload.as_slice()).test_ok();
         assert_eq!(payload.chosen, "best option");
     }
-
-    // ── PersonaEvalDriver tests ───────────────────────────────────────────────
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]

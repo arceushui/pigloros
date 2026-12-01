@@ -1,13 +1,13 @@
-//! The Local lifecycle host commands of `LocalErasureDriverV1` and
-//! `LocalErasureSignerV1` (ADR-136 §5 and §6; ticket #1431).
+//! Local lifecycle host commands for `LocalErasureDriverV1` and
+//! `LocalErasureSignerV1`.
 //!
 //! The driver is the only lifecycle caller. It prepares each step through
 //! these commands, which run the Local authority's pure preparation over a
 //! fresh snapshot and the request's verified progress, and retain what the
 //! step will reference before its lifecycle command. The signer re-derives
 //! each preimage through the same commands before it signs, so it signs only
-//! what the committed state yields. The startup sweep deletes erasure
-//! objects no committed record references and no active attempt needs.
+//! what the committed state yields. The startup sweep deletes eligible
+//! erasure records only when no committed record or active attempt needs them.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -26,10 +26,10 @@ use super::{
     LocalAttemptPreparationV1, LocalErasureSubmissionBindingV1, LocalReceiptPreparationV1,
 };
 
-/// The record tags of the startup sweep (owner decision Q13 on #1431).
+/// The record tags handled by the startup sweep.
 const SWEPT_TAGS: [&str; 6] = ["ELS1", "ELO1", "ELAD1", "ELCG1", "ELNEG1", "ELRP1"];
 
-/// The most objects one startup sweep reads per tag and deletes (Q13).
+/// The most objects one startup sweep reads and deletes per tag.
 const SWEEP_MAX: usize = 4_096;
 
 impl ErasureCommandSenderV1<'_> {
@@ -80,8 +80,7 @@ impl ErasureCommandSenderV1<'_> {
             .and_then(|progress| progress.ok_or(ErasureHostErrorV1::Conflict))
     }
 
-    /// Prepare the next attempt of a frozen Local request (ADR-136 §6;
-    /// owner decision Q10 on #1431).
+    /// Prepare the next attempt of a frozen Local request.
     ///
     /// With an active attempt the result is
     /// [`LocalAttemptPreparationV1::Active`]. Otherwise the Local authority
@@ -177,8 +176,7 @@ impl ErasureCommandSenderV1<'_> {
             })
     }
 
-    /// Prepare the receipt that closes the active attempt of a Local
-    /// request (ADR-136 §5 purpose 2 and §6).
+    /// Prepare the receipt that closes the active attempt of a Local request.
     ///
     /// The Local authority builds the receipt input from the request's
     /// verified progress, the host retains the ELD1 disclosures it names,
@@ -226,8 +224,7 @@ impl ErasureCommandSenderV1<'_> {
     }
 
     /// Commit the authorize-stage rejection of a submitted Local request
-    /// whose ERAZ1 no longer verifies (ADR-136 §6, *Failure before
-    /// destruction*): its ELREJ1 is retained, then named as the rejection's
+    /// whose ERAZ1 no longer verifies: its ELREJ1 is retained, then named as the rejection's
     /// provenance.
     ///
     /// # Errors
@@ -285,8 +282,7 @@ impl ErasureCommandSenderV1<'_> {
     }
 
     /// The store's Erasure Host Timeline, `ELHT1` of its erasure store
-    /// identity (owner decision of 2026-11-18 on #1431): the only Timeline
-    /// the composed executor fences key destruction on.
+    /// identity: the only Timeline the composed executor fences key destruction on.
     ///
     /// # Errors
     /// The payload-free error of a store identity that cannot be read or
@@ -322,9 +318,8 @@ impl ErasureCommandSenderV1<'_> {
             })
     }
 
-    /// The startup sweep of unreferenced erasure objects (ADR-136 §5,
-    /// *Sweep*; owner decision Q13 on #1431), or `None` when it was
-    /// skipped.
+    /// The startup sweep of unreferenced erasure objects, or `None` when it
+    /// was skipped.
     ///
     /// It deletes at most 4,096 ELS1, ELO1, ELAD1, ELCG1, ELNEG1 and ELRP1
     /// objects and keeps:

@@ -52,7 +52,7 @@ mod coverage_entrypoints {
             error.downcast_ref::<pos_runtime::OutputAdmissionErrorV1>()
                 == Some(&pos_runtime::OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
         }));
-        assert!(installed_registration_closed()
+        assert!(missing_installed_execution_profile()
             .downcast_ref::<pos_runtime::OutputAdmissionErrorV1>()
             .is_some_and(|error| {
                 *error == pos_runtime::OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" }
@@ -168,7 +168,7 @@ fn builtin_output_binding<P: Plugin>(
 }
 
 /// Installed registration fails closed when no execution profile is installed.
-fn installed_registration_closed() -> Box<dyn std::error::Error> {
+fn missing_installed_execution_profile() -> Box<dyn std::error::Error> {
     pos_runtime::OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" }.into()
 }
 
@@ -282,10 +282,6 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// store subcommands
-// ---------------------------------------------------------------------------
-
 fn handle_store(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
         Some("init") => {
@@ -343,10 +339,6 @@ fn cmd_store_info(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     output_stdout!("Total events: {total_events}");
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// timeline subcommands
-// ---------------------------------------------------------------------------
 
 fn handle_timeline(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
@@ -490,10 +482,6 @@ fn cmd_timeline_merge(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// events subcommands
-// ---------------------------------------------------------------------------
-
 fn handle_events(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("log") {
         if args.len() < 3 {
@@ -532,10 +520,6 @@ fn cmd_events_log(
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// experiment subcommands
-// ---------------------------------------------------------------------------
 
 fn handle_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
@@ -596,7 +580,7 @@ fn run_builtin_reference_experiment() -> Result<RunResult, Box<dyn std::error::E
         })
         .and(obs_binding)
         .err()
-        .unwrap_or_else(installed_registration_closed))
+        .unwrap_or_else(missing_installed_execution_profile))
 }
 
 // This fixture never enters the installed-registration seam or creates a
@@ -849,10 +833,6 @@ fn cmd_experiment_verify(manifest_path: &str) -> Result<(), Box<dyn std::error::
     report_manifest_head_verification(&manifest, store.as_ref(), &mut stdout_lock)
 }
 
-// ---------------------------------------------------------------------------
-// Argument parsing helpers
-// ---------------------------------------------------------------------------
-
 /// Parse `--ticks <N>` from a slice of args, returning `N`.
 fn parse_ticks_flag(args: &[String]) -> Result<u64, Box<dyn std::error::Error>> {
     let mut it = args.iter();
@@ -894,31 +874,6 @@ fn save_run_manifest(
 #[cfg(test)]
 fn open_memory_store() -> Result<Box<dyn pos_core::store::EventStore>, pos_core::CoreError> {
     open_store(StoreConfig::Memory)
-}
-
-#[cfg(test)]
-const TEST_EXPORT_DIGEST: pos_core::ErasureReferenceV1 =
-    pos_core::ErasureReferenceV1::from_digest([231; 32]);
-
-#[cfg(test)]
-fn test_export_evaluation() -> pos_core::ReplayClaimEvaluationV1 {
-    pos_core::ReplayClaimEvaluatorV1::evaluate(
-        pos_core::ErasureReplayClaimV1::Exact,
-        &[pos_core::ArtifactClaimInputV1 {
-            registration: pos_core::RegisteredArtifactV1::new(
-                pos_core::ErasureArtifactClassV1::Export,
-                TEST_EXPORT_DIGEST,
-                pos_core::ArtifactDataClassV1::StructuralAuditMetadata,
-                None,
-                pos_core::ErasureReferenceV1::from_digest([232; 32]),
-                pos_core::ArtifactOptionalityV1::Required,
-                pos_core::ArtifactTransitionRuleV1::PreserveExact,
-            ),
-            current_claim: pos_core::ErasureReplayClaimV1::Exact,
-            state: pos_core::ArtifactStateV1::Retained,
-        }],
-    )
-    .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
 }
 
 fn parse_timeline_id(s: &str) -> Result<TimelineId, Box<dyn std::error::Error>> {
@@ -1590,7 +1545,6 @@ mod tests {
 
     #[test]
     fn parse_ticks_flag_skips_non_ticks_flags() {
-        // A flag that is not --ticks before --ticks — covers the loop body else branch (line 230)
         let a: Vec<String> = vec![
             "--other".to_owned(),
             "val".to_owned(),
@@ -1914,13 +1868,17 @@ mod coverage_tests {
 
     #[test]
     fn verify_mismatch_returns_err() {
-        // Cover the MISMATCH path without calling process::exit
-        // by calling cmd_experiment_verify with a manifest that won't match.
-        use pos_core::ids::TimelineId;
-        use std::io::Write;
-        use tempfile::NamedTempFile;
+        let directory = tempfile::tempdir().test_ok();
+        let manifest_path = directory.path().join("mismatch-manifest.json");
+        let database_path = directory.path().join("mismatch.db");
+        let database_path = database_path.to_str().test_ok().to_owned();
+        drop(
+            open_store(StoreConfig::Sqlite {
+                path: database_path,
+            })
+            .test_ok(),
+        );
 
-        // Build a manifest with a random timeline_id that won't exist in a fresh store
         let manifest = pos_core::ReproManifest::recorded(
             TimelineId::new(),
             pos_core::crypto::Hash::from_bytes([0xAB; 32]),
@@ -1929,16 +1887,10 @@ mod coverage_tests {
             None,
         );
         let json = serde_json::to_string(&manifest).test_ok();
-        let mut f = NamedTempFile::new().test_ok();
-        f.write_all(json.as_bytes()).test_ok();
+        std::fs::write(&manifest_path, json).test_ok();
 
-        // cmd_experiment_verify reads the manifest and checks the store.
-        // With a non-existent timeline_id it hits the `matched = false` → MISMATCH path.
-        // We can't let it call process::exit(2) so we use a separate test approach:
-        // cmd_experiment_verify opens a fresh Memory store so the timeline won't be found
-        // → matched = false → returns Err("hash mismatch")
-        let result = cmd_experiment_verify(f.path().to_str().test_ok());
-        assert!(result.is_err());
+        let result = cmd_experiment_verify(manifest_path.to_str().test_ok());
+        assert!(result.is_err_and(|error| error.to_string() == "hash mismatch"));
     }
 }
 
@@ -2054,67 +2006,43 @@ mod main_coverage {
     use super::*;
 
     #[test]
-    fn main_does_not_panic_in_test_context() {
-        // main() reads std::env::args() — in test context the first arg is the
-        // test binary path, so run_with_args hits the `_` arm and returns Ok(()).
-        // This exercises lines 21-27 (the main body including the if let Err path
-        // when run_with_args succeeds).
+    fn unknown_command_returns_without_error() {
+        let args = ["pos".to_owned(), "unknown".to_owned()];
+        assert!(run_with_args(&args).is_ok());
+    }
+
+    #[test]
+    fn main_handles_test_harness_arguments() {
         main();
     }
 
     #[test]
     fn verify_ok_path_when_manifest_matches_empty_store() {
-        // Cover the scoped timeline-head-only verification message.
-        // An empty Timeline matches a manifest with the zero head hash.
-        use pos_store::StoreConfig;
-        use tempfile::NamedTempFile;
+        let directory = tempfile::tempdir().test_ok();
+        let database_path = directory
+            .path()
+            .join("verify.db")
+            .to_str()
+            .test_ok()
+            .to_owned();
+        let manifest_path = directory.path().join("verify.json");
+        let mut store = open_store(StoreConfig::Sqlite {
+            path: database_path,
+        })
+        .test_ok();
+        let timeline = store.create_timeline("verify-test").test_ok();
+        drop(store);
 
-        // Create a SQLite store, create a timeline in it
-        let db = NamedTempFile::new().test_ok();
-        let db_path = db.path().to_str().test_ok().to_owned();
-        {
-            let mut store = open_store(StoreConfig::Sqlite { path: db_path }).test_ok();
-            let tl = store.create_timeline("verify-test").test_ok();
+        let manifest = pos_core::ReproManifest::recorded(
+            timeline.id(),
+            pos_core::crypto::Hash::zero(),
+            pos_core::WallTime::from_micros(0),
+            pos_core::ManifestPluginRosterV1::empty(),
+            None,
+        );
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).test_ok()).test_ok();
 
-            // Build a manifest pointing at this timeline with head_hash = zero
-            // (no events appended → last().map_or(zero, ...) = zero)
-            let manifest = pos_core::ReproManifest::recorded(
-                tl.id(),
-                pos_core::crypto::Hash::zero(),
-                pos_core::WallTime::from_micros(0),
-                pos_core::ManifestPluginRosterV1::empty(),
-                None,
-            );
-            let json = serde_json::to_string(&manifest).test_ok();
-            let mut f = NamedTempFile::new().test_ok();
-            std::io::Write::write_all(&mut f, json.as_bytes()).test_ok();
-
-            // cmd_experiment_verify uses Memory store internally so it won't find
-            // the SQLite timeline. Use the in-memory path instead.
-            // Create an in-memory store with the same timeline_id via import.
-            let export = pos_core::store::export_timeline(
-                store.as_ref(),
-                tl.id(),
-                TEST_EXPORT_DIGEST,
-                &test_export_evaluation(),
-            )
-            .test_ok();
-            let mut mem = open_store(StoreConfig::Memory).test_ok();
-            pos_core::store::import_timeline(mem.as_mut(), export).test_ok();
-
-            // Verify the success message remains explicitly scoped to the Timeline head.
-            // The actual verify calls open_store(Memory) so it won't find the timeline,
-            // making matched=false. The direct matching-store test covers the successful result.
-            assert_eq!(
-                ManifestHeadVerification::TimelineHeadOnly.output_message(),
-                "Timeline head verified; output-policy and Replay identity were not checked"
-            );
-
-            // The real test: cmd_experiment_verify with non-matching timeline returns Err
-            let result = cmd_experiment_verify(f.path().to_str().test_ok());
-            assert!(result.is_err()); // Memory store has no timelines
-        }
-        drop(db);
+        assert!(cmd_experiment_verify(manifest_path.to_str().test_ok()).is_ok());
     }
 }
 
@@ -2209,7 +2137,6 @@ mod final_coverage {
 
     #[test]
     fn verify_manifest_against_store_timeline_not_found() {
-        // Cover the `else { false }` branch (line 248): store exists but timeline_id is absent.
         use pos_core::ids::TimelineId;
         use pos_store::StoreConfig;
 
@@ -2227,12 +2154,8 @@ mod final_coverage {
     }
 
     #[test]
-    fn cmd_experiment_verify_falls_back_to_memory_when_no_db() {
-        // A missing companion store fails before verification.
-        use pos_core::ids::TimelineId;
-
+    fn cmd_experiment_verify_rejects_missing_companion_db() {
         let dir = tempfile::tempdir().test_ok();
-        // Write a manifest.json whose companion .db does NOT exist.
         let manifest_path = dir.path().join("no-companion-manifest.json");
         let manifest = pos_core::ReproManifest::recorded(
             TimelineId::new(),
@@ -2244,8 +2167,6 @@ mod final_coverage {
         let json = serde_json::to_string(&manifest).test_ok();
         std::fs::write(&manifest_path, &json).test_ok();
 
-        // The companion .db would be "no-companion.db" — it doesn't exist.
-        // The command rejects the absent companion store before checking a head.
         let result = cmd_experiment_verify(manifest_path.to_str().test_ok());
         assert!(
             result.is_err(),
@@ -2262,7 +2183,6 @@ mod final_coverage {
 
     #[test]
     fn verify_manifest_with_events_uses_chain_head_hash() {
-        // Cover lines 248-252: the non-empty events blake3 path in verify_manifest_against_store.
         use pos_core::event::{CanonicalBytes, EventDraft, Kind};
         use pos_core::ids::EntityId;
 

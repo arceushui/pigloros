@@ -41,10 +41,6 @@ mod reducer;
 
 pub use reducer::BridgeReducer;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /// Entity kind string for bridge sources.
 pub const ENTITY_KIND: &str = "bridge-source";
 
@@ -65,10 +61,6 @@ pub const OWNTRACKS_SOURCE_TIME_BUCKET_SECONDS: i64 = 15 * 60;
 
 /// The largest `OwnTracks` JSON body accepted by this pure decoder.
 pub const MAX_OWNTRACKS_BODY_BYTES: usize = 64 * 1024;
-
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
 
 /// Errors from the bridges plugin.
 #[derive(Debug, thiserror::Error)]
@@ -172,10 +164,6 @@ pub fn decode_owntracks_location(body: &[u8]) -> Result<OwnTracksDecoded, OwnTra
     Ok(OwnTracksDecoded::Location(compact))
 }
 
-// ---------------------------------------------------------------------------
-// Payload type (CBOR-serialized)
-// ---------------------------------------------------------------------------
-
 /// Payload for a bridge observation event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeObservation {
@@ -186,10 +174,6 @@ pub struct BridgeObservation {
     /// Timestamp in microseconds since Unix epoch.
     pub timestamp_micros: u64,
 }
-
-// ---------------------------------------------------------------------------
-// BridgePlugin descriptor
-// ---------------------------------------------------------------------------
 
 /// Digital-twin bridge plugin.
 pub struct BridgePlugin {
@@ -231,8 +215,6 @@ impl Plugin for BridgePlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `BridgeReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for BridgePlugin {
     type Configuration = ();
     type Plugin = Self;
@@ -434,12 +416,24 @@ mod tests {
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn owntracks_decoder_rejects_invalid_envelopes() {
-        let oversized = vec![b'x'; MAX_OWNTRACKS_BODY_BYTES + 1];
+    fn owntracks_decoder_enforces_the_64_kib_body_limit() {
+        let mut maximum = br#"{"_type":"location","lat":0,"lon":0,"tst":0}"#.to_vec();
+        maximum.resize(65_536, b' ');
+        assert!(matches!(
+            decode_owntracks_location(&maximum),
+            Ok(OwnTracksDecoded::Location(_))
+        ));
+
+        let oversized = vec![b' '; 65_537];
         assert_eq!(
             decode_owntracks_location(&oversized),
             Err(OwnTracksDecodeError::BodyTooLarge)
         );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn owntracks_decoder_rejects_invalid_envelopes() {
         assert_eq!(
             decode_owntracks_location(b"{"),
             Err(OwnTracksDecodeError::MalformedJson)
@@ -507,8 +501,6 @@ mod tests {
         );
     }
 
-    // ── BridgePlugin tests ────────────────────────────────────────────────
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_new_and_default_have_same_name() {
@@ -538,8 +530,6 @@ mod tests {
         assert!(cap.has_reducer);
     }
 
-    // ── BridgeIngestor tests ──────────────────────────────────────────────
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn ingestor_produces_event_draft() {
@@ -554,7 +544,6 @@ mod tests {
         assert_eq!(draft.entity, entity);
         assert_eq!(draft.event_type.as_str(), EVENT_TYPE);
 
-        // Decode the payload to verify it roundtrips.
         let observation: BridgeObservation =
             ciborium::from_reader(draft.payload.as_slice()).test_ok();
         assert_eq!(observation.source, "owntracks");
@@ -585,8 +574,6 @@ mod tests {
             assert_eq!(observation.value, value);
         }
     }
-
-    // ── BridgeReducer tests ───────────────────────────────────────────────
 
     fn make_bridge_event(
         entity: EntityId,
@@ -765,18 +752,14 @@ mod tests {
 
         reducer.apply(&mut state, &bad_event);
 
-        // Observation count incremented even though payload decode failed.
         assert_eq!(
             state
                 .get("observations")
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
-        // last_* fields remain at initial values.
         assert_eq!(state.get("last_source"), Some(&serde_json::Value::Null));
     }
-
-    // ── Roundtrip tests ───────────────────────────────────────────────────
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -791,7 +774,6 @@ mod tests {
             .ingest("thermo-1", value.clone(), 5_000_000)
             .test_ok();
 
-        // Convert draft to a full Event (normally the store does this).
         let event = Event {
             id: EventId::new(),
             entity: draft.entity,

@@ -1,11 +1,5 @@
-//! Admitted staged Reducer of the Society Plugin (ADR-113 §7).
-//!
-//! This module is the effect-free boundary checked by this crate's
-//! `clippy.toml`: the `forbid` header below re-raises the disallowed
-//! method, type and macro lists and the print, debug and exit lints, so no
-//! item in this module can allow or expect any of them. Crate helpers it
-//! calls from outside this module are covered by review, not by this
-//! `forbid` boundary (ADR-113 §7).
+//! This module is the effect-free reducer boundary. Its `forbid` attributes
+//! reapply the restricted-operation lints for every item in the module.
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -60,7 +54,6 @@ impl Reducer for SocietyReducer {
             return;
         };
 
-        // Bad CBOR / non-finite samples do not bump `signals` or dimension stats.
         if !signal.value.is_finite() {
             return;
         }
@@ -71,7 +64,6 @@ impl Reducer for SocietyReducer {
             .unwrap_or(0);
         state.set("signals", serde_json::Value::Number((signals + 1).into()));
 
-        // Scaffold contract: samples are clamped to `[0.0, 1.0]`.
         let value = signal.value.clamp(0.0, 1.0);
 
         let dim = signal.dimension;
@@ -87,7 +79,7 @@ impl Reducer for SocietyReducer {
             + value;
         #[expect(
             clippy::cast_precision_loss,
-            reason = "a sample count above 2^53 loses only mean precision, as on main"
+            reason = "a sample count above 2^53 loses only mean precision"
         )]
         let mean = sum / (count as f64);
 
@@ -95,7 +87,6 @@ impl Reducer for SocietyReducer {
             Self::dim_key("count", dim),
             serde_json::Value::Number(count.into()),
         );
-        // `value`/`sum`/`mean` are finite here, so `json!(f64)` always yields a Number.
         state.set(Self::dim_key("sum", dim), serde_json::json!(sum));
         state.set(Self::dim_key("mean", dim), serde_json::json!(mean));
         state.set(Self::dim_key("last", dim), serde_json::json!(value));

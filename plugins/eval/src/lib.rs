@@ -2,18 +2,18 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
-//! `pos-plugin-eval` — Wave 5 calibration harness.
 //!
-//! Owns event types `"eval.prediction"` and `"eval.outcome"` exclusively
-//! (ADR-024 Revision 1). Tracks predictions and outcomes in State, provides
+//! Exclusively owns event types `"eval.prediction"` and `"eval.outcome"`.
+//! Tracks predictions and outcomes in State, provides
 //! [`compute_report_from_events`] to produce a [`CalibrationReport`] from committed
 //! Events, and supplies [`EvalDerivationDriver`], the only appender of `eval.*`, which
 //! derives them from committed Persona prediction source Events.
 //!
-//! Every metric is computed by the ADR-062 Revision 7 integer micro-unit profile
-//! (`pigloros.metric.binary-calibration` major 1): committed `eval.*` Events map to an
-//! `MTI1` input ([`map_events_to_metric_input`]), which computes an `MTR1` result
-//! ([`MetricInputV1::compute`]). No metric uses floating-point arithmetic.
+//! Every metric uses integer micro-units under the
+//! `pigloros.metric.binary-calibration` major 1 profile: committed `eval.*`
+//! Events map to an `MTI1` input ([`map_events_to_metric_input`]), which computes
+//! an `MTR1` result ([`MetricInputV1::compute`]). No metric uses floating-point
+//! arithmetic.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 mod derivation;
@@ -49,10 +49,6 @@ mod reducer;
 
 pub use reducer::EvalReducer;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /// Event type for predictions.
 pub const EVENT_TYPE_PREDICTION: &str = "eval.prediction";
 /// Event type for outcomes.
@@ -60,36 +56,28 @@ pub const EVENT_TYPE_OUTCOME: &str = "eval.outcome";
 /// Entity kind for eval targets.
 pub const ENTITY_KIND: &str = "eval-target";
 
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
-
 /// Errors from the eval plugin.
 #[derive(Debug, thiserror::Error)]
 pub enum EvalError {
     /// CBOR payload could not be decoded.
     #[error("payload decode error: {0}")]
     Decode(String),
-    /// ADR-060 forbids this artifact from authoritative evaluator input.
+    /// This artifact is unavailable as authoritative evaluator input.
     #[error("calibration artifact is unavailable for authoritative use")]
     ArtifactUnavailable,
     /// The derivation configuration cannot admit one whole unit per pass.
     #[error("derivation budget must admit at least one whole prediction unit")]
     InvalidConfiguration,
-    /// The metric profile rejected the mapped input (ADR-062 Revision 7).
+    /// The metric profile rejected the mapped input.
     #[error("metric input rejected: {0}")]
     Metric(#[from] MetricFailureV1),
-    /// A second `eval.outcome` names an already resolved prediction (section 4.4 item 3).
+    /// A second `eval.outcome` event names an already resolved prediction.
     #[error("duplicate outcome at {coordinate}")]
     DuplicateOutcome {
         /// The `events/<i>` coordinate of the second outcome.
         coordinate: String,
     },
 }
-
-// ---------------------------------------------------------------------------
-// Payload types (CBOR-serialized)
-// ---------------------------------------------------------------------------
 
 /// Payload for an `eval.prediction` event.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,7 +95,7 @@ pub struct PredictionPayload {
 pub enum OutcomeEvidenceV1 {
     /// The ground truth came from the predicting Plugin's own source Event,
     /// not from an independent observer. It is not independent outcome
-    /// evidence; independence is owned by ADR-062.
+    /// evidence; it cannot stand in for an independent observer.
     PredictorSupplied,
 }
 
@@ -177,10 +165,6 @@ pub fn draft_outcome(
     )
 }
 
-// ---------------------------------------------------------------------------
-// EvalPlugin descriptor
-// ---------------------------------------------------------------------------
-
 /// Calibration harness plugin.
 pub struct EvalPlugin {
     id: PluginId,
@@ -212,7 +196,7 @@ impl Plugin for EvalPlugin {
     }
 
     /// Version 0.2.0 added the derivation Driver; version 0.3.0 quarantines
-    /// bad eligible sources (ADR-024 Revision 2), so its pinned identity
+    /// bad eligible sources, so its pinned identity
     /// never matches an earlier Eval pin.
     fn version(&self) -> &'static str {
         "0.3.0"
@@ -233,8 +217,6 @@ impl Plugin for EvalPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `EvalReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for EvalPlugin {
     type Configuration = ();
     type Plugin = Self;
@@ -286,8 +268,6 @@ mod tests {
         state::Reducer,
     };
 
-    // ── helpers ──────────────────────────────────────────────────────────────
-
     fn encode_prediction(entity_id: &str, predicted_prob: f64, prediction_id: &str) -> Vec<u8> {
         let p = PredictionPayload {
             entity_id: entity_id.to_owned(),
@@ -328,8 +308,6 @@ mod tests {
         }
     }
 
-    // ── EvalPlugin tests ─────────────────────────────────────────────────────
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_new_and_default_have_same_name() {
@@ -366,8 +344,6 @@ mod tests {
         assert!(cap.has_reducer);
         assert_eq!(plugin.version(), "0.3.0");
     }
-
-    // ── EvalReducer tests ─────────────────────────────────────────────────────
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -535,18 +511,15 @@ mod tests {
         let entity = EntityId::new();
         let mut state = reducer.initial();
 
-        // Bad CBOR payload — reducer should not panic, and count increments.
         let event = make_event(entity, EVENT_TYPE_PREDICTION, vec![0xFF, 0x00], 1);
         reducer.apply(&mut state, &event);
 
-        // n_predictions incremented even though payload was invalid.
         assert_eq!(
             state
                 .get("n_predictions")
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
-        // But no prediction was appended to the array.
         let preds = state
             .get("predictions")
             .and_then(serde_json::Value::as_array)
@@ -576,8 +549,6 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(outcomes.len(), 0);
     }
-
-    // ── EvalError tests ───────────────────────────────────────────────────────
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]

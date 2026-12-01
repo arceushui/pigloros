@@ -31,19 +31,11 @@ pub const ENTITY_KIND: &str = "rule-agent";
 /// The event type for agent decisions.
 pub const EVENT_TYPE_DECISION: &str = "agent.decision";
 
-// ---------------------------------------------------------------------------
-// Payload types
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DecisionPayload {
     action: String,
     tick: u32,
 }
-
-// ---------------------------------------------------------------------------
-// Plugin descriptor
-// ---------------------------------------------------------------------------
 
 /// A deterministic rule-based agent plugin.
 pub struct RuleAgentPlugin {
@@ -109,8 +101,6 @@ impl Plugin for RuleAgentPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `RuleAgentReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for RuleAgentPlugin {
     type Configuration = ();
     type Plugin = Self;
@@ -128,10 +118,6 @@ impl InstalledPluginFactoryV1 for RuleAgentPlugin {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Driver
-// ---------------------------------------------------------------------------
 
 /// Produces one `agent.decision` event per step, cycling through the action list.
 pub struct RuleAgentDriver {
@@ -189,10 +175,6 @@ impl Driver for RuleAgentDriver {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -229,7 +211,6 @@ mod tests {
     use pos_store::{open_store, StoreConfig};
 
     fn make_decision_event(entity: EntityId) -> Event {
-        // Build a minimal valid decision payload
         let payload = DecisionPayload {
             action: "idle".to_owned(),
             tick: 0,
@@ -284,7 +265,6 @@ mod tests {
             let kind = out.outputs[0].draft.event_type.as_str();
             assert_eq!(kind, EVENT_TYPE_DECISION);
 
-            // Decode the payload and verify the action
             let payload: DecisionPayload =
                 ciborium::from_reader(out.outputs[0].draft.payload.as_slice()).test_ok();
             assert_eq!(&payload.action, expected_action);
@@ -338,7 +318,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_id_and_name() {
         let plugin = RuleAgentPlugin::new();
-        let _id = plugin.id(); // covers Plugin::id()
+        let _id = plugin.id();
         assert_eq!(plugin.name(), "rule-agent");
     }
 

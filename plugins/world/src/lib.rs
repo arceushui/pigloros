@@ -31,24 +31,24 @@ pub use reducer::WorldReducer;
 /// The entity kind string for world bodies.
 pub const ENTITY_KIND: &str = "world-body";
 
-/// Versioned event type for world actions (ADR-047 v1).
+/// Versioned event type for world actions.
 pub const EVENT_TYPE_ACTION_V1: &str = "world.action.v1";
 
-/// Versioned event type for world observations (ADR-047 v1).
+/// Versioned event type for world observations.
 pub const EVENT_TYPE_OBSERVATION_V1: &str = "world.observation.v1";
 
-/// Versioned event type for world configuration (ADR-047 v1).
+/// Versioned event type for world configuration.
 pub const EVENT_TYPE_CONFIG_V1: &str = "world.config.v1";
 
 const MAGIC_WAC1: &[u8; 4] = b"WAC1";
 const MAGIC_WOB1: &[u8; 4] = b"WOB1";
 const MAGIC_WCF1: &[u8; 4] = b"WCF1";
 const VERSION_V1: u8 = 1;
-/// Maximum total payload for a `world.action.v1` event (ADR-047).
+/// Maximum total payload for a `world.action.v1` event.
 pub const MAX_ACTION_BYTES: usize = 4_096;
-/// Maximum bytes for a sensor value in `world.observation.v1` (ADR-047).
+/// Maximum bytes for a sensor value in `world.observation.v1`.
 pub const MAX_SENSOR_VALUE_BYTES: usize = 512;
-/// Minimum sensor quantization in millimetres (ADR-047 section3, ADR-026 privacy floor).
+/// Minimum sensor quantization in millimetres.
 pub const SENSOR_MIN_RESOLUTION_MM: u16 = 100;
 /// The only valid `coord_convention` value in v1 (right-handed Y-up metres).
 pub const COORD_CONVENTION_RIGHT_HANDED_Y_UP: u8 = 0;
@@ -58,7 +58,7 @@ pub const ACTION_SCOPE_SINGLE_BODY: u8 = 0;
 const ACTION_KIND_IMPULSE: &str = "impulse";
 const ACTION_KIND_TARGET_VELOCITY: &str = "target_velocity";
 
-/// The set of allowed actuator action kinds in v1 (ADR-047 section1).
+/// The set of allowed actuator action kinds in v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionKindV1 {
     Impulse,
@@ -82,7 +82,7 @@ impl ActionKindV1 {
     }
 }
 
-/// Sensor kinds emitted in `world.observation.v1` (ADR-047 section 4, first slice).
+/// Sensor kinds emitted in `world.observation.v1`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SensorKindV1 {
@@ -133,10 +133,6 @@ pub enum WorldCodecError {
     #[error("CBOR decode error")]
     CborError,
 }
-
-// ---------------------------------------------------------------------------
-// CBOR helpers
-// ---------------------------------------------------------------------------
 
 fn cbor_magic(magic: [u8; 4]) -> ciborium::Value {
     ciborium::Value::Bytes(magic.to_vec())
@@ -344,10 +340,6 @@ fn decode_canonical_action_params_field(
     decode_actuator_pair_v1(&params).map(|velocity| (params, velocity))
 }
 
-// ---------------------------------------------------------------------------
-// Additional CBOR helpers for f32 and tstr
-// ---------------------------------------------------------------------------
-
 fn cbor_f32(v: f32) -> Result<ciborium::Value, WorldCodecError> {
     if !v.is_finite() {
         return Err(WorldCodecError::NonFiniteFloat);
@@ -398,11 +390,7 @@ fn decode_tstr(val: &ciborium::Value) -> Result<String, WorldCodecError> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// WorldActionV1 — CBOR definite array, magic WAC1 (ADR-047)
-// ---------------------------------------------------------------------------
-
-/// A versioned world action command (ADR-047, `world.action.v1`).
+/// A versioned `world.action.v1` command.
 ///
 /// Array (9 elements):
 /// `[magic_bstr4, version_u8=1, actor_id_bstr16, body_id_bstr16,
@@ -493,11 +481,7 @@ impl WorldActionV1 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// WorldObservationV1 — CBOR definite array, magic WOB1 (ADR-047 v3)
-// ---------------------------------------------------------------------------
-
-/// A versioned world body observation (ADR-047 v3, `world.observation.v1`).
+/// A versioned `world.observation.v1` body observation.
 ///
 /// Array (20 elements):
 /// `[magic_bstr4, version_u8, body_id_bstr16, tick_u64, step_index_u64,
@@ -602,8 +586,6 @@ impl WorldObservationV1 {
         Ok(())
     }
 
-    // Only call after the public validation above or after the Driver checked
-    // backend floats and supplied fixed finite orientation/sensor fields.
     fn encode_validated(&self) -> CanonicalBytes {
         let arr = ciborium::Value::Array(vec![
             cbor_magic(*MAGIC_WOB1),
@@ -680,11 +662,7 @@ impl WorldObservationV1 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// WorldConfigV1 — CBOR definite array, magic WCF1 (ADR-047 v3)
-// ---------------------------------------------------------------------------
-
-/// Pinned world configuration (ADR-047 v3, `world.config.v1`).
+/// Pinned `world.config.v1` configuration.
 ///
 /// Array (14 elements):
 /// `[magic_bstr4, version_u8=1, timestep_u32_micros, coord_convention_u8,
@@ -788,17 +766,10 @@ impl WorldConfigV1 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// World backend trait (physics seam)
-// ---------------------------------------------------------------------------
-
-/// Internal physics step seam used by the built-in backend and test fixtures.
 trait WorldBackend: Send + Sync {
-    /// Human-readable name for this backend.
     #[cfg(test)]
     fn name(&self) -> &'static str;
 
-    /// Simulate one pinned-duration step and return body observations.
     fn step(&self, bodies: &[Body], timestep_micros: u32) -> Vec<WorldObservation>;
 }
 
@@ -854,7 +825,6 @@ pub struct WorldObservation {
     pub vz: f64,
 }
 
-/// A world body represented by a core-owned named ENU coordinate.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 struct WorldCoordinateBody {
@@ -867,7 +837,6 @@ struct WorldCoordinateBody {
 
 #[cfg(test)]
 impl WorldCoordinateBody {
-    /// Construct a body with one-step East/North/Up velocity components.
     #[must_use]
     const fn new(
         entity_id: EntityId,
@@ -885,20 +854,17 @@ impl WorldCoordinateBody {
         }
     }
 
-    /// Return the entity identifier.
     #[must_use]
     const fn entity_id(self) -> EntityId {
         self.entity_id
     }
 
-    /// Return the current named world coordinate.
     #[must_use]
     const fn position(self) -> WorldCoordinateV1 {
         self.position
     }
 }
 
-/// A world-body observation represented by a named ENU coordinate.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 struct WorldCoordinateObservation {
@@ -908,24 +874,17 @@ struct WorldCoordinateObservation {
 
 #[cfg(test)]
 impl WorldCoordinateObservation {
-    /// Return the observed entity identifier.
     #[must_use]
     const fn entity_id(self) -> EntityId {
         self.entity_id
     }
 
-    /// Return the observed named world coordinate.
     #[must_use]
     const fn position(self) -> WorldCoordinateV1 {
         self.position
     }
 }
 
-// ---------------------------------------------------------------------------
-// Built-in backend: SimpleKinematicBackend
-// ---------------------------------------------------------------------------
-
-/// Simple Euler integration of three-dimensional velocity over the pinned step.
 #[derive(Default)]
 struct SimpleKinematicBackend;
 
@@ -935,12 +894,6 @@ impl SimpleKinematicBackend {
         Self
     }
 
-    /// Advance named ENU bodies by one step.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WorldTransformError::NonFiniteCoordinate`] when a velocity
-    /// component or translated coordinate is not finite.
     #[cfg(test)]
     fn step_coordinates(
         bodies: &[WorldCoordinateBody],
@@ -986,14 +939,6 @@ impl WorldBackend for SimpleKinematicBackend {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Payload types
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Plugin descriptor
-// ---------------------------------------------------------------------------
-
 /// World simulation plugin.
 #[derive(Clone)]
 pub struct WorldPlugin {
@@ -1002,7 +947,7 @@ pub struct WorldPlugin {
     catalogue_version: u32,
     #[expect(
         clippy::disallowed_types,
-        reason = "ADR-113 §7: the reducer-module type list applies only inside `reducer.rs`; \
+        reason = "the reducer-module type list applies only inside `reducer.rs`; \
                   body membership tests need no iteration order"
     )]
     known_bodies: std::collections::HashSet<EntityId>,
@@ -1019,7 +964,7 @@ impl WorldPlugin {
     #[must_use]
     #[expect(
         clippy::disallowed_types,
-        reason = "ADR-113 §7: the reducer-module type list applies only inside `reducer.rs`; \
+        reason = "the reducer-module type list applies only inside `reducer.rs`; \
                   body membership tests need no iteration order"
     )]
     pub fn new() -> Self {
@@ -1087,8 +1032,6 @@ impl Plugin for WorldPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `WorldReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for WorldPlugin {
     type Configuration = ();
     type Plugin = Self;
@@ -1161,10 +1104,6 @@ impl ActionApprover for WorldPlugin {
         ))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Driver
-// ---------------------------------------------------------------------------
 
 /// Produces `world.config.v1` once on the first tick and `world.observation.v1` per body per step.
 pub struct WorldDriver {
@@ -1585,11 +1524,8 @@ impl WorldDriver {
         true
     }
 
-    /// Quantize a raw sensor value to the session's minimum resolution.
-    ///
-    /// Values are rounded to the nearest multiple of `sensor_min_resolution_mm` millimetres.
     fn quantize_sensor(raw: f32, resolution_mm: u16) -> f32 {
-        let r = f32::from(resolution_mm) / 1_000.0; // mm → metres
+        let r = f32::from(resolution_mm) / 1_000.0;
         (raw / r).round() * r
     }
 
@@ -1901,7 +1837,7 @@ impl Driver for WorldDriver {
     fn event_subscriptions(&self) -> &[Kind] {
         #[expect(
             clippy::disallowed_types,
-            reason = "ADR-113 §7 applies in reducer.rs only"
+            reason = "the reducer-module type list applies only inside `reducer.rs`"
         )]
         static SUBSCRIPTIONS: std::sync::OnceLock<Vec<Kind>> = std::sync::OnceLock::new();
         SUBSCRIPTIONS.get_or_init(|| {
@@ -2003,15 +1939,11 @@ impl Driver for WorldDriver {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[expect(
     clippy::disallowed_types,
-    reason = "ADR-113 §7 applies in reducer.rs only"
+    reason = "the reducer-module type list applies only inside `reducer.rs`"
 )]
 mod tests {
 
@@ -2064,7 +1996,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    /// The one-member Fork ancestry of a fixture Timeline with no parent.
     fn root_ancestry(timeline: pos_core::TimelineId) -> Vec<pos_core::TimelineMeta> {
         vec![pos_core::TimelineMeta {
             id: timeline,
@@ -2148,8 +2079,6 @@ mod tests {
         noncanonical.extend_from_slice(&bytes[7..]);
         CanonicalBytes::from_vec(noncanonical)
     }
-
-    // --- WorldActionV1 codec tests ---
 
     fn sample_action() -> WorldActionV1 {
         WorldActionV1 {
@@ -2548,7 +2477,6 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_action_v1_unknown_kind_rejected_on_decode() {
-        // Build a WAC1 array with an unknown action_kind string via raw CBOR.
         let arr = ciborium::Value::Array(vec![
             ciborium::Value::Bytes(b"WAC1".to_vec()),
             ciborium::Value::Integer(1.into()),
@@ -2572,7 +2500,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_action_v1_invalid_scope_rejected_on_encode() {
         let mut a = sample_action();
-        a.action_scope = 1; // joint — deferred in v1
+        a.action_scope = 1;
         assert!(matches!(
             a.encode(),
             Err(WorldCodecError::InvalidActionScope)
@@ -2589,7 +2517,7 @@ mod tests {
             ciborium::Value::Bytes(vec![0u8; 16]),
             ciborium::Value::Text("impulse".to_owned()),
             ciborium::Value::Bytes(encode_actuator_pair_v1(0.0, 0.0).test_ok()),
-            ciborium::Value::Integer(1.into()), // invalid scope
+            ciborium::Value::Integer(1.into()),
             ciborium::Value::Integer(1.into()),
             ciborium::Value::Integer(0.into()),
         ]);
@@ -2605,19 +2533,18 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_action_v1_non_canonical_params_rejected() {
         let mut a = sample_action();
-        // Non-canonical CBOR: two-byte encoding of integer 1 (canonical is one byte 0x01)
         a.params_cbor = vec![0x19, 0x00, 0x01];
         assert!(matches!(
             a.encode(),
             Err(WorldCodecError::NonCanonicalParamsCbor)
         ));
         for params in [
-            vec![0xa2, 0x61, b'b', 1, 0x61, b'a', 2], // unsorted map keys
-            vec![0xa2, 0x61, b'a', 1, 0x61, b'a', 2], // duplicate map key
-            vec![0xa2, 0xf9, 0, 0, 1, 0xf9, 0x80, 0, 2], // equal signed-zero keys
-            vec![0x81, 0xa2, 0x61, b'b', 1, 0x61, b'a', 2], // nested map
-            vec![0xc1, 0xa2, 0x61, b'b', 1, 0x61, b'a', 2], // tagged map
-            vec![0xf9, 0x7c, 0x00],                   // non-finite float
+            vec![0xa2, 0x61, b'b', 1, 0x61, b'a', 2],
+            vec![0xa2, 0x61, b'a', 1, 0x61, b'a', 2],
+            vec![0xa2, 0xf9, 0, 0, 1, 0xf9, 0x80, 0, 2],
+            vec![0x81, 0xa2, 0x61, b'b', 1, 0x61, b'a', 2],
+            vec![0xc1, 0xa2, 0x61, b'b', 1, 0x61, b'a', 2],
+            vec![0xf9, 0x7c, 0x00],
         ] {
             a.params_cbor = params;
             assert_eq!(a.encode(), Err(WorldCodecError::NonCanonicalParamsCbor));
@@ -2731,11 +2658,10 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_action_v1_wrong_field_type_on_decode() {
-        // Put an integer where bytes are expected for actor_entity_id.
         let arr = ciborium::Value::Array(vec![
             ciborium::Value::Bytes(b"WAC1".to_vec()),
             ciborium::Value::Integer(1.into()),
-            ciborium::Value::Integer(99.into()), // wrong type for entity id
+            ciborium::Value::Integer(99.into()),
             ciborium::Value::Bytes(vec![0u8; 16]),
             ciborium::Value::Text("impulse".to_owned()),
             ciborium::Value::Bytes(vec![0xf6]),
@@ -2789,7 +2715,6 @@ mod tests {
     fn world_action_v1_wrong_magic_rejected() {
         let a = sample_action();
         let mut bytes = a.encode().test_ok().as_slice().to_vec();
-        // byte[2] is always 'W' in the magic (array-header, bytes-header, 'W', ...).
         bytes[2] = b'X';
         assert!(matches!(
             WorldActionV1::decode(&CanonicalBytes::from_vec(bytes)),
@@ -2813,11 +2738,9 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_action_v1_empty_params_rejected() {
         let mut a = sample_action();
-        a.params_cbor = vec![0xf6]; // CBOR null
+        a.params_cbor = vec![0xf6];
         assert_eq!(a.encode(), Err(WorldCodecError::NonCanonicalParamsCbor));
     }
-
-    // --- WorldObservationV1 codec tests ---
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2959,7 +2882,6 @@ mod tests {
     fn world_observation_v1_wrong_magic_rejected() {
         let o = sample_observation();
         let mut bytes = o.encode().test_ok().as_slice().to_vec();
-        // byte[2] is always 'W' in the magic (array-header, bytes-header, 'W', ...).
         bytes[2] = b'X';
         assert!(matches!(
             WorldObservationV1::decode(&CanonicalBytes::from_vec(bytes)),
@@ -2994,8 +2916,6 @@ mod tests {
         ));
     }
 
-    // --- WorldConfigV1 codec tests ---
-
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_config_v1_round_trip() {
@@ -3020,7 +2940,6 @@ mod tests {
     fn world_config_v1_wrong_magic_rejected() {
         let c = sample_config();
         let mut bytes = c.encode().test_ok().as_slice().to_vec();
-        // byte[2] is always 'W' in the magic (array-header, bytes-header, 'W', ...).
         bytes[2] = b'X';
         assert!(matches!(
             WorldConfigV1::decode(&CanonicalBytes::from_vec(bytes)),
@@ -3052,7 +2971,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_config_v1_invalid_coord_convention_rejected_on_encode() {
         let mut c = sample_config();
-        c.coord_convention = 1; // only 0 is valid in v1
+        c.coord_convention = 1;
         assert!(matches!(
             c.encode(),
             Err(WorldCodecError::InvalidCoordConvention)
@@ -3062,14 +2981,13 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_config_v1_invalid_coord_convention_rejected_on_decode() {
-        // Build a WCF1 array with coord_convention = 1
         let mut c = sample_config();
-        c.coord_convention = 0; // encode valid first
+        c.coord_convention = 0;
         let bytes = c.encode().test_ok().as_slice().to_vec();
         let mut cursor = std::io::Cursor::new(bytes.as_slice());
         let mut val: ciborium::Value = ciborium::from_reader(&mut cursor).test_ok();
         if let ciborium::Value::Array(ref mut items) = val {
-            items[3] = ciborium::Value::Integer(1.into()); // flip coord_convention
+            items[3] = ciborium::Value::Integer(1.into());
         }
         let mut buf = Vec::new();
         ciborium::into_writer(&val, &mut buf).test_ok();
@@ -3083,7 +3001,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_config_v1_sensor_resolution_below_minimum_rejected_on_encode() {
         let mut c = sample_config();
-        c.sensor_min_resolution_mm = 99; // below 100mm floor
+        c.sensor_min_resolution_mm = 99;
         assert!(matches!(
             c.encode(),
             Err(WorldCodecError::SensorResolutionBelowMinimum)
@@ -3098,7 +3016,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(bytes.as_slice());
         let mut val: ciborium::Value = ciborium::from_reader(&mut cursor).test_ok();
         if let ciborium::Value::Array(ref mut items) = val {
-            items[12] = ciborium::Value::Integer(50.into()); // below 100mm floor
+            items[12] = ciborium::Value::Integer(50.into());
         }
         let mut buf = Vec::new();
         ciborium::into_writer(&val, &mut buf).test_ok();
@@ -3116,7 +3034,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(bytes.as_slice());
         let mut val: ciborium::Value = ciborium::from_reader(&mut cursor).test_ok();
         if let ciborium::Value::Array(ref mut items) = val {
-            items[7] = ciborium::Value::Integer(42.into()); // backend_id should be tstr
+            items[7] = ciborium::Value::Integer(42.into());
         }
         let mut buf = Vec::new();
         ciborium::into_writer(&val, &mut buf).test_ok();
@@ -3180,7 +3098,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(bytes.as_slice());
         let mut val: ciborium::Value = ciborium::from_reader(&mut cursor).test_ok();
         if let ciborium::Value::Array(ref mut items) = val {
-            items[5] = ciborium::Value::Text("not_a_float".to_owned()); // pos_x should be float
+            items[5] = ciborium::Value::Text("not_a_float".to_owned());
         }
         let mut buf = Vec::new();
         ciborium::into_writer(&val, &mut buf).test_ok();
@@ -3343,11 +3261,9 @@ mod tests {
         let backend = Box::new(SimpleKinematicBackend::new());
         let mut driver = WorldDriver::new(vec![], backend, sample_config());
         let out = driver.step(tl.id(), ObservationView::empty()).test_ok();
-        // First step: config draft only (no bodies)
         assert_eq!(out.drafts().len(), 1);
         let kind = out.outputs[0].draft.event_type.as_str();
         assert_eq!(kind, EVENT_TYPE_CONFIG_V1);
-        // Second step: no config, no bodies
         let out2 = driver.step(tl.id(), ObservationView::empty()).test_ok();
         assert!(out2.outputs.is_empty());
     }
@@ -3451,7 +3367,6 @@ mod tests {
         let mut reduced = WorldReducer.initial();
         WorldReducer.apply(&mut reduced, &events[2]);
         assert_eq!(reduced.get("pos_x"), Some(&serde_json::json!(1.0)));
-        // This fixture has synthetic history, not a durable store for the new drafts.
         registry.abort_step();
     }
 
@@ -3616,7 +3531,6 @@ mod tests {
                 std::slice::from_ref(&action),
             )
             .test_ok();
-        // This fixture has synthetic history, not a durable store for the new drafts.
         registry.abort_step();
         let mut events = vec![action];
         for (index, draft) in drafts.iter().enumerate() {
@@ -4819,7 +4733,6 @@ mod tests {
         let backend = Box::new(SimpleKinematicBackend::new());
         let mut driver = WorldDriver::new(vec![body], backend, sample_config());
 
-        // First step: config (index 0) + observation (index 1).
         let out = driver.step(tl.id(), ObservationView::empty()).test_ok();
         assert_eq!(out.drafts().len(), 2);
         let kind = out.outputs[0].draft.event_type.as_str();
@@ -4828,7 +4741,6 @@ mod tests {
             out.outputs[1].draft.event_type.as_str(),
             EVENT_TYPE_OBSERVATION_V1
         );
-        // Second step: observation only.
         let out2 = driver.step(tl.id(), ObservationView::empty()).test_ok();
         assert_eq!(out2.drafts().len(), 1);
         assert_eq!(
@@ -4856,11 +4768,9 @@ mod tests {
         let backend = Box::new(SimpleKinematicBackend::new());
         let mut driver = WorldDriver::new(vec![body], backend, sample_config());
 
-        // First step: drafts[0]=config, drafts[1]=observation.
         let out = driver.step(tl.id(), ObservationView::empty()).test_ok();
         assert_eq!(out.drafts().len(), 2);
         let obs = WorldObservationV1::decode(&out.outputs[1].draft.payload).test_ok();
-        // Positions are quantized to sensor_min_resolution_mm (100mm = 0.1m).
         let expected_x = (7.0_f32 / 0.1).round() * 0.1;
         let expected_y = (13.0_f32 / 0.1).round() * 0.1;
         assert!((obs.pos_x - expected_x).abs() < 0.001);
@@ -5320,12 +5230,10 @@ mod tests {
         let backend = Box::new(SimpleKinematicBackend::new());
         let mut driver = WorldDriver::new(vec![], backend, sample_config());
 
-        // First step: config event only (no bodies → no observations).
         let out = driver.step(tl.id(), ObservationView::empty()).test_ok();
         assert_eq!(out.drafts().len(), 1);
         let kind = out.outputs[0].draft.event_type.as_str();
         assert_eq!(kind, EVENT_TYPE_CONFIG_V1);
-        // Second step: no config, no bodies → no events.
         let out2 = driver.step(tl.id(), ObservationView::empty()).test_ok();
         assert!(out2.outputs.is_empty());
     }
@@ -5400,10 +5308,6 @@ mod tests {
         assert_eq!(driver.tick, 2);
     }
 
-    // ---------------------------------------------------------------------------
-    // Conformance fixtures (A5)
-    // ---------------------------------------------------------------------------
-
     mod conformance_fixtures {
         use super::*;
 
@@ -5422,11 +5326,9 @@ mod tests {
                 vz: 0.0,
             };
 
-            // With resolution_mm=100 (0.1m), both 1.5 and -0.5 are exact multiples.
             let expected_pos_x = (1.5_f32 / 0.1).round() * 0.1;
             let expected_pos_y = (-0.5_f32 / 0.1).round() * 0.1;
 
-            // First independent run.
             let mut store1 = open_store(StoreConfig::Memory).test_ok();
             let tl1 = store1.create_timeline("fixture-1").test_ok();
             let mut driver1 = WorldDriver::new(
@@ -5435,13 +5337,11 @@ mod tests {
                 sample_config(),
             );
             let out1 = driver1.step(tl1.id(), ObservationView::empty()).test_ok();
-            // drafts[0]=config, drafts[1]=observation
             assert_eq!(out1.drafts().len(), 2);
             let obs1 = WorldObservationV1::decode(&out1.outputs[1].draft.payload).test_ok();
             assert!((obs1.pos_x - expected_pos_x).abs() < 0.001);
             assert!((obs1.pos_y - expected_pos_y).abs() < 0.001);
 
-            // Second independent run — same input must produce same output (determinism).
             let mut store2 = open_store(StoreConfig::Memory).test_ok();
             let tl2 = store2.create_timeline("fixture-2").test_ok();
             let mut driver2 = WorldDriver::new(
@@ -5454,7 +5354,6 @@ mod tests {
             let obs2 = WorldObservationV1::decode(&out2.outputs[1].draft.payload).test_ok();
             assert!((obs2.pos_x - expected_pos_x).abs() < 0.001);
             assert!((obs2.pos_y - expected_pos_y).abs() < 0.001);
-            // Byte-identical payloads prove determinism.
             assert_eq!(
                 out1.outputs[1].draft.payload.as_slice(),
                 out2.outputs[1].draft.payload.as_slice()
@@ -5483,16 +5382,11 @@ mod tests {
                 sample_config(),
             );
             let out = driver.step(tl.id(), ObservationView::empty()).test_ok();
-            // drafts[0]=config, drafts[1]=observation
             assert_eq!(out.drafts().len(), 2);
             let obs = WorldObservationV1::decode(&out.outputs[1].draft.payload).test_ok();
             assert_eq!(obs.sensor_kind, SensorKindV1::Proximity.as_u8());
         }
     }
-
-    // -----------------------------------------------------------------------
-    // A3: action folding tests
-    // -----------------------------------------------------------------------
 
     fn make_action_event_from(entity: EntityId, action: &WorldActionV1) -> Event {
         Event {
@@ -5560,7 +5454,6 @@ mod tests {
             sample_config(),
         );
 
-        // Impulse changes X/Z velocity; vertical Y remains unchanged.
         let action = WorldActionV1 {
             actor_entity_id: EntityId::new(),
             body_entity_id: entity,
@@ -5582,7 +5475,6 @@ mod tests {
             .find(|d| d.event_type.as_str() == EVENT_TYPE_OBSERVATION_V1)
             .test_ok();
         let obs = WorldObservationV1::decode(&obs_draft.payload).test_ok();
-        // Position floor does not apply to velocity.
         assert!((obs.pos_x - 1.5_f32).abs() < 0.15);
         assert!((obs.pos_z - 2.0_f32).abs() < 0.15);
         assert_eq!(obs.pos_y.to_bits(), 0.0_f32.to_bits());
@@ -5590,9 +5482,6 @@ mod tests {
         assert_eq!(obs.vel_lin_y.to_bits(), 0.0_f32.to_bits());
         assert_eq!(obs.vel_lin_z.to_bits(), 2.0_f32.to_bits());
 
-        // The host supplies the complete committed prefix on every Tick. The
-        // same impulse must not be applied a second time when that prefix is
-        // replayed for the next step.
         driver.commit_step();
         let out = driver
             .step(tl.id(), ObservationView::from_events(&events))
@@ -5613,7 +5502,6 @@ mod tests {
         let mut store = open_store(StoreConfig::Memory).test_ok();
         let tl = store.create_timeline("test").test_ok();
         let entity = EntityId::new();
-        // High initial velocity; TargetVelocity must override it entirely.
         let body = Body {
             entity_id: entity,
             rotation: BodyRotationV1::default(),
@@ -5630,7 +5518,6 @@ mod tests {
             sample_config(),
         );
 
-        // TargetVelocity overrides horizontal X/Z while retaining vertical Y.
         let action = WorldActionV1 {
             actor_entity_id: EntityId::new(),
             body_entity_id: entity,
@@ -5699,9 +5586,6 @@ mod tests {
         assert_eq!(observation.vel_lin_y.to_bits(), 1.0_f32.to_bits());
         assert_eq!(observation.vel_lin_z.to_bits(), (-0.125_f32).to_bits());
 
-        // Each committed step advances from its canonical WOB1 position. The
-        // actuator velocity remains precise, but sub-resolution displacement
-        // does not accumulate as hidden Live-only state.
         for _ in 0..3 {
             driver.commit_step();
             let output = driver

@@ -22,12 +22,14 @@ use pos_runtime::{
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+mod confidence;
 pub mod protocol;
 pub mod provider;
 pub mod provider_driver;
 mod reducer;
 pub mod replay;
 
+pub use confidence::{Confidence, InvalidConfidence};
 pub use provider::{AgentDecisionProvider, FixtureAgentDecisionProvider, FixtureProviderCallCount};
 pub use provider_driver::ProviderBackedAgentDriver;
 pub use reducer::AgentReducer;
@@ -38,10 +40,6 @@ pub const ENTITY_KIND: &str = "ai-agent";
 
 /// The event type for agent actions.
 pub const EVENT_TYPE_ACTION: &str = "agent.action";
-
-// ---------------------------------------------------------------------------
-// Policy types
-// ---------------------------------------------------------------------------
 
 /// Context passed to the policy on each decision.
 #[derive(Debug, Clone)]
@@ -55,7 +53,7 @@ pub struct AgentContext {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentAction {
     pub action: String,
-    pub confidence: f64, // 0.0..=1.0
+    pub confidence: Confidence,
 }
 
 /// Pluggable policy trait — the seam for AI/LLM/custom logic.
@@ -63,10 +61,6 @@ pub trait AgentPolicy: Send + Sync {
     fn name(&self) -> &'static str;
     fn decide(&mut self, context: &AgentContext) -> AgentAction;
 }
-
-// ---------------------------------------------------------------------------
-// Built-in policies
-// ---------------------------------------------------------------------------
 
 /// Cycles through actions in order; confidence = 1.0
 pub struct RoundRobinPolicy {
@@ -91,7 +85,7 @@ impl AgentPolicy for RoundRobinPolicy {
         self.cursor = self.cursor.wrapping_add(1);
         AgentAction {
             action,
-            confidence: 1.0,
+            confidence: Confidence::CERTAIN,
         }
     }
 }
@@ -128,14 +122,10 @@ impl AgentPolicy for RandomSeedPolicy {
         let action = self.actions[index].clone();
         AgentAction {
             action,
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Payload types
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ActionPayload {
@@ -143,10 +133,6 @@ struct ActionPayload {
     confidence: f64,
     tick: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Plugin descriptor
-// ---------------------------------------------------------------------------
 
 /// An AI-agent plugin with a swappable policy.
 pub struct AgentPlugin {
@@ -188,8 +174,6 @@ impl Plugin for AgentPlugin {
     }
 }
 
-// Reviewed staged Reducer catalogue factory (ADR-113 §1): every protected
-// candidate builds a fresh `AgentReducer` here and keeps only the reducer.
 impl InstalledPluginFactoryV1 for AgentPlugin {
     type Configuration = ();
     type Plugin = Self;
@@ -207,10 +191,6 @@ impl InstalledPluginFactoryV1 for AgentPlugin {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Driver
-// ---------------------------------------------------------------------------
 
 /// Produces one `agent.action` event per step, invoking the policy's `decide()` method.
 pub struct AgentDriver {
@@ -270,7 +250,7 @@ impl Driver for AgentDriver {
 
         let payload = ActionPayload {
             action: decision.action,
-            confidence: decision.confidence,
+            confidence: decision.confidence.get(),
             tick: self.tick,
         };
 
@@ -288,10 +268,6 @@ impl Driver for AgentDriver {
         Ok(StepOutput::new(vec![draft]))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -409,7 +385,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn plugin_id_is_returned() {
         let plugin = AgentPlugin::new();
-        let _id = plugin.id(); // covers Plugin::id()
+        let _id = plugin.id();
     }
 
     #[test]
@@ -448,15 +424,15 @@ mod tests {
 
         let d1 = policy.decide(&ctx);
         assert_eq!(d1.action, "a");
-        assert!((d1.confidence - 1.0).abs() < f64::EPSILON);
+        assert_eq!(d1.confidence, Confidence::CERTAIN);
 
         let d2 = policy.decide(&ctx);
         assert_eq!(d2.action, "b");
-        assert!((d2.confidence - 1.0).abs() < f64::EPSILON);
+        assert_eq!(d2.confidence, Confidence::CERTAIN);
 
         let d3 = policy.decide(&ctx);
         assert_eq!(d3.action, "c");
-        assert!((d3.confidence - 1.0).abs() < f64::EPSILON);
+        assert_eq!(d3.confidence, Confidence::CERTAIN);
 
         let d4 = policy.decide(&ctx);
         assert_eq!(d4.action, "a");
@@ -481,7 +457,7 @@ mod tests {
             let d1 = policy1.decide(&ctx);
             let d2 = policy2.decide(&ctx);
             assert_eq!(d1.action, d2.action);
-            assert!((d1.confidence - 0.5).abs() < f64::EPSILON);
+            assert_eq!(d1.confidence, Confidence::HALF);
         }
     }
 
@@ -678,8 +654,6 @@ mod tests {
 
         let d1 = policy1.decide(&ctx);
         let d2 = policy2.decide(&ctx);
-        // This is probabilistic but very likely to differ given different seeds
-        // For deterministic test, we just ensure both produce valid decisions
         assert!(!d1.action.is_empty());
         assert!(!d2.action.is_empty());
     }
@@ -706,15 +680,15 @@ mod tests {
     fn agent_action_partial_eq() {
         let a1 = AgentAction {
             action: "test".to_owned(),
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         };
         let a2 = AgentAction {
             action: "test".to_owned(),
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         };
         let a3 = AgentAction {
             action: "other".to_owned(),
-            confidence: 0.5,
+            confidence: Confidence::HALF,
         };
         assert_eq!(a1, a2);
         assert_ne!(a1, a3);
@@ -748,12 +722,11 @@ mod tests {
         let entity = EntityId::new();
         let mut state = reducer.initial();
 
-        // Create an event with invalid CBOR payload
         let event = Event {
             id: EventId::new(),
             entity,
             event_type: Kind::new(EVENT_TYPE_ACTION),
-            payload: CanonicalBytes::from_vec(vec![0xFF, 0xFF]), // Invalid CBOR
+            payload: CanonicalBytes::from_vec(vec![0xFF, 0xFF]),
             wall_time: WallTime::from_micros(0),
             seq: Seq::ZERO,
             causation_id: None,
@@ -767,14 +740,12 @@ mod tests {
 
         reducer.apply(&mut state, &event);
 
-        // Count should increment even if payload is malformed
         assert_eq!(
             state
                 .get("action_count")
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
-        // last_action should remain empty string since payload decode failed
         assert_eq!(
             state.get("last_action").and_then(serde_json::Value::as_str),
             Some("")

@@ -45,14 +45,17 @@ jobs:
           if [[ "$FORCE_MUTATION" = true ]]; then
             relevant=true
           else
-            while IFS= read -r path; do
+            changed_paths="${RUNNER_TEMP}/mutation-changes.paths"
+            git diff --name-only --diff-filter=ACMRT -z "$BASE_SHA...$HEAD_SHA" \
+              > "$changed_paths"
+            while IFS= read -r -d '' path; do
               case "$path" in
-                *.rs|Cargo.toml|*/Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config.toml|fixtures/conformance/*|.github/workflows/mutation.yml|scripts/test_mutation_workflow_policy.py)
+                *.rs|Cargo.toml|*/Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config.toml|fixtures/conformance/*|.github/workflows/mutation.yml|scripts/run_mutation_canary.sh|scripts/test_mutation_workflow_policy.py)
                   relevant=true
                   break
                   ;;
               esac
-            done < <(git diff --name-only --diff-filter=ACMRT "$BASE_SHA...$HEAD_SHA")
+            done < "$changed_paths"
           fi
           echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
 
@@ -61,24 +64,22 @@ jobs:
     needs: mutation-changes
     if: needs.mutation-changes.outputs.relevant == 'true'
     runs-on: ubuntu-24.04
-    # The baseline builds one workspace with three compiler jobs;
-    # mutant workers retain the single-job workflow default above.
-    env:
-      CARGO_BUILD_JOBS: "3"
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutation
       # The stable core suite does not prove nightly-only libtest arguments.
       # Prove them once on the full unmutated workspace before any shard starts.
       - name: Prove the mutation test harness
-        # rust-cache exports 0; step scope keeps baseline and mutant builds aligned.
+        # Step-scoped jobs keep Swatinem/rust-cache's CARGO_* key identical to
+        # the shard workers; incremental matches baseline and mutant builds.
         env:
+          CARGO_BUILD_JOBS: "3"
           CARGO_INCREMENTAL: "1"
         run: |
           set -euo pipefail
@@ -94,10 +95,34 @@ jobs:
           path: ${{ runner.temp }}/mutation-baseline.log
           if-no-files-found: error
 
+  mutation-canary:
+    name: mutation gate canary
+    needs: mutation-changes
+    if: needs.mutation-changes.outputs.relevant == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run the deliberately weakened-test canary
+        run: bash scripts/run_mutation_canary.sh
+      - name: Upload mutation canary report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-canary
+          path: ${{ runner.temp }}/mutation-canary.*/
+          if-no-files-found: error
+
   mutation:
     name: diff mutation testing (shard ${{ matrix.shard }})
-    needs: [mutation-changes, mutation-baseline]
-    if: needs.mutation-changes.outputs.relevant == 'true' && needs.mutation-baseline.result == 'success'
+    needs: [mutation-changes, mutation-baseline, mutation-canary]
+    if: needs.mutation-changes.outputs.relevant == 'true' && needs.mutation-baseline.result == 'success' && needs.mutation-canary.result == 'success'
     runs-on: ubuntu-24.04
     # The shell watchdog below exits with diagnostics before this outer limit.
     timeout-minutes: 70
@@ -113,9 +138,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutation
+          save-if: 'false'
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
         with:
           tool: cargo-mutants@27.1.0
@@ -194,16 +220,19 @@ jobs:
     # must never be configured as independent merge approvals.
     name: diff mutation testing
     if: always()
-    needs: [mutation-changes, mutation-baseline, mutation]
+    needs: [mutation-changes, mutation-baseline, mutation-canary, mutation]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every relevant mutation shard to pass
         run: |
+          set -euo pipefail
           test "${{ needs.mutation-changes.result }}" = success
           if [[ "${{ needs.mutation-changes.outputs.relevant }}" = true ]]; then
             test "${{ needs.mutation-baseline.result }}" = success
+            test "${{ needs.mutation-canary.result }}" = success
             test "${{ needs.mutation.result }}" = success
           else
             test "${{ needs.mutation-baseline.result }}" = skipped
+            test "${{ needs.mutation-canary.result }}" = skipped
             test "${{ needs.mutation.result }}" = skipped
           fi
