@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1,
-    ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1, EventDraft, EventStore,
-    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, Seq, Signature,
-    TimelineEventEnvelopeV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentLeaseGenerationV1, ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1,
+    EventDraft, EventStore, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
+    Seq, Signature, TimelineEventEnvelopeV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
     EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
@@ -31,7 +31,6 @@ use crate::sqlite::consent_revocation_types::{
     ConsentRevocationReceiptV1, ConsentRevocationRequestV1 as Request,
 };
 use crate::sqlite::gateway_consent_lease::acquire_gateway_consent_lease;
-use crate::sqlite::gateway_consent_lease::ConsentLeaseGenerationV1;
 use crate::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1, SQLITE_BUSY_TIMEOUT};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

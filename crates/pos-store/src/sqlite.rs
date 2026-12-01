@@ -150,6 +150,8 @@ mod composition_fallback_registry;
 mod composition_fallback_registry_rows;
 mod composition_fallback_registry_schema;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod consent_authority_fence;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_checks;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_journal;
@@ -161,6 +163,7 @@ pub mod consent_revocation_types;
 pub mod consent_revocation_writers;
 mod counterfactual_store;
 mod erasure_admissions;
+pub mod erasure_fence_ready;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod erasure_fence_reconcile;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -199,6 +202,8 @@ mod local_erasure;
 mod local_replica_residual;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub(crate) mod owner_store_binding;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod owner_subject_append;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_subject_field_read;
 mod pipeline_admission;

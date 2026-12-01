@@ -16,7 +16,8 @@ and revocation state. A host without a provisioned Local Principal answers every
 operation `401 unauthenticated`. Scenario Rooms, Preferences, OptionSpecs, Decision Previews,
 consent revocation, and erasure are served. The release composition currently has no installed
 EPF1, so a fresh `createDecisionPreview` returns `409 incompatible-profile`; exact retries and
-reads of existing previews remain available. When configured, the loopback router also registers
+reads of existing previews remain available. It installs no World catalogue either, so an
+authorized, well-formed `submitSimulatedAction` returns `409 incompatible-profile`. When configured, the loopback router also registers
 the OwnTracks ingress route, which uses its paired enrollment credential instead of the Local
 Principal. The Gateway v1 contract labels each operation as served or draft. The non-loopback
 listener exposes the spectator surface: `GET /`, `/health`, `/ledger` and `/v1/ledger`.
@@ -393,6 +394,7 @@ are HTML conveniences outside the JSON contract.
 | `GET` | `/v1/option-specs/{option_spec_id}/revisions/{revision}` |
 | `POST` | `/v1/decision-previews` |
 | `GET` | `/v1/decision-previews/{preview_id}` |
+| `POST` | `/v1/decision-previews/{preview_id}/actions` |
 | `POST` | `/v1/bridges/owntracks` (when enabled) |
 
 The four public routes are `/`, `/ledger`, `/health`, and `GET /v1/ledger`. The remaining routes

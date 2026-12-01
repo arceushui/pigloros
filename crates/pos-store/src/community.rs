@@ -49,7 +49,8 @@ pub use context_guard::ContextCallV1;
 pub use extractor::{
     prepare_community_artifact_batch_v1, prepare_community_pass_control_batch_v1,
     CommunityArtifactBatchFormV1, CommunityArtifactBatchInputV1, CommunityArtifactBatchV1,
-    CommunityArtifactRecordInputV1, CommunityControlBatchInputV1, CommunityPassControlBatchInputV1,
+    CommunityArtifactRecordInputV1, CommunityControlBatchInputV1, CommunityObservationBatchInputV1,
+    CommunityPassControlBatchInputV1, CommunityRetainedSourceV1,
 };
 #[cfg(target_os = "linux")]
 pub use initialize::{
@@ -73,7 +74,8 @@ pub use native_graph::{
     CommunityInitializationGraphV1, CommunityInitializationMemberV1,
 };
 pub use observation::{
-    prepare_community_observation_v1, CommunityObservationBindingsV1,
+    prepare_community_observation_v1, CommunityObservationAuthorityInputV1,
+    CommunityObservationAuthorityV1, CommunityObservationBindingsV1,
     CommunityObservationConsumerV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
@@ -128,5 +130,5 @@ pub use protection::{
 pub use quarantine::{
     CommunityPreExecutionFailureInputV1, CommunityPreExecutionFailureV1,
     CommunityPreExecutionTrustV1, CommunityQuarantineContextV1, CommunityQuarantineReceiptV1,
-    CommunityQuarantineResetCallV1, CommunitySetReasonCallV1,
+    CommunityQuarantineResetCallV1, CommunityResetTrustEvidenceV1, CommunitySetReasonCallV1,
 };
