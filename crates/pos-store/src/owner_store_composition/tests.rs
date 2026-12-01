@@ -773,15 +773,22 @@ fn the_retirement_slot_is_bounded_and_returns_a_dropped_guards_place() -> TestRe
     Ok(())
 }
 
+fn run_time_slot() -> &'static RetirementSlotV1 {
+    static SLOT: std::sync::OnceLock<RetirementSlotV1> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| RetirementSlotV1::new(1))
+}
+
 #[test]
 fn a_slot_built_at_run_time_refuses_when_full() {
-    static SLOT: std::sync::OnceLock<RetirementSlotV1> = std::sync::OnceLock::new();
-    let slot = SLOT.get_or_init(|| RetirementSlotV1::new(1));
+    let slot = run_time_slot();
     let held = slot.reserve();
-    assert!(held.is_some());
-    assert!(slot.reserve().is_none());
+    let refused_when_full = slot.reserve().is_none();
+    let held_one = held.is_some();
     drop(held);
-    assert!(slot.reserve().is_some());
+    assert_eq!(
+        (held_one, refused_when_full, slot.reserve().is_some()),
+        (true, true, true)
+    );
 }
 
 #[test]
