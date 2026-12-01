@@ -1361,6 +1361,41 @@ fn a_cut_publication_with_unbound_keys_or_an_uncatalogued_ces_refuses() -> TestR
     Ok(())
 }
 
+/// An edge naming the catalogued row's address with one other field.
+type EdgeTamper = fn(&mut ArtifactChildEdgeV1);
+
+/// The class alone, then the digest alone, differ from the catalogued row.
+const SINGLE_FIELD_EDGES: [EdgeTamper; 2] = [
+    |edge| edge.artifact_class = ErasureArtifactClassV1::ReproManifest,
+    |edge| edge.artifact_digest = hash(0x31),
+];
+
+/// `check_held` compares the row with the edge field by field: the edge of
+/// the catalogued address, differing from the row in only its class and,
+/// separately, in only its digest, is refused and changes nothing. The
+/// extractor refuses a tampered edge before this check in the publish, so
+/// only the direct call reaches a single differing field.
+#[test]
+fn a_catalogue_row_differing_from_the_edge_in_one_field_refuses() -> TestResult {
+    for (index, tamper) in SINGLE_FIELD_EDGES.into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        append_events(&mut case, 2)?;
+        let (_, observation) = minted_keyed(&mut case, &rows, (None, true), KeyFacts::default())?;
+        let owner = community_catalogue_owner_v1(target(), GENERATION)?;
+        let domain = &case.domain.world.domain;
+        let mut retained = observation.retained_sources[0];
+        assert_eq!(domain.check_held(&owner, &retained), Ok(()), "case {index}");
+        tamper(&mut retained.edge);
+        let before = (snapshot(domain), registered(domain)?);
+        let refused = domain.check_held(&owner, &retained);
+        assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+        assert_eq!((snapshot(domain), registered(domain)?), before);
+    }
+    Ok(())
+}
+
 /// A key intent allowing `kinds`, bound to `authority` and `scope`.
 fn intent_of(
     kinds: &[CommunityArtifactKindV1],
