@@ -61,6 +61,8 @@ mod evidence;
 pub(super) use evidence::holds_reads;
 #[cfg(target_os = "linux")]
 mod minted;
+#[cfg(target_os = "linux")]
+pub use minted::CommunityMintedReserveV1;
 mod staging;
 pub use evidence::{
     CommunityObservationAuthorityInputV1, CommunityObservationAuthorityV1,

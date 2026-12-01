@@ -73,6 +73,8 @@ pub use native_graph::{
     CommunityAssembledRecordV1, CommunityInitializationGraphInputV1,
     CommunityInitializationGraphV1, CommunityInitializationMemberV1,
 };
+#[cfg(target_os = "linux")]
+pub use observation::CommunityMintedReserveV1;
 pub use observation::{
     prepare_community_observation_v1, CommunityObservationAuthorityInputV1,
     CommunityObservationAuthorityV1, CommunityObservationBindingsV1,

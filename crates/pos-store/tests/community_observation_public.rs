@@ -1215,6 +1215,61 @@ fn a_cohort_key_is_supplied_only_for_a_timeline_with_a_fresh_ces1() -> TestResul
     Ok(())
 }
 
+#[test]
+fn a_fork_with_events_names_only_the_timelines_with_a_fresh_ces1() -> TestResult {
+    let history = grown_history(2, EVENT_TYPE, (Some(2), 2))?;
+    let child = history.child.ok_or("child")?;
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(&history, &installed, honest_stitched(&history)?)??;
+    let owned = |indexes: &[usize]| -> Fallible<Vec<CommunityRetainedSourceV1>> {
+        indexes.iter().map(|index| held(&sources, *index)).collect()
+    };
+    let mut both = vec![history.root, child];
+    both.sort_by_key(|timeline| id(*timeline));
+    assert_eq!(sources.fresh_timelines(&owned(&[0, 2])?), both);
+    assert_eq!(sources.fresh_timelines(&owned(&[0, 1])?), [child]);
+    assert_eq!(sources.fresh_timelines(&owned(&[2, 3])?), [history.root]);
+    assert!(sources.fresh_timelines(&owned(&[0, 1, 2, 3])?).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_reserve_takes_its_token_and_keys_from_stage_one_and_refuses_a_short_ces1() -> TestResult {
+    let history = history(3, EVENT_TYPE, None)?;
+    let (sources, records, token) = minted_token_of(&history, cheap(&history), &[1])?;
+    let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
+    let kept = [held(&sources, 1)?];
+    let reserve = sources.reserve_minted(&sizes, (&kept, u64::MAX), &records)?;
+    assert_eq!(
+        reserve.token.additions.encoded_record_bytes,
+        token.additions.encoded_record_bytes
+    );
+    assert_eq!(reserve.token.rows, token.rows);
+    assert_eq!(reserve.fresh_timelines, [history.root]);
+    let short = [CommunityRetainedSourceV1 {
+        evidence_not_after_micros: 9,
+        ..kept[0]
+    }];
+    assert!(sources
+        .reserve_minted(&sizes, (&short, 9), &records)
+        .is_ok());
+    assert_eq!(
+        sources.reserve_minted(&sizes, (&short, 10), &records).err(),
+        Some(Error::EvidenceExpired)
+    );
+    let stranger = [CommunityRetainedSourceV1 {
+        digest: hash(0xee),
+        ..kept[0]
+    }];
+    assert_eq!(
+        sources
+            .reserve_minted(&sizes, (&stranger, 0), &records)
+            .err(),
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
 /// The chain hash at each seq `0..=len` of the stitched prefix, folded from
 /// the pinned Hasher's genesis.
 fn folded(events: &[Event]) -> Vec<Hash> {

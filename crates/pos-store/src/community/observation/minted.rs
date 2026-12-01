@@ -6,13 +6,50 @@ use pos_core::community_lifecycle::{
     CommunityLifecycleErrorV1 as Error, CommunityProtectionSizesV1, CommunitySharedCountsV1,
     CommunityTypedInputRefV1,
 };
-use pos_core::Hash;
+use pos_core::{Hash, TimelineId};
 
 use super::{CommunityObservationRecordsV1, CommunityObservationSourcesV1};
 use crate::community::extractor::CommunityRetainedSourceV1;
 use crate::community::pass_writer::CommunityMintedObservationV1;
 
+/// What a Reserve that mints a materialization takes from stage 1: its token
+/// and the owning Timelines whose CES1 cohort keys it supplies.
+pub struct CommunityMintedReserveV1 {
+    /// The token the Reserve carries.
+    pub token: CommunityMintedObservationV1,
+    /// The sorted owning Timelines with a CES1 still to protect.
+    pub fresh_timelines: Vec<TimelineId>,
+}
+
 impl CommunityObservationSourcesV1 {
+    /// The token and cohort-key Timelines of a Reserve that mints this
+    /// materialization, before any key protects a record.
+    ///
+    /// `horizon_micros` is the pass's generation horizon, which every
+    /// retained CES1 must reach.
+    ///
+    /// # Errors
+    /// `EvidenceExpired` when a retained CES1 ends before `horizon_micros`;
+    /// the errors of [`Self::minted`].
+    pub fn reserve_minted(
+        &self,
+        sizes: &CommunityProtectionSizesV1,
+        (retained, horizon_micros): (&[CommunityRetainedSourceV1], u64),
+        records: &CommunityObservationRecordsV1,
+    ) -> Result<CommunityMintedReserveV1, Error> {
+        let token = self.minted(sizes, retained, records)?;
+        if retained
+            .iter()
+            .any(|source| source.evidence_not_after_micros < horizon_micros)
+        {
+            return Err(Error::EvidenceExpired);
+        }
+        Ok(CommunityMintedReserveV1 {
+            token,
+            fresh_timelines: self.fresh_timelines(retained),
+        })
+    }
+
     /// The token a Reserve that mints this materialization carries.
     ///
     /// `retained` is the set of CES1s an earlier materialization holds, the
