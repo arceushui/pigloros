@@ -39,8 +39,8 @@
 //! owner field-read port (#1557) extended by the field tag; that port keeps
 //! its lookup private.
 //!
-//! A commit or rollback whose result is unknown makes the guarded operation
-//! quarantine the owner context, and the append answers
+//! A guarded operation that quarantines the owner context (a commit or
+//! rollback whose result is unknown or unproved) answers
 //! `AppendIndeterminate`. Everything here stays test-support gated until
 //! owner activation (#1438).
 
@@ -48,8 +48,8 @@ use std::slice;
 
 use pos_core::clock::Seq;
 use pos_core::{
-    CanonicalBytes, EntityId, Event, EventDraft, EventId, KeyIdentityV1, KeyRegistryStateV1,
-    KeyRoleV1, Kind, PreparedSubjectAppendAuthorizationV1, Signature, TimelineEventEnvelopeInputV1,
+    CanonicalBytes, EntityId, Event, EventDraft, EventId, KeyIdentityV1, KeyRegistryStateV1, Kind,
+    PreparedSubjectAppendAuthorizationV1, Signature, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId,
 };
 use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
@@ -60,20 +60,13 @@ use super::subject_append_receipts::{
     insert_subject_append_receipt, lookup_subject_append_receipt, subject_append_request_digest,
     SubjectAppendReceiptLookupV1, SubjectAppendReceiptRefusalV1, SubjectAppendReceiptV1,
 };
+use super::subject_key_staging::{OWNER_SIGNING_OWNER_ID, OWNER_SIGNING_ROLE};
 use super::{sqlite_fork_prefix, sqlite_load_key_registry, SqliteStore};
 use crate::owner_store_binding::{OwnerStoreBindingErrorV1, QualifiedSqliteStoreV1};
 use crate::subject_data_consumer::owner_write::{
     SubjectDataAppendOutcomeV1, SubjectDataOperationIdV1,
 };
 use crate::subject_data_consumer::SubjectDataConsumerErrorV1;
-
-/// The owner-process `OwnerIdV1` (ADR-097 B3, ADR-137 Amendment 1 D4).
-///
-/// PR #1550's pos-store constants `OWNER_SIGNING_OWNER_ID` and
-/// `OWNER_SIGNING_ROLE` in `sqlite/subject_key_staging.rs` are the single
-/// source once the two stacks join; this slice cannot depend on them yet, so
-/// a test pins the literal.
-const OWNER_SIGNING_OWNER_ID: &str = "piglor-owner";
 
 /// Every `subject.data.v1` Event of one subject within one Fork segment, newest first.
 ///
@@ -179,7 +172,7 @@ pub fn read_owner_key_registry(
 /// # Errors
 /// Returns `OperationConflict`, `PredecessorChanged`, `AppendRefused` for
 /// every other refusal, and `AppendIndeterminate` when the guarded operation
-/// quarantined, so the commit result is unknown.
+/// quarantined the context (the commit result is unknown or unproved).
 pub fn append_owner_subject_data(
     store: &mut QualifiedSqliteStoreV1,
     request: &OwnerSubjectAppendRequestV1<'_>,
@@ -244,9 +237,7 @@ fn run_gates(
 fn require_owner_signing_identity(
     identity: KeyIdentityV1,
 ) -> Result<(), SubjectDataConsumerErrorV1> {
-    if (identity.owner_id.as_str(), identity.role)
-        == (OWNER_SIGNING_OWNER_ID, KeyRoleV1::TimelineIntegritySigning)
-    {
+    if (identity.owner_id.as_str(), identity.role) == (OWNER_SIGNING_OWNER_ID, OWNER_SIGNING_ROLE) {
         Ok(())
     } else {
         Err(SubjectDataConsumerErrorV1::AppendRefused)
@@ -438,6 +429,7 @@ fn commit_append(
             )
             .ok()
             .and_then(|context| prepare_payload(&context.input).map(|payload| (context, payload)))
+            .filter(|(_, payload)| payload_matches_request(payload, request))
             .and_then(|(context, payload)| {
                 crate::finalize_timeline_signing_event(context, payload, store.hasher.as_ref()).ok()
             })
@@ -465,6 +457,17 @@ fn commit_append(
         })
         .and_then(|event| insert_receipt(store, request, event))
         .ok_or(SubjectDataConsumerErrorV1::AppendRefused)
+}
+
+/// The prepared SDP1 payload must carry the requested subject and field tag.
+fn payload_matches_request(
+    payload: &CanonicalBytes,
+    request: &OwnerSubjectAppendRequestV1<'_>,
+) -> bool {
+    SubjectDataV1::from_bytes(payload.as_slice()).is_ok_and(|data| {
+        data.ciphertext().field_tag() == request.field_tag
+            && data.ciphertext().subject_id() == request.subject
+    })
 }
 
 /// The receiving Timeline's local head, chain hash and inherited Fork prefix.

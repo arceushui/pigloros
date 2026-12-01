@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use pos_core::{
     ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, KeyRegistrationV1, OwnerIdV1, WallTime,
+    GatewayModeProfileRefV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1, WallTime,
 };
-use pos_crypto::key_roles::SigningKeyMaterial;
+use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use pos_crypto::subject_data::subject_data_public_header;
@@ -105,10 +105,10 @@ fn open_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     Ok(store)
 }
 
-fn subject_wrap() -> TestResult<SubjectKeyWrapV1> {
+fn subject_wrap(subject: EntityId) -> TestResult<SubjectKeyWrapV1> {
     Ok(SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
-            subject_id: SUBJECT,
+            subject_id: subject,
             epoch: 1,
             rp_id: "localhost".to_owned(),
             credential_id: pattern::<16>(0x12).to_vec(),
@@ -153,7 +153,7 @@ fn unlocked_keyring(
 ) -> TestResult<SubjectKeyringV1> {
     let mut keys = SubjectKeyringV1::new(SUBJECT, *identity, material.public_verification_key())?;
     keys.unlock(
-        subject_wrap()?,
+        subject_wrap(SUBJECT)?,
         &SubjectPrfOutputV1::from_bytes(pattern(0x11)),
     )?;
     Ok(keys)
@@ -249,8 +249,8 @@ fn seed() -> TestResult<Seed> {
     Seed::assemble(directory, parts)
 }
 
-fn data_subkey() -> TestResult<SubjectSubkeyV1> {
-    subject_wrap()?
+fn data_subkey(subject: EntityId) -> TestResult<SubjectSubkeyV1> {
+    subject_wrap(subject)?
         .derive_subkey(
             &SubjectRootKeyV1::from_bytes(pattern(0x10)),
             SubjectKeyUseV1::Data,
@@ -276,18 +276,10 @@ fn other_field_input(
     }
 }
 
-fn other_field_ciphertext(input: &TimelineEventEnvelopeInputV1) -> TestResult<SubjectCiphertextV1> {
-    let subkey = data_subkey()?;
-    let header =
-        subject_data_public_header(SUBJECT, "other.field").map_err(|error| format!("{error:?}"))?;
-    SubjectCiphertextV1::encrypt(&subkey, 9, input, &header, "other.field", b"value")
-        .map_err(|error| format!("{error:?}").into())
-}
-
 /// An SDP1 payload of the subject for a field other than the registered one.
 fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
     let input = other_field_input(timeline, identity);
-    let data = SubjectDataV1::new(other_field_ciphertext(&input)?)
+    let data = SubjectDataV1::new(sealed_ciphertext(&input, (SUBJECT, "other.field"))?)
         .map_err(|error| format!("{error:?}"))?;
     Ok(data.as_bytes().to_vec())
 }
@@ -696,8 +688,16 @@ fn the_predecessor_follows_the_stitched_fork_chain() -> TestResult {
         world.append(&mut store, &write(child, &second, 2, Some(inherited.id))),
         Err(Refusal::PredecessorChanged)
     );
-    committed(world.append(&mut store, &write(child, &second, 2, Some(own.id))))?;
-    committed(world.append(&mut store, &write(parent, &second, 3, Some(inherited.id))))?;
+    let own2 = committed(world.append(&mut store, &write(child, &second, 2, Some(own.id))))?;
+    let post_fork =
+        committed(world.append(&mut store, &write(parent, &second, 3, Some(inherited.id))))?;
+    // The parent's post-fork Event lies beyond the Fork point, so the child's
+    // chain does not see it: the child's own latest value stays the predecessor.
+    assert_eq!(
+        world.append(&mut store, &write(child, &second, 4, Some(post_fork.id))),
+        Err(Refusal::PredecessorChanged)
+    );
+    committed(world.append(&mut store, &write(child, &second, 4, Some(own2.id))))?;
     closed(store)
 }
 
@@ -1047,7 +1047,148 @@ fn a_refused_bind_names_the_subject_and_a_nil_subject_cannot_bind() {
     );
 }
 
+const OTHER_SUBJECT: EntityId = EntityId::from_ulid(Ulid::from_bytes([0x33; 16]));
+
+/// The ciphertext of `tag` sealed for `subject` in the finalized context.
+fn sealed_ciphertext(
+    input: &TimelineEventEnvelopeInputV1,
+    (subject, tag): (EntityId, &str),
+) -> TestResult<SubjectCiphertextV1> {
+    let header = subject_data_public_header(subject, tag).map_err(|error| format!("{error:?}"))?;
+    let event = TimelineEventEnvelopeInputV1 {
+        entity_id: subject,
+        ..input.clone()
+    };
+    SubjectCiphertextV1::encrypt(&data_subkey(subject)?, 9, &event, &header, tag, b"value")
+        .map_err(|error| format!("{error:?}").into())
+}
+
+/// An SDP1 payload of the given subject and field tag for the finalized context.
+fn sealed_payload(
+    input: &TimelineEventEnvelopeInputV1,
+    sealed: (EntityId, &str),
+) -> Option<CanonicalBytes> {
+    sealed_ciphertext(input, sealed)
+        .ok()
+        .and_then(|ciphertext| SubjectDataV1::new(ciphertext).ok())
+        .map(|data| CanonicalBytes::from_vec(data.as_bytes().to_vec()))
+}
+
+/// The signing callback of the owner: a real signature by the registered role.
+fn real_sign(
+    signing: &SigningKeyMaterial,
+    authorized: &mut KeyRegistryStateV1,
+    envelope: &TimelineEventEnvelopeV1,
+    payload: &CanonicalBytes,
+) -> Option<Signature> {
+    sign_timeline_event_for_registered_role(authorized, signing, envelope, payload).ok()
+}
+
+fn owner_authority(world: &World, registry: KeyRegistryStateV1) -> OwnerAppendAuthorityV1 {
+    OwnerAppendAuthorityV1 {
+        registry,
+        authorization: PreparedSubjectAppendAuthorizationV1 {
+            encryption_identity: world.keys.key_identity(1),
+            encryption_material_digest: root_digest(),
+            signing_identity: world.owner.1,
+            signing_material_digest: world.owner.0.material_digest(),
+            signing_public_key: world.owner.0.public_verification_key(),
+        },
+    }
+}
+
+/// Append a request for `SUBJECT` and `TAG` whose callback seals the given subject and tag.
+fn append_sealed(
+    world: &World,
+    store: &mut QualifiedSqliteStoreV1,
+    sealed: (EntityId, &str),
+    signing_identity: KeyIdentityV1,
+) -> TestResult<Outcome> {
+    let registry = read_owner_key_registry(store)?.ok_or("registry")?;
+    let mut authority = owner_authority(world, registry);
+    authority.authorization.signing_identity = signing_identity;
+    let operation = SubjectDataOperationIdV1 {
+        operation_key: [1; 32],
+        request_mac: [2; 32],
+    };
+    let request =
+        OwnerSubjectAppendRequestV1::bind((world.timeline, SUBJECT), TAG, None, operation)?;
+    let mut prepare_payload = |input: &TimelineEventEnvelopeInputV1| sealed_payload(input, sealed);
+    let mut sign = |authorized: &mut KeyRegistryStateV1,
+                    envelope: &TimelineEventEnvelopeV1,
+                    payload: &CanonicalBytes| {
+        real_sign(&world.owner.0, authorized, envelope, payload)
+    };
+    Ok(append_owner_subject_data(
+        store,
+        &request,
+        &authority,
+        OwnerAppendCallbacksV1 {
+            prepare_payload: &mut prepare_payload,
+            sign: &mut sign,
+        },
+    ))
+}
+
 #[test]
-fn the_owner_signing_owner_id_is_the_compiled_in_literal() {
-    assert_eq!(OWNER_SIGNING_OWNER_ID, "piglor-owner");
+fn a_payload_sealing_the_requested_subject_and_tag_commits() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    committed(append_sealed(
+        &world,
+        &mut store,
+        (SUBJECT, TAG),
+        world.owner.1,
+    )?)?;
+    assert_eq!(count(&mut store, DATA_EVENTS)?, 1);
+    closed(store)
+}
+
+#[test]
+fn a_payload_sealing_another_field_tag_is_refused() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    let outcome = append_sealed(&world, &mut store, (SUBJECT, "other.field"), world.owner.1)?;
+    assert_eq!(outcome.err(), Some(Refusal::AppendRefused));
+    assert_eq!(count(&mut store, DATA_EVENTS)?, 0);
+    closed(store)
+}
+
+#[test]
+fn a_payload_sealing_another_subject_is_refused() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    let outcome = append_sealed(&world, &mut store, (OTHER_SUBJECT, TAG), world.owner.1)?;
+    assert_eq!(outcome.err(), Some(Refusal::AppendRefused));
+    assert_eq!(count(&mut store, DATA_EVENTS)?, 0);
+    closed(store)
+}
+
+#[test]
+fn a_registered_owner_identity_with_another_role_cannot_append() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    let identity = KeyIdentityV1::new("piglor-owner", KeyRoleV1::SubjectAttributionSigning, 1);
+    let outcome = append_sealed(&world, &mut store, (SUBJECT, TAG), identity)?;
+    assert_eq!(outcome.err(), Some(Refusal::AppendRefused));
+    assert_eq!(count(&mut store, DATA_EVENTS)?, 0);
+    closed(store)
+}
+
+#[test]
+fn only_the_owner_id_with_the_signing_role_passes_gate_three() {
+    let signing = KeyRoleV1::TimelineIntegritySigning;
+    assert_eq!(
+        require_owner_signing_identity(KeyIdentityV1::new("piglor-owner", signing, 7)),
+        Ok(())
+    );
+    let other_role = KeyIdentityV1::new("piglor-owner", KeyRoleV1::SubjectAttributionSigning, 1);
+    assert_eq!(
+        require_owner_signing_identity(other_role),
+        Err(Refusal::AppendRefused)
+    );
+    assert_eq!(
+        require_owner_signing_identity(KeyIdentityV1::new("another-owner", signing, 1)),
+        Err(Refusal::AppendRefused)
+    );
 }
