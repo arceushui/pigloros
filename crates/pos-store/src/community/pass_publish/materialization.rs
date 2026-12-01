@@ -216,9 +216,9 @@ impl MemoryCommunityDomainV1 {
     /// Every check the domain makes on the publication itself, before the
     /// extractor reads its records, in this order: the sealed CSB1, CPV1
     /// and CAU1 decoded (the codec's refusal for bytes that are not the
-    /// record), the counts and sealed evidence, the CAU1's generation and the sealed records' bindings, then
-    /// the catalogued retained CES1s. The CPE1's `authority_request_digest`
-    /// it derives is the extractor's.
+    /// record), the counts and sealed evidence, the CAU1's generation and the
+    /// sealed records' bindings, then the catalogued retained CES1s. The
+    /// CPE1's `authority_request_digest` it derives is the extractor's.
     pub(super) fn check_publication(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
