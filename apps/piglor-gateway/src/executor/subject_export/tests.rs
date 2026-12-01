@@ -5,8 +5,8 @@
 use std::{fmt::Debug, io::Write};
 
 use pos_core::{
-    ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1, EventStore,
-    GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
+    ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
+    EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
 };
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
@@ -596,6 +596,9 @@ fn foreign_fork_host(
         .must()
         .to_owned();
     let mut store = SqliteStore::open(&path).must();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
     bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
     let root = store
         .create_timeline_with_meta(TimelineMeta::root_owned("r", actor))
@@ -738,10 +741,10 @@ fn an_unreadable_scope_row_is_pinned_without_a_read() {
     }
 }
 
-/// A readable scope row whose Timeline the store no longer holds is the
-/// internal-failure arm.
+/// A readable scope row of a Timeline the inventory does not record fails
+/// closed as an unavailable store.
 #[test]
-fn a_readable_scope_row_without_a_timeline_is_the_internal_failure_arm() {
+fn a_readable_scope_row_of_an_unrecorded_timeline_fails_closed() {
     let mut host = export_host();
     let row = HostTimelineScopeRowV1 {
         id: TimelineId::new(),
@@ -752,7 +755,7 @@ fn a_readable_scope_row_without_a_timeline_is_the_internal_failure_arm() {
     };
     assert_eq!(
         refusal_text(export_cut_timeline(&mut host, &row)),
-        "Internal"
+        "Store(ErasureContainmentUnavailable)"
     );
 }
 
