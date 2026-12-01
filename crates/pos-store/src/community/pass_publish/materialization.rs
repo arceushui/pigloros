@@ -217,7 +217,7 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// One retained CES1's catalogue row is the edge's.
-    fn check_held(
+    pub(super) fn check_held(
         &self,
         owner: &OwnerIdV1,
         retained: &CommunityRetainedSourceV1,
