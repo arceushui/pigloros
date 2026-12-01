@@ -174,21 +174,33 @@ pub(crate) fn commit_simulated_action(
     now: Instant,
 ) -> CommitResult<SimulatedActionOutcomeV1> {
     let context = commit.admission_context();
-    let (action, retried) = match checked_attempt(host, commit, &context)? {
-        SimulatedAttemptV1::Retained(action) => (*action, true),
+    let attempt = checked_attempt(host, commit, &context)?;
+    let (action, retried) = admitted_attempt(host, (commit, &context), attempt, now)?;
+    Ok(SimulatedActionOutcomeV1 {
+        receipt: simulated_receipt(host, context.timeline, action.event()),
+        retried,
+    })
+}
+
+/// The action of a checked attempt and whether it was an exact retry: a
+/// retained one is answered, a fresh one admitted.
+fn admitted_attempt(
+    host: &mut ErasureExecutionHostV1,
+    (commit, context): (&SimulatedCommitV1, &ActionCommandContext<'_>),
+    attempt: SimulatedAttemptV1,
+    now: Instant,
+) -> CommitResult<(AdmittedAction, bool)> {
+    match attempt {
+        SimulatedAttemptV1::Retained(action) => Ok((*action, true)),
         SimulatedAttemptV1::Fresh { events, recorded } => {
             let fresh = FreshAttemptV1 {
                 events: &events,
                 recorded,
                 now,
             };
-            (fresh_action(host, commit, &context, &fresh)?, false)
+            fresh_action(host, commit, context, &fresh).map(|action| (action, false))
         }
-    };
-    Ok(SimulatedActionOutcomeV1 {
-        receipt: simulated_receipt(host, context.timeline, action.event()),
-        retried,
-    })
+    }
 }
 
 /// The `committed` check of step 8 among the `decision-previews` Events.

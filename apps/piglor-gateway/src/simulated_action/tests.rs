@@ -102,6 +102,9 @@ fn request(preview_id: EventId, key: &str, tick: u64, observed_seq: u64) -> Test
 
 type Request = SimulatedActionRequestV1;
 
+/// The Debug text an approver's refusal starts with.
+const APPROVER_REJECTION: &str = "Gateway(ActionRejectedBy { origin: Approver,";
+
 fn refused<T: std::fmt::Debug>(result: Result<T, SimulatedActionErrorV1>) -> String {
     result
         .err()
@@ -830,7 +833,7 @@ async fn foreign_factual(served: &Served, request: PreviewRequestV1) {
 fn assert_rejected_and_opened(attempts: &[(EventId, String, bool)]) {
     for (index, (_, refusal, opened)) in attempts.iter().enumerate() {
         assert!(
-            refusal.starts_with("Gateway(ActionRejectedBy") && *opened,
+            refusal.starts_with(APPROVER_REJECTION) && *opened,
             "{index} {refusal}"
         );
     }
@@ -1011,7 +1014,7 @@ async fn the_per_minute_quota_counts_fresh_attempts() {
     let mut rejected = must(rejected_request(preview_id, "a-1"));
     rejected.observed_seq = 1;
     let refusal = refused(served.gateway.submit_simulated_action(rejected).await);
-    assert!(refusal.starts_with("Gateway(ActionRejectedBy"), "{refusal}");
+    assert!(refusal.starts_with(APPROVER_REJECTION), "{refusal}");
     let unknown = refusal_on(&served.gateway, EventId::new(), "a-2", (1, 0)).await;
     assert_eq!(unknown, "Preview(NotFound)");
     // Two attempts are counted: 57 more leave room for the 60th.

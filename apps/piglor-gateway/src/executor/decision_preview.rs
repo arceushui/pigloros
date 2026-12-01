@@ -93,7 +93,9 @@ impl From<ErasureHostErrorV1> for DecisionPreviewErrorV1 {
 /// It is held in memory and checked and counted only inside the commit
 /// command, so the count is exact. Exact retries and refused requests are
 /// not counted. A simulated action keeps its own quota of this shape with
-/// its own maximum (ADR-141 P21).
+/// its own maximum; it counts a fresh attempt that passed the preview and
+/// Timeline checks even when a ceiling, the approver or the commit later
+/// refuses it (ADR-141 P21).
 #[derive(Debug)]
 pub(crate) struct PreviewQuotaV1 {
     maximum: u32,

@@ -169,10 +169,19 @@ fn the_scan_finds_the_highest_action_of_the_actor() -> TestResult {
             "2",
         ),
     ];
+    assert_scans_find(&mut host, actor, &cases)
+}
+
+/// Each of `cases` scans to its expected sequence, as text.
+fn assert_scans_find(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    cases: &[(EventsV1<'_>, &str)],
+) -> TestResult {
     for (events, expected) in cases {
-        let factual = factual_of(&mut host, actor, events)?;
-        let outcome = last(&mut host, factual, actor, Duration::ZERO)?;
-        assert_eq!(found_seq(&outcome), expected, "{events:?}");
+        let factual = factual_of(host, actor, events)?;
+        let outcome = last(host, factual, actor, Duration::ZERO)?;
+        assert_eq!(found_seq(&outcome), *expected, "{events:?}");
     }
     Ok(())
 }
@@ -358,8 +367,16 @@ fn a_frozen_factual_timeline_is_withheld_as_deleted() -> TestResult {
         end: 1,
         bytes: 0,
     };
+    assert_chunk_withheld_as_deleted(&mut host, &mut scan)
+}
+
+/// The chunk `scan` reads is withheld as deleted.
+fn assert_chunk_withheld_as_deleted(
+    host: &mut ErasureExecutionHostV1,
+    scan: &mut ActionScanV1,
+) -> TestResult {
     assert_eq!(
-        scan.scan_chunk(&mut host, Duration::ZERO)
+        scan.scan_chunk(host, Duration::ZERO)
             .map_err(|error| format!("{error:?}"))?,
         Some(LastSimulatedActionV1::Deleted)
     );

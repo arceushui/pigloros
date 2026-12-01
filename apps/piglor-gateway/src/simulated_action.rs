@@ -106,8 +106,9 @@ impl InstalledActionCatalogueV1 for NoInstalledActionCatalogueV1 {
 
 /// Whether receipt maintenance lets action admission proceed (P38).
 ///
-/// A shared atomic state: every composition starts ready, and only the
-/// receipt-maintenance supervisor of `serve` latches it.
+/// A shared atomic state: every composition starts ready. The
+/// receipt-maintenance supervisor of `serve` is to latch it (ADR-141 P38,
+/// C3); until it is added nothing outside tests does.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ActionAdmissionReadinessV1 {
     latched: Arc<AtomicBool>,
@@ -269,18 +270,30 @@ impl Gateway {
         &self,
         request: SimulatedActionRequestV1,
     ) -> Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1> {
-        let Some(authorization) = self.authorization.clone() else {
-            let unavailable = GatewayError::ActionAuthorizationUnavailable;
-            return Err(SimulatedActionErrorV1::Gateway(unavailable));
-        };
-        let authority = self
-            .simulated_action_permit(&authorization, &request)
+        let unavailable = GatewayError::ActionAuthorizationUnavailable;
+        let authorization = self
+            .authorization
+            .clone()
+            .ok_or(SimulatedActionErrorV1::Gateway(unavailable))?;
+        let (authority, registry) = self
+            .simulated_action_gated(&authorization, &request)
             .await?;
-        let registry = self.simulated_action_gate()?;
         let outcome = self
             .admit_simulated_action(&authorization, authority, registry, request)
             .await;
         outcome
+    }
+
+    /// Steps 4 to 5a: the action decision, the installed catalogue, then
+    /// the readiness latch.
+    async fn simulated_action_gated(
+        &self,
+        authorization: &Arc<GatewayAuthorization>,
+        request: &SimulatedActionRequestV1,
+    ) -> Result<(SimulatedPermitV1, Arc<PluginRegistry>), SimulatedActionErrorV1> {
+        let authority = self.simulated_action_permit(authorization, request).await?;
+        let registry = self.simulated_action_gate()?;
+        Ok((authority, registry))
     }
 
     /// Step 4: the action decision under the authority commit fence.
@@ -446,18 +459,28 @@ impl Gateway {
         authorization: &Arc<GatewayAuthorization>,
         committed: Result<T, SimulatedCommitErrorV1>,
     ) -> Result<T, SimulatedActionErrorV1> {
-        let maximum = self.limits.max_events_per_timeline;
         match committed {
             Ok(outcome) => Ok(outcome),
             Err(SimulatedCommitErrorV1::Refused(error)) => Err(error),
-            Err(SimulatedCommitErrorV1::Action(ActionCommandError::Authorization(error))) => {
-                let denied = self.authorization_failure(authorization, error).await;
-                Err(SimulatedActionErrorV1::Gateway(denied))
-            }
             Err(SimulatedCommitErrorV1::Action(error)) => {
-                let failed = crate::action_command_error(error, maximum);
+                let failed = self.action_failure(authorization, error).await;
                 Err(SimulatedActionErrorV1::Gateway(failed))
             }
+        }
+    }
+
+    /// The Gateway's answer to a failed action command: an authorization
+    /// failure records its denial.
+    async fn action_failure(
+        &self,
+        authorization: &Arc<GatewayAuthorization>,
+        error: ActionCommandError,
+    ) -> GatewayError {
+        match error {
+            ActionCommandError::Authorization(error) => {
+                self.authorization_failure(authorization, error).await
+            }
+            other => crate::action_command_error(other, self.limits.max_events_per_timeline),
         }
     }
 
@@ -491,7 +514,7 @@ impl Gateway {
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     #[must_use]
-    pub(crate) fn with_fence_clock_for_test(mut self, clock: fn() -> WallTime) -> Self {
+    pub(crate) const fn with_fence_clock_for_test(mut self, clock: fn() -> WallTime) -> Self {
         self.simulated_actions.fence_clock = clock;
         self
     }
