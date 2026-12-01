@@ -140,10 +140,15 @@ fn file_store(
     let directory = tempfile::tempdir()?;
     let path = path_in(&directory)?;
     let store = SqliteStore::open(&path)?;
-    seed_lease(&store, generation)?;
-    force_delete_journal(&store)?;
-    store.conn.busy_timeout(std::time::Duration::ZERO)?;
+    configure(&store, generation)?;
     Ok((directory, path, store))
+}
+
+fn configure(store: &SqliteStore, generation: i64) -> TestResult {
+    seed_lease(store, generation)?;
+    force_delete_journal(store)?;
+    store.conn.busy_timeout(std::time::Duration::ZERO)?;
+    Ok(())
 }
 
 fn path_in(directory: &tempfile::TempDir) -> Result<String, Box<dyn std::error::Error>> {
