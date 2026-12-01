@@ -80,7 +80,7 @@ BASELINE_STEPS = [
         "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
     },
     {
-        "uses": "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
+        "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
         "with": {"shared-key": "mutation"},
     },
     {
@@ -145,7 +145,7 @@ def shared_harness_arguments(arguments: list[str]) -> list[str]:
     return shared
 
 
-MUTATION_RUST_CACHE_ACTION = "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266"
+MUTATION_RUST_CACHE_ACTION = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 
 
 def check_contract(workflow: dict, canary_script: str | None = None) -> None:
