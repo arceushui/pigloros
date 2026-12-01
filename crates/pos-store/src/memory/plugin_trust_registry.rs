@@ -195,6 +195,16 @@ impl PluginTrustTransactionV1 for MemoryPluginTrustStateV1 {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl MemoryStore {
+    /// Forget every provisioned scope, so each later registry read fails
+    /// with `MissingState`. Test seam for a registry that stops answering
+    /// between an operation's prepare and its writer.
+    pub fn forget_plugin_trust_scopes_for_test(&mut self) {
+        self.plugin_trust.scopes.clear();
+    }
+}
+
 impl MemoryStore {
     /// Append the activation Event under the guards of `EventStore::append`.
     ///
