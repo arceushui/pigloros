@@ -1984,18 +1984,28 @@ fn gate_with_containment_states(
 
 #[test]
 fn revocation_append_refuses_when_a_later_state_is_unavailable() -> Result<(), ErasureErrorV1> {
-    let operation = ErasureProtectedOperationV1::ConsentRevocationAppend;
-    let (gate, timeline) = gate_with_containment_states(&[(1, Some(10)), (11, None)])?;
+    let append = ErasureProtectedOperationV1::ConsentRevocationAppend;
+    let read = ErasureProtectedOperationV1::Read;
+    let (gate, timeline) = gate_with_containment_states(&[(1, Some(10))])?;
     assert_eq!(
-        gate.authorize(timeline, operation),
+        gate.authorize(timeline, read),
+        Err(ErasureContainmentErrorV1::AccessFrozen)
+    );
+    assert_eq!(gate.authorize(timeline, append), Ok(()));
+    let (gate, timeline) = gate_with_containment_states(&[(11, None)])?;
+    assert_eq!(
+        gate.authorize(timeline, read),
         Err(ErasureContainmentErrorV1::RecoveryUnavailable)
     );
-    // Other operations keep the first-refusing-state semantics: the state map
-    // is keyed by request reference, so which refusal comes first is not
-    // fixed, but the operation is always refused.
-    assert!(gate
-        .authorize(timeline, ErasureProtectedOperationV1::Read)
-        .is_err());
+    assert_eq!(
+        gate.authorize(timeline, append),
+        Err(ErasureContainmentErrorV1::RecoveryUnavailable)
+    );
+    let (gate, timeline) = gate_with_containment_states(&[(1, Some(10)), (11, None)])?;
+    assert_eq!(
+        gate.authorize(timeline, append),
+        Err(ErasureContainmentErrorV1::RecoveryUnavailable)
+    );
     Ok(())
 }
 
