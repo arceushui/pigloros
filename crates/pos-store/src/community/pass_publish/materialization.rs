@@ -21,9 +21,10 @@ use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_event_source_authority_digest_v1,
     CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityKeyIntentInputV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1, CommunityMetadataSchemaV1,
-    CommunityNativeNodeReferenceV1, CommunityOriginalProvenanceInputV1,
-    CommunityOriginalProvenanceV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationInputV1,
+    CommunityMaterializationV1, CommunityMetadataSchemaV1, CommunityNativeNodeReferenceV1,
+    CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityProducerBindingV1,
+    CommunityScopeBindingInputV1, CommunityScopeBindingV1,
 };
 use pos_core::{
     ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, Hash, OwnerIdV1, TimelineId,
@@ -76,19 +77,40 @@ use super::PreparedReserveV1;
 /// edge: R9.2 reuses only a CES1 committed in this domain. A key that no
 /// record names is refused by the extractor.
 ///
-/// The CAU1 is compared with what the domain holds of the batch: its
-/// incarnation, Timeline, generation and `Control(operation_id)` operation,
-/// its objects with the COW1 and ARD1 of the new
-/// records, and its `input_identity` with the logical digest the CPE1's CMI1
-/// names; that digest is read from the CMI1 the staging step made from the
-/// CPE1's own digest. Each of the CSB1, CPV1 and CAU1 also binds the pass
-/// horizon `not_after_micros` and the same coordinates and operation.
+/// Field audit of every record the publication seals or commits (`c` is
+/// compared in this module, `x` by the extractor's batch check, `d` is D3's
+/// because the domain cannot recompute it from its state, the token, the
+/// publication or the retained edges):
 ///
-/// What the domain cannot recompute is D3's, as the retained horizon is
-/// (ADR-129 I76): of a retained CES1 the catalogue row binds only the class
-/// and the artifact digest of its edge, so the `digest` (`H(CES1)`),
-/// `owner_reference` and `source_scope_binding_digest` of its
-/// [`CommunityRetainedSourceV1`] are the caller's.
+/// - CSB1: incarnation, Timeline, generation, operation, `input_identity`
+///   and horizon `c` (`check_sealed_bindings`); `coverage_rows`,
+///   `scope_members` and `policy_revision` `d`.
+/// - CPV1: the same six and `scope_binding_digest` `c`; `source_root_refs`,
+///   `rule_bundle_digest` and `budget_identity` `d`.
+/// - CAU1: the same six `c`, the inventory generation `c`
+///   (`check_generation`), `object_bindings` `c` and a decision row for the
+///   request digest of every authority row `c` (`follows_batch`);
+///   `current_premise_digest`, `recipient_identity_digest`, `clock_bound`
+///   and the other decision-row fields `d`.
+/// - COA1: the object, ARD1 and scope cover come from the protected record
+///   the batch holds `x`; its horizon `c` (`check_counted`), its inventory
+///   generation `c` (`check_generation`) and its authority digest `c`
+///   (`check_evidence`); its owner binding is the COW1's `x`.
+/// - CMI1: store incarnation, Timeline, generation, horizon and producer `c`
+///   and a CPE1's logical digest `c` (`names_batch`); the other families'
+///   logical digests, lengths, magic, class, ARD1 references and attestation
+///   address come from the same protected record, COA1 and own bytes (private
+///   fields, built by `stage`), and its scope cover is its COW1's `x`.
+/// - COW1 and ARD1 (the batch): owner binding, scope cover, provenance,
+///   coordinates, `M_id` and keys `x`; the new record count and horizon `c`
+///   (`check_counted`); the cohort keys `c` (`check_cohort_keys`).
+/// - CCI1 of the cohort keys: built by the domain from the keys.
+/// - A retained CES1: the edge's class and artifact digest `c`
+///   (`check_held`); its `digest` (`H(CES1)`), `owner_reference` and
+///   `source_scope_binding_digest` `d`, as the retained horizon is (ADR-129
+///   I76): the catalogue row binds neither.
+///
+/// No CNT1 or counter row is sealed here.
 pub struct CommunityObservationPublicationV1 {
     /// The Observation CPN1 the Reserve's minted observation names.
     pub reference: CommunityNativeNodeReferenceV1,
@@ -206,7 +228,8 @@ impl MemoryCommunityDomainV1 {
     /// The sealed CSB1, CPV1 and CAU1 are the ones the batch calls for. Each
     /// carries the domain's store incarnation, the Reserve's Timeline and
     /// generation, the `Control` operation `M_id`, the pass horizon and one
-    /// `input_identity`, which the CPE1's CMI1 names. The CAU1 also carries
+    /// `input_identity`, which the CPE1's CMI1 names; every CMI1 binds the
+    /// same coordinates and horizon and the producer its record has. The CAU1 also carries
     /// the COW1 and ARD1 of the new records and a decision row for each
     /// authority row's request digest.
     ///
@@ -234,7 +257,7 @@ impl MemoryCommunityDomainV1 {
         self.check_generation(found, observation)?;
         let identity = found.input_identity;
         let expected = self.expected_binding((staged, minted), observation.operation_id, identity);
-        check_sealed_bindings(observation, &expected, found)?;
+        check_sealed_bindings(observation, (&expected, minted.reference), found)?;
         ensure(Self::follows_batch(found, observation))
     }
 
@@ -477,15 +500,15 @@ const fn ensure(holds: bool) -> Result<(), Error> {
 }
 
 /// The CSB1, the CPV1 and the CAU1 `found` all bind `expected`, the CPV1
-/// names the CSB1 beside it by digest, and the CPE1's CMI1 names the
-/// `input_identity`.
+/// names the CSB1 beside it by digest, and every staged CMI1 binds the batch
+/// ([`names_batch`]).
 ///
 /// # Errors
 /// Returns `InvalidBinding` for any difference and the codec's refusal for a
-/// CSB1 or CPV1 that is not a record.
+/// CSB1, CPV1 or CMI1 that is not a record.
 fn check_sealed_bindings(
     observation: &CommunityObservationPublicationV1,
-    expected: &BindingV1,
+    (expected, reference): (&BindingV1, CommunityNativeNodeReferenceV1),
     found: &CommunityAuthorityEvidenceInputV1,
 ) -> Result<(), Error> {
     let scope = CommunityScopeBindingV1::from_canonical_cbor(&observation.evidence.scope_binding)?;
@@ -499,35 +522,62 @@ fn check_sealed_bindings(
     let names_scope =
         provenance.as_input().scope_binding_digest == observation.evidence.scope_binding_digest;
     ensure(names_scope && bound.iter().all(|binding| binding == expected))?;
-    names_proof(observation, expected.input_identity).and_then(ensure)
+    names_batch(observation, expected, reference).and_then(ensure)
 }
 
-/// Whether every CPE1 among the staged records names `identity` as its
-/// logical digest: the `input_identity` of the CSB1, CPV1 and CAU1 is the
-/// `H(CPE1)`. A batch with no CPE1 passes here, and the extractor refuses it
-/// (exactly one CPE1).
+/// Whether every staged CMI1 binds the batch: the store incarnation,
+/// Timeline, generation and horizon of `expected`, the producer its record
+/// has (the COV1 the Observation CPN1 `reference`, every other record the
+/// `Control` request `H(CPE1)`), and for the CPE1 itself the logical digest
+/// `H(CPE1)`. It stops at the first CMI1 that does not.
 ///
-/// A staged record's CMI1 carries a logical digest the staging step took
-/// from the `CommunityObservationRecordsV1` it protected, and
-/// `protect_records` refuses records whose `source_proof_digest` is not that
-/// of their own CPE1 bytes. The record's fields are private, so a CMI1 here
-/// comes from that step.
+/// A CMI1's other fields come from the protected record, its COA1 or the
+/// bytes the staging step hashed (`protect_records` refuses a digest that is
+/// not its record's own), and the record's fields are private, so the
+/// CMI1s here come from that step. A batch with no CPE1 passes, and the
+/// extractor refuses it (exactly one CPE1).
 ///
 /// # Errors
 /// Returns the codec's refusal for a CMI1 that is not a record.
-fn names_proof(
+fn names_batch(
     observation: &CommunityObservationPublicationV1,
-    identity: Hash,
+    expected: &BindingV1,
+    reference: CommunityNativeNodeReferenceV1,
 ) -> Result<bool, Error> {
     for record in observation.staged.records() {
         let materialization =
             CommunityMaterializationV1::from_canonical_cbor(record.materialization())?;
-        let input = materialization.as_input();
-        if input.record_magic == *b"CPE1" && input.logical_record_digest != identity {
+        if !names_record(materialization.as_input(), expected, reference) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether one CMI1 binds the batch ([`names_batch`]).
+fn names_record(
+    input: &CommunityMaterializationInputV1,
+    expected: &BindingV1,
+    reference: CommunityNativeNodeReferenceV1,
+) -> bool {
+    let producer = if input.record_magic == *b"COV1" {
+        CommunityProducerBindingV1::Native(reference)
+    } else {
+        CommunityProducerBindingV1::Control(expected.input_identity)
+    };
+    (
+        input.store_incarnation,
+        input.timeline,
+        input.generation,
+        input.evidence_not_after_micros,
+        input.producer,
+    ) == (
+        expected.store_incarnation,
+        expected.timeline,
+        expected.generation,
+        expected.not_after_micros,
+        producer,
+    ) && (input.record_magic != *b"CPE1" || input.logical_record_digest == expected.input_identity)
 }
 
 /// The facts of the publication the domain recomputes without its state: the
