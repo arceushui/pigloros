@@ -138,6 +138,15 @@ fn observed_sources(
     case: &Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
 ) -> Fallible<CommunityObservationSourcesV1> {
+    observed_sources_at(case, rows, GENERATION)
+}
+
+/// [`observed_sources`] under the pass generation `generation`.
+fn observed_sources_at(
+    case: &Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    generation: [u8; 16],
+) -> Fallible<CommunityObservationSourcesV1> {
     let domain = &case.domain.world.domain;
     let (through_seq, events) = folded_events(domain)?;
     let catalogue = CommunitySourceCatalogueV1::new(&RULES)?;
@@ -163,7 +172,7 @@ fn observed_sources(
             observation_schema_id: ENCODER,
         },
         CommunityObservationPassV1 {
-            generation: GENERATION,
+            generation,
             reservation_operation_id: OPERATION,
         },
         &CommunityObservationMaterializationV1::new(&SEAL, input),
@@ -503,6 +512,7 @@ fn staged_of(
         CommunityObservationProtectedSourcesV1,
     ),
     (cau1, coa1_offset): (Cau1Tamper, u64),
+    staging: &CommunityObservationSourcesV1,
 ) -> Fallible<(
     CommunityObservationAuthorityV1,
     CommunityStagedObservationV1,
@@ -521,7 +531,7 @@ fn staged_of(
         inventory_generation: domain.inventory_generation + coa1_offset,
         authority_evidence_digest: authority.evidence_digest,
     };
-    let staged = sources.stage(&SEAL, protected, stage)?;
+    let staged = staging.stage(&SEAL, protected, stage)?;
     Ok((authority, staged))
 }
 
@@ -549,6 +559,20 @@ fn built_publication(
     CommunityObservationPublicationV1,
     Vec<ArtifactRegistrationCatalogRowV1>,
 )> {
+    built_publication_by(case, sources, plan, sources)
+}
+
+/// [`built_publication`] with the records staged (their CMI1s and COA1s) by
+/// `staging`, which may be another materialization's sources.
+fn built_publication_by(
+    case: &Case<'_>,
+    sources: &CommunityObservationSourcesV1,
+    plan: Plan,
+    staging: &CommunityObservationSourcesV1,
+) -> Fallible<(
+    CommunityObservationPublicationV1,
+    Vec<ArtifactRegistrationCatalogRowV1>,
+)> {
     let domain = &case.domain.world.domain;
     let ces = ces_phase(sources, (plan.retain_first, plan.keys))?;
     let registrations = ces.held.registrations();
@@ -561,6 +585,7 @@ fn built_publication(
         (&evidence, &records),
         (&mut key, ces.held),
         (plan.cau1, plan.coa1_offset),
+        staging,
     )?;
     let publication = CommunityObservationPublicationV1 {
         reference: records.observation_reference,
@@ -1085,6 +1110,62 @@ fn a_cau1_or_coa1s_at_another_inventory_generation_refuse_as_unavailable() -> Te
         assert_eq!(refused, Err(Error::EvidenceUnavailable), "case {index}");
         assert_eq!((snapshot(domain), registered(domain)?), before);
     }
+    Ok(())
+}
+
+/// A minting Reserve and its publication, the records staged by the
+/// materialization's own sources or, with `staging_generation`, by another
+/// materialization's at that generation.
+fn staged_by(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    staging_generation: Option<[u8; 16]>,
+) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
+    let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
+    let later = staging_generation
+        .map(|generation| observed_sources_at(case, rows, generation))
+        .transpose()?;
+    let (observation, _) =
+        built_publication_by(case, &sources, plan, later.as_ref().unwrap_or(&sources))?;
+    let input = minting_input(case, &observation)?;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    Ok((staged, observation))
+}
+
+/// A CMI1 of another generation refuses (`InvalidBinding`) though every sealed
+/// record and COA1 is the batch's: the records are staged by another
+/// materialization's sources at the next generation.
+#[test]
+fn a_cmi1_of_another_generation_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut later = GENERATION;
+    later[0] ^= 1;
+    let (staged, observation) = staged_by(&mut case, &rows, Some(later))?;
+    let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
+    let domain = &case.domain.world.domain;
+    let refused = domain.check_publication((&staged, token), &observation);
+    assert_eq!(refused, Err(Error::InvalidBinding));
+    Ok(())
+}
+
+/// A COV1 whose producer is not the token's Observation CPN1 refuses
+/// (`InvalidBinding`): the token and the publication name the next node
+/// ordinal together, so the match between them still holds.
+#[test]
+fn a_cov1_produced_by_another_node_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (mut staged, mut observation) = staged_by(&mut case, &rows, None)?;
+    observation.reference.node_ordinal += 1;
+    let token = staged.minted.as_mut().ok_or("a minting Reserve")?;
+    token.reference.node_ordinal += 1;
+    let domain = &case.domain.world.domain;
+    let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
+    let refused = domain.check_publication((&staged, token), &observation);
+    assert_eq!(refused, Err(Error::InvalidBinding));
     Ok(())
 }
 
