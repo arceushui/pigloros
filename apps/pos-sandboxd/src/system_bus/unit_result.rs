@@ -12,15 +12,6 @@ const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
 /// The `ActiveState` values in which systemd has finished with a unit run.
 const SETTLED_STATES: [&str; 2] = ["inactive", "failed"];
-/// A unit being stopped has run its main process to its end once it is `deactivating` in one of
-/// these `SubState`s: its `Result`, `ExecMainCode` and `ExecMainStatus` are final.
-const DEACTIVATING: &str = "deactivating";
-const STOP_POST_SUB_STATES: [&str; 4] = [
-    "stop-post",
-    "final-sigterm",
-    "final-sigkill",
-    "final-watchdog",
-];
 
 /// `ExecMainCode` when systemd recorded no main exit, and the `waitid`
 /// `si_code` values it reports for a recorded one.
@@ -240,7 +231,7 @@ pub enum SystemdUnitResultError {
     /// check, so a malformed ID is reported as `InvocationIdMalformed` even
     /// for an unsettled unit. `NotSettled` therefore does not imply that the
     /// ID was well formed or matched.
-    #[error("systemd unit is {active_state:?}, not inactive, failed or past its main process")]
+    #[error("systemd unit is {active_state:?}, expected inactive or failed")]
     NotSettled { active_state: String },
     /// The unit's active state, substate or invocation changed while the result was read.
     #[error("systemd unit state changed while its result was read")]
@@ -280,14 +271,6 @@ struct UnitState {
 }
 
 impl UnitState {
-    /// Whether systemd has finished with the unit's main process: it is `inactive` or `failed`, or
-    /// it is `deactivating` in `stop-post` or a later state.
-    fn finished(&self) -> bool {
-        SETTLED_STATES.contains(&self.active_state.as_str())
-            || (self.active_state == DEACTIVATING
-                && STOP_POST_SUB_STATES.contains(&self.sub_state.as_str()))
-    }
-
     /// Whether `after` is the same run in the same unit state.
     fn same_run(&self, after: &Self) -> bool {
         self.active_state == after.active_state
@@ -305,7 +288,7 @@ impl UnitState {
         after: &Self,
         invocation_id: [u8; 16],
     ) -> Result<Self, SystemdUnitResultError> {
-        if !self.finished() {
+        if !SETTLED_STATES.contains(&self.active_state.as_str()) {
             return Err(SystemdUnitResultError::NotSettled {
                 active_state: self.active_state,
             });
@@ -395,7 +378,7 @@ impl SystemdUnitResultObservation {
         &self.unit_path
     }
 
-    /// Return the observed `ActiveState`: `inactive`, `failed`, or `deactivating`.
+    /// Return the observed `ActiveState`: `inactive` or `failed`.
     #[must_use]
     pub fn active_state(&self) -> &str {
         &self.state.active_state
@@ -433,14 +416,14 @@ impl SystemdTransientUnitTransport {
     ///
     /// One `GetAll` of the `Service` interface returns `Result`,
     /// `ExecMainCode` and `ExecMainStatus` together. A `GetAll` of the `Unit`
-    /// interface before and after must report the same finished unit state
+    /// interface before and after must report the same settled unit state
     /// (`ActiveState` and `SubState`) and `InvocationID`, and that
     /// `InvocationID` must equal `invocation_id`, the attempt's invocation
     /// captured at start. A reused unit path therefore cannot substitute a
     /// later run, or a unit that never ran. Every read targets the exact
     /// object path verified at start, never a name lookup, and nothing is
-    /// cached. The caller reads after the main exit, while the unit is still
-    /// loaded.
+    /// cached. The caller reads once the unit is inactive or failed and
+    /// while it remains loaded.
     ///
     /// Like the rest of this transport, the proxy addresses the well-known
     /// name `org.freedesktop.systemd1`. It assumes the transport's bus
@@ -1027,25 +1010,13 @@ mod tests {
         Ok(())
     }
 
-    /// A unit being stopped has run its main process to its end once it is `deactivating` in
-    /// `stop-post` or later (the hold may still run); any other `deactivating` or `active` unit is
-    /// still running its main process or killing what it left behind.
     #[tokio::test]
-    async fn a_deactivating_unit_past_its_main_process_is_settled() -> TestResult {
-        for sub_state in [
-            "stop-post",
-            "final-sigterm",
-            "final-sigkill",
-            "final-watchdog",
-        ] {
-            let unit = UnitFixture::new(vec![("deactivating".to_owned(), INVOCATION.to_vec())])
-                .with_sub_state(sub_state);
-            let observed =
-                read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await??;
-            assert_eq!(observed.active_state(), "deactivating", "{sub_state}");
-            assert_eq!(observed.invocation_id(), INVOCATION);
-        }
+    async fn a_deactivating_unit_cannot_supply_a_settled_result() -> TestResult {
         for (state, sub_state) in [
+            ("deactivating", "stop-post"),
+            ("deactivating", "final-sigterm"),
+            ("deactivating", "final-sigkill"),
+            ("deactivating", "final-watchdog"),
             ("deactivating", "stop"),
             ("deactivating", "stop-sigterm"),
             ("deactivating", "stop-sigkill"),
@@ -1149,10 +1120,10 @@ mod tests {
             );
         }
         let unit = UnitFixture::new(vec![
-            ("deactivating".to_owned(), INVOCATION.to_vec()),
-            ("deactivating".to_owned(), INVOCATION.to_vec()),
+            ("inactive".to_owned(), INVOCATION.to_vec()),
+            ("inactive".to_owned(), INVOCATION.to_vec()),
         ])
-        .with_sub_states(&["stop-post", "final-sigterm"]);
+        .with_sub_states(&["dead", "dead-resources-pinned"]);
         let observed = read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
         assert!(matches!(
             observed,

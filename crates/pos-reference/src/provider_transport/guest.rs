@@ -157,8 +157,9 @@ impl GuestProviderClient {
         })
     }
 
-    /// Run one SPX1 exchange, asking again while the provider answers
-    /// `SandboxUnavailable` (SPE1 `11`), until `window` has elapsed on `clock`.
+    /// Run one SPX1 exchange. A `SandboxUnavailable` (SPE1 `11`) refusal
+    /// checked before `window` expires on `clock` can trigger a retry after
+    /// a pause. That retry can begin after the window ends.
     ///
     /// # Errors
     /// [`GuestWaitError`]: a transport failure, or the last refusal once the window is over or
@@ -340,8 +341,9 @@ fn classify(terminal: GuestTerminal) -> Exchange<GuestExecution> {
 
 /// Ask again after an SPE1 `11` answer while `clock` is inside `window` when it arrives.
 ///
-/// The window bounds when a refused exchange is asked again. It does not bound one exchange,
-/// which the case's own deadline bounds, so one slow exchange may spend the whole window.
+/// The retry decision uses the time when the refusal is checked. A retry
+/// after the pause can start after the window. The case's own deadline
+/// bounds each exchange.
 ///
 /// The number of pauses is bounded by the window too, whatever the clock says: one pause per
 /// [`OPEN_RETRY_INTERVAL`] of it, rounded up, then one last exchange. A clock that never advances

@@ -7,11 +7,10 @@
 //! fixed installation as the root selector does, derives the case's grant
 //! commitment ([`GuestProviderClient::commitment`]) and runs the exchange
 //! with the process `MAIN_PID` over the execute socket that SIC1 names. A
-//! provider that is still opening answers SPE1 `11`; each such answer is
-//! followed by another exchange while [`EXECUTE_WINDOW`], which starts just before
-//! the first exchange, has not elapsed on the monotonic clock when it arrives.
-//! The window bounds when a refused exchange is asked again, not the length of
-//! one exchange, which the case's own deadline bounds.
+//! provider that is still opening answers SPE1 `11`. A refusal received
+//! before [`EXECUTE_WINDOW`] expires can trigger a retry after a one-second
+//! pause, even if the pause ends after the window. The window starts just
+//! before the first exchange. The case's deadline bounds each exchange.
 //!
 //! The report (`GuestProviderClient::execute_report`) is, line by line, one of:
 //!
@@ -52,8 +51,7 @@ pub(super) const INPUT_FILE: &str = "input";
 /// The staged execution is the installation's case 0.
 const CASE_ORDINAL: u16 = 0;
 
-/// How long, counted from just before the first exchange, a provider that is still opening is
-/// asked again.
+/// How long a refusal remains eligible for retry, measured from just before the first exchange.
 const EXECUTE_WINDOW: Duration = Duration::from_mins(2);
 
 /// One execute run's files and provider process, read from its arguments.
