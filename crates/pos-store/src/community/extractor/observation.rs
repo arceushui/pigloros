@@ -1000,3 +1000,27 @@ fn reachable(root: usize, edges: &[Vec<usize>]) -> BTreeSet<usize> {
     }
     seen
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{partitions, Child, MAX_COMMUNITY_DIRECT_INPUTS_V1};
+    use pos_core::Hash;
+
+    fn leaf(byte: u8) -> Child {
+        Child::Plain(*b"LEAF", Hash::from_bytes([byte; 32]))
+    }
+
+    #[test]
+    fn leaves_must_be_strictly_ascending_and_full_chunks() {
+        let ascending = [leaf(1), leaf(2), leaf(3)];
+        assert!(partitions(&[&ascending], 3));
+        assert!(!partitions(&[&ascending], 4));
+        assert!(!partitions(&[&[leaf(1), leaf(1), leaf(2)]], 3));
+        assert!(!partitions(&[&[leaf(2), leaf(1), leaf(3)]], 3));
+
+        let full = vec![leaf(9); MAX_COMMUNITY_DIRECT_INPUTS_V1];
+        let short = [leaf(250)];
+        let total = MAX_COMMUNITY_DIRECT_INPUTS_V1 as u64 + 1;
+        assert!(!partitions(&[&short, &full], total));
+    }
+}
