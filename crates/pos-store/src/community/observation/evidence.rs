@@ -38,7 +38,10 @@ use super::{distinct_members, scope_set_digest, CommunityObservationSourcesV1};
 
 /// Whether the decision rows hold the request digest of every authority row:
 /// the R9.5 `read` decisions the CPE1 commits to.
-fn holds_reads(authority: &[(TimelineId, Hash)], decisions: &[CommunityDecisionRowV1]) -> bool {
+pub(in crate::community) fn holds_reads(
+    authority: &[(TimelineId, Hash)],
+    decisions: &[CommunityDecisionRowV1],
+) -> bool {
     authority
         .iter()
         .all(|(_, request)| decisions.iter().any(|row| row.request_digest == *request))
