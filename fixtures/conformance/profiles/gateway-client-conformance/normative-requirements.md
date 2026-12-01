@@ -49,6 +49,10 @@ The path without its query names one route; any other path is outside the gramma
 | revision | `GET /v1/scenario-rooms/:room/revisions/:revision` | `scenario-room.read` |
 | previews | `POST /v1/decision-previews` | `decision-preview.create` |
 | preview | `GET /v1/decision-previews/:preview` | `decision-preview.read` |
+| preview-actions | `POST /v1/decision-previews/:preview/actions` | `world.action.v1.submit` |
+
+The `actions` and `preview-actions` routes need the same grant, `world.action.v1.submit`, so a
+provider that declares it serves both routes.
 
 An exchange whose route capability the attempt does not hold is not sent; its observation is
 `{"refused": "capability-denied"}`. The literal `{timeline}` in a path is replaced by the `id`
@@ -111,7 +115,8 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   action `create`), `scenario-room.derive` (resource `scenario-room.revision`, action `derive`),
   `scenario-room.read` (resource `scenario-room.revisions`, action `read`),
   `decision-preview.create` (resource `decision-preview`, action `create`) and
-  `decision-preview.read` (resource `decision-preview.status`, action `read`) (#305), records the
+  `decision-preview.read` (resource `decision-preview.status`, action `read`) (#305) and
+  `world.action.v1.submit` (#306), records the
   single-participant governance record `01JC0GATEWAYW90G0VERN00001`, and binds one consent of
   the fixture actor to itself, purpose `operation`, data category `timeline`, export permitted,
   so it governs `timeline.create` and a room may name it as its `privacy_export_ref`. Its
@@ -228,7 +233,10 @@ are 0.
   `temporarily-unavailable` problem; on `authorized-rooms` a Decision Preview request without
   the actor header is the `401` `unauthenticated` problem and a read of an unknown preview the
   `404` `not-found-or-unavailable` problem, and on `authorized`, which holds no Decision Preview
-  grant, a request is the `403` `unauthorized` problem (#305).
+  grant, a request is the `403` `unauthorized` problem (#305); a simulated action
+  (`POST /v1/decision-previews/:preview/actions`) on the `open` Gateway is the `401`
+  `unauthenticated` problem and on `authorized`, which holds no `world.action.v1.submit` grant,
+  the `403` `unauthorized` problem (#306).
 - **malformed** (`malformed-payload`): `cursor` with `from_seq` and `limit=101` are the `400`
   `invalid-request` problem; a Timeline ID that is not a ULID is `400` `invalid-request`;
   integer action `params` are the `422` `admission-rejected` problem, and nothing is committed;
@@ -240,7 +248,9 @@ are 0.
   `400` `invalid-request` and one of `schema_version` 2 the `400` `unsupported-version`
   problem, both before the authority decision (#305). Every request carries an `Idempotency-Key`
   (section 3), so the missing-key `400` of ADR-140 P32 cannot be sent; the body without
-  `profile_id` exercises the same refusal before the decision instead.
+  `profile_id` exercises the same refusal before the decision instead; on `authorized-rooms` a
+  simulated action naming another capability is `400` `invalid-request`, before the authority
+  decision (#306), for the same reason in place of the missing key.
 - **resource-exhaustion** (`resource-limit`): 64 root Timelines are created and the 65th is the
   `429` `resource-limit-exceeded` problem; on `authorized-erasure-held` another erasure request
   of the subject is the retryable `429` `resource-limit-exceeded` problem.
@@ -254,7 +264,10 @@ are 0.
   `unauthorized` problem, with no fallback and nothing committed; on `authorized-rooms` a
   Decision Preview of `deterministic-local-v1`, which has no installed EPF1, and one of the
   Air-Gapped `deterministic-air-gapped-v1` are the `409` `incompatible-profile` problem, with
-  no fallback and nothing recorded (#305).
+  no fallback and nothing recorded (#305); on `authorized-rooms`, which holds
+  `world.action.v1.submit`, a simulated action of a host with no installed World catalogue is
+  the `409` `incompatible-profile` problem and one of `event_type` `world.action.v2` the `400`
+  `unsupported-version` problem, with no fallback and nothing committed (#306).
 - **independent-evaluation:** the digests of a health exchange and of a created Timeline with
   its empty page.
 

@@ -1,12 +1,12 @@
 {
-  "name": "draft-simulated-action-committed",
+  "name": "simulated-action-admission-latched",
   "operation_id": "submitSimulatedAction",
   "request": {
     "path": {
       "preview_id": "01JC0GATEWAYW90PREV1EW0001"
     },
     "headers": {
-      "Idempotency-Key": "client-1-6",
+      "Idempotency-Key": "client-1-50",
       "content-type": "application/json"
     },
     "body": {
@@ -30,14 +30,16 @@
   },
   "request_valid": true,
   "response": {
-    "status": 201,
+    "status": 503,
     "body": {
-      "schema_id": "urn:pigloros:gateway:v1:schema:committed-event-receipt",
-      "timeline_id": "01JC0GATEWAYW90T1ME11NE001",
-      "event_id": "01JC0GATEWAYW9EVENT0000001",
-      "seq": 3,
-      "event_schema_id": "world.action.v1",
-      "next_cursor": "v1.0505050505050505050505050505050505050505050505050505050505050505.01JC0GATEWAYW90T1ME11NE001.4"
+      "type": "urn:pigloros:gateway:v1:problem:temporarily-unavailable",
+      "title": "Temporarily unavailable",
+      "status": 503,
+      "detail": "action receipt maintenance is not ready",
+      "instance": "/v1/decision-previews/{preview_id}/actions",
+      "code": "temporarily-unavailable",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": true
     }
   }
 }
