@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pos_core::{
-    AppendDedupScope, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1, ConsentRevokedV1,
-    EntityId, ErasureContainmentGateV1, EventDraft, EventStore, Kind, Seq, TimelineId,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    AppendDedupScope, CanonicalBytes, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1,
+    ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1, EventDraft, EventStore,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, Seq, Signature,
+    TimelineEventEnvelopeV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
+use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
 use super::{
@@ -21,6 +24,7 @@ use super::{
 };
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::sqlite::consent_revocation_checks::revocation_binding;
+use crate::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
 use crate::sqlite::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationAbortV1, ConsentRevocationAppendV1,
     ConsentRevocationIntentV1, ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1,
@@ -145,6 +149,8 @@ struct World {
     lease: LeaseFixture,
     store: SqliteStore,
     permit: ConsentAppendPermit,
+    material: SigningKeyMaterial,
+    identity: KeyIdentityV1,
     subject: EntityId,
     grantee: EntityId,
     timeline: TimelineId,
@@ -159,12 +165,15 @@ impl World {
 
     fn from_store(mut store: SqliteStore) -> Result<Self, Failure> {
         let permit = Self::bind(&mut store)?;
+        let (material, identity) = Self::register_signer(&mut store)?;
         let (lease, g1) = Self::leased(&store)?;
         let timeline = Self::journal_timeline(&mut store)?;
         Ok(Self {
             lease,
             store,
             permit,
+            material,
+            identity,
             subject: EntityId::new(),
             grantee: EntityId::new(),
             timeline,
@@ -178,6 +187,22 @@ impl World {
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         store.bind_consent_authority(permit)?;
         Ok(permit)
+    }
+
+    fn register_signer(
+        store: &mut SqliteStore,
+    ) -> Result<(SigningKeyMaterial, KeyIdentityV1), Failure> {
+        let (key, _) = pos_crypto::signing::generate_keypair();
+        let material = SigningKeyMaterial::new(key);
+        let identity = KeyIdentityV1::new("gateway-signer", KeyRoleV1::TimelineIntegritySigning, 1);
+        let mut registry = KeyRegistryStateV1::new();
+        registry.register_key(KeyRegistrationV1::new(
+            identity,
+            material.material_digest(),
+            Some(material.public_verification_key()),
+        ))?;
+        store.save_key_registry(&registry)?;
+        Ok((material, identity))
     }
 
     fn leased(store: &SqliteStore) -> Result<(LeaseFixture, ConsentLeaseGenerationV1), Failure> {
@@ -254,13 +279,42 @@ impl World {
         })
     }
 
+    fn sign(
+        &self,
+        registry: &mut KeyRegistryStateV1,
+        envelope: &TimelineEventEnvelopeV1,
+        payload: &CanonicalBytes,
+    ) -> Result<Signature, CoreError> {
+        sign_timeline_event_for_registered_role(registry, &self.material, envelope, payload)
+            .map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
+    fn append_slept(
+        &self,
+        request: &ConsentRevocationAppendRequestV1,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Outcome {
+        let sign =
+            |registry: &mut KeyRegistryStateV1,
+             envelope: &TimelineEventEnvelopeV1,
+             payload: &CanonicalBytes| self.sign(registry, envelope, payload);
+        let signing = ConsentRevocationSigningV1 {
+            identity: self.identity,
+            material_digest: self.material.material_digest(),
+            public_verification_key: self.material.public_verification_key(),
+            sign: &sign,
+        };
+        self.store
+            .append_consent_revocation(request, &signing, generation, sleep)
+    }
+
     fn append_as(
         &self,
         request: &ConsentRevocationAppendRequestV1,
         generation: ConsentLeaseGenerationV1,
     ) -> Outcome {
-        self.store
-            .append_consent_revocation(request, generation, &mut no_sleep)
+        self.append_slept(request, generation, &mut no_sleep)
     }
 
     fn append(
@@ -748,9 +802,7 @@ fn unavailable_containment_is_retried_on_the_schedule_and_never_indeterminate() 
     world.store = world.store.without_erasure_gate();
     let append = world.append_request(&request, operation_id, fence)?;
     let mut sleeps = Vec::new();
-    let outcome = world
-        .store
-        .append_consent_revocation(&append, world.g1, &mut |delay| sleeps.push(delay));
+    let outcome = world.append_slept(&append, world.g1, &mut |delay| sleeps.push(delay));
     assert_eq!(outcome, Err(Refusal::RetryBoundExhausted));
     assert_eq!(sleeps, millis(&BACKOFF_MILLIS));
     assert_eq!(world.rows()?, vec![(1, None)]);
@@ -1160,3 +1212,4 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
 }
 
 mod inventory;
+mod signing;

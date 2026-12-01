@@ -143,6 +143,11 @@ pub enum ConsentRevocationJournalErrorV1 {
     JournalBusy,
     /// The Timeline is an admitted Fork, whose Events need classified append authority.
     AdmittedFork,
+    /// The Gateway's signing identity is absent, inactive, destroyed or pending destruction.
+    ///
+    /// The refusal is rolled back and recurs on every attempt until an operator registers an
+    /// active signing identity.
+    SigningIdentityUnavailable,
     /// No row carries the operation identity.
     UnknownOperation,
     /// The outcome of the transaction is unknown, or its closure is unproved.
@@ -162,6 +167,9 @@ impl fmt::Display for ConsentRevocationJournalErrorV1 {
             Self::NoConsent => formatter.write_str("consent revocation names no grant"),
             Self::JournalBusy => formatter.write_str("consent revocation journal busy"),
             Self::AdmittedFork => formatter.write_str("consent revocation names an admitted fork"),
+            Self::SigningIdentityUnavailable => {
+                formatter.write_str("consent revocation signing identity unavailable")
+            }
             Self::UnknownOperation => formatter.write_str("consent revocation operation unknown"),
             Self::Indeterminate => formatter.write_str("consent revocation outcome indeterminate"),
             Self::RetryBoundExhausted => {
