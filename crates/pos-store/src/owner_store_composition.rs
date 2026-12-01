@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use pos_core::ConsentLeaseGenerationV1;
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rustix::fd::OwnedFd;
@@ -63,7 +64,7 @@ use crate::owner_store_mode_lock::{OwnerStoreModeLockKindV1, OwnerStoreModeLockV
 use crate::owner_store_pre_screen::OwnerStorePreScreenV1;
 use crate::sqlite::gateway_consent_lease::{
     acquire_gateway_consent_lease, commit_gateway_consent_lease_generation,
-    ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1, GatewayConsentLeaseV1,
+    GatewayConsentLeaseErrorV1, GatewayConsentLeaseV1,
 };
 
 /// How many root guards, live or retired, the process holds at most. A guard

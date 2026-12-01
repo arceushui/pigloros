@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::thread::LocalKey;
 
 use pos_core::{
-    GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1,
+    ConsentLeaseGenerationV1, GatewayModeBindingErrorV1, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1,
 };
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
@@ -29,7 +29,7 @@ use crate::owner_store_binding::{
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1::{Exclusive, Shared};
-use crate::sqlite::gateway_consent_lease::{ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1};
+use crate::sqlite::gateway_consent_lease::GatewayConsentLeaseErrorV1;
 use crate::sqlite::owner_store_binding::{FAIL_MANAGED_CLOSE, PANIC_DISPOSE, PANIC_SETUP};
 use crate::sqlite::SqliteStore;
 
