@@ -1114,6 +1114,62 @@ fn evidence_refusals() -> [Tamper; 7] {
     ]
 }
 
+/// Bytes that are no canonical record.
+const JUNK: [u8; 1] = [0xff];
+
+/// What refuses a publication whose sealed CSB1, CPV1 or CAU1 is not a
+/// record: the codec's refusal of those bytes, each alone.
+fn junk_refusals() -> [(Tamper, Option<Error>); 3] {
+    [
+        (
+            |_, _, observation| {
+                if let Some(observation) = observation {
+                    observation.evidence.scope_binding = Zeroizing::new(JUNK.to_vec());
+                }
+            },
+            CommunityScopeBindingV1::from_canonical_cbor(&JUNK).err(),
+        ),
+        (
+            |_, _, observation| {
+                if let Some(observation) = observation {
+                    observation.evidence.provenance = Zeroizing::new(JUNK.to_vec());
+                }
+            },
+            CommunityOriginalProvenanceV1::from_canonical_cbor(&JUNK).err(),
+        ),
+        (
+            |_, _, observation| {
+                if let Some(observation) = observation {
+                    observation.authority.evidence = Zeroizing::new(JUNK.to_vec());
+                }
+            },
+            CommunityAuthorityEvidenceV1::from_canonical_cbor(&JUNK).err(),
+        ),
+    ]
+}
+
+/// Sealed evidence that is not the record refuses with the codec's error and
+/// changes nothing.
+#[test]
+fn a_publication_whose_sealed_evidence_is_not_a_record_refuses() -> TestResult {
+    for (index, (tamper, codec)) in junk_refusals().into_iter().enumerate() {
+        let verdict = codec.ok_or("junk is no record")?;
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        let (mut staged, observation) = minted(&mut case, &rows, None)?;
+        let publication = publication(&case.profile, &case.policy);
+        let domain = &mut case.domain.world.domain;
+        let mut observation = Some(observation);
+        tamper(domain, &mut staged, &mut observation);
+        let before = (snapshot(domain), registered(domain)?);
+        let refused = domain.publish_reserved_pass(&SEAL, staged, publication, observation);
+        assert_eq!(refused, Err(verdict), "case {index}");
+        assert_eq!((snapshot(domain), registered(domain)?), before);
+    }
+    Ok(())
+}
+
 /// A union-role cohort key no record names, bound like the union key, so that
 /// only the key's not being named refuses.
 fn push_spare_key(observation: &mut CommunityObservationPublicationV1) -> TestResult {
