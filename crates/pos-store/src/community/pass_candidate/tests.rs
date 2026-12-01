@@ -136,18 +136,18 @@ fn position() -> TimelinePositionV1 {
     }
 }
 
-fn prepared_input(member: Hash, closure: Hash, payload: &[u8]) -> PreparedInput<'_> {
+fn prepared_input(member: Hash, closure: Hash, payload: (&[u8], u8)) -> PreparedInput<'_> {
     PreparedInput {
         member_binding_digest: member,
-        invocation_id: [8; 16],
+        invocation_id: [payload.1; 16],
         timeline_position: position(),
         output_base_ordinal: 2,
         principal_ref: reference(0x4341_0003),
         authorization_ref: reference(0x4341_0002),
         observation_snapshot_ref: reference(9),
-        observation_bytes: payload,
+        observation_bytes: payload.0,
         prior_state_schema_digest: *hash(5).as_bytes(),
-        prior_state_bytes: &payload[..payload.len() / 2],
+        prior_state_bytes: &payload.0[..payload.0.len() / 2],
         execution_profile_digest: [13; 32],
         trust_policy_snapshot_digest: [14; 32],
         deterministic_budget_id: "budget-a",
@@ -264,6 +264,7 @@ struct Tweak {
     schema: Hash,
     trace_horizon: u64,
     annotations: u64,
+    same_state: bool,
     fault: Fault,
 }
 
@@ -275,6 +276,7 @@ const fn normal() -> Tweak {
         schema: hash(5),
         trace_horizon: OUTCOME_HORIZON,
         annotations: 0,
+        same_state: false,
         fault: Fault::None,
     }
 }
@@ -332,7 +334,7 @@ fn owned(shapes: &[Shape], tweak: Tweak) -> Result<Owned, Box<dyn std::error::Er
             .collect(),
         outputs: (7_u8..)
             .take(shapes.len())
-            .map(|state| output(state, tweak.annotations))
+            .map(|state| output(if tweak.same_state { 7 } else { state }, tweak.annotations))
             .map(|made| CommunityPassWorkerOutputV1 {
                 state_schema_digest: tweak.schema,
                 ..made
@@ -346,15 +348,16 @@ fn bindings(owned: &Owned) -> Result<Vec<CommunityMemberBindingV1<'_>>, Error> {
     owned
         .entries
         .iter()
-        .map(|entry| {
+        .zip(21_u8..)
+        .map(|(entry, tuple)| {
             CommunityMemberBindingV1::new(CommunityMemberBindingInputV1 {
                 stable_entry: entry,
                 implementation: &owned.key,
                 pmf1_digest: hash(20),
                 state_schema_digest: hash(5),
-                negotiated_tuple_digest: hash(21),
+                negotiated_tuple_digest: hash(tuple),
                 initial_state_content_digest: hash(22),
-                protected_owner_binding_digest: hash(23),
+                protected_owner_binding_digest: hash(tuple + 40),
             })
         })
         .collect()
@@ -398,7 +401,8 @@ fn prepared<'a>(
         .0
         .iter()
         .zip(parts.1)
-        .map(|(binding, closure)| {
+        .zip(8_u8..)
+        .map(|((binding, closure), invocation)| {
             let root = if fault == Fault::WrongClosure {
                 hash(0x77)
             } else {
@@ -407,7 +411,7 @@ fn prepared<'a>(
             CommunityPreparedInvocationV1::new(prepared_input(
                 binding.digest(),
                 root,
-                &owned.payload,
+                (&owned.payload, invocation),
             ))
         })
         .collect()
@@ -835,8 +839,9 @@ fn the_group_and_step_nodes_carry_the_generation_horizon() -> TestResult {
 fn expected_additions(
     input: &Input<'_>,
     candidate: &CommunityPassCandidateV1,
+    horizon: u64,
 ) -> Result<CommunityGraphCountsV1, Error> {
-    let sizes = CommunityProtectionSizesV1::new(T, G)?;
+    let sizes = CommunityProtectionSizesV1::for_horizon(T, G, horizon)?;
     let none = CommunityPassGraphTermsV1::default();
     let external = input.members.iter().fold(none, |terms, member| {
         let prepared = member.prepared.to_canonical_cbor().len() as u64;
@@ -862,7 +867,7 @@ fn expected_additions(
 fn the_graph_counts_are_the_prior_counts_plus_the_additions_exactly() -> TestResult {
     run(&[shape(1, 1, 2)], &[0, 2], normal(), &|input, candidate| {
         let counts = candidate.graph_counts();
-        let expected = expected_additions(input, candidate)?;
+        let expected = expected_additions(input, candidate, GENERATION_HORIZON)?;
         assert_eq!(counts.registrations, 20 + 7);
         assert_eq!(counts.edges, 30 + 12);
         assert_eq!(counts.keys, 5);
@@ -1028,7 +1033,7 @@ fn the_measurement_and_draft_records_are_outside_the_graph_counts() -> TestResul
             .map(CommunityCandidateRecordV1::magic)
             .collect();
         assert_eq!(outside, [*b"CIV1", *b"CPN1", *b"CEB1", *b"CED1"]);
-        let expected = expected_additions(input, candidate)?;
+        let expected = expected_additions(input, candidate, GENERATION_HORIZON)?;
         assert_eq!(
             candidate.graph_counts().registrations,
             expected.registrations
@@ -1101,11 +1106,15 @@ fn the_civ1_binds_the_state_the_output_and_the_empty_draft_vector() -> TestResul
 
 #[test]
 fn the_cms1_binds_the_new_revision_and_the_registry_progress() -> TestResult {
-    run(&[shape(1, 1, 0)], &[0, 2], normal(), &|_, candidate| {
+    run(&[shape(1, 1, 0)], &[0, 2], normal(), &|input, candidate| {
         let (index, bytes) = candidate.member_progress().next().ok_or("one progress")?;
         assert_eq!(index, 1);
         let record = CommunityMemberProgressV1::from_canonical_cbor(bytes)?;
         let fields = record.as_input();
+        assert_eq!(
+            fields.member_binding_digest,
+            input.members[0].binding.digest()
+        );
         assert_eq!(
             fields.state_revision_digest,
             records(candidate)[2].logical_digest()
@@ -1145,7 +1154,19 @@ fn the_head_names_the_pass_the_members_and_the_logical_head() -> TestResult {
         let mut sorted = listed.clone();
         sorted.sort();
         assert_eq!(listed, sorted);
-        assert_eq!(listed.len(), 3);
+        let pairs: Vec<(Hash, Hash)> = (fields.member_heads.iter())
+            .map(|m| (m.member_binding_digest, m.member_progress_digest))
+            .collect();
+        let (_, bytes) = candidate.member_progress().next().ok_or("progress")?;
+        let own = private_digest(b"PiglorOS.Community.CMS1.v1", &[bytes]);
+        let binding = input.members[0].binding.digest();
+        let mut expected = vec![
+            (hash(0x80), hash(0x90)),
+            (hash(0x82), hash(0x92)),
+            (binding, own),
+        ];
+        expected.sort_by_key(|pair| pair.0);
+        assert_eq!(pairs, expected);
         Ok(())
     })
 }
@@ -1177,7 +1198,10 @@ fn the_root_carries_the_generation_horizon_and_the_counts() -> TestResult {
         assert_eq!(fields.evidence_not_after_micros, GENERATION_HORIZON);
         assert_ne!(GENERATION_HORIZON, OUTCOME_HORIZON);
         assert_eq!(fields.graph_counts, candidate.graph_counts());
-        assert_eq!(fields.roots.len(), 3);
+        assert_eq!(fields.profile_digest, hash(64));
+        let roots: Vec<Reference> = fields.roots.iter().collect::<Result<_, _>>()?;
+        let revision = decode(records(candidate)[4])?;
+        assert!(roots == [native(100), native(102), revision]);
         let sealed = candidate.seal_candidate();
         assert_eq!(fields.selected_head_digest, sealed.candidate_head_digest);
         assert_eq!(sealed.graph_root_digest, root.digest());
@@ -1324,11 +1348,14 @@ fn replay_rows(input: &Input<'_>) -> Vec<(Hash, usize)> {
     rows
 }
 
-fn replay_roster(rows: &[(Hash, usize)]) -> Vec<CommunityReplayMemberBindingV1> {
+fn replay_roster(input: &Input<'_>, rows: &[(Hash, usize)]) -> Vec<CommunityReplayMemberBindingV1> {
     rows.iter()
         .map(|row| CommunityReplayMemberBindingV1 {
             member_binding_digest: row.0,
-            negotiated_tuple_digest: hash(21),
+            negotiated_tuple_digest: input.members[row.1]
+                .binding
+                .as_input()
+                .negotiated_tuple_digest,
         })
         .collect()
 }
@@ -1356,7 +1383,7 @@ fn rebuilt_recording(
 ) -> Result<Hash, Error> {
     let evidence = evidence_of(candidate)?;
     let rows = replay_rows(input);
-    let roster = replay_roster(&rows);
+    let roster = replay_roster(input, &rows);
     let members = replay_members(&rows, &evidence, plan);
     let expected = CommunityReplayRecordingInputV1 {
         pass_key: input.reservation.pass_key,
@@ -1551,23 +1578,32 @@ fn a_trace_horizon_out_of_range_is_refused() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn narrow_horizons_are_accepted_and_size_the_artifacts_exactly() -> TestResult {
-    let narrow = 9_000;
-    let changed = |input: &Input<'_>| {
+/// The candidate's counts for a pass whose horizons are `horizon`.
+fn counts_at(
+    horizon: u64,
+) -> Result<(CommunityGraphCountsV1, CommunityGraphCountsV1), Box<dyn std::error::Error>> {
+    with_input(&[shape(0, 1, 0)], &[], normal(), &|input| {
         let evidence = CommunityPassEvidenceV1 {
-            execution_horizon_micros: narrow,
-            recording_horizon_micros: narrow,
+            execution_horizon_micros: horizon,
+            recording_horizon_micros: horizon,
             ..input.evidence
         };
         let candidate = CommunityPassCandidateV1::build(&Input { evidence, ..*input })?;
-        let sizes = CommunityProtectionSizesV1::for_horizon(T, G, narrow)?;
-        let wide = CommunityProtectionSizesV1::new(T, G)?;
-        assert!(sizes.record(100, 1).artifact_bytes < wide.record(100, 1).artifact_bytes);
-        Ok(candidate.graph_counts().artifact_bytes)
-    };
-    let bytes = with_input(&[shape(0, 1, 0)], &[], normal(), &changed)?;
-    assert!(bytes > prior_counts().artifact_bytes);
+        Ok((
+            candidate.graph_counts(),
+            expected_additions(input, &candidate, horizon)?,
+        ))
+    })
+}
+
+#[test]
+fn narrow_horizons_are_accepted_and_size_the_artifacts_exactly() -> TestResult {
+    let (narrow, expected) = counts_at(9_000)?;
+    let (wide, _) = counts_at(GENERATION_HORIZON)?;
+    assert_eq!(narrow.artifact_bytes, expected.artifact_bytes);
+    assert_eq!(narrow.registration_bytes, expected.registration_bytes);
+    assert!(narrow.artifact_bytes < wide.artifact_bytes);
+    assert_eq!(narrow.registration_bytes, wide.registration_bytes);
     Ok(())
 }
 
@@ -1778,4 +1814,205 @@ fn the_cpi1_binds_the_generation_horizon_and_the_rule_bundle() -> TestResult {
             .is_err());
         Ok(())
     })
+}
+
+#[test]
+fn the_state_records_have_their_identities_and_contents() -> TestResult {
+    run(&[shape(0, 1, 0)], &[], normal(), &|input, candidate| {
+        let all = records(candidate);
+        let content = CommunityStateContentV1::from_canonical_cbor(all[1].bytes())?;
+        assert_eq!(content.schema_digest(), hash(5));
+        assert_eq!(content.state_bytes(), [7; 64]);
+        let state_id = private_digest(b"PiglorOS.Community.CSC1.v1", &[all[1].bytes()]);
+        let revision_id = private_digest(b"PiglorOS.Community.CSR1.v1", &[all[2].bytes()]);
+        assert_eq!(
+            (all[1].logical_digest(), all[2].logical_digest()),
+            (state_id, revision_id)
+        );
+        let revision = CommunityStateRevisionV1::from_canonical_cbor(all[2].bytes())?;
+        let binding = input.members[0].binding;
+        assert_eq!(revision.as_input().member_binding_digest, binding.digest());
+        let owner = binding.as_input().protected_owner_binding_digest;
+        assert_eq!(revision.as_input().protected_owner_binding_digest, owner);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_annotation_context_names_its_member_and_its_trace_horizon() -> TestResult {
+    let tweak = Tweak {
+        trace_horizon: OUTCOME_HORIZON / 2,
+        ..normal()
+    };
+    run(&[shape(0, 1, 0)], &[], tweak, &|input, candidate| {
+        let context = candidate.annotation_contexts()[0];
+        assert_eq!(
+            context.member_binding_digest,
+            input.members[0].binding.digest()
+        );
+        assert_eq!(context.evidence_not_after_micros, OUTCOME_HORIZON / 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_group_has_its_cib1_and_its_leaves_as_children() -> TestResult {
+    run(&[shape(0, 0, 300)], &[1, 2], normal(), &|_, candidate| {
+        let all = records(candidate);
+        let leaf = |at: usize| key_of(*b"CES1", indexed(at));
+        let mut expected = vec![all[0].key()];
+        expected.extend((0..256).map(leaf));
+        assert_eq!(all[1].children(), expected);
+        let tail: Vec<_> = (256..300).map(leaf).collect();
+        assert_eq!(all[3].children()[1..], tail);
+        Ok(())
+    })
+}
+
+#[test]
+fn each_members_records_bind_its_own_values() -> TestResult {
+    run(
+        &[shape(0, 1, 0), shape(1, 1, 0)],
+        &[2],
+        normal(),
+        &|input, candidate| {
+            let all = records(candidate);
+            let member = &input.members[1];
+            let revision = CommunityStateRevisionV1::from_canonical_cbor(all[9].bytes())?;
+            let owner = member.binding.as_input().protected_owner_binding_digest;
+            assert_eq!(revision.as_input().protected_owner_binding_digest, owner);
+            let civ1 = CommunityInvocationEvidenceV1::from_canonical_cbor(all[12].bytes())?;
+            assert_eq!(civ1.as_input().invocation_id, [9; 16]);
+            let tuple = member.binding.as_input().negotiated_tuple_digest;
+            assert_eq!(civ1.as_input().negotiated_tuple_digest, tuple);
+            let first = input.members[0].binding.as_input().negotiated_tuple_digest;
+            assert_ne!(tuple, first);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn the_replay_children_follow_the_binding_digest_order() -> TestResult {
+    let shapes = [shape(0, 1, 0), shape(1, 1, 0), shape(2, 1, 0)];
+    run(&shapes, &[], normal(), &|input, candidate| {
+        let all = records(candidate);
+        let mut order: Vec<usize> = (0..3).collect();
+        order.sort_by_key(|at| input.members[*at].binding.digest());
+        let expected: Vec<_> = order
+            .iter()
+            .flat_map(|at| [all[7 * at + 5].key(), all[7 * at + 6].key()])
+            .collect();
+        let recording = candidate.replay_recording(&plan(3))?;
+        assert_eq!(recording.children(), expected);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_replay_height_follows_the_tallest_measurement() -> TestResult {
+    run(
+        &[shape(0, 1, 0), shape(1, 0, 6)],
+        &[2],
+        normal(),
+        &|_, candidate| {
+            let all = records(candidate);
+            assert_eq!((all[6].height(), all[13].height()), (5, 7));
+            assert_eq!(candidate.replay_recording(&plan(2))?.height(), 8);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn members_with_equal_state_share_a_csc1_key_but_keep_their_records() -> TestResult {
+    let tweak = Tweak {
+        same_state: true,
+        ..normal()
+    };
+    run(
+        &[shape(0, 1, 0), shape(1, 1, 0)],
+        &[2],
+        tweak,
+        &|_, candidate| {
+            let all = records(candidate);
+            assert_eq!(all[1].key(), all[8].key());
+            assert_ne!(all[2].key(), all[9].key());
+            assert_eq!(all[2].children()[0], all[9].children()[0]);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn one_invoked_member_with_a_full_retained_roster_is_refused() -> TestResult {
+    let full: Vec<u8> = (1_u8..).take(COMMUNITY_MAXIMUM_ROSTER_V1).collect();
+    let refused = build_error(&[shape(0, 1, 0)], &full, normal())?;
+    assert_eq!(refused, Some(Error::InvalidBinding));
+    let fits = &full[..COMMUNITY_MAXIMUM_ROSTER_V1 - 1];
+    assert_eq!(build_error(&[shape(0, 1, 0)], fits, normal())?, None);
+    Ok(())
+}
+
+fn counts_with(field: usize) -> CommunityGraphCountsV1 {
+    let mut values = [0, 0, 0, 1, 0, 0];
+    values[field] = u64::MAX;
+    CommunityGraphCountsV1 {
+        registrations: values[0] + u64::from(field != 0),
+        edges: values[1],
+        keys: values[2],
+        maximum_depth: values[3],
+        registration_bytes: values[4],
+        artifact_bytes: values[5],
+    }
+}
+
+#[test]
+fn every_prior_count_at_its_ceiling_is_refused_without_overflow() -> TestResult {
+    for field in 0..6 {
+        let refused = change_error(&|input| {
+            let prior = CommunityPassPriorV1 {
+                graph_counts: counts_with(field),
+                ..input.prior
+            };
+            CommunityPassCandidateV1::build(&Input { prior, ..*input }).err()
+        })?;
+        assert_eq!(refused, Some(Error::BoundsExceeded));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_draft_records_decode_to_the_empty_vector() -> TestResult {
+    run(&[shape(0, 1, 0)], &[], normal(), &|input, candidate| {
+        let all = records(candidate);
+        let fragment = CommunityEventDraftFragmentV1::from_canonical_cbor(all[7].bytes())?;
+        assert_eq!(fragment.as_input().fragment_bytes, [0x80]);
+        let manifest = CommunityEventDraftManifestV1::from_canonical_cbor(all[8].bytes())?;
+        let fields = manifest.as_input();
+        assert!(fields.pass_key == input.reservation.pass_key);
+        assert_eq!((fields.draft_count, fields.total_plaintext_bytes), (0, 1));
+        assert_eq!(fields.fragments.len(), 1);
+        assert_eq!(fields.fragments[0].fragment_digest, all[7].logical_digest());
+        assert!(fields.fragments[0].materialization == materialization());
+        Ok(())
+    })
+}
+
+#[test]
+fn the_seal_progress_digests_follow_the_member_order() -> TestResult {
+    run(
+        &[shape(0, 1, 0), shape(2, 1, 0)],
+        &[1],
+        normal(),
+        &|_, candidate| {
+            let expected: Vec<Hash> = candidate
+                .member_progress()
+                .map(|(_, bytes)| private_digest(b"PiglorOS.Community.CMS1.v1", &[bytes]))
+                .collect();
+            let listed = candidate.seal_candidate().new_member_progress_digests;
+            assert_eq!(listed.iter().collect::<Vec<_>>(), expected);
+            Ok(())
+        },
+    )
 }

@@ -295,7 +295,10 @@ impl CommunityCandidateRecordV1 {
         &self.bytes
     }
 
-    /// The logical ARD1 children, in derivation order.
+    /// The logical ARD1 children, in derivation order. A key is a logical
+    /// identity, not a unique address: two members with equal State content
+    /// share a CSC1 key, so protected records are addressed by their position
+    /// in the candidate.
     #[must_use]
     pub fn children(&self) -> &[CommunityRecordKeyV1] {
         &self.children
@@ -1636,7 +1639,7 @@ impl CommunityPassCandidateV1 {
             members: &rows,
             evidence_not_after_micros: self.recording_horizon,
         })?;
-        Ok(self.recording_record(&recording))
+        Ok(self.recording_record(&order, &recording))
     }
 
     fn replay_rows(
@@ -1656,11 +1659,11 @@ impl CommunityPassCandidateV1 {
 
     fn recording_record(
         &self,
+        order: &[usize],
         recording: &CommunityReplayRecordingV1<'_>,
     ) -> CommunityCandidateRecordV1 {
-        let children: Vec<CommunityRecordKeyV1> = self
-            .members
-            .iter()
+        let ordered = || order.iter().map(|at| &self.members[*at]);
+        let children: Vec<CommunityRecordKeyV1> = ordered()
             .flat_map(|member| {
                 [
                     key(*b"CIV1", member.evidence.digest()),
@@ -1668,9 +1671,7 @@ impl CommunityPassCandidateV1 {
                 ]
             })
             .collect();
-        let heights: Vec<u64> = self
-            .members
-            .iter()
+        let heights: Vec<u64> = ordered()
             .flat_map(|member| [1, member.measurement_height])
             .collect();
         plain(
