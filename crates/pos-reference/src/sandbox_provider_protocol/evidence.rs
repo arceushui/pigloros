@@ -638,10 +638,13 @@ impl AttemptEvidence {
             && classification.code() == termination.terminal_code
     }
 
-    /// Rule 7's chain: a first TME1 names no predecessor, and a successor
-    /// names the one verified first TME1 it copies (R9 §4.7).
+    /// Rule 7's chain: a first record names no predecessor, and a successor
+    /// names the verified first termination record it copies (R9 §4.7).
     fn chained(&self, previous: Option<&Self>) -> bool {
-        match (self.termination.fields().previous_tme1_digest, previous) {
+        match (
+            self.termination.fields().previous_termination_digest,
+            previous,
+        ) {
             (None, None) => true,
             (Some(digest), Some(previous)) => {
                 digest == previous.termination.digest()

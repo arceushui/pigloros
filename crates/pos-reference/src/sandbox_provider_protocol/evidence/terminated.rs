@@ -321,8 +321,8 @@ pub struct TerminationEvidenceFields {
     pub cancel_source: Option<CancelSource>,
     /// 24: what the terminal cleanup achieved.
     pub cleanup: CleanupRecord,
-    /// 25: the TME1 this one succeeds (R9 §4.7).
-    pub previous_tme1_digest: Option<[u8; 32]>,
+    /// 25: the digest of the predecessor in the same record format (R9 §4.7).
+    pub previous_termination_digest: Option<[u8; 32]>,
     /// 26: the terminal code; `None` is `Completed`.
     pub terminal_code: Option<TerminalCode>,
     /// 27: the provider's stdin feed after `ReleaseV1`, under ELM1 ID 16
@@ -361,7 +361,7 @@ impl TerminationEvidenceFields {
             uint_value(self.watchdog_deadline),
             optional_value(self.cancel_source, code_value),
             self.cleanup.value(),
-            optional_value(self.previous_tme1_digest.as_ref(), digest_value),
+            optional_value(self.previous_termination_digest.as_ref(), digest_value),
             optional_value(self.terminal_code, code_value),
             optional_value(self.adapter_input, TransferRecord::value),
         ]
@@ -374,7 +374,8 @@ impl TerminationEvidenceFields {
         let (contradiction, service, ending, barrier_failure) = outcome(fields)?;
         let (input, output_capture, output_transfer, local_network) = transfers(fields)?;
         let (admission, work_after, watchdog_deadline, cancel_source) = ledger(fields)?;
-        let (cleanup, previous_tme1_digest, terminal_code, adapter_input) = conclusion(fields)?;
+        let (cleanup, previous_termination_digest, terminal_code, adapter_input) =
+            conclusion(fields)?;
         let decoded = Self {
             attempt_id,
             agr1_digest,
@@ -399,7 +400,7 @@ impl TerminationEvidenceFields {
             watchdog_deadline,
             cancel_source,
             cleanup,
-            previous_tme1_digest,
+            previous_termination_digest,
             terminal_code,
             adapter_input,
         };
@@ -662,7 +663,7 @@ impl TerminationEvidence {
         }
     }
 
-    /// This TME1 is the one successor of `previous`, a verified first TME1
+    /// This is the one successor of `previous`, a verified first termination record
     /// with no output transfer: it copies every field except the `output-transfer`
     /// that is now present and incomplete, the predecessor's digest and the
     /// recomputed terminal code (R9 §4.7).
@@ -670,7 +671,7 @@ impl TerminationEvidence {
         let successor = &self.fields;
         let mut copied = previous.fields.clone();
         copied.output_transfer = successor.output_transfer;
-        copied.previous_tme1_digest = successor.previous_tme1_digest;
+        copied.previous_termination_digest = successor.previous_termination_digest;
         copied.terminal_code = successor.terminal_code;
         // A successor always has an output transfer, so requiring none of
         // `previous` also refuses a successor of a successor.

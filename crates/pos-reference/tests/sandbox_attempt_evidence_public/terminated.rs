@@ -133,7 +133,7 @@ pub(super) fn vector_a_fields() -> TestResult<TerminationEvidenceFields> {
             empty_basis: Some(CgroupEmptyBasis::Events),
             finished_at: 1_000_400_000_000,
         },
-        previous_tme1_digest: None,
+        previous_termination_digest: None,
         terminal_code: None,
         adapter_input: Some(feed(5, FEED_FINISH)),
     })

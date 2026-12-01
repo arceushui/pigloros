@@ -142,7 +142,7 @@ impl AttemptRecords {
         }
         let mut fields = stored.clone();
         fields.output_transfer = Some(transfer);
-        fields.previous_tme1_digest = Some(self.termination.digest());
+        fields.previous_termination_digest = Some(self.termination.digest());
         classified(self.requested.clone(), self.observed.clone(), fields)
     }
 
@@ -156,7 +156,11 @@ impl AttemptRecords {
     ) -> Result<TransferRecord, EvidenceFault> {
         // The stored TME1 must be a first one (no predecessor): R9 §4.7
         // then gives it no output transfer.
-        let reissuable = self.termination.fields().previous_tme1_digest.is_none()
+        let reissuable = self
+            .termination
+            .fields()
+            .previous_termination_digest
+            .is_none()
             && self.classification.code().is_none()
             && !transfer.is_some_and(|transfer| transfer.complete);
         if reissuable {
@@ -567,7 +571,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
             watchdog_deadline: self.watchdog_deadline(reached),
             cancel_source: self.cancel_source(),
             cleanup: self.cleanup_record(bound)?,
-            previous_tme1_digest: None,
+            previous_termination_digest: None,
             terminal_code: None,
             adapter_input,
         })
