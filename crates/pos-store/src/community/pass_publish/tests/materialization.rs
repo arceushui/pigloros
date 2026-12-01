@@ -1,7 +1,6 @@
 //! A Reserve that mints a materialization publishes it with its keys and
-//! metadata in one commit (#560 D1c-2b; ADR-129 R9.7 step 6, erratum items
-//! 6-9), over a real initialized domain: an empty cut of T's history, and a
-//! cut of its Events with a CES1 cohort key and retained CES1s.
+//! metadata in one commit, over a real initialized domain: an empty cut of T's
+//! history, and a cut of its Events with a CES1 cohort key and retained CES1s.
 
 use std::time::Duration;
 
@@ -276,7 +275,7 @@ const fn decision_row() -> CommunityDecisionRowV1 {
     }
 }
 
-/// The R9.5 `read` request digest of T, the one owning Timeline.
+/// The `read` request digest of T, the one owning Timeline.
 const READ_REQUEST: Hash = hash(0x90);
 
 /// The authority rows of the materialization's CPE1: one `read` per owning
@@ -725,7 +724,7 @@ fn staged_minting(
     Ok((staged, observation))
 }
 
-/// The store keys the materialization's quote counts (R11.1(4)), its first
+/// The store keys the materialization's quote counts, its first
 /// CES1 retained when `retain_first`.
 fn quoted_keys(sources: &CommunityObservationSourcesV1, retain_first: bool) -> Fallible<u64> {
     let held = sources
@@ -795,8 +794,8 @@ fn sealed_bytes(observation: &CommunityObservationPublicationV1) -> Vec<Vec<u8>>
 }
 
 /// The Reserve's eleven sealed records carry their schema label and open under
-/// the metadata key in the order the pass seals them: the CRI1, the CPR1, the two keys' CCI1s, the
-/// materialization's `expected` records, and its cohort key's CCI1.
+/// the metadata key in the order the pass seals them: the CRI1, the CPR1, the two
+/// keys' CCI1s, the materialization's `expected` records, and its cohort key's CCI1.
 fn check_sealed(
     vault: &VaultKeyV1,
     records: &[SealedMetadataV1],
@@ -1089,8 +1088,8 @@ fn later_generation(input: &mut CommunityAuthorityEvidenceInputV1) {
     input.inventory_generation += 1;
 }
 
-/// An inventory generation that moved is stale evidence (`EvidenceUnavailable`,
-/// erratum item 5), whether it is the CAU1's alone or the COA1s' alone, and
+/// An inventory generation that moved is stale evidence (`EvidenceUnavailable`),
+/// whether it is the CAU1's alone or the COA1s' alone, and
 /// nothing changes.
 #[test]
 fn a_cau1_or_coa1s_at_another_inventory_generation_refuse_as_unavailable() -> TestResult {
@@ -1305,7 +1304,7 @@ fn a_catalogued_registration_refuses_the_batch_commit() -> TestResult {
 /// A cut of T's Events publishes a CES1 cohort key besides the union key, and
 /// a CES1 an earlier materialization holds is listed without being
 /// published: the quote counts the metadata key, the CES1 cohort key and the
-/// union key (erratum item 15), and the Reserve provisions exactly those and
+/// union key, and the Reserve provisions exactly those and
 /// its failure cohort key.
 #[test]
 fn a_cut_with_events_publishes_its_cohort_keys_and_the_quoted_count() -> TestResult {
@@ -1782,7 +1781,7 @@ fn a_cohort_key_is_bound_to_one_owner_and_its_role() {
 }
 
 /// An Abort of the pass closes every cohort key its minting Reserve
-/// published, so none seals again (R16): the CES1 cohort key and the union
+/// published, so none seals again: the CES1 cohort key and the union
 /// key, which stay open until then.
 #[test]
 fn an_abort_closes_the_cohort_keys_of_the_minted_materialization() -> TestResult {
