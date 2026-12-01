@@ -3203,6 +3203,9 @@ osf_link = \"https://osf.io/example\"\n";
                     local_erasure_wake: std::sync::Arc::default(),
                     decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
                     subject_exports: crate::subject_export::SubjectExportsV1::default(),
+                    simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+                    action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(
+                    ),
                 },
                 ledger_view: LedgerView::default(),
                 ledger_write: LedgerWriteMode::Disabled,

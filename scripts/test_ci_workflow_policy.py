@@ -31,7 +31,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FILTER_PATH = ROOT / ".github" / "rust-scope.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 CODEQL_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "codeql.yml"
-RUST_CACHE_ACTION = "Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16"
+RUST_CACHE_ACTION = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 TRUSTED_MAIN_SAVE_IF = "${{ github.ref == 'refs/heads/main' }}"
 RESTORE_ONLY_SAVE_IF = "false"
 ALLOWED_NON_PR_SAVE_IFS = frozenset({TRUSTED_MAIN_SAVE_IF, RESTORE_ONLY_SAVE_IF})
@@ -274,6 +274,10 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test agent command guard",
             "run": "python scripts/test_agent_command_guard.py",
+        },
+        {
+            "name": "Test provider conformance judge",
+            "run": "python scripts/test_check_provider_conformance.py",
         },
         {
             "name": "Check ASan CI policy",
@@ -3948,7 +3952,7 @@ STATIC_LAUNCHER_JOB = {'name': 'static-launcher',
            {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
             'with': {'toolchain': '1.97.1',
                      'targets': 'x86_64-unknown-linux-musl,aarch64-unknown-linux-musl'}},
-           {'uses': 'Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16',
+           {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
             'with': {'shared-key': 'static-launcher',
                      'save-if': "${{ github.ref == 'refs/heads/main' }}"}},
            {'name': 'Install the musl and aarch64 cross toolchains',

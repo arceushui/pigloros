@@ -15,14 +15,15 @@ use std::time::Duration;
 use ciborium::Value;
 use pos_core::community_lifecycle::{
     community_catalogue_owner_reference_v1, community_observation_materialization_id_v1,
-    ArtifactRefV1, CommunityArtifactOperationV1, CommunityDurableBackendV1,
+    ArtifactRefV1, CommunityArtifactOperationV1, CommunityAuthorityEvidenceV1,
+    CommunityClockBoundV1, CommunityDecisionRowV1, CommunityDurableBackendV1,
     CommunityDurableProfileInputV1, CommunityDurableProfileV1, CommunityEventSourceV1,
     CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1,
-    CommunityNativeNodeV1, CommunityObservationSourceV1, CommunityObservationValueV1,
-    CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1, CommunityProducerBindingV1,
-    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
-    CommunityReducerBindingV1, CommunityScopeBindingV1, CommunitySourceCatalogueV1,
-    CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
+    CommunityNativeNodeV1, CommunityObjectBindingV1, CommunityObservationSourceV1,
+    CommunityObservationValueV1, CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1,
+    CommunityProducerBindingV1, CommunityProfileMemberV1, CommunityProfileRetentionV1,
+    CommunityProtectionSizesV1, CommunityReducerBindingV1, CommunityScopeBindingV1,
+    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -31,8 +32,8 @@ use pos_core::{
 };
 use pos_crypto::chain::Blake3Hasher;
 use pos_store::community::{
-    prepare_community_observation_v1, CommunityObservationBindingsV1,
-    CommunityObservationConsumerV1, CommunityObservationEventV1,
+    prepare_community_observation_v1, CommunityObservationAuthorityInputV1,
+    CommunityObservationBindingsV1, CommunityObservationConsumerV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
     CommunityObservationMaterializationV1, CommunityObservationPassV1,
@@ -1380,6 +1381,247 @@ fn evidence_records_refuse_zero_identities() -> TestResult {
             sources.evidence(input).err(),
             Some(Error::InvalidBinding)
         ));
+    }
+    Ok(())
+}
+
+const fn object(byte: u8) -> CommunityObjectBindingV1 {
+    CommunityObjectBindingV1 {
+        object_address: hash(byte),
+        artifact_digest: hash(byte.wrapping_add(0x40)),
+        registration_address: hash(byte.wrapping_add(0x80)),
+    }
+}
+
+const fn decision_row(byte: u8, authority_timeline: TimelineId) -> CommunityDecisionRowV1 {
+    CommunityDecisionRowV1 {
+        decision_digest: hash(byte),
+        request_digest: hash(byte.wrapping_add(0x10)),
+        leaf_grant_id: hash(byte.wrapping_add(0x20)),
+        authority_timeline,
+        head_seq: 3,
+        revocation_epoch: 0,
+        policy_revision: hash(0x32),
+    }
+}
+
+/// The registrations and authority rows the evidence of these tests was
+/// built over.
+type Cut<'a> = (&'a [Hash], &'a [(TimelineId, Hash)]);
+
+const fn authority_input<'a>(
+    objects: &'a [CommunityObjectBindingV1],
+    rows: &'a [CommunityDecisionRowV1],
+    (source_registrations, authority_rows): Cut<'a>,
+) -> CommunityObservationAuthorityInputV1<'a> {
+    CommunityObservationAuthorityInputV1 {
+        objects,
+        inventory_generation: 4,
+        current_premise_digest: hash(0x44),
+        decision_rows: rows,
+        recipient_identity_digest: hash(0x45),
+        clock_bound: CommunityClockBoundV1 {
+            reservation_id: 1,
+            reservation_sample_micros: 500,
+            decision_bound_micros: 600,
+        },
+        source_registrations,
+        authority_rows,
+    }
+}
+
+/// R9.7 (erratum candidate): the materialization's CAU1 is a `Control`
+/// record of `M_id` over `H(CPE1)`, with its objects and the pass's decision
+/// rows in strict ascending order whatever order the pipeline supplies.
+#[test]
+fn the_materialization_cau1_is_a_control_record_over_its_cpe1() -> TestResult {
+    let history = history(3, EVENT_TYPE, None)?;
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(&history, &installed, honest(&history, history.root))??;
+    let registrations = [hash(0xa1), hash(0xa2), hash(0xa3)];
+    let authority = [(history.root, hash(0x90))];
+    let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
+    let objects = [object(3), object(1), object(2)];
+    let rows = [
+        decision_row(2, history.root),
+        decision_row(0x80, history.root),
+        decision_row(1, history.root),
+    ];
+    let minted = sources.authority(
+        &evidence,
+        authority_input(&objects, &rows, (&registrations, &authority)),
+    )?;
+    let cau = CommunityAuthorityEvidenceV1::from_canonical_cbor(&minted.evidence)?;
+    let fields = cau.as_input();
+    assert_eq!(fields.store_incarnation, INCARNATION);
+    assert_eq!(
+        (fields.timeline, fields.generation),
+        (history.root, GENERATION)
+    );
+    assert!(fields.operation == CommunityArtifactOperationV1::Control(sources.operation_id()));
+    assert_eq!(fields.input_identity, evidence.source_proof_digest);
+    let sorted_objects: Vec<_> = [object(1), object(2), object(3)].to_vec();
+    assert!(fields.object_bindings == sorted_objects);
+    let sorted_rows = [
+        decision_row(1, history.root),
+        decision_row(2, history.root),
+        decision_row(0x80, history.root),
+    ];
+    assert!(fields.decision_rows == sorted_rows);
+    assert_eq!(fields.inventory_generation, 4);
+    assert_eq!(fields.current_premise_digest, hash(0x44));
+    assert_eq!(fields.recipient_identity_digest, hash(0x45));
+    assert_eq!(fields.clock_bound.reservation_id, 1);
+    assert_eq!(fields.clock_bound.reservation_sample_micros, 500);
+    assert_eq!(fields.clock_bound.decision_bound_micros, 600);
+    assert_eq!(fields.evidence_not_after_micros, HORIZON);
+    assert_eq!(cau.digest(), minted.evidence_digest);
+    Ok(())
+}
+
+/// The three-Event materialization of the CAU1 refusal tests.
+struct AuthorityCase {
+    sources: CommunityObservationSourcesV1,
+    evidence: CommunityObservationEvidenceV1,
+    registrations: [Hash; 3],
+    authority: [(TimelineId, Hash); 1],
+    root: TimelineId,
+}
+
+fn authority_case() -> Fallible<AuthorityCase> {
+    let history = history(3, EVENT_TYPE, None)?;
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(&history, &installed, honest(&history, history.root))??;
+    let registrations = [hash(0xa1), hash(0xa2), hash(0xa3)];
+    let authority = [(history.root, hash(0x90))];
+    let evidence = sources.evidence(evidence_input(&registrations, &authority))?;
+    Ok(AuthorityCase {
+        sources,
+        evidence,
+        registrations,
+        authority,
+        root: history.root,
+    })
+}
+
+/// The CAU1 of `case` over `objects` and `rows`.
+fn authority_error(
+    case: &AuthorityCase,
+    objects: &[CommunityObjectBindingV1],
+    rows: &[CommunityDecisionRowV1],
+) -> Option<Error> {
+    let cut = (&case.registrations[..], &case.authority[..]);
+    case.sources
+        .authority(&case.evidence, authority_input(objects, rows, cut))
+        .err()
+}
+
+/// A repeated or zero decision row, no decision row, more than 2048 decision
+/// rows, a repeated or zero object and more than 2048 objects cannot be
+/// bound; exactly 2048 objects and 2048 rows can.
+#[test]
+fn the_materialization_cau1_refuses_malformed_rows_and_keeps_its_bounds() -> TestResult {
+    let case = authority_case()?;
+    // The row whose request digest is the authority row's `read` request.
+    let row = decision_row(0x80, case.root);
+    let objects = [object(1)];
+    let address = |index: u16| {
+        let mut bytes = [1_u8; 32];
+        bytes[..2].copy_from_slice(&index.to_be_bytes());
+        Hash::from_bytes(bytes)
+    };
+    let many = |count: u16| -> Vec<_> {
+        (0..count)
+            .map(|index| CommunityObjectBindingV1 {
+                object_address: address(index),
+                ..object(1)
+            })
+            .collect()
+    };
+    let rows = |count: u16| -> Vec<_> {
+        (0..count)
+            .map(|index| CommunityDecisionRowV1 {
+                decision_digest: address(index),
+                ..row
+            })
+            .collect()
+    };
+    let same_address = [
+        object(1),
+        CommunityObjectBindingV1 {
+            artifact_digest: hash(0x71),
+            ..object(1)
+        },
+    ];
+    let zero_object = [CommunityObjectBindingV1 {
+        registration_address: Hash::zero(),
+        ..object(1)
+    }];
+    let zero_row = CommunityDecisionRowV1 {
+        leaf_grant_id: Hash::zero(),
+        ..row
+    };
+    let mut repeated = many(2048);
+    repeated.push(repeated[0]);
+    assert_eq!(authority_error(&case, &many(2048), &[row]), None);
+    assert_eq!(authority_error(&case, &objects, &rows(2048)), None);
+    for (objects, decisions, expected) in [
+        (&objects[..], vec![row, row], Error::InvalidBinding),
+        (&objects[..], vec![zero_row], Error::InvalidBinding),
+        (&objects[..], Vec::new(), Error::BoundsExceeded),
+        (&objects[..], rows(2049), Error::BoundsExceeded),
+        (&same_address[..], vec![row], Error::InvalidBinding),
+        (&zero_object[..], vec![row], Error::InvalidBinding),
+        (&many(2049)[..], vec![row], Error::BoundsExceeded),
+        (&repeated[..], vec![row], Error::InvalidBinding),
+    ] {
+        assert_eq!(authority_error(&case, objects, &decisions), Some(expected));
+    }
+    Ok(())
+}
+
+/// The CAU1's decision rows hold the R9.5 `read` request digest its CPE1
+/// commits to (the authority row's), each alone: rows of other requests, or no
+/// read row among the execute rows, refuse; the read row is admitted.
+#[test]
+fn the_materialization_cau1_needs_the_read_row_its_cpe1_commits_to() -> TestResult {
+    let case = authority_case()?;
+    let objects = [object(1)];
+    let read = decision_row(0x80, case.root);
+    let other = decision_row(1, case.root);
+    assert_eq!(authority_error(&case, &objects, &[read]), None);
+    assert_eq!(authority_error(&case, &objects, &[read, other]), None);
+    assert_eq!(
+        authority_error(&case, &objects, &[other]),
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// Evidence of another cut is refused: the CAU1 recomputes `H(CPE1)` from the
+/// registrations and authority rows it is given, so other registrations or a
+/// tampered authority row give another digest, and a cut that does not match
+/// the materialization (a short registration list, no authority row) cannot
+/// be rebuilt at all.
+#[test]
+fn the_materialization_cau1_refuses_evidence_of_another_cut() -> TestResult {
+    let case = authority_case()?;
+    let other = [hash(0xb1), hash(0xb2), hash(0xb3)];
+    let tampered = [(case.root, hash(0x91))];
+    let objects = [object(1)];
+    let rows = [decision_row(1, case.root)];
+    for cut in [
+        (&other[..], &case.authority[..]),
+        (&case.registrations[..], &tampered[..]),
+        (&case.registrations[1..], &case.authority[..]),
+        (&case.registrations[..], &case.authority[..0]),
+    ] {
+        assert_eq!(
+            case.sources
+                .authority(&case.evidence, authority_input(&objects, &rows, cut))
+                .err(),
+            Some(Error::InvalidBinding)
+        );
     }
     Ok(())
 }

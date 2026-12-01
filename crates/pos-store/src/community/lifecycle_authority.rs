@@ -974,6 +974,15 @@ impl CommunityAuthorityCallV1 {
         self.reservation.sampled_at()
     }
 
+    /// This call with its decision bound lowered to `bound` when that is earlier: a bound the
+    /// operation's own metadata owner result sets (A5.4), which the final writer then checks.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(super) fn bounded_by(mut self, bound: WallTime) -> Self {
+        self.decision_bound = self.decision_bound.min(bound);
+        self
+    }
+
     /// The R8.1(5) fit check: a `run_pass` call needs `t_r` plus the CDP1
     /// decision deadline to be at most its decision bound `B`. Every other
     /// call has no such deadline here.

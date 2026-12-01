@@ -58,6 +58,9 @@ pub mod owntracks_http;
 pub mod problem;
 pub mod revision;
 pub mod scenario_room;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+pub mod simulated_action;
 pub mod startup;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod store_installation;
@@ -1213,6 +1216,12 @@ pub struct Gateway {
     decision_previews: decision_preview::DecisionPreviewsV1,
     /// The Subject Export limits, quota and build slot (ADR-142).
     subject_exports: subject_export::SubjectExportsV1,
+    /// The installed World action registry, quota and in-flight slots of
+    /// simulated actions (ADR-141).
+    simulated_actions: simulated_action::SimulatedActionsV1,
+    /// Whether receipt maintenance lets action admission proceed (ADR-141
+    /// P38).
+    action_readiness: simulated_action::ActionAdmissionReadinessV1,
 }
 
 enum GatewayProtection {
@@ -1377,8 +1386,23 @@ fn fixture_action_registry_builder(
     bodies: impl IntoIterator<Item = EntityId>,
     authority: Option<ConsentAuthority>,
 ) -> Result<PluginRegistry, pos_runtime::RuntimeError> {
+    fixture_action_registry_for_profile(bodies, authority, "deterministic-local-v1")
+}
+
+/// [`fixture_action_registry_builder`] with its fixture evidence generated
+/// for `profile_id`; the simulated-action seam registers the mode's live
+/// profile (ADR-141 P11).
+///
+/// # Errors
+/// Returns an error when canonical body validation or fixture registration fails.
+#[cfg(test)]
+fn fixture_action_registry_for_profile(
+    bodies: impl IntoIterator<Item = EntityId>,
+    authority: Option<ConsentAuthority>,
+    profile_id: &str,
+) -> Result<PluginRegistry, pos_runtime::RuntimeError> {
     gateway_action_registry_with(bodies, authority, |registry, entry, frozen| {
-        registry.register_host_catalogue_fixture(entry, frozen, "deterministic-local-v1")
+        registry.register_host_catalogue_fixture(entry, frozen, profile_id)
     })
 }
 
@@ -2226,6 +2250,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2258,6 +2284,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2472,6 +2500,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2517,6 +2547,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2552,6 +2584,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2588,6 +2622,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2623,6 +2659,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2658,6 +2696,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3707,6 +3747,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
     }
 
@@ -3726,6 +3768,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
     }
 
@@ -3754,6 +3798,8 @@ impl Gateway {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
     }
 }
@@ -7770,6 +7816,8 @@ mod tests {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         };
         assert!(matches!(
             fail_create.create_timeline("x", None).await,
@@ -7792,6 +7840,8 @@ mod tests {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         };
         assert!(matches!(
             fail_list.create_timeline("x", None).await,
@@ -7840,6 +7890,8 @@ mod tests {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         };
         assert!(matches!(
             missing
@@ -7885,6 +7937,8 @@ mod tests {
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
+            simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
+            action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
     }
 

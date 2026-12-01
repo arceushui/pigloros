@@ -21,45 +21,36 @@ pub(crate) fn sample_new_prediction(resolve_by: &str) -> NewPrediction {
     }
 }
 
-/// Run every contract scenario against an adapter factory.
-///
-/// `make(dir)` creates a fresh empty adapter rooted at the given directory.
-/// Each sub-test gets its own instance so state never leaks.
-///
-/// # Panics
-/// On any assertion failure.
 type StoreFactory =
     dyn FnMut(&std::path::Path) -> Result<Box<dyn LedgerStore>, Box<dyn std::error::Error>>;
 
+type Case = fn(&mut dyn LedgerStore) -> Result<(), Box<dyn std::error::Error>>;
+
+const CASES: [Case; 8] = [
+    load_empty_ledger,
+    register_and_load,
+    resolve_and_load,
+    double_resolve_rejected,
+    unknown_prediction_rejected,
+    invalid_prediction_rejected,
+    multiple_predictions_preserve_order,
+    invalid_outcome_rejected,
+];
+
 pub(crate) fn run(make: &mut StoreFactory) -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = tempfile::TempDir::new()?;
-    let store = make(tmp.path())?;
-    load_empty_ledger(store.as_ref())?;
-    let tmp = tempfile::TempDir::new()?;
-    let mut store = make(tmp.path())?;
-    register_and_load(store.as_mut())?;
-    let tmp = tempfile::TempDir::new()?;
-    let mut store = make(tmp.path())?;
-    resolve_and_load(store.as_mut())?;
-    let tmp = tempfile::TempDir::new()?;
-    let mut store = make(tmp.path())?;
-    double_resolve_rejected(store.as_mut())?;
-    let tmp = tempfile::TempDir::new()?;
-    let mut store = make(tmp.path())?;
-    unknown_prediction_rejected(store.as_mut())?;
-    let tmp = tempfile::TempDir::new()?;
-    let mut store = make(tmp.path())?;
-    invalid_prediction_rejected(store.as_mut())?;
-    let tmp = tempfile::TempDir::new()?;
-    let mut store = make(tmp.path())?;
-    multiple_predictions_preserve_order(store.as_mut())?;
-    let tmp = tempfile::TempDir::new()?;
-    let mut store = make(tmp.path())?;
-    invalid_outcome_rejected(store.as_mut())?;
+    for case in CASES {
+        run_case(make, case)?;
+    }
     Ok(())
 }
 
-fn load_empty_ledger(store: &dyn LedgerStore) -> Result<(), Box<dyn std::error::Error>> {
+fn run_case(make: &mut StoreFactory, case: Case) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let mut store = make(tmp.path())?;
+    case(store.as_mut())
+}
+
+fn load_empty_ledger(store: &mut dyn LedgerStore) -> Result<(), Box<dyn std::error::Error>> {
     let ledger = store.load("2026-07-25")?;
     assert!(ledger.entries().is_empty(), "empty store -> empty ledger");
     assert!(ledger.warnings().is_empty(), "no warnings from empty store");
@@ -188,7 +179,6 @@ fn multiple_predictions_preserve_order(
     let id_a = store.register(sample_new_prediction("2026-08-01"))?;
     let id_b = store.register(sample_new_prediction("2026-09-01"))?;
     let ledger = store.load("2026-07-25")?;
-    // Unresolved sorted by resolve_by ascending.
     assert_eq!(ledger.entries().len(), 2);
     assert_eq!(ledger.entries()[0].prediction.prediction_id, id_a);
     assert_eq!(ledger.entries()[1].prediction.prediction_id, id_b);

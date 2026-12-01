@@ -99,7 +99,7 @@ BENCHMARK_TRIGGERS = {
     "workflow_dispatch": None,
 }
 TOOLCHAIN_ACTION = "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8"
-RUST_CACHE_ACTION = "Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16"
+RUST_CACHE_ACTION = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 BENCHMARK_WORKFLOW_ID = "350682006"
 BENCHMARK_JOB_ENVIRONMENT = {
     "CARGO_BUILD_JOBS": "2",

@@ -28,7 +28,6 @@ use common::{
     TestValueExt,
 };
 
-/// Commit a draft as the next Event of a synthetic prefix.
 fn commit(prefix: &mut Vec<Event>, draft: EventDraft) -> EventId {
     let id = EventId::new();
     let seq = u64::try_from(prefix.len() + 1).test_ok();
@@ -109,7 +108,6 @@ fn an_eligible_source_yields_one_whole_unit_caused_by_the_source() {
 fn derived_sources_and_legacy_records_are_never_derived_again() {
     let entity = EntityId::new();
     let mut prefix = Vec::new();
-    // Legacy Persona-emitted records carry no causation and name no source.
     commit(
         &mut prefix,
         pos_plugin_eval::draft_prediction(entity, "legacy", 0.4, "pred-0"),
@@ -182,13 +180,10 @@ fn the_budget_admits_whole_units_for_the_earliest_sources_only() {
         (prefix, ids)
     };
 
-    // Three two-draft units fit exactly in six drafts.
     let (prefix, _) = paired(3);
     assert_eq!(derive_eval_units(&prefix, &config(6)).drafts.len(), 6);
-    // Five drafts admit two whole units and never split the third.
     assert_eq!(derive_eval_units(&prefix, &config(5)).drafts.len(), 4);
 
-    // A closed budget never skips ahead to a later, smaller unit.
     let (mut prefix, ids) = paired(2);
     let late_single = source(&mut prefix, entity, PredictionOutcomeV1::Absent);
     let capped = derive_eval_units(&prefix, &config(3));
@@ -200,7 +195,6 @@ fn the_budget_admits_whole_units_for_the_earliest_sources_only() {
         ]
     );
 
-    // A smaller unit that is next in order fills the remaining budget.
     let mut prefix = Vec::new();
     let first = source(&mut prefix, entity, PredictionOutcomeV1::Observed(true));
     let second = source(&mut prefix, entity, PredictionOutcomeV1::Absent);
@@ -300,9 +294,6 @@ fn legacy_outcomes_keep_their_exact_encoding() {
     assert_eq!(decoded.evidence, None);
 }
 
-// ── ADR-024 Revision 2: quarantine of bad eligible sources ─────────────────
-
-/// A readable envelope whose version is not a number.
 fn unreadable_version() -> EventDraft {
     #[derive(serde::Serialize)]
     struct Envelope {
@@ -325,13 +316,11 @@ fn bad_eligible_sources_are_quarantined_in_check_order_and_consume_no_budget() {
     let first = source(&mut prefix, entity, PredictionOutcomeV1::Observed(true));
     let not_cbor = commit(&mut prefix, unreadable(entity));
     let bad_version = commit(&mut prefix, unreadable_version());
-    // Check 2 precedes checks 3 and 4.
     let unsupported = commit(
         &mut prefix,
         raw_source(entity, 2, f64::NAN, PredictionOutcomeV1::Absent),
     );
     let unsupported_partial = commit(&mut prefix, envelope_only(entity, 2));
-    // Check 3 precedes check 4.
     let partial = commit(
         &mut prefix,
         envelope_only(entity, PREDICTION_SOURCE_VERSION_V1),
@@ -342,7 +331,6 @@ fn bad_eligible_sources_are_quarantined_in_check_order_and_consume_no_budget() {
     );
     let last = source(&mut prefix, entity, PredictionOutcomeV1::Observed(false));
 
-    // Two whole units fit exactly; a quarantined source takes none of them.
     let derivation = derive_eval_units(&prefix, &config(4));
 
     assert_eq!(
@@ -460,8 +448,6 @@ fn negative_zero_reaches_the_metric_mapping_and_quantizes_to_zero() {
     );
 }
 
-/// The one full precedence scenario (Revision 2 Decision 0); the seam tests
-/// cover only how the host commits the pass and publishes its diagnostics.
 #[test]
 fn each_source_has_one_outcome_and_only_a_prediction_without_outcome_is_decoded() {
     use EvalIntegrityFindingKindV1::{
@@ -480,7 +466,6 @@ fn each_source_has_one_outcome_and_only_a_prediction_without_outcome_is_decoded(
         raw_source(entity, 1, 0.5, PredictionOutcomeV1::Absent),
     );
     let undecodable = commit(&mut prefix, unreadable(entity));
-    // Check 4 applies only to eligible sources.
     let out_of_range = commit(
         &mut prefix,
         raw_source(entity, 1, 2.0, PredictionOutcomeV1::Absent),

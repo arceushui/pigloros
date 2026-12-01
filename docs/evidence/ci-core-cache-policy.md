@@ -56,7 +56,7 @@ rewritten merely to eliminate Python.
 
 ## Sources
 
-- [Pinned rust-cache action metadata](https://github.com/Swatinem/rust-cache/blob/f0d9c3887740aee45f6153b24b3a6b815192ec16/action.yml)
-- [Pinned rust-cache save implementation](https://raw.githubusercontent.com/Swatinem/rust-cache/f0d9c3887740aee45f6153b24b3a6b815192ec16/src/save.ts)
+- [Pinned rust-cache action metadata](https://github.com/Swatinem/rust-cache/blob/d1527c8f67ef9af357290475d4af4b0fab8f12e0/action.yml)
+- [Pinned rust-cache save implementation](https://raw.githubusercontent.com/Swatinem/rust-cache/d1527c8f67ef9af357290475d4af4b0fab8f12e0/src/save.ts)
 - [GitHub Actions contexts](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
 - [GitHub cache access restrictions](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)

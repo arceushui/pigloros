@@ -55,8 +55,6 @@ pub struct LedgerOutcome {
     pub resolved_at: String,
 }
 
-/// Days per month (index 1-based; Feb always 28 — leap years ignored for
-/// the ledger's domain, which doesn't need perfect calendar accuracy).
 const DAYS_IN_MONTH: [u8; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 /// `YYYY-MM-DD` with real month/day ranges. Hand-rolled on purpose:
@@ -227,7 +225,6 @@ pub mod tests {
         assert_eq!(draft.event_type.as_str(), EVENT_TYPE_PREDICTION);
         let back = decode_prediction(draft.payload.as_slice())?;
         assert_eq!(back, prediction);
-        // Scenario is optional and omitted from the encoding when absent.
         let mut no_scenario = prediction;
         no_scenario.scenario = None;
         let draft = draft_prediction(EntityId::new(), &no_scenario);
