@@ -6,10 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ciborium::value::Value;
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidence, AttemptEvidenceContext, Contradiction, EffectiveLimitRecord, FdIdentity,
-    KernelObservationEvidence, LauncherReady, LauncherReadyFields, NamespaceIdentity,
-    ReceiptAuthority, RequestedConfigurationEvidence, RequestedConfigurationStatus,
-    SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
+    AttemptEvidence, AttemptEvidenceContext, AttemptEvidenceProfile, Contradiction,
+    EffectiveLimitRecord, FdIdentity, KernelObservationEvidence, LauncherReady,
+    LauncherReadyFields, NamespaceIdentity, ReceiptAuthority, RequestedConfigurationEvidence,
+    RequestedConfigurationStatus, SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
     SandboxProviderProtocolError as ProtocolError, SandboxProviderReceipt,
     SandboxProviderReceiptFields, TerminalCode, TerminationEvidence,
 };
@@ -37,13 +37,17 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
     let (historical_requested, historical_observed, historical_termination, _) =
         historical.records()?;
     historical.accepts()?;
+    let installed = AttemptEvidenceContext {
+        provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+        ..historical.context()?
+    };
     assert_eq!(
-        AttemptEvidence::verify_systemd(
+        AttemptEvidence::verify(
             historical_requested.clone(),
             historical_observed,
             historical_termination.clone(),
             None,
-            &historical.context()?
+            &installed
         ),
         Err(ProtocolError::InconsistentFields)
     );
@@ -63,13 +67,17 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
         fields.koe1_digest = observed.digest();
         fields.elm1_digest = elm1_digest(&fixture.limits)?;
         let termination = TerminationEvidence::new_systemd(&fields, Some(proof))?;
-        let context = fixture.context()?;
-        let checked = AttemptEvidence::verify_systemd(
+        let historical_context = fixture.context()?;
+        let installed = AttemptEvidenceContext {
+            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+            ..historical_context
+        };
+        let checked = AttemptEvidence::verify(
             requested.clone(),
             observed.clone(),
             termination.clone(),
             None,
-            &context,
+            &installed,
         );
         if status == RequestedConfigurationStatus::Mismatch {
             assert_eq!(checked, Err(ProtocolError::InconsistentFields));
@@ -81,7 +89,7 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
                     observed.clone(),
                     termination.clone(),
                     None,
-                    &context
+                    &historical_context
                 ),
                 Err(ProtocolError::InconsistentFields)
             );
@@ -91,17 +99,17 @@ fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
                     observed.clone(),
                     termination.clone(),
                     None,
-                    &context
+                    &installed
                 ),
                 Err(ProtocolError::InconsistentFields)
             );
             assert_eq!(
-                AttemptEvidence::verify_systemd(
+                AttemptEvidence::verify(
                     requested,
                     observed,
                     historical_termination.clone(),
                     None,
-                    &context
+                    &installed
                 ),
                 Err(ProtocolError::InconsistentFields)
             );
@@ -330,6 +338,7 @@ impl Fixture {
     fn context(&self) -> TestResult<AttemptEvidenceContext<'_>> {
         let (attempt_id, agr1_digest) = self.grant;
         Ok(AttemptEvidenceContext {
+            provider_profile: AttemptEvidenceProfile::Historical,
             attempt_id,
             agr1_digest,
             elm1_digest: self.elm1.map_or_else(|| elm1_digest(&self.limits), Ok)?,
