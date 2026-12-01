@@ -1126,9 +1126,8 @@ fn actual_bytes(
 
 #[test]
 fn a_minted_token_carries_the_quote_and_the_actual_additions() -> TestResult {
-    // Revision 10, R10.3(6): the counters grow by the records the Reserve
-    // adds, not by the quote's upper bound; revision 11, R11.3(3) and
-    // R11.4(3): the closure terms and scope rows are the quote's. The cases
+    // The counters grow by the records the Reserve adds, not by the quote's
+    // upper bound; the closure terms and scope rows are the quote's. The cases
     // hold nothing, one row of three and every row.
     for (events, retained) in [
         (0, vec![]),
@@ -1256,8 +1255,8 @@ fn deep_history() -> Fallible<(History, TimelineId)> {
 
 #[test]
 fn a_minted_token_keeps_the_cut_stage_one_read() -> TestResult {
-    // R9.7 step 6: T's chain hash at its cut and every Fork-prefix source's
-    // at its immutable Fork cut, read from the domain's own history.
+    // T's chain hash at its cut and every Fork-prefix source's at its
+    // immutable Fork cut, read from the domain's own history.
     let history = history(3, EVENT_TYPE, None)?;
     let (sources, _, token) = minted_token_of(&history, honest(&history, history.root), &[])?;
     assert_eq!(sources.cut().through_seq, token.cut.through_seq);

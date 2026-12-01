@@ -57,7 +57,6 @@ use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
 mod evidence;
-#[cfg(target_os = "linux")]
 pub(super) use evidence::holds_reads;
 #[cfg(target_os = "linux")]
 mod minted;
@@ -72,7 +71,7 @@ pub use staging::{
     CommunityObservationUnionKeyV1, CommunityStagedObservationV1, CommunityStagedRecordV1,
 };
 
-/// The Event history a materialization's CPE1 observes (ADR-129 R9.3, R9.7).
+/// The Event history a materialization's CPE1 observes.
 #[derive(Clone)]
 pub struct CommunityObservationCutV1 {
     /// `through_seq`, which must still be T's Logical Head.
@@ -493,10 +492,9 @@ fn prefix_agrees(
 }
 
 /// The chain hash at T's cut (`tip`, already read) and at every Fork-prefix
-/// source's immutable Fork cut: the compare the Reserve writer repeats.
-/// `None` when a source's hash cannot be read; a store that served
-/// every other read of this prefix gives no such case, so it is the same
-/// refusal as an unreadable tip.
+/// source's immutable Fork cut: the compare the Reserve writer repeats. `None`
+/// when a source's hash cannot be read, which is the same refusal as an
+/// unreadable tip.
 fn observed_cut(
     events: &dyn EventStore,
     segments: &[(TimelineId, u64)],

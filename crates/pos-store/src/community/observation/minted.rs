@@ -1,10 +1,6 @@
-//! The counted facts of a minted materialization.
-//!
-//! The Reserve writer takes a [`CommunityMintedObservationV1`] and adds its
-//! counted facts in the Reserve transaction; the publication cannot recompute
-//! them (see `CommunityObservationPublicationV1`). The pipeline derives them
-//! here, from the same stage-1 facts and the same quote function the planner
-//! priced the pass with, so the token and the quote cannot drift.
+//! The counted facts of a minted materialization, derived from the same stage-1
+//! facts and quote function the planner priced the pass with, so the token and
+//! the quote cannot drift.
 
 use pos_core::community_lifecycle::{
     CommunityLifecycleErrorV1 as Error, CommunityProtectionSizesV1, CommunitySharedCountsV1,
@@ -19,25 +15,18 @@ use crate::community::pass_writer::CommunityMintedObservationV1;
 impl CommunityObservationSourcesV1 {
     /// The token a Reserve that mints this materialization carries.
     ///
-    /// `retained` is the one set of CES1s an earlier materialization holds:
-    /// the same slice the pipeline gives
-    /// [`Self::protect_sources`],
-    /// and it is the pipeline's to filter by the evidence horizon first:
-    /// nothing here judges a retained CES1's horizon.
+    /// `retained` is the set of CES1s an earlier materialization holds, the
+    /// same slice given to [`Self::protect_sources`]; the caller filters it by
+    /// horizon first, as nothing here judges a retained CES1's horizon.
     /// `sizes` is the pass quote's ([`Self::quote_terms`]) and `records` are
     /// the stage-2 records minted from this same value at the allocated
-    /// producer ordinal; the publication binds the Observation CPN1 to the
-    /// token, so records of another value are refused there.
+    /// producer ordinal.
     ///
-    /// The token's `graph`, `rows` and `scope` are the quote's. Its `graph`
-    /// is therefore measured at the 9-byte unallocated ordinal, an upper
-    /// bound, while its `additions` are the actual counts of `records`: the
-    /// Observation row's nodes, edges and bytes, less the bytes of every
-    /// CES1 in `retained`, which this materialization does not write again.
-    /// Its declared inputs are 0, as a V1 pass's are; that is not stated for
-    /// a materialization and is unconfirmed. Its `scope_reference` is the
-    /// digest of the typed ref the pass's CIR1 names the Observation CPN1
-    /// by; its horizon and cut are the ones stage 1 minted and read.
+    /// The token's `graph`, `rows` and `scope` are the quote's, so `graph` is
+    /// measured at the 9-byte unallocated ordinal, an upper bound. Its
+    /// `additions` are the actual counts of `records` less the bytes of every
+    /// CES1 in `retained`, and its declared inputs are 0. Its horizon and cut
+    /// are the ones stage 1 minted and read.
     ///
     /// # Errors
     /// `InvalidBinding` when `retained` names a CES1 that is not a row of
