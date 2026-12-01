@@ -180,7 +180,7 @@ impl MemoryCommunityDomainV1 {
     ///
     /// # Errors
     /// Returns `InvalidBinding` for a CDP1 other than the one the pass was
-    /// reserved under and for a key or record the codecs refuse,
+    /// reserved under and for a key or Reserve record the codecs refuse,
     /// `EvidenceUnavailable` for a missing selection, key policy or pass
     /// state and for an inventory generation or CSI1 that moved since the
     /// call read them, `StaleGeneration` and `ContextClosed` as
@@ -195,8 +195,10 @@ impl MemoryCommunityDomainV1 {
     /// and a retained CES1 whose catalogue row is another class or digest.
     /// `EvidenceUnavailable` also covers a CAU1 or a COA1 of another
     /// inventory generation (checked before the CAU1's other fields), a
-    /// retained CES1 nobody catalogued and a Timeline without
-    /// pass state. `StaleFrontier` is the extractor's, for a head that is not
+    /// retained CES1 nobody catalogued and a Timeline without pass state.
+    /// A sealed CSB1, CPV1 or CAU1 that is not a record is refused with the
+    /// codec's error (`InvalidEncoding`, or `BoundsExceeded` for oversized
+    /// bytes). `StaleFrontier` is the extractor's, for a head that is not
     /// the CRI1's expected head, and the extractor's other refusals pass
     /// through. `Conflict` also covers a registration the catalogue already
     /// holds. The domain is unchanged.
