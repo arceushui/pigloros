@@ -15,7 +15,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -108,10 +108,24 @@ impl InstalledActionCatalogueV1 for NoInstalledActionCatalogueV1 {
 ///
 /// A shared atomic state: every composition starts ready, and only the
 /// receipt-maintenance supervisor of `serve` latches it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ActionAdmissionReadinessV1 {
     latched: Arc<AtomicBool>,
     claimed: Arc<AtomicBool>,
+    family: u64,
+}
+
+/// The next family identity; an identity is never reused in a process.
+static NEXT_FAMILY: AtomicU64 = AtomicU64::new(0);
+
+impl Default for ActionAdmissionReadinessV1 {
+    fn default() -> Self {
+        Self {
+            latched: Arc::default(),
+            claimed: Arc::default(),
+            family: NEXT_FAMILY.fetch_add(1, Ordering::Relaxed),
+        }
+    }
 }
 
 impl ActionAdmissionReadinessV1 {
@@ -121,8 +135,14 @@ impl ActionAdmissionReadinessV1 {
     }
 
     /// The identity of this Gateway and its clones.
-    pub(crate) fn family(&self) -> usize {
-        Arc::as_ptr(&self.claimed).addr()
+    pub(crate) const fn family(&self) -> u64 {
+        self.family
+    }
+
+    /// Whether the receipt maintenance of this Gateway and its clones is
+    /// claimed.
+    pub(crate) fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
     }
 
     /// Whether this call is the first claim of the receipt maintenance of

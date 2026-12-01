@@ -372,10 +372,31 @@ async fn a_gateway_and_its_clones_run_one_worker() -> Result<(), String> {
     let clone = gateway.clone();
     let second = spawn_receipt_maintenance(&clone, hold_action_admission(&clone));
     assert!(first.task.is_some() && second.task.is_none());
+    assert!(wait_ready(&gateway).await);
+    discard(hold_action_admission(&clone));
+    assert!(gateway.action_readiness.admission_ready());
     second.stop().await;
     first.stop().await;
     drop(clone);
     finish(gateway).await
+}
+
+/// The token of `old`, which is shut down and dropped.
+async fn retire(old: Gateway) -> Result<ReceiptMaintenanceHeldV1, String> {
+    let stale = hold_action_admission(&old);
+    finish(old).await?;
+    Ok(stale)
+}
+
+#[tokio::test]
+async fn a_token_of_a_dropped_gateway_is_refused_by_a_new_one() -> Result<(), String> {
+    let stale = retire(memory_gateway()?).await?;
+    let new = memory_gateway()?;
+    let refused = spawn_receipt_maintenance(&new, stale);
+    assert!(refused.task.is_none());
+    assert!(new.action_readiness.admission_ready());
+    refused.stop().await;
+    finish(new).await
 }
 
 #[tokio::test]

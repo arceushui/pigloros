@@ -366,13 +366,16 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
 /// and the Gateway unclaimed, so a later hold can still spawn.
 #[must_use]
 pub struct ReceiptMaintenanceHeldV1 {
-    family: usize,
+    family: u64,
 }
 
 /// Hold `gateway`'s action admission unready until the supervisor's first
-/// pass succeeds. The supervisor does not run yet.
+/// pass succeeds. The supervisor does not run yet. A Gateway whose worker is
+/// already claimed keeps its admission as it is.
 pub fn hold_action_admission(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
-    gateway.action_readiness.set_ready(false);
+    if !gateway.action_readiness.is_claimed() {
+        gateway.action_readiness.set_ready(false);
+    }
     ReceiptMaintenanceHeldV1 {
         family: gateway.action_readiness.family(),
     }
