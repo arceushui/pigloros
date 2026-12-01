@@ -404,29 +404,15 @@ fn ces_phase(
     (retain_first, facts): (bool, KeyFacts),
 ) -> Fallible<CesPhase> {
     let Some(first) = sources.event_sources().next() else {
-        let held = sources.protect_sources(&mut [], &[], COB)?;
-        return Ok(CesPhase {
-            held,
-            key: None,
-            retained: Vec::new(),
-            catalogued: Vec::new(),
-            scope: None,
-        });
+        return empty_ces_phase(sources);
     };
-    let scope = CommunityEventSourceV1::from_canonical_cbor(first)?
-        .as_input()
-        .source_scope_binding_digest;
+    let scope = source_scope(first)?;
     let bound = (
         facts.ces_authority.unwrap_or(READ_REQUEST),
         facts.ces_scope.unwrap_or(scope),
     );
     let mut key = cohort_key(sources, scope, &CES_KINDS, (None, bound))?;
-    let (retained, catalogued): (Vec<_>, Vec<_>) = if retain_first {
-        let (source, row) = retained_of(&mut key, first)?;
-        (vec![source], vec![row])
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (retained, catalogued) = retained_first(&mut key, first, retain_first)?;
     let mut keys = [CommunityObservationSourceKeyV1 {
         timeline: target(),
         key: &mut key,
@@ -439,6 +425,42 @@ fn ces_phase(
         catalogued,
         scope: Some(scope),
     })
+}
+
+/// The CES1 phase of a cut with no events.
+fn empty_ces_phase(sources: &CommunityObservationSourcesV1) -> Fallible<CesPhase> {
+    let held = sources.protect_sources(&mut [], &[], COB)?;
+    Ok(CesPhase {
+        held,
+        key: None,
+        retained: Vec::new(),
+        catalogued: Vec::new(),
+        scope: None,
+    })
+}
+
+/// The scope set digest of the CES1 `source`.
+fn source_scope(source: &[u8]) -> Fallible<Hash> {
+    Ok(CommunityEventSourceV1::from_canonical_cbor(source)?
+        .as_input()
+        .source_scope_binding_digest)
+}
+
+/// The CES1 `first` as held by an earlier materialization, with its
+/// catalogue row, when `retain_first`; nothing otherwise.
+fn retained_first(
+    key: &mut CommunityArtifactProtectorV1,
+    first: &[u8],
+    retain_first: bool,
+) -> Fallible<(
+    Vec<CommunityRetainedSourceV1>,
+    Vec<ArtifactRegistrationCatalogRowV1>,
+)> {
+    if !retain_first {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let (source, row) = retained_of(key, first)?;
+    Ok((vec![source], vec![row]))
 }
 
 /// The union records protected under `union`, with the CAU1 over them, and
@@ -505,14 +527,7 @@ fn built_publication(
     let registrations = ces.held.registrations();
     let Evidenced { evidence, records } =
         evidenced(domain, sources, (plan.ordinal, &registrations))?;
-    let request = community_event_source_authority_digest_v1(&authority_rows())?;
-    let bound = (plan.keys.union_authority.unwrap_or(request), hash(0x71));
-    let mut key = union_key(
-        sources,
-        evidence.scope_binding_digest,
-        plan.identified,
-        bound,
-    )?;
+    let mut key = bound_union_key(sources, &evidence, &plan)?;
     let (authority, staged) =
         staged_of(domain, sources, (&evidence, &records), (&mut key, ces.held))?;
     let publication = CommunityObservationPublicationV1 {
@@ -532,6 +547,22 @@ fn built_publication(
         keys: ces.key.into_iter().chain([key]).collect(),
     };
     Ok((publication, ces.catalogued))
+}
+
+/// The union cohort key `plan` binds to the authority request digest.
+fn bound_union_key(
+    sources: &CommunityObservationSourcesV1,
+    evidence: &CommunityObservationEvidenceV1,
+    plan: &Plan,
+) -> Fallible<CommunityArtifactProtectorV1> {
+    let request = community_event_source_authority_digest_v1(&authority_rows())?;
+    let bound = (plan.keys.union_authority.unwrap_or(request), hash(0x71));
+    union_key(
+        sources,
+        evidence.scope_binding_digest,
+        plan.identified,
+        bound,
+    )
 }
 
 /// A Reserve that mints the observation `publication` carries.
@@ -577,22 +608,8 @@ fn minted_keyed(
     (identified, retain_first): (Option<[u8; 16]>, bool),
     keys: KeyFacts,
 ) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
-    let ordinal = case
-        .domain
-        .world
-        .domain
-        .burn_materialization_ordinal(&SEAL)?;
-    let sources = observed_sources(case, rows)?;
-    let plan = Plan {
-        ordinal,
-        identified,
-        retain_first,
-        keys,
-    };
-    let observation = publication_of(case, &sources, plan)?;
-    let input = minting_input(case, &observation)?;
-    let staged = case.domain.world.domain.stage_reserve(input)?;
-    Ok((staged, observation))
+    let (sources, plan) = minting_plan(case, rows, (identified, retain_first), keys)?;
+    staged_minting(case, &sources, plan)
 }
 
 /// [`minted`] with the first CES1 held by an earlier materialization when
@@ -606,23 +623,47 @@ fn minted_over(
     CommunityObservationPublicationV1,
     u64,
 )> {
+    let keys = KeyFacts::default();
+    let (sources, plan) = minting_plan(case, rows, (identified, retain_first), keys)?;
+    let quoted = quoted_keys(&sources, retain_first)?;
+    let (staged, observation) = staged_minting(case, &sources, plan)?;
+    Ok((staged, observation, quoted))
+}
+
+/// The observed sources of `rows` and the plan over a freshly burned
+/// materialization ordinal.
+fn minting_plan(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    (identified, retain_first): (Option<[u8; 16]>, bool),
+    keys: KeyFacts,
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
     let ordinal = case
         .domain
         .world
         .domain
         .burn_materialization_ordinal(&SEAL)?;
     let sources = observed_sources(case, rows)?;
-    let quoted = quoted_keys(&sources, retain_first)?;
     let plan = Plan {
         ordinal,
         identified,
         retain_first,
-        keys: KeyFacts::default(),
+        keys,
     };
-    let observation = publication_of(case, &sources, plan)?;
+    Ok((sources, plan))
+}
+
+/// The publication of `sources` under `plan` and the Reserve that mints it,
+/// staged.
+fn staged_minting(
+    case: &mut Case<'_>,
+    sources: &CommunityObservationSourcesV1,
+    plan: Plan,
+) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
+    let observation = publication_of(case, sources, plan)?;
     let input = minting_input(case, &observation)?;
     let staged = case.domain.world.domain.stage_reserve(input)?;
-    Ok((staged, observation, quoted))
+    Ok((staged, observation))
 }
 
 /// The store keys the materialization's quote counts (R11.1(4)), its first
