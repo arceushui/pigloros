@@ -106,8 +106,8 @@ impl MemoryCommunityDomainV1 {
     /// decision rows or `input_identity`), a cohort key bound to no decision,
     /// and a retained CES1 whose catalogue row is of another class or digest.
     /// `EvidenceUnavailable` for a CAU1 or a COA1 of another inventory
-    /// generation (checked first, so a generation that moved is never a
-    /// misbinding), a retained CES1 nobody catalogued and a Timeline without
+    /// generation (the first of the binding checks, so a generation that
+    /// moved is never a misbinding of the records), a retained CES1 nobody catalogued and a Timeline without
     /// pass state. `StaleFrontier` (the extractor's) for a head that is not
     /// the CRI1's expected head, and the extractor's other refusals. The
     /// codec's refusal for a sealed CSB1, CPV1 or CAU1 that is not a record.
@@ -143,7 +143,7 @@ impl MemoryCommunityDomainV1 {
     /// Every check the domain makes on the publication itself, before the
     /// extractor reads its records, in this order: the sealed CSB1, CPV1
     /// and CAU1 decoded (the codec's refusal for bytes that are not the
-    /// record), the counts and sealed evidence, the CAU1's generation and the
+    /// record), the counts and sealed evidence, then the CAU1's generation and the
     /// sealed records' bindings, then the catalogued retained CES1s. The
     /// CPE1's `authority_request_digest` it derives is the extractor's.
     pub(super) fn check_publication(
