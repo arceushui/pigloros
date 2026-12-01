@@ -7,8 +7,8 @@ use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use ulid::Ulid;
 
 use super::{
-    grant_exists, revocation_binding, revocation_exists, sql_integer, stitched_segments, Refusal,
-    BINDING_DOMAIN,
+    grant_exists, revocation_binding, revocation_exists, revocation_names_session, sql_integer,
+    stitched_segments, Refusal, BINDING_DOMAIN,
 };
 use crate::sqlite::consent_revocation_types::ConsentRevocationRequestV1 as Request;
 use crate::sqlite::SqliteStore;
@@ -177,5 +177,45 @@ fn a_grant_of_another_type_at_the_sequence_is_not_a_grant() -> TestResult {
         revocation_exists(&store.conn, &segments, &named),
         Err(Refusal::Corrupt)
     );
+    Ok(())
+}
+
+fn revoked_bytes(subject: EntityId, grantee: EntityId, grant_seq: u64) -> Result<Vec<u8>, Failure> {
+    let revoked = ConsentRevokedV1 {
+        subject_id: subject,
+        grantee_id: grantee,
+        grant_seq,
+        fence_seq: 7,
+    };
+    Ok(revoked.encode()?.as_slice().to_vec())
+}
+
+fn names_session(subject: EntityId, grantee: EntityId, grant_seq: u64) -> Result<bool, Failure> {
+    let payload = revoked_bytes(subject, grantee, grant_seq)?;
+    let named = request(TimelineId::from_ulid(Ulid::from_bytes([3; 16])), entity(16));
+    Ok(revocation_names_session(&payload, &named).map_err(|_| "corrupt")?)
+}
+
+#[test]
+fn a_revocation_matching_subject_grantee_and_grant_names_the_session() -> TestResult {
+    assert!(names_session(entity(0), entity(16), 1)?);
+    Ok(())
+}
+
+#[test]
+fn a_revocation_of_another_subject_does_not_name_the_session() -> TestResult {
+    assert!(!names_session(entity(40), entity(16), 1)?);
+    Ok(())
+}
+
+#[test]
+fn a_revocation_of_another_grantee_does_not_name_the_session() -> TestResult {
+    assert!(!names_session(entity(0), entity(40), 1)?);
+    Ok(())
+}
+
+#[test]
+fn a_revocation_of_another_grant_does_not_name_the_session() -> TestResult {
+    assert!(!names_session(entity(0), entity(16), 2)?);
     Ok(())
 }
