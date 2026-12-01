@@ -1423,17 +1423,27 @@ HARDENING_MOUNT_POINTS = {
 }
 # The mount points that transient_unit.rs names as constants, by constant, as image paths.
 TRANSIENT_UNIT_MOUNT_POINTS = {"LAUNCHER_DESTINATION": ".pigloros/release-launcher", "WORK_MOUNT_PATH": "work"}
-# What the evidence image holds, for the properties above and these constants.
-ROOT_MOUNT_POINTS = {point for points in HARDENING_MOUNT_POINTS.values() for point in points} | set(
-    TRANSIENT_UNIT_MOUNT_POINTS.values())
+ROOT_DIRECTORY_MOUNT_POINTS = {
+    point for points in HARDENING_MOUNT_POINTS.values() for point in points
+} | {TRANSIENT_UNIT_MOUNT_POINTS["WORK_MOUNT_PATH"]}
+ROOT_FILE_MOUNT_POINT = TRANSIENT_UNIT_MOUNT_POINTS["LAUNCHER_DESTINATION"]
 
 
 class ImageMountPointTests(unittest.TestCase):
-    def test_the_evidence_image_holds_exactly_the_mount_points_of_the_unit(self):
+    def test_the_evidence_image_provisions_required_mount_points_with_the_right_types(self):
         script = (ROOT / "deploy/nixos/qemu-evidence/build-images.sh").read_text()
-        created = set(re.findall(r'"\$\{work\}/tree/([^"]+)"', script))
-        # Exact paths, not substrings: "tmp" is not satisfied by "var/tmp".
-        self.assertEqual(ROOT_MOUNT_POINTS - created, set())
+        commands = script.replace("\\\n", "")
+        mkdir_arguments = re.findall(r"^mkdir -p (.+)$", commands, re.M)
+        directories = {
+            path
+            for arguments in mkdir_arguments
+            for path in re.findall(r'"\$\{work\}/tree/([^"]+)"', arguments)
+        }
+        file_placeholders = set(re.findall(r'^: >"\$\{work\}/tree/([^"]+)"$', commands, re.M))
+        self.assertLessEqual(ROOT_DIRECTORY_MOUNT_POINTS, directories)
+        self.assertTrue(ROOT_DIRECTORY_MOUNT_POINTS.isdisjoint(file_placeholders))
+        self.assertIn(ROOT_FILE_MOUNT_POINT, file_placeholders)
+        self.assertNotIn(ROOT_FILE_MOUNT_POINT, directories)
 
     def test_every_hardening_property_is_classified(self):
         source = (ROOT / "apps/pos-sandboxd/src/hardening.rs").read_text()

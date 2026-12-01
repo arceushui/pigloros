@@ -96,7 +96,7 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
             DERIVE.trace_names([(9, "launcher")], {1: "read"})
 
     def test_a_malformed_audit_line_fails(self) -> None:
-        for line in ["", "12", "12 ", "x launcher", " 12 launcher"]:
+        for line in ["", "12", "12 ", "x launcher", " 12 launcher", "١٢ launcher", "² launcher"]:
             with self.subTest(line=line), self.assertRaises(SystemExit):
                 DERIVE.parse_audit([line])
 
@@ -120,10 +120,11 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
             others = trace | (default - omitted)
             self.assertTrue(extras.isdisjoint(others | omitted), architecture)
             listed = names(f"guest-syscalls-{architecture}.txt")
-            self.assertEqual(listed, others | extras | hold, architecture)
+            self.assertEqual(listed, others | extras, architecture)
+            self.assertLessEqual(hold, listed, architecture)
 
     def test_a_malformed_table_line_fails(self) -> None:
-        for line in ["", "12", "12 a b", "x read"]:
+        for line in ["", "12", "12 a b", "x read", "١٢ read", "² read"]:
             with self.subTest(line=line), self.assertRaises(SystemExit):
                 read_table_of(line + "\n")
 

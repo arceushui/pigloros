@@ -4,14 +4,14 @@ use ciborium::value::Value;
 
 use super::{service, service_value, TerminationEvidenceFields};
 use crate::sandbox_provider_protocol::codec::{
-    array, bytes_value, id16, text_value, uint, uint_value,
+    array, bool_value, bytes_value, id16, text, text_value, uint, uint_value,
 };
-use crate::sandbox_provider_protocol::evidence::{consistent, u32_in, Result};
+use crate::sandbox_provider_protocol::evidence::{consistent, u32_in, Result, STOP_TIMEOUT_USEC};
 use crate::sandbox_provider_protocol::{
     SandboxProviderProtocolError, ServiceFacts, WATCHDOG_GRACE_NS,
 };
 
-const STOP_TIMEOUT_NS: u64 = 60_000_000_000;
+const STOP_TIMEOUT_NS: u64 = STOP_TIMEOUT_USEC * 1_000;
 
 /// The manager observations that distinguish a runtime timeout from a stop timeout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,12 +58,13 @@ impl RuntimeTimeoutProof {
         let [started, running_checked, running_state, running_result] = array::<4>(running)?;
         let [stop_post_checked, stop_post_state, control_pid, stop_post_service] =
             array::<4>(stop_post)?;
-        consistent(
-            *running_state == text_value("running")
-                && *running_result == uint_value(0)
-                && *stop_post_state == text_value("stop-post")
-                && *settings == profile(),
-        )?;
+        let state = (
+            text(running_state)?,
+            uint(running_result)?,
+            text(stop_post_state)?,
+        );
+        let settings_match = profile_matches(settings)?;
+        consistent(state == ("running", 0, "stop-post") && settings_match)?;
         Ok(Self {
             invocation_id: id16(invocation)?,
             running_started_at: monotonic(started)?,
@@ -91,7 +92,7 @@ impl RuntimeTimeoutProof {
             && fields.terminal.as_ref().is_some_and(|terminal| {
                 start <= running
                     && running <= terminal.observed_at
-                    && terminal.observed_at <= checked
+                    && (terminal.observed_at..=fields.cleanup.finished_at).contains(&checked)
                     && start <= exit
                     && exit <= terminal.observed_at
             })
@@ -106,16 +107,53 @@ fn monotonic(value: &Value) -> Result<NonZeroU64> {
     NonZeroU64::new(uint(value)?).ok_or(SandboxProviderProtocolError::FieldOutOfBounds)
 }
 
+const REQUIRED_PROFILE: (&str, &str, &str, &str, u64, &str, bool, bool) = (
+    super::super::TERMINAL_HOLD_SERVICE_TYPE,
+    "main",
+    "none",
+    "no",
+    0,
+    "terminate",
+    false,
+    false,
+);
+
 /// The effective service settings required for the timer ordering inference.
 fn profile() -> Value {
+    let (
+        service_type,
+        exit_type,
+        notify_access,
+        restart,
+        watchdog_usec,
+        stop_failure_mode,
+        reload,
+        extend,
+    ) = REQUIRED_PROFILE;
     Value::Array(vec![
-        text_value(super::super::TERMINAL_HOLD_SERVICE_TYPE),
-        text_value("main"),
-        text_value("none"),
-        text_value("no"),
-        uint_value(0),
-        text_value("terminate"),
-        Value::Bool(false),
-        Value::Bool(false),
+        text_value(service_type),
+        text_value(exit_type),
+        text_value(notify_access),
+        text_value(restart),
+        uint_value(watchdog_usec),
+        text_value(stop_failure_mode),
+        Value::Bool(reload),
+        Value::Bool(extend),
     ])
+}
+
+fn profile_matches(value: &Value) -> Result<bool> {
+    let [service_type, exit_type, notify_access, restart, watchdog_usec, stop_failure_mode, reload, extend] =
+        array::<8>(value)?;
+    let observed = (
+        text(service_type)?,
+        text(exit_type)?,
+        text(notify_access)?,
+        text(restart)?,
+        uint(watchdog_usec)?,
+        text(stop_failure_mode)?,
+        bool_value(reload)?,
+        bool_value(extend)?,
+    );
+    Ok(observed == REQUIRED_PROFILE)
 }

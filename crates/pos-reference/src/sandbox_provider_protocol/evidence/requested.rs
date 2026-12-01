@@ -7,7 +7,7 @@ use ciborium::value::Value;
 
 use super::{
     code, code_value, consistent, digest, digest_value, open, optional, optional_value, seal,
-    Result,
+    Result, STOP_TIMEOUT_USEC,
 };
 use crate::sandbox_provider_protocol::codec::{
     array, bool_value, bytes_value, id16, require_canonical_order, text, text_value, uint,
@@ -34,7 +34,6 @@ const STOP_POST: &str = "ExecStopPost";
 const STOP_TIMEOUT: &str = "TimeoutStopUSec";
 const LAUNCHER_PATH: &str = "/.pigloros/release-launcher";
 const HOLD_MODE: &str = "terminal-hold";
-const STOP_TIMEOUT_USEC: u64 = 60_000_000;
 /// Read back as `ExtraFileDescriptorNames` (`as`) under this name.
 const EXTRA_FILE_DESCRIPTORS: &str = "ExtraFileDescriptors";
 /// The three R10 stdio descriptors: requested as `h` (code 10), and each

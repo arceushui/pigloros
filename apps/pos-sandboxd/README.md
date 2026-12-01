@@ -320,9 +320,10 @@ channel peer not the provider, 68 adapter not a regular file, 69 launcher or
 adapter identity unreadable, 70 `ReadyV1` not sent, 71 `ReleaseV1` not received,
 72 `ReleaseV1` rejected, 73 adapter exec failed, 74 adapter ELF header
 unreadable, 75 adapter not a 64-bit little-endian ELF executable for this
-architecture, and 100 plus the OS error number when the adapter could not be
-opened beneath the root (102 is a missing adapter). Any other mode failure
-exits 1 and a usage error 2.
+architecture, and 100 plus the Linux error number when the adapter could not be
+opened beneath the root and the number is in 1 through 133 (102 is a missing
+adapter). An open failure with no supported error number exits 100. Any other
+mode failure exits 1 and a usage error 2.
 
 The launcher code path never calls admission or the verifier (a hosted source
 test enforces it). CI builds the binary for `x86_64` and `aarch64`
