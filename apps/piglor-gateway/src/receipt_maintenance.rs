@@ -42,9 +42,8 @@ const BATCH_ROWS: NonZeroUsize = match NonZeroUsize::new(4_096) {
 };
 /// The first wait after a failed batch; each failure doubles it.
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-/// The longest wait after a failed batch.
-const MAXIMUM_BACKOFF: Duration = Duration::from_mins(5);
-/// The failures after which the wait stops doubling.
+/// The failures after which the wait stops doubling: the longest wait is
+/// 256 seconds.
 const BACKOFF_DOUBLINGS: u32 = 8;
 
 /// The time limits of one pass.
@@ -158,9 +157,7 @@ impl<P: ReceiptPurgeV1> PassV1<'_, P> {
     async fn back_off(&mut self, began: Instant) -> Result<(), PassFailureV1> {
         self.retry_spent += began.elapsed();
         let doublings = self.failures.min(BACKOFF_DOUBLINGS);
-        let wait = INITIAL_BACKOFF
-            .saturating_mul(1 << doublings)
-            .min(MAXIMUM_BACKOFF);
+        let wait = INITIAL_BACKOFF.saturating_mul(1 << doublings);
         self.failures += 1;
         if self.retry_spent + wait > self.budgets.retry {
             return Err(PassFailureV1::Retry);
@@ -383,7 +380,7 @@ pub fn hold_action_admission(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
 /// the Gateway's executor or when [`ReceiptMaintenanceTaskV1::stop`] aborts it.
 ///
 /// A token of another Gateway, or a second spawn for a Gateway that already
-/// has its worker, runs no worker: admission stays held.
+/// has its worker, runs no worker and changes no Gateway's admission.
 #[must_use]
 pub fn spawn_receipt_maintenance(
     gateway: &Gateway,

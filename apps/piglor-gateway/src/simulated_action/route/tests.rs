@@ -40,8 +40,10 @@ use crate::{
             acting_must, count_attempts, preview_must, revoke_consent, stop_served, take_all_slots,
             ACTING, BODY,
         },
-        LastSimulatedActionV1, NoInstalledActionCatalogueV1, MAX_SIMULATED_ACTIONS_PER_MINUTE,
+        LastSimulatedActionV1, NoInstalledActionCatalogueV1, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
+        MAX_SIMULATED_ACTIONS_IN_FLIGHT, MAX_SIMULATED_ACTIONS_PER_MINUTE,
     },
+    GatewayOperationV1,
 };
 
 /// The value of `result`; a fixture failure ends the test with its Debug
@@ -701,4 +703,120 @@ fn every_refusal_has_its_fixed_problem() {
         retry_after: Duration::from_millis(1_500),
     });
     assert_eq!(quota.headers()[header::RETRY_AFTER], "2");
+}
+
+#[test]
+fn a_denial_record_bound_is_a_retryable_429_with_retry_after() {
+    let bound = GatewayError::DenialRecordLimitReached {
+        retry_after_seconds: 7,
+    };
+    let answer = simulated_action_problem(SimulatedActionErrorV1::Gateway(bound));
+    assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(answer.headers()[header::RETRY_AFTER], "7");
+}
+
+#[tokio::test]
+async fn an_unknown_world_body_is_approval_rejected() {
+    let directory = directory();
+    let (served, preview_id) = seam_served(&directory).await;
+    let body = with(&body_of(1, 1, 0), "/payload/body_entity_id", json!(ACTOR));
+    let answer = act(&served.app, preview_id, "a-1", &body).await;
+    assert_problem(&answer, 422, "approval-rejected", "unknown body");
+    stop_served(&served).await;
+    drop(served);
+}
+
+#[tokio::test]
+async fn failed_requests_free_their_in_flight_slots() {
+    let directory = directory();
+    let (served, preview_id) = seam_served(&directory).await;
+    for index in 0..=MAX_SIMULATED_ACTIONS_IN_FLIGHT {
+        let key = format!("a-{index}");
+        let answer = act(&served.app, preview_id, &key, &body_of(1, 1, 5)).await;
+        assert_problem(&answer, 409, "append-conflict", &key);
+    }
+    stop_served(&served).await;
+    drop(served);
+}
+
+/// A served Gateway that may also read Events, and a committed preview.
+async fn reading_served(directory: &tempfile::TempDir) -> (Served, EventId) {
+    let bodies = [ok(entity(BODY))];
+    let grants = [
+        GatewayOperationV1::SUBMIT_WORLD_ACTION,
+        GatewayOperationV1::READ_EVENTS,
+    ];
+    let served = ok(served_with(directory, &grants, (&SeamActionCatalogueV1, &bodies)).await);
+    let preview_id = preview_must(&served, "p-1").await;
+    (served, preview_id)
+}
+
+/// The `listEvents` answer of the factual Timeline of `preview_id` from
+/// `cursor`.
+async fn events_from(served: &Served, preview_id: EventId, cursor: &Value) -> Value {
+    let timeline = factual_timeline_id(preview_id);
+    let cursor = cursor.as_str().unwrap_or_default();
+    let uri = format!("/v1/timelines/{timeline}/events?cursor={cursor}");
+    ok(send(&served.app, "GET", &uri, None, None).await).1
+}
+
+#[tokio::test]
+async fn a_receipt_cursor_continues_the_event_list_after_the_event() {
+    let directory = directory();
+    let (served, preview_id) = reading_served(&directory).await;
+    let first = act(&served.app, preview_id, "a-1", &body_of(1, 1, 0)).await;
+    let second = act(&served.app, preview_id, "a-2", &body_of(2, 1, 1)).await;
+    let before = events_from(&served, preview_id, &first.body["next_cursor"]).await;
+    ok(served.gateway.create_timeline("another-root", None).await);
+    let retry = act(&served.app, preview_id, "a-1", &body_of(1, 1, 0)).await;
+    let after = events_from(&served, preview_id, &retry.body["next_cursor"]).await;
+    for page in [before, after] {
+        assert_eq!(page["events"][0]["id"], second.body["event_id"], "{page}");
+    }
+    stop_served(&served).await;
+    drop(served);
+}
+
+/// The response body of the frozen example `name`.
+fn example_body(name: &str) -> Value {
+    let path = format!(
+        "{}/../../contracts/gateway/v1/examples/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let example: Value = ok(serde_json::from_str(&ok(std::fs::read_to_string(path))));
+    example["response"]["body"].clone()
+}
+
+#[test]
+fn the_examples_name_the_derived_factual_timeline() {
+    let preview = ok(canonical_ulid("01JC0GATEWAYW90PREV1EW0001").ok_or("preview id"));
+    let timeline = factual_timeline_id(EventId::from_ulid(preview)).to_string();
+    for name in ["simulated-action-committed", "simulated-action-exact-retry"] {
+        let body = example_body(name);
+        assert_eq!(body["timeline_id"], timeline, "{name}");
+        let cursor = body["next_cursor"].as_str().unwrap_or_default();
+        assert!(cursor.contains(&format!(".{timeline}.")), "{name}");
+    }
+}
+
+#[test]
+fn the_contract_limits_are_the_gateway_constants() {
+    let path = format!(
+        "{}/../../contracts/gateway/v1/openapi.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let contract: Value = ok(serde_json::from_str(&ok(std::fs::read_to_string(path))));
+    let limit = |name: &str| contract["x-pigloros-limits"][name]["value"].clone();
+    let concurrent = limit("simulated_action_concurrent_operations");
+    assert_eq!(concurrent, MAX_SIMULATED_ACTIONS_IN_FLIGHT);
+    assert_eq!(
+        limit("simulated_actions_per_minute"),
+        MAX_SIMULATED_ACTIONS_PER_MINUTE
+    );
+    assert_eq!(
+        limit("factual_timelines_per_principal"),
+        MAX_FACTUAL_TIMELINES_PER_PRINCIPAL
+    );
+    let window = pos_core::APPEND_IDENTITY_RETENTION_MICROS / 1_000_000;
+    assert_eq!(limit("action_idempotency_window"), window);
 }
