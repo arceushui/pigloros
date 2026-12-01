@@ -168,7 +168,7 @@ def load_manifest(path: pathlib.Path) -> dict[str, Any]:
     validate_manifest(manifest)
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode()).hexdigest()
-    _require(digest == PINNED_SHA256, "the provider case manifest is not the pinned 19-case set")
+    _require(digest == PINNED_SHA256, "the case manifest does not match the pinned manifest digest")
     return manifest
 
 
@@ -468,7 +468,7 @@ def _judge_entry(case: dict[str, Any], root_fd: int) -> dict[str, Any]:
     except EvidenceError as error:
         if verdict["status"] != "failed":
             return _failed({"id": case["id"]}, "malformed_evidence", str(error)[:SHOWN_LIMIT])
-        verdict["note"] = "; ".join(filter(None, [verdict.get("note"), str(error)[:SHOWN_LIMIT]]))
+        verdict["note"] = str(error)[:SHOWN_LIMIT]
     return verdict
 
 
