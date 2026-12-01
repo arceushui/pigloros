@@ -211,6 +211,8 @@ mod registry_durability;
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_key_deletion;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod subject_key_staging;
 
 use fork_code_two_read::{
     sqlite_retained_key_evidence, sqlite_validated_admission, sqlite_validated_graph,
@@ -2389,6 +2391,8 @@ impl SqliteStore {
                     self.prepare_subject_append_receipts_schema()?;
                     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                     self.prepare_gateway_consent_lease_schema()?;
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    self.prepare_subject_key_staging_schema()?;
                     self.prepare_authority_schema()
                         .and_then(|()| self.prepare_fork_admission_authority_schema())
                         .and_then(|()| self.prepare_pipeline_admission_schema())

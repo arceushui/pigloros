@@ -133,9 +133,9 @@ pub enum SubjectDataConsumerErrorV1 {
     /// (ADR-137 A3).
     #[error("subject field predecessor changed")]
     PredecessorChanged,
-    /// The commit result is unknown and the owner store context is
-    /// quarantined: restart the owner and retry with the same retry identity
-    /// (ADR-137 A4).
+    /// The guarded operation quarantined the owner store context, so the
+    /// commit result is unknown or unproved: restart the owner and retry with
+    /// the same retry identity (ADR-137 A4).
     #[error("subject data append outcome is indeterminate")]
     AppendIndeterminate,
 }
