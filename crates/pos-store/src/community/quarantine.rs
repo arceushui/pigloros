@@ -45,13 +45,13 @@ use std::collections::BTreeMap;
 use pos_conformance::{PluginTrustBridgeErrorV1, PluginTrustPolicyAnchorV1};
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_decision_provenance_digest_v1,
-    community_quarantine_reason_v1, ArtifactRefV1, CommunityArtifactAdmissionV1,
+    community_quarantine_reason_v1, CommunityArtifactAdmissionV1,
     CommunityDecisionProvenanceInputV1, CommunityDigestListV1, CommunityDurableProfileV1,
     CommunityGenerationAdmissionV1, CommunityLifecycleErrorV1 as Error, CommunityMemberBindingV1,
     CommunityMetadataAnchorV1, CommunityOwnerBindingV1, CommunityPassFailureInputV1,
     CommunityPassFailureV1, CommunityPluginHostErrorV1, CommunityQuarantineControlInputV1,
     CommunityQuarantineControlKindV1, CommunityQuarantineControlV1,
-    CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1,
+    CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1, CommunityQuarantineOutcomeV1,
     CommunityQuarantineReasonEvidenceV1, CommunityQuarantineReasonV1, CommunityQuarantineReasonsV1,
     CommunitySelectionV1, RevocationBasisV1,
 };
@@ -76,7 +76,7 @@ use crate::plugin_trust_registry::{
     PluginTrustPolicyRegistryErrorV1, PluginTrustPolicyRegistryV1, TrustedUtcSecondV1,
 };
 use evidence::StagedEvidenceV1;
-pub use reset::CommunityQuarantineResetCallV1;
+pub use reset::{CommunityQuarantineResetCallV1, CommunityResetTrustEvidenceV1};
 
 /// The trust evidence the store re-evaluates on its own registry
 /// (R9.9(7) erratum): the same inputs `evaluate_current_release` takes.
@@ -237,9 +237,9 @@ pub(super) struct SetReasonBoundV1 {
     pub(super) expected_head: Hash,
 }
 
-/// The bound content of one `AuthenticatedReset` (annex "Reset authority
-/// and compare-and-swap"): the CQK1, every compared premise, the opaque
-/// principal and authorization refs and the authorization deadline.
+/// The bound content of one `AuthenticatedReset` (R16.6): the CQK1 and
+/// every compared premise, which is the CQC1 without its host-derived
+/// fields. The key `(T, control_operation_id)` fixes the rest.
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ResetBoundV1 {
     pub(super) key: Hash,
@@ -248,10 +248,15 @@ pub(super) struct ResetBoundV1 {
     pub(super) reasons: Vec<(u8, Hash)>,
     pub(super) expected_generation: [u8; 16],
     pub(super) expected_head: Hash,
-    pub(super) trust_snapshot_digest: Hash,
-    pub(super) principal_ref: ArtifactRefV1,
-    pub(super) authorization_ref: ArtifactRefV1,
-    pub(super) authorization_not_after_micros: u64,
+}
+
+/// One committed reset, retained for its retry (A5.3(5)): its bound
+/// content and the administrative decision's leaf grant, whose grantee is
+/// the principal that may retry (A5.3(6)). Slice R15-6b adds its sealed
+/// records.
+pub(super) struct RetainedResetV1 {
+    pub(super) bound: ResetBoundV1,
+    pub(super) leaf_grant_id: Hash,
 }
 
 /// One CQK1's current ledger head in the domain-private quarantine index
@@ -274,6 +279,22 @@ pub(super) struct QuarantineLedgerV1 {
 pub(super) struct QuarantineReasonStateV1 {
     pub(super) evidence_not_after_micros: u64,
     pub(super) share_spent: bool,
+}
+
+/// The receipt's CQO1 is live at `sample_micros`: its
+/// `evidence_not_after_micros` is after the sample (`EvidenceExpired`, 13,
+/// otherwise). The CQO1 plaintext is the receipt's own, so no sealed record
+/// is opened. Plaintext that does not decode is live here: the receipt is
+/// the one this domain retained, and `resolve_original` compares it byte for
+/// byte with the sealed CQO1 next, which gives 12 for any such difference.
+fn outcome_live(receipt: &CommunityQuarantineReceiptV1, sample_micros: u64) -> Result<(), Error> {
+    let expired = CommunityQuarantineOutcomeV1::from_canonical_cbor(receipt.outcome())
+        .is_ok_and(|outcome| sample_micros >= outcome.as_input().evidence_not_after_micros);
+    if expired {
+        Err(Error::EvidenceExpired)
+    } else {
+        Ok(())
+    }
 }
 
 /// The per-reason states of a ledger once `reason` joins `current`'s.
@@ -310,9 +331,9 @@ pub(super) struct RetainedSetReasonV1 {
 /// content only, since its records are R15-6's.
 pub(super) enum RetainedControlV1 {
     /// A `SetReason`, in or out of a failure Abort.
-    SetReason(RetainedSetReasonV1),
+    SetReason(Box<RetainedSetReasonV1>),
     /// An `AuthenticatedReset`.
-    Reset(ResetBoundV1),
+    Reset(RetainedResetV1),
 }
 
 /// One committed control, retained for its retry (A5.3(5)).
@@ -323,18 +344,43 @@ pub(super) struct CommittedQuarantineControlV1 {
 
 #[cfg(test)]
 impl CommittedQuarantineControlV1 {
+    /// A retained reset of `timeline` under `identity`, standing for any
+    /// committed control of T's Control namespace.
+    pub(super) fn reset_at(timeline: TimelineId, identity: [u8; 16]) -> Self {
+        Self {
+            kind: RetainedControlV1::Reset(RetainedResetV1 {
+                bound: ResetBoundV1 {
+                    key: Hash::from_bytes([1; 32]),
+                    expected_ledger: Hash::from_bytes([2; 32]),
+                    reasons: Vec::new(),
+                    expected_generation: [0x20; 16],
+                    expected_head: Hash::from_bytes([30; 32]),
+                },
+                leaf_grant_id: Hash::from_bytes([3; 32]),
+            }),
+            receipt: CommunityQuarantineReceiptV1 {
+                timeline,
+                control_operation_id: identity,
+                request_digest: Hash::from_bytes([4; 32]),
+                selected_ledger_digest: Hash::from_bytes([5; 32]),
+                already_quarantined: false,
+                outcome: Zeroizing::new(Vec::new()),
+            },
+        }
+    }
+
     /// The retained `SetReason`, if this is one.
-    pub(super) const fn set_reason(&self) -> Option<&RetainedSetReasonV1> {
+    pub(super) fn set_reason(&self) -> Option<&RetainedSetReasonV1> {
         match &self.kind {
-            RetainedControlV1::SetReason(retained) => Some(retained),
+            RetainedControlV1::SetReason(retained) => Some(&**retained),
             RetainedControlV1::Reset(_) => None,
         }
     }
 
     /// The retained `SetReason`, mutably, if this is one.
-    pub(super) const fn set_reason_mut(&mut self) -> Option<&mut RetainedSetReasonV1> {
+    pub(super) fn set_reason_mut(&mut self) -> Option<&mut RetainedSetReasonV1> {
         match &mut self.kind {
-            RetainedControlV1::SetReason(retained) => Some(retained),
+            RetainedControlV1::SetReason(retained) => Some(&mut **retained),
             RetainedControlV1::Reset(_) => None,
         }
     }
@@ -484,10 +530,12 @@ impl MemoryCommunityDomainV1 {
     /// metadata `write`, a release the registry does not report revoked
     /// with the claimed basis, another TPS1 digest, a CQK1 with no CMB1 in
     /// T's current generation and a writer at or after the bound;
-    /// `Conflict` for a retry with other bound content or a stale expected
-    /// ledger; `StaleGeneration` and `StaleFrontier` for another generation
-    /// or head; `EvidenceExpired` when the bound is after the CFO1 or
-    /// quarantine horizon; and the codec refusals.
+    /// `Conflict` for a retry with other bound content, a control identity
+    /// already used by a committed materialization's `M_id`, or a stale
+    /// expected ledger; `StaleGeneration` and `StaleFrontier` for another
+    /// generation or head; `EvidenceExpired` when a retry's sample is at or
+    /// after the retained CQO1's horizon or when the bound is after the CFO1
+    /// or quarantine horizon; and the codec refusals.
     pub fn set_quarantine_reason(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -526,13 +574,12 @@ impl MemoryCommunityDomainV1 {
             expected_generation: call.expected_generation,
             expected_head: call.expected_state_head_digest,
         };
-        if let Some(original) = self
-            .quarantine_controls
-            .get(&(failure.timeline, call.control_operation_id))
-        {
-            return self
-                .retry_set_reason(original, &bound)
-                .map(SetReasonPreparedV1::Original);
+        if let Some(retry) = self.set_reason_retry(
+            (failure.timeline, call.control_operation_id),
+            &bound,
+            reservation.sampled_at().as_micros(),
+        ) {
+            return retry.map(SetReasonPreparedV1::Original);
         }
         let operation = self.operation(lifecycle, context, call, (key, write))?;
         let bound = operation.authority.bound;
@@ -608,16 +655,36 @@ impl MemoryCommunityDomainV1 {
             .ok_or(Error::EvidenceUnavailable)
     }
 
+    /// The A5.5 step-4 lookup of a `SetReason` under `key`: 4 when the
+    /// identity is a committed materialization's `M_id` (R16.9(2)), else the
+    /// retry of a retained control, if any.
+    fn set_reason_retry(
+        &self,
+        key: (TimelineId, [u8; 16]),
+        bound: &SetReasonBoundV1,
+        sample_micros: u64,
+    ) -> Option<Result<CommunityQuarantineReceiptV1, Error>> {
+        if self.materialization_ids.contains(&key) {
+            return Some(Err(Error::Conflict));
+        }
+        self.quarantine_controls
+            .get(&key)
+            .map(|original| self.retry_set_reason(original, bound, sample_micros))
+    }
+
     /// A retry of a `SetReason`: the original outcome for identical bound
-    /// content, otherwise 4.
+    /// content, otherwise 4; at or after the retained CQO1's horizon, 13,
+    /// judged before the CQO1 is opened (R16.9(1)).
     fn retry_set_reason(
         &self,
         original: &CommittedQuarantineControlV1,
         bound: &SetReasonBoundV1,
+        sample_micros: u64,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
         match &original.kind {
             RetainedControlV1::SetReason(held) if held.bound == *bound => {
-                self.resolve_original(held, &original.receipt)
+                outcome_live(&original.receipt, sample_micros)
+                    .and_then(|()| self.resolve_original(held, &original.receipt))
             }
             _ => Err(Error::Conflict),
         }
@@ -861,6 +928,29 @@ impl MemoryCommunityDomainV1 {
             })
     }
 
+    /// The compare of an atomic control commit: the inventory generation and
+    /// the CSI1 the operation read must be unmoved (`EvidenceUnavailable`).
+    pub(super) fn selection_unmoved(
+        &self,
+        inventory_generation: u64,
+        read_selection: Hash,
+    ) -> Result<(), Error> {
+        let current = self
+            .selection
+            .as_ref()
+            .map(|(_, sealed)| sealed.address)
+            .or_else(|| {
+                self.bootstrap
+                    .as_ref()
+                    .map(|record| record.selection.address)
+            });
+        if self.inventory_generation == inventory_generation && current == Some(read_selection) {
+            Ok(())
+        } else {
+            Err(Error::EvidenceUnavailable)
+        }
+    }
+
     /// The atomic `SetReason` commit (R9.9(8)): the inventory generation and
     /// the CSI1 the operation read are compared, the CFO1 ARD1 is
     /// published, and only then are the keys, records, quarantine index and
@@ -873,20 +963,7 @@ impl MemoryCommunityDomainV1 {
         &mut self,
         staged: StagedSetReasonV1,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
-        let current = self
-            .selection
-            .as_ref()
-            .map(|(_, sealed)| sealed.address)
-            .or_else(|| {
-                self.bootstrap
-                    .as_ref()
-                    .map(|record| record.selection.address)
-            });
-        if self.inventory_generation != staged.inventory_generation
-            || current != Some(staged.read_selection)
-        {
-            return Err(Error::EvidenceUnavailable);
-        }
+        self.selection_unmoved(staged.inventory_generation, staged.read_selection)?;
         if let Some(evidence) = &staged.evidence {
             self.store
                 .commit_community_artifact_batch(&evidence.batch)?;

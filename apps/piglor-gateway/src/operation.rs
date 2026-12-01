@@ -387,6 +387,17 @@ impl GatewayOperationPermitV1 {
     pub const fn decision(&self) -> Option<&GatewayAuthorizationDecision> {
         self.decision.as_ref()
     }
+
+    /// The permit of an action `decision` taken under `fence` (ADR-141 P37).
+    pub(crate) const fn for_action(
+        decision: GatewayAuthorizationDecision,
+        fence: AuthorityFence,
+    ) -> Self {
+        Self {
+            decision: Some(decision),
+            fence: Some(fence),
+        }
+    }
 }
 
 impl Gateway {
