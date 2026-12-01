@@ -144,15 +144,14 @@ impl ActionAdmissionReadinessV1 {
         self.family
     }
 
-    /// Latch admission unless the receipt maintenance is claimed; whether it
-    /// was latched. A hold before a claim always latches, and one after it
-    /// never does.
-    pub(crate) fn hold(&self) -> bool {
+    /// Latch admission unless the receipt maintenance is claimed. A hold
+    /// before a claim always latches, and one after it never does.
+    pub(crate) fn hold(&self) {
         self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state & CLAIMED == 0).then_some(state | LATCHED)
             })
-            .is_ok()
+            .unwrap_or_else(|unchanged| unchanged);
     }
 
     /// Whether this call is the first claim of the receipt maintenance of

@@ -112,7 +112,7 @@ fn event_type_problem(event_type: &str) -> ProblemV1 {
 fn checked_body(body: &Value) -> Result<SimulatedActionBodyV1, ProblemV1> {
     let body = SimulatedActionBodyV1::deserialize(body)
         .ok()
-        .filter(|body| body.observed_seq <= MAX_OBSERVED_SEQ)
+        .filter(|body| body.observed_seq <= MAX_OBSERVED_SEQ && body.payload.is_object())
         .ok_or_else(|| invalid_request(MALFORMED_BODY))?;
     if body.event_type != EVENT_TYPE_ACTION {
         return Err(event_type_problem(&body.event_type));

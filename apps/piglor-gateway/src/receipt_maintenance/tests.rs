@@ -21,7 +21,7 @@ const BUDGETS: PassBudgetsV1 = PassBudgetsV1::RELEASE;
 #[derive(Clone, Copy)]
 struct Step {
     takes: Duration,
-    ends: Result<bool, ()>,
+    ends: Result<bool, bool>,
 }
 
 const fn done(takes: Duration) -> Step {
@@ -41,7 +41,15 @@ const fn more(takes: Duration) -> Step {
 const fn failed() -> Step {
     Step {
         takes: Duration::ZERO,
-        ends: Err(()),
+        ends: Err(false),
+    }
+}
+
+/// A call that fails for good, as a closed or unhealthy executor does.
+const fn terminated() -> Step {
+    Step {
+        takes: Duration::ZERO,
+        ends: Err(true),
     }
 }
 
@@ -85,7 +93,13 @@ impl ReceiptPurgeV1 for ScriptedPort {
                 removed: 1,
                 more_may_remain,
             })
-            .map_err(|()| StoreExecutorError::Unhealthy)
+            .map_err(|terminal| {
+                if terminal {
+                    StoreExecutorError::Unhealthy
+                } else {
+                    StoreExecutorError::Saturated
+                }
+            })
     }
 }
 
@@ -149,7 +163,7 @@ async fn failed_batches_retry_with_backoff_inside_their_budget() {
 async fn failed_calls_count_toward_the_retry_budget() {
     let slow = Step {
         takes: Duration::from_mins(4),
-        ends: Err(()),
+        ends: Err(false),
     };
     let port = ScriptedPort::of([slow, slow, slow]);
     let report = pass_of(&port).await;
@@ -243,7 +257,26 @@ async fn the_startup_pass_holds_admission_until_it_succeeds() {
     sleep(Duration::from_mins(1)).await;
     assert!(!readiness.admission_ready());
     assert!(task.await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_supervisor_that_ends_latches_admission() {
+    let readiness = ActionAdmissionReadinessV1::default();
+    let port = ScriptedPort::of([done(MS)]);
+    let task = supervised(&port, &readiness, 1);
+    sleep(MS * 2).await;
     assert!(readiness.admission_ready());
+    assert!(task.await.is_ok());
+    assert!(!readiness.admission_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_terminal_failure_ends_the_pass_without_waiting() {
+    let port = ScriptedPort::of([terminated(), done(MS)]);
+    let started = Instant::now();
+    let report = pass_of(&port).await;
+    assert_eq!(report.failure, Some(PassFailureV1::Retry));
+    assert_eq!((report.attempts, started.elapsed()), (1, Duration::ZERO));
 }
 
 #[test]
@@ -483,13 +516,13 @@ fn a_failing_pass_after_a_success_is_periodic_and_retrying() {
 fn a_hold_before_a_claim_latches_and_one_after_it_does_not() {
     let readiness = ActionAdmissionReadinessV1::default();
     assert!(readiness.admission_ready());
-    assert!(readiness.hold());
+    readiness.hold();
     assert!(!readiness.admission_ready());
     assert!(readiness.claim());
     assert!(!readiness.claim());
     readiness.set_ready(true);
     assert!(readiness.admission_ready());
-    assert!(!readiness.hold());
+    readiness.hold();
     assert!(readiness.admission_ready());
     readiness.set_ready(false);
     assert!(!readiness.admission_ready());
@@ -604,4 +637,16 @@ async fn stopping_without_a_worker_writes_nothing() {
         .stop_to(&mut out)
         .await;
     assert!(out.is_empty());
+}
+
+#[tokio::test]
+async fn dropping_a_worker_handle_aborts_the_worker() {
+    let (worker, aborted) = guarded_worker();
+    drop(worker);
+    let wait = async {
+        while !aborted.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    };
+    assert!(timeout(Duration::from_secs(5), wait).await.is_ok());
 }

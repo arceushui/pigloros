@@ -299,6 +299,24 @@ fn grammar_cases() -> Vec<(&'static str, Value, u16, &'static str)> {
         ("lower case id", lower, 400, invalid),
         ("not an object", json!([1]), 400, invalid),
         (
+            "null payload",
+            with(&base, "/payload", Value::Null),
+            400,
+            invalid,
+        ),
+        (
+            "array payload",
+            with(&base, "/payload", json!([1])),
+            400,
+            invalid,
+        ),
+        (
+            "number payload",
+            with(&base, "/payload", json!(7)),
+            400,
+            invalid,
+        ),
+        (
             "actor mismatch",
             with(&base, "/payload/actor_entity_id", json!(BODY)),
             422,

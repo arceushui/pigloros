@@ -36,10 +36,7 @@ use crate::{
 /// The time between two scheduled passes.
 pub const RECEIPT_PURGE_INTERVAL: Duration = Duration::from_mins(30);
 /// The receipts one batch deletes.
-const BATCH_ROWS: NonZeroUsize = match NonZeroUsize::new(4_096) {
-    Some(rows) => rows,
-    None => NonZeroUsize::MIN,
-};
+const BATCH_ROWS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4_095);
 /// The first wait after a failed batch; each failure doubles it.
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// The failures after which the wait stops doubling: the longest wait is
@@ -148,22 +145,32 @@ impl<P: ReceiptPurgeV1> PassV1<'_, P> {
         match timeout(self.budgets.lock_wait, self.port.purge(BATCH_ROWS)).await {
             Err(_) => Err(PassFailureV1::LockWait),
             Ok(Ok(outcome)) => Ok(Some(outcome)),
-            Ok(Err(_)) => self.back_off(began).await.map(|()| None),
+            Ok(Err(error)) => self.back_off(began, &error).await.map(|()| None),
         }
     }
 
-    /// Wait before the next attempt, unless the failed call that began at
-    /// `began` and that wait would use more than the retry budget.
-    async fn back_off(&mut self, began: Instant) -> Result<(), PassFailureV1> {
+    /// Wait before the next attempt, unless `error` is terminal or the
+    /// failed call that began at `began` and that wait would use more than
+    /// the retry budget.
+    async fn back_off(
+        &mut self,
+        began: Instant,
+        error: &StoreExecutorError,
+    ) -> Result<(), PassFailureV1> {
         self.retry_spent += began.elapsed();
         let doublings = self.failures.min(BACKOFF_DOUBLINGS);
         let wait = INITIAL_BACKOFF.saturating_mul(1 << doublings);
         self.failures += 1;
-        if self.retry_spent + wait > self.budgets.retry {
+        let terminal = matches!(
+            error,
+            StoreExecutorError::Closed | StoreExecutorError::Unhealthy
+        );
+        if terminal || self.retry_spent.saturating_add(wait) > self.budgets.retry {
             return Err(PassFailureV1::Retry);
         }
+        let slept = Instant::now();
         sleep(wait).await;
-        self.retry_spent += wait;
+        self.retry_spent += slept.elapsed();
         Ok(())
     }
 
@@ -342,6 +349,7 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
     loop {
         let scheduled_at = ticks.tick().await;
         let Some(port) = source() else {
+            readiness.set_ready(false);
             break;
         };
         let report = run_pass(&port, scheduled_at, budgets).await;
@@ -402,6 +410,14 @@ pub struct ReceiptMaintenanceTaskV1 {
     task: Option<JoinHandle<()>>,
 }
 
+impl Drop for ReceiptMaintenanceTaskV1 {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
 impl ReceiptMaintenanceTaskV1 {
     /// Stop the worker before the executor drains, and report on standard
     /// error whether it had panicked.
@@ -410,8 +426,8 @@ impl ReceiptMaintenanceTaskV1 {
     }
 
     /// [`Self::stop`], reporting to `out`.
-    async fn stop_to(self, out: &mut (impl Write + Send)) {
-        let Some(task) = self.task else {
+    async fn stop_to(mut self, out: &mut (impl Write + Send)) {
+        let Some(task) = self.task.take() else {
             return;
         };
         task.abort();
