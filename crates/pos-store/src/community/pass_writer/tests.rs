@@ -47,6 +47,7 @@ use crate::MemoryTrustedClockAuthorityV1;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 mod bounds;
+mod ids;
 mod life;
 
 const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
