@@ -8,14 +8,14 @@ use std::time::Duration;
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_event_source_authority_digest_v1, ArtifactRefV1,
     CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
-    CommunityAuthorityEvidenceV1, CommunityClockBoundV1, CommunityDecisionRowV1,
-    CommunityDurableBackendV1, CommunityDurableProfileInputV1, CommunityDurableProfileV1,
-    CommunityEventSourceV1, CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1, CommunityObjectBindingV1,
-    CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1, CommunityProfileMemberV1,
-    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
-    CommunityReducerBindingV1, CommunityScopeBindingV1, CommunitySharedCountsV1,
-    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
+    CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
+    CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
+    CommunityDurableProfileV1, CommunityEventSourceV1, CommunityKeyIntentInputV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1,
+    CommunityObjectBindingV1, CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1,
+    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
+    CommunityRecordKindsV1, CommunityReducerBindingV1, CommunityScopeBindingV1,
+    CommunitySharedCountsV1, CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -341,6 +341,30 @@ struct Plan {
     identified: Option<[u8; 16]>,
     retain_first: bool,
     keys: KeyFacts,
+    cau1: Cau1Tamper,
+}
+
+/// A change to the CAU1 fields before the COA1s are staged over its digest.
+type Cau1Tamper = fn(&mut CommunityAuthorityEvidenceInputV1);
+
+/// The CAU1 as the materialization built it.
+fn keep(_: &mut CommunityAuthorityEvidenceInputV1) {}
+
+/// `authority` rebuilt with `tamper` applied: a valid CAU1 with its own
+/// digest, so that only a comparison with the batch can refuse it.
+fn retamper(
+    authority: &CommunityObservationAuthorityV1,
+    tamper: Cau1Tamper,
+) -> Fallible<CommunityObservationAuthorityV1> {
+    let mut input = CommunityAuthorityEvidenceV1::from_canonical_cbor(&authority.evidence)?
+        .as_input()
+        .clone();
+    tamper(&mut input);
+    let rebuilt = CommunityAuthorityEvidenceV1::new(input)?;
+    Ok(CommunityObservationAuthorityV1 {
+        evidence: rebuilt.to_canonical_cbor(),
+        evidence_digest: rebuilt.digest(),
+    })
 }
 
 /// The decisions the cohort keys are bound to, each replaceable by a wrong
@@ -476,6 +500,7 @@ fn staged_of(
         &mut CommunityArtifactProtectorV1,
         CommunityObservationProtectedSourcesV1,
     ),
+    cau1: Cau1Tamper,
 ) -> Fallible<(
     CommunityObservationAuthorityV1,
     CommunityStagedObservationV1,
@@ -488,7 +513,7 @@ fn staged_of(
     let protected = sources.protect_records(&mut union, evidence, held, records)?;
     let (objects, rows) = (protected.objects(), authority_rows());
     let input = authority_input(domain, (&objects, &registrations), &rows);
-    let authority = sources.authority(evidence, input)?;
+    let authority = retamper(&sources.authority(evidence, input)?, cau1)?;
     let stage = CommunityObservationStageInputV1 {
         store_incarnation: domain.store_incarnation,
         inventory_generation: domain.inventory_generation,
@@ -528,8 +553,13 @@ fn built_publication(
     let Evidenced { evidence, records } =
         evidenced(domain, sources, (plan.ordinal, &registrations))?;
     let mut key = bound_union_key(sources, &evidence, &plan)?;
-    let (authority, staged) =
-        staged_of(domain, sources, (&evidence, &records), (&mut key, ces.held))?;
+    let (authority, staged) = staged_of(
+        domain,
+        sources,
+        (&evidence, &records),
+        (&mut key, ces.held),
+        plan.cau1,
+    )?;
     let publication = CommunityObservationPublicationV1 {
         reference: records.observation_reference,
         operation_id: sources.operation_id(),
@@ -649,6 +679,7 @@ fn minting_plan(
         identified,
         retain_first,
         keys,
+        cau1: keep,
     };
     Ok((sources, plan))
 }
@@ -858,6 +889,44 @@ fn a_misbound_publication_refuses_and_changes_nothing() -> TestResult {
     Ok(())
 }
 
+/// What a CAU1 that is not the batch's changes, one field each: an object
+/// row, the `input_identity`, the inventory generation, the store
+/// incarnation, the Timeline, the generation and the operation.
+fn cau1_refusals() -> [Cau1Tamper; 7] {
+    [
+        |input| input.object_bindings[0].registration_address = hash(0x5e),
+        |input| input.input_identity = hash(0x5f),
+        |input| input.inventory_generation += 1,
+        |input| input.store_incarnation[0] ^= 1,
+        |input| input.timeline = TimelineId::new(),
+        |input| input.generation[0] ^= 1,
+        |input| input.operation = CommunityArtifactOperationV1::Control(SECOND),
+    ]
+}
+
+/// A CAU1 whose field is not the batch's refuses, though it is a valid CAU1
+/// and the COA1s are staged over its own digest: only the comparison with the
+/// batch refuses (`InvalidBinding`), and nothing changes.
+#[test]
+fn a_cau1_that_is_not_the_batchs_refuses_though_its_coa1s_name_it() -> TestResult {
+    for (index, tamper) in cau1_refusals().into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        let (sources, mut plan) =
+            minting_plan(&mut case, &rows, (None, false), KeyFacts::default())?;
+        plan.cau1 = tamper;
+        let (staged, observation) = staged_minting(&mut case, &sources, plan)?;
+        let publication = publication(&case.profile, &case.policy);
+        let domain = &mut case.domain.world.domain;
+        let before = (snapshot(domain), registered(domain)?);
+        let refused = domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation));
+        assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+        assert_eq!((snapshot(domain), registered(domain)?), before);
+    }
+    Ok(())
+}
+
 /// A cohort key whose protection ID is another key's refuses (`Conflict`),
 /// before anything is published: the failure cohort key's, the pass metadata
 /// key's, and one already in the vault.
@@ -931,6 +1000,7 @@ fn a_catalogue_conflict_inside_the_publish_changes_nothing() -> TestResult {
         identified: None,
         retain_first: false,
         keys: KeyFacts::default(),
+        cau1: keep,
     };
     let first = publication_of(&mut case, &sources, plan)?;
     let input = minting_input(&case, &first)?;
@@ -1015,6 +1085,7 @@ fn a_consumed_cohort_key_is_not_reused_and_a_fresh_key_publishes() -> TestResult
         identified: None,
         retain_first: false,
         keys: KeyFacts::default(),
+        cau1: keep,
     };
     let observation = publication_of(&mut case, &sources, plan)?;
     let fresh = observation.keys[0]
