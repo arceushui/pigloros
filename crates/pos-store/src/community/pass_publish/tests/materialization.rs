@@ -2464,38 +2464,41 @@ fn forge_genesis(
     })
 }
 
+/// The ref of an empty cut as another kind.
+fn artifact_ref(reference: &mut CommunityTypedInputRefV1<'_>) {
+    *reference = CommunityTypedInputRefV1::Artifact {
+        owner_reference: hash(0x5a),
+        artifact_class: ErasureArtifactClassV1::TimelineReplay,
+        artifact_digest: hash(0x5b),
+        registration_address: hash(0x5c),
+        source_scope_binding_digest: hash(0x5d),
+    };
+}
+
+/// The genesis ref of an empty cut with another Timeline.
+fn genesis_timeline(reference: &mut CommunityTypedInputRefV1<'_>) {
+    if let CommunityTypedInputRefV1::SourceGenesis { timeline, .. } = reference {
+        *timeline = TimelineId::new();
+    }
+}
+
+/// The genesis ref of an empty cut with another genesis hash.
+fn genesis_hash(reference: &mut CommunityTypedInputRefV1<'_>) {
+    if let CommunityTypedInputRefV1::SourceGenesis {
+        genesis_chain_hash, ..
+    } = reference
+    {
+        *genesis_chain_hash = hash(0x5c);
+    }
+}
+
 /// What forges the one ref of an empty cut: another kind, another Timeline and another
 /// genesis hash, and a coverage row of another scope.
 fn genesis_refusals() -> [PassTamper; 4] {
     [
-        |observation| {
-            forge_genesis(observation, |reference| {
-                *reference = CommunityTypedInputRefV1::Artifact {
-                    owner_reference: hash(0x5a),
-                    artifact_class: ErasureArtifactClassV1::TimelineReplay,
-                    artifact_digest: hash(0x5b),
-                    registration_address: hash(0x5c),
-                    source_scope_binding_digest: hash(0x5d),
-                };
-            })
-        },
-        |observation| {
-            forge_genesis(observation, |reference| {
-                if let CommunityTypedInputRefV1::SourceGenesis { timeline, .. } = reference {
-                    *timeline = TimelineId::new();
-                }
-            })
-        },
-        |observation| {
-            forge_genesis(observation, |reference| {
-                if let CommunityTypedInputRefV1::SourceGenesis {
-                    genesis_chain_hash, ..
-                } = reference
-                {
-                    *genesis_chain_hash = hash(0x5c);
-                }
-            })
-        },
+        |observation| forge_genesis(observation, artifact_ref),
+        |observation| forge_genesis(observation, genesis_timeline),
+        |observation| forge_genesis(observation, genesis_hash),
         |observation| rewrite_rows(observation, |rows| rows[0].scope_set_digest = hash(0x5c)),
     ]
 }
