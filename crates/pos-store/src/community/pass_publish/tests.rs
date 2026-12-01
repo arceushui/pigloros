@@ -4,11 +4,12 @@
 use pos_core::community_lifecycle::{
     community_prepared_input_set_digest_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityArtifactPurposeV1, CommunityCopyHolderV1, CommunityCopyInventoryV1,
-    CommunityCopyStateV1, CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1, CommunityMetadataPolicyV1,
-    CommunityMetadataSchemaV1, CommunityNativeNodeReferenceV1, CommunityPassKeyV1,
-    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityRecordKindsV1,
-    CommunityReservationRequestInputV1, CommunityReservationRequestV1, CommunityReservationV1,
+    CommunityCopyStateV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
+    CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1,
+    CommunityMetadataEnvelopeV1, CommunityMetadataPolicyV1, CommunityMetadataSchemaV1,
+    CommunityNativeNodeReferenceV1, CommunityPassKeyV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityRecordKindsV1, CommunityReservationRequestInputV1,
+    CommunityReservationRequestV1, CommunityReservationV1, CommunitySourceCatalogueV1,
 };
 use pos_core::store::EventStore;
 use pos_core::{AuthorityTrustRootSealV1, Hash};
@@ -53,6 +54,8 @@ const METADATA: [u8; 16] = [0x61; 16];
 const FAILURE: [u8; 16] = [0x62; 16];
 /// The Reserve's metadata `write` request digest.
 const WRITE: Hash = hash(0x55);
+/// `H(CBQ1)` of the pass quote.
+const CBQ1: Hash = hash(84);
 /// `authority_request_digest` of the pass CRI1.
 const AUTHORITY: Hash = hash(88);
 
@@ -71,8 +74,32 @@ fn bootstrapped<'a>(
     rows: &'a [CommunityProfileMemberV1<'a>],
 ) -> Fallible<(Bootstrapped, CommunityDurableProfileV1<'a>)> {
     let domain = Bootstrapped::new(&SEAL, roster, true, true)?;
-    let profile = profile_until(rows, HORIZON, hash(1), domain.world.catalogue)?;
+    let profile = observed_catalogue_profile(rows, domain.world.catalogue)?;
     Ok((domain, profile))
+}
+
+/// The CDP1 over `rows` whose source catalogue is the one the observation tests install.
+fn observed_catalogue_profile<'a>(
+    rows: &'a [CommunityProfileMemberV1<'a>],
+    authority_catalogue: Hash,
+) -> Fallible<CommunityDurableProfileV1<'a>> {
+    Ok(CommunityDurableProfileV1::new(
+        CommunityDurableProfileInputV1 {
+            backend: CommunityDurableBackendV1::RetainedMemory,
+            execution_profile_digest: hash(1),
+            roster: rows,
+            source_catalogue_digest: CommunitySourceCatalogueV1::new(&materialization::RULES)?
+                .digest(),
+            authority_catalogue_digest: authority_catalogue,
+            retention: CommunityProfileRetentionV1 {
+                generation_not_after_micros: HORIZON,
+                recovery_window_micros: 1,
+                quarantine_not_after_micros: HORIZON,
+                metadata_not_after_micros: HORIZON,
+                recording_not_after_micros: HORIZON,
+            },
+        },
+    )?)
 }
 
 /// Initialize [`target`] under `profile`; its committed head.
@@ -182,7 +209,7 @@ impl<'a> Case<'a> {
                 requested_evidence_horizon: 1_001,
             },
             pass: CommunityReservePassFactsV1 {
-                cbq1_digest: hash(84),
+                cbq1_digest: CBQ1,
                 quote_maxima: [1, 2, 3],
                 trace_rows: 3,
                 members,

@@ -7,12 +7,15 @@
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_event_source_authority_digest_v1,
     CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
-    CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityKeyIntentInputV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMaterializationInputV1,
+    CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityDurableProfileV1,
+    CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationInputV1,
     CommunityMaterializationV1, CommunityMetadataSchemaV1, CommunityNativeNodeReferenceV1,
     CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityProducerBindingV1,
-    CommunityScopeBindingInputV1, CommunityScopeBindingV1,
+    CommunityRecordKindsV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
+    CommunityTypedInputRefV1,
 };
+use std::collections::BTreeSet;
+
 use pos_core::{
     ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, Hash, OwnerIdV1, TimelineId,
 };
@@ -28,19 +31,21 @@ use super::super::observation::{
     CommunityStagedObservationV1,
 };
 use super::super::pass_writer::{CommunityMintedObservationV1, CommunityStagedReserveV1};
-use super::super::protection::CommunityArtifactProtectorV1;
+use super::super::private_hash::scope_set_digest;
+use super::super::protection::{CommunityArtifactProtectorV1, CommunityProtectionCohortV1};
 use super::super::vault::VaultKeyV1;
 use super::PreparedReserveV1;
 
 /// The trusted inputs of the materialization a Reserve mints; none comes from a guest.
 ///
-/// The domain recomputes the Observation CPN1, the new-record count and horizon, the
-/// inventory generation of the CAU1 and every COA1, the sealed records' bindings to the
-/// batch, the decision each cohort key is bound to, and the catalogue rows of retained
-/// CES1s. It cannot recompute the token's `additions`, `graph`, `scope` and
-/// `scope_reference`, or the CSB1, CPV1 and CAU1 fields derived from the planner, profile
-/// and budget; the caller must derive and check those. It judges each retained CES1's
-/// horizon against the pass's.
+/// The domain recomputes the Observation CPN1, `M_id`, the new-record count and horizon,
+/// the inventory generation of the CAU1 and every COA1, the sealed records' bindings to
+/// the batch, the installed profile and the pass quote, the role, decision, scope and
+/// multiplicity of the cohort keys, and the catalogue rows of retained CES1s. It cannot
+/// recompute the token's `additions`, `graph`, `scope` and `scope_reference`, the fields
+/// derived from the planner and the authority decisions, or a retained CES1's digest,
+/// owner reference and scope binding; the caller must derive and check those. It judges
+/// each retained CES1's horizon against the pass's.
 ///
 /// No CNT1 or counter row is sealed here.
 pub struct CommunityObservationPublicationV1 {
@@ -117,13 +122,16 @@ impl MemoryCommunityDomainV1 {
         &self,
         seal: &'static AuthorityTrustRootSealV1,
         staged: &CommunityStagedReserveV1,
-        observation: Option<CommunityObservationPublicationV1>,
+        (profile, observation): (
+            &CommunityDurableProfileV1<'_>,
+            Option<CommunityObservationPublicationV1>,
+        ),
     ) -> Result<Option<PreparedObservationV1>, Error> {
         match (&staged.minted, observation) {
             (None, None) => Ok(None),
-            (Some(minted), Some(observation)) if observation.reference == minted.reference => {
-                self.observed(seal, (staged, minted), observation).map(Some)
-            }
+            (Some(minted), Some(observation)) if observation.reference == minted.reference => self
+                .observed(seal, (staged, minted), (profile, observation))
+                .map(Some),
             _ => Err(Error::InvalidBinding),
         }
     }
@@ -135,9 +143,12 @@ impl MemoryCommunityDomainV1 {
         &self,
         seal: &'static AuthorityTrustRootSealV1,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
-        observation: CommunityObservationPublicationV1,
+        (profile, observation): (
+            &CommunityDurableProfileV1<'_>,
+            CommunityObservationPublicationV1,
+        ),
     ) -> Result<PreparedObservationV1, Error> {
-        let request = self.check_publication((staged, minted), &observation)?;
+        let request = self.check_publication((staged, minted), (profile, &observation))?;
         let batch = self.observation_batch(seal, staged, (&observation, request))?;
         Ok(prepared(batch, observation))
     }
@@ -151,11 +162,14 @@ impl MemoryCommunityDomainV1 {
     pub(super) fn check_publication(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
-        observation: &CommunityObservationPublicationV1,
+        (profile, observation): (
+            &CommunityDurableProfileV1<'_>,
+            &CommunityObservationPublicationV1,
+        ),
     ) -> Result<Hash, Error> {
         let sealed = SealedV1::decode(observation)?;
         let request = check_facts(minted, observation, &sealed)?;
-        self.check_authority((staged, minted), observation, &sealed)?;
+        self.check_authority((staged, minted), (profile, observation), &sealed)?;
         self.check_catalogued(staged, observation)?;
         check_retained_horizon(staged, observation)?;
         Ok(request)
@@ -167,27 +181,35 @@ impl MemoryCommunityDomainV1 {
     /// coordinates and horizon. The CAU1 also carries the COW1 and ARD1 of the new
     /// records and a decision row for each authority row's request digest.
     ///
-    /// Fields derived from the planner, installed profile and budget are the caller's.
+    /// The publication's `M_id` is the one the Reserve derived, and the CSB1 and CPV1 carry
+    /// the installed profile's source catalogue and execution profile, the pass quote and
+    /// the typed refs the coverage rows name. Fields derived from the authority decisions
+    /// and the planner are the caller's.
     ///
     /// # Errors
-    /// Returns `EvidenceUnavailable` for a CAU1 or COA1 of another inventory
-    /// generation (checked first) and `InvalidBinding` for any other value.
+    /// Returns `EvidenceUnavailable` for a CAU1 or COA1 of another inventory generation
+    /// (checked first) and `InvalidBinding` for any other value.
     fn check_authority(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
-        observation: &CommunityObservationPublicationV1,
+        (profile, observation): (
+            &CommunityDurableProfileV1<'_>,
+            &CommunityObservationPublicationV1,
+        ),
         sealed: &SealedV1<'_>,
     ) -> Result<(), Error> {
         let found = sealed.authority.as_input();
         self.check_generation(found, observation)?;
+        ensure(staged.materialization_id == Some(observation.operation_id))?;
         let identity = found.input_identity;
         let expected = self.expected_binding((staged, minted), observation.operation_id, identity);
         check_sealed_bindings(observation, (&expected, minted.reference), sealed)?;
-        ensure(Self::follows_batch(found, observation))
+        let cbq1 = staged.record.reserved.cbq1_digest;
+        ensure(Self::follows_batch(found, observation) && names_pass(sealed, profile, cbq1))
     }
 
     /// What the batch binds in every sealed record of the materialization.
-    const fn expected_binding(
+    pub(super) const fn expected_binding(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
         operation_id: [u8; 16],
@@ -351,7 +373,7 @@ impl MemoryCommunityDomainV1 {
 ///
 /// # Errors
 /// Returns `InvalidBinding` otherwise.
-fn check_counted(
+pub(super) fn check_counted(
     minted: &CommunityMintedObservationV1,
     observation: &CommunityObservationPublicationV1,
 ) -> Result<(), Error> {
@@ -388,13 +410,13 @@ fn check_retained_horizon(
 
 /// What the sealed CSB1, CPV1 and CAU1 each bind of one materialization.
 #[derive(PartialEq)]
-struct BindingV1 {
-    store_incarnation: [u8; 16],
-    timeline: TimelineId,
-    generation: [u8; 16],
-    operation: CommunityArtifactOperationV1,
-    input_identity: Hash,
-    not_after_micros: u64,
+pub(super) struct BindingV1 {
+    pub(super) store_incarnation: [u8; 16],
+    pub(super) timeline: TimelineId,
+    pub(super) generation: [u8; 16],
+    pub(super) operation: CommunityArtifactOperationV1,
+    pub(super) input_identity: Hash,
+    pub(super) not_after_micros: u64,
 }
 
 /// The CSB1's binding.
@@ -431,6 +453,38 @@ const fn authority_binding_of(input: &CommunityAuthorityEvidenceInputV1) -> Bind
         input_identity: input.input_identity,
         not_after_micros: input.evidence_not_after_micros,
     }
+}
+
+/// Whether the CSB1 carries the profile's source catalogue, the CPV1 its execution
+/// profile and the pass quote, and the CSB1's coverage rows name the CPV1's typed refs.
+fn names_pass(sealed: &SealedV1<'_>, profile: &CommunityDurableProfileV1<'_>, cbq1: Hash) -> bool {
+    let (scope, provenance) = (sealed.scope.as_input(), sealed.provenance.as_input());
+    let installed = profile.as_input();
+    scope.policy_revision == installed.source_catalogue_digest
+        && provenance.rule_bundle_digest == installed.execution_profile_digest
+        && provenance.budget_identity == cbq1
+        && covers_refs(scope, provenance)
+}
+
+/// Whether the CSB1's coverage rows name exactly the typed input refs the CPV1 lists.
+fn covers_refs(
+    scope: &CommunityScopeBindingInputV1<'_>,
+    provenance: &CommunityOriginalProvenanceInputV1<'_>,
+) -> bool {
+    let refs: Result<Vec<Hash>, Error> = provenance
+        .source_root_refs
+        .iter()
+        .map(|reference| reference.map(CommunityTypedInputRefV1::digest))
+        .collect();
+    let rows: Result<Vec<Hash>, Error> = scope
+        .coverage_rows
+        .iter()
+        .map(|row| row.map(|row| row.typed_input_ref_digest))
+        .collect();
+    refs.ok().zip(rows.ok()).is_some_and(|(mut refs, rows)| {
+        refs.sort_unstable();
+        refs == rows
+    })
 }
 
 /// `InvalidBinding` unless `holds`.
@@ -480,7 +534,7 @@ fn names_batch(
 }
 
 /// Whether one CMI1 binds the batch ([`names_batch`]).
-fn names_record(
+pub(super) fn names_record(
     input: &CommunityMaterializationInputV1,
     expected: &BindingV1,
     reference: CommunityNativeNodeReferenceV1,
@@ -515,7 +569,7 @@ fn check_facts(
     check_counted(minted, observation)?;
     check_evidence(observation, sealed)?;
     let request = community_event_source_authority_digest_v1(&observation.authority_rows)?;
-    check_cohort_keys(observation, request).map(|()| request)
+    check_cohort_keys(observation, (request, sealed)).map(|()| request)
 }
 
 /// The prepared materialization: its batch, cohort keys, COA1s and the
@@ -600,6 +654,15 @@ impl<'a> SealedV1<'a> {
         })
     }
 
+    /// The `ScopeSet` digest of the CSB1's scope members: the union key's scope set.
+    fn union_scope(&self) -> Hash {
+        self.scope
+            .as_input()
+            .scope_members
+            .to_canonical_cbor()
+            .map_or(Hash::zero(), |rows| scope_set_digest(&rows))
+    }
+
     /// The digests of the CSB1, CPV1 and CAU1.
     fn digests(&self) -> [Hash; 3] {
         [
@@ -610,57 +673,98 @@ impl<'a> SealedV1<'a> {
     }
 }
 
-/// Every cohort key is bound to the decision that authorizes its records: the union
-/// key to the CPE1's authority request digest `union_request`, a CES1 cohort key to
-/// the `read` request digest and the source scope of one owning Timeline.
+/// Every cohort key has its role's exact record kinds and is bound to the decision
+/// and scope that authorize its records: the union key to the CPE1's authority request
+/// digest `union_request`, the materialization's scope set and its CSB1 cover; a CES1
+/// cohort key to the `read` request digest and source scope of one owning Timeline
+/// and to that scope as its cover. The materialization has one union key and at most
+/// one CES1 key for each source scope.
 ///
 /// # Errors
-/// Returns `InvalidBinding` for a key bound to neither.
+/// Returns `InvalidBinding` for a key bound to neither role or a role held twice.
 fn check_cohort_keys(
     observation: &CommunityObservationPublicationV1,
-    union_request: Hash,
+    (union_request, sealed): (Hash, &SealedV1<'_>),
 ) -> Result<(), Error> {
     let bindings = KeyBindingsV1 {
         union_request,
+        union_scope: sealed.union_scope(),
+        union_cover: observation.evidence.scope_binding_digest,
         authority_rows: &observation.authority_rows,
         source_scopes: &observation.source_scopes,
     };
     let bound = observation
         .keys
         .iter()
-        .all(|key| key_is_bound(&bindings, key.key_intent().as_input()));
-    if bound {
-        Ok(())
-    } else {
-        Err(Error::InvalidBinding)
-    }
+        .all(|key| key_is_bound(&bindings, key.key_intent().as_input(), key.cohort()));
+    ensure(bound && has_one_key_per_role(&observation.keys))
 }
 
-/// What the cohort keys are bound to: the CPE1's authority digest and each
-/// owning Timeline's `read` request digest and source scope.
+/// Whether there is exactly one union key and no two CES1 keys carry the same decision
+/// and scope.
+fn has_one_key_per_role(keys: &[CommunityArtifactProtectorV1]) -> bool {
+    let intents = || keys.iter().map(|key| key.key_intent().as_input());
+    let unions = intents()
+        .filter(|intent| intent.allowed_record_kinds == union_kinds())
+        .count();
+    let sources: Vec<(Hash, Hash)> = intents()
+        .filter(|intent| intent.allowed_record_kinds == source_kinds())
+        .map(|intent| (intent.authority_request_digest, intent.scope_set_digest))
+        .collect();
+    unions == 1 && sources.iter().collect::<BTreeSet<_>>().len() == sources.len()
+}
+
+/// The kinds the union cohort key allows: the COV1, the provenance records and nodes
+/// and the input bundles, with the classification proof every key needs.
+const fn union_kinds() -> CommunityRecordKindsV1 {
+    source_kinds()
+        .with(CommunityArtifactKindV1::PreparedInvocation)
+        .with(CommunityArtifactKindV1::BoundedRecordBundle)
+}
+
+/// The kinds a CES1 cohort key allows: the CES1s, with the classification proof.
+const fn source_kinds() -> CommunityRecordKindsV1 {
+    CommunityRecordKindsV1::empty()
+        .with(CommunityArtifactKindV1::ExecutionProvenance)
+        .with(CommunityArtifactKindV1::ClassificationProof)
+}
+
+/// What the cohort keys are bound to: the CPE1's authority digest, the scope set and
+/// CSB1 cover of the union key, and each owning Timeline's `read` request digest and
+/// source scope.
 pub(super) struct KeyBindingsV1<'a> {
     pub(super) union_request: Hash,
+    pub(super) union_scope: Hash,
+    pub(super) union_cover: Hash,
     pub(super) authority_rows: &'a [(TimelineId, Hash)],
     pub(super) source_scopes: &'a [(TimelineId, Hash)],
 }
 
-/// Whether `intent` is bound for its role: a key allowing a
-/// `PreparedInvocation` is the union key and carries the union digest, any
-/// other is a CES1 key and carries the request and scope of the same owning
-/// Timeline.
-pub(super) fn key_is_bound(bound: &KeyBindingsV1<'_>, intent: &CommunityKeyIntentInputV1) -> bool {
-    if intent
-        .allowed_record_kinds
-        .contains(CommunityArtifactKindV1::PreparedInvocation)
-    {
-        return intent.authority_request_digest == bound.union_request;
+/// Whether a key with `intent` and the scope `cover` is bound for its role, which its
+/// exact record kinds name: the union key carries the union digest, scope set and CSB1
+/// cover; a CES1 key carries the request and scope of the same owning Timeline, and
+/// that scope as its cover. Any other kind set is bound to nothing.
+pub(super) fn key_is_bound(
+    bound: &KeyBindingsV1<'_>,
+    intent: &CommunityKeyIntentInputV1,
+    cover: &CommunityProtectionCohortV1,
+) -> bool {
+    let kinds = intent.allowed_record_kinds;
+    if kinds == union_kinds() {
+        return (
+            intent.authority_request_digest,
+            intent.scope_set_digest,
+            cover.scope_cover_digest,
+        ) == (bound.union_request, bound.union_scope, bound.union_cover);
     }
-    bound.authority_rows.iter().any(|(timeline, request)| {
-        *request == intent.authority_request_digest
-            && bound
-                .source_scopes
-                .contains(&(*timeline, intent.scope_set_digest))
-    })
+    kinds == source_kinds()
+        && cover.scope_cover_digest == intent.scope_set_digest
+        && bound.authority_rows.iter().any(|(timeline, request)| {
+            *request == intent.authority_request_digest
+                && bound
+                    .source_scopes
+                    .contains(&(*timeline, intent.scope_set_digest))
+        })
 }
 
 /// One metadata record to seal and its plaintext.

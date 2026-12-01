@@ -10,11 +10,14 @@ use pos_core::community_lifecycle::{
     CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
     CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
     CommunityDurableProfileV1, CommunityEventSourceV1, CommunityKeyIntentInputV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1,
-    CommunityObjectBindingV1, CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1,
-    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
-    CommunityRecordKindsV1, CommunityReducerBindingV1, CommunityScopeBindingV1,
-    CommunitySharedCountsV1, CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationInputV1,
+    CommunityMaterializationV1, CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1,
+    CommunityObjectBindingV1, CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1,
+    CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
+    CommunityReducerBindingV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
+    CommunityScopeCoverageRowV1, CommunityScopeCoverageRowsV1, CommunitySharedCountsV1,
+    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -28,13 +31,16 @@ use super::super::super::observation::CommunityObservationCutV1;
 use super::super::super::pass_writer::{
     CommunityMintedObservationV1, CommunityReserveInputV1, CommunityStagedReserveV1,
 };
+use super::super::super::private_hash::scope_set_digest;
 use super::super::super::sealer::SealedMetadataV1;
 use super::super::super::vault::VaultKeyV1;
-use super::super::materialization::{check_evidence, key_is_bound, KeyBindingsV1, SealedV1};
+use super::super::materialization::{
+    check_counted, check_evidence, key_is_bound, names_record, KeyBindingsV1, SealedV1,
+};
 use super::abort::{abort, seals};
 use super::{
-    hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, FAILURE, HORIZON,
-    METADATA, OPERATION, SEAL, SECOND,
+    hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, CBQ1, FAILURE,
+    HORIZON, METADATA, OPERATION, SEAL, SECOND,
 };
 use crate::community::{
     prepare_community_observation_v1, CommunityArtifactProtectorV1,
@@ -58,7 +64,7 @@ const ENCODER: u32 = 0x4f42_0001;
 /// The COB1 every record of the materialization binds.
 const COB: Hash = hash(0x77);
 /// The one source rule of the catalogue.
-const RULES: [CommunitySourceSchemaRuleV1<'static>; 1] = [CommunitySourceSchemaRuleV1 {
+pub(super) const RULES: [CommunitySourceSchemaRuleV1<'static>; 1] = [CommunitySourceSchemaRuleV1 {
     event_type: "world.action",
     schema_version: 1,
     extractor_rule: "pos.community.native-event",
@@ -137,14 +143,14 @@ fn observed_sources(
     case: &Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
 ) -> Fallible<CommunityObservationSourcesV1> {
-    observed_sources_at(case, rows, GENERATION)
+    observed_sources_at(case, rows, (GENERATION, OPERATION))
 }
 
-/// [`observed_sources`] under the pass generation `generation`.
+/// [`observed_sources`] under the pass generation and reservation operation `pass`.
 fn observed_sources_at(
     case: &Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
-    generation: [u8; 16],
+    (generation, operation): ([u8; 16], [u8; 16]),
 ) -> Fallible<CommunityObservationSourcesV1> {
     let domain = &case.domain.world.domain;
     let (through_seq, events) = folded_events(domain)?;
@@ -172,7 +178,7 @@ fn observed_sources_at(
         },
         CommunityObservationPassV1 {
             generation,
-            reservation_operation_id: OPERATION,
+            reservation_operation_id: operation,
         },
         &CommunityObservationMaterializationV1::new(&SEAL, input),
     )?)
@@ -301,7 +307,7 @@ fn evidenced(
         store_incarnation: incarnation,
         source_registrations: registrations,
         authority_rows: &rows,
-        budget_identity: hash(0x66),
+        budget_identity: CBQ1,
     })?;
     let records = sources.finish(CommunityObservationBindingsV1 {
         store_incarnation: incarnation,
@@ -379,12 +385,16 @@ fn retamper(
 
 /// The decisions the cohort keys are bound to, each replaceable by a wrong
 /// one: the union key's authority request digest, a CES1 key's authority
-/// request digest and its scope set digest.
+/// request digest and its scope set digest, and the union key's scope set and cover and a
+/// CES1 key's cover.
 #[derive(Clone, Copy, Default)]
 struct KeyFacts {
     union_authority: Option<Hash>,
     ces_authority: Option<Hash>,
     ces_scope: Option<Hash>,
+    union_scope: Option<Hash>,
+    union_cover: Option<Hash>,
+    ces_cover: Option<Hash>,
 }
 
 /// The CES1 phase of a materialization: its protected CES1s, the cohort key
@@ -446,7 +456,8 @@ fn ces_phase(
         facts.ces_authority.unwrap_or(READ_REQUEST),
         facts.ces_scope.unwrap_or(scope),
     );
-    let mut key = cohort_key(sources, scope, &CES_KINDS, (None, bound))?;
+    let cover = facts.ces_cover.unwrap_or(scope);
+    let mut key = cohort_key(sources, cover, &CES_KINDS, (None, bound))?;
     let (retained, catalogued) = retained_first(&mut key, first, retain_first)?;
     let mut keys = [CommunityObservationSourceKeyV1 {
         timeline: target(),
@@ -606,6 +617,15 @@ fn built_publication_by(
     Ok((publication, ces.catalogued))
 }
 
+/// The `ScopeSet` digest of the materialization's CSB1 scope members, the union key's
+/// scope.
+fn union_scope_of(evidence: &CommunityObservationEvidenceV1) -> Fallible<Hash> {
+    let scope = CommunityScopeBindingV1::from_canonical_cbor(&evidence.scope_binding)?;
+    Ok(scope_set_digest(
+        &scope.as_input().scope_members.to_canonical_cbor()?,
+    ))
+}
+
 /// The union cohort key `plan` binds to the authority request digest.
 fn bound_union_key(
     sources: &CommunityObservationSourcesV1,
@@ -613,13 +633,16 @@ fn bound_union_key(
     plan: &Plan,
 ) -> Fallible<CommunityArtifactProtectorV1> {
     let request = community_event_source_authority_digest_v1(&authority_rows())?;
-    let bound = (plan.keys.union_authority.unwrap_or(request), hash(0x71));
-    union_key(
-        sources,
-        evidence.scope_binding_digest,
-        plan.identified,
-        bound,
-    )
+    let scope = plan
+        .keys
+        .union_scope
+        .map_or_else(|| union_scope_of(evidence), Ok)?;
+    let bound = (plan.keys.union_authority.unwrap_or(request), scope);
+    let cover = plan
+        .keys
+        .union_cover
+        .unwrap_or(evidence.scope_binding_digest);
+    union_key(sources, cover, plan.identified, bound)
 }
 
 /// A Reserve that mints the observation `publication` carries.
@@ -695,12 +718,22 @@ fn minting_plan(
     (identified, retain_first): (Option<[u8; 16]>, bool),
     keys: KeyFacts,
 ) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    minting_plan_under(case, rows, (identified, retain_first), (keys, OPERATION))
+}
+
+/// [`minting_plan`] for a materialization of the reservation operation `operation`.
+fn minting_plan_under(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    (identified, retain_first): (Option<[u8; 16]>, bool),
+    (keys, operation): (KeyFacts, [u8; 16]),
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
     let ordinal = case
         .domain
         .world
         .domain
         .burn_materialization_ordinal(&SEAL)?;
-    let sources = observed_sources(case, rows)?;
+    let sources = observed_sources_at(case, rows, (GENERATION, operation))?;
     let plan = Plan {
         ordinal,
         identified,
@@ -1051,10 +1084,10 @@ fn a_csb1_or_cpv1_that_is_not_the_batchs_refuses_though_its_digest_is_its_own() 
             let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
             let domain = &case.domain.world.domain;
             assert!(domain
-                .check_publication((&staged, token), &observation)
+                .check_publication((&staged, token), (&case.profile, &observation))
                 .is_ok());
             restamp(&mut observation, tamper)?;
-            let refused = domain.check_publication((&staged, token), &observation);
+            let refused = domain.check_publication((&staged, token), (&case.profile, &observation));
             assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
         }
     }
@@ -1089,12 +1122,22 @@ fn later_generation(input: &mut CommunityAuthorityEvidenceInputV1) {
     input.inventory_generation += 1;
 }
 
+/// The CAU1 at the next inventory generation and with another object row too.
+fn later_generation_and_object(input: &mut CommunityAuthorityEvidenceInputV1) {
+    later_generation(input);
+    input.object_bindings[0].registration_address = hash(0x5e);
+}
+
 /// An inventory generation that moved is stale evidence (`EvidenceUnavailable`),
 /// whether it is the CAU1's alone or the COA1s' alone, and
 /// nothing changes.
 #[test]
 fn a_cau1_or_coa1s_at_another_inventory_generation_refuse_as_unavailable() -> TestResult {
-    let cases = [(later_generation as Cau1Tamper, 0), (keep as Cau1Tamper, 1)];
+    let cases = [
+        (later_generation as Cau1Tamper, 0),
+        (keep as Cau1Tamper, 1),
+        (later_generation_and_object as Cau1Tamper, 0),
+    ];
     for (index, (cau1, coa1_offset)) in cases.into_iter().enumerate() {
         let roster = Roster::release_one()?;
         let rows = roster.rows()?;
@@ -1121,7 +1164,7 @@ fn staged_at(
     generation: [u8; 16],
 ) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
     let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
-    let later = observed_sources_at(case, rows, generation)?;
+    let later = observed_sources_at(case, rows, (generation, OPERATION))?;
     let (observation, _) = built_publication_by(case, &sources, plan, &later)?;
     stage_built(case, observation)
 }
@@ -1136,18 +1179,30 @@ fn stage_built(
     Ok((staged, observation))
 }
 
+/// A digest the publication claims for a sealed record, changed alone.
+type ClaimTamper = fn(&mut CommunityObservationPublicationV1);
+
+/// The CSB1's, the CPV1's and the CAU1's claimed digest.
+const CLAIMS: [ClaimTamper; 3] = [
+    |observation| observation.evidence.scope_binding_digest = hash(0x5d),
+    |observation| observation.evidence.provenance_digest = hash(0x5d),
+    |observation| observation.authority.evidence_digest = hash(0x5d),
+];
+
 /// A claimed digest that is not the digest of the sealed record beside it
 /// refuses though the record is the batch's.
 #[test]
 fn a_claimed_digest_that_is_not_its_records_refuses() -> TestResult {
-    let roster = Roster::release_one()?;
-    let rows = roster.rows()?;
-    let mut case = Case::new(&roster, &rows)?;
-    let (_, mut observation) = minted(&mut case, &rows, None)?;
-    assert!(check_evidence(&observation, &SealedV1::decode(&observation)?).is_ok());
-    observation.evidence.scope_binding_digest = hash(0x5d);
-    let refused = check_evidence(&observation, &SealedV1::decode(&observation)?);
-    assert_eq!(refused, Err(Error::InvalidBinding));
+    for (index, tamper) in CLAIMS.into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        let (_, mut observation) = minted(&mut case, &rows, None)?;
+        assert!(check_evidence(&observation, &SealedV1::decode(&observation)?).is_ok());
+        tamper(&mut observation);
+        let refused = check_evidence(&observation, &SealedV1::decode(&observation)?);
+        assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+    }
     Ok(())
 }
 
@@ -1179,7 +1234,7 @@ fn a_cmi1_of_another_generation_refuses() -> TestResult {
     let (staged, observation) = staged_at(&mut case, &rows, later)?;
     let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
     let domain = &case.domain.world.domain;
-    let refused = domain.check_publication((&staged, token), &observation);
+    let refused = domain.check_publication((&staged, token), (&case.profile, &observation));
     assert_eq!(refused, Err(Error::InvalidBinding));
     Ok(())
 }
@@ -1198,7 +1253,7 @@ fn a_cov1_produced_by_another_node_refuses() -> TestResult {
     token.reference.node_ordinal += 1;
     let domain = &case.domain.world.domain;
     let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
-    let refused = domain.check_publication((&staged, token), &observation);
+    let refused = domain.check_publication((&staged, token), (&case.profile, &observation));
     assert_eq!(refused, Err(Error::InvalidBinding));
     Ok(())
 }
@@ -1214,10 +1269,10 @@ fn a_cpv1_naming_another_csb1_refuses_though_its_digest_is_its_own() -> TestResu
     let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
     let domain = &case.domain.world.domain;
     assert!(domain
-        .check_publication((&staged, token), &observation)
+        .check_publication((&staged, token), (&case.profile, &observation))
         .is_ok());
     name_scope(&mut observation, hash(0x5c))?;
-    let refused = domain.check_publication((&staged, token), &observation);
+    let refused = domain.check_publication((&staged, token), (&case.profile, &observation));
     assert_eq!(refused, Err(Error::InvalidBinding));
     Ok(())
 }
@@ -1763,9 +1818,7 @@ const SINGLE_FIELD_EDGES: [EdgeTamper; 2] = [
 
 /// `check_held` compares the row with the edge field by field: the edge of
 /// the catalogued address, differing from the row in only its class and,
-/// separately, in only its digest, is refused and changes nothing. The
-/// extractor refuses a tampered edge before this check in the publish, so
-/// only the direct call reaches a single differing field.
+/// separately, in only its digest, is refused and changes nothing.
 #[test]
 fn a_catalogue_row_differing_from_the_edge_in_one_field_refuses() -> TestResult {
     for (index, tamper) in SINGLE_FIELD_EDGES.into_iter().enumerate() {
@@ -1812,9 +1865,25 @@ fn intent_of(
     }
 }
 
+/// A cohort covering `cover`.
+fn cohort_covering(cover: Hash) -> CommunityProtectionCohortV1 {
+    CommunityProtectionCohortV1 {
+        parent_operation: CommunityArtifactOperationV1::Control([2; 16]),
+        timeline: target(),
+        generation: GENERATION,
+        purpose: CommunityArtifactPurposeV1::ExecutionState,
+        scope_set_digest: hash(3),
+        scope_cover_digest: cover,
+        evidence_not_after_micros: HORIZON,
+        allowed_record_kinds: CommunityRecordKindsV1::empty(),
+        member_slots: CommunityMemberSlotsV1::empty(),
+        authority_request_digest: hash(4),
+    }
+}
+
 /// With two owning Timelines a CES1 key is bound by the request and the scope
-/// of the same owner, and each role takes only its own pair: the union key
-/// the union digest, a CES1 key an owner's.
+/// of the same owner and covers that scope, the union key by the union digest,
+/// scope set and cover; each role takes only its own record kinds and values.
 #[test]
 fn a_cohort_key_is_bound_to_one_owner_and_its_role() {
     let first = target();
@@ -1823,19 +1892,324 @@ fn a_cohort_key_is_bound_to_one_owner_and_its_role() {
     let scopes = [(first, hash(0x81)), (second, hash(0x82))];
     let bound = KeyBindingsV1 {
         union_request: hash(0x93),
+        union_scope: hash(0x94),
+        union_cover: hash(0x95),
         authority_rows: &rows,
         source_scopes: &scopes,
     };
-    let ces =
-        |request: Hash, scope: Hash| key_is_bound(&bound, &intent_of(&CES_KINDS, request, scope));
-    let union = |request: Hash| key_is_bound(&bound, &intent_of(&UNION_KINDS, request, hash(0x71)));
-    assert!(ces(hash(0x91), hash(0x81)));
-    assert!(ces(hash(0x92), hash(0x82)));
-    assert!(!ces(hash(0x91), hash(0x82)));
-    assert!(!ces(hash(0x92), hash(0x81)));
-    assert!(!ces(hash(0x93), hash(0x81)));
-    assert!(union(hash(0x93)));
-    assert!(!union(hash(0x91)));
+    let bound_as = |kinds: &[CommunityArtifactKindV1], values: (Hash, Hash, Hash)| {
+        let (request, scope, cover) = values;
+        key_is_bound(
+            &bound,
+            &intent_of(kinds, request, scope),
+            &cohort_covering(cover),
+        )
+    };
+    let ces = |request, scope, cover| bound_as(&CES_KINDS, (request, scope, cover));
+    let union = |request, scope, cover| bound_as(&UNION_KINDS, (request, scope, cover));
+    assert!(ces(hash(0x91), hash(0x81), hash(0x81)));
+    assert!(ces(hash(0x92), hash(0x82), hash(0x82)));
+    assert!(!ces(hash(0x91), hash(0x82), hash(0x82)));
+    assert!(!ces(hash(0x92), hash(0x81), hash(0x81)));
+    assert!(!ces(hash(0x93), hash(0x81), hash(0x81)));
+    assert!(!ces(hash(0x91), hash(0x81), hash(0x82)));
+    assert!(!ces(hash(0x93), hash(0x94), hash(0x95)));
+    assert!(union(hash(0x93), hash(0x94), hash(0x95)));
+    assert!(!union(hash(0x91), hash(0x94), hash(0x95)));
+    assert!(!union(hash(0x93), hash(0x91), hash(0x95)));
+    assert!(!union(hash(0x93), hash(0x94), hash(0x91)));
+    assert!(!union(hash(0x91), hash(0x81), hash(0x81)));
+}
+
+/// A key whose record kinds are not exactly its role's is bound to nothing, though its
+/// decision, scope and cover are the role's.
+#[test]
+fn a_cohort_key_with_other_record_kinds_is_bound_to_nothing() {
+    let rows = [(target(), hash(0x91))];
+    let scopes = [(target(), hash(0x81))];
+    let bound = KeyBindingsV1 {
+        union_request: hash(0x93),
+        union_scope: hash(0x94),
+        union_cover: hash(0x95),
+        authority_rows: &rows,
+        source_scopes: &scopes,
+    };
+    let extra = CommunityArtifactKindV1::StateContent;
+    let wider = |kinds: &[CommunityArtifactKindV1], request, scope, cover| {
+        let kinds: Vec<_> = kinds.iter().copied().chain([extra]).collect();
+        key_is_bound(
+            &bound,
+            &intent_of(&kinds, request, scope),
+            &cohort_covering(cover),
+        )
+    };
+    let narrower = |kinds: &[CommunityArtifactKindV1], request, scope, cover| {
+        key_is_bound(
+            &bound,
+            &intent_of(kinds, request, scope),
+            &cohort_covering(cover),
+        )
+    };
+    assert!(!wider(&CES_KINDS, hash(0x91), hash(0x81), hash(0x81)));
+    assert!(!wider(&UNION_KINDS, hash(0x93), hash(0x94), hash(0x95)));
+    assert!(!narrower(
+        &CES_KINDS[..1],
+        hash(0x91),
+        hash(0x81),
+        hash(0x81)
+    ));
+    assert!(!narrower(
+        &UNION_KINDS[..3],
+        hash(0x93),
+        hash(0x94),
+        hash(0x95)
+    ));
+}
+
+/// The check of one publication under its Reserve and profile.
+fn check(
+    case: &Case<'_>,
+    staged: &CommunityStagedReserveV1,
+    observation: &CommunityObservationPublicationV1,
+) -> Result<Hash, Error> {
+    let token = staged.minted.as_ref().ok_or(Error::InvalidBinding)?;
+    let domain = &case.domain.world.domain;
+    domain.check_publication((staged, token), (&case.profile, observation))
+}
+
+/// A materialization of another `M_id` than the Reserve derived refuses though every
+/// record, key and CAU1 of it names that other `M_id` consistently.
+#[test]
+fn a_materialization_under_another_m_id_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let keys = KeyFacts::default();
+    let (sources, plan) = minting_plan_under(&mut case, &rows, (None, false), (keys, SECOND))?;
+    let (staged, observation) = staged_minting(&mut case, &sources, plan)?;
+    assert_ne!(Some(observation.operation_id), staged.materialization_id);
+    assert_eq!(
+        check(&case, &staged, &observation),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// A CSB1 rebuilt with `change`, the CPV1 renamed to it, each beside its own digest.
+fn rebuild_scope(
+    observation: &mut CommunityObservationPublicationV1,
+    change: fn(&mut CommunityScopeBindingInputV1<'_>),
+) -> TestResult {
+    let bytes = observation.evidence.scope_binding.clone();
+    let mut input = *CommunityScopeBindingV1::from_canonical_cbor(&bytes)?.as_input();
+    change(&mut input);
+    let rebuilt = CommunityScopeBindingV1::new(input)?;
+    observation.evidence.scope_binding = rebuilt.to_canonical_cbor();
+    observation.evidence.scope_binding_digest = rebuilt.digest();
+    name_scope(observation, rebuilt.digest())
+}
+
+/// A CPV1 rebuilt with `change`, beside its own digest.
+fn rebuild_provenance(
+    observation: &mut CommunityObservationPublicationV1,
+    change: fn(&mut CommunityOriginalProvenanceInputV1<'_>),
+) -> TestResult {
+    let bytes = observation.evidence.provenance.clone();
+    let mut input = *CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?.as_input();
+    change(&mut input);
+    let rebuilt = CommunityOriginalProvenanceV1::new(input)?;
+    observation.evidence.provenance = rebuilt.to_canonical_cbor();
+    observation.evidence.provenance_digest = rebuilt.digest();
+    Ok(())
+}
+
+/// A coverage row naming no input the CPV1 lists.
+const FOREIGN_COVERAGE: [CommunityScopeCoverageRowV1; 1] = [CommunityScopeCoverageRowV1 {
+    typed_input_ref_digest: hash(0x5a),
+    scope_set_digest: hash(0x5b),
+}];
+
+/// What makes the CSB1 or CPV1 other than the profile's, the quote's or the refs'.
+type PassTamper = fn(&mut CommunityObservationPublicationV1) -> TestResult;
+
+/// The source catalogue, the execution profile, the pass quote and the coverage rows.
+fn pass_refusals() -> [PassTamper; 4] {
+    [
+        |observation| rebuild_scope(observation, |input| input.policy_revision = hash(0x5c)),
+        |observation| {
+            rebuild_provenance(observation, |input| input.rule_bundle_digest = hash(0x5c))
+        },
+        |observation| rebuild_provenance(observation, |input| input.budget_identity = hash(0x5c)),
+        |observation| {
+            rebuild_scope(observation, |input| {
+                input.coverage_rows = CommunityScopeCoverageRowsV1::from_rows(&FOREIGN_COVERAGE);
+            })
+        },
+    ]
+}
+
+/// A CSB1 or CPV1 that carries another source catalogue, execution profile or pass
+/// quote than the installed profile's and the Reserve's, or coverage rows that do not
+/// name the CPV1's refs, refuses though each is a valid record beside its own digest.
+#[test]
+fn a_csb1_or_cpv1_that_is_not_the_profiles_or_the_quotes_refuses() -> TestResult {
+    for (index, tamper) in pass_refusals().into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        let (staged, mut observation) = minted(&mut case, &rows, None)?;
+        assert!(check(&case, &staged, &observation).is_ok());
+        tamper(&mut observation)?;
+        let refused = check(&case, &staged, &observation);
+        assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+    }
+    Ok(())
+}
+
+/// A key of the union role carrying exactly its role's decision, scope set and cover.
+fn push_bound_union_key(observation: &mut CommunityObservationPublicationV1) -> TestResult {
+    let request = community_event_source_authority_digest_v1(&observation.authority_rows)?;
+    let scope = union_scope_of(&observation.evidence)?;
+    let cover = observation.evidence.scope_binding_digest;
+    let key = cohort_over(
+        observation.operation_id,
+        cover,
+        &UNION_KINDS,
+        (None, (request, scope)),
+    )?;
+    observation.keys.push(key);
+    Ok(())
+}
+
+/// A second CES1 key for the one source scope, carrying its decision and cover.
+fn push_bound_source_key(observation: &mut CommunityObservationPublicationV1) -> TestResult {
+    let scope = observation.source_scopes[0].1;
+    let key = cohort_over(
+        observation.operation_id,
+        scope,
+        &CES_KINDS,
+        (None, (READ_REQUEST, scope)),
+    )?;
+    observation.keys.push(key);
+    Ok(())
+}
+
+/// A second union key, or a second CES1 key for one source scope, refuses though each
+/// key is bound exactly as its role requires.
+#[test]
+fn a_second_cohort_key_of_a_role_refuses() -> TestResult {
+    let pushes: [PassTamper; 2] = [push_bound_union_key, push_bound_source_key];
+    for (index, push) in pushes.into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        append_events(&mut case, 2)?;
+        let keys = KeyFacts::default();
+        let (staged, mut observation) = minted_keyed(&mut case, &rows, (None, true), keys)?;
+        assert!(check(&case, &staged, &observation).is_ok());
+        push(&mut observation)?;
+        let refused = check(&case, &staged, &observation);
+        assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+    }
+    Ok(())
+}
+
+/// A cohort key whose scope set or cover is not its role's refuses though its decision
+/// is: the union key's scope set, the union key's cover and a CES1 key's cover.
+#[test]
+fn a_cohort_key_with_another_scope_or_cover_refuses() -> TestResult {
+    let wrong = Some(hash(0x4c));
+    let facts = [
+        KeyFacts {
+            union_scope: wrong,
+            ..KeyFacts::default()
+        },
+        KeyFacts {
+            union_cover: wrong,
+            ..KeyFacts::default()
+        },
+        KeyFacts {
+            ces_cover: wrong,
+            ..KeyFacts::default()
+        },
+    ];
+    for (index, facts) in facts.into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        append_events(&mut case, 2)?;
+        let (staged, observation) = minted_keyed(&mut case, &rows, (None, true), facts)?;
+        let refused = check(&case, &staged, &observation);
+        assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+    }
+    Ok(())
+}
+
+/// A record ending at another horizon than the token's refuses on its own.
+#[test]
+fn a_record_ending_at_another_horizon_than_the_token_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (mut staged, observation) = minted(&mut case, &rows, None)?;
+    let token = staged.minted.as_mut().ok_or("a minting Reserve")?;
+    assert_eq!(check_counted(token, &observation), Ok(()));
+    token.not_after_micros += 1;
+    assert_eq!(
+        check_counted(token, &observation),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// A CMI1 binds the store incarnation, Timeline, generation, horizon and producer of
+/// the batch: each changed alone, and the `Control` identity forged, is refused.
+#[test]
+fn a_cmi1_binds_each_field_of_the_batch() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (staged, observation) = minted(&mut case, &rows, None)?;
+    let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
+    let decoded = observation
+        .staged
+        .records()
+        .iter()
+        .map(|record| CommunityMaterializationV1::from_canonical_cbor(record.materialization()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs: Vec<CommunityMaterializationInputV1> =
+        decoded.iter().map(|record| *record.as_input()).collect();
+    let find = |magic: &[u8; 4]| inputs.iter().find(|input| input.record_magic == *magic);
+    let proof = *find(b"CPE1").ok_or("a CPE1")?;
+    let value = *find(b"COV1").ok_or("a COV1")?;
+    let domain = &case.domain.world.domain;
+    let operation = observation.operation_id;
+    let expected =
+        domain.expected_binding((&staged, token), operation, proof.logical_record_digest);
+    assert!(inputs
+        .iter()
+        .all(|input| names_record(input, &expected, token.reference)));
+    let tampers: [fn(&mut CommunityMaterializationInputV1); 5] = [
+        |input| input.store_incarnation[0] ^= 1,
+        |input| input.timeline = TimelineId::new(),
+        |input| input.generation[0] ^= 1,
+        |input| input.evidence_not_after_micros -= 1,
+        |input| input.producer = CommunityProducerBindingV1::Control(hash(0x5f)),
+    ];
+    for (index, tamper) in tampers.into_iter().enumerate() {
+        let mut input = proof;
+        tamper(&mut input);
+        assert!(
+            !names_record(&input, &expected, token.reference),
+            "case {index}"
+        );
+    }
+    let forged = domain.expected_binding((&staged, token), operation, hash(0x5f));
+    assert!(!names_record(&proof, &forged, token.reference));
+    let mut other = token.reference;
+    other.node_ordinal += 1;
+    assert!(!names_record(&value, &expected, other));
+    Ok(())
 }
 
 /// An Abort of the pass closes every cohort key its minting Reserve

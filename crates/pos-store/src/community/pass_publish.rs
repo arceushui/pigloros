@@ -324,7 +324,8 @@ impl MemoryCommunityDomainV1 {
         observation: Option<CommunityObservationPublicationV1>,
     ) -> Result<PreparedReserveV1, Error> {
         let (anchor, read_selection, successor) = self.reserve_successor(staged, publication)?;
-        let observed = self.prepare_observation(seal, staged, observation)?;
+        let observed =
+            self.prepare_observation(seal, staged, (publication.context.profile, observation))?;
         let (mut metadata, failure) = self.reserve_keys(seal, staged, &publication)?;
         let inputs = SealInputsV1 {
             anchor,
@@ -513,8 +514,8 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// The pass is terminal: the cohort keys its Reserve published never
-    /// encrypt again. The pass metadata key and the failure cohort key are
-    /// closed by the Abort itself.
+    /// encrypt again. Both Aborts close the pass metadata key; only the failure
+    /// Abort closes the failure cohort key.
     pub(super) fn close_reserve_cohort_keys(&mut self, key: (TimelineId, [u8; 16])) {
         let cohorts = self
             .reserve_publications
