@@ -28,7 +28,7 @@
 //! internal-failure arm (P32), which appends nothing.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     num::NonZeroU64,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -39,7 +39,7 @@ use pos_core::{
     ArtifactRedactionStateV1, CanonicalBytes, CoreError, EntityId, ErasureHostErrorV1, Event,
     EventDraft, EventId, GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1,
     GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayRevisionErrorV1,
-    GatewayRevisionKeyV1, Kind, Seq, Timeline, TimelineId, TimelineMeta,
+    GatewayRevisionKeyV1, HostTimelineScopeRowV1, Kind, Seq, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -227,8 +227,10 @@ struct ExportScanV1 {
 
 /// One in-scope Timeline of a fresh cut, with its segment-local head.
 struct ExportCutTimelineV1 {
-    meta: TimelineMeta,
+    id: TimelineId,
     local_head: u64,
+    /// The metadata of a readable Timeline; `None` for one pinned unavailable.
+    meta: Option<TimelineMeta>,
 }
 
 /// One stored claim, as a read finds it.
@@ -576,10 +578,10 @@ fn export_budget(limits: &ExportLimitsV1, now: Instant) -> ExportReadBudgetV1 {
     }
 }
 
-/// The in-scope Timelines of `commit`'s actor with their heads (P5, P7).
+/// The in-scope Timelines of `commit`'s actor with their heads, a frozen or
+/// withheld one pinned unavailable.
 ///
-/// Revisions cannot be pinned yet: the store has no enumeration of a
-/// subject's revisions (P6, #1574), so a request that includes them is
+/// Revisions cannot be pinned yet, so a request that includes them is
 /// refused before anything is read.
 fn export_cut(
     host: &mut ErasureExecutionHostV1,
@@ -590,75 +592,46 @@ fn export_cut(
     if commit.include.revisions {
         return Err(SubjectExportFailureV1::RevisionsUnavailable);
     }
-    host.read_sender()
-        .and_then(|mut reads| reads.timelines())
-        .map_err(SubjectExportFailureV1::from)
-        .map(|timelines| export_scope(timelines, commit.actor, host_roots))
-        .and_then(|cut| {
-            if cut.len() > limits.data_members {
-                Err(SubjectExportFailureV1::Gateway(
-                    GatewayError::ExportBuildTooLarge {
-                        maximum: subject_export_bound(limits.data_members),
-                    },
-                ))
-            } else {
-                Ok(cut)
-            }
+    let rows = host
+        .read_sender()
+        .and_then(|mut reads| {
+            reads.export_subject_timeline_scope(commit.actor, host_roots, limits.data_members)
         })
-}
-
-/// The data of `actor` among `timelines` (P5, D9): every Timeline it owns
-/// and every Fork descendant of one of them, whatever its owner, without
-/// the host Timelines, ascending by Timeline ID.
-fn export_scope(
-    timelines: Vec<Timeline>,
-    actor: EntityId,
-    host_roots: &[TimelineId],
-) -> Vec<ExportCutTimelineV1> {
-    let candidates: Vec<Timeline> = timelines
-        .into_iter()
-        .filter(|timeline| !host_roots.contains(&timeline.meta.id))
-        .collect();
-    let owned = candidates
-        .iter()
-        .filter(|timeline| timeline.meta.owner == Some(actor))
-        .map(|timeline| timeline.meta.id)
-        .collect();
-    let scope = export_fork_descendants(&candidates, owned);
-    let mut cut: Vec<ExportCutTimelineV1> = candidates
-        .into_iter()
-        .filter(|timeline| scope.contains(&timeline.meta.id))
-        .map(|timeline| ExportCutTimelineV1 {
-            local_head: timeline.head.as_u64(),
-            meta: timeline.meta,
-        })
-        .collect();
-    cut.sort_by_key(|timeline| timeline.meta.id);
-    cut
-}
-
-/// `scope` with every Fork descendant of its Timelines among `candidates`.
-fn export_fork_descendants(
-    candidates: &[Timeline],
-    mut scope: HashSet<TimelineId>,
-) -> HashSet<TimelineId> {
-    loop {
-        let added: Vec<TimelineId> = candidates
-            .iter()
-            .filter(|timeline| {
-                !scope.contains(&timeline.meta.id)
-                    && timeline
-                        .meta
-                        .fork_point
-                        .is_some_and(|(parent, _)| scope.contains(&parent))
-            })
-            .map(|timeline| timeline.meta.id)
-            .collect();
-        if added.is_empty() {
-            return scope;
-        }
-        scope.extend(added);
+        .map_err(SubjectExportFailureV1::from)?;
+    if rows.len() > limits.data_members {
+        return Err(SubjectExportFailureV1::Gateway(
+            GatewayError::ExportBuildTooLarge {
+                maximum: subject_export_bound(limits.data_members),
+            },
+        ));
     }
+    rows.iter()
+        .map(|row| export_cut_timeline(host, row))
+        .collect()
+}
+
+/// The cut entry of one scope row: a readable Timeline with its metadata and
+/// head, any other pinned unavailable without a read.
+fn export_cut_timeline(
+    host: &mut ErasureExecutionHostV1,
+    row: &HostTimelineScopeRowV1,
+) -> ExportResult<ExportCutTimelineV1> {
+    if row.frozen || row.withheld {
+        return Ok(ExportCutTimelineV1 {
+            id: row.id,
+            local_head: 0,
+            meta: None,
+        });
+    }
+    host.read_sender()
+        .and_then(|mut reads| reads.timeline(row.id))
+        .map_err(SubjectExportFailureV1::from)
+        .and_then(|found| found.ok_or(SubjectExportFailureV1::Internal))
+        .map(|timeline| ExportCutTimelineV1 {
+            id: row.id,
+            local_head: timeline.head.as_u64(),
+            meta: Some(timeline.meta),
+        })
 }
 
 /// A count as an unsigned bound.
@@ -677,17 +650,24 @@ fn build_export_cut(
     let mut total = 0;
     cut.iter()
         .map(|timeline| {
-            build_timeline_member(
-                host,
-                actor,
-                &timeline.meta,
-                timeline.local_head,
-                budget,
-                limits,
-            )
-            .and_then(|member| charge_export_member(&mut total, member, budget, limits))
+            build_cut_member(host, actor, timeline, budget, limits)
+                .and_then(|member| charge_export_member(&mut total, member, budget, limits))
         })
         .collect()
+}
+
+/// The member of one cut entry: unavailable ones are never read.
+fn build_cut_member(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    timeline: &ExportCutTimelineV1,
+    budget: &mut ExportReadBudgetV1,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    timeline.meta.as_ref().map_or_else(
+        || Ok(frozen_export_member(timeline.id)),
+        |meta| build_timeline_member(host, actor, meta, timeline.local_head, budget, limits),
+    )
 }
 
 /// Add `member`'s bytes to the build's running total, then check the total
@@ -888,7 +868,7 @@ fn export_timeline_epochs(
             (first..=last)
                 .try_for_each(|seq| {
                     binding
-                        .load_commit_epoch(timeline.meta.id, Seq::from_u64(seq))
+                        .load_commit_epoch(timeline.id, Seq::from_u64(seq))
                         .map(|found| epochs.extend(found))
                         .map_err(ExportBuildErrorV1::Binding)
                 })
@@ -933,7 +913,7 @@ fn export_claim_timelines(
     cut.iter()
         .zip(built)
         .map(|(timeline, member)| ExportClaimTimelineV1 {
-            timeline_id: timeline.meta.id,
+            timeline_id: timeline.id,
             local_head: timeline.local_head,
             available_at_creation: member.row.fact != SubjectExportMemberFactV1::TimelineFrozen,
         })

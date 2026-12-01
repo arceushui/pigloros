@@ -442,7 +442,7 @@ fn another_entitys_and_subject_controlled_events_are_withheld_rows() {
 }
 
 #[test]
-fn a_freeze_after_creation_degrades_the_export_and_withholds_the_member() {
+fn a_freeze_after_the_cut_degrades_the_export_and_withholds_the_member() {
     let mut host = export_host();
     let actor = EntityId::new();
     let first = owned_root(&mut host, actor, 1);
@@ -480,31 +480,178 @@ fn a_freeze_after_creation_degrades_the_export_and_withholds_the_member() {
     );
 }
 
-/// The host's Timeline listing hides an access-frozen Timeline, so a fresh
-/// export after the freeze pins only the listed member. ADR-142 section 4
-/// wants the frozen one pinned unavailable at creation; that needs a store
-/// read that lists frozen Timelines, which the host does not have.
+/// The frozen Timeline is in the cut and pinned unavailable, so the export
+/// is whole at creation yet cannot be verified.
 #[test]
-fn a_fresh_export_after_a_freeze_pins_only_the_listed_timelines() {
+fn a_freeze_before_the_cut_pins_the_member_unavailable() {
     let mut host = export_host();
     let actor = EntityId::new();
     let first = owned_root(&mut host, actor, 1);
     let second = owned_root(&mut host, actor, 1);
     host.freeze_timeline_for_test(first);
-    let later = export_ok(admit_export(
+    let admitted = export_ok(admit_export(
         &mut host,
-        &fresh_export_commit(actor, "k-2", EVENTS),
+        &fresh_export_commit(actor, "k-1", EVENTS),
         &export_admission_of(ExportLimitsV1::SERVED),
     ))
     .must();
-    assert_eq!(
-        later.claim.timelines,
-        [pinned_export_timeline(second, 1, true)]
-    );
-    assert_eq!(later.claim.produced_under_epochs, [NonZeroU64::MIN]);
-    let read = export_ok(read_export_page(&mut host, actor, later.export_id, None)).must();
+    let mut expected = vec![
+        pinned_export_timeline(first, 0, false),
+        pinned_export_timeline(second, 1, true),
+    ];
+    expected.sort_by_key(|timeline| timeline.timeline_id);
+    assert_eq!(admitted.claim.timelines, expected);
+    assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+    let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
-    assert_eq!(read.replay_claim, ErasureReplayClaimV1::Exact);
+    assert_eq!(
+        read.replay_claim,
+        ErasureReplayClaimV1::UnverifiableArtifactsMissing
+    );
+    let frozen = read
+        .members
+        .iter()
+        .find(|item| item.content.is_none())
+        .ok_or("the frozen member withholds its bytes")
+        .must();
+    assert_eq!(frozen.state, ArtifactRedactionStateV1::EvidenceMissing);
+    assert_eq!(
+        refusal_text(member_bytes_of(
+            &mut host,
+            actor,
+            admitted.export_id,
+            frozen.index
+        )),
+        "MemberDeleted"
+    );
+}
+
+/// A Fork of a frozen root is still part of the cut, and the frozen root is
+/// pinned unavailable.
+#[test]
+fn a_fork_of_a_frozen_root_stays_in_the_cut() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 1);
+    let fork = host
+        .command_sender()
+        .must()
+        .fork_timeline(root, Seq::from_u64(1), "f")
+        .must()
+        .id();
+    host.freeze_timeline_for_test(root);
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    let mut ids: Vec<TimelineId> = admitted
+        .claim
+        .timelines
+        .iter()
+        .map(|timeline| timeline.timeline_id)
+        .collect();
+    ids.sort();
+    let mut expected = vec![root, fork];
+    expected.sort();
+    assert_eq!(ids, expected);
+    let pinned_root = admitted
+        .claim
+        .timelines
+        .iter()
+        .find(|timeline| timeline.timeline_id == root)
+        .ok_or("the root is pinned")
+        .must();
+    assert!(!pinned_root.available_at_creation);
+}
+
+/// A frozen or withheld scope row is pinned without any read.
+#[test]
+fn an_unreadable_scope_row_is_pinned_without_a_read() {
+    let mut host = export_host();
+    for (frozen, withheld) in [(true, false), (false, true)] {
+        let row = HostTimelineScopeRowV1 {
+            id: TimelineId::new(),
+            owner: None,
+            fork_point: None,
+            frozen,
+            withheld,
+        };
+        let entry = export_cut_timeline(&mut host, &row).must();
+        assert_eq!(
+            (entry.id, entry.local_head, entry.meta.is_none()),
+            (row.id, 0, true)
+        );
+    }
+}
+
+/// A readable scope row whose Timeline the store no longer holds is the
+/// internal-failure arm.
+#[test]
+fn a_readable_scope_row_without_a_timeline_is_the_internal_failure_arm() {
+    let mut host = export_host();
+    let row = HostTimelineScopeRowV1 {
+        id: TimelineId::new(),
+        owner: None,
+        fork_point: None,
+        frozen: false,
+        withheld: false,
+    };
+    assert_eq!(
+        refusal_text(export_cut_timeline(&mut host, &row)),
+        "Internal"
+    );
+}
+
+/// A Timeline that freezes between the cut and its read is built as a
+/// frozen member.
+#[test]
+fn a_timeline_frozen_after_the_cut_is_built_as_a_frozen_member() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 1);
+    let meta = host
+        .read_sender()
+        .must()
+        .timeline(root)
+        .must()
+        .ok_or("the root")
+        .must()
+        .meta;
+    host.freeze_timeline_for_test(root);
+    let limits = ExportLimitsV1::SERVED;
+    let mut budget = export_budget(&limits, Instant::now());
+    let member = build_timeline_member(&mut host, actor, &meta, 1, &mut budget, &limits).must();
+    assert_eq!(member.row.fact, SubjectExportMemberFactV1::TimelineFrozen);
+    assert!(member.bytes.is_none());
+}
+
+/// A frozen member contributes no commit epoch, a readable one does.
+#[test]
+fn a_frozen_member_contributes_no_commit_epoch() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 1);
+    let cut = [ExportCutTimelineV1 {
+        id: root,
+        local_head: 1,
+        meta: None,
+    }];
+    let limits = ExportLimitsV1::SERVED;
+    let budget = export_budget(&limits, Instant::now());
+    let frozen = [frozen_export_member(root)];
+    let readable = [export_built_member(
+        ExportDataSourceV1::Timeline(root),
+        SubjectExportMemberFactV1::TimelineReadable,
+        vec![1],
+        None,
+    )];
+    let mut epochs = |built: &[BuiltExportMemberV1]| {
+        export_produced_under_epochs(&mut host, &cut, built, &budget, &limits).must()
+    };
+    assert!(epochs(&frozen).is_empty());
+    assert_eq!(epochs(&readable), [NonZeroU64::MIN]);
 }
 
 /// P19: a member unavailable at creation is never read again, even when
@@ -1537,7 +1684,8 @@ fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
     for (local_head, checks) in [(0, 0), (256, 1), (257, 2)] {
         calls.set(0);
         let timeline = ExportCutTimelineV1 {
-            meta: meta.clone(),
+            id: meta.id,
+            meta: Some(meta.clone()),
             local_head,
         };
         let mut epochs = BTreeSet::new();
@@ -1548,7 +1696,8 @@ fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
     }
     // A clock at the deadline stops the lookups after the first chunk.
     let timeline = ExportCutTimelineV1 {
-        meta,
+        id: meta.id,
+        meta: Some(meta),
         local_head: 257,
     };
     let late = || deadline;
@@ -1668,7 +1817,8 @@ fn a_failing_binding_port_is_a_store_failure() {
         .must()
         .meta;
     let timeline = ExportCutTimelineV1 {
-        meta,
+        id: meta.id,
+        meta: Some(meta),
         local_head: 1,
     };
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -1693,7 +1843,7 @@ fn a_failing_binding_port_is_a_store_failure() {
     }
 }
 
-/// ADR-142 Known gaps: the largest export the served limits admit, about
+/// The largest export the served limits admit, about
 /// 8 MiB of reads on the `SQLite` store, is built whole under a deadline
 /// passed as an injected instant, so the test never depends on the wall
 /// clock; the 2-second figure is the pinned `build_budget`.
@@ -1741,7 +1891,7 @@ fn the_largest_export_is_built_whole_under_an_injected_deadline() {
     assert!(content.byte_size <= u64::try_from(MAX_EXPORT_MEMBER_BYTES_V1).must());
 }
 
-/// L1: every local sequence of a timeline is looked up exactly once, across
+/// Every local sequence of a timeline is looked up exactly once, across
 /// chunk edges, so the chunk span cannot drift by one.
 #[test]
 fn every_local_sequence_is_looked_up_exactly_once() {
@@ -1753,7 +1903,8 @@ fn every_local_sequence_is_looked_up_exactly_once() {
         .must()
         .meta;
     let timeline = ExportCutTimelineV1 {
-        meta,
+        id: meta.id,
+        meta: Some(meta),
         local_head: 600,
     };
     let port = ScriptedBindingV1::recording_binding_port();
@@ -1764,7 +1915,7 @@ fn every_local_sequence_is_looked_up_exactly_once() {
     assert_eq!(epochs.len(), 1);
 }
 
-/// L2: a failing revision store is an unavailable host, never the
+/// A failing revision store is an unavailable host, never the
 /// internal-failure arm.
 #[test]
 fn a_revision_store_failure_is_an_unavailable_host() {
@@ -1779,7 +1930,7 @@ fn a_revision_store_failure_is_an_unavailable_host() {
     }
 }
 
-/// L4: an append that answers no Event is the internal-failure arm.
+/// An append that answers no Event is the internal-failure arm.
 #[test]
 fn an_append_without_an_event_is_the_internal_failure_arm() {
     assert_eq!(
