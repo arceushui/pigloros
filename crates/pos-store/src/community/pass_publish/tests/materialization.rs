@@ -1150,6 +1150,21 @@ fn a_claimed_digest_that_is_not_its_records_refuses() -> TestResult {
     Ok(())
 }
 
+/// A CAU1 whose digest is its own but that the COA1s do not name refuses.
+#[test]
+fn a_cau1_that_the_coa1s_do_not_name_refuses_the_evidence() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (_, mut observation) = minted(&mut case, &rows, None)?;
+    let (bytes, digest) = other_cau1(&observation.authority.evidence)?;
+    observation.authority.evidence = bytes;
+    observation.authority.evidence_digest = digest;
+    let refused = check_evidence(&observation, &SealedV1::decode(&observation)?);
+    assert_eq!(refused, Err(Error::InvalidBinding));
+    Ok(())
+}
+
 /// A CMI1 of another generation refuses (`InvalidBinding`) though every sealed
 /// record and COA1 is the batch's: the records are staged by another
 /// materialization's sources at the next generation.
