@@ -855,7 +855,7 @@ fn a_used_control_identity_conflicts() -> TestResult {
     scene.case.domain_mut().quarantine_controls.insert(
         (target(), [0x71; 16]),
         CommittedQuarantineControlV1 {
-            kind: RetainedControlV1::SetReason(RetainedSetReasonV1 {
+            kind: RetainedControlV1::SetReason(Box::new(RetainedSetReasonV1 {
                 bound: SetReasonBoundV1 {
                     key: hash(1),
                     expected_ledger: None,
@@ -871,7 +871,7 @@ fn a_used_control_identity_conflicts() -> TestResult {
                     records: Vec::new(),
                 },
                 admission: None,
-            }),
+            })),
             receipt: CommunityQuarantineReceiptV1 {
                 timeline: target(),
                 control_operation_id: [0x71; 16],
@@ -887,6 +887,27 @@ fn a_used_control_identity_conflicts() -> TestResult {
         Some(Error::Conflict)
     );
     assert!(scene.case.domain().quarantine_index.is_empty());
+    assert_eq!(scene.pass_status(), Some(CommunityPassStatusV1::Reserved));
+    Ok(())
+}
+
+/// R16.9(2), I245: a failure's CQC1 `control_operation_id` equal to a
+/// committed materialization's `M_id` of T gives 4, and the Abort commits
+/// nothing.
+#[test]
+fn a_materialization_identity_conflicts() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    scene
+        .case
+        .domain_mut()
+        .materialization_ids
+        .insert((target(), [0x71; 16]));
+    assert_eq!(
+        scene.trap_abort(MEMBER_ZERO, 0x71)?.err(),
+        Some(Error::Conflict)
+    );
+    assert!(scene.case.domain().quarantine_index.is_empty());
+    assert!(scene.case.domain().quarantine_controls.is_empty());
     assert_eq!(scene.pass_status(), Some(CommunityPassStatusV1::Reserved));
     Ok(())
 }
