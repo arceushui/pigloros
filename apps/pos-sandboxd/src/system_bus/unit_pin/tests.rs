@@ -596,14 +596,13 @@ async fn an_exited_unit_is_measured_read_and_then_unpinned() -> TestResult {
     Ok(())
 }
 
-/// A unit that moves from `deactivating` to `inactive` between the two snapshots of one read is
-/// read again, not reported as a changed state.
 #[tokio::test]
-async fn a_unit_that_finishes_between_the_two_snapshots_is_read_again() -> TestResult {
+async fn stop_post_is_retried_before_reading_the_service_result() -> TestResult {
     let fixture = Fixture::new(&["deactivating", "inactive"]).await?;
     fixture.set(|bus| bus.sub_state = "stop-post")?;
     let terminal = fixture.conclude(Some(&fixture.started)).await;
     assert!(terminal.service().is_ok());
+    assert_eq!(fixture.bus.lock().map_err(|_| "poisoned")?.result_reads, 1);
     Ok(())
 }
 

@@ -227,10 +227,8 @@ pub enum SystemdUnitResultError {
     },
     /// The unit had not settled, so its result could still change.
     ///
-    /// Each `InvocationID` is validated as its snapshot is read, before this
-    /// check, so a malformed ID is reported as `InvocationIdMalformed` even
-    /// for an unsettled unit. `NotSettled` therefore does not imply that the
-    /// ID was well formed or matched.
+    /// The first snapshot's `InvocationID` is validated before this check.
+    /// The attempt's invocation is checked once both snapshots agree.
     #[error("systemd unit is {active_state:?}, expected inactive or failed")]
     NotSettled { active_state: String },
     /// The unit's active state, substate or invocation changed while the result was read.
@@ -278,21 +276,25 @@ impl UnitState {
             && self.invocation_id == after.invocation_id
     }
 
-    /// Check, in order: a finished unit, an identical unit state in both
-    /// snapshots, and the attempt's `InvocationID`.
-    ///
-    /// `InvocationMismatch` is reported only when both snapshots carry the
-    /// same ID; an ID that changes between them is `StateChanged`.
-    fn settled(
-        self,
-        after: &Self,
-        invocation_id: [u8; 16],
-    ) -> Result<Self, SystemdUnitResultError> {
+    /// Require a settled state before querying the service result.
+    fn require_settled(self) -> Result<Self, SystemdUnitResultError> {
         if !SETTLED_STATES.contains(&self.active_state.as_str()) {
             return Err(SystemdUnitResultError::NotSettled {
                 active_state: self.active_state,
             });
         }
+        Ok(self)
+    }
+
+    /// Require both snapshots to describe the same state and invocation.
+    ///
+    /// `InvocationMismatch` is reported only when both snapshots carry the
+    /// same ID. An ID that changes between them is `StateChanged`.
+    fn confirm(
+        self,
+        after: &Self,
+        invocation_id: [u8; 16],
+    ) -> Result<Self, SystemdUnitResultError> {
         if !self.same_run(after) {
             return Err(SystemdUnitResultError::StateChanged);
         }
@@ -422,8 +424,8 @@ impl SystemdTransientUnitTransport {
     /// captured at start. A reused unit path therefore cannot substitute a
     /// later run, or a unit that never ran. Every read targets the exact
     /// object path verified at start, never a name lookup, and nothing is
-    /// cached. The caller reads once the unit is inactive or failed and
-    /// while it remains loaded.
+    /// cached. The first `Unit` snapshot must be inactive or failed before
+    /// the `Service` read is attempted.
     ///
     /// Like the rest of this transport, the proxy addresses the well-known
     /// name `org.freedesktop.systemd1`. It assumes the transport's bus
@@ -461,10 +463,10 @@ async fn read_with_proxy(
     invocation_id: [u8; 16],
 ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
     let properties = properties.map_err(SystemdUnitResultError::Proxy)?;
-    let before = read_unit_state(&properties).await?;
+    let before = read_unit_state(&properties).await?.require_settled()?;
     let mut service = snapshot(&properties, SERVICE_INTERFACE).await?;
     let after = read_unit_state(&properties).await?;
-    let state = before.settled(&after, invocation_id)?;
+    let state = before.confirm(&after, invocation_id)?;
     let result: String = take(&mut service, "Result")?;
     let code = take(&mut service, "ExecMainCode")?;
     let status = take(&mut service, "ExecMainStatus")?;
@@ -1029,8 +1031,7 @@ mod tests {
         ] {
             let unit = UnitFixture::new(vec![(state.to_owned(), INVOCATION.to_vec())])
                 .with_sub_state(sub_state);
-            let observed =
-                read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
+            let observed = read_from(unit, None::<ServiceFixture>).await?;
             assert!(
                 matches!(&observed, Err(SystemdUnitResultError::NotSettled { .. })),
                 "{state} {sub_state}: {observed:?}"
