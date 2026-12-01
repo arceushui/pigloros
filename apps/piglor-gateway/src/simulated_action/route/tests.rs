@@ -341,7 +341,7 @@ async fn the_envelope_is_refused_before_the_authority_decision() {
     let preview = EventId::new().to_string();
     let text = body_of(1, 1, 0).to_string();
     let json = "application/json";
-    let large = "x".repeat(1 << 20);
+    let large = "x".repeat((1 << 20) + 1);
     let cases = [
         ("no key", (None, json), text.clone(), 400, "invalid-request"),
         (
