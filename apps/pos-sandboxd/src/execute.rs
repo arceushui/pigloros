@@ -1664,13 +1664,13 @@ where
     C: UnitCgroup,
 {
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
         if cgroup
             .is_empty()
             .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?
         {
             return Ok(true);
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(false);
         }

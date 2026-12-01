@@ -309,6 +309,7 @@ struct FakeCgroup {
     polls: Arc<AtomicUsize>,
     kills: Arc<AtomicUsize>,
     empty_after: usize,
+    first_read_finishes_at: Option<Instant>,
     read_failure: CgroupReadFailure,
     fail_kill: bool,
     /// A task keeps the cgroup populated until a kill or stop ends the unit's tasks.
@@ -339,6 +340,14 @@ impl UnitCgroup for FakeCgroup {
     type Error = Injected;
 
     fn is_empty(&mut self) -> Result<bool, Injected> {
+        if let Some(deadline) = self.first_read_finishes_at.take() {
+            let before_read = Instant::now();
+            assert!(
+                before_read < deadline,
+                "the read must start before the cutoff"
+            );
+            thread::sleep(deadline.duration_since(before_read));
+        }
         let polls = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
         let failed = match self.read_failure {
             CgroupReadFailure::Never => false,
@@ -483,6 +492,7 @@ impl UnitHost for FakeHost {
                     polls: Arc::clone(&self.polls),
                     kills: Arc::clone(&self.cgroup_kills),
                     empty_after: self.empty_after,
+                    first_read_finishes_at: None,
                     read_failure: if self.faulty(Fault::ReadCgroup) {
                         CgroupReadFailure::FirstRead
                     } else if self.faulty(Fault::ReadCgroupAfterFirst) {
@@ -2024,6 +2034,24 @@ async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
     assert!(scenario.cgroup_kills() > 0);
     assert!(scenario.entries().contains(&"kill".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_populated_read_that_crosses_the_cutoff_does_not_wait_again() -> TestResult {
+    use futures_util::FutureExt as _;
+
+    let scenario = Scenario::new()?;
+    let mut cgroup = scenario.host.bind_cgroup(&String::new()).await?;
+    cgroup.remains_populated = true;
+    let cutoff = Instant::now() + Duration::from_millis(250);
+    cgroup.first_read_finishes_at = Some(cutoff);
+
+    let empty = wait_cgroup_empty(&mut cgroup, cutoff)
+        .now_or_never()
+        .ok_or("waited again after the cutoff")??;
+    assert!(!empty);
+    assert_eq!(cgroup.polls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
