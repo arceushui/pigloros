@@ -532,7 +532,7 @@ fn prepared(
 /// # Errors
 /// Returns `InvalidBinding` for bytes that hash to another digest than the
 /// one beside them or a COA1 of another CAU1.
-fn check_evidence(
+pub(super) fn check_evidence(
     observation: &CommunityObservationPublicationV1,
     sealed: &SealedV1<'_>,
 ) -> Result<(), Error> {
@@ -553,7 +553,7 @@ fn check_evidence(
 }
 
 /// The CSB1, CPV1 and CAU1 the publication seals, decoded once.
-struct SealedV1<'a> {
+pub(super) struct SealedV1<'a> {
     scope: CommunityScopeBindingV1<'a>,
     provenance: CommunityOriginalProvenanceV1<'a>,
     authority: CommunityAuthorityEvidenceV1,
@@ -564,7 +564,9 @@ impl<'a> SealedV1<'a> {
     ///
     /// # Errors
     /// Returns the codec's refusal for bytes that are not the record.
-    fn decode(observation: &'a CommunityObservationPublicationV1) -> Result<Self, Error> {
+    pub(super) fn decode(
+        observation: &'a CommunityObservationPublicationV1,
+    ) -> Result<Self, Error> {
         let evidence = &observation.evidence;
         Ok(Self {
             scope: CommunityScopeBindingV1::from_canonical_cbor(&evidence.scope_binding)?,

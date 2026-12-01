@@ -30,7 +30,7 @@ use super::super::super::pass_writer::{
 };
 use super::super::super::sealer::SealedMetadataV1;
 use super::super::super::vault::VaultKeyV1;
-use super::super::materialization::{key_is_bound, KeyBindingsV1};
+use super::super::materialization::{check_evidence, key_is_bound, KeyBindingsV1, SealedV1};
 use super::abort::{abort, seals};
 use super::{
     hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, FAILURE, HORIZON,
@@ -1122,9 +1122,32 @@ fn staged_at(
     let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
     let later = observed_sources_at(case, rows, generation)?;
     let (observation, _) = built_publication_by(case, &sources, plan, &later)?;
+    stage_built(case, observation)
+}
+
+/// The Reserve that stages `observation`'s materialization.
+fn stage_built(
+    case: &Case<'_>,
+    observation: CommunityObservationPublicationV1,
+) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
     let input = minting_input(case, &observation)?;
     let staged = case.domain.world.domain.stage_reserve(input)?;
     Ok((staged, observation))
+}
+
+/// A claimed digest that is not the digest of the sealed record beside it
+/// refuses though the record is the batch's.
+#[test]
+fn a_claimed_digest_that_is_not_its_records_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (_, mut observation) = minted(&mut case, &rows, None)?;
+    assert!(check_evidence(&observation, &SealedV1::decode(&observation)?).is_ok());
+    observation.evidence.scope_binding_digest = hash(0x5d);
+    let refused = check_evidence(&observation, &SealedV1::decode(&observation)?);
+    assert_eq!(refused, Err(Error::InvalidBinding));
+    Ok(())
 }
 
 /// A CMI1 of another generation refuses (`InvalidBinding`) though every sealed
