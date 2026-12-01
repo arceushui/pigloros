@@ -1043,6 +1043,13 @@ mod cases {
         Ok(())
     }
 
+    async fn repeat_observes_reconciliation(lifecycle: &AttemptLifecycle<FakeInput>) -> TestResult {
+        let joined =
+            tokio::time::timeout(Duration::from_secs(5), lifecycle.join([1; 16], REQUEST)).await?;
+        assert!(matches!(joined, Err(AttemptLifecycleError::UnknownAttempt)));
+        Ok(())
+    }
+
     /// An exact repeat waits while the attempt runs and while its response
     /// is pending, and learns of its reconciliation; other bytes conflict,
     /// and an attempt never known is no repeat (ADR-069 §4).
@@ -1062,7 +1069,7 @@ mod cases {
             .await,
             Ok(Err(AttemptLifecycleError::RequestConflict))
         ));
-        let joined = runtime.lifecycle.join([1; 16], REQUEST);
+        let joined = repeat_observes_reconciliation(&runtime.lifecycle);
         let ran = async {
             let ended = Box::pin(owned.run_with(&steps, (), budget()?)).await;
             cleaned(&ended)?;
@@ -1080,9 +1087,7 @@ mod cases {
                 .reconcile(&reconcile_request(1, grant(1)))?;
             TestResult::Ok(())
         };
-        let (joined, ran) = tokio::join!(joined, ran);
-        ran?;
-        assert!(matches!(joined, Err(AttemptLifecycleError::UnknownAttempt)));
+        tokio::try_join!(joined, ran)?;
         // An owner dropped before its run ends the attempt; a response that
         // cannot be signed leaves a repeat nothing to receive.
         drop(runtime.lifecycle.admit_granted(FakeInput::new(2))?);
@@ -1894,7 +1899,7 @@ mod cases {
         let fixture = manager(1).await?;
         let steps = FixtureSteps::over(&fixture.transport, fixture.bound);
         let claim = lifecycle.claim([1; 16], [1; 16], REQUEST)?;
-        let joined = lifecycle.join([1; 16], REQUEST);
+        let joined = repeat_observes_reconciliation(lifecycle);
         let ran = async {
             tokio::task::yield_now().await;
             let awaited = claim.convert(grant(1))?.written_for_test(grant(1));
@@ -1910,9 +1915,7 @@ mod cases {
             lifecycle.reconcile(&reconcile_request(1, grant(1)))?;
             TestResult::Ok(())
         };
-        let (joined, ran) = tokio::join!(joined, ran);
-        ran?;
-        assert!(matches!(joined, Err(AttemptLifecycleError::UnknownAttempt)));
+        tokio::try_join!(joined, ran)?;
         Ok(())
     }
 
@@ -1963,7 +1966,7 @@ mod cases {
         let owned =
             lifecycle.admit_input(FakeInput::new(1), super::super::claim::test_signing())?;
         // A repeat that joined it wakes when the ending is recorded.
-        let joined = lifecycle.join([1; 16], REQUEST);
+        let joined = repeat_observes_reconciliation(lifecycle);
         let ran = async {
             let ended = Box::pin(owned.run_with(&steps, (), budget()?)).await;
             for _ in 0..4 {
@@ -1978,9 +1981,7 @@ mod cases {
             lifecycle.reconcile(&reconcile_request(1, grant(1)))?;
             TestResult::Ok(ended)
         };
-        let (joined, ended) = tokio::join!(joined, ran);
-        let ended = ended?;
-        assert!(matches!(joined, Err(AttemptLifecycleError::UnknownAttempt)));
+        let ((), ended) = tokio::try_join!(joined, ran)?;
         assert_eq!(ended.cancel_source(), Some(CancelSource::Revocation));
         assert!(matches!(ended.progress(), AttemptProgress::Withdrawn));
         assert!(matches!(ended.cleanup(), Ok(None)));

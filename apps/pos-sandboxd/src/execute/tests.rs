@@ -371,8 +371,8 @@ impl UnitCgroup for FakeCgroup {
     }
 }
 
-/// The fake's start is its unit name; its RQE1 records that name as its
-/// one requested property, and an empty name is no valid RQE1.
+/// The fake's RQE1 records the unit name in its root directory. An
+/// empty name represents a start with no valid RQE1.
 impl RequestedConfiguration for String {
     fn requested_configuration_evidence(
         &self,
@@ -391,8 +391,8 @@ impl RequestedConfiguration for String {
             return Err(SandboxProviderProtocolError::FieldOutOfBounds);
         }
         let unit = DbusProperty {
-            name: "Description".to_owned(),
-            value: DbusValue::String(self.clone()),
+            name: "RootDirectory".to_owned(),
+            value: DbusValue::String(format!("/attempts/{self}")),
         };
         let policy = DbusProperty {
             name: "RootImagePolicy".to_owned(),
