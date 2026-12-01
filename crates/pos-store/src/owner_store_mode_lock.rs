@@ -8,8 +8,6 @@
 //! unlinks anything, and it never falls back to another path. The lock is
 //! mode-lifetime coordination state, not store, key or consent authority.
 
-use std::path::Path;
-
 use pos_core::CoreError;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, FlockOperation, Mode, OFlags, Stat};
@@ -17,8 +15,9 @@ use rustix::io::{self, Errno};
 
 use crate::owner_store_interlock::{
     check_regular, enforce, open_coordination_directory, optional_file, reserved_names, same_file,
-    verify_lock_entry, CheckedNamespace, RESOLVE,
+    verify_lock_entry, RESOLVE,
 };
+use crate::owner_store_pre_screen::OwnerStorePreScreenV1;
 
 const LOCK_FLAGS: OFlags = OFlags::RDWR
     .union(OFlags::NOFOLLOW)
@@ -55,31 +54,31 @@ pub struct OwnerStoreModeLockV1 {
 }
 
 impl OwnerStoreModeLockV1 {
-    /// Take the mode lock of the installed store `main_basename` in an explicit
-    /// private test database directory.
+    /// Take the mode lock keyed on the root guard's pre-screen (ADR-137 L4
+    /// step 2).
     ///
-    /// The directory must be absolute, euid-owned and exactly 0700; the main
-    /// file is screened as for the filesystem interlock. The fixed child and
-    /// the lock entry named by the main file's device and inode must already
-    /// exist, as regular euid 0600 singly linked files; nothing is created. The
-    /// attempt never waits: a held conflicting lock refuses at once.
+    /// The lock entry is named by the pre-screen's key and opened in the
+    /// coordination child of the directory the pre-screen retained; no key
+    /// is derived from the path again (ADR-123 Amendment 1). The fixed child
+    /// and the entry must already exist, as regular euid 0600 singly linked
+    /// files; nothing is created. After locking, the pre-screened main entry
+    /// must still be the screened file. The attempt never waits: a held
+    /// conflicting lock refuses at once.
     ///
     /// # Errors
     /// Returns one fixed storage refusal for a missing child or entry, unsafe
     /// metadata, a changed object, contention or any filesystem failure. No
     /// path or OS diagnostic escapes, and no fallback lock is tried.
     pub fn try_acquire(
-        test_database_directory: &Path,
-        main_basename: &str,
+        pre_screen: &OwnerStorePreScreenV1,
         kind: OwnerStoreModeLockKindV1,
     ) -> Result<Self, CoreError> {
-        CheckedNamespace::open(test_database_directory, main_basename)
-            .and_then(|namespace| {
-                open_coordination_directory(&namespace.directory).and_then(|coordination| {
-                    let [_, _, name] = reserved_names(&namespace.main.stat);
-                    open_mode_lock(&coordination, &name, kind)
-                        .and_then(|lock| namespace.recheck().map(|()| Self { kind, _lock: lock }))
-                })
+        let namespace = pre_screen.namespace();
+        open_coordination_directory(&namespace.directory)
+            .and_then(|coordination| {
+                let [_, _, name] = reserved_names(&namespace.main.stat);
+                open_mode_lock(&coordination, &name, kind)
+                    .and_then(|lock| namespace.recheck().map(|()| Self { kind, _lock: lock }))
             })
             .map_err(|_| CoreError::Storage("protected store mode lock unavailable".to_owned()))
     }
@@ -121,6 +120,7 @@ fn open_observed(directory: &OwnedFd, name: &str, observed: &Stat) -> io::Result
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::Path;
 
     use super::OwnerStoreModeLockKindV1::{Exclusive, Shared};
     use super::*;
@@ -166,7 +166,9 @@ mod tests {
         directory: &Path,
         kind: OwnerStoreModeLockKindV1,
     ) -> Result<OwnerStoreModeLockV1, CoreError> {
-        OwnerStoreModeLockV1::try_acquire(directory, "main", kind)
+        OwnerStorePreScreenV1::screen(directory, "main")
+            .ok_or_else(|| CoreError::Storage("pre-screen refused".to_owned()))
+            .and_then(|pre_screen| OwnerStoreModeLockV1::try_acquire(&pre_screen, kind))
     }
 
     #[test]
@@ -232,6 +234,22 @@ mod tests {
         )?;
         write_main(directory.path())?;
         assert!(acquire(directory.path(), Shared).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_main_file_renamed_after_the_pre_screen_refuses_the_lock() -> TestResult {
+        let directory = installed()?;
+        let pre_screen =
+            OwnerStorePreScreenV1::screen(directory.path(), "main").ok_or("pre-screen refused")?;
+        std::fs::rename(
+            directory.path().join("main"),
+            directory.path().join("old-main"),
+        )?;
+        write_main(directory.path())?;
+        install_owner_store_namespace_v1(directory.path(), "main")?;
+        assert!(OwnerStoreModeLockV1::try_acquire(&pre_screen, Shared).is_err());
+        assert_eq!(acquire(directory.path(), Shared)?.kind(), Shared);
         Ok(())
     }
 

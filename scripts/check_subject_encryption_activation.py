@@ -2,9 +2,10 @@
 """Enforce ADR-110 E15's source boundary before subject-encryption activation.
 
 `TYPES` lists the activation surface: the activation type `SubjectEncryptorLock`,
-the ADR-137 G2 activation constructors (three functions and one type), and the
-real ADR-091 enrollment and unlock adapters with their volatile store (E15
-item (v), #1484 and #1485).
+the ADR-137 G2 activation constructors (three functions and one type), the
+ADR-137 L4 root guard `OwnerStoreRootGuardV1`, and the real ADR-091
+enrollment and unlock adapters with their volatile store (E15 item (v), #1484
+and #1485).
 Extend it when another activation constructor lands; pure codecs, role enums and
 the lease, permit and generation types are not activation names. References to
 these names stay in file-gated fixtures, so a function pointer, inferred return
@@ -25,6 +26,11 @@ from check_trusted_clock_port_impls import SKIPPED_PARTS, strip_comments
 
 # ADR-137 G2 adds four activation constructors. Their types (the lease, the
 # owner permit and the lease generation) stay out: ungated code must name them.
+# They cover ADR-137 G1's E15 items (vii) and (viii): constructing a
+# `GatewayConsentLeaseV1` is `acquire_gateway_consent_lease` (and the L4 root
+# guard below, its only caller); minting an `OwnerConsentV2PermitV1` is
+# `mint_owner_consent_v2_permit`. The `Leased` origin of (vii) is not defined
+# yet: add it to TYPES when it lands (#1438).
 TYPES = (
     "SubjectEncryptorLock",
     "acquire_gateway_consent_lease",
@@ -36,6 +42,9 @@ TYPES = (
     "OwnerEnrollmentAdapter",
     "OwnerUnlockAdapter",
     "VolatileEnrollmentStore",
+    # ADR-137 L4/L5: the composition root guard is the only entry to the
+    # qualified owner store and the L5 generation commit.
+    "OwnerStoreRootGuardV1",
 )
 PORTS = ("EnrollmentPort", "UnlockPort")
 NAMES = "|".join((*TYPES, *PORTS))
