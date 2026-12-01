@@ -39,10 +39,10 @@ pub enum ConsentSnapshotErrorV1<E> {
 ///
 /// When the store has a bound Gateway consent permit, the authority's permit
 /// must equal it, else the authority is quarantined and refused as
-/// `LeaseFenced`. A `Leased` authority then re-reads `gateway_consent_lease.generation` and
-/// requires it to equal its own; an `Unshared` authority has no generation and
-/// is not fenced. The snapshot is always closed again by rolling back; it never
-/// commits. `read` holds the raw connection but MUST NOT end the transaction:
+/// `LeaseFenced`. A `Leased` authority then re-reads
+/// `gateway_consent_lease.generation` and requires it to equal its own; an
+/// `Unshared` authority has no generation and is not fenced. The snapshot is
+/// always closed again by rolling back; it never commits. `read` holds the raw connection but MUST NOT end the transaction:
 /// if it does, the snapshot guard's rollback fails and the authority is
 /// quarantined.
 ///
@@ -55,8 +55,9 @@ pub enum ConsentSnapshotErrorV1<E> {
 /// read, such as WAL recovery or a checkpoint restart (the authority stays serving),
 /// [`ConsentAuthorityErrorV1::Quarantined`] too when a transaction is already
 /// open on the connection, and [`ConsentAuthorityErrorV1::LeaseFenced`]
-/// when the generation differs, the row is missing or corrupt, or its read
-/// fails; the authority is then quarantined. A failing `read` is returned as
+/// when the authority's permit differs from the permit bound on the store,
+/// the generation differs, the row is missing or corrupt, or its read fails;
+/// the authority is then quarantined. A failing `read` is returned as
 /// [`ConsentSnapshotErrorV1::Read`].
 pub fn read_in_consent_snapshot<T, E>(
     store: &SqliteStore,
