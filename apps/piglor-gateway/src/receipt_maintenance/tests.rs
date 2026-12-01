@@ -172,6 +172,18 @@ async fn failed_calls_count_toward_the_retry_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_batch_gives_up_after_its_attempt_bound() {
+    let wide = PassBudgetsV1 {
+        retry: Duration::from_hours(2),
+        ..BUDGETS
+    };
+    let port = ScriptedPort::of(std::iter::repeat_n(failed(), 40));
+    let report = run_pass(&port, Instant::now(), wide).await;
+    assert_eq!(report.failure, Some(PassFailureV1::Retry));
+    assert_eq!((report.batches, report.attempts), (0, MAX_BATCH_ATTEMPTS));
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_retry_budget_ends_a_pass_that_keeps_failing() {
     let port = ScriptedPort::of(std::iter::repeat_n(failed(), 40));
     let report = pass_of(&port).await;

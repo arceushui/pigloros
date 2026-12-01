@@ -42,6 +42,8 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// The failures after which the wait stops doubling: the longest wait is
 /// 256 seconds.
 const BACKOFF_DOUBLINGS: u32 = 8;
+/// The purge calls one batch may make before the pass gives up on it.
+const MAX_BATCH_ATTEMPTS: u32 = 16;
 
 /// The time limits of one pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,14 +176,16 @@ impl<P: ReceiptPurgeV1> PassV1<'_, P> {
         Ok(())
     }
 
-    /// One batch, retried until it succeeds or a budget ends the pass.
+    /// One batch, retried until it succeeds or a budget or the attempt bound
+    /// ends the pass.
     async fn batch(&mut self) -> Result<PurgeOutcome, PassFailureV1> {
-        loop {
+        for _ in 0..MAX_BATCH_ATTEMPTS {
             let attempted = self.attempt().await;
             if let Some(outcome) = attempted? {
                 return Ok(outcome);
             }
         }
+        Err(PassFailureV1::Retry)
     }
 
     /// Whether the batches since `started` stayed inside the drain budget.
