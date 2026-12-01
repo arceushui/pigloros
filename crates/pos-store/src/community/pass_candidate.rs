@@ -18,7 +18,7 @@
 //! bytes are not part of the candidate's shared counts, which Seal needs
 //! first.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use pos_core::community_lifecycle::{
     community_event_draft_vector_bytes_v1, CommunityAnnotationContextV1,
@@ -41,7 +41,7 @@ use pos_core::community_lifecycle::{
     CommunitySharedCountsV1, CommunitySourceClosureV1, CommunityStateContentV1,
     CommunityStateProducerV1, CommunityStateRevisionInputV1, CommunityStateRevisionV1,
     CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1, COMMUNITY_MAXIMUM_ROSTER_V1,
-    MAX_COMMUNITY_DIRECT_INPUTS_V1,
+    MAX_COMMUNITY_DIRECT_INPUTS_V1, MAX_COMMUNITY_REQUIRED_NODES_V1,
 };
 use pos_core::{
     pipeline_draft_vector_digest_v1, ErasureArtifactClassV1, EventDraft, Hash,
@@ -51,6 +51,9 @@ use zeroize::Zeroizing;
 
 use super::pass_seal::{CommunityAnnotationPlanV1, CommunitySealCandidateV1};
 use super::private_hash::private_digest;
+
+/// The largest horizon a record can carry.
+const MAXIMUM_HORIZON: u64 = u64::MAX / 2;
 
 /// The node ordinals one roster member owns.
 const STRIDE: usize = 32;
@@ -182,9 +185,11 @@ pub struct CommunityPassEvidenceV1 {
     pub provenance_digest: Hash,
     /// The rule bundle of the invocation steps.
     pub rule_bundle_digest: Hash,
-    /// The horizon of the execution records.
+    /// The generation horizon: the horizon of the records a selected State
+    /// needs and of the graph root. It must exceed `u32::MAX` so that the
+    /// protected sizes, which assume the widest encoding, are exact.
     pub execution_horizon_micros: u64,
-    /// The horizon of the recording records.
+    /// The horizon of the recording records, above `u32::MAX` as well.
     pub recording_horizon_micros: u64,
 }
 
@@ -336,6 +341,12 @@ impl MemberBuild {
     }
 }
 
+/// A member's successor CMS1 and its identity.
+struct Progress {
+    bytes: Zeroizing<Vec<u8>>,
+    digest: Hash,
+}
+
 /// The ARD1 terms and plaintext bytes of a member's CIN1 and CIR1.
 struct External {
     terms: CommunityPassGraphTermsV1,
@@ -346,8 +357,7 @@ struct External {
 struct MemberBuild {
     roster_index: usize,
     revision_digest: Hash,
-    progress: Zeroizing<Vec<u8>>,
-    progress_digest: Hash,
+    progress: Progress,
     step: CommunityNativeNodeReferenceV1,
     revision: CommunityNativeNodeReferenceV1,
     measurement: CommunityNativeNodeReferenceV1,
@@ -368,8 +378,8 @@ pub struct CommunityPassCandidateV1 {
     members: Vec<MemberBuild>,
     drafts: Vec<CommunityCandidateRecordV1>,
     host_progress: Vec<u8>,
-    selected_head: Vec<u8>,
-    graph_root: Vec<u8>,
+    selected_head: Zeroizing<Vec<u8>>,
+    graph_root: Zeroizing<Vec<u8>>,
     graph_root_digest: Hash,
     head_digest: Hash,
     draft_vector_digest: Hash,
@@ -392,6 +402,7 @@ struct Frame {
     pass_key: CommunityPassKeyV1,
     evidence: CommunityPassEvidenceV1,
     simulation_time: u64,
+    outcome_horizon: u64,
     sizes: CommunityProtectionSizesV1,
 }
 
@@ -431,7 +442,12 @@ const fn key(magic: [u8; 4], logical_digest: Hash) -> CommunityRecordKeyV1 {
 
 /// `1 +` the tallest child.
 fn height(children: &[u64]) -> u64 {
-    1 + children.iter().copied().max().unwrap_or(0)
+    children
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
 }
 
 impl Frame {
@@ -671,6 +687,15 @@ fn mint_over_step(
     })
 }
 
+/// Whether each input's height is nonzero exactly when it is a registration.
+fn heights_are_valid(inputs: &[CommunityTypedInputRefV1<'_>], heights: &[u64]) -> bool {
+    inputs.len() == heights.len()
+        && inputs
+            .iter()
+            .zip(heights)
+            .all(|(input, height)| input_child(input).is_some() == (*height >= 1))
+}
+
 /// Checks the member's local facts before anything is minted.
 fn check_member(
     frame: &Frame,
@@ -678,11 +703,16 @@ fn check_member(
     inputs: &[CommunityTypedInputRefV1<'_>],
 ) -> Result<(), Error> {
     let prepared = member.prepared.as_input();
+    let closure = member.closure.as_input();
+    let trace = member.trace_horizon_micros;
     let facts = [
-        member.input_heights.len() == inputs.len(),
+        heights_are_valid(inputs, member.input_heights),
+        member.predecessor_revision_height >= 1,
         Hash::from_bytes(prepared.provenance_root) == member.closure.digest(),
+        closure.timeline == frame.timeline && closure.generation == frame.generation,
         prepared.simulation_time == frame.simulation_time,
         member.output.state_schema_digest == member.binding.as_input().state_schema_digest,
+        (1..=MAXIMUM_HORIZON).contains(&trace) && trace <= frame.outcome_horizon,
     ];
     if facts.iter().all(|fact| *fact) {
         Ok(())
@@ -722,7 +752,7 @@ fn invocation_evidence(
 fn successor_progress(
     member: &CommunityPassMemberInputV1<'_>,
     revision_digest: Hash,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
+) -> Result<Progress, Error> {
     CommunityMemberProgressV1::new(CommunityMemberProgressInputV1 {
         member_binding_digest: member.binding.digest(),
         state_revision_digest: revision_digest,
@@ -732,7 +762,13 @@ fn successor_progress(
         step_chain: member.progress.step_chain,
         history_input: member.progress.history_input,
     })
-    .map(|progress| progress.to_canonical_cbor())
+    .map(|progress| {
+        let bytes = progress.to_canonical_cbor();
+        Progress {
+            digest: record_digest(b"PiglorOS.Community.CMS1.v1", &bytes),
+            bytes,
+        }
+    })
 }
 
 /// The new CSR1 of an invoked member.
@@ -803,29 +839,37 @@ fn mint_state_parts(
     })
 }
 
-/// The `StateRevision` and Measurement nodes over a step.
-fn mint_dependents(
+/// The nodes over a member's step and the recording its measurement cites.
+struct Recorded {
+    revision_node: Minted,
+    measurement_node: Minted,
+    evidence: CommunityInvocationEvidenceV1,
+}
+
+fn mint_recorded(
     frame: &Frame,
     member: &CommunityPassMemberInputV1<'_>,
     step: CommunityNativeNodeReferenceV1,
-    digests: (Hash, Hash),
-) -> Result<(Minted, Minted), Error> {
+    parts: &StateParts,
+) -> Result<Recorded, Error> {
+    let evidence = invocation_evidence(frame, member, parts.state_digest)?;
     let revision = OverStep {
         slot: CommunityPassNodeSlotV1::StateRevision,
         kind: CommunityNativeNodeKindV1::StateRevision,
-        content: content(*b"CSR1", digests.0),
+        content: content(*b"CSR1", parts.revision_digest),
         horizon: frame.evidence.execution_horizon_micros,
     };
     let measurement = OverStep {
         slot: CommunityPassNodeSlotV1::Measurement,
         kind: CommunityNativeNodeKindV1::Measurement,
-        content: content(*b"CIV1", digests.1),
+        content: content(*b"CIV1", evidence.digest()),
         horizon: frame.evidence.recording_horizon_micros,
     };
-    Ok((
-        mint_over_step(frame, member.roster_index, step, revision)?,
-        mint_over_step(frame, member.roster_index, step, measurement)?,
-    ))
+    Ok(Recorded {
+        revision_node: mint_over_step(frame, member.roster_index, step, revision)?,
+        measurement_node: mint_over_step(frame, member.roster_index, step, measurement)?,
+        evidence,
+    })
 }
 
 fn mint_pieces(
@@ -838,20 +882,14 @@ fn mint_pieces(
     let refs: Vec<CommunityNativeNodeReferenceV1> =
         groups.iter().map(|group| group.reference).collect();
     let step_node = mint_step(frame, member, parts.step, inputs, &refs)?;
-    let evidence = invocation_evidence(frame, member, parts.state_digest)?;
-    let (revision_node, measurement_node) = mint_dependents(
-        frame,
-        member,
-        step_node.reference,
-        (parts.revision_digest, evidence.digest()),
-    )?;
+    let recorded = mint_recorded(frame, member, step_node.reference, &parts)?;
     Ok(Pieces {
         parts,
         groups,
         step_node,
-        revision_node,
-        measurement_node,
-        evidence,
+        revision_node: recorded.revision_node,
+        measurement_node: recorded.measurement_node,
+        evidence: recorded.evidence,
     })
 }
 
@@ -1073,24 +1111,17 @@ fn build_member(
     let mut pieces = mint_pieces(frame, member, &inputs)?;
     let shape = heights(member, &pieces.groups);
     let records = member_records(member, &inputs, &mut pieces, shape);
-    let progress = successor_progress(member, pieces.parts.revision_digest)?;
     Ok(MemberBuild {
         roster_index: member.roster_index,
         revision_digest: pieces.parts.revision_digest,
-        progress_digest: record_digest(b"PiglorOS.Community.CMS1.v1", &progress),
-        progress,
+        progress: successor_progress(member, pieces.parts.revision_digest)?,
         step: pieces.step_node.reference,
         revision: pieces.revision_node.reference,
         measurement: pieces.measurement_node.reference,
         measurement_height: height(&[1, shape.step]),
         groups: pieces.groups.iter().map(|group| group.reference).collect(),
         revision_height: shape.revision_node,
-        annotation: annotation_context(
-            frame,
-            member,
-            pieces.parts.step,
-            pieces.step_node.reference,
-        )?,
+        annotation: annotation_context(frame, member, &pieces)?,
         evidence: pieces.evidence,
         records,
         external: external_terms(frame, member),
@@ -1102,15 +1133,14 @@ fn build_member(
 fn annotation_context(
     frame: &Frame,
     member: &CommunityPassMemberInputV1<'_>,
-    step_digest: Hash,
-    step: CommunityNativeNodeReferenceV1,
+    pieces: &Pieces,
 ) -> Result<CommunityAnnotationContextV1, Error> {
     community_pass_node_ordinal_v1(member.roster_index, CommunityPassNodeSlotV1::Annotation).map(
         |node_ordinal| CommunityAnnotationContextV1 {
             pass_key: frame.pass_key,
             member_binding_digest: member.binding.digest(),
-            invocation_step_digest: step_digest,
-            step,
+            invocation_step_digest: pieces.parts.step,
+            step: pieces.step_node.reference,
             producer_ordinal: frame.producer_ordinal,
             node_ordinal,
             scope_binding_digest: frame.evidence.scope_binding_digest,
@@ -1148,8 +1178,18 @@ fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> 
     }
 }
 
+/// The horizons of the pass encode at their widest width, which the
+/// protected sizes assume.
+fn horizons_are_wide(evidence: &CommunityPassEvidenceV1) -> bool {
+    let narrow = u64::from(u32::MAX);
+    evidence.execution_horizon_micros > narrow && evidence.recording_horizon_micros > narrow
+}
+
 fn frame(input: &CommunityPassCandidateInputV1<'_>) -> Result<Frame, Error> {
     let pass_key = input.reservation.pass_key;
+    if !horizons_are_wide(&input.evidence) {
+        return Err(Error::InvalidBinding);
+    }
     CommunityProtectionSizesV1::new(pass_key.timeline(), pass_key.generation()).map(|sizes| Frame {
         store_incarnation: input.store_incarnation,
         timeline: pass_key.timeline(),
@@ -1158,6 +1198,7 @@ fn frame(input: &CommunityPassCandidateInputV1<'_>) -> Result<Frame, Error> {
         pass_key,
         evidence: input.evidence,
         simulation_time: input.host.simulation_time,
+        outcome_horizon: input.reservation.evidence_not_after_micros,
         sizes,
     })
 }
@@ -1243,15 +1284,17 @@ fn graph_counts(
         });
     let counts = prior.graph_counts;
     CommunityGraphCountsV1 {
-        registrations: counts.registrations + terms.registrations,
-        edges: counts.edges + terms.edges,
-        keys: counts.keys + prior.new_keys,
+        registrations: counts.registrations.saturating_add(terms.registrations),
+        edges: counts.edges.saturating_add(terms.edges),
+        keys: counts.keys.saturating_add(prior.new_keys),
         maximum_depth: members
             .iter()
             .map(|member| member.revision_height)
             .fold(counts.maximum_depth, u64::max),
-        registration_bytes: counts.registration_bytes + terms.registration_bytes,
-        artifact_bytes: counts.artifact_bytes + terms.artifact_bytes,
+        registration_bytes: counts
+            .registration_bytes
+            .saturating_add(terms.registration_bytes),
+        artifact_bytes: counts.artifact_bytes.saturating_add(terms.artifact_bytes),
     }
 }
 
@@ -1272,18 +1315,33 @@ fn shared_additions(
             encoded_record_bytes: bytes(drafts),
         },
         |total, member| CommunitySharedCountsV1 {
-            nodes: total.nodes + member.recorded.nodes,
-            edges: total.edges + member.recorded.edges,
+            nodes: total.nodes.saturating_add(member.recorded.nodes),
+            edges: total.edges.saturating_add(member.recorded.edges),
             declared_inputs: 0,
-            encoded_record_bytes: total.encoded_record_bytes
-                + bytes(&member.records)
-                + member.external.bytes,
+            encoded_record_bytes: total
+                .encoded_record_bytes
+                .saturating_add(bytes(&member.records))
+                .saturating_add(member.external.bytes),
         },
     )
 }
 
+/// Whether a native node belongs to this store and names a real producer.
+fn node_is_sound(frame: &Frame, node: &CommunityNativeNodeReferenceV1) -> bool {
+    node.store_incarnation == frame.store_incarnation
+        && node.producer_ordinal != 0
+        && node.node_digest != Hash::zero()
+}
+
 /// The native nodes of the new closure, in native coordinate order.
-fn required_nodes(prior: &CommunityPassPriorV1<'_>, members: &[MemberBuild]) -> Vec<Hash> {
+///
+/// A node of another store, a zero producer or digest, two digests at one
+/// coordinate and more nodes than a CPD1 lists are refused.
+fn required_nodes(
+    frame: &Frame,
+    prior: &CommunityPassPriorV1<'_>,
+    members: &[MemberBuild],
+) -> Result<Vec<Hash>, Error> {
     let added = members.iter().flat_map(|member| {
         member
             .groups
@@ -1291,23 +1349,28 @@ fn required_nodes(prior: &CommunityPassPriorV1<'_>, members: &[MemberBuild]) -> 
             .copied()
             .chain([member.step, member.revision])
     });
-    prior
-        .required_nodes
-        .iter()
-        .copied()
-        .chain(added)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|reference| reference.node_digest)
-        .collect()
+    let mut nodes: BTreeMap<(u64, u32), Hash> = BTreeMap::new();
+    let mut sound = true;
+    for node in prior.required_nodes.iter().copied().chain(added) {
+        sound &= node_is_sound(frame, &node);
+        let held = nodes.insert((node.producer_ordinal, node.node_ordinal), node.node_digest);
+        sound &= held.is_none_or(|digest| digest == node.node_digest);
+    }
+    if !sound {
+        return Err(Error::InvalidBinding);
+    }
+    if nodes.len() > MAX_COMMUNITY_REQUIRED_NODES_V1 {
+        return Err(Error::BoundsExceeded);
+    }
+    Ok(nodes.into_values().collect())
 }
 
 /// The CSH1, CST1 and CGR1 of the pass.
 struct Head {
     host: Vec<u8>,
-    selected: Vec<u8>,
+    selected: Zeroizing<Vec<u8>>,
     selected_digest: Hash,
-    root: Vec<u8>,
+    root: Zeroizing<Vec<u8>>,
     root_digest: Hash,
 }
 
@@ -1320,7 +1383,7 @@ fn member_heads(
         .iter()
         .map(|member| CommunityMemberHeadV1 {
             member_binding_digest: member.binding_digest(),
-            member_progress_digest: member.progress_digest,
+            member_progress_digest: member.progress.digest,
         })
         .chain(input.retained.iter().map(|member| member.head))
         .collect();
@@ -1349,7 +1412,7 @@ fn selected_head(
     input: &CommunityPassCandidateInputV1<'_>,
     members: &[MemberBuild],
     host: &CommunityHostProgressV1,
-) -> Result<(Vec<u8>, Hash), Error> {
+) -> Result<(Zeroizing<Vec<u8>>, Hash), Error> {
     let heads = member_heads(input, members);
     let selected = CommunitySelectedHeadV1::new(CommunitySelectedHeadInputV1 {
         timeline: frame.timeline,
@@ -1362,7 +1425,28 @@ fn selected_head(
     })?
     .to_canonical_cbor();
     let digest = record_digest(b"PiglorOS.Community.CSH1.v1", &selected);
-    Ok((selected.to_vec(), digest))
+    Ok((selected, digest))
+}
+
+/// The CGR1 over the roots, with the generation horizon.
+fn graph_root(
+    frame: &Frame,
+    input: &CommunityPassCandidateInputV1<'_>,
+    members: &[MemberBuild],
+    chosen: (CommunityGraphCountsV1, Hash),
+) -> Result<(Zeroizing<Vec<u8>>, Hash), Error> {
+    let roots = graph_roots(input, members);
+    CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
+        store_incarnation: frame.store_incarnation,
+        timeline: frame.timeline,
+        generation: frame.generation,
+        profile_digest: input.reservation.profile_digest,
+        selected_head_digest: chosen.1,
+        roots: CommunityNativeNodeReferencesV1::from_references(&roots),
+        graph_counts: chosen.0,
+        evidence_not_after_micros: frame.evidence.execution_horizon_micros,
+    })
+    .map(|root| (root.to_canonical_cbor(), root.digest()))
 }
 
 fn build_head(
@@ -1378,23 +1462,13 @@ fn build_head(
         Some(input.host.simulation_time),
     )?;
     let (selected, selected_digest) = selected_head(frame, input, members, &host)?;
-    let roots = graph_roots(input, members);
-    let root = CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
-        store_incarnation: frame.store_incarnation,
-        timeline: frame.timeline,
-        generation: frame.generation,
-        profile_digest: input.reservation.profile_digest,
-        selected_head_digest: selected_digest,
-        roots: CommunityNativeNodeReferencesV1::from_references(&roots),
-        graph_counts: counts,
-        evidence_not_after_micros: input.reservation.evidence_not_after_micros,
-    })?;
+    let (root, root_digest) = graph_root(frame, input, members, (counts, selected_digest))?;
     Ok(Head {
         host: host.to_canonical_cbor(),
         selected,
         selected_digest,
-        root: root.to_canonical_cbor().to_vec(),
-        root_digest: root.digest(),
+        root,
+        root_digest,
     })
 }
 
@@ -1417,8 +1491,14 @@ impl CommunityPassCandidateV1 {
     /// Build every record of the pass except its Replay recording.
     ///
     /// # Errors
-    /// Returns `InvalidBinding` for a roster that the invoked and retained
-    /// members do not cover exactly, a roster index at or above the roster
+    /// Returns `InvalidBinding` for horizons that do not exceed `u32::MAX`, a
+    /// closure of another Timeline or generation, a trace horizon outside
+    /// `1..=i64::MAX` or above the outcome horizon, a height that is not
+    /// nonzero exactly for a registration, a zero predecessor height, a
+    /// required node of another store, with a zero producer or digest, or
+    /// with two digests at one coordinate, `BoundsExceeded` for more required
+    /// nodes than a CPD1 lists, and `InvalidBinding` for a roster that the
+    /// invoked and retained members do not cover exactly, a roster index at or above the roster
     /// maximum, a prepared invocation whose source closure, Simulation Time
     /// or State schema differs from the member's, a step input that is a
     /// registration other than a native node or a CES1, a height list of
@@ -1426,18 +1506,21 @@ impl CommunityPassCandidateV1 {
     /// record, including a zero predecessor revision.
     pub fn build(input: &CommunityPassCandidateInputV1<'_>) -> Result<Self, Error> {
         check_roster(input)?;
-        let frame = frame(input)?;
-        let members = build_members(&frame, input)?;
+        Self::assemble(&frame(input)?, input)
+    }
+
+    fn assemble(frame: &Frame, input: &CommunityPassCandidateInputV1<'_>) -> Result<Self, Error> {
+        let members = build_members(frame, input)?;
         let (drafts, vector_digest) = empty_drafts(input)?;
-        let counts = graph_counts(&frame, &input.prior, &members);
-        let head = build_head(&frame, input, &members, counts)?;
+        let counts = graph_counts(frame, &input.prior, &members);
+        let head = build_head(frame, input, &members, counts)?;
         Ok(Self {
             pass_key: frame.pass_key,
             recording_horizon: frame.evidence.recording_horizon_micros,
             steps: digests(&members, MemberBuild::step_digest),
             revisions: digests(&members, |member| member.revision_digest),
-            progress_digests: digests(&members, |member| member.progress_digest),
-            required: required_nodes(&input.prior, &members),
+            progress_digests: digests(&members, |member| member.progress.digest),
+            required: required_nodes(frame, &input.prior, &members)?,
             additions: shared_additions(&members, &drafts),
             graph_counts: counts,
             host_progress: head.host,
@@ -1494,7 +1577,7 @@ impl CommunityPassCandidateV1 {
     pub fn member_progress(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
         self.members
             .iter()
-            .map(|member| (member.roster_index, member.progress.as_slice()))
+            .map(|member| (member.roster_index, member.progress.bytes.as_slice()))
     }
 
     /// The canonical CST1.
