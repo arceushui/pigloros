@@ -25,11 +25,7 @@ fn leased(generation: u64) -> Result<ConsentAuthority, Box<dyn std::error::Error
 /// An in-memory store whose generation row holds `generation`.
 fn store_at(generation: i64) -> Result<SqliteStore, Box<dyn std::error::Error>> {
     let store = SqliteStore::open_in_memory()?;
-    store.conn.execute(
-        "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
-         VALUES (1, 1, ?1)",
-        [generation],
-    )?;
+    seed_lease(&store, generation)?;
     Ok(store)
 }
 
@@ -142,34 +138,60 @@ fn file_store(
     generation: i64,
 ) -> Result<(tempfile::TempDir, String, SqliteStore), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let path = directory
-        .path()
-        .join("fence.db")
-        .to_str()
-        .ok_or("non-UTF-8 path")?
-        .to_owned();
+    let path = path_in(&directory)?;
     let store = SqliteStore::open(&path)?;
+    seed_lease(&store, generation)?;
+    force_delete_journal(&store)?;
+    store.conn.busy_timeout(std::time::Duration::ZERO)?;
+    Ok((directory, path, store))
+}
+
+fn path_in(directory: &tempfile::TempDir) -> Result<String, Box<dyn std::error::Error>> {
+    let path = directory.path().join("fence.db");
+    Ok(path.to_str().ok_or("non-UTF-8 path")?.to_owned())
+}
+
+fn seed_lease(store: &SqliteStore, generation: i64) -> TestResult {
     store.conn.execute(
         "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
          VALUES (1, 1, ?1)",
         [generation],
     )?;
+    Ok(())
+}
+
+fn force_delete_journal(store: &SqliteStore) -> TestResult {
     let mode = store
         .conn
         .query_row("PRAGMA journal_mode=DELETE", [], |row| {
             row.get::<_, String>(0)
         })?;
     assert_eq!(mode, "delete", "the journal mode switch was ignored");
-    store.conn.busy_timeout(std::time::Duration::ZERO)?;
-    Ok((directory, path, store))
+    Ok(())
+}
+
+fn hold_exclusive(path: &str) -> Result<rusqlite::Connection, Box<dyn std::error::Error>> {
+    let holder = rusqlite::Connection::open(path)?;
+    holder.execute_batch("BEGIN EXCLUSIVE")?;
+    Ok(holder)
+}
+
+fn deny_pragmas(conn: &mut rusqlite::Connection) -> TestResult {
+    conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+        if matches!(context.action, rusqlite::hooks::AuthAction::Pragma { .. }) {
+            rusqlite::hooks::Authorization::Deny
+        } else {
+            rusqlite::hooks::Authorization::Allow
+        }
+    }))?;
+    Ok(())
 }
 
 #[test]
 fn contention_at_the_first_read_is_busy_and_the_authority_keeps_serving() -> TestResult {
     let (_directory, path, store) = file_store(3)?;
     let authority = leased(3)?;
-    let holder = rusqlite::Connection::open(&path)?;
-    holder.execute_batch("BEGIN EXCLUSIVE")?;
+    let holder = hold_exclusive(&path)?;
     assert_eq!(
         probe(&store, &authority),
         (
@@ -208,15 +230,7 @@ fn a_transaction_already_open_quarantines_and_is_left_alone() -> TestResult {
 fn a_snapshot_read_that_fails_without_contention_quarantines() -> TestResult {
     let mut store = store_at(3)?;
     let authority = leased(3)?;
-    store
-        .conn
-        .authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
-            if matches!(context.action, rusqlite::hooks::AuthAction::Pragma { .. }) {
-                rusqlite::hooks::Authorization::Deny
-            } else {
-                rusqlite::hooks::Authorization::Allow
-            }
-        }))?;
+    deny_pragmas(&mut store.conn)?;
     assert_eq!(
         probe(&store, &authority),
         (
