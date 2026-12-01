@@ -50,7 +50,7 @@ use pos_store::community::{
     CommunityObservationSourceKeyV1, CommunityObservationSourcesV1,
     CommunityObservationStageInputV1, CommunityObservationUnionKeyV1, CommunityProtectedRecordV1,
     CommunityProtectionCohortV1, CommunityRecordEvidenceV1, CommunityRetainedSourceV1,
-    CommunityStagedRecordV1, MemoryCommunityDomainV1,
+    CommunityStagedObservationV1, CommunityStagedRecordV1, MemoryCommunityDomainV1,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::MemoryTrustedClockAuthorityV1;
@@ -2804,6 +2804,35 @@ fn the_groups_of_an_observation_cpn1_partition_its_sorted_leaves() -> TestResult
     Ok(())
 }
 
+/// A leaf repeated across two groups is refused by the partition alone: the
+/// retained CES1 the repeat displaces is dropped from the retained set, so no
+/// unlisted record or unresolved child can refuse the batch instead.
+#[test]
+fn a_leaf_repeated_across_groups_is_refused_by_the_partition_alone() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let leaves = leaf_refs(&grouped);
+    let CommunityTypedInputRefV1::Artifact {
+        artifact_digest: displaced,
+        ..
+    } = leaves[256]
+    else {
+        return Err("artifact leaf".into());
+    };
+    grouped
+        .retained
+        .retain(|retained| retained.digest != displaced);
+    let mut repeated = leaves.clone();
+    repeated[256] = leaves[255];
+    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
+    let swaps = regrouped(&mut grouped, repeated.split_at(256), (300, endogenous))?;
+    let swap: Vec<_> = swaps
+        .iter()
+        .map(|(index, record)| (*index, record))
+        .collect();
+    assert_eq!(grouped_verdict(&grouped, &swap), Err(Error::InvalidBinding));
+    Ok(())
+}
+
 /// The first CES1 of `minted` as an earlier materialization holds it under
 /// `class`, with the ref of it the Observation CPN1 names it by.
 fn retained_under(
@@ -3779,6 +3808,25 @@ fn check_coa1(cmi: &CommunityMaterializationV1, record: &CommunityStagedRecordV1
     );
 }
 
+/// The objects step 2 hands the CAU1 are the COW1 and ARD1 bindings of the
+/// staged records, in step 2's order.
+fn check_objects(objects: &[CommunityObjectBindingV1], staged: &CommunityStagedObservationV1) {
+    let expected: Vec<_> = staged
+        .records()
+        .iter()
+        .map(|record| {
+            let protected = record.protected();
+            CommunityObjectBindingV1 {
+                object_address: protected.object_address(),
+                artifact_digest: protected.registration().fields().artifact_digest,
+                registration_address: protected.registration().address(),
+            }
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    assert!(objects == expected);
+}
+
 /// Every staged record's CMI1 binds its own facts, the CAU1 and the COA1 it
 /// names, and the extractor admits the batch (so each CES1's provenance is
 /// its own digest, and every other record's the CPV1).
@@ -3789,10 +3837,12 @@ fn check_staged(
 ) -> TestResult {
     let empty = new_sources.is_empty();
     let facts = cmi1_facts(&case, new_sources);
+    let objects = case.protected.objects();
     let staged = case
         .sources
         .stage(&SEAL, case.protected, stage_input(case.cau))?;
     assert_eq!(staged.records().len(), facts.len());
+    check_objects(&objects, &staged);
     let batch = staged.batch_records();
     // An empty cut protects no CES1, so its CES1 key is not supplied.
     let keys: Vec<_> = if empty {
