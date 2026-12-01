@@ -1891,3 +1891,13 @@ fn verified_inventory_states_yield_every_member_state() -> Result<(), ErasureErr
     assert_eq!(inventory.states().collect::<Vec<_>>(), vec![&state]);
     Ok(())
 }
+
+#[test]
+fn a_gate_accepts_only_the_host_timeline_read_permit_it_minted() {
+    let gate = ErasureContainmentGateV1::new_test_open();
+    let other = ErasureContainmentGateV1::new_test_open();
+    let permit = gate.host_timeline_read_permit();
+    assert!(gate.accepts_host_timeline_read(&permit));
+    assert!(!other.accepts_host_timeline_read(&permit));
+    assert!(other.accepts_host_timeline_read(&other.host_timeline_read_permit()));
+}
