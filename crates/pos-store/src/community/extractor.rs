@@ -28,8 +28,11 @@
 //! `LifecycleControl` COW1s with no CGR1 and no selected head: today the
 //! pre-execution CFO1 of a `SetReason`. Its current head must still be the
 //! CQC1 expected head, and each record must decode as a pre-execution CFO1
-//! with no `PassKey` and no CFI1, so its ARD1 has no children. Any other
-//! family or form is refused until its extractor is admitted.
+//! with no `PassKey` and no CFI1, so its ARD1 has no children.
+//!
+//! The observation form (R9.7, owner decisions of 2026-11-29) admits one
+//! minted materialization's records: see [`observation`]. Any other family
+//! or form is refused until its extractor is admitted.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,6 +50,10 @@ use pos_core::{
     ArtifactChildEdgeV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1, Hash, TimelineId,
 };
 use zeroize::Zeroizing;
+
+mod observation;
+
+pub use observation::{CommunityObservationBatchInputV1, CommunityRetainedSourceV1};
 
 use super::private_hash::{plaintext_commitment, private_digest};
 use super::protection::{
@@ -112,13 +119,15 @@ pub struct CommunityControlBatchInputV1<'a> {
     pub expected_head: Option<Hash>,
 }
 
-/// The two batch forms of the one sealed extractor (R9.9(5), N8(a)).
+/// The batch forms of the one sealed extractor (R9.9(5), N8(a), R9.7).
 #[derive(Clone, Copy)]
 pub enum CommunityArtifactBatchFormV1<'a> {
     /// A CGR1 closure, such as the initialization graph.
     Closure(CommunityArtifactBatchInputV1<'a>),
     /// A `LifecycleControl` control-record batch.
     Control(CommunityControlBatchInputV1<'a>),
+    /// The records of one minted observation materialization.
+    Observation(CommunityObservationBatchInputV1<'a>),
 }
 
 /// One pass control batch (ADR-129 revision 15, R15.1(6)): the CFO1 and the
@@ -235,15 +244,30 @@ struct Root {
 /// header, key, CAR1, ARD1, owner-binding, record-schema, node-shape, child,
 /// member, root, cycle, closure, count or head-binding mismatch, and for a
 /// control batch with a CGR1, no record or a record other than a
-/// pre-execution `LifecycleControl` CFO1.
+/// pre-execution `LifecycleControl` CFO1. The Observation form returns
+/// `BoundsExceeded` for more than 2048 records (a batch of exactly 2048
+/// passes that bound and is judged by the rest), `StaleFrontier` for a head
+/// mismatch, and `InvalidBinding` for any mismatch of its records or of the
+/// materialization they form.
 pub fn prepare_community_artifact_batch_v1(
     _seal: &'static AuthorityTrustRootSealV1,
     form: CommunityArtifactBatchFormV1<'_>,
     keys: &[&CommunityArtifactProtectorV1],
 ) -> Result<CommunityArtifactBatchV1, Error> {
-    match form {
-        CommunityArtifactBatchFormV1::Closure(input) => prepare_closure(&input, keys),
-        CommunityArtifactBatchFormV1::Control(input) => prepare_control(input, keys),
+    form.prepare(keys)
+}
+
+impl CommunityArtifactBatchFormV1<'_> {
+    /// The form's own extractor.
+    fn prepare(
+        self,
+        keys: &[&CommunityArtifactProtectorV1],
+    ) -> Result<CommunityArtifactBatchV1, Error> {
+        match self {
+            Self::Closure(input) => prepare_closure(&input, keys),
+            Self::Control(input) => prepare_control(input, keys),
+            Self::Observation(input) => observation::prepare_observation(&input, keys),
+        }
     }
 }
 
