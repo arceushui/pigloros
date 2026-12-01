@@ -615,6 +615,7 @@ fn foreign_fork_host(
         &ErasureCoordinatorCompositionV1::closed(),
     )
     .must();
+    let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
     (host, fork)
 }
 
