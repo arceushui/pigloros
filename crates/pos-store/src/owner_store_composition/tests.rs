@@ -775,7 +775,8 @@ fn the_retirement_slot_is_bounded_and_returns_a_dropped_guards_place() -> TestRe
 
 #[test]
 fn a_slot_built_at_run_time_refuses_when_full() {
-    let slot: &'static RetirementSlotV1 = Box::leak(Box::new(RetirementSlotV1::new(1)));
+    static SLOT: std::sync::OnceLock<RetirementSlotV1> = std::sync::OnceLock::new();
+    let slot = SLOT.get_or_init(|| RetirementSlotV1::new(1));
     let held = slot.reserve();
     assert!(held.is_some());
     assert!(slot.reserve().is_none());
