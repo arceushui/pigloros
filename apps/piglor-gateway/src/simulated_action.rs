@@ -15,7 +15,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -110,10 +110,16 @@ impl InstalledActionCatalogueV1 for NoInstalledActionCatalogueV1 {
 /// receipt-maintenance supervisor of `serve` latches it.
 #[derive(Clone, Debug)]
 pub(crate) struct ActionAdmissionReadinessV1 {
-    latched: Arc<AtomicBool>,
-    claimed: Arc<AtomicBool>,
+    /// The latch and the claim in one word, so a hold and a claim never
+    /// interleave.
+    state: Arc<AtomicU8>,
     family: u64,
 }
+
+/// The state bit of a latched admission.
+const LATCHED: u8 = 0b01;
+/// The state bit of a claimed receipt maintenance.
+const CLAIMED: u8 = 0b10;
 
 /// The next family identity; an identity is never reused in a process.
 static NEXT_FAMILY: AtomicU64 = AtomicU64::new(0);
@@ -121,8 +127,7 @@ static NEXT_FAMILY: AtomicU64 = AtomicU64::new(0);
 impl Default for ActionAdmissionReadinessV1 {
     fn default() -> Self {
         Self {
-            latched: Arc::default(),
-            claimed: Arc::default(),
+            state: Arc::default(),
             family: NEXT_FAMILY.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -131,7 +136,7 @@ impl Default for ActionAdmissionReadinessV1 {
 impl ActionAdmissionReadinessV1 {
     /// Whether action admission may proceed.
     pub(crate) fn admission_ready(&self) -> bool {
-        !self.latched.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) & LATCHED == 0
     }
 
     /// The identity of this Gateway and its clones.
@@ -139,21 +144,30 @@ impl ActionAdmissionReadinessV1 {
         self.family
     }
 
-    /// Whether the receipt maintenance of this Gateway and its clones is
-    /// claimed.
-    pub(crate) fn is_claimed(&self) -> bool {
-        self.claimed.load(Ordering::Acquire)
+    /// Latch admission unless the receipt maintenance is claimed; whether it
+    /// was latched. A hold before a claim always latches, and one after it
+    /// never does.
+    pub(crate) fn hold(&self) -> bool {
+        self.state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & CLAIMED == 0).then_some(state | LATCHED)
+            })
+            .is_ok()
     }
 
     /// Whether this call is the first claim of the receipt maintenance of
     /// this Gateway and its clones.
     pub(crate) fn claim(&self) -> bool {
-        !self.claimed.swap(true, Ordering::AcqRel)
+        self.state.fetch_or(CLAIMED, Ordering::AcqRel) & CLAIMED == 0
     }
 
     /// Let action admission proceed, or hold it until the next call.
     pub(crate) fn set_ready(&self, ready: bool) {
-        self.latched.store(!ready, Ordering::Release);
+        if ready {
+            self.state.fetch_and(!LATCHED, Ordering::AcqRel);
+        } else {
+            self.state.fetch_or(LATCHED, Ordering::AcqRel);
+        }
     }
 }
 

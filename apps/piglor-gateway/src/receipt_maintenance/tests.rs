@@ -467,3 +467,27 @@ fn a_failing_pass_after_a_success_is_periodic_and_retrying() {
     assert_eq!((ready.phase(), later.phase()), ("periodic", "periodic"));
     assert_eq!(later.state.state_label(), "retrying");
 }
+
+#[test]
+fn a_hold_before_a_claim_latches_and_one_after_it_does_not() {
+    let readiness = ActionAdmissionReadinessV1::default();
+    assert!(readiness.admission_ready());
+    assert!(readiness.hold());
+    assert!(!readiness.admission_ready());
+    assert!(readiness.claim());
+    assert!(!readiness.claim());
+    readiness.set_ready(true);
+    assert!(readiness.admission_ready());
+    assert!(!readiness.hold());
+    assert!(readiness.admission_ready());
+    readiness.set_ready(false);
+    assert!(!readiness.admission_ready());
+    let clone = readiness.clone();
+    assert_eq!(readiness.family(), clone.family());
+    clone.set_ready(true);
+    assert!(readiness.admission_ready());
+    assert_ne!(
+        readiness.family(),
+        ActionAdmissionReadinessV1::default().family()
+    );
+}

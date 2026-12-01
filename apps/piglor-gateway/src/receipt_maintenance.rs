@@ -373,9 +373,7 @@ pub struct ReceiptMaintenanceHeldV1 {
 /// pass succeeds. The supervisor does not run yet. A Gateway whose worker is
 /// already claimed keeps its admission as it is.
 pub fn hold_action_admission(gateway: &Gateway) -> ReceiptMaintenanceHeldV1 {
-    if !gateway.action_readiness.is_claimed() {
-        gateway.action_readiness.set_ready(false);
-    }
+    gateway.action_readiness.hold();
     ReceiptMaintenanceHeldV1 {
         family: gateway.action_readiness.family(),
     }
