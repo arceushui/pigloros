@@ -19,7 +19,7 @@ use rusqlite::Connection;
 
 use super::{
     dispose, DispositionV1, OwnerStoreCompositionErrorV1, OwnerStoreOpenRefusalV1,
-    OwnerStoreRootGuardV1, OwnerStoreUnstartedV1, RetirementSlotV1, RETIREMENT_SLOT,
+    OwnerStoreRootGuardV1, OwnerStoreUnstartedV1, PendingV1, RetirementSlotV1, RETIREMENT_SLOT,
 };
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{
@@ -598,7 +598,7 @@ fn dropping_an_unstarted_store_closes_it_and_releases_everything() -> TestResult
     let guard = OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false)?;
     let store = QualifiedSqliteStoreV1::open(fixture.context(), &guard)?;
     let unstarted = OwnerStoreUnstartedV1 {
-        pending: Some((guard, Box::new(store))),
+        pending: Some((guard, PendingV1::Generation(Box::new(store)))),
     };
     assert_eq!(
         OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false).err(),
@@ -702,7 +702,7 @@ fn a_quarantined_context_is_permanent_and_retires_without_a_handle() -> TestResu
 }
 
 #[test]
-fn a_close_refused_by_admission_keeps_the_store_and_retries_the_refusal() -> TestResult {
+fn a_close_refused_by_admission_keeps_the_store_and_retries_the_close() -> TestResult {
     let fixture = fixture(true, EXHAUSTED)?;
     let guard = fixture.leased()?;
     let context = fixture.context();
@@ -713,7 +713,7 @@ fn a_close_refused_by_admission_keeps_the_store_and_retries_the_refusal() -> Tes
         .map_err(|error| format!("{error:?}"))?;
     let exhausted = Refusal::Lease(GatewayConsentLeaseErrorV1::GenerationExhausted);
     let concluded = dispose(store, exhausted);
-    assert!(matches!(concluded.0, DispositionV1::Resume(_)));
+    assert!(matches!(concluded.0, DispositionV1::ResumeClose(..)));
     operation.complete_cleanly();
     let refused = guard
         .finish(Ok(concluded))
@@ -722,7 +722,7 @@ fn a_close_refused_by_admission_keeps_the_store_and_retries_the_refusal() -> Tes
     assert_eq!(refused.error, exhausted);
     let mut unstarted = refused.unstarted.ok_or("the store was not kept")?;
     assert_eq!(fixture.lease_again(MAIN), Err(LEASE_HELD));
-    // The retry meets the same definite L5 refusal and now closes the store.
+    // The retry only closes the store and returns the original refusal.
     let closed = unstarted.retry().err().ok_or("the retry succeeded")?;
     assert_eq!(closed.error, exhausted);
     assert!(closed.unstarted.is_none());
@@ -732,6 +732,35 @@ fn a_close_refused_by_admission_keeps_the_store_and_retries_the_refusal() -> Tes
     let spent = unstarted.retry().err().ok_or("the retry succeeded")?;
     assert_eq!(spent.error, UNAVAILABLE);
     assert!(spent.unstarted.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_retry_after_a_busy_close_never_reruns_a_refused_l5() -> TestResult {
+    let fixture = fixture(true, EXHAUSTED)?;
+    let guard = fixture.leased()?;
+    let context = fixture.context();
+    let store = QualifiedSqliteStoreV1::open(Arc::clone(&context), &guard)?;
+    let operation = context
+        .admission()
+        .try_enter()
+        .map_err(|error| format!("{error:?}"))?;
+    let exhausted = Refusal::Lease(GatewayConsentLeaseErrorV1::GenerationExhausted);
+    let concluded = dispose(store, exhausted);
+    operation.complete_cleanly();
+    let refused = guard
+        .finish(Ok(concluded))
+        .err()
+        .ok_or("the open succeeded")?;
+    let mut unstarted = refused.unstarted.ok_or("the store was not kept")?;
+    // L5 would now commit a generation if it ran again.
+    Connection::open(fixture.path().join(MAIN))?
+        .execute("UPDATE gateway_consent_lease SET generation = 1", [])?;
+    let closed = unstarted.retry().err().ok_or("the retry succeeded")?;
+    assert_eq!(closed.error, exhausted);
+    assert!(closed.unstarted.is_none());
+    assert_eq!(fixture.stored_generations()?, "1");
+    assert_eq!(fixture.lease_again(MAIN), Ok(()));
     Ok(())
 }
 
