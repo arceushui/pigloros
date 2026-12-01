@@ -2801,6 +2801,35 @@ fn the_groups_of_an_observation_cpn1_partition_its_sorted_leaves() -> TestResult
     Ok(())
 }
 
+/// A leaf repeated across two groups is refused by the partition alone: the
+/// retained CES1 the repeat displaces is dropped from the retained set, so no
+/// unlisted record or unresolved child can refuse the batch instead.
+#[test]
+fn a_leaf_repeated_across_groups_is_refused_by_the_partition_alone() -> TestResult {
+    let mut grouped = grouped_fixture()?;
+    let leaves = leaf_refs(&grouped);
+    let CommunityTypedInputRefV1::Artifact {
+        artifact_digest: displaced,
+        ..
+    } = leaves[256]
+    else {
+        return Err("artifact leaf".into());
+    };
+    grouped
+        .retained
+        .retain(|retained| retained.digest != displaced);
+    let mut repeated = leaves.clone();
+    repeated[256] = leaves[255];
+    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
+    let swaps = regrouped(&mut grouped, repeated.split_at(256), (300, endogenous))?;
+    let swap: Vec<_> = swaps
+        .iter()
+        .map(|(index, record)| (*index, record))
+        .collect();
+    assert_eq!(grouped_verdict(&grouped, &swap), Err(Error::InvalidBinding));
+    Ok(())
+}
+
 /// The first CES1 of `minted` as an earlier materialization holds it under
 /// `class`, with the ref of it the Observation CPN1 names it by.
 fn retained_under(

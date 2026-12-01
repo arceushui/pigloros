@@ -254,11 +254,19 @@ pub fn prepare_community_artifact_batch_v1(
     form: CommunityArtifactBatchFormV1<'_>,
     keys: &[&CommunityArtifactProtectorV1],
 ) -> Result<CommunityArtifactBatchV1, Error> {
-    match form {
-        CommunityArtifactBatchFormV1::Closure(input) => prepare_closure(&input, keys),
-        CommunityArtifactBatchFormV1::Control(input) => prepare_control(input, keys),
-        CommunityArtifactBatchFormV1::Observation(input) => {
-            observation::prepare_observation(&input, keys)
+    form.prepare(keys)
+}
+
+impl CommunityArtifactBatchFormV1<'_> {
+    /// The form's own extractor.
+    fn prepare(
+        self,
+        keys: &[&CommunityArtifactProtectorV1],
+    ) -> Result<CommunityArtifactBatchV1, Error> {
+        match self {
+            Self::Closure(input) => prepare_closure(&input, keys),
+            Self::Control(input) => prepare_control(input, keys),
+            Self::Observation(input) => observation::prepare_observation(&input, keys),
         }
     }
 }
