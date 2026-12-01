@@ -959,10 +959,34 @@ pub fn load_host_local_principal(
 /// Returns an error when the host's store is not bound to `mode`, the
 /// authority records are unavailable, or the Gateway cannot bind the host.
 pub fn local_gateway(
-    mut host: ErasureExecutionHostV1,
+    host: ErasureExecutionHostV1,
     owntracks_owner_key: Option<&OwnTracksOwnerKey>,
     mode: &crate::mode_profile::GatewayModeBindingV1,
 ) -> io::Result<Gateway> {
+    local_gateway_with_catalogue(
+        host,
+        owntracks_owner_key,
+        mode,
+        (&crate::simulated_action::NoInstalledActionCatalogueV1, &[]),
+    )
+}
+
+/// [`local_gateway`] with the World action registry `catalogue` answers
+/// for `mode`, configured with `bodies` (ADR-141 §4).
+///
+/// # Errors
+/// The errors of [`local_gateway`], and an installed catalogue that cannot
+/// be bound.
+pub(crate) fn local_gateway_with_catalogue(
+    mut host: ErasureExecutionHostV1,
+    owntracks_owner_key: Option<&OwnTracksOwnerKey>,
+    mode: &crate::mode_profile::GatewayModeBindingV1,
+    (catalogue, bodies): (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+) -> io::Result<Gateway> {
+    let gate = host.containment_gate();
     load_host_local_principal(&mut host, mode).and_then(|authorization| {
         match (owntracks_owner_key, host) {
             (Some(owner_key), host) => {
@@ -970,6 +994,9 @@ pub fn local_gateway(
             }
             (None, host) => Gateway::new_with_erasure_host(host, authorization),
         }
+        .and_then(|gateway| {
+            gateway.with_simulated_actions(catalogue, mode.registration_profile_id(), bodies, gate)
+        })
         .map_err(io::Error::other)
     })
 }
