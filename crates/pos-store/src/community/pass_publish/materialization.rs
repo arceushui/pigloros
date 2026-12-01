@@ -207,9 +207,14 @@ impl MemoryCommunityDomainV1 {
     /// the domain's inventory generation, the COW1 and ARD1 of the new
     /// records and a decision row for each authority row's request digest.
     ///
-    /// Its `current_premise_digest`, `recipient_identity_digest`,
+    /// The CAU1's `current_premise_digest`, `recipient_identity_digest`,
     /// `clock_bound` and the rest of its decision rows are not recomputable
-    /// here, so they are D3's.
+    /// here, so they are D3's. So are the CSB1's `coverage_rows`,
+    /// `scope_members` and `policy_revision` and the CPV1's
+    /// `source_root_refs`, `rule_bundle_digest` and `budget_identity`: they
+    /// derive from the typed refs of the new CES1s, the installed profile
+    /// and the budget forecast, and the publication carries none of them
+    /// (only the CES1 CMI1s and the retained edges).
     ///
     /// # Errors
     /// Returns `InvalidBinding` for any other value and the codec's refusal
@@ -465,8 +470,9 @@ const fn ensure(holds: bool) -> Result<(), Error> {
     }
 }
 
-/// The CSB1, the CPV1 and the CAU1 `found` all bind `expected`, and the
-/// CPE1's CMI1 names its `input_identity`.
+/// The CSB1, the CPV1 and the CAU1 `found` all bind `expected`, the CPV1
+/// names the CSB1 beside it by digest, and the CPE1's CMI1 names the
+/// `input_identity`.
 ///
 /// # Errors
 /// Returns `InvalidBinding` for any difference and the codec's refusal for a
@@ -484,8 +490,10 @@ fn check_sealed_bindings(
         provenance_binding_of(provenance.as_input()),
         authority_binding_of(found),
     ];
-    ensure(bound.iter().all(|binding| binding == expected))?;
-    ensure(names_proof(observation, expected.input_identity)?)
+    let names_scope =
+        provenance.as_input().scope_binding_digest == observation.evidence.scope_binding_digest;
+    ensure(names_scope && bound.iter().all(|binding| binding == expected))?;
+    names_proof(observation, expected.input_identity).and_then(ensure)
 }
 
 /// Whether every CPE1 among the staged records names `identity` as its
