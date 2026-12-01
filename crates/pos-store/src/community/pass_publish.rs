@@ -193,8 +193,9 @@ impl MemoryCommunityDomainV1 {
     /// Observation CPN1), a sealed CSB1, CPV1 or CAU1 that is not the batch's,
     /// a COA1 that does not name the CAU1, a cohort key bound to no decision
     /// and a retained CES1 whose catalogue row is another class or digest.
-    /// `EvidenceUnavailable` also covers a COA1 of another inventory
-    /// generation, a retained CES1 nobody catalogued and a Timeline without
+    /// `EvidenceUnavailable` also covers a CAU1 or a COA1 of another
+    /// inventory generation (checked before the CAU1's other fields), a
+    /// retained CES1 nobody catalogued and a Timeline without
     /// pass state. `StaleFrontier` is the extractor's, for a head that is not
     /// the CRI1's expected head, and the extractor's other refusals pass
     /// through. `Conflict` also covers a registration the catalogue already
