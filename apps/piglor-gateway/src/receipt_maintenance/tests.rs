@@ -1,0 +1,335 @@
+//! The receipt-maintenance supervisor: every budget boundary of a pass on a
+//! paused clock, the readiness latch, and the installed worker on a real
+//! Gateway.
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+};
+
+use pos_runtime::ErasureExecutionHostV1;
+
+use super::*;
+
+const MS: Duration = Duration::from_millis(1);
+const BUDGETS: PassBudgetsV1 = PassBudgetsV1::RELEASE;
+
+/// One scripted purge call: how long it takes and how it ends.
+#[derive(Clone, Copy)]
+struct Step {
+    takes: Duration,
+    ends: Result<bool, ()>,
+}
+
+fn done(takes: Duration) -> Step {
+    Step {
+        takes,
+        ends: Ok(false),
+    }
+}
+
+fn more(takes: Duration) -> Step {
+    Step {
+        takes,
+        ends: Ok(true),
+    }
+}
+
+fn failed() -> Step {
+    Step {
+        takes: Duration::ZERO,
+        ends: Err(()),
+    }
+}
+
+/// A port that plays its script, then purges nothing.
+#[derive(Clone, Default)]
+struct ScriptedPort {
+    script: Arc<Mutex<VecDeque<Step>>>,
+    calls: Arc<AtomicU32>,
+}
+
+impl ScriptedPort {
+    fn of(steps: impl IntoIterator<Item = Step>) -> Self {
+        let port = Self::default();
+        port.push(steps);
+        port
+    }
+
+    fn push(&self, steps: impl IntoIterator<Item = Step>) {
+        if let Ok(mut script) = self.script.lock() {
+            script.extend(steps);
+        }
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+impl ReceiptPurgeV1 for ScriptedPort {
+    async fn purge(&self, _limit: NonZeroUsize) -> Result<PurgeOutcome, StoreExecutorError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let step = self
+            .script
+            .lock()
+            .ok()
+            .and_then(|mut script| script.pop_front())
+            .unwrap_or_else(|| done(Duration::ZERO));
+        sleep(step.takes).await;
+        step.ends
+            .map(|more_may_remain| PurgeOutcome {
+                removed: 1,
+                more_may_remain,
+            })
+            .map_err(|()| StoreExecutorError::Unhealthy)
+    }
+}
+
+async fn pass_of(port: &ScriptedPort) -> PassReportV1 {
+    run_pass(port, Instant::now(), BUDGETS).await
+}
+
+fn failure_of(report: &PassReportV1) -> Option<PassFailureV1> {
+    report.failure
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_deletes_batches_until_none_remain() {
+    let port = ScriptedPort::of([more(MS), more(MS), done(MS)]);
+    let report = pass_of(&port).await;
+    assert_eq!(failure_of(&report), None);
+    assert_eq!((report.batches, report.removed, report.attempts), (3, 3, 3));
+    assert!(!report.more_may_remain);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_starts_inside_its_jitter_budget_or_fails() {
+    let port = ScriptedPort::of([]);
+    let inside = Instant::now() - BUDGETS.jitter;
+    let report = run_pass(&port, inside, BUDGETS).await;
+    assert_eq!(failure_of(&report), None);
+    let past = Instant::now() - BUDGETS.jitter - MS;
+    let report = run_pass(&port, past, BUDGETS).await;
+    assert_eq!(failure_of(&report), Some(PassFailureV1::Jitter));
+    assert_eq!(report.batches, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_gets_the_store_inside_its_lock_wait_budget_or_fails() {
+    let inside = ScriptedPort::of([done(Duration::from_millis(299_999))]);
+    assert_eq!(failure_of(&pass_of(&inside).await), None);
+    let past = ScriptedPort::of([done(BUDGETS.lock_wait + MS)]);
+    let report = pass_of(&past).await;
+    assert_eq!(failure_of(&report), Some(PassFailureV1::LockWait));
+    assert_eq!(report.batches, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_batches_drain_inside_their_budget_or_fail() {
+    let minute = Duration::from_mins(1);
+    let inside = ScriptedPort::of([more(minute * 4), more(minute * 4), done(minute * 2)]);
+    assert_eq!(failure_of(&pass_of(&inside).await), None);
+    let past = ScriptedPort::of([more(minute * 4), more(minute * 4), done(minute * 2 + MS)]);
+    let report = pass_of(&past).await;
+    assert_eq!(failure_of(&report), Some(PassFailureV1::Drain));
+    assert_eq!(report.batches, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_batches_retry_with_backoff_inside_their_budget() {
+    let port = ScriptedPort::of([failed(), failed(), failed(), done(MS)]);
+    let started = Instant::now();
+    let report = pass_of(&port).await;
+    assert_eq!(failure_of(&report), None);
+    assert_eq!((report.batches, report.attempts), (1, 4));
+    assert_eq!(started.elapsed(), Duration::from_secs(1 + 2 + 4) + MS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_retry_budget_ends_a_pass_that_keeps_failing() {
+    let port = ScriptedPort::of(std::iter::repeat_n(failed(), 40));
+    let report = pass_of(&port).await;
+    assert_eq!(failure_of(&report), Some(PassFailureV1::Retry));
+    assert_eq!((report.batches, report.attempts), (0, 10));
+    let tight = PassBudgetsV1 {
+        retry: Duration::from_secs(1 + 2 + 4),
+        ..BUDGETS
+    };
+    let inside = ScriptedPort::of([failed(), failed(), failed(), done(MS)]);
+    assert_eq!(
+        failure_of(&run_pass(&inside, Instant::now(), tight).await),
+        None
+    );
+    let tighter = PassBudgetsV1 {
+        retry: Duration::from_secs(1 + 2 + 3),
+        ..BUDGETS
+    };
+    let past = ScriptedPort::of([failed(), failed(), failed(), done(MS)]);
+    let report = run_pass(&past, Instant::now(), tighter).await;
+    assert_eq!(failure_of(&report), Some(PassFailureV1::Retry));
+}
+
+#[test]
+fn the_budgets_fit_the_hour_after_a_logical_expiry() {
+    let total = BUDGETS.jitter + BUDGETS.lock_wait + BUDGETS.drain + BUDGETS.retry;
+    assert_eq!(RECEIPT_PURGE_INTERVAL + total, Duration::from_hours(1));
+}
+
+/// A supervisor over `port`, ready or latched as its passes decide, that
+/// ends after `passes` ports.
+fn supervised(
+    port: &ScriptedPort,
+    readiness: &ActionAdmissionReadinessV1,
+    passes: u32,
+) -> JoinHandle<()> {
+    let port = port.clone();
+    let remaining = AtomicU32::new(passes);
+    let source = move || {
+        let left = remaining.load(Ordering::Acquire);
+        remaining.store(left.saturating_sub(1), Ordering::Release);
+        (left > 0).then(|| port.clone())
+    };
+    tokio::spawn(supervise(
+        source,
+        readiness.clone(),
+        (RECEIPT_PURGE_INTERVAL, BUDGETS),
+    ))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_pass_latches_admission_and_a_later_success_releases_it() {
+    let readiness = ActionAdmissionReadinessV1::default();
+    readiness.set_ready(false);
+    let port = ScriptedPort::of([done(MS)]);
+    let task = supervised(&port, &readiness, 3);
+    sleep(MS * 2).await;
+    assert!(readiness.admission_ready());
+    port.push(std::iter::repeat_n(failed(), 10));
+    sleep(Duration::from_mins(40)).await;
+    assert!(!readiness.admission_ready());
+    port.push([done(MS)]);
+    sleep(Duration::from_mins(21)).await;
+    assert!(readiness.admission_ready());
+    assert!(task.await.is_ok());
+    assert_eq!(port.calls(), 12);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_startup_pass_holds_admission_until_it_succeeds() {
+    let readiness = ActionAdmissionReadinessV1::default();
+    readiness.set_ready(false);
+    let port = ScriptedPort::of([done(Duration::from_mins(2))]);
+    let task = supervised(&port, &readiness, 1);
+    sleep(Duration::from_mins(1)).await;
+    assert!(!readiness.admission_ready());
+    assert!(task.await.is_ok());
+    assert!(readiness.admission_ready());
+}
+
+#[test]
+fn the_status_line_names_only_the_enumerated_fields() {
+    let now = Instant::now();
+    let report = PassReportV1 {
+        batches: 2,
+        removed: 5,
+        more_may_remain: false,
+        attempts: 3,
+        failure: None,
+    };
+    let status = SupervisorStatusV1::new();
+    assert_eq!(status.phase(), "startup");
+    let next = status.after(&report, now);
+    assert_eq!(next.phase(), "periodic");
+    assert_eq!(
+        next.line(&report, status.phase(), now),
+        "piglor-gateway receipt maintenance: state=ready phase=startup error=none \
+         attempts=3 batches=2 removed=5 more_may_remain=false \
+         last_success_age_secs=0 readiness=ready"
+    );
+    let failure = PassReportV1 {
+        failure: Some(PassFailureV1::LockWait),
+        ..report
+    };
+    let retrying = next.after(&failure, now + Duration::from_secs(90));
+    assert_eq!(
+        retrying.line(&failure, next.phase(), now + Duration::from_secs(90)),
+        "piglor-gateway receipt maintenance: state=retrying phase=periodic error=lock-wait \
+         attempts=3 batches=2 removed=5 more_may_remain=false \
+         last_success_age_secs=90 readiness=unready"
+    );
+    assert_eq!(
+        status
+            .after(&failure, now)
+            .line(&failure, "startup", now)
+            .matches("last_success_age_secs=never")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn every_failure_class_has_its_label() {
+    let labels = [
+        PassFailureV1::Jitter,
+        PassFailureV1::LockWait,
+        PassFailureV1::Drain,
+        PassFailureV1::Retry,
+    ]
+    .map(PassFailureV1::label);
+    assert_eq!(labels, ["jitter", "lock-wait", "drain", "retry"]);
+}
+
+/// A Gateway over an empty in-memory host.
+fn memory_gateway() -> Result<Gateway, String> {
+    let host = ErasureExecutionHostV1::open_verified_empty(
+        pos_store::StoreConfig::Memory,
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    Gateway::new_with_erasure_host(host, None).map_err(|error| error.to_string())
+}
+
+/// Wait until `gateway` admits actions, for at most five seconds.
+async fn wait_ready(gateway: &Gateway) -> bool {
+    for _ in 0..500 {
+        if gateway.action_readiness.admission_ready() {
+            return true;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn the_installed_worker_releases_a_gateway_after_its_first_pass() -> Result<(), String> {
+    let gateway = memory_gateway()?;
+    hold_action_admission(&gateway);
+    assert!(!gateway.action_readiness.admission_ready());
+    let running = spawn_receipt_maintenance(&gateway);
+    assert!(wait_ready(&gateway).await);
+    running.stop().await;
+    let shut = gateway.shutdown().await;
+    drop(gateway);
+    shut.map_err(|error| error.to_string())
+}
+
+#[tokio::test]
+async fn the_worker_ends_with_its_executor() -> Result<(), String> {
+    let gateway = memory_gateway()?;
+    gateway
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    hold_action_admission(&gateway);
+    let running = spawn_receipt_maintenance(&gateway);
+    sleep(Duration::from_millis(50)).await;
+    assert!(running.task.is_finished());
+    assert!(!gateway.action_readiness.admission_ready());
+    running.stop().await;
+    drop(gateway);
+    Ok(())
+}

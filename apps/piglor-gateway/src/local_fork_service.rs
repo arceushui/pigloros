@@ -37,6 +37,7 @@ use crate::{
         attach_offline_writer_v1, bind_gateway_mode_v1, GatewayModeBindingV1,
         GatewayModeProfileIdV1, GatewayModeStoreLockV1, GatewayServeCompositionV1,
     },
+    receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance},
     router_for_addr,
     startup::{
         announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
@@ -423,6 +424,7 @@ async fn serve_started(
     erasure: LocalErasureStartV1,
 ) -> Result<(), ServeError> {
     let addr = mode.tcp_addr();
+    hold_action_admission(&gateway);
     let app = bound_router(
         router_for_addr(
             addr,
@@ -446,11 +448,13 @@ async fn serve_started(
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
+    let maintenance = spawn_receipt_maintenance(&gateway);
     announce_listening(addr);
     let serve_result = axum::serve(tcp, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))
         .await;
     driver.stop().await;
+    maintenance.stop().await;
     let stop_result = listener.stop().await;
     let shutdown_result = gateway.shutdown().await.map_err(ServeError::from);
     serve_result

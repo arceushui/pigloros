@@ -11,7 +11,7 @@
 //! runs as one command on the store worker
 //! ([`crate::executor::simulated_action`]).
 //!
-//! Nothing here names an HTTP type; the route is ADR-141's C3 slice.
+//! Nothing here names an HTTP type; [`route`] serves it.
 
 use std::{
     sync::{
@@ -104,11 +104,10 @@ impl InstalledActionCatalogueV1 for NoInstalledActionCatalogueV1 {
     }
 }
 
-/// Whether receipt maintenance lets action admission proceed (P38).
+/// Whether receipt maintenance lets action admission proceed.
 ///
-/// A shared atomic state: every composition starts ready. The
-/// receipt-maintenance supervisor of `serve` is to latch it (ADR-141 P38,
-/// C3); until it is added nothing outside tests does.
+/// A shared atomic state: every composition starts ready, and only the
+/// receipt-maintenance supervisor of `serve` latches it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ActionAdmissionReadinessV1 {
     latched: Arc<AtomicBool>,
@@ -120,11 +119,9 @@ impl ActionAdmissionReadinessV1 {
         !self.latched.load(Ordering::Acquire)
     }
 
-    /// Latch action admission unready, or release it again.
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn set_latched_for_test(&self, latched: bool) {
-        self.latched.store(latched, Ordering::Release);
+    /// Let action admission proceed, or hold it until the next call.
+    pub(crate) fn set_ready(&self, ready: bool) {
+        self.latched.store(!ready, Ordering::Release);
     }
 }
 
@@ -226,24 +223,36 @@ pub enum SimulatedActionErrorV1 {
     /// A refusal of the shared Decision Preview lookup.
     ///
     /// Its `NotFound` answers an unknown, foreign or not-`committed`
-    /// preview alike (D5); its internal-failure arm also answers a
-    /// misshapen factual Timeline and an undecodable claim (P15). The C3
-    /// route will map it by delegating to the Decision Preview route's
-    /// `preview_problem`, with no arms of its own.
+    /// preview alike; its internal-failure arm also answers a misshapen
+    /// factual Timeline and an undecodable claim. The route maps it by
+    /// delegating to the Decision Preview route's `preview_problem`.
     Preview(DecisionPreviewErrorV1),
-    /// No World action catalogue is installed for the bound mode (D4).
-    IncompatibleProfile,
-    /// Receipt maintenance holds action admission unready (P38).
-    AdmissionUnready,
-    /// The Principal has its four requests in flight.
-    InFlightLimit,
+    /// A fixed refusal that carries no detail.
+    Refused(SimulatedRefusalV1),
     /// The Principal used its per-minute attempts until the window closes.
     QuotaExceeded {
         /// The time left in the current window.
         retry_after: Duration,
     },
-    /// The Principal's previews hold their sixteen factual Timelines (P36).
+}
+
+/// A fixed refusal of a simulated action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimulatedRefusalV1 {
+    /// No World action catalogue is installed for the bound mode.
+    IncompatibleProfile,
+    /// Receipt maintenance holds action admission unready.
+    AdmissionUnready,
+    /// The Principal has its four requests in flight.
+    InFlightLimit,
+    /// The Principal's previews hold their sixteen factual Timelines.
     FactualTimelineLimit,
+}
+
+impl From<SimulatedRefusalV1> for SimulatedActionErrorV1 {
+    fn from(refusal: SimulatedRefusalV1) -> Self {
+        Self::Refused(refusal)
+    }
 }
 
 /// The authority of one simulated action: its permit and its decision.
@@ -335,11 +344,11 @@ impl Gateway {
             .simulated_actions
             .registry
             .clone()
-            .ok_or(SimulatedActionErrorV1::IncompatibleProfile)?;
+            .ok_or(SimulatedRefusalV1::IncompatibleProfile)?;
         if self.action_readiness.admission_ready() {
             Ok(registry)
         } else {
-            Err(SimulatedActionErrorV1::AdmissionUnready)
+            Err(SimulatedRefusalV1::AdmissionUnready.into())
         }
     }
 
@@ -357,7 +366,7 @@ impl Gateway {
             principal_id,
             MAX_SIMULATED_ACTIONS_IN_FLIGHT,
         )
-        .ok_or(SimulatedActionErrorV1::InFlightLimit)?;
+        .ok_or(SimulatedRefusalV1::InFlightLimit)?;
         let consent_ref = self
             .simulated_preview(authorization, principal_id, &request)
             .await?;
@@ -573,6 +582,8 @@ pub mod test_seam {
         }
     }
 }
+
+pub mod route;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

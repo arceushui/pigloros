@@ -37,9 +37,9 @@ use crate::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The World body every fixture action moves.
-const BODY: &str = "01JC0GATEWAYW90B0DY0000001";
+pub(super) const BODY: &str = "01JC0GATEWAYW90B0DY0000001";
 /// The operations the fixture Principal is granted beyond the preview ones.
-const ACTING: [GatewayOperationV1; 1] = [GatewayOperationV1::SUBMIT_WORLD_ACTION];
+pub(super) const ACTING: [GatewayOperationV1; 1] = [GatewayOperationV1::SUBMIT_WORLD_ACTION];
 
 /// A served Gateway whose Principal may act, with the seam World catalogue.
 async fn acting(directory: &tempfile::TempDir) -> TestResult<Served> {
@@ -196,7 +196,7 @@ fn the_factual_timeline_identity_is_derived_from_the_preview() -> TestResult {
 
 /// The value of `result`; a fixture failure ends the test with its Debug
 /// text (these tests end with an explicit shutdown, so they cannot use `?`).
-fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+pub(super) fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| {
         use std::io::Write as _;
         // `resume_unwind` skips the panic hook, so the text is written first.
@@ -209,12 +209,12 @@ fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
 }
 
 /// The acting Gateway of a fresh store at `directory`.
-async fn acting_must(directory: &tempfile::TempDir) -> Served {
+pub(super) async fn acting_must(directory: &tempfile::TempDir) -> Served {
     must(acting(directory).await)
 }
 
 /// A `committed` preview of the fixture actor, admitted under `key`.
-async fn preview_must(served: &Served, key: &str) -> EventId {
+pub(super) async fn preview_must(served: &Served, key: &str) -> EventId {
     must(committed(served, key).await)
 }
 
@@ -235,7 +235,7 @@ async fn submit_on(
 }
 
 /// The outcome of an action the Gateway must commit or recover.
-async fn commit_on(
+pub(super) async fn commit_on(
     gateway: &Gateway,
     preview_id: EventId,
     key: &str,
@@ -265,7 +265,7 @@ async fn read_must(gateway: &Gateway, preview_id: EventId) -> DecisionPreviewV1 
 }
 
 /// Stop the served Gateway.
-async fn stop_served(served: &Served) {
+pub(super) async fn stop_served(served: &Served) {
     must(served.gateway.shutdown().await);
 }
 
@@ -325,9 +325,9 @@ async fn the_release_catalogue_refuses_every_authorized_action() {
     let directory = must(tempfile::tempdir());
     let served = must(served_with(&directory, &ACTING, (&NoInstalledActionCatalogueV1, &[])).await);
     let preview_id = preview_must(&served, "p-1").await;
-    served.gateway.action_readiness.set_latched_for_test(true);
+    served.gateway.action_readiness.set_ready(false);
     let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
-    assert_eq!(refusal, "IncompatibleProfile");
+    assert_eq!(refusal, "Refused(IncompatibleProfile)");
     assert!(factual_must(&served.gateway, preview_id).await.is_none());
     stop_served(&served).await;
     drop(served);
@@ -378,9 +378,9 @@ async fn an_ungranted_action_is_denied_before_the_release_gate() {
 async fn the_readiness_latch_comes_before_the_preview_lookup() {
     let directory = must(tempfile::tempdir());
     let served = acting_must(&directory).await;
-    served.gateway.action_readiness.set_latched_for_test(true);
+    served.gateway.action_readiness.set_ready(false);
     let refusal = refusal_on(&served.gateway, EventId::new(), "a-1", (1, 0)).await;
-    assert_eq!(refusal, "AdmissionUnready");
+    assert_eq!(refusal, "Refused(AdmissionUnready)");
     stop_served(&served).await;
     drop(served);
 }
@@ -392,11 +392,11 @@ async fn the_readiness_latch_holds_admission() {
     let directory = must(tempfile::tempdir());
     let served = acting_must(&directory).await;
     let preview_id = preview_must(&served, "p-1").await;
-    served.gateway.action_readiness.set_latched_for_test(true);
+    served.gateway.action_readiness.set_ready(false);
     let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
-    assert_eq!(refusal, "AdmissionUnready");
+    assert_eq!(refusal, "Refused(AdmissionUnready)");
     assert!(factual_must(&served.gateway, preview_id).await.is_none());
-    served.gateway.action_readiness.set_latched_for_test(false);
+    served.gateway.action_readiness.set_ready(true);
     let outcome = commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     assert_eq!(outcome.receipt.seq, Seq::from_u64(1));
     stop_served(&served).await;
@@ -859,7 +859,7 @@ async fn the_seventeenth_factual_timeline_is_refused() {
     freeze_factual(&served.gateway, attempts[0].0).await;
     let (_, refusal, opened) =
         first_attempt(&served, &request, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL).await;
-    assert_eq!(refusal, "FactualTimelineLimit");
+    assert_eq!(refusal, "Refused(FactualTimelineLimit)");
     assert!(!opened);
     must(served.gateway.shutdown().await);
     drop(served);
@@ -988,7 +988,7 @@ async fn a_full_root_ceiling_refuses_a_factual_timeline() {
 
 /// Count `attempts` more fresh attempts of the fixture Principal in the
 /// current quota window.
-fn count_attempts(served: &Served, attempts: u32) {
+pub(super) fn count_attempts(served: &Served, attempts: u32) {
     let mut quota = served
         .gateway
         .simulated_actions
@@ -1036,7 +1036,7 @@ async fn the_per_minute_quota_counts_fresh_attempts() {
 }
 
 /// Every in-flight slot of the fixture Principal.
-fn take_all_slots(served: &Served) -> Vec<InFlightSlotV1> {
+pub(super) fn take_all_slots(served: &Served) -> Vec<InFlightSlotV1> {
     (0..MAX_SIMULATED_ACTIONS_IN_FLIGHT)
         .filter_map(|_| {
             InFlightSlotV1::take(
@@ -1056,7 +1056,7 @@ async fn the_in_flight_ceiling_comes_before_the_preview_lookup() {
     let served = acting_must(&directory).await;
     let slots = take_all_slots(&served);
     let refusal = refusal_on(&served.gateway, EventId::new(), "a-1", (1, 0)).await;
-    assert_eq!(refusal, "InFlightLimit");
+    assert_eq!(refusal, "Refused(InFlightLimit)");
     drop(slots);
     stop_served(&served).await;
     drop(served);
@@ -1072,7 +1072,7 @@ async fn the_in_flight_slots_bound_concurrent_actions() {
     let mut slots = take_all_slots(&served);
     assert_eq!(slots.len(), MAX_SIMULATED_ACTIONS_IN_FLIGHT);
     let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
-    assert_eq!(refusal, "InFlightLimit");
+    assert_eq!(refusal, "Refused(InFlightLimit)");
     drop(slots.pop());
     commit_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
     drop(slots);
@@ -1081,7 +1081,7 @@ async fn the_in_flight_slots_bound_concurrent_actions() {
 }
 
 /// Revoke the fixture Principal's consent through the served route.
-async fn revoke_consent(served: &Served) {
+pub(super) async fn revoke_consent(served: &Served) {
     let body = json!({"consent_ref": served.consent.to_string()});
     let route = "/v1/me/consent-revocations";
     let (status, _) = must(send(&served.app, "POST", route, Some("revoke"), Some(&body)).await);

@@ -927,6 +927,10 @@ pub(crate) enum ActionCommandError {
     Executor(StoreExecutorError),
     Authorization(GatewayAuthorizationError),
     Admission(HumanActionAdmissionErrorV1),
+    /// The action path cannot answer now: receipt maintenance holds admission,
+    /// or the committed Event its receipt names could not be read. The action
+    /// may still have committed, so an identical retry resolves it.
+    Unavailable,
     /// A test store has no host-owned admission port, so no human action can
     /// commit through it.
     #[cfg(test)]
@@ -1339,6 +1343,32 @@ impl StoreExecutor {
                 command_deadline,
                 shutdown_deadline,
                 host_timelines: HostTimelinesV1::new(None),
+            }),
+        }
+    }
+
+    /// This executor's queue and worker with `deadline` as the time one
+    /// command may wait before it runs.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn with_command_deadline_for_test(&self, deadline: Duration) -> Self {
+        let control = &self.control;
+        let (join_completion, _join_receiver) = watch::channel(None);
+        Self {
+            control: Arc::new(ExecutorControl {
+                tx: control.tx.clone(),
+                global_budget: Arc::clone(&control.global_budget),
+                read_budget: Arc::clone(&control.read_budget),
+                next_admission_ordinal: Mutex::new(0),
+                observer: None,
+                state: Arc::clone(&control.state),
+                shutdown: Arc::clone(&control.shutdown),
+                join: Mutex::new(None),
+                join_task: Mutex::new(None),
+                join_completion,
+                command_deadline: deadline,
+                shutdown_deadline: control.shutdown_deadline,
+                host_timelines: control.host_timelines,
             }),
         }
     }
@@ -3788,13 +3818,13 @@ fn committed_receipt_action(
     receipt
         .committed_events()
         .first()
-        .ok_or_else(missing_committed_event)
         .and_then(|committed| {
             sender
                 .event_by_id(timeline, committed.event_id())
-                .map_err(host_action_error)
+                .ok()
+                .flatten()
         })
-        .and_then(|event| event.ok_or_else(missing_committed_event))
+        .ok_or(ActionCommandError::Unavailable)
         .map(|event| AdmittedAction::new(receipt.clone(), event, recovered))
 }
 
@@ -3896,12 +3926,6 @@ fn reauthorize_action(
 
 fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
     ActionCommandError::Executor(StoreExecutorError::Store(host_error_to_core(error)))
-}
-
-fn missing_committed_event() -> ActionCommandError {
-    ActionCommandError::Executor(StoreExecutorError::Store(CoreError::Storage(
-        "admitted receipt names a missing Event".to_owned(),
-    )))
 }
 
 fn execute_append_consent_grant_command(
@@ -4147,10 +4171,9 @@ mod tests {
     use super::ActionAttemptRequest;
     use super::{
         execute_admit_action_command, execute_append_command,
-        execute_append_consent_revocation_command, missing_committed_event,
-        prepare_owntracks_ingress, ActionCommand, ActionCommandContext, ActionCommandError,
-        AuthorizedActionContext, Command, ExecutorState, ExecutorStore, GatewayExecutorStore,
-        OwnTracksRateLimiter,
+        execute_append_consent_revocation_command, prepare_owntracks_ingress, ActionCommand,
+        ActionCommandContext, ActionCommandError, AuthorizedActionContext, Command, ExecutorState,
+        ExecutorStore, GatewayExecutorStore, OwnTracksRateLimiter,
     };
     use crate::authorization::{
         test_authorization_for, GatewayAuthorizationDecision, GatewayAuthorizationRequest,
@@ -5295,10 +5318,6 @@ mod tests {
         assert!(matches!(
             ActionCommandError::from(super::StoreExecutorError::Unhealthy),
             ActionCommandError::Executor(super::StoreExecutorError::Unhealthy)
-        ));
-        assert!(matches!(
-            missing_committed_event(),
-            ActionCommandError::Executor(super::StoreExecutorError::Store(CoreError::Storage(_)))
         ));
     }
 

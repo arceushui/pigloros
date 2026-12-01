@@ -3178,6 +3178,228 @@
           }
         }
       }
+    },
+    "/v1/decision-previews/{preview_id}/actions": {
+      "post": {
+        "operationId": "submitSimulatedAction",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "simulated-action"
+        ],
+        "description": "Submit one typed simulated ProposedAction to the preview's factual Timeline under the `world.action.v1.submit` grant: Principal decision, host-owned ActionApprover, then an atomic commit. It mutates simulation state only; no Actuation. It answers synchronously with the committed receipt, not a 202 admission. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`413`, `415`, `400`, `400 unsupported-version` for another `world.action` version); the payload structure is checked (`422 admission-rejected`); the Principal decision (`401`, `403`, `429` once the denial-record bound is reached, `503`); the host's World composition (`409 incompatible-profile` when none is installed, `503` while receipt maintenance holds action admission); the in-flight quota (`429`); the preview, which must be the acting entity's own and `committed` (`404`); the preview's consent (`403 revoked`); then one store command that answers the factual Timeline's state (`403 deleted`), an exact retry (`200`), `idempotency-conflict` or `append-conflict` (`409`), the per-minute quota and the Timeline ceilings (`429`), the approver (`422 approval-rejected`) and the commit (`201`). An indeterminate commit is a retryable `503` that the same key resolves. The receipt's `next_cursor` continues `listEvents` after the Event; the Projection that contains the Event is read at `at_seq` = `seq`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PreviewId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulatedActionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The committed Event receipt; `next_cursor` continues `listEvents` after it.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommittedEventReceipt"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "An exact retry within the seven-day window (`action_idempotency_window`): the same Event; `next_cursor` is recomputed. Approval is not re-run.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommittedEventReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` (including a missing `Idempotency-Key`) or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `revoked` or `deleted`: the grant or the preview's consent, or the factual Timeline was erased. The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency-conflict`, `append-conflict` or `incompatible-profile`: the host has no World composition installed, and the release composition has none.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`resource-limit-exceeded`: the request body exceeds `request_body_bytes`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has four simulated actions in flight (`simulated_action_concurrent_operations`), or the store executor is saturated. Retryable with `Retry-After`: the Principal used its per-minute attempts (`simulated_actions_per_minute`) until the window closes, or the caller or the host reached its denial-record bound. Permanent and not retryable: the Principal holds `factual_timelines_per_principal` factual Timelines, the store holds `root_timelines` root Timelines, or the factual Timeline holds `events_per_timeline` Events.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: an unknown, foreign or not-`committed` preview, or an actor that is not the preview's. Every case answers alike.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`admission-rejected` (structural: `entity_id` differs from `payload.actor_entity_id`, or the payload is refused) or `approval-rejected` (the ActionApprover): nothing committed.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent, in which case nothing is appended or recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: either the commit is indeterminate, and a retry with the same key resolves the original outcome; or action admission is latched by receipt maintenance, nothing was attempted, and a client retries later.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5604,6 +5826,10 @@
           },
           "actuation": {
             "const": "none"
+          },
+          "last_action": {
+            "$ref": "urn:pigloros:gateway:v1:schema:committed-event-receipt",
+            "description": "The receipt of the highest-`seq` `world.action.v1` Event of the preview's actor on the factual Timeline; absent while that Timeline is empty or when it is withheld in `availability`."
           }
         },
         "unevaluatedProperties": false,
@@ -5820,6 +6046,39 @@
             }
           }
         ]
+      },
+      "SimulatedActionRequest": {
+        "$id": "urn:pigloros:gateway:v1:schema:simulated-action-request",
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One typed simulated ProposedAction of the preview's factual Timeline. It is authorized, approved by the host-owned ActionApprover and only then committed; it mutates simulation state only. The canonical payload is at most 4,096 bytes. `entity_id` is the acting entity: it must equal `payload.actor_entity_id`, the acting entity of the Principal decision and the preview's actor.",
+        "required": [
+          "entity_id",
+          "event_type",
+          "capability",
+          "payload",
+          "observed_seq"
+        ],
+        "properties": {
+          "entity_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "event_type": {
+            "const": "world.action.v1"
+          },
+          "capability": {
+            "const": "world.action.v1.submit"
+          },
+          "payload": {
+            "$ref": "urn:pigloros:gateway:v1:schema:world-action-v1"
+          },
+          "observed_seq": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The factual Timeline's Logical Head as the client observed it (0 before the first action); a moved head is `append-conflict`.",
+            "maximum": 9007199254740991
+          }
+        }
       }
     },
     "parameters": {
@@ -6476,6 +6735,66 @@
         "runtime": {
           "code": "resource-limit-exceeded",
           "status": 429
+        }
+      }
+    },
+    "simulated_action_concurrent_operations": {
+      "value": 4,
+      "unit": "operations",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "Gateway v1 in-flight simulated action limit; exact retries included",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "simulated_actions_per_minute": {
+      "value": 60,
+      "unit": "attempts",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "Gateway v1 simulated action quota: fresh attempts in a fixed one-minute window, counted even when a ceiling, the approver or the commit later refuses them; exact retries are not counted",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "factual_timelines_per_principal": {
+      "value": 16,
+      "unit": "Timelines",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "Gateway v1 factual Timeline ceiling: each is created by a first simulated-action attempt and counted for the store's life, erased ones included; a share of root_timelines",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "action_idempotency_window": {
+      "value": 604800,
+      "unit": "seconds",
+      "scope": "operation-wide",
+      "origin": "adr",
+      "source": "pos-core APPEND_IDENTITY_RETENTION_MICROS: the seven-day logical expiry of a retained receipt; after it the same request is append-conflict",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "append-conflict",
+          "status": 409
         }
       }
     }

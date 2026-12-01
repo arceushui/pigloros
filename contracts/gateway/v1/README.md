@@ -136,8 +136,16 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   limit may move within v1: a `request` limit bounds what a client sends and may only grow, a
   `response` limit bounds what a client receives and may only shrink, and a `both` limit bounds a
   value that travels both ways and is fixed.
-- Events are ordered by Timeline sequence (`seq`), never by wall time. Draft values that must
-  replay deterministically are integers (micro-units where fractional), never JSON numbers.
+- Events are ordered by Timeline sequence (`seq`), never by wall time. Values the Gateway defines
+  that must replay deterministically are integers (micro-units where fractional), never JSON
+  numbers. World Plugin values are the exception:
+  - `WorldActionV1.params` and World Projection values (`pos_*`, `vel_*`, `orient_*`,
+    `sensor_value`) are JSON numbers;
+  - World unsigned integers (`WorldActionV1.tick`, `catalogue_version`, and the Projection's
+    `tick`, `step_index` and `observation_seq`) may exceed 2^53, beyond what a JSON number holds
+    exactly.
+
+  These values replay from the Event's canonical CBOR (WAC1, WOB1), never from JSON.
 
 ## Preferences and OptionSpecs
 
@@ -234,14 +242,19 @@ inert, and nothing reaches the real world.
   the first admission, and every client route answers for it exactly as for an unknown Timeline;
   it does not count against the root-Timeline ceiling. Each preview uses two Events, so a store
   holds at most `decision_previews_per_store` (5,000) previews; a fresh request beyond that is a
-  permanent `429 resource-limit-exceeded` (`retryable: false`). The first preview of a store with
-  an active erasure request on a Gateway without a Local erasure composition is a non-retryable
-  `503`.
+  permanent `429 resource-limit-exceeded` (`retryable: false`).
 - **Read.** A preview is answered only to the Principal and actor that admitted it; any other
   caller and an unknown ID get the same `404`. The room's consent is re-checked on every read.
   `state` is `admitted` (no result yet, `generation` 1), `committed`, `failed` or `degraded`
   (`generation` 2). `committed` names the `preview.result.v1` Event (its `next_cursor` is null:
-  no client reads the Timeline); `failure.code` is `input-deleted` when an input was erased
+  no client reads the Timeline). `factual_timeline_id` is the preview's factual Timeline once the
+  first simulated-action attempt opened it, even when that attempt was refused, and null before
+  (see [Simulated actions](#simulated-actions)). `last_action` is the receipt of the highest-`seq`
+  `world.action.v1` Event of the preview's actor on that Timeline; it is absent while the
+  Timeline is empty, and is withheld as `{member: "/last_action", reason: "unavailable"}` (state
+  `partial`) when the Timeline holds too many or too large Events to find it within the read's
+  byte and time bounds, and as reason `deleted` once the factual Timeline is erased. The preview
+  itself is still answered. `failure.code` is `input-deleted` when an input was erased
   before an interrupted attempt was finished. `uncertainty` is `unavailable` and `calibration`
   is `unavailable` with reason `no-resolved-predictions`: no result claims calibration.
 - **Degradation.** The result Event records no score, winner or margin, so a read recomputes the
@@ -267,6 +280,90 @@ inert, and nothing reaches the real world.
   commits. `mode_profile` is the binding the claim's commit recorded. The golden examples carry
   recomputed values.
 
+## Simulated actions
+
+`POST /v1/decision-previews/{preview_id}/actions` (`submitSimulatedAction`) is served. It submits
+one typed `world.action.v1` action of a `committed` Decision Preview to the preview's factual
+Timeline. A Simulated Action changes simulation state only: nothing reaches the real world, and
+no route creates an Actuation.
+
+- **Grants.** The operation needs the grant `world.action.v1.submit`, and the request's
+  `capability` is that constant. `entity_id` is the acting entity, which the Local Principal's
+  grant must cover. It must equal `payload.actor_entity_id` and the actor of the preview. A
+  request needs an `Idempotency-Key`.
+- **Order of answers.** A host without a Local Principal answers `401` before reading the body.
+  Then, before the authority decision, the request is decoded: an oversized body is `413`, another
+  content type `415`, and a malformed body, a missing or malformed `Idempotency-Key`, a malformed
+  `preview_id` or `entity_id`, an `event_type` other than a `world.action` version or a
+  `capability` other than `world.action.v1.submit` is `400 invalid-request`. Another
+  `world.action` version (matching `world.action.v<n>` with no leading zero, `world.action.v0`
+  included) is `400 unsupported-version`. The structure is checked next: an `entity_id` that
+  differs from `payload.actor_entity_id`, or a payload the Gateway refuses (such as an integer
+  `params` member or an unknown `action_kind`), is `422 admission-rejected`. The authority
+  decision follows (`401`, `403 unauthorized`, `403 revoked`, the denial-record `429` and `503`).
+  After it the Gateway checks that the host has a World composition installed (`409
+  incompatible-profile` if it has not), and that action admission is not latched (see *Purge and
+  readiness* below). The Principal then takes one of four in-flight slots
+  (`simulated_action_concurrent_operations`); a fifth concurrent request, an exact retry
+  included, is a retryable `429` without `Retry-After`. The preview is then looked up: an unknown
+  preview, another Principal's, a preview of another actor and a preview that is not `committed`
+  all answer the same `404 not-found-or-unavailable`. The preview's consent is checked next, and a
+  revoked one is `403 revoked`, also for an exact retry. One store command then answers, in
+  order, `403 deleted` for an erased factual Timeline, the exact retry (`200`),
+  `409 idempotency-conflict`, `409 append-conflict`, the per-minute quota and the Timeline
+  ceilings (`429`), the ActionApprover (`422 approval-rejected`) and the commit (`201`).
+- **The release composition.** The current release composition installs no World composition, so
+  every authorized, well-formed request is `409 incompatible-profile` (`retryable: false`);
+  every answer that precedes that step in the order above is unchanged.
+- **The factual Timeline.** The factual Timeline of a preview is derived from its `preview_id`
+  and owned by the preview's actor. It is created by the first attempt that passes the ceilings,
+  before approval and commit, so a first attempt that the approver or a later check refuses
+  leaves an empty factual Timeline: it still counts against the ceilings, `getDecisionPreview`
+  reports its `factual_timeline_id`, and the next attempt finds it with Logical Head 0. It is an
+  ordinary root Timeline of its actor: `listEvents` reads it, `appendSignal` and `submitAction`
+  can append to it, and a foreign append moves its Logical Head, so the next simulated action
+  with the old `observed_seq` is `409 append-conflict`. An erasure of the actor freezes it, and
+  every later action is `403 deleted`. Each Principal may hold `factual_timelines_per_principal`
+  factual Timelines, erased ones included; with the single Local Principal that is host-wide. A
+  factual Timeline also counts against `root_timelines`, and it holds at most
+  `events_per_timeline` Events. Each refusal is a permanent `429 resource-limit-exceeded`
+  (`retryable: false`).
+- **Request.** `observed_seq` is required: it is the factual Timeline's Logical Head as the client
+  observed it, `0` before the first action. The Gateway never substitutes the head it reads, so a
+  moved head is `409 append-conflict` and nothing is committed. A first attempt with a
+  `observed_seq` other than `0` is `409 append-conflict` and creates nothing.
+- **Quota.** A fresh attempt counts against `simulated_actions_per_minute` once the preview and
+  Timeline checks pass: the 61st attempt of a Principal in a fixed one-minute window is a
+  retryable `429` with `Retry-After` until the window closes. An attempt that a ceiling, the
+  approver or the commit later refuses is counted; exact retries and requests refused earlier are
+  not.
+- **Receipt.** A `201` carries a `CommittedEventReceipt` of the committed `world.action.v1`
+  Event. Its `next_cursor` continues `listEvents`: read
+  `GET /v1/timelines/{timeline_id}/events?cursor=<next_cursor>` for what follows the Event, or
+  `from_seq` for the Event itself. `next_cursor` is null when the host binds no inventory
+  generation. Like every `listEvents` cursor it is bound to the host's erasure inventory
+  generation, which moves with every root Timeline creation, so it can become `409 append-conflict`
+  and is then replaced by a fresh `from_seq` read. The receipt names no Projection cut.
+- **Exact retry and the window.** Within seven days of its commit (`action_idempotency_window`)
+  the same key and request answer `200` with the same `timeline_id`, `event_id`, `seq` and
+  `event_schema_id`, without re-running approval, and without counting against the quota. The
+  `next_cursor` of the `200` is regenerated under the current inventory generation, so its body
+  is not byte-identical to the `201`. The same key with another request (another `observed_seq`
+  included) is `409 idempotency-conflict`. After the window the same request is a fresh attempt,
+  and its `observed_seq` names a head the original commit already moved past, so it is
+  `409 append-conflict`, never a second commit. A retry on an erased factual Timeline is
+  `403 deleted`, and one after the preview's consent was revoked is `403 revoked`.
+- **Indeterminate commit.** A `503 temporarily-unavailable` (`retryable: true`) can follow a store
+  failure whose command may still have committed. A retry with the same key returns the committed
+  receipt or admits the action once.
+- **Purge and readiness.** The Gateway deletes expired action receipts in the background and
+  deletes each one within an hour after its seven-day expiry. A purge pass that fails, or
+  misses its time budget, latches action admission until a later pass succeeds, and at start-up
+  until a first pass leaves no receipt overdue. While it is latched, `submitSimulatedAction` and
+  `POST /v1/timelines/{timeline_id}/actions` answer `503 temporarily-unavailable`
+  (`retryable: true`) before attempting anything: a client retries later. Reads and every other
+  route stay available.
+
 ## Erasure
 
 `POST /v1/me/erasures` (`requestErasure`) and `GET /v1/me/erasures/{erasure_id}` (`getErasure`)
@@ -275,7 +372,8 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
 `erasure.status`), and both are consent-exempt: a revoked consent never refuses them.
 
 - **Subject and scope.** The subject is the Local Principal acting as `x-piglor-actor-entity`.
-  Its data is the root Timelines that actor created and their Forks; Events by the actor in
+  Its data is the root Timelines that actor created, which include the factual Timelines of its
+  previews, and their Forks; Events by the actor in
   other Timelines, imported Timelines and host Timelines are out of scope. A request names one
   `scope` class. `private-subject-data` and `consented-shared-data` are destroyed; the other
   three are always retained, and a request for one is `400 erasure-scope-retained`, answered
@@ -412,15 +510,19 @@ a denial is `503 temporarily-unavailable` instead.
 A mutation that is retry-safe carries an `Idempotency-Key` header of 1 to 128 visible ASCII
 characters (schema `idempotency-key`); every Draft mutation requires one, and of the served
 routes `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
-`POST /v1/me/erasures` and `POST /v1/decision-previews` do. A
+`POST /v1/me/erasures`, `POST /v1/decision-previews` and
+`POST /v1/decision-previews/{preview_id}/actions` do. A
 consent revocation is monotonic: revoking a revoked consent returns its original revocation
 (`200`) whatever its key, and the revocation Event records the key (with the Principal and the
 acting entity), so reusing it for another consent is `409 idempotency-conflict`, also after a
 restart. Without it the request is
 `400 invalid-request`. Repeating the key with the same request returns the original result
 (`200` with the original committed Event for an action) without re-running approval; reusing
-it with a different request is `409 idempotency-conflict`. A rejected action is never retried by
-the Gateway. A `202` answer is an admission receipt: it never claims that an Event committed.
+it with a different request is `409 idempotency-conflict`. For `submitSimulatedAction` an exact
+retry returns the original committed Event (the same `event_id` and `seq`; `next_cursor` is
+regenerated) within seven days of its commit (`action_idempotency_window`); afterwards the same
+request is a fresh attempt, which a required `observed_seq` makes `409 append-conflict`. A
+rejected action is never retried by the Gateway. A `202` answer is an admission receipt: it never claims that an Event committed.
 Only an Event with a Timeline sequence is a commit receipt.
 
 ## Polling and cursors
@@ -459,7 +561,8 @@ window is enforced by the Gateway contract checks in CI.
    always in the servable set of the resource's `mode_profile.mode`, while the schema keeps the
    identifier open so a later family stays within v1. A profile in the set is served only once
    its EPF1 is installed. The current release composition has no installed EPF1, so fresh
-   Decision Preview requests return `409 incompatible-profile` in both modes.
+   Decision Preview requests return `409 incompatible-profile` in both modes, as does every
+   authorized, well-formed simulated action, because no World composition is installed.
 4. **Unknown members are handled as each schema declares.** An open request object (no
    `additionalProperties: false`) ignores unknown members; a closed one rejects them. A
    schema-less value such as `EventView.payload` is preserved verbatim. Response schemas are
@@ -498,7 +601,8 @@ URL, and the description's revision label is not part of the wire contract. The 
 `unsupported-version-api-major`, `not-found-unrouted-path`, `unknown-required-schema-event-type`,
 `unsupported-version-legacy-event-type`, `scenario-room-unsupported-schema-version`,
 `decision-preview-incompatible-profile`, `decision-preview-profile-not-installed`,
-`draft-replay-incompatible-profile`, `preference-unsupported-schema-version` and
+`draft-replay-incompatible-profile`, `preference-unsupported-schema-version`,
+`simulated-action-incompatible-profile`, `simulated-action-unsupported-version` and
 `compatible-unknown-optional-member-ignored` are the negotiation and unknown-member cases.
 
 ## Changing the contract

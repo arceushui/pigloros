@@ -56,6 +56,7 @@ pub mod operation;
 pub mod owntracks;
 pub mod owntracks_http;
 pub mod problem;
+pub mod receipt_maintenance;
 pub mod revision;
 pub mod scenario_room;
 // Public so its crate-only items satisfy `unreachable_pub` and
@@ -1919,6 +1920,7 @@ fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> Ga
         executor::ActionCommandError::Executor(error) => error.into(),
         executor::ActionCommandError::Authorization(error) => map_authorization_error(&error),
         executor::ActionCommandError::Admission(error) => human_admission_failure(error, maximum),
+        executor::ActionCommandError::Unavailable => GatewayError::ActionAdmissionUnavailable,
         #[cfg(test)]
         executor::ActionCommandError::AdmissionUnavailable => {
             GatewayError::ActionAuthorizationUnavailable
@@ -3376,6 +3378,9 @@ impl Gateway {
                 WallTime::now(),
             ),
         ) {
+            Ok(_) if !self.action_readiness.admission_ready() => {
+                Err(executor::ActionCommandError::Unavailable)
+            }
             Ok(decision) => {
                 self.store
                     .admit_action(
