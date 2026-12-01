@@ -116,7 +116,7 @@ pub(super) struct CommittedReserveV1 {
     /// The COA1 of each record of the minted materialization, if any.
     admissions: Vec<CommunityArtifactAdmissionV1>,
     /// The protection IDs of the minted materialization's cohort keys, which
-    /// the pass's Abort closes (R16); none for a Reserve that reuses.
+    /// the pass's Abort closes; none for a Reserve that reuses.
     cohort_keys: Vec<[u8; 16]>,
 }
 

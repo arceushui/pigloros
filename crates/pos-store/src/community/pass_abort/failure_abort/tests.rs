@@ -366,7 +366,7 @@ fn refused(member: Hash, host_failure: Host) -> Observed<'static> {
     }
 }
 
-/// The failure Abort closes every cohort key its Reserve published (R16),
+/// The failure Abort closes every cohort key its Reserve published,
 /// besides the metadata and failure cohort keys: the fixture has no
 /// published Reserve, so a spare open key is retained as the Reserve's.
 #[test]
