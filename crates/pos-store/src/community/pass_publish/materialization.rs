@@ -1,21 +1,8 @@
-//! The publication of a minted materialization with its Reserve (#560
-//! D1c-2b; ADR-129 R9.7 step 6, R11.1(4) and erratum items 6-9).
+//! Verification and publication of the materialization a Reserve mints.
 //!
-//! A Reserve that mints a materialization commits its records in the same
-//! guarded step as the Reserve's own keys and metadata:
-//!
-//! - the extractor verifies the materialization's batch before anything
-//!   changes: its CSI1 head is the domain's own head for T and must equal
-//!   the CRI1's expected head, so the caller cannot choose a head;
-//! - the metadata records join the Reserve's own under the pass metadata key,
-//!   exactly the materialization's CSB1, CPV1 and CAU1, each CMI1 and the CCI1
-//!   of each cohort key (item 6: no COB1, no CBQ1);
-//! - the artifact batch is the one fallible mutating step of the commit
-//!   (`Conflict` for a registration already catalogued), so a refusal leaves
-//!   the domain unchanged; the infallible commit that follows retains the
-//!   cohort keys open and the COA1s. Only an Abort closes the cohort keys
-//!   (R16); no Commit closes any key of the pass yet, the metadata key
-//!   included, which is the Commit path's (D3 and A5).
+//! The extractor verifies the batch before anything changes. The artifact batch is the
+//! one fallible mutating step of the commit, so a refusal leaves the domain unchanged.
+//! Only an Abort closes the cohort keys; this commit closes none of the pass's keys.
 
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_event_source_authority_digest_v1,
@@ -45,73 +32,14 @@ use super::super::protection::CommunityArtifactProtectorV1;
 use super::super::vault::VaultKeyV1;
 use super::PreparedReserveV1;
 
-/// The trusted inputs of the materialization a Reserve mints. None of it
-/// comes from a guest.
+/// The trusted inputs of the materialization a Reserve mints; none comes from a guest.
 ///
-/// The publication is checked against the staged token for what it can
-/// recompute: the Observation CPN1, the number of new records (the token's
-/// `rows`), their horizon (`not_after_micros`) and the inventory generation
-/// of the CAU1 and of every COA1 (`EvidenceUnavailable` when it moved). The
-/// horizon is that of the new records alone: a CES1 an
-/// earlier materialization holds is reused only if its own horizon reaches
-/// the pass's (R9.2): nothing in the domain checks a retained CES1's
-/// horizon, because the publication does not carry it, so D3 owns that check
-/// (ADR-129 I76). A record's horizon is that of its protecting key's intent,
-/// and the pipeline mints the keys at one horizon; the extractor binds only a
-/// CES1's and a CPN1's header to the horizon of its own fields (not a COV1's,
-/// CPE1's or CIB1's), so `check_counted` enforces that every new record ends
-/// at the token's horizon. The
-/// token's `additions`, `graph`, `scope` and
-/// `scope_reference` are the pass pipeline's counted facts (D3): they come
-/// from the planner's quote and closure index, which the publication does
-/// not carry, so D3 must derive them and the domain cannot recompute them.
-///
-/// The sealed CSB1, CPV1 and CAU1 must hash to the digests beside them, the
-/// Observation CPN1 and the records carry the CPV1's, and every COA1 admits
-/// under the CAU1. Every cohort key is bound to the decision that authorizes
-/// its records (erratum items 7 and 12): the union key's authority is the
-/// CPE1's `authority_request_digest`, derived from `authority_rows`, and a
-/// CES1 cohort key's is the `read` request digest of one owning Timeline whose
-/// `source_scopes` row is the key's scope. Every retained CES1 must already
-/// be catalogued under this `(T, G)` owner, with the class and digest of its
-/// edge: R9.2 reuses only a CES1 committed in this domain. A key that no
-/// record names is refused by the extractor.
-///
-/// Field audit of every record the publication seals or commits (`c` is
-/// compared in this module, `x` by the extractor's batch check, `d` is D3's
-/// because the domain cannot recompute it from its state, the token, the
-/// publication or the retained edges):
-///
-/// - CSB1: incarnation, Timeline, generation, operation, `input_identity`
-///   and horizon `c` (`check_sealed_bindings`); `coverage_rows`,
-///   `scope_members` and `policy_revision` `d`.
-/// - CPV1: the same six and `scope_binding_digest` `c`; `source_root_refs`,
-///   `rule_bundle_digest` and `budget_identity` `d`.
-/// - CAU1: the same six `c`, the inventory generation `c`
-///   (`check_generation`), `object_bindings` `c` and a decision row for the
-///   request digest of every authority row `c` (`follows_batch`);
-///   `current_premise_digest`, `recipient_identity_digest`, `clock_bound`
-///   and the other decision-row fields `d`.
-/// - COA1: the object, ARD1 and scope cover come from the protected record
-///   the batch holds `x`; its horizon `c` (`check_counted`), its inventory
-///   generation `c` (`check_generation`) and its authority digest `c`
-///   (`check_evidence`); its owner binding is the COW1's `x`.
-/// - CMI1: store incarnation, Timeline, generation, horizon and producer `c`
-///   (`names_batch`; the horizon is also implied by `check_counted` and the
-///   incarnation by the extractor's CPN1 `node_binding`); the CPE1's logical
-///   digest is enforced through its `Control(H(CPE1))` producer, which
-///   staging sets from the same value; the other families' logical digests,
-///   lengths, magic, class, ARD1 references and attestation address come
-///   from the same protected record, COA1 and own bytes (private fields,
-///   built by `stage`), and its scope cover is its COW1's `x`.
-/// - COW1 and ARD1 (the batch): owner binding, scope cover, provenance,
-///   coordinates, `M_id` and keys `x`; the new record count and horizon `c`
-///   (`check_counted`); the cohort keys `c` (`check_cohort_keys`).
-/// - CCI1 of the cohort keys: built by the domain from the keys.
-/// - A retained CES1: the edge's class and artifact digest `c`
-///   (`check_held`); its `digest` (`H(CES1)`), `owner_reference` and
-///   `source_scope_binding_digest` `d`, as the retained horizon is (ADR-129
-///   I76): the catalogue row binds neither.
+/// The domain recomputes the Observation CPN1, the new-record count and horizon, the
+/// inventory generation of the CAU1 and every COA1, the sealed records' bindings to the
+/// batch, the decision each cohort key is bound to, and the catalogue rows of retained
+/// CES1s. It cannot recompute the token's `additions`, `graph`, `scope` and
+/// `scope_reference`, the CSB1, CPV1 and CAU1 fields derived from the planner, profile
+/// and budget, or a retained CES1's horizon; the caller must derive and check those.
 ///
 /// No CNT1 or counter row is sealed here.
 pub struct CommunityObservationPublicationV1 {
@@ -121,14 +49,13 @@ pub struct CommunityObservationPublicationV1 {
     pub operation_id: [u8; 16],
     /// The COB1 commitment every record binds.
     pub owner_binding_digest: Hash,
-    /// The CPE1's R9.5 `read` rows, one `[U, request_digest]` per owning
-    /// Timeline, sorted by U. The CPE1's `authority_request_digest` is
-    /// derived from them, so the extractor binds them to the CPE1, and each
-    /// cohort key's authority is checked against them (erratum item 7).
+    /// The CPE1's `read` rows, one `[U, request_digest]` per owning Timeline, sorted by
+    /// U. The CPE1's `authority_request_digest` is derived from them, and each cohort
+    /// key's authority is checked against them.
     pub authority_rows: Vec<(TimelineId, Hash)>,
     /// Each owning Timeline's one-row scope set digest, the CES1
-    /// `source_scope_binding_digest` its cohort key carries as its
-    /// `scope_set_digest` (erratum item 12). Empty for an empty cut.
+    /// `source_scope_binding_digest` its cohort key carries as its `scope_set_digest`.
+    /// Empty for an empty cut.
     pub source_scopes: Vec<(TimelineId, Hash)>,
     /// The materialization's CSB1 and CPV1.
     pub evidence: CommunityObservationEvidenceV1,
@@ -231,23 +158,13 @@ impl MemoryCommunityDomainV1 {
         Ok(request)
     }
 
-    /// The sealed CSB1, CPV1 and CAU1 are the ones the batch calls for. Each
-    /// carries the domain's store incarnation, the Reserve's Timeline and
-    /// generation, the `Control` operation `M_id`, the pass horizon and one
-    /// `input_identity`, which every non-COV1 CMI1 names as its `Control`
-    /// producer (the CPE1's CMI1 among them, whose producer staging sets from
-    /// its own logical digest); every CMI1 binds the same coordinates and
-    /// horizon. The CAU1 also carries the COW1 and ARD1 of the new records
-    /// and a decision row for each authority row's request digest.
+    /// The sealed CSB1, CPV1 and CAU1 are the ones the batch calls for: each carries the
+    /// batch's coordinates, operation, horizon and one `input_identity`, which every
+    /// non-COV1 CMI1 names as its `Control` producer, and every CMI1 binds the same
+    /// coordinates and horizon. The CAU1 also carries the COW1 and ARD1 of the new
+    /// records and a decision row for each authority row's request digest.
     ///
-    /// The CAU1's `current_premise_digest`, `recipient_identity_digest`,
-    /// `clock_bound` and the rest of its decision rows are not recomputable
-    /// here, so they are D3's. So are the CSB1's `coverage_rows`,
-    /// `scope_members` and `policy_revision` and the CPV1's
-    /// `source_root_refs`, `rule_bundle_digest` and `budget_identity`: they
-    /// derive from the typed refs of the new CES1s, the installed profile
-    /// and the budget forecast, and the publication carries none of them
-    /// (only the CES1 CMI1s and the retained edges).
+    /// Fields derived from the planner, installed profile and budget are the caller's.
     ///
     /// # Errors
     /// Returns `EvidenceUnavailable` for a CAU1 or COA1 of another inventory
@@ -293,9 +210,8 @@ impl MemoryCommunityDomainV1 {
             && holds_reads(&observation.authority_rows, &found.decision_rows)
     }
 
-    /// The CAU1 `found` and every COA1 are at the domain's inventory
-    /// generation the Reserve read (erratum item 5): a generation that moved
-    /// is stale evidence, not a misbinding.
+    /// The CAU1 `found` and every COA1 are at the domain's inventory generation the
+    /// Reserve read: a generation that moved is stale evidence, not a misbinding.
     ///
     /// # Errors
     /// Returns `EvidenceUnavailable` for a CAU1 or a COA1 of another
@@ -317,9 +233,8 @@ impl MemoryCommunityDomainV1 {
         }
     }
 
-    /// Every CES1 the closure already holds is catalogued under this
-    /// `(T, G)` owner with the class and digest its edge names: R9.2 reuses
-    /// only a CES1 already committed in this domain.
+    /// Every CES1 the closure already holds is catalogued under this `(T, G)` owner
+    /// with the class and digest its edge names.
     ///
     /// # Errors
     /// Returns `EvidenceUnavailable` for a CES1 nobody catalogued, as for
@@ -526,19 +441,10 @@ fn check_sealed_bindings(
     ensure(names_batch(observation, expected, reference))
 }
 
-/// Whether every staged CMI1 binds the batch: the store incarnation,
-/// Timeline, generation and horizon of `expected`, the producer its record
-/// has (the COV1 the Observation CPN1 `reference`, every other record the
-/// `Control` request `H(CPE1)`; the CPE1's own producer is set by staging
-/// from its logical digest, so that digest is enforced through it). A CMI1
-/// that does not decode does not bind it, though the staging step built
-/// every one of them.
-///
-/// A CMI1's other fields come from the protected record, its COA1 or the
-/// bytes the staging step hashed (`protect_records` refuses a digest that is
-/// not its record's own), and the record's fields are private, so the
-/// CMI1s here come from that step. The extractor refuses a batch without
-/// exactly one CPE1.
+/// Whether every staged CMI1 binds the batch: the store incarnation, Timeline,
+/// generation and horizon of `expected`, and the producer its record has (the COV1 the
+/// Observation CPN1 `reference`, every other record the `Control` request `H(CPE1)`).
+/// A CMI1 that does not decode does not bind it.
 fn names_batch(
     observation: &CommunityObservationPublicationV1,
     expected: &BindingV1,
@@ -576,9 +482,8 @@ fn names_record(
     )
 }
 
-/// The facts of the publication the domain recomputes without its state: the
-/// counts, the sealed evidence and the cohort keys. Gives the CPE1's
-/// `authority_request_digest` the `authority_rows` derive.
+/// The facts of the publication the domain recomputes without its state. Gives the
+/// CPE1's `authority_request_digest` the `authority_rows` derive.
 fn check_facts(
     minted: &CommunityMintedObservationV1,
     observation: &CommunityObservationPublicationV1,
@@ -680,10 +585,9 @@ impl<'a> SealedV1<'a> {
     }
 }
 
-/// Every cohort key is bound to the decision that authorizes its records
-/// (erratum items 7 and 12): the union key to the CPE1's authority request
-/// digest `union_request`, a CES1 cohort key to the R9.5 `read` request
-/// digest and the source scope of one owning Timeline.
+/// Every cohort key is bound to the decision that authorizes its records: the union
+/// key to the CPE1's authority request digest `union_request`, a CES1 cohort key to
+/// the `read` request digest and the source scope of one owning Timeline.
 ///
 /// # Errors
 /// Returns `InvalidBinding` for a key bound to neither.

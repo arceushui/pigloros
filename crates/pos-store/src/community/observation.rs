@@ -890,10 +890,10 @@ impl CommunityObservationSourcesV1 {
             })
     }
 
-    /// The materialization's store keys (R11.1(4), erratum item 15): its
-    /// metadata key, one CES1 cohort per owning Timeline with a new CES1, and
-    /// always the union cohort, whose cover is the CSB1 while a CES1's is its
-    /// own source scope, so it is never a CES1 cohort.
+    /// The materialization's store keys: its metadata key, one CES1 cohort per
+    /// owning Timeline with a new CES1, and always the union cohort, whose cover
+    /// is the CSB1 while a CES1's is its own source scope, so it is never a CES1
+    /// cohort.
     fn cohort_keys(fresh: &[&MintedSource]) -> u64 {
         let cohorts: BTreeSet<_> = fresh
             .iter()

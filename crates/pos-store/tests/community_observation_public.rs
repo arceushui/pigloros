@@ -1023,7 +1023,7 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
                     .plus(sizes.record(minted.node.len() as u64, 1 + leaves));
             }
             // One CES1 cohort key when a CES1 is new, and always the union
-            // cohort key (erratum item 15): the metadata key makes 2 + cohorts.
+            // cohort key: the metadata key makes 2 + cohorts.
             let cohorts = u64::from(!retain && events > 0);
             expected.keys = 1 + cohorts;
             assert_eq!(quote.graph, expected);
