@@ -88,9 +88,10 @@ pub use erasure_authority_view::{
 };
 pub use erasure_host::{
     ClosedErasureCoordinatorAuthorityV1, ErasureCommandSenderV1, ErasureCoordinatorAuthorityV1,
-    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ErasureHostStatusV1,
-    ErasureReadSenderV1, LocalErasureAdmittedV1, LocalErasureSubmissionBindingV1,
-    LocalErasureSubmissionV1, LocalErasureSubmitErrorV1, LocalFreezePreparationV1,
+    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ErasureFenceReadyV1,
+    ErasureHostStatusV1, ErasureReadSenderV1, LocalErasureAdmittedV1,
+    LocalErasureSubmissionBindingV1, LocalErasureSubmissionV1, LocalErasureSubmitErrorV1,
+    LocalFreezePreparationV1,
 };
 #[cfg(target_os = "linux")]
 pub use erasure_host::{LocalErasureClassCountV1, LocalErasureProjectionV1};

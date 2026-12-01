@@ -33,6 +33,7 @@ use crate::{
         ClaimedPreviewV1, FreshPreviewV1, PreviewCommitV1, PreviewLimitsV1, PreviewQuotaV1,
     },
     mode_profile::GatewayModeProfileIdV1,
+    simulated_action::DecisionPreviewActionsV1,
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
 
@@ -76,12 +77,6 @@ pub enum DecisionPreviewErrorV1 {
     },
     /// The `decision-previews` Timeline holds no room for another preview.
     StoreFull,
-    /// The Timeline cannot be opened under an active erasure request (P30).
-    ///
-    /// A store with an active erasure request opens a root only through the
-    /// composed Local erasure authority; without it the refusal is not
-    /// retryable.
-    TopologyUnavailable,
     /// The store is not bound to an execution mode this Gateway knows.
     ModeUnavailable,
     /// The revision store refused or could not answer.
@@ -179,6 +174,8 @@ pub struct DecisionPreviewV1 {
     pub provenance_digest: [u8; 32],
     /// The lifecycle state.
     pub state: DecisionPreviewStateV1,
+    /// What the preview's simulated actions add to its read (ADR-141 P20).
+    pub actions: DecisionPreviewActionsV1,
 }
 
 /// The installed-profile port of ADR-140 P31.
@@ -201,8 +198,8 @@ impl InstalledProfilesV1 for NoInstalledProfilesV1 {
     }
 }
 
-/// The in-flight `createDecisionPreview` requests of each Principal.
-type InFlightV1 = Arc<Mutex<HashMap<[u8; 16], usize>>>;
+/// The in-flight requests of each Principal, one counter per operation.
+pub(crate) type InFlightV1 = Arc<Mutex<HashMap<[u8; 16], usize>>>;
 
 /// The Decision Preview state one Gateway holds in memory.
 #[derive(Clone)]
@@ -223,17 +220,17 @@ impl Default for DecisionPreviewsV1 {
 }
 
 /// One taken in-flight slot of a Principal, released when it is dropped.
-struct InFlightSlotV1 {
+pub(crate) struct InFlightSlotV1 {
     slots: InFlightV1,
     principal_id: [u8; 16],
 }
 
 impl InFlightSlotV1 {
-    /// Take a slot for `principal_id`, unless its four slots are taken.
-    fn take(slots: &InFlightV1, principal_id: [u8; 16]) -> Option<Self> {
+    /// Take a slot for `principal_id`, unless its `maximum` slots are taken.
+    pub(crate) fn take(slots: &InFlightV1, principal_id: [u8; 16], maximum: usize) -> Option<Self> {
         let mut taken = slots.lock().unwrap_or_else(PoisonError::into_inner);
         let held = taken.get(&principal_id).copied().unwrap_or(0);
-        if held >= MAX_IN_FLIGHT_PER_PRINCIPAL {
+        if held >= maximum {
             return None;
         }
         taken.insert(principal_id, held + 1);
@@ -296,8 +293,12 @@ impl Gateway {
         request: PreviewRequestV1,
     ) -> Result<DecisionPreviewReceiptV1, DecisionPreviewErrorV1> {
         let (principal_id, actor) = acting(&permit)?;
-        let _slot = InFlightSlotV1::take(&self.decision_previews.in_flight, principal_id)
-            .ok_or(DecisionPreviewErrorV1::InFlightLimit)?;
+        let _slot = InFlightSlotV1::take(
+            &self.decision_previews.in_flight,
+            principal_id,
+            MAX_IN_FLIGHT_PER_PRINCIPAL,
+        )
+        .ok_or(DecisionPreviewErrorV1::InFlightLimit)?;
         let key = PreviewClaimKeyV1::derive(principal_id, actor, idempotency_key);
         let request_digest = request.digest();
         let found = self
@@ -413,7 +414,10 @@ impl Gateway {
 
     /// `permit` again when the consent `consent_ref` is held and unrevoked;
     /// otherwise the permit is released and the denial recorded and returned.
-    async fn preview_consent(
+    ///
+    /// A simulated action re-checks its preview's consent with it (ADR-141
+    /// D12).
+    pub(crate) async fn preview_consent(
         &self,
         permit: GatewayOperationPermitV1,
         consent_ref: EntityId,

@@ -27,8 +27,8 @@ use crate::{
         actor, entity, interrupted, raw_revision, seeded, ACTOR, PRINCIPAL,
     },
     local_principal::{
-        local_gateway, provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
-        LocalPrincipalProvisionV1,
+        local_gateway_with_catalogue, provision_on_host, LocalConsentDraftV1,
+        LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding},
     operation::ACTOR_ENTITY_HEADER,
@@ -60,7 +60,7 @@ pub(crate) fn store_path(directory: &tempfile::TempDir) -> TestResult<String> {
         .to_owned())
 }
 
-async fn send(
+pub(crate) async fn send(
     app: &Router,
     method: &str,
     uri: &str,
@@ -91,8 +91,9 @@ async fn send(
 /// the Session read and consent revocation. The consent governs timeline
 /// creation, which the tests never call: the preview operations stay
 /// ungoverned, so the room's consent is the one the preview checks, and a
-/// consent that governs no operation is not provisionable.
-fn provision() -> TestResult<LocalPrincipalProvisionV1> {
+/// consent that governs no operation is not provisionable. `extra` adds
+/// ungoverned operations.
+fn provision(extra: &[GatewayOperationV1]) -> TestResult<LocalPrincipalProvisionV1> {
     let actor = actor()?;
     Ok(LocalPrincipalProvisionV1::try_new_provisioned(
         &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
@@ -103,7 +104,9 @@ fn provision() -> TestResult<LocalPrincipalProvisionV1> {
             GatewayOperationV1::READ_DECISION_PREVIEW,
             GatewayOperationV1::READ_SESSION,
             GatewayOperationV1::REVOKE_CONSENT,
-        ],
+        ]
+        .into_iter()
+        .chain(extra.iter().copied()),
         Some(&LocalConsentDraftV1 {
             subject: actor,
             grantee: actor,
@@ -118,6 +121,24 @@ fn provision() -> TestResult<LocalPrincipalProvisionV1> {
 }
 
 pub(crate) async fn served(directory: &tempfile::TempDir) -> TestResult<Served> {
+    served_with(
+        directory,
+        &[],
+        (&crate::simulated_action::NoInstalledActionCatalogueV1, &[]),
+    )
+    .await
+}
+
+/// [`served`] with the `extra` operations granted and the World action
+/// registry `catalogue` answers for the bound mode.
+pub(crate) async fn served_with(
+    directory: &tempfile::TempDir,
+    extra: &[GatewayOperationV1],
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+) -> TestResult<Served> {
     let path = store_path(directory)?;
     bind_test_store(
         &mut SqliteStore::open(&path)?,
@@ -130,9 +151,14 @@ pub(crate) async fn served(directory: &tempfile::TempDir) -> TestResult<Served> 
             &ErasureCoordinatorCompositionV1::closed(),
         )
     };
-    provision_on_host(&mut host()?, &provision()?)?;
+    provision_on_host(&mut host()?, &provision(extra)?)?;
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(test_attach_host(host()?, &binding), None, &binding)?;
+    let gateway = local_gateway_with_catalogue(
+        test_attach_host(host()?, &binding),
+        None,
+        &binding,
+        catalogue,
+    )?;
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),
@@ -187,7 +213,7 @@ pub(crate) async fn previews_events(gateway: &Gateway) -> TestResult<usize> {
 
 /// A permit of the fixture actor, as the route's authority decision issues
 /// it.
-async fn permit(gateway: &Gateway) -> TestResult<GatewayOperationPermitV1> {
+pub(crate) async fn permit(gateway: &Gateway) -> TestResult<GatewayOperationPermitV1> {
     Ok(gateway
         .authorize_operation(
             GatewayOperationV1::CREATE_DECISION_PREVIEW,
@@ -508,12 +534,15 @@ async fn the_in_flight_slot_bounds_concurrent_requests() -> TestResult {
     let request = seed(&served).await?;
     let in_flight = &served.gateway.decision_previews.in_flight;
     let mut slots = (0..MAX_IN_FLIGHT_PER_PRINCIPAL)
-        .map(|_| InFlightSlotV1::take(in_flight, PRINCIPAL))
+        .map(|_| InFlightSlotV1::take(in_flight, PRINCIPAL, MAX_IN_FLIGHT_PER_PRINCIPAL))
         .collect::<Option<Vec<_>>>()
         .ok_or("the Principal has four slots")?;
-    assert!(InFlightSlotV1::take(in_flight, PRINCIPAL).is_none());
+    let fifth = InFlightSlotV1::take(in_flight, PRINCIPAL, MAX_IN_FLIGHT_PER_PRINCIPAL);
+    assert!(fifth.is_none());
     // Another Principal has its own slots.
-    assert!(InFlightSlotV1::take(in_flight, [8; 16]).is_some());
+    let other = InFlightSlotV1::take(in_flight, [8; 16], MAX_IN_FLIGHT_PER_PRINCIPAL);
+    assert!(other.is_some());
+    drop(other);
     assert_eq!(
         refused(
             served
