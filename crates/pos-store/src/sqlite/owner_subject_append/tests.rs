@@ -213,22 +213,40 @@ fn seed_timeline(store: &mut SqliteStore) -> TestResult<TimelineId> {
     Ok(store.create_timeline("subject-data")?.id())
 }
 
-fn seed() -> TestResult<Seed> {
-    let directory = private_directory()?;
-    let mut store = open_bound_store(&directory)?;
+type Identity = (SigningKeyMaterial, KeyIdentityV1);
+
+fn seeded_store(
+    directory: &tempfile::TempDir,
+) -> TestResult<(SqliteStore, TimelineId, Identity, Identity)> {
+    let mut store = open_bound_store(directory)?;
     let owner = signing("piglor-owner", 1);
     let gateway = signing("timeline-owner", 1);
     save_registry(&mut store, &owner, &gateway)?;
     let timeline = seed_timeline(&mut store)?;
-    Ok(Seed {
-        keys: unlocked_keyring(&owner)?,
-        nonces: nonce_ledger()?,
-        store,
-        directory,
-        timeline,
-        owner,
-        gateway,
-    })
+    Ok((store, timeline, owner, gateway))
+}
+
+impl Seed {
+    fn assemble(
+        directory: tempfile::TempDir,
+        (store, timeline, owner, gateway): (SqliteStore, TimelineId, Identity, Identity),
+    ) -> TestResult<Self> {
+        Ok(Self {
+            keys: unlocked_keyring(&owner)?,
+            nonces: nonce_ledger()?,
+            store,
+            directory,
+            timeline,
+            owner,
+            gateway,
+        })
+    }
+}
+
+fn seed() -> TestResult<Seed> {
+    let directory = private_directory()?;
+    let parts = seeded_store(&directory)?;
+    Seed::assemble(directory, parts)
 }
 
 fn data_subkey() -> TestResult<SubjectSubkeyV1> {
