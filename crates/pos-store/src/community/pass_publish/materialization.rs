@@ -22,7 +22,8 @@ use pos_core::community_lifecycle::{
     CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityKeyIntentInputV1,
     CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1, CommunityMetadataSchemaV1,
-    CommunityNativeNodeReferenceV1, CommunityOriginalProvenanceV1, CommunityScopeBindingV1,
+    CommunityNativeNodeReferenceV1, CommunityOriginalProvenanceInputV1,
+    CommunityOriginalProvenanceV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
 };
 use pos_core::{
     ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, Hash, OwnerIdV1, TimelineId,
@@ -35,7 +36,8 @@ use super::super::extractor::{
 };
 use super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::observation::{
-    CommunityObservationAuthorityV1, CommunityObservationEvidenceV1, CommunityStagedObservationV1,
+    holds_reads, CommunityObservationAuthorityV1, CommunityObservationEvidenceV1,
+    CommunityStagedObservationV1,
 };
 use super::super::pass_writer::{CommunityMintedObservationV1, CommunityStagedReserveV1};
 use super::super::protection::CommunityArtifactProtectorV1;
@@ -77,8 +79,9 @@ use super::PreparedReserveV1;
 /// incarnation, Timeline, generation, `Control(operation_id)` operation and
 /// inventory generation, its objects with the COW1 and ARD1 of the new
 /// records, and its `input_identity` with the logical digest the CPE1's CMI1
-/// names; that digest is read from the CMI1, which the domain does not
-/// check against the CPE1's bytes.
+/// names; that digest is read from the CMI1 the staging step made from the
+/// CPE1's own digest. Each of the CSB1, CPV1 and CAU1 also binds the pass
+/// horizon `not_after_micros` and the same coordinates and operation.
 ///
 /// What the domain cannot recompute is D3's, as the retained horizon is
 /// (ADR-129 I76): of a retained CES1 the catalogue row binds only the class
@@ -185,66 +188,79 @@ impl MemoryCommunityDomainV1 {
     /// Every check the domain makes on the publication itself, before the
     /// extractor reads its records; the CPE1's `authority_request_digest` it
     /// derives is the extractor's.
-    fn check_publication(
+    pub(super) fn check_publication(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
         observation: &CommunityObservationPublicationV1,
     ) -> Result<Hash, Error> {
         let request = check_facts(minted, observation)?;
-        self.check_authority(staged, observation)?;
+        self.check_authority((staged, minted), observation)?;
         self.check_generation(observation)?;
         self.check_catalogued(staged, observation)?;
         Ok(request)
     }
 
-    /// The sealed CAU1 is the one the batch calls for: the domain's store
-    /// incarnation and inventory generation, the Reserve's Timeline and
-    /// generation, the `Control` operation `M_id`, the COW1 and ARD1 of
-    /// the new records, and the `input_identity` the CPE1's CMI1 names.
+    /// The sealed CSB1, CPV1 and CAU1 are the ones the batch calls for. Each
+    /// carries the domain's store incarnation, the Reserve's Timeline and
+    /// generation, the `Control` operation `M_id`, the pass horizon and one
+    /// `input_identity`, which the CPE1's CMI1 names. The CAU1 also carries
+    /// the domain's inventory generation, the COW1 and ARD1 of the new
+    /// records and a decision row for each authority row's request digest.
+    ///
+    /// The CAU1's `current_premise_digest`, `recipient_identity_digest`,
+    /// `clock_bound` and the rest of its decision rows are not recomputable
+    /// here, so they are D3's. So are the CSB1's `coverage_rows`,
+    /// `scope_members` and `policy_revision` and the CPV1's
+    /// `source_root_refs`, `rule_bundle_digest` and `budget_identity`: they
+    /// derive from the typed refs of the new CES1s, the installed profile
+    /// and the budget forecast, and the publication carries none of them
+    /// (only the CES1 CMI1s and the retained edges).
     ///
     /// # Errors
     /// Returns `InvalidBinding` for any other value and the codec's refusal
-    /// for bytes that are not a CAU1.
+    /// for bytes that are not the record.
     fn check_authority(
         &self,
-        staged: &CommunityStagedReserveV1,
+        (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
         observation: &CommunityObservationPublicationV1,
     ) -> Result<(), Error> {
         let sealed =
             CommunityAuthorityEvidenceV1::from_canonical_cbor(&observation.authority.evidence)?;
         let found = sealed.as_input();
-        let bound = self.is_coordinated(staged, observation.operation_id, found)
-            && found.object_bindings == observation.staged.objects()
-            && names_proof(observation, found.input_identity)?;
-        if bound {
-            Ok(())
-        } else {
-            Err(Error::InvalidBinding)
+        let identity = found.input_identity;
+        let expected = self.expected_binding((staged, minted), observation.operation_id, identity);
+        check_sealed_bindings(observation, &expected, found)?;
+        ensure(self.follows_batch(found, observation))
+    }
+
+    /// What the batch binds in every sealed record of the materialization.
+    const fn expected_binding(
+        &self,
+        (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
+        operation_id: [u8; 16],
+        input_identity: Hash,
+    ) -> BindingV1 {
+        BindingV1 {
+            store_incarnation: self.store_incarnation,
+            timeline: staged.key.0,
+            generation: staged.record.reserved.reservation.pass_key.generation(),
+            operation: CommunityArtifactOperationV1::Control(operation_id),
+            input_identity,
+            not_after_micros: minted.not_after_micros,
         }
     }
 
-    /// Whether the CAU1 `found` names the domain's store incarnation and
-    /// inventory generation and the Reserve's Timeline and generation, under
-    /// the `Control` operation `operation_id`.
-    fn is_coordinated(
+    /// Whether the CAU1 `found` is at the domain's inventory generation,
+    /// binds the staged records' objects and holds a decision row for the
+    /// request digest of every authority row.
+    fn follows_batch(
         &self,
-        staged: &CommunityStagedReserveV1,
-        operation_id: [u8; 16],
         found: &CommunityAuthorityEvidenceInputV1,
+        observation: &CommunityObservationPublicationV1,
     ) -> bool {
-        (
-            found.store_incarnation,
-            found.timeline,
-            found.generation,
-            found.operation,
-            found.inventory_generation,
-        ) == (
-            self.store_incarnation,
-            staged.key.0,
-            staged.record.reserved.reservation.pass_key.generation(),
-            CommunityArtifactOperationV1::Control(operation_id),
-            self.inventory_generation,
-        )
+        found.inventory_generation == self.inventory_generation
+            && found.object_bindings == observation.staged.objects()
+            && holds_reads(&observation.authority_rows, &found.decision_rows)
     }
 
     /// Every COA1 admits at the domain's inventory generation the Reserve
@@ -398,9 +414,98 @@ fn check_counted(
     }
 }
 
+/// What the sealed CSB1, CPV1 and CAU1 each bind of one materialization.
+#[derive(PartialEq)]
+struct BindingV1 {
+    store_incarnation: [u8; 16],
+    timeline: TimelineId,
+    generation: [u8; 16],
+    operation: CommunityArtifactOperationV1,
+    input_identity: Hash,
+    not_after_micros: u64,
+}
+
+/// The CSB1's binding.
+const fn scope_binding_of(input: &CommunityScopeBindingInputV1<'_>) -> BindingV1 {
+    BindingV1 {
+        store_incarnation: input.store_incarnation,
+        timeline: input.timeline,
+        generation: input.generation,
+        operation: input.operation,
+        input_identity: input.input_identity,
+        not_after_micros: input.evidence_not_after_micros,
+    }
+}
+
+/// The CPV1's binding.
+const fn provenance_binding_of(input: &CommunityOriginalProvenanceInputV1<'_>) -> BindingV1 {
+    BindingV1 {
+        store_incarnation: input.store_incarnation,
+        timeline: input.timeline,
+        generation: input.generation,
+        operation: input.operation,
+        input_identity: input.input_identity,
+        not_after_micros: input.evidence_not_after_micros,
+    }
+}
+
+/// The CAU1's binding.
+const fn authority_binding_of(input: &CommunityAuthorityEvidenceInputV1) -> BindingV1 {
+    BindingV1 {
+        store_incarnation: input.store_incarnation,
+        timeline: input.timeline,
+        generation: input.generation,
+        operation: input.operation,
+        input_identity: input.input_identity,
+        not_after_micros: input.evidence_not_after_micros,
+    }
+}
+
+/// `InvalidBinding` unless `holds`.
+const fn ensure(holds: bool) -> Result<(), Error> {
+    if holds {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// The CSB1, the CPV1 and the CAU1 `found` all bind `expected`, the CPV1
+/// names the CSB1 beside it by digest, and the CPE1's CMI1 names the
+/// `input_identity`.
+///
+/// # Errors
+/// Returns `InvalidBinding` for any difference and the codec's refusal for a
+/// CSB1 or CPV1 that is not a record.
+fn check_sealed_bindings(
+    observation: &CommunityObservationPublicationV1,
+    expected: &BindingV1,
+    found: &CommunityAuthorityEvidenceInputV1,
+) -> Result<(), Error> {
+    let scope = CommunityScopeBindingV1::from_canonical_cbor(&observation.evidence.scope_binding)?;
+    let provenance =
+        CommunityOriginalProvenanceV1::from_canonical_cbor(&observation.evidence.provenance)?;
+    let bound = [
+        scope_binding_of(scope.as_input()),
+        provenance_binding_of(provenance.as_input()),
+        authority_binding_of(found),
+    ];
+    let names_scope =
+        provenance.as_input().scope_binding_digest == observation.evidence.scope_binding_digest;
+    ensure(names_scope && bound.iter().all(|binding| binding == expected))?;
+    names_proof(observation, expected.input_identity).and_then(ensure)
+}
+
 /// Whether every CPE1 among the staged records names `identity` as its
 /// logical digest: the `input_identity` of the CSB1, CPV1 and CAU1 is the
-/// `H(CPE1)`. The extractor refuses a batch with no CPE1 or more than one.
+/// `H(CPE1)`. A batch with no CPE1 passes here, and the extractor refuses it
+/// (exactly one CPE1).
+///
+/// A staged record's CMI1 carries a logical digest the staging step took
+/// from the `CommunityObservationRecordsV1` it protected, and
+/// `protect_records` refuses records whose `source_proof_digest` is not that
+/// of their own CPE1 bytes. The record's fields are private, so a CMI1 here
+/// comes from that step.
 ///
 /// # Errors
 /// Returns the codec's refusal for a CMI1 that is not a record.
@@ -408,14 +513,15 @@ fn names_proof(
     observation: &CommunityObservationPublicationV1,
     identity: Hash,
 ) -> Result<bool, Error> {
-    let mut named = true;
     for record in observation.staged.records() {
         let materialization =
             CommunityMaterializationV1::from_canonical_cbor(record.materialization())?;
         let input = materialization.as_input();
-        named &= input.record_magic != *b"CPE1" || input.logical_record_digest == identity;
+        if input.record_magic == *b"CPE1" && input.logical_record_digest != identity {
+            return Ok(false);
+        }
     }
-    Ok(named)
+    Ok(true)
 }
 
 /// The facts of the publication the domain recomputes without its state: the
