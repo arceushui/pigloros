@@ -666,6 +666,7 @@ fn the_depth_follows_the_tallest_input_and_never_drops_below_the_prior() -> Test
         let deeper = CommunityPassCandidateInputV1 {
             prior: CommunityPassPriorV1 {
                 graph_counts: CommunityGraphCountsV1 {
+                    registrations: 100,
                     maximum_depth: 50,
                     ..prior_counts()
                 },
