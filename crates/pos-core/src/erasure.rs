@@ -745,6 +745,10 @@ impl ErasureContainmentGateV1 {
     /// permit only through [`Self::accepts_host_timeline_read`]. The invariant
     /// is that only the erasure execution host holds a concrete bound gate:
     /// never hand out a concrete gate `Arc`, or its holder can mint the permit.
+    /// A callback-scoped constructor like the topology permit's is not
+    /// feasible here: the read runs outside any inventory transition, and a
+    /// holder of the concrete gate already holds stronger authority (poison,
+    /// inventory install), so this permit adds no reach beyond it.
     #[must_use]
     pub fn host_timeline_read_permit(&self) -> crate::HostTimelineReadPermitV1 {
         crate::HostTimelineReadPermitV1::for_gate(Arc::clone(&self.topology_binding_id))

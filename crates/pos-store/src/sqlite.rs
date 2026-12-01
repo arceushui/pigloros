@@ -6850,6 +6850,7 @@ impl EventStore for SqliteStore {
         maximum: usize,
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
         let rows = self
             .all_timelines_unfiltered()?
             .iter()

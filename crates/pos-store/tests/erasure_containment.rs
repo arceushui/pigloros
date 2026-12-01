@@ -297,16 +297,16 @@ fn subject_scope_row(
     rows.iter().find(|row| row.id == id)
 }
 
-fn assert_subject_scope_lists_frozen_and_descendants<S: EventStore>(
-    mut store: S,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = subject_scope_fixture(&mut store)?;
-    let rows = subject_scope_list(&store, &fixture.gate, fixture.owner, &[], 10)?;
+fn assert_subject_scope_ids(rows: &[HostTimelineScopeRowV1], fixture: &SubjectScopeFixture) {
     let mut expected = vec![fixture.open, fixture.frozen, fixture.child];
     expected.sort();
     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+    assert!(rows.iter().all(|row| !row.withheld));
+}
+
+fn assert_subject_scope_frozen_row(rows: &[HostTimelineScopeRowV1], fixture: &SubjectScopeFixture) {
     assert_eq!(
-        subject_scope_row(&rows, fixture.frozen),
+        subject_scope_row(rows, fixture.frozen),
         Some(&HostTimelineScopeRowV1 {
             id: fixture.frozen,
             owner: Some(fixture.owner),
@@ -315,22 +315,44 @@ fn assert_subject_scope_lists_frozen_and_descendants<S: EventStore>(
             withheld: false,
         })
     );
+}
+
+fn assert_subject_scope_open_row(rows: &[HostTimelineScopeRowV1], fixture: &SubjectScopeFixture) {
     assert_eq!(
-        subject_scope_row(&rows, fixture.open).map(|row| (row.owner, row.frozen)),
+        subject_scope_row(rows, fixture.open).map(|row| (row.owner, row.frozen)),
         Some((Some(fixture.owner), false))
     );
-    let child = subject_scope_row(&rows, fixture.child);
+}
+
+fn assert_subject_scope_child_row(rows: &[HostTimelineScopeRowV1], fixture: &SubjectScopeFixture) {
+    let child = subject_scope_row(rows, fixture.child);
     assert_eq!(
         child.map(|row| row.fork_point),
         Some(Some((fixture.frozen, Seq::ZERO)))
     );
     assert_eq!(child.map(|row| row.frozen), Some(false));
-    assert!(subject_scope_row(&rows, fixture.foreign).is_none());
-    let hidden = store.list_timelines()?;
-    assert!(!hidden
-        .iter()
-        .any(|timeline| timeline.id() == fixture.frozen));
+}
+
+fn assert_hidden_from_the_ordinary_listing<S: EventStore>(
+    store: &S,
+    id: TimelineId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listed = store.list_timelines()?;
+    assert!(!listed.iter().any(|timeline| timeline.id() == id));
     Ok(())
+}
+
+fn assert_subject_scope_lists_frozen_and_descendants<S: EventStore>(
+    mut store: S,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = subject_scope_fixture(&mut store)?;
+    let rows = subject_scope_list(&store, &fixture.gate, fixture.owner, &[], 10)?;
+    assert_subject_scope_ids(&rows, &fixture);
+    assert_subject_scope_frozen_row(&rows, &fixture);
+    assert_subject_scope_open_row(&rows, &fixture);
+    assert_subject_scope_child_row(&rows, &fixture);
+    assert!(subject_scope_row(&rows, fixture.foreign).is_none());
+    assert_hidden_from_the_ordinary_listing(&store, fixture.frozen)
 }
 
 fn assert_subject_scope_reports_a_frozen_fork_of_a_frozen_root<S: EventStore>(
@@ -378,23 +400,51 @@ fn assert_subject_scope_needs_the_bound_gates_permit<S: EventStore>(
     Ok(())
 }
 
-fn assert_subject_scope_is_bounded_and_excludes_hosts<S: EventStore>(
+fn assert_subject_scope_len<S: EventStore>(
+    store: &S,
+    fixture: &SubjectScopeFixture,
+    maximum: usize,
+    expected: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rows = subject_scope_list(store, &fixture.gate, fixture.owner, &[], maximum)?;
+    assert_eq!(rows.len(), expected);
+    Ok(())
+}
+
+fn assert_subject_scope_is_bounded<S: EventStore>(
     mut store: S,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = subject_scope_fixture(&mut store)?;
-    let list = |excluded: &[TimelineId], maximum: usize| {
-        subject_scope_list(&store, &fixture.gate, fixture.owner, excluded, maximum)
-    };
-    assert_eq!(list(&[], 3)?.len(), 3);
-    assert_eq!(list(&[], 2)?.len(), 3);
-    assert_eq!(list(&[], 1)?.len(), 2);
-    let excluded = list(&[fixture.frozen], 10)?;
+    assert_subject_scope_len(&store, &fixture, 3, 3)?;
+    assert_subject_scope_len(&store, &fixture, 2, 3)?;
+    assert_subject_scope_len(&store, &fixture, 1, 2)
+}
+
+fn assert_subject_scope_excludes_hosts<S: EventStore>(
+    mut store: S,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = subject_scope_fixture(&mut store)?;
+    let excluded = [fixture.frozen];
+    let rows = subject_scope_list(&store, &fixture.gate, fixture.owner, &excluded, 10)?;
     assert_eq!(
-        excluded.iter().map(|row| row.id).collect::<Vec<_>>(),
+        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
         [fixture.open]
     );
     let stranger = subject_scope_list(&store, &fixture.gate, EntityId::new(), &[], 10)?;
     assert!(stranger.is_empty());
+    Ok(())
+}
+
+fn assert_subject_scope_validates_the_gate_for_an_empty_selection<S: EventStore>(
+    mut store: S,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gate = Arc::new(ErasureContainmentGateV1::new_fail_closed());
+    store.bind_erasure_gate(Arc::clone(&gate))?;
+    let error = subject_scope_list(&store, &gate, EntityId::new(), &[], 10).err();
+    assert_eq!(
+        error.map(|error| error.to_string()),
+        Some("erasure containment boundary is unavailable".to_owned())
+    );
     Ok(())
 }
 
@@ -457,15 +507,35 @@ fn sqlite_store_subject_scope_needs_the_bound_gates_permit(
 }
 
 #[test]
-fn memory_store_subject_scope_is_bounded_and_excludes_hosts(
-) -> Result<(), Box<dyn std::error::Error>> {
-    assert_subject_scope_is_bounded_and_excludes_hosts(MemoryStore::new())
+fn memory_store_subject_scope_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_is_bounded(MemoryStore::new())
 }
 
 #[test]
-fn sqlite_store_subject_scope_is_bounded_and_excludes_hosts(
+fn memory_store_subject_scope_excludes_hosts() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_excludes_hosts(MemoryStore::new())
+}
+
+#[test]
+fn memory_store_subject_scope_validates_the_gate_for_an_empty_selection(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    assert_subject_scope_is_bounded_and_excludes_hosts(SqliteStore::open_in_memory()?)
+    assert_subject_scope_validates_the_gate_for_an_empty_selection(MemoryStore::new())
+}
+
+#[test]
+fn sqlite_store_subject_scope_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_is_bounded(SqliteStore::open_in_memory()?)
+}
+
+#[test]
+fn sqlite_store_subject_scope_excludes_hosts() -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_excludes_hosts(SqliteStore::open_in_memory()?)
+}
+
+#[test]
+fn sqlite_store_subject_scope_validates_the_gate_for_an_empty_selection(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_subject_scope_validates_the_gate_for_an_empty_selection(SqliteStore::open_in_memory()?)
 }
 
 #[test]

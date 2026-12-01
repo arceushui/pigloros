@@ -6320,6 +6320,7 @@ impl EventStore for MemoryStore {
         maximum: usize,
     ) -> Result<Vec<pos_core::HostTimelineScopeRowV1>, CoreError> {
         crate::ensure_host_timeline_read_permit(self.erasure_gate.as_ref(), permit)?;
+        self.validated_erasure_gate()?;
         let rows = self
             .timelines
             .values()
@@ -11228,6 +11229,33 @@ mod tests {
         assert_eq!(flags.get(&geo), Some(&(false, true)));
         assert_eq!(flags.get(&frozen), Some(&(true, false)));
         assert_eq!(flags.get(&both), Some(&(true, true)));
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn memory_subject_scope_withholds_only_the_parent_of_a_fork_made_before_evidence() {
+        let mut store = new_store();
+        let owner = EntityId::new();
+        let parent = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("parent", owner))
+            .test_ok()
+            .id();
+        let child = store.fork(parent, Seq::ZERO, "child").test_ok().id();
+        store.geographic_timelines.insert(parent);
+        let gate = store
+            .erasure_gate
+            .clone()
+            .unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing test gate")));
+        let permit = gate.host_timeline_read_permit();
+        let rows = store
+            .list_subject_timeline_scope_for_host(&permit, owner, &[], 10)
+            .test_ok();
+        let withheld = rows
+            .iter()
+            .map(|row| (row.id, row.withheld))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(withheld.get(&parent), Some(&true));
+        assert_eq!(withheld.get(&child), Some(&false));
     }
 
     #[test]
