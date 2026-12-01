@@ -26,7 +26,6 @@ impl Reducer for SyntheticReducer {
     fn initial(&self) -> State {
         let mut s = State::new();
         s.set("observations", serde_json::Value::Number(0.into()));
-        // 0.0 is always a finite f64, so from_f64 cannot fail here.
         s.set("last_value", serde_json::json!(0.0));
         s
     }
