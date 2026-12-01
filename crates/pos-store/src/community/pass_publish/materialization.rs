@@ -521,7 +521,7 @@ fn batch_sources(
 ) -> Vec<(Hash, Hash)> {
     let held = observation.retained_sources.iter().map(|retained| {
         let edge = &retained.edge;
-        let reference = (edge.artifact_digest, edge.registration_address);
+        let reference = (retained.digest, edge.registration_address);
         source_row(owner, reference, retained.source_scope_binding_digest)
     });
     let mut rows: Vec<(Hash, Hash)> = fresh_sources(observation, owner).chain(held).collect();
@@ -545,21 +545,22 @@ fn fresh_sources(
         .map(move |cmi| {
             let input = cmi.as_input();
             let reference = &input.materialization;
-            let address = (reference.artifact_digest, reference.registration_address);
+            let address = (input.logical_record_digest, reference.registration_address);
             source_row(owner, address, input.scope_binding_digest)
         })
 }
 
-/// The typed ref digest of a CES1 and its source scope.
+/// The typed ref digest of a CES1, from its own digest and registration address, and its
+/// source scope.
 fn source_row(
     owner: Hash,
-    (artifact_digest, registration_address): (Hash, Hash),
+    (source_digest, registration_address): (Hash, Hash),
     scope: Hash,
 ) -> (Hash, Hash) {
     let reference = CommunityTypedInputRefV1::Artifact {
         owner_reference: owner,
         artifact_class: ErasureArtifactClassV1::TimelineReplay,
-        artifact_digest,
+        artifact_digest: source_digest,
         registration_address,
         source_scope_binding_digest: scope,
     };
