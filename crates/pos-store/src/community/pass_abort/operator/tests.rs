@@ -891,6 +891,19 @@ fn an_abort_during_the_live_call_gives_15() -> TestResult {
 
 /// A pass nobody reserved is 12 and a Committed pass is 4 (R8.3(3)).
 #[test]
+fn the_context_guard_gives_15_then_17_and_is_released_after_an_error() -> TestResult {
+    let mut case = Case::new()?;
+    let reason = Reason::AuthenticatedCancellation;
+    assert_eq!(case.abort(reason)?.err(), Some(Error::EvidenceUnavailable));
+    let held = case.domain().enter_context()?;
+    assert_eq!(case.abort(reason)?.err(), Some(Error::OperationActive));
+    held.latch();
+    drop(held);
+    assert_eq!(case.abort(reason)?.err(), Some(Error::ContextClosed));
+    Ok(())
+}
+
+#[test]
 fn an_unknown_pass_gives_12_and_a_committed_pass_gives_4() -> TestResult {
     let mut case = Case::new()?;
     assert_eq!(

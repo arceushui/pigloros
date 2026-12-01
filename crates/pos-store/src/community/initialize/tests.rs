@@ -39,6 +39,7 @@ use crate::community::MemoryCommunityDomainV1;
 use crate::community::{
     CommunityAdministrativeOperationV1, CommunityAdministrativeRequestV1, CommunityDomainBindingV1,
     CommunityInitializationInstallationV1, CommunityInitializeFormV1, CommunityInitializerOwnerV1,
+    CommunityLifecycleAuthorityV1, CommunityMetadataAuthorityV1,
 };
 use crate::community_initialization_fixture::{
     hash, profile_until, target, trusted_store, Bootstrapped, Fallible, Roster, World, DATA_LEAF,
@@ -93,12 +94,19 @@ impl Case {
         })
     }
 
-    /// Run every step before the writer for `operation`.
-    fn prepare(
+    /// Run `run` with the installed composition and the call for `operation`.
+    fn with_call<T>(
         &mut self,
         profile: &CommunityDurableProfileV1<'_>,
         operation: [u8; 16],
-    ) -> Fallible<Result<PreparedV1, Error>> {
+        run: impl FnOnce(
+            &mut MemoryCommunityDomainV1,
+            CommunityInitializationContextV1<'_>,
+            &mut CommunityLifecycleAuthorityV1,
+            &mut CommunityMetadataAuthorityV1,
+            CommunityInitializeCallV1<'_>,
+        ) -> T,
+    ) -> Fallible<T> {
         let credential = self.domain.world.credential(request(profile, operation)?)?;
         let owner = CommunityInitializerOwnerV1::new(
             &SEAL,
@@ -123,8 +131,8 @@ impl Case {
             initializer: &owner,
         };
         let world = &mut self.domain.world;
-        Ok(world.domain.prepare(
-            &SEAL,
+        Ok(run(
+            &mut world.domain,
             context,
             &mut world.authority,
             &mut self.domain.metadata,
@@ -138,23 +146,34 @@ impl Case {
         ))
     }
 
-    /// Prepare `operation`, check the writer bound and commit it.
+    /// Run every step before the writer for `operation`.
+    fn prepare(
+        &mut self,
+        profile: &CommunityDurableProfileV1<'_>,
+        operation: [u8; 16],
+    ) -> Fallible<Result<PreparedV1, Error>> {
+        self.with_call(
+            profile,
+            operation,
+            |domain, context, authority, metadata, call| {
+                domain.prepare(&SEAL, context, authority, metadata, call)
+            },
+        )
+    }
+
+    /// The full initialize of `operation` through the public entry.
     fn initialize(
         &mut self,
         profile: &CommunityDurableProfileV1<'_>,
         operation: [u8; 16],
     ) -> Fallible<Result<CommunityInitializationReceiptV1, Error>> {
-        Ok(match self.prepare(profile, operation)? {
-            Ok(PreparedV1::Original(receipt)) => Ok(receipt),
-            Ok(PreparedV1::Staged(staged, call)) => {
-                let world = &mut self.domain.world;
-                world
-                    .authority
-                    .check_writer_bound(call, &mut world.domain)
-                    .and_then(|()| world.domain.commit(*staged))
-            }
-            Err(error) => Err(error),
-        })
+        self.with_call(
+            profile,
+            operation,
+            |domain, context, authority, metadata, call| {
+                domain.initialize(&SEAL, context, authority, metadata, call)
+            },
+        )
     }
 
     fn retained(&mut self) -> Fallible<&mut CommittedInitializationV1> {
@@ -314,6 +333,29 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
 /// keys. The history seeds only nodes, edges and declared inputs, so those
 /// three are asserted against the history; the byte counter is asserted
 /// against the initialization's own plaintext total alone.
+#[test]
+fn the_context_guard_gives_15_then_17_and_is_released_after_a_call() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+    let held = case.domain.world.domain.enter_context()?;
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::OperationActive)
+    );
+    drop(held);
+    case.initialize(&profile, OPERATION)??;
+    let held = case.domain.world.domain.enter_context()?;
+    held.latch();
+    drop(held);
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::ContextClosed)
+    );
+    Ok(())
+}
+
 #[test]
 fn the_history_seeds_the_quote_and_the_pass_state() -> TestResult {
     let roster = Roster::release_one()?;

@@ -219,6 +219,26 @@ fn a_new_reason_commits_every_record_in_one_transaction() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn the_context_guard_gives_15_then_17_and_is_released_after_a_call() -> TestResult {
+    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
+    let held = domain(&case).enter_context()?;
+    assert_eq!(
+        set_reason(&mut case, claim(Basis::Artifact))?.err(),
+        Some(Error::OperationActive)
+    );
+    drop(held);
+    set_reason(&mut case, claim(Basis::Artifact))??;
+    let held = domain(&case).enter_context()?;
+    held.latch();
+    drop(held);
+    assert_eq!(
+        set_reason(&mut case, claim(Basis::Artifact))?.err(),
+        Some(Error::ContextClosed)
+    );
+    Ok(())
+}
+
 /// I71: an identical retry adds no key, record or inventory generation.
 #[test]
 fn a_retry_adds_nothing() -> TestResult {

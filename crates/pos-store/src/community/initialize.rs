@@ -329,6 +329,19 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: CommunityInitializeCallV1<'_>,
     ) -> Result<CommunityInitializationReceiptV1, Error> {
+        let _call = self.enter_context()?;
+        self.initialize_in_context(seal, context, lifecycle, metadata, call)
+    }
+
+    /// The call itself, inside the context's guard.
+    fn initialize_in_context(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        context: CommunityInitializationContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        call: CommunityInitializeCallV1<'_>,
+    ) -> Result<CommunityInitializationReceiptV1, Error> {
         match self.prepare(seal, context, lifecycle, metadata, call)? {
             PreparedV1::Original(receipt) => Ok(receipt),
             PreparedV1::Staged(staged, authenticated) => {
