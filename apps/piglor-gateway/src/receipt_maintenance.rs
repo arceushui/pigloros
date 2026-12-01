@@ -328,17 +328,13 @@ impl SupervisorStatusV1 {
     }
 }
 
-/// Write one status line to standard error.
-fn announce(line: &str) {
-    drop(writeln!(io::stderr().lock(), "{line}"));
-}
-
 /// The supervisor loop: one pass per tick over the port `source` hands out,
-/// ending when it hands out none.
+/// ending when it hands out none. Each pass writes its status line to `out`.
 pub(crate) async fn supervise<P: ReceiptPurgeV1>(
     mut source: impl FnMut() -> Option<P> + Send,
     readiness: ActionAdmissionReadinessV1,
     (every, budgets): (Duration, PassBudgetsV1),
+    mut out: impl Write + Send,
 ) {
     let mut ticks = interval(every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -352,7 +348,7 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
         readiness.set_ready(report.failure.is_none());
         let (phase, now) = (status.phase(), Instant::now());
         status = status.after(&report, now);
-        announce(&status.line(&report, phase, now));
+        drop(writeln!(out, "{}", status.line(&report, phase, now)));
     }
 }
 
@@ -394,6 +390,7 @@ pub fn spawn_receipt_maintenance(
         source,
         readiness.clone(),
         (RECEIPT_PURGE_INTERVAL, PassBudgetsV1::RELEASE),
+        io::stderr(),
     );
     ReceiptMaintenanceTaskV1 {
         task: admitted.then(|| tokio::spawn(supervisor)),
@@ -409,12 +406,18 @@ impl ReceiptMaintenanceTaskV1 {
     /// Stop the worker before the executor drains, and report on standard
     /// error whether it had panicked.
     pub async fn stop(self) {
+        self.stop_to(&mut io::stderr()).await;
+    }
+
+    /// [`Self::stop`], reporting to `out`.
+    async fn stop_to(self, out: &mut (impl Write + Send)) {
         let Some(task) = self.task else {
             return;
         };
         task.abort();
         let panicked = task.await.is_err_and(|error| error.is_panic());
-        announce(&format!(
+        drop(writeln!(
+            out,
             "piglor-gateway receipt maintenance: state=stopped panicked={panicked}"
         ));
     }

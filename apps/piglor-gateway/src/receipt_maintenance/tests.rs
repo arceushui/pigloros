@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
 };
@@ -191,6 +191,16 @@ fn supervised(
     readiness: &ActionAdmissionReadinessV1,
     passes: u32,
 ) -> JoinHandle<()> {
+    supervised_to(port, readiness, passes, io::sink())
+}
+
+/// [`supervised`] writing its status lines to `out`.
+fn supervised_to(
+    port: &ScriptedPort,
+    readiness: &ActionAdmissionReadinessV1,
+    passes: u32,
+    out: impl Write + Send + 'static,
+) -> JoinHandle<()> {
     let port = port.clone();
     let remaining = AtomicU32::new(passes);
     let source = move || {
@@ -202,6 +212,7 @@ fn supervised(
         source,
         readiness.clone(),
         (RECEIPT_PURGE_INTERVAL, BUDGETS),
+        out,
     ))
 }
 
@@ -490,4 +501,105 @@ fn a_hold_before_a_claim_latches_and_one_after_it_does_not() {
         readiness.family(),
         ActionAdmissionReadinessV1::default().family()
     );
+}
+
+/// A writer whose bytes the test reads back.
+#[derive(Clone, Default)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Ok(mut inner) = self.0.lock() {
+            inner.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The text of `bytes`.
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_pass_writes_its_status_line() {
+    let out = SharedBuf::default();
+    let readiness = ActionAdmissionReadinessV1::default();
+    let task = supervised_to(&ScriptedPort::of([done(MS)]), &readiness, 1, out.clone());
+    assert!(task.await.is_ok());
+    let written = out
+        .0
+        .lock()
+        .map(|bytes| text_of(&bytes))
+        .unwrap_or_default();
+    let line = "piglor-gateway receipt maintenance: state=ready phase=startup error=none";
+    assert!(written.starts_with(line), "{written}");
+    assert!(written.ends_with("readiness=ready\n"), "{written}");
+}
+
+/// Raises its flag when dropped.
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// A worker that runs until aborted, and the flag its abort raises.
+fn guarded_worker() -> (ReceiptMaintenanceTaskV1, Arc<AtomicBool>) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let guard = DropFlag(Arc::clone(&flag));
+    let task = tokio::spawn(async move {
+        std::future::pending::<()>().await;
+        drop(guard);
+    });
+    (ReceiptMaintenanceTaskV1 { task: Some(task) }, flag)
+}
+
+#[tokio::test]
+async fn stopping_a_worker_aborts_it_and_reports_it() {
+    let (worker, aborted) = guarded_worker();
+    let mut out = Vec::new();
+    worker.stop_to(&mut out).await;
+    assert!(aborted.load(Ordering::Acquire));
+    let expected = "piglor-gateway receipt maintenance: state=stopped panicked=false\n";
+    assert_eq!(text_of(&out), expected);
+}
+
+#[tokio::test]
+async fn the_public_stop_aborts_the_worker() {
+    let (worker, aborted) = guarded_worker();
+    worker.stop().await;
+    assert!(aborted.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn a_panicked_worker_is_reported_as_panicked() {
+    let task = tokio::spawn(async {
+        std::panic::resume_unwind(Box::new("worker failed"));
+    });
+    sleep(Duration::from_millis(20)).await;
+    let mut out = Vec::new();
+    ReceiptMaintenanceTaskV1 { task: Some(task) }
+        .stop_to(&mut out)
+        .await;
+    assert!(
+        text_of(&out).ends_with("panicked=true\n"),
+        "{}",
+        text_of(&out)
+    );
+}
+
+#[tokio::test]
+async fn stopping_without_a_worker_writes_nothing() {
+    let mut out = Vec::new();
+    ReceiptMaintenanceTaskV1 { task: None }
+        .stop_to(&mut out)
+        .await;
+    assert!(out.is_empty());
 }
