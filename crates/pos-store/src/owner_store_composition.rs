@@ -33,7 +33,8 @@
 //! (admission or the interlock refused before its transaction) and a close
 //! refused by a busy admission (`OperationActive`) before any lower lock are
 //! definite outcomes: the store and the guard come back in the refusal's
-//! `unstarted` handle, whose `retry()` reruns L5 (not the close), and nothing
+//! `unstarted` handle, whose `retry()` reruns L5 after an L5 that never started
+//! and only the close after a refused L5, and nothing
 //! is quarantined or dropped (ADR-137 driver 5). A close refused with
 //! `ContextQuarantined` is permanent: the guard is retired and no handle is
 //! returned.
@@ -131,6 +132,25 @@ enum DispositionV1 {
     /// The store is intact and L5 or its close never ran to a definite end:
     /// the guard and the store go back to the caller to retry.
     Resume(Box<QualifiedSqliteStoreV1>),
+    /// L5 refused for good and the close met a busy admission: only the close
+    /// is retried, and the refusal stays in force.
+    ResumeClose(Box<QualifiedSqliteStoreV1>, OwnerStoreCompositionErrorV1),
+}
+
+/// What a retry of an [`OwnerStoreUnstartedV1`] runs on the kept store.
+enum PendingV1 {
+    /// L5 never ran to a definite end: run it again.
+    Generation(Box<QualifiedSqliteStoreV1>),
+    /// L5 refused for good: only close the store, then return this refusal.
+    Close(Box<QualifiedSqliteStoreV1>, OwnerStoreCompositionErrorV1),
+}
+
+impl PendingV1 {
+    fn into_store(self) -> QualifiedSqliteStoreV1 {
+        match self {
+            Self::Generation(store) | Self::Close(store, _) => *store,
+        }
+    }
 }
 
 /// The guard's disposition and the composition result.
@@ -189,13 +209,13 @@ impl OwnerStoreOpenRefusalV1 {
 /// unproven close retires the guard, since the connection stays retained.
 #[must_use = "the unstarted store is the only handle to the bound connection"]
 pub struct OwnerStoreUnstartedV1 {
-    pending: Option<(OwnerStoreRootGuardV1, Box<QualifiedSqliteStoreV1>)>,
+    pending: Option<(OwnerStoreRootGuardV1, PendingV1)>,
 }
 
 impl Drop for OwnerStoreUnstartedV1 {
     fn drop(&mut self) {
-        if let Some((guard, store)) = self.pending.take() {
-            match catch_unwind(AssertUnwindSafe(|| store.close())) {
+        if let Some((guard, pending)) = self.pending.take() {
+            match catch_unwind(AssertUnwindSafe(|| pending.into_store().close())) {
                 Ok(Ok(())) => drop(guard),
                 Ok(Err(_)) => retire(guard),
                 Err(unwind) => {
@@ -220,7 +240,9 @@ impl std::fmt::Debug for OwnerStoreUnstartedV1 {
 
 impl OwnerStoreUnstartedV1 {
     /// Run L5 again on the kept store, with the same outcomes as
-    /// [`OwnerStoreRootGuardV1::open`]. A definite refusal that ended nothing
+    /// [`OwnerStoreRootGuardV1::open`]. After an L5 refusal whose close met a
+    /// busy admission, only the close runs again and the original L5 refusal
+    /// is returned; L5 is not re-run. A definite refusal that ended nothing
     /// leaves the store in this handle to retry again, so the refusal's own
     /// `unstarted` is always `None`; any other outcome ends the handle, and a
     /// further retry is the fixed unavailable result.
@@ -231,12 +253,12 @@ impl OwnerStoreUnstartedV1 {
     /// # Panics
     /// Resumes a panic of L5 or the managed close after the guard was retired.
     pub fn retry(&mut self) -> Result<OwnerStoreCompositionV1, OwnerStoreOpenRefusalV1> {
-        let Some((guard, store)) = self.pending.take() else {
+        let Some((guard, pending)) = self.pending.take() else {
             return Err(OwnerStoreOpenRefusalV1::refused(
                 OwnerStoreCompositionErrorV1::Store(OwnerStoreBindingErrorV1::Unavailable),
             ));
         };
-        let concluded = catch_unwind(AssertUnwindSafe(|| guard.commit(*store)));
+        let concluded = catch_unwind(AssertUnwindSafe(|| guard.resume(pending)));
         guard.finish(concluded).map_err(|mut refusal| {
             self.pending = refusal
                 .unstarted
@@ -329,8 +351,8 @@ impl OwnerStoreRootGuardV1 {
     /// unproven close after a refused L5, retains every lock witness. An L5
     /// that never started (`Store(Unavailable)` or a busy `Store(Admission)`), or a
     /// close refused by a busy admission (`OperationActive`), is a definite
-    /// refusal that keeps the store: the refusal's `unstarted` retries L5 and
-    /// nothing is quarantined. A close refused with `ContextQuarantined` retires
+    /// refusal that keeps the store: the refusal's `unstarted` retries L5, or
+    /// only the close after a refused L5, and nothing is quarantined. A close refused with `ContextQuarantined` retires
     /// the guard and returns no handle.
     ///
     /// # Panics
@@ -360,17 +382,37 @@ impl OwnerStoreRootGuardV1 {
                 result.map_err(OwnerStoreOpenRefusalV1::refused)
             }
             Ok((DispositionV1::Resume(store), result)) => {
-                result.map_err(|error| OwnerStoreOpenRefusalV1 {
-                    error,
-                    unstarted: Some(Box::new(OwnerStoreUnstartedV1 {
-                        pending: Some((self, store)),
-                    })),
-                })
+                self.keep(PendingV1::Generation(store), result)
+            }
+            Ok((DispositionV1::ResumeClose(store, error), result)) => {
+                self.keep(PendingV1::Close(store, error), result)
             }
             Err(unwind) => {
                 retire(self);
                 resume_unwind(unwind)
             }
+        }
+    }
+
+    /// Hand the guard and the kept store back inside the refusal.
+    fn keep(
+        self,
+        pending: PendingV1,
+        result: Result<OwnerStoreCompositionV1, OwnerStoreCompositionErrorV1>,
+    ) -> Result<OwnerStoreCompositionV1, OwnerStoreOpenRefusalV1> {
+        result.map_err(|error| OwnerStoreOpenRefusalV1 {
+            error,
+            unstarted: Some(Box::new(OwnerStoreUnstartedV1 {
+                pending: Some((self, pending)),
+            })),
+        })
+    }
+
+    /// Run what the kept store was waiting for.
+    fn resume(&self, pending: PendingV1) -> ConcludedV1 {
+        match pending {
+            PendingV1::Generation(store) => self.commit(*store),
+            PendingV1::Close(store, error) => dispose(*store, error),
         }
     }
 
@@ -511,7 +553,7 @@ fn dispose(store: QualifiedSqliteStoreV1, error: OwnerStoreCompositionErrorV1) -
         Err(OwnerStoreCloseErrorV1::Refused {
             error: SubjectFieldOwnerReadErrorV1::OperationActive,
             store,
-        }) => (DispositionV1::Resume(store), Err(error)),
+        }) => (DispositionV1::ResumeClose(store, error), Err(error)),
         Err(OwnerStoreCloseErrorV1::Refused { .. }) => (DispositionV1::Retire, Err(error)),
         Err(OwnerStoreCloseErrorV1::Quarantined) => quarantined(),
     }
