@@ -5,14 +5,14 @@
 use std::{fmt::Debug, io::Write};
 
 use pos_core::{
-    ErasureRecoveryLimitsV1, ErasureReplayClaimV1, EventStore, GatewayModeBindingHostV1,
-    GatewayModeProfileRefV1, GatewayRevisionKindV1,
+    ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1, EventStore,
+    GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
 };
-use pos_runtime::ErasureCoordinatorCompositionV1;
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
-    export_claim_entity_v1, subject_export_claim_key_v1, ExportWithheldReasonV1,
-    SubjectExportLifecycleV1, EXPORT_READ_CHUNK_EVENTS_V1, MAX_EXPORT_MEMBER_BYTES_V1,
+    export_claim_entity_v1, subject_export_claim_key_v1, ErasureCoordinatorCompositionV1,
+    ExportWithheldReasonV1, SubjectExportLifecycleV1, EXPORT_READ_CHUNK_EVENTS_V1,
+    MAX_EXPORT_MEMBER_BYTES_V1,
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 use ulid::Ulid;
@@ -653,6 +653,71 @@ fn a_descendant_fork_of_another_owner_is_exported_with_a_closed_owner() {
     );
 }
 
+/// An unrun export command answers the executor deadline.
+#[test]
+fn an_unrun_export_command_answers_the_executor_deadline() {
+    let (reply, mut receiver) = oneshot::channel();
+    let command: Box<ExportCommandV1<()>> = Box::new(ExportCommandV1 {
+        operation: Box::new(|_| Ok(())),
+        reply,
+    });
+    command.expire_unrun();
+    assert_eq!(
+        format!("{:?}", receiver.try_recv()),
+        "Ok(Err(DeadlineExceeded))"
+    );
+}
+
+/// The inventory generation an Event read answers, accepting `expected`.
+fn event_read_generation(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    expected: Option<ErasureReferenceV1>,
+) -> Result<ErasureReferenceV1, ErasureHostErrorV1> {
+    host.read_sender()
+        .and_then(|mut reads| {
+            reads.read_bounded_at_generation(
+                timeline,
+                SeqRange::all(),
+                export_scan_bounds(),
+                expected,
+            )
+        })
+        .map(|(_, generation)| generation)
+}
+
+/// The first export opens the `exports` Timeline and so invalidates an
+/// outstanding Event cursor; a later export leaves the generation alone.
+#[test]
+fn the_first_export_invalidates_an_outstanding_event_cursor() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 1);
+    let before = event_read_generation(&mut host, root, None).must();
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &admission,
+    ))
+    .must();
+    assert_eq!(
+        event_read_generation(&mut host, root, Some(before)),
+        Err(ErasureHostErrorV1::StaleGeneration)
+    );
+    let after = event_read_generation(&mut host, root, None).must();
+    export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-2", EVENTS),
+        &admission,
+    ))
+    .must();
+    assert_eq!(
+        event_read_generation(&mut host, root, Some(after)),
+        Ok(after)
+    );
+}
+
 /// A frozen or withheld scope row is pinned without any read.
 #[test]
 fn an_unreadable_scope_row_is_pinned_without_a_read() {
@@ -1187,6 +1252,10 @@ fn a_read_never_enumerates() {
         refusal_text(lookup_subject_export_member(&mut host, &read)),
         "NotFound"
     );
+    assert_eq!(
+        refusal_text(member_bytes_of(&mut host, actor, unknown, 1)),
+        "NotFound"
+    );
     let note = raw_export_event(&mut host, actor, "note", Vec::new()).id;
     let admitted = export_ok(admit_export(
         &mut host,
@@ -1597,6 +1666,12 @@ fn a_claim_without_its_commit_epoch_and_an_unreadable_scan_fail() {
         &fresh_export_commit(actor, "k-2", EVENTS),
     ));
     assert!(scanned.starts_with("Store("), "{scanned}");
+    let committed = refusal_text(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-3", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ));
+    assert!(committed.starts_with("Store("), "{committed}");
 }
 
 /// Index 0 is the manifest: its bytes decode, carry no self row and hash

@@ -35,7 +35,7 @@ use pos_runtime::{
 };
 
 use crate::{
-    authorization::GatewayConsentV1,
+    authorization::{GatewayConsentV1, PendingAuthorityDenial},
     executor::subject_export::{
         build_subject_export_member, commit_subject_export, lookup_subject_export,
         lookup_subject_export_member, read_subject_export_page, AdmittedExportV1,
@@ -439,18 +439,27 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         (outcome, error): ExportConsentRefusalV1,
     ) -> SubjectExportFailureV1 {
-        let pending = permit
-            .decision()
-            .and_then(|decision| {
+        let pending = self
+            .authorization
+            .clone()
+            .zip(permit.decision().and_then(|decision| {
                 GatewayAuthorization::deny_at_commit_fence(decision, outcome, Some(error))
-            })
-            .zip(self.authorization.clone());
+            }))
+            .ok_or(GatewayError::AuthorizationEvidenceUnavailable);
         drop(permit);
-        let recorded = match pending {
-            Some((pending, authorization)) => self.recorded_denial(&authorization, pending).await,
-            None => GatewayError::AuthorizationEvidenceUnavailable,
-        };
-        SubjectExportFailureV1::Gateway(recorded)
+        SubjectExportFailureV1::Gateway(self.record_export_denial(pending).await)
+    }
+
+    /// Record `pending` as denial evidence and answer it; a denial that could
+    /// not be built fails closed as it was given.
+    async fn record_export_denial(
+        &self,
+        pending: Result<(Arc<GatewayAuthorization>, PendingAuthorityDenial), GatewayError>,
+    ) -> GatewayError {
+        match pending {
+            Ok((authorization, pending)) => self.recorded_denial(&authorization, pending).await,
+            Err(error) => error,
+        }
     }
 
     /// `permit` again when the stored consent `consent_ref` is held and
@@ -461,12 +470,14 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         consent_ref: EventId,
     ) -> Result<GatewayOperationPermitV1, SubjectExportFailureV1> {
-        let denial = self.consent_denial(&permit, EntityId::from_ulid(consent_ref.inner()))?;
-        let Some((authorization, pending)) = denial else {
+        let denial = self
+            .consent_denial(&permit, EntityId::from_ulid(consent_ref.inner()))
+            .transpose();
+        let Some(pending) = denial else {
             return Ok(permit);
         };
         drop(permit);
-        let recorded = self.recorded_denial(&authorization, pending).await;
+        let recorded = self.record_export_denial(pending).await;
         Err(recorded.into())
     }
 

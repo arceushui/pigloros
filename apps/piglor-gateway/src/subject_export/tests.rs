@@ -153,7 +153,7 @@ async fn rooted(gateway: &Gateway) -> GatewayOperationPermitV1 {
     operation_permit(gateway, GatewayOperationV1::CREATE_DECISION_PREVIEW).await
 }
 
-/// Create one root owned by the fixture actor, holding one Event.
+/// Create one empty root owned by the fixture actor.
 async fn owned_export_root(gateway: &Gateway) -> TimelineId {
     let actor = actor().must();
     let created = gateway
@@ -470,6 +470,18 @@ async fn the_build_bounds_hold_on_the_host_composition() {
     );
     assert!(!exports_recorded(&gateway).await);
     drop((expired, small));
+    gateway.shutdown().await.must();
+    drop(gateway);
+}
+
+#[tokio::test]
+async fn a_denial_that_could_not_be_built_fails_closed_as_given() {
+    let directory = tempfile::tempdir().must();
+    let ServedExport { gateway, .. } = served_export(&directory, true).await;
+    let answer = gateway
+        .record_export_denial(Err(GatewayError::AuthorizationEvidenceUnavailable))
+        .await;
+    assert_eq!(format!("{answer:?}"), "AuthorizationEvidenceUnavailable");
     gateway.shutdown().await.must();
     drop(gateway);
 }

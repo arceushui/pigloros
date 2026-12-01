@@ -39,7 +39,7 @@ use pos_core::{
     ArtifactRedactionStateV1, CanonicalBytes, CoreError, EntityId, ErasureHostErrorV1, Event,
     EventDraft, EventId, GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1,
     GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayRevisionErrorV1,
-    GatewayRevisionKeyV1, HostTimelineScopeRowV1, Kind, Seq, TimelineId, TimelineMeta,
+    GatewayRevisionKeyV1, Hash, HostTimelineScopeRowV1, Kind, Seq, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -521,10 +521,11 @@ fn claim_subject_export(
         .map_err(|retry_after| SubjectExportFailureV1::QuotaExceeded { retry_after })?;
     require_export_headroom(&scan.events, limits.exports)?;
     let claim = build_export_claim(host, commit, admission, now)?;
-    let event = append_export_claim(host, scan.recorded, commit, &claim)?;
-    quota.count_export_claim(commit.principal_id, now);
+    let appended = append_export_claim(host, scan.recorded, commit, &claim).inspect(|_| {
+        quota.count_export_claim(commit.principal_id, now);
+    });
     drop(quota);
-    Ok(AdmittedExportV1 {
+    appended.map(|event| AdmittedExportV1 {
         export_id: event.id,
         claim,
     })
@@ -592,12 +593,21 @@ fn export_cut(
     if commit.include.revisions {
         return Err(SubjectExportFailureV1::RevisionsUnavailable);
     }
-    let rows = host
-        .read_sender()
+    host.read_sender()
         .and_then(|mut reads| {
             reads.export_subject_timeline_scope(commit.actor, host_roots, limits.data_members)
         })
-        .map_err(SubjectExportFailureV1::from)?;
+        .map_err(SubjectExportFailureV1::from)
+        .and_then(|rows| export_cut_entries(host, &rows, limits))
+}
+
+/// The cut entries of the scope `rows`, refused when they pass the member
+/// bound.
+fn export_cut_entries(
+    host: &mut ErasureExecutionHostV1,
+    rows: &[HostTimelineScopeRowV1],
+    limits: &ExportLimitsV1,
+) -> ExportResult<Vec<ExportCutTimelineV1>> {
     if rows.len() > limits.data_members {
         return Err(SubjectExportFailureV1::Gateway(
             GatewayError::ExportBuildTooLarge {
@@ -757,9 +767,20 @@ fn export_events_member(
     read: &ExportTimelineReadV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
-    let rows = export_event_rows_v1(&read.events, local_head, actor)
+    export_event_rows_v1(&read.events, local_head, actor)
         .ok()
-        .ok_or(ExportBuildErrorV1::Internal)?;
+        .ok_or(ExportBuildErrorV1::Internal)
+        .and_then(|rows| export_rows_member(meta, actor, read.parent_fork_hash, rows, limits))
+}
+
+/// The member of `meta` holding `rows`, with the chain hash of its Fork point.
+fn export_rows_member(
+    meta: &TimelineMeta,
+    actor: EntityId,
+    parent_fork_hash: Option<Hash>,
+    rows: Vec<ExportEventRowV1>,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
     let withheld = rows
         .iter()
         .any(|row| matches!(row, ExportEventRowV1::Withheld(_)));
@@ -768,7 +789,7 @@ fn export_events_member(
         actor_owned: meta.owner == Some(actor),
         fork: meta
             .fork_point
-            .zip(read.parent_fork_hash)
+            .zip(parent_fork_hash)
             .map(|((parent, fork_seq), hash)| ExportForkPointV1 {
                 parent,
                 fork_seq: fork_seq.as_u64(),
@@ -929,16 +950,24 @@ fn export_admission_failure(
     match error {
         ExportBuildErrorV1::Host(error) => error.into(),
         ExportBuildErrorV1::Internal => SubjectExportFailureV1::Internal,
-        ExportBuildErrorV1::TooLarge { maximum } => {
-            SubjectExportFailureV1::Gateway(GatewayError::ExportBuildTooLarge { maximum })
-        }
-        ExportBuildErrorV1::DeadlineExceeded => {
-            SubjectExportFailureV1::Gateway(GatewayError::EventReadTimeExceeded {
-                maximum_micros: limits.export_budget_micros(),
-            })
-        }
         ExportBuildErrorV1::Binding(error) => export_binding_failure(error),
+        ExportBuildErrorV1::TooLarge { .. } | ExportBuildErrorV1::DeadlineExceeded => {
+            export_bound_failure(error, limits)
+        }
     }
+}
+
+/// A build refusal by a bound: a size, or the passed deadline otherwise.
+fn export_bound_failure(
+    error: ExportBuildErrorV1,
+    limits: &ExportLimitsV1,
+) -> SubjectExportFailureV1 {
+    SubjectExportFailureV1::Gateway(match error {
+        ExportBuildErrorV1::TooLarge { maximum } => GatewayError::ExportBuildTooLarge { maximum },
+        _ => GatewayError::EventReadTimeExceeded {
+            maximum_micros: limits.export_budget_micros(),
+        },
+    })
 }
 
 /// A build refusal on a read: pinned bytes never grow, so a size is the
@@ -1080,11 +1109,23 @@ const fn export_page_start(
 ) -> ExportResult<u64> {
     match cursor {
         None => Ok(0),
-        Some(cursor) if cursor.generation != generation => Err(SubjectExportFailureV1::StaleCursor),
-        Some(cursor) if cursor.next_index >= member_count => {
-            Err(SubjectExportFailureV1::CursorOutOfRange)
-        }
-        Some(cursor) => Ok(cursor.next_index),
+        Some(cursor) => export_cursor_index(cursor, generation, member_count),
+    }
+}
+
+/// The index `cursor` continues from, when it is of `generation` and inside
+/// the `member_count` members.
+const fn export_cursor_index(
+    cursor: SubjectExportCursorV1,
+    generation: u64,
+    member_count: u64,
+) -> ExportResult<u64> {
+    if cursor.generation != generation {
+        Err(SubjectExportFailureV1::StaleCursor)
+    } else if cursor.next_index >= member_count {
+        Err(SubjectExportFailureV1::CursorOutOfRange)
+    } else {
+        Ok(cursor.next_index)
     }
 }
 
