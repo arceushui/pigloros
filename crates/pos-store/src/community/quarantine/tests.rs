@@ -35,6 +35,7 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 
 type TestResult = Fallible<()>;
 
+mod after_reset;
 mod limits;
 mod retry;
 

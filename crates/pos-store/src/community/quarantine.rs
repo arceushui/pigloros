@@ -252,7 +252,7 @@ pub(super) struct ResetBoundV1 {
 
 /// One committed reset, retained for its retry (A5.3(5)): its bound
 /// content, the administrative decision's leaf grant, whose grantee is the
-/// principal that may retry (A5.3(6)), and its sealed metadata records.
+/// principal that may retry, and its sealed metadata records.
 pub(super) struct RetainedResetV1 {
     pub(super) bound: ResetBoundV1,
     pub(super) leaf_grant_id: Hash,
@@ -284,9 +284,10 @@ pub(super) struct QuarantineReasonStateV1 {
 /// The receipt's CQO1 is live at `sample_micros`: its
 /// `evidence_not_after_micros` is after the sample (`EvidenceExpired`, 13,
 /// otherwise). The CQO1 plaintext is the receipt's own, so no sealed record
-/// is opened. Plaintext that does not decode is live here: the receipt is
-/// the one this domain retained, and `resolve_original` compares it byte for
-/// byte with the sealed CQO1 next, which gives 12 for any such difference.
+/// is opened here. Plaintext that does not decode is live: the receipt is
+/// the one this domain retained, and `resolve_original` and `resolve_sealed`
+/// compare it byte for byte with the sealed CQO1 next, which gives 12 for
+/// any such difference.
 fn outcome_live(receipt: &CommunityQuarantineReceiptV1, sample_micros: u64) -> Result<(), Error> {
     let expired = CommunityQuarantineOutcomeV1::from_canonical_cbor(receipt.outcome())
         .is_ok_and(|outcome| sample_micros >= outcome.as_input().evidence_not_after_micros);
@@ -715,6 +716,16 @@ impl MemoryCommunityDomainV1 {
         });
         if published {
             self.resolve_sealed(&original.sealed, receipt)
+        } else {
+            Err(Error::EvidenceUnavailable)
+        }
+    }
+
+    /// Whether the retained sealed records and their metadata key are still
+    /// present (12 when either is gone).
+    fn sealed_present(&self, sealed: &SealedControlV1) -> Result<(), Error> {
+        if self.keys.contains_key(&sealed.metadata_key) && !sealed.records.is_empty() {
+            Ok(())
         } else {
             Err(Error::EvidenceUnavailable)
         }

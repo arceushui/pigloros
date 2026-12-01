@@ -16,9 +16,10 @@
 //!    owner expiry)`;
 //! 3. the retry lookup by `(T, control_operation_id)`: a committed
 //!    materialization `M_id` of T (4), a retained `SetReason` (4), a retained
-//!    reset with other bound content or another leaf grantee (4), otherwise
-//!    the original receipt, or 13 at the retained CQO1's horizon and 12 when
-//!    the sealed CQO1 no longer opens as the receipt's;
+//!    reset with other bound content or another leaf grantee (4), then 12
+//!    for records or a key that are gone, 13 at the retained CQO1's horizon
+//!    and 12 when the sealed CQO1 does not open as the receipt's, otherwise
+//!    the original receipt;
 //! 4. the first-reset premises: this domain's registry evaluates the
 //!    member's current release under its own retained anchor and TPS1 from
 //!    the caller's PTR1/PRV1 histories (12, a revoked release stays denied),
@@ -489,10 +490,10 @@ impl MemoryCommunityDomainV1 {
 
     /// The lookup of a reset under `control`: 4 when the identity is a
     /// committed materialization's `M_id`, a retained `SetReason`, other
-    /// bound content or another leaf grantee; then 13 for a sample at or
-    /// after the retained CQO1's horizon and 12 for a sealed CQO1 that no
-    /// longer opens as the receipt's; otherwise the original receipt of a
-    /// retry, if any.
+    /// bound content or another leaf grantee; then 12 when the retained
+    /// sealed records or their key are gone, 13 for a sample at or after the
+    /// retained CQO1's horizon and 12 for a sealed CQO1 that does not open
+    /// as the receipt's; otherwise the original receipt of a retry, if any.
     fn reset_retry(
         &self,
         control: (TimelineId, [u8; 16]),
@@ -509,7 +510,8 @@ impl MemoryCommunityDomainV1 {
                     if held.bound == *bound
                         && self.is_grantee(held.leaf_grant_id, administrative) =>
                 {
-                    outcome_live(&original.receipt, sample_micros)
+                    self.sealed_present(&held.sealed)
+                        .and_then(|()| outcome_live(&original.receipt, sample_micros))
                         .and_then(|()| self.resolve_sealed(&held.sealed, &original.receipt))
                 }
                 _ => Err(Error::Conflict),

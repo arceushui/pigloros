@@ -6,13 +6,16 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use pos_core::community_lifecycle::{
-    CommunityArtifactOperationV1, CommunityAuthorityEvidenceV1, CommunityCurrentViewV1,
-    CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error, CommunityMetadataPolicyV1,
-    CommunityPassKeyV1, CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1,
+    community_recipient_identity_digest_v1, CommunityArtifactOperationV1,
+    CommunityAuthorityEvidenceV1, CommunityCopyHolderV1, CommunityCopyInventoryV1,
+    CommunityCopyStateV1, CommunityCurrentViewV1, CommunityDurableProfileV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMetadataPolicyV1, CommunityMetadataSchemaV1,
+    CommunityMetadataScopeInputV1, CommunityMetadataScopeV1, CommunityPassKeyV1,
+    CommunityQuarantineControlV1, CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1,
     CommunityQuarantineOutcomeInputV1, CommunityQuarantineOutcomeV1,
     CommunityQuarantineReasonEvidenceV1 as Evidence, CommunityQuarantineReasonV1 as Reason,
-    CommunityReservationInputV1, CommunitySharedCountsV1, COMMUNITY_ERASURE_TARGET_LINE_V1,
-    COMMUNITY_MAXIMUM_STORE_KEYS_V1,
+    CommunityQuarantineRevisionV1, CommunityReservationInputV1, CommunityScopeMembersV1,
+    CommunitySharedCountsV1, COMMUNITY_ERASURE_TARGET_LINE_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
 };
 use pos_core::{ArtifactDataClassV1, AuthorityTrustRootSealV1, Hash, ImplementationKeyV1};
 use pos_crypto::plugin_trust::ValidatedPluginManifestProjectionV1;
@@ -30,6 +33,7 @@ use crate::community::lifecycle_authority::{
 use crate::community::pass_record::{
     CommunityPassRecordV1, CommunityPassStatusV1, CommunityReservedPassV1,
 };
+use crate::community::quarantine::evidence::{metadata_key, MetadataFactsV1};
 use crate::community::quarantine::{
     CommunityQuarantineReceiptV1, QuarantineLedgerV1, QuarantineReasonStateV1, RetainedControlV1,
 };
@@ -40,7 +44,7 @@ use crate::community::{
 use crate::community_initialization_fixture::{
     hash, metadata_authority, metadata_registry, profile_until, target, Fallible, QuarantineCase,
     Revocation, DATA_LEAF, ENTRIES, EXPIRES, GENERATION, HORIZON, INSTALLED_CATALOGUE,
-    METADATA_LEAF, NATIVE_PROFILE, NOW,
+    METADATA_LEAF, NATIVE_PROFILE, NOW, RECIPIENT,
 };
 use crate::erasure_budget_rows::{community_rows, erasure_row};
 #[cfg(target_os = "linux")]
@@ -1309,17 +1313,28 @@ fn a_registry_that_stops_answering_refuses_the_writer() -> TestResult {
     Ok(())
 }
 
-/// The plaintext of each sealed record of the retained reset `CONTROL`.
-fn sealed_plaintexts(case: &QuarantineCase) -> Fallible<Vec<Vec<u8>>> {
-    let domain = &case.domain.world.domain;
-    let committed = domain
+/// The retained reset `CONTROL` of `case`.
+fn retained_reset(case: &QuarantineCase) -> Fallible<&super::RetainedResetV1> {
+    let committed = case
+        .domain
+        .world
+        .domain
         .quarantine_controls
         .get(&(target(), CONTROL))
         .ok_or("no retained reset")?;
-    let RetainedControlV1::Reset(held) = &committed.kind else {
-        return Err("not a reset".into());
-    };
-    let key = domain
+    match &committed.kind {
+        RetainedControlV1::Reset(held) => Ok(held),
+        RetainedControlV1::SetReason(_) => Err("not a reset".into()),
+    }
+}
+
+/// The plaintext of each sealed record of the retained reset `CONTROL`.
+fn sealed_plaintexts(case: &QuarantineCase) -> Fallible<Vec<Vec<u8>>> {
+    let held = retained_reset(case)?;
+    let key = case
+        .domain
+        .world
+        .domain
         .keys
         .get(&held.sealed.metadata_key)
         .ok_or("no metadata key")?;
@@ -1331,12 +1346,9 @@ fn sealed_plaintexts(case: &QuarantineCase) -> Fallible<Vec<Vec<u8>>> {
         .collect::<Result<Vec<_>, Error>>()?)
 }
 
-/// I240: one transaction commits a fresh metadata key and the CCI1, CAV1,
-/// CAU1, CQC1, CQR1 and CQO1 sealed under it, and advances the inventory
-/// generation once. The CAU1 is Control/H(CQC1) with no object row and the
-/// administrative and metadata rows; the CAV1 has no scope row, the member's
-/// trust row only and the metadata key's row, and both carry the
-/// pre-advance inventory generation.
+/// A reset commits one fresh metadata key and the CCI1, CAV1, CAU1, CQC1,
+/// CQR1 and CQO1 sealed under it, in that order, and advances the inventory
+/// generation once.
 #[test]
 fn a_reset_seals_its_records_under_one_fresh_metadata_key() -> TestResult {
     let mut case = seeded(Revocation::None)?;
@@ -1349,82 +1361,165 @@ fn a_reset_seals_its_records_under_one_fresh_metadata_key() -> TestResult {
     let plain = sealed_plaintexts(&case)?;
     assert_eq!(plain.len(), 6);
     assert_eq!(plain[5].as_slice(), receipt.outcome());
+    let implementation = &case.roster.implementation;
+    let request = CommunityQuarantineControlV1::from_canonical_cbor(&plain[3], implementation)?;
+    assert_eq!(request.digest(), receipt.request_digest());
+    let revision = CommunityQuarantineRevisionV1::from_canonical_cbor(&plain[4], implementation)?;
+    assert_eq!(revision.digest(), receipt.selected_ledger_digest());
+    assert_eq!(revision.as_input().control_request_digest, request.digest());
+    Ok(())
+}
+
+/// The CCI1 is the metadata key's one key-vault copy: owned, due at the
+/// metadata horizon and holding the key's intent digest.
+#[test]
+fn the_reset_key_has_one_owned_key_vault_copy() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    reset(&mut case, &Claim::of_seeded())??;
+    let plain = sealed_plaintexts(&case)?;
+    let copy = CommunityCopyInventoryV1::from_canonical_cbor(&plain[0])?;
+    let fields = copy.as_input();
+    let held = retained_reset(&case)?;
+    let key = case
+        .domain
+        .world
+        .domain
+        .keys
+        .get(&held.sealed.metadata_key)
+        .ok_or("no metadata key")?;
+    assert_eq!(fields.holder, CommunityCopyHolderV1::KeyVault);
+    assert_eq!(fields.state, CommunityCopyStateV1::Owned);
+    assert_eq!(fields.deadline_micros, HORIZON);
+    assert_eq!(fields.holder_digest, key.intent().digest());
+    assert!(fields.parent_operation == CommunityArtifactOperationV1::Control(CONTROL));
+    for other in &plain[1..] {
+        assert!(CommunityCopyInventoryV1::from_canonical_cbor(other).is_err());
+    }
+    Ok(())
+}
+
+/// The CAV1 states T's selection, no scope row, the member's trust row only
+/// and the metadata key's row. The CAU1 binds no object, names the member
+/// recipient and holds the administrative and metadata decisions, and both
+/// carry the inventory generation read before the commit.
+#[test]
+fn the_reset_view_and_evidence_state_what_the_reset_read() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let inventory = case.domain.world.domain.inventory_generation;
+    let receipt = reset(&mut case, &Claim::of_seeded())??;
+    let plain = sealed_plaintexts(&case)?;
     let view = CommunityCurrentViewV1::from_canonical_cbor(&plain[1])?;
-    let view_fields = view.as_input();
-    assert_eq!(view_fields.inventory_generation, inventory);
-    assert_eq!(view_fields.generation, GENERATION);
-    assert!(view_fields.scope_rows.is_empty());
-    assert_eq!(view_fields.trust_rows.len(), 1);
-    assert_eq!(view_fields.key_rows.len(), 1);
-    assert!(view_fields.selected_head.is_some());
-    let evidence = CommunityAuthorityEvidenceV1::from_canonical_cbor(&plain[2])?;
-    let fields = evidence.as_input();
-    assert!(fields.operation == CommunityArtifactOperationV1::Control(CONTROL));
-    assert_eq!(fields.input_identity, receipt.request_digest());
-    assert!(fields.object_bindings.is_empty());
+    let fields = view.as_input();
     assert_eq!(fields.inventory_generation, inventory);
-    assert_eq!(fields.current_premise_digest, view.digest());
-    assert_eq!(fields.evidence_not_after_micros, HORIZON);
-    assert_eq!(fields.clock_bound.decision_bound_micros, EXPIRES);
-    let leaves: Vec<Hash> = fields
+    assert_eq!(fields.generation, GENERATION);
+    assert!(fields.scope_rows.is_empty());
+    assert!(fields.selected_head.is_some());
+    let [trust] = fields.trust_rows.as_slice() else {
+        return Err("one trust row".into());
+    };
+    assert_eq!(trust.plugin_id, case.roster.implementation.plugin_id());
+    assert_eq!(
+        trust.policy_digest,
+        Hash::from_bytes(case.material.tps1_digest())
+    );
+    assert_eq!(trust.active_manifest_digest, case.roster.pmf1);
+    assert_eq!(
+        trust.active_release_digest,
+        Hash::from_bytes(*case.roster.implementation.release_digest().as_bytes())
+    );
+    let held = retained_reset(&case)?;
+    let key = case
+        .domain
+        .world
+        .domain
+        .keys
+        .get(&held.sealed.metadata_key)
+        .ok_or("no metadata key")?;
+    let [row] = fields.key_rows.as_slice() else {
+        return Err("one key row".into());
+    };
+    assert_eq!(row.key_intent_digest, key.intent().digest());
+    assert_eq!(
+        row.material_fingerprint,
+        key.intent().as_input().material_fingerprint
+    );
+    let evidence = CommunityAuthorityEvidenceV1::from_canonical_cbor(&plain[2])?;
+    let cau1 = evidence.as_input();
+    assert!(cau1.operation == CommunityArtifactOperationV1::Control(CONTROL));
+    assert_eq!(cau1.input_identity, receipt.request_digest());
+    assert!(cau1.object_bindings.is_empty());
+    assert_eq!(cau1.inventory_generation, inventory);
+    assert_eq!(cau1.current_premise_digest, view.digest());
+    assert_eq!(cau1.evidence_not_after_micros, HORIZON);
+    assert_eq!(cau1.clock_bound.decision_bound_micros, EXPIRES);
+    assert_eq!(
+        cau1.recipient_identity_digest,
+        community_recipient_identity_digest_v1(RECIPIENT)
+    );
+    let leaves: Vec<Hash> = cau1
         .decision_rows
         .iter()
         .map(|row| row.leaf_grant_id)
         .collect();
     assert_eq!(leaves.len(), 2);
     assert!(leaves.contains(&DATA_LEAF) && leaves.contains(&METADATA_LEAF));
-    let metadata_row = fields
+    let metadata_row = cau1
         .decision_rows
         .iter()
         .find(|row| row.leaf_grant_id == METADATA_LEAF)
         .ok_or("no metadata row")?;
-    let intent = *domain
-        .keys
-        .values()
-        .find(|key| key.intent().as_input().parent_operation == fields.operation)
-        .ok_or("no reset key")?
-        .intent()
-        .as_input();
+    let intent = key.intent().as_input();
     assert_eq!(intent.evidence_not_after_micros, HORIZON);
     assert_eq!(intent.generation, GENERATION);
     assert_eq!(intent.authority_request_digest, metadata_row.request_digest);
     Ok(())
 }
 
-/// I239: a retry at or after the retained CQO1's horizon gives 13, judged
-/// before the CQO1 is opened, and one whose sealed CQO1 no longer opens as
-/// the receipt's gives 12.
+/// The metadata key is closed for encryption once its records are sealed.
 #[test]
-fn a_retry_checks_the_cqo1_horizon_then_the_sealed_record() -> TestResult {
+fn the_reset_key_is_closed_after_sealing() -> TestResult {
     let mut case = seeded(Revocation::None)?;
-    let receipt = reset(&mut case, &Claim::of_seeded())??;
-    let key = {
-        let retained = case
-            .domain
-            .world
-            .domain
-            .quarantine_controls
-            .get(&(target(), CONTROL))
-            .ok_or("no retained reset")?;
-        let RetainedControlV1::Reset(held) = &retained.kind else {
-            return Err("not a reset".into());
-        };
-        held.sealed.metadata_key
-    };
-    let sealed_key = case.domain.world.domain.keys.remove(&key).ok_or("no key")?;
-    assert_eq!(
-        reset(&mut case, &Claim::of_seeded())?.err(),
-        Some(Error::EvidenceUnavailable)
-    );
-    case.domain.world.domain.keys.insert(key, sealed_key);
-    assert_eq!(reset(&mut case, &Claim::of_seeded())??, receipt);
-    let expired = CommunityQuarantineOutcomeV1::new(CommunityQuarantineOutcomeInputV1 {
+    reset(&mut case, &Claim::of_seeded())??;
+    let id = retained_reset(&case)?.sealed.metadata_key;
+    let domain = &mut case.domain.world.domain;
+    let scope = CommunityMetadataScopeV1::new(CommunityMetadataScopeInputV1 {
+        store_incarnation: domain.store_incarnation,
+        metadata_anchor_timeline: target(),
+        metadata_anchor_generation: GENERATION,
+        protection_operation_id: id,
+        scope_members: CommunityScopeMembersV1::from_members(&[]),
+        metadata_not_after_micros: HORIZON,
+    })?;
+    let key = domain.keys.get_mut(&id).ok_or("no metadata key")?;
+    assert!(key
+        .seal(&scope, CommunityMetadataSchemaV1::Cqo1, b"x")
+        .is_err());
+    Ok(())
+}
+
+/// The retained key of a retry.
+fn retained_key_id(case: &QuarantineCase) -> Fallible<[u8; 16]> {
+    Ok(retained_reset(case)?.sealed.metadata_key)
+}
+
+/// Replace the retained receipt's CQO1 with one that expires at `horizon`.
+fn retained_outcome_at(case: &mut QuarantineCase, horizon: u64) -> TestResult {
+    let receipt = case
+        .domain
+        .world
+        .domain
+        .quarantine_controls
+        .get_mut(&(target(), CONTROL))
+        .ok_or("no retained reset")?
+        .receipt
+        .clone();
+    let other = CommunityQuarantineOutcomeV1::new(CommunityQuarantineOutcomeInputV1 {
         control_operation_id: CONTROL,
         control_request_digest: receipt.request_digest(),
         prior_ledger_digest: Some(HEAD),
         selected_ledger_digest: receipt.selected_ledger_digest(),
         disposition: CommunityQuarantineDispositionV1::Applied,
-        evidence_not_after_micros: NOW,
+        evidence_not_after_micros: horizon,
     })?;
     case.domain
         .world
@@ -1433,16 +1528,66 @@ fn a_retry_checks_the_cqo1_horizon_then_the_sealed_record() -> TestResult {
         .get_mut(&(target(), CONTROL))
         .ok_or("no retained reset")?
         .receipt
-        .outcome = expired.to_canonical_cbor();
+        .outcome = other.to_canonical_cbor();
+    Ok(())
+}
+
+/// A retry is judged in the discovery order: gone records or key give 12,
+/// then a sample at or after the CQO1 horizon gives 13 before the record is
+/// opened, then a sealed CQO1 that is not the receipt's gives 12.
+#[test]
+fn a_retry_reads_the_sealed_outcome_in_the_discovery_order() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let receipt = reset(&mut case, &Claim::of_seeded())??;
+    let key = retained_key_id(&case)?;
+    let gone = case.domain.world.domain.keys.remove(&key).ok_or("no key")?;
+    let refused = Some(Error::EvidenceUnavailable);
+    assert_eq!(reset(&mut case, &Claim::of_seeded())?.err(), refused);
+    retained_outcome_at(&mut case, NOW)?;
+    assert_eq!(reset(&mut case, &Claim::of_seeded())?.err(), refused);
+    case.domain.world.domain.keys.insert(key, gone);
     assert_eq!(
         reset(&mut case, &Claim::of_seeded())?.err(),
         Some(Error::EvidenceExpired)
     );
+    retained_outcome_at(&mut case, HORIZON)?;
+    assert_eq!(reset(&mut case, &Claim::of_seeded())?.err(), refused);
+    case.domain
+        .world
+        .domain
+        .quarantine_controls
+        .get_mut(&(target(), CONTROL))
+        .ok_or("no retained reset")?
+        .receipt = receipt.clone();
+    assert_eq!(reset(&mut case, &Claim::of_seeded())??, receipt);
     Ok(())
 }
 
-/// I243: a deadline `B` after the metadata horizon gives 13, with nothing
-/// written.
+/// A retry whose retained record list is empty gives 12.
+#[test]
+fn a_retry_without_sealed_records_gives_12() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    reset(&mut case, &Claim::of_seeded())??;
+    let committed = case
+        .domain
+        .world
+        .domain
+        .quarantine_controls
+        .get_mut(&(target(), CONTROL))
+        .ok_or("no retained reset")?;
+    let RetainedControlV1::Reset(held) = &mut committed.kind else {
+        return Err("not a reset".into());
+    };
+    held.sealed.records.clear();
+    assert_eq!(
+        reset(&mut case, &Claim::of_seeded())?.err(),
+        Some(Error::EvidenceUnavailable)
+    );
+    Ok(())
+}
+
+/// A deadline `B` after the metadata horizon gives 13, with nothing
+/// written, and one at the horizon applies.
 #[test]
 fn a_deadline_after_the_metadata_horizon_gives_13() -> TestResult {
     let mut case = seeded(Revocation::None)?;
@@ -1458,10 +1603,57 @@ fn a_deadline_after_the_metadata_horizon_gives_13() -> TestResult {
     Ok(())
 }
 
-/// I242b, I247b: the metadata key needs one more live key within the
-/// store-wide bound (14), judged before the metadata horizon (13).
+/// Fill the domain's key vault with metadata keys up to `count` keys.
+fn fill_keys(domain: &mut MemoryCommunityDomainV1, count: u64) -> TestResult {
+    while (domain.keys.len() as u64) < count {
+        let key = metadata_key(&MetadataFactsV1 {
+            control_operation_id: [0x77; 16],
+            timeline: target(),
+            generation: GENERATION,
+            anchor: (target(), GENERATION),
+            horizon: HORIZON,
+            authority_request_digest: hash(1),
+        })?;
+        domain
+            .keys
+            .insert(key.intent().as_input().protection_operation_id, key);
+    }
+    Ok(())
+}
+
+/// The metadata key needs one more live key within the store-wide bound
+/// (14), judged before the metadata horizon (13): a domain one key short of
+/// the bound resets, a full one gives 14 with nothing written.
 #[test]
-fn the_reset_key_needs_room_under_the_store_wide_bound() {
+fn the_reset_key_needs_room_under_the_store_wide_bound() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    fill_keys(
+        &mut case.domain.world.domain,
+        COMMUNITY_MAXIMUM_STORE_KEYS_V1,
+    )?;
+    let before = untouched(&case)?;
+    assert_eq!(
+        reset(&mut case, &Claim::of_seeded())?.err(),
+        Some(Error::CapacityExhausted)
+    );
+    let late = Setup::standard().with(|s| s.metadata_not_after = Some(EXPIRES - 1));
+    assert_eq!(
+        reset_with(&mut case, &Claim::of_seeded(), &late)?.err(),
+        Some(Error::CapacityExhausted)
+    );
+    assert_eq!(untouched(&case)?, before);
+    let mut case = seeded(Revocation::None)?;
+    fill_keys(
+        &mut case.domain.world.domain,
+        COMMUNITY_MAXIMUM_STORE_KEYS_V1 - 1,
+    )?;
+    reset(&mut case, &Claim::of_seeded())??;
+    Ok(())
+}
+
+/// The bounds in order and at their edges.
+#[test]
+fn the_reset_room_judges_the_key_bound_then_the_horizon() {
     let full = COMMUNITY_MAXIMUM_STORE_KEYS_V1;
     assert_eq!(reset_room(full - 1, 5, 5), Ok(()));
     assert_eq!(reset_room(full, 5, 5), Err(Error::CapacityExhausted));
