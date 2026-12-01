@@ -53,10 +53,12 @@ use pos_core::{
 };
 use zeroize::Zeroizing;
 
+use super::pass_writer::CommunityObservationCutV1;
 use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
 mod evidence;
+mod minted;
 mod staging;
 pub use evidence::{
     CommunityObservationAuthorityInputV1, CommunityObservationAuthorityV1,
@@ -183,6 +185,9 @@ pub struct CommunityObservationSourcesV1 {
     observation_value: Zeroizing<Vec<u8>>,
     observation_value_digest: Hash,
     evidence_not_after_micros: u64,
+    /// The chain hash at each owning Timeline's cut, as stage 1 read them:
+    /// what the Reserve writer compares (R9.7 step 6).
+    cut: CommunityObservationCutV1,
     /// The CDP1 `source_catalogue_digest`, the CSB1 `policy_revision`.
     policy_revision: Hash,
     /// The CDP1 `execution_profile_digest`, the CPV1 `rule_bundle_digest`.
@@ -383,6 +388,7 @@ fn check_installation(
 struct History {
     events: Vec<(Event, Hash, TimelineId)>,
     genesis: (TimelineId, Hash),
+    cut: CommunityObservationCutV1,
 }
 
 /// Re-read the stitched prefix, re-derive every chain hash from the pinned
@@ -416,8 +422,9 @@ fn recheck_history(
             .chain_hash_at(input.timeline, Seq::from_u64(input.through_seq))
             .ok();
         let base = events.chain_hash_at(root, Seq::ZERO).ok();
-        match (head, stored, tip, base) {
-            (Some(head), Some(stored), Some(tip), Some(base))
+        let cut = observed_cut(events, &segments, (input.timeline, input.through_seq));
+        match (head, stored, tip, base, cut) {
+            (Some(head), Some(stored), Some(tip), Some(base), Some(cut))
                 if head.as_u64() == input.through_seq
                     && stored.len() == input.events.len()
                     && base == genesis
@@ -426,11 +433,39 @@ fn recheck_history(
                 let history = History {
                     events: stored,
                     genesis: (root, genesis),
+                    cut,
                 };
                 compare_rows(&history, input).map(|()| history)
             }
             _ => Err(Error::EvidenceUnavailable),
         }
+    })
+}
+
+/// The chain hash at T's cut and at every Fork-prefix source's immutable Fork
+/// cut: the compare the Reserve writer repeats (R9.7 step 6). A segment
+/// starts one after its Fork cut, so a source's cut is the next segment's
+/// start less one.
+fn observed_cut(
+    events: &dyn EventStore,
+    segments: &[(TimelineId, u64)],
+    (timeline, through_seq): (TimelineId, u64),
+) -> Option<CommunityObservationCutV1> {
+    let cuts = segments
+        .iter()
+        .zip(segments.iter().skip(1))
+        .map(|(source, child)| (source.0, child.1 - 1))
+        .chain(std::iter::once((timeline, through_seq)));
+    cuts.map(|(owner, seq)| {
+        events
+            .chain_hash_at(owner, Seq::from_u64(seq))
+            .ok()
+            .map(|hash| (owner, seq, hash))
+    })
+    .collect::<Option<Vec<_>>>()
+    .map(|chain_heads| CommunityObservationCutV1 {
+        through_seq,
+        chain_heads,
     })
 }
 
@@ -702,6 +737,7 @@ fn mint_sources(
                         observation_value: value.to_canonical_cbor(),
                         observation_value_digest: value.digest(),
                         evidence_not_after_micros: horizon,
+                        cut: history.cut.clone(),
                         policy_revision: installation.profile.as_input().source_catalogue_digest,
                         rule_bundle_digest: installation
                             .profile

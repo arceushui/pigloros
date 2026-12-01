@@ -40,9 +40,9 @@ use pos_crypto::chain::Blake3Hasher;
 use pos_store::community::{
     prepare_community_artifact_batch_v1, prepare_community_observation_v1,
     CommunityArtifactBatchFormV1, CommunityArtifactProtectorV1, CommunityArtifactRecordInputV1,
-    CommunityControlBatchInputV1, CommunityObservationAuthorityInputV1,
-    CommunityObservationBatchInputV1, CommunityObservationBindingsV1,
-    CommunityObservationConsumerV1, CommunityObservationEventV1,
+    CommunityControlBatchInputV1, CommunityMintedObservationV1,
+    CommunityObservationAuthorityInputV1, CommunityObservationBatchInputV1,
+    CommunityObservationBindingsV1, CommunityObservationConsumerV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
     CommunityObservationMaterializationV1, CommunityObservationPassV1,
@@ -1042,6 +1042,98 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
             }
         }
     }
+    Ok(())
+}
+
+/// The stage-1 sources, stage-2 records and token of `timeline`'s cut, with
+/// every CES1 retained or none.
+fn minted_token_of(
+    history: &History,
+    timeline: TimelineId,
+    retain: bool,
+) -> Fallible<(
+    CommunityObservationSourcesV1,
+    CommunityObservationRecordsV1,
+    CommunityMintedObservationV1,
+)> {
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(history, &installed, honest(history, timeline))??;
+    let registrations = vec![hash(0xcc); history.visible(timeline).len()];
+    let authority: Vec<_> = sources
+        .owning_timelines()
+        .iter()
+        .map(|owner| (*owner, hash(0x90)))
+        .collect();
+    let records = finished(&sources, bindings(&registrations, &authority))?;
+    let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
+    let token = sources.minted(&sizes, |_| retain, &records)?;
+    Ok((sources, records, token))
+}
+
+#[test]
+fn a_minted_token_carries_the_quote_and_the_actual_additions() -> TestResult {
+    // Revision 10, R10.3(6): the counters grow by the records the Reserve
+    // adds, not by the quote's upper bound; revision 11, R11.3(3) and
+    // R11.4(3): the closure terms and scope rows are the quote's.
+    for events in [0, 1, 300] {
+        let history = history(events, EVENT_TYPE, None)?;
+        for retain in [false, true] {
+            let (sources, records, token) = minted_token_of(&history, history.root, retain)?;
+            let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
+            let quote = sources.quote_terms(&sizes, |_| retain)?;
+            assert!(token.reference == records.observation_reference);
+            assert_eq!(token.graph, quote.graph);
+            assert_eq!(token.rows, quote.erasure_rows);
+            assert!(token.scope == quote.scope);
+            assert_eq!(token.not_after_micros, HORIZON);
+            let digest = CommunityTypedInputRefV1::Native(records.observation_reference).digest();
+            assert_eq!(token.scope_reference, digest);
+            let fresh: usize = if retain {
+                0
+            } else {
+                sources.event_sources().map(<[u8]>::len).sum()
+            };
+            let bytes = fresh
+                + sources.observation_value().len()
+                + records.source_proof.len()
+                + records
+                    .input_groups
+                    .iter()
+                    .map(|minted| minted.group.len() + minted.node.len())
+                    .sum::<usize>()
+                + records.observation_node.len();
+            let counts = token.additions;
+            assert_eq!(counts.nodes, 1 + records.input_groups.len() as u64);
+            assert_eq!(
+                counts.edges,
+                events.max(1) as u64 + records.input_groups.len() as u64
+            );
+            assert_eq!(counts.declared_inputs, 0);
+            assert_eq!(counts.encoded_record_bytes, bytes as u64);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_minted_token_keeps_the_cut_stage_one_read() -> TestResult {
+    // R9.7 step 6: T's chain hash at its cut and every Fork-prefix source's
+    // at its immutable Fork cut, read from the domain's own history.
+    let history = history(3, EVENT_TYPE, None)?;
+    let (_, _, token) = minted_token_of(&history, history.root, false)?;
+    assert_eq!(token.cut.through_seq, 3);
+    assert_eq!(token.cut.chain_heads, [(history.root, 3, history.chain[3])]);
+    let forked = self::history(2, EVENT_TYPE, Some(2))?;
+    let child = forked.child.ok_or("child")?;
+    let (_, _, token) = minted_token_of(&forked, child, false)?;
+    assert_eq!(token.cut.through_seq, 2);
+    assert_eq!(
+        token.cut.chain_heads,
+        [
+            (forked.root, 2, forked.chain[2]),
+            (child, 2, forked.chain[2])
+        ]
+    );
     Ok(())
 }
 
