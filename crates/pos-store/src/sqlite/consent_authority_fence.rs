@@ -37,7 +37,9 @@ pub enum ConsentSnapshotErrorV1<E> {
 
 /// Run `read` in a fenced read snapshot of `store` (ADR-137 L6, L9).
 ///
-/// A `Leased` authority first re-reads `gateway_consent_lease.generation` and
+/// When the store has a bound Gateway consent permit, the authority's permit
+/// must equal it, else the authority is quarantined and refused as
+/// `LeaseFenced`. A `Leased` authority then re-reads `gateway_consent_lease.generation` and
 /// requires it to equal its own; an `Unshared` authority has no generation and
 /// is not fenced. The snapshot is always closed again by rolling back; it never
 /// commits. `read` holds the raw connection but MUST NOT end the transaction:
@@ -47,7 +49,8 @@ pub enum ConsentSnapshotErrorV1<E> {
 /// # Errors
 /// Returns [`ConsentAuthorityErrorV1::Quarantined`] for a quarantined
 /// authority (also when it is quarantined during the read or by the closing
-/// rollback, so a quarantined authority never hands out a value),
+/// rollback, so a quarantined authority never hands out a value, even when
+/// the read itself failed),
 /// [`ConsentAuthorityErrorV1::Busy`] on contention at the first snapshot
 /// read, such as WAL recovery or a checkpoint restart (the authority stays serving),
 /// [`ConsentAuthorityErrorV1::Quarantined`] too when a transaction is already
@@ -60,17 +63,47 @@ pub fn read_in_consent_snapshot<T, E>(
     authority: &ConsentAuthority,
     read: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, ConsentSnapshotErrorV1<E>> {
-    authority
+    let result = authority
         .require_serving()
+        .and_then(|()| require_bound_permit(store, authority))
         .map_err(ConsentSnapshotErrorV1::Authority)
-        .and_then(|()| run_snapshot(&store.conn, authority, read))
-        .and_then(|value| {
-            // L8: an authority quarantined during the read, or by a failed
-            // rollback, never hands out the value.
-            authority
-                .require_serving()
-                .map(|()| value)
-                .map_err(ConsentSnapshotErrorV1::Authority)
+        .and_then(|()| run_snapshot(&store.conn, authority, read));
+    recheck_serving(authority, result)
+}
+
+/// L8: an authority quarantined during the read, or by a failed rollback,
+/// never hands out the value, and a failed read reports the quarantine too.
+/// A refusal that already came from the authority is returned unchanged.
+fn recheck_serving<T, E>(
+    authority: &ConsentAuthority,
+    result: Result<T, ConsentSnapshotErrorV1<E>>,
+) -> Result<T, ConsentSnapshotErrorV1<E>> {
+    if matches!(result, Ok(_) | Err(ConsentSnapshotErrorV1::Read(_))) {
+        authority
+            .require_serving()
+            .map_err(ConsentSnapshotErrorV1::Authority)
+            .and(result)
+    } else {
+        result
+    }
+}
+
+/// Require the authority to be the permit bound on the store, if one is bound.
+///
+/// A mismatch (an unshared authority, or another leased one) is a fence
+/// refusal: the authority is quarantined and `LeaseFenced` is returned, as for
+/// a generation mismatch. A store with no bound gateway permit accepts any.
+fn require_bound_permit(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+) -> Result<(), ConsentAuthorityErrorV1> {
+    store
+        .consent_permits
+        .gateway()
+        .filter(|bound| *bound != authority.append_permit())
+        .map_or(Ok(()), |_| {
+            authority.quarantine();
+            Err(ConsentAuthorityErrorV1::LeaseFenced)
         })
 }
 

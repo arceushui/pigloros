@@ -267,6 +267,60 @@ fn a_quarantine_during_the_read_refuses_its_value() -> TestResult {
 }
 
 #[test]
+fn a_quarantine_during_a_failing_read_reports_the_quarantine() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let clone = authority.clone();
+    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |_| {
+        clone.quarantine();
+        Err("read failed")
+    });
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
+    assert!(store.conn.is_autocommit());
+    Ok(())
+}
+
+#[test]
+fn a_bound_permit_refuses_an_unshared_authority() -> TestResult {
+    let mut store = store_at(3)?;
+    store.bind_leased_consent_authority(leased(3)?.append_permit())?;
+    let unshared = ConsentAuthority::new();
+    assert_eq!(
+        probe(&store, &unshared),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced)),
+            false,
+            false
+        )
+    );
+    assert_eq!(unshared.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn a_bound_permit_refuses_another_leased_authority_of_the_same_generation() -> TestResult {
+    let mut store = store_at(3)?;
+    let bound = leased(3)?;
+    store.bind_leased_consent_authority(bound.append_permit())?;
+    let other = leased(3)?;
+    assert_eq!(
+        probe(&store, &other),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced)),
+            false,
+            false
+        )
+    );
+    assert_eq!(other.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(probe(&store, &bound), (Ok(7), true, true));
+    assert_eq!(bound.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
 fn a_failing_read_is_returned_and_the_snapshot_is_closed() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
