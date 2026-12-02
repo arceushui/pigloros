@@ -467,8 +467,8 @@ impl TransientUnitLaunchInputs {
 /// An exact D-Bus numeric requested-state value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SystemdTransientUnitNumericValue {
-    /// One exact ELM1-derived D-Bus `t` service limit.
-    OperatingLimit(u64),
+    /// One exact D-Bus `t` value.
+    U64(u64),
     /// A D-Bus `u` descriptor-store limit.
     FileDescriptorStoreMax(u32),
 }
@@ -476,7 +476,7 @@ pub enum SystemdTransientUnitNumericValue {
 impl SystemdTransientUnitNumericValue {
     const fn dbus_signature(self) -> &'static str {
         match self {
-            Self::OperatingLimit(_) => "t",
+            Self::U64(_) => "t",
             Self::FileDescriptorStoreMax(_) => "u",
         }
     }
@@ -501,8 +501,8 @@ pub enum SystemdTransientUnitValue {
     ExtraFileDescriptors(Vec<(OwnedFd, String)>),
     /// A D-Bus `a(ss)` array of tmpfs mount path and mount options.
     TemporaryFileSystem(Vec<(String, String)>),
-    /// A D-Bus `a(sasb)` command list: path, argument vector, ignore-failure.
-    ExecStart(Vec<(String, Vec<String>, bool)>),
+    /// A command list: path, arguments and ignore-failure.
+    ExecCommands(Vec<(String, Vec<String>, bool)>),
     /// A D-Bus `h` standard descriptor of the unit (ADR-069 R10 §4.2).
     ///
     /// The one submission moves it out, so it is `None` afterwards: the
@@ -524,7 +524,7 @@ impl SystemdTransientUnitValue {
             Self::SystemCallFilter(names) | Self::RestrictAddressFamilies(names) => {
                 SystemdTransientUnitReadbackValue::BoolStringArray(names.clone())
             }
-            Self::Numeric(SystemdTransientUnitNumericValue::OperatingLimit(value)) => {
+            Self::Numeric(SystemdTransientUnitNumericValue::U64(value)) => {
                 SystemdTransientUnitReadbackValue::U64(*value)
             }
             Self::Numeric(SystemdTransientUnitNumericValue::FileDescriptorStoreMax(value)) => {
@@ -536,8 +536,8 @@ impl SystemdTransientUnitValue {
             Self::TemporaryFileSystem(mounts) => {
                 SystemdTransientUnitReadbackValue::TemporaryFileSystem(mounts.clone())
             }
-            Self::ExecStart(commands) => {
-                SystemdTransientUnitReadbackValue::ExecStart(commands.clone())
+            Self::ExecCommands(commands) => {
+                SystemdTransientUnitReadbackValue::ExecCommands(commands.clone())
             }
         };
         RequestedConfigurationValue::Typed(typed)
@@ -579,9 +579,10 @@ impl SystemdTransientUnitValue {
                 Self::TemporaryFileSystem(expected),
                 SystemdTransientUnitReadbackValue::TemporaryFileSystem(actual),
             ) => expected == actual,
-            (Self::ExecStart(expected), SystemdTransientUnitReadbackValue::ExecStart(actual)) => {
-                expected == actual
-            }
+            (
+                Self::ExecCommands(expected),
+                SystemdTransientUnitReadbackValue::ExecCommands(actual),
+            ) => expected == actual,
             _ => false,
         }
     }
@@ -610,7 +611,7 @@ impl SystemdTransientUnitValue {
             Self::ExtraFileDescriptors(_) | Self::StandardDescriptor(_) => {
                 self.descriptor_signature()
             }
-            Self::ExecStart(_) => "a(sasb)",
+            Self::ExecCommands(_) => "a(sasb)",
             _ => "a(ss)",
         }
     }
@@ -645,7 +646,7 @@ impl SystemdTransientUnitValue {
     fn clone_lists(&self) -> Result<Self, zbus::Error> {
         match self {
             Self::TemporaryFileSystem(value) => Ok(Self::TemporaryFileSystem(value.clone())),
-            Self::ExecStart(value) => Ok(Self::ExecStart(value.clone())),
+            Self::ExecCommands(value) => Ok(Self::ExecCommands(value.clone())),
             Self::Static(_)
             | Self::RootDirectory(_)
             | Self::BindReadOnlyPaths(_)
@@ -658,8 +659,8 @@ impl SystemdTransientUnitValue {
     }
 }
 
-/// The last dynamic properties: descriptors, the `/work` mount, the command
-/// and the three standard descriptors.
+/// The last dynamic properties: descriptors, the `/work` mount, the start command and the three
+/// standard descriptors.
 fn tail_properties(
     descriptors: Vec<(OwnedFd, String)>,
     service_limits: &SystemdServiceLimits,
@@ -687,7 +688,7 @@ fn tail_properties(
         ),
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStart),
-            SystemdTransientUnitValue::ExecStart(invocation.exec_start()),
+            SystemdTransientUnitValue::ExecCommands(invocation.exec_start()),
         ),
         standard(
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
@@ -784,9 +785,9 @@ impl SystemdTransientUnitProperty {
                     SystemdTransientUnitReadbackValue::BoolStringArray(actual),
                 ) => expected == actual,
                 (
-                    SystemdTransientUnitValue::Numeric(
-                        SystemdTransientUnitNumericValue::OperatingLimit(expected),
-                    ),
+                    SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                        expected,
+                    )),
                     SystemdTransientUnitReadbackValue::U64(actual),
                 ) => expected == actual,
                 (expected, actual) => expected.collection_matches(actual),
@@ -935,9 +936,9 @@ pub enum SystemdTransientUnitReadbackValue {
     StringArray(Vec<String>),
     /// A D-Bus `a(ss)` value.
     TemporaryFileSystem(Vec<(String, String)>),
-    /// The path, argument vector and ignore-failure flag of each `ExecStart=`
-    /// command; systemd's timestamps, PID and status fields are not compared.
-    ExecStart(Vec<(String, Vec<String>, bool)>),
+    /// The path, argument vector and ignore-failure flag of each command; systemd's timestamps,
+    /// PID and status fields are not compared.
+    ExecCommands(Vec<(String, Vec<String>, bool)>),
     /// A D-Bus `u` value.
     U32(u32),
     /// A D-Bus `t` value.
@@ -1023,7 +1024,7 @@ impl TransientUnitRequest {
             ),
         };
         let mut properties =
-            Vec::with_capacity(TransientUnitHardening::requested_properties().len() + 18);
+            Vec::with_capacity(TransientUnitHardening::requested_properties().len() + 20);
         for property in TransientUnitHardening::requested_properties() {
             properties.push(SystemdTransientUnitProperty::new(
                 SystemdTransientUnitPropertyKind::Hardening(*property),
@@ -1070,9 +1071,9 @@ impl TransientUnitRequest {
                 SystemdTransientUnitPropertyKind::Dynamic(
                     SystemdDynamicPropertyKind::OperatingLimit(limit),
                 ),
-                SystemdTransientUnitValue::Numeric(
-                    SystemdTransientUnitNumericValue::OperatingLimit(service_limits.value(limit)),
-                ),
+                SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                    service_limits.value(limit),
+                )),
             )
         }));
         properties.push(SystemdTransientUnitProperty::new(
