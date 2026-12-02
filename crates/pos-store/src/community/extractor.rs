@@ -33,6 +33,8 @@
 //! The observation form (R9.7, owner decisions of 2026-11-29) admits one
 //! minted materialization's records: see [`observation`]. Any other family
 //! or form is refused until its extractor is admitted.
+//!
+//! The pass form admits the records of one Commit: see [`pass`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,20 +42,24 @@ use pos_core::community_lifecycle::{
     ArtifactRefV1, CommunityArtifactHeaderInputV1, CommunityArtifactKindV1,
     CommunityArtifactOperationV1, CommunityClassificationProofV1, CommunityEncryptedEnvelopeV1,
     CommunityGraphRootV1, CommunityInitializationProducerV1, CommunityInputIndexV1,
-    CommunityInvocationFailureV1, CommunityLifecycleErrorV1 as Error, CommunityLocatorProducerV1,
-    CommunityMetadataSchemaV1, CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1,
-    CommunityNativeNodeV1, CommunityPassFailureV1, CommunityPassKeyV1, CommunityProtectedObjectV1,
-    CommunitySelectedHeadV1, CommunityStateContentV1, CommunityStateProducerV1,
-    CommunityStateRevisionV1, CommunityTypedInputRefV1,
+    CommunityInventoryRefV1, CommunityInvocationFailureV1, CommunityLifecycleErrorV1 as Error,
+    CommunityLocatorProducerV1, CommunityMetadataSchemaV1, CommunityNativeNodeKindV1,
+    CommunityNativeNodeReferenceV1, CommunityNativeNodeV1, CommunityPassFailureV1,
+    CommunityPassKeyV1, CommunityProtectedObjectV1, CommunitySelectedHeadV1,
+    CommunityStateContentV1, CommunityStateProducerV1, CommunityStateRevisionV1,
+    CommunityTypedInputRefV1,
 };
 use pos_core::{
-    ArtifactChildEdgeV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1, Hash, TimelineId,
+    ArtifactChildEdgeV1, ArtifactOptionalityV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1,
+    Hash, TimelineId,
 };
 use zeroize::Zeroizing;
 
 mod observation;
+mod pass;
 
 pub use observation::{CommunityObservationBatchInputV1, CommunityRetainedSourceV1};
+pub use pass::{CommunityPassBatchInputV1, CommunityRetainedRecordV1};
 
 use super::private_hash::{plaintext_commitment, private_digest};
 use super::protection::{
@@ -128,6 +134,8 @@ pub enum CommunityArtifactBatchFormV1<'a> {
     Control(CommunityControlBatchInputV1<'a>),
     /// The records of one minted observation materialization.
     Observation(CommunityObservationBatchInputV1<'a>),
+    /// The records of one pass's Commit.
+    Pass(CommunityPassBatchInputV1<'a>),
 }
 
 /// One pass control batch (ADR-129 revision 15, R15.1(6)): the CFO1 and the
@@ -159,6 +167,7 @@ pub struct CommunityArtifactBatchV1 {
     generation: [u8; 16],
     records: Vec<CommunityProtectedRecordV1>,
     graph_root_digest: Option<Hash>,
+    closure_index: Vec<Hash>,
 }
 
 impl CommunityArtifactBatchV1 {
@@ -179,6 +188,40 @@ impl CommunityArtifactBatchV1 {
     #[must_use]
     pub const fn graph_root_digest(&self) -> Option<Hash> {
         self.graph_root_digest
+    }
+
+    /// The registration addresses of the closure a pass batch leaves
+    /// selected, sorted; empty for any other batch.
+    #[must_use]
+    pub fn closure_index(&self) -> &[Hash] {
+        &self.closure_index
+    }
+
+    /// One ref per registration of the batch, with `required` as its ARD1
+    /// derived it, sorted by class, then digest and address.
+    #[must_use]
+    pub fn inventory_refs(&self) -> Vec<CommunityInventoryRefV1> {
+        let mut refs: Vec<CommunityInventoryRefV1> = self
+            .records
+            .iter()
+            .map(|record| {
+                let registration = record.registration();
+                CommunityInventoryRefV1 {
+                    artifact_class: registration.fields().artifact_class,
+                    artifact_digest: registration.fields().artifact_digest,
+                    registration_address: registration.address(),
+                    required: registration.fields().optionality == ArtifactOptionalityV1::Required,
+                }
+            })
+            .collect();
+        refs.sort_by_key(|reference| {
+            (
+                reference.artifact_class,
+                reference.artifact_digest,
+                reference.registration_address,
+            )
+        });
+        refs
     }
 }
 
@@ -248,7 +291,11 @@ struct Root {
 /// `BoundsExceeded` for more than 2048 records (a batch of exactly 2048
 /// passes that bound and is judged by the rest), `StaleFrontier` for a head
 /// mismatch, and `InvalidBinding` for any mismatch of its records or of the
-/// materialization they form.
+/// materialization they form. The Pass form returns `StaleFrontier` for a head
+/// mismatch, `BoundsExceeded` for more than 2048 records, and `InvalidBinding` for a key
+/// of another pass, a retained record that is not required or not registered, a family
+/// or kind the pass does not mint, and any mismatch of a record, a child list, a node
+/// layout, a root or the closure.
 pub fn prepare_community_artifact_batch_v1(
     _seal: &'static AuthorityTrustRootSealV1,
     form: CommunityArtifactBatchFormV1<'_>,
@@ -267,6 +314,7 @@ impl CommunityArtifactBatchFormV1<'_> {
             Self::Closure(input) => prepare_closure(&input, keys),
             Self::Control(input) => prepare_control(input, keys),
             Self::Observation(input) => observation::prepare_observation(&input, keys),
+            Self::Pass(input) => pass::prepare_pass(&input, keys),
         }
     }
 }
@@ -295,6 +343,7 @@ fn prepare_closure(
         generation: root.generation,
         records: extracted.into_iter().map(|record| record.record).collect(),
         graph_root_digest: Some(root.digest),
+        closure_index: Vec::new(),
     })
 }
 
@@ -351,6 +400,7 @@ fn prepare_control(
             generation: input.generation,
             records,
             graph_root_digest: None,
+            closure_index: Vec::new(),
         })
 }
 
@@ -405,6 +455,7 @@ pub fn prepare_community_pass_control_batch_v1(
         generation: binding.generation,
         records: read.into_iter().map(|record| record.record).collect(),
         graph_root_digest: None,
+        closure_index: Vec::new(),
     })
 }
 

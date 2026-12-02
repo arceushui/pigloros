@@ -406,3 +406,39 @@ fn retained_step_requires_exact_original_preimages_and_canonical_bytes() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn a_step_decodes_to_the_fields_it_encodes_and_refuses_anything_else() -> TestResult {
+    let key = implementation()?;
+    let member = Member::new(member_input(&key))?;
+    let prepared = prepared(&member)?;
+    let step = Step::new(pass()?, &member, &prepared, hash(22), 23)?;
+    let encoded = step.to_canonical_cbor();
+    let decoded = Step::from_canonical_cbor(&encoded)?;
+    assert_eq!(decoded.digest(), step.digest());
+    assert!(decoded.as_input() == step.as_input());
+    for end in 0..encoded.len() {
+        assert!(Step::from_canonical_cbor(&encoded[..end]).is_err());
+    }
+    let mut trailing = encoded.to_vec();
+    trailing.push(0);
+    assert!(Step::from_canonical_cbor(&trailing).is_err());
+    let mut zeroed = encoded.to_vec();
+    let at = zeroed
+        .windows(32)
+        .position(|window| window == [22; 32])
+        .ok_or("rule bundle")?;
+    zeroed[at..at + 32].fill(0);
+    assert_eq!(
+        Step::from_canonical_cbor(&zeroed).err(),
+        Some(Error::InvalidBinding)
+    );
+    let mut unbounded = encoded.to_vec();
+    let last = unbounded.len() - 1;
+    unbounded.splice(
+        last..=last,
+        [0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    );
+    assert!(Step::from_canonical_cbor(&unbounded).is_err());
+    Ok(())
+}

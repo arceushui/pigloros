@@ -1,11 +1,12 @@
 //! Input-only CPI1 producer, derived before any guest result or receipt exists.
 
 use super::{
-    digest, record_prefix, validate_horizon, CommunityLifecycleErrorV1 as Error,
+    canonical_end, digest, fixed_bytes, read_hash, read_hashes, read_head, read_pass_key,
+    record_cursor, record_prefix, validate_horizon, CommunityLifecycleErrorV1 as Error,
     CommunityMemberBindingV1, CommunityPassKeyV1, CommunityPreparedInvocationV1, Result,
     WIDEST_HORIZON_MICROS,
 };
-use crate::{encode_bytes, encode_hash, encode_head, Hash};
+use crate::{encode_bytes, encode_hash, encode_head, CborCursor, Hash};
 use zeroize::Zeroizing;
 
 /// Exact CPI1 fields, not proof that Reserve or an invocation actually occurred.
@@ -108,6 +109,37 @@ impl CommunityInvocationStepV1 {
         digest(b"PiglorOS.Community.CPI1.v1\0", &self.to_canonical_cbor())
     }
 
+    /// Decode one complete preferred CPI1.
+    ///
+    /// The decoded fields are structural: the owner still compares them with
+    /// the retained CMB1 and CIN1.
+    ///
+    /// # Errors
+    /// Rejects malformed, nonpreferred, trailing, oversized or versioned
+    /// bytes, a zero link and an unbounded evidence horizon.
+    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        record_cursor(bytes, 1024, 10, *b"CPI1").and_then(|mut cursor| {
+            read_step(&mut cursor)
+                .and_then(|input| canonical_end(&cursor).and_then(|()| Self::from_input(input)))
+        })
+    }
+
+    fn from_input(input: CommunityInvocationStepInputV1) -> Result<Self> {
+        let zero = Hash::zero();
+        if [
+            input.member_binding_digest,
+            input.negotiated_tuple_digest,
+            input.prepared_invocation_digest,
+            input.source_closure_root,
+            input.rule_bundle_digest,
+        ]
+        .contains(&zero)
+        {
+            return Err(Error::InvalidBinding);
+        }
+        validate_horizon(input.evidence_not_after_micros).map(|()| Self(input))
+    }
+
     /// Compare retained bytes against a producer derived from retained CMB1/CIN1.
     ///
     /// # Errors
@@ -123,6 +155,31 @@ impl CommunityInvocationStepV1 {
             Err(Error::InvalidBinding)
         }
     }
+}
+
+fn read_step(cursor: &mut CborCursor<'_>) -> Result<CommunityInvocationStepInputV1> {
+    read_pass_key(cursor).and_then(|pass_key| {
+        read_hash(cursor).and_then(|member_binding_digest| {
+            fixed_bytes(cursor).and_then(|invocation_id| {
+                read_hashes(cursor).and_then(|hashes| {
+                    read_head(cursor, 0).map(|evidence_not_after_micros| {
+                        let [negotiated_tuple_digest, prepared_invocation_digest, source_closure_root, rule_bundle_digest] =
+                            hashes;
+                        CommunityInvocationStepInputV1 {
+                            pass_key,
+                            member_binding_digest,
+                            invocation_id,
+                            negotiated_tuple_digest,
+                            prepared_invocation_digest,
+                            source_closure_root,
+                            rule_bundle_digest,
+                            evidence_not_after_micros,
+                        }
+                    })
+                })
+            })
+        })
+    })
 }
 
 /// A pass CPI1's quoted length (revision 10, R10.3(3)): every digest at its

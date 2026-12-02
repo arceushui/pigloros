@@ -281,6 +281,7 @@ pub(super) fn prepare_observation(
         generation: input.generation,
         records: read.into_iter().map(|read| read.record).collect(),
         graph_root_digest: None,
+        closure_index: Vec::new(),
     })
 }
 
