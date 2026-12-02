@@ -31,13 +31,12 @@
 //! Gateway `ErasureContainmentGateV1`, so the append writes through the
 //! store's committed-row writer, not through `append_committed`.
 //!
-//! The A3 lookup visits each segment of the stitched Fork chain newest first,
-//! through `idx_events_entity_type` with `INDEXED BY` (a missing index
-//! refuses instead of scanning), and parses each candidate's SDP1 payload for
-//! its `field_tag`. A candidate that does not parse refuses the append: the
-//! latest value cannot be established. This is a copy of the lookup of the
-//! owner field-read port (#1557) extended by the field tag; that port keeps
-//! its lookup private.
+//! The predecessor lookup is the tag-aware `owner_subject_field_lookup`,
+//! shared with the owner field read: it visits each segment of the
+//! stitched Fork chain newest first, through `idx_events_entity_type` with
+//! `INDEXED BY` (a missing index refuses instead of scanning), skips another
+//! field's Events and refuses on a candidate whose SDP1 payload does not
+//! parse, because the latest value cannot then be established.
 //!
 //! A guarded operation that quarantines the owner context (a commit or
 //! rollback whose result is unknown or unproved) answers
@@ -56,6 +55,7 @@ use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::erasure_fence_rows::require_no_erasure_fence_rows;
+use super::owner_subject_field_lookup::latest_subject_field_event;
 use super::subject_append_receipts::{
     insert_subject_append_receipt, lookup_subject_append_receipt, subject_append_request_digest,
     SubjectAppendReceiptLookupV1, SubjectAppendReceiptRefusalV1, SubjectAppendReceiptV1,
@@ -67,16 +67,6 @@ use crate::subject_data_consumer::owner_write::{
     SubjectDataAppendOutcomeV1, SubjectDataOperationIdV1,
 };
 use crate::subject_data_consumer::SubjectDataConsumerErrorV1;
-
-/// Every `subject.data.v1` Event of one subject within one Fork segment, newest first.
-///
-/// `INDEXED BY` makes a missing `idx_events_entity_type` an error, never a
-/// scan. The bound is the segment's logical length: a parent segment ends at
-/// its child's Fork point.
-const CANDIDATES_IN_SEGMENT_SQL: &str = "SELECT event_id, payload
-     FROM events INDEXED BY idx_events_entity_type
-     WHERE timeline_id = ?1 AND entity_id = ?2 AND event_type = ?3 AND seq <= ?4
-     ORDER BY seq DESC";
 
 /// The local sequence of a receipt's Event in the receipt's own Timeline.
 const RECEIPT_EVENT_SQL: &str = "SELECT seq FROM events WHERE timeline_id = ?1 AND event_id = ?2";
@@ -308,93 +298,19 @@ fn require_predecessor(
     conn: &Connection,
     request: &OwnerSubjectAppendRequestV1<'_>,
 ) -> Result<(), SubjectDataConsumerErrorV1> {
-    latest_subject_field(conn, request.timeline, request.subject, request.field_tag)
+    latest_subject_field_event(conn, (request.timeline, request.subject), request.field_tag)
         .map_err(|()| SubjectDataConsumerErrorV1::AppendRefused)
+        .and_then(|latest| match latest {
+            None => Ok(None),
+            Some(hit) if hit.parsed => Ok(Some(hit.event.id)),
+            Some(_) => Err(SubjectDataConsumerErrorV1::AppendRefused),
+        })
         .and_then(|latest| {
             if latest == request.expected_predecessor {
                 Ok(())
             } else {
                 Err(SubjectDataConsumerErrorV1::PredecessorChanged)
             }
-        })
-}
-
-/// The latest `subject.data.v1` Event of `subject` and `field_tag` in the stitched Timeline.
-///
-/// Segments are visited newest first and the walk keeps the first hit, which
-/// is the latest in Timeline Order.
-fn latest_subject_field(
-    conn: &Connection,
-    timeline: TimelineId,
-    subject: EntityId,
-    field_tag: &str,
-) -> Result<Option<EventId>, ()> {
-    SqliteStore::fork_chain_on(conn, timeline)
-        .map_err(drop)
-        .and_then(|chain| {
-            (0..chain.len()).rev().try_fold(None, |found, index| {
-                found.map_or_else(
-                    || segment_latest(conn, &chain, index, subject, field_tag),
-                    |event| Ok(Some(event)),
-                )
-            })
-        })
-}
-
-/// The newest Event of the field within one segment, found through the index.
-fn segment_latest(
-    conn: &Connection,
-    chain: &[(TimelineId, Seq)],
-    index: usize,
-    subject: EntityId,
-    field_tag: &str,
-) -> Result<Option<EventId>, ()> {
-    let member = chain[index].0;
-    SqliteStore::logical_segment_length_on(conn, chain, index, member)
-        .map_err(drop)
-        .and_then(|length| {
-            conn.prepare_cached(CANDIDATES_IN_SEGMENT_SQL)
-                .map_err(drop)
-                .and_then(|mut statement| {
-                    let found = statement
-                        .query_map(
-                            params![
-                                member.to_string(),
-                                subject.to_string(),
-                                SUBJECT_DATA_EVENT_TYPE,
-                                i64::try_from(length).unwrap_or(i64::MAX)
-                            ],
-                            candidate_row,
-                        )
-                        .map_err(drop)
-                        .and_then(|mut rows| {
-                            rows.find_map(|row| matching_candidate(row, field_tag))
-                                .transpose()
-                        });
-                    found
-                })
-        })
-}
-
-fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Vec<u8>)> {
-    row.get::<_, String>(0)
-        .and_then(|event_id| row.get::<_, Vec<u8>>(1).map(|payload| (event_id, payload)))
-}
-
-/// `Some(Ok)` for the field's Event, `None` for another field's, and
-/// `Some(Err)` for a candidate that does not parse.
-fn matching_candidate(
-    row: rusqlite::Result<(String, Vec<u8>)>,
-    field_tag: &str,
-) -> Option<Result<EventId, ()>> {
-    row.ok()
-        .and_then(|(event_id, payload)| {
-            SubjectDataV1::from_bytes(&payload)
-                .ok()
-                .zip(event_id.parse::<ulid::Ulid>().ok())
-        })
-        .map_or(Some(Err(())), |(data, event_id)| {
-            (data.ciphertext().field_tag() == field_tag).then_some(Ok(EventId::from_ulid(event_id)))
         })
 }
 
