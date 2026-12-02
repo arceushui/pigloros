@@ -22,7 +22,6 @@ use crate::community::erasure_budget::{
     CommunityErasureBudgetPortV1, CommunityPendingReservationV1,
 };
 use crate::community::pass_planner::CommunityPassReadPortV1;
-use crate::community::store_domain::CommunityStoreDomainV1;
 use crate::community::MemoryCommunityDomainV1;
 use crate::memory::MemoryStore;
 use crate::MemoryTrustedClockAuthorityV1;

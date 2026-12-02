@@ -62,10 +62,6 @@ impl<'a> Fake<'a> {
 }
 
 impl CommunityStoreDomainV1 for Fake<'_> {
-    fn committed_host_tick(&self, timeline: TimelineId) -> u64 {
-        self.inner.committed_host_tick(timeline)
-    }
-
     fn store_incarnation(&self) -> [u8; 16] {
         self.inner.store_incarnation()
     }

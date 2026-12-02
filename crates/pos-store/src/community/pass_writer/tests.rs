@@ -35,7 +35,6 @@ use super::super::pass_state::{
     CommunityGenerationCountsV1, CommunityPassStateV1, CommunityRetainedObservationV1,
 };
 use super::super::quarantine::QuarantineLedgerV1;
-use super::super::store_domain::CommunityStoreDomainV1;
 use super::{
     add_counts, community_reserve_selection_v1, CommunityCommitInputV1,
     CommunityMintedObservationV1, CommunityObservationCutV1, CommunityReserveInputV1,
@@ -759,7 +758,6 @@ fn a_commit_replaces_the_entry_and_advances_the_state() -> TestResult {
     );
     let state = domain.pass_states.get(&id(1)).ok_or("state")?;
     assert_eq!(state.head, hash(31));
-    assert_eq!(state.committed_tick, 9);
     assert_eq!(domain.committed_host_tick(id(1)), 9);
     assert!(state.scope_rows.contains_key(&hash(70)));
     assert!(state.scope_rows.contains_key(&hash(40)));

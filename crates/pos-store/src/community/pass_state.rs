@@ -240,6 +240,15 @@ const EMPTY_GRAPH: CommunityGraphCountsV1 = CommunityGraphCountsV1 {
 };
 
 impl MemoryCommunityDomainV1 {
+    /// The host Tick of `timeline`'s selected CST1: 0 for the initial `[0]`
+    /// and for a Timeline with no pass state. A call reads it under its
+    /// context guard.
+    pub(super) fn committed_host_tick(&self, timeline: TimelineId) -> u64 {
+        self.pass_states
+            .get(&timeline)
+            .map_or(0, |state| state.committed_tick)
+    }
+
     fn generation_counts(
         &self,
         timeline: TimelineId,

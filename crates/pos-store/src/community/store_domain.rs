@@ -112,11 +112,6 @@ pub trait CommunityStoreDomainV1 {
     /// with CSI1 on commit.
     fn inventory_generation(&self) -> u64;
 
-    /// The host Tick of `timeline`'s selected CST1: 0 for the initial `[0]`
-    /// and for a Timeline with no pass state. A call reads it under its
-    /// context guard.
-    fn committed_host_tick(&self, timeline: TimelineId) -> u64;
-
     /// The CAV1 `clock_latch` of this domain's installed trusted clock: its
     /// overrun count and whether it is latched (ADR-129 §3).
     ///
@@ -273,20 +268,6 @@ impl CommunityStoreDomainV1 for MemoryCommunityDomainV1 {
 
     fn inventory_generation(&self) -> u64 {
         self.inventory_generation
-    }
-
-    fn committed_host_tick(&self, timeline: TimelineId) -> u64 {
-        #[cfg(target_os = "linux")]
-        {
-            self.pass_states
-                .get(&timeline)
-                .map_or(0, |state| state.committed_tick)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = timeline;
-            0
-        }
     }
 
     fn clock_latch(&self) -> Result<CommunityClockLatchV1, Error> {
