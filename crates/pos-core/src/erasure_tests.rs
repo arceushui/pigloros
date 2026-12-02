@@ -1919,6 +1919,10 @@ fn revocation_append_is_admitted_in_every_frozen_lifecycle() -> Result<(), Erasu
         let (gate, timeline) = frozen_gate_at(lifecycle)?;
         let operation = ErasureProtectedOperationV1::ConsentRevocationAppend;
         assert_eq!(gate.authorize(timeline, operation), Ok(()));
+        assert_eq!(
+            gate.authorize(timeline, ErasureProtectedOperationV1::Read),
+            Err(ErasureContainmentErrorV1::AccessFrozen)
+        );
         let mut invoked = false;
         assert_eq!(
             gate.with_fence(timeline, operation, &mut || invoked = true),
@@ -1932,6 +1936,13 @@ fn revocation_append_is_admitted_in_every_frozen_lifecycle() -> Result<(), Erasu
 #[test]
 fn revocation_exemption_leaves_every_other_operation_refused() -> Result<(), ErasureErrorV1> {
     let (gate, timeline) = frozen_gate_at(ErasureLifecycleV1::AccessFrozen)?;
+    assert_eq!(
+        gate.authorize(
+            timeline,
+            ErasureProtectedOperationV1::ConsentRevocationAppend
+        ),
+        Ok(())
+    );
     for operation in [
         ErasureProtectedOperationV1::Append,
         ErasureProtectedOperationV1::Read,
@@ -2019,6 +2030,10 @@ fn revocation_append_is_admitted_when_every_state_is_frozen() -> Result<(), Eras
         ),
         Ok(())
     );
+    assert_eq!(
+        gate.authorize(timeline, ErasureProtectedOperationV1::Read),
+        Err(ErasureContainmentErrorV1::AccessFrozen)
+    );
     Ok(())
 }
 
@@ -2044,12 +2059,14 @@ fn revocation_append_is_admitted_on_a_timeline_marked_frozen() {
 fn revocation_append_is_refused_while_containment_is_unavailable() -> Result<(), ErasureErrorV1> {
     let operation = ErasureProtectedOperationV1::ConsentRevocationAppend;
     let (gate, timeline) = frozen_gate_at(ErasureLifecycleV1::AccessFrozen)?;
+    assert_eq!(gate.authorize(timeline, operation), Ok(()));
     gate.block_timeline(timeline);
     assert_eq!(
         gate.authorize(timeline, operation),
         Err(ErasureContainmentErrorV1::RecoveryUnavailable)
     );
     let (poisoned, timeline) = frozen_gate_at(ErasureLifecycleV1::AccessFrozen)?;
+    assert_eq!(poisoned.authorize(timeline, operation), Ok(()));
     poisoned.poison();
     assert_eq!(
         poisoned.authorize(timeline, operation),

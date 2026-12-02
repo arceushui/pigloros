@@ -21,7 +21,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     chain_coordinates, fence, gate_refusal, read_raw, require, run_transaction, with_begin_retry,
-    JournalRow, Refusal, SqliteStore, ROW_COLUMNS, STATE_ABORTED, STATE_COMMITTED, STATE_PENDING,
+    Attempt, JournalRow, Refusal, SqliteStore, ROW_COLUMNS, STATE_ABORTED, STATE_COMMITTED,
+    STATE_PENDING,
 };
 use crate::sqlite::consent_revocation_checks::{
     revocation_binding, sql_integer, stitched_segments, Segment,
@@ -225,6 +226,12 @@ fn rows_within_bounds(rows: &[JournalRow], generation: ConsentLeaseGenerationV1)
         && rows.iter().filter(|row| row.state == STATE_PENDING).count() <= 1
 }
 
+/// Whether a row's binding digest is the one its own request and fence give.
+fn binds_its_own_request(row: &JournalRow) -> Result<(), Refusal> {
+    revocation_binding(&row.request, row.requested_fence)
+        .and_then(|binding| require(binding.digest == row.binding_digest, Refusal::Corrupt))
+}
+
 /// I5 step 4: no extra row, no newer generation and no row that contradicts its fields or Event.
 fn reject_extra_rows(
     conn: &Connection,
@@ -236,6 +243,7 @@ fn reject_extra_rows(
         rows_within_bounds(rows, generation) && rows.iter().all(row_is_consistent),
         Refusal::Corrupt,
     )
+    .and_then(|()| rows.iter().try_for_each(binds_its_own_request))
     .and_then(|()| {
         rows.iter()
             .try_for_each(|row| reject_contradicted_abort(conn, gate, row))
@@ -257,6 +265,21 @@ fn inventory(
 }
 
 impl SqliteStore {
+    /// One readback body: recheck the inventory data version, then read the journal.
+    ///
+    /// A data version that moved after the gate was validated fails before
+    /// any read, so the attempt never began and is retried.
+    pub(super) fn readback(
+        &self,
+        conn: &Connection,
+        gate: &ErasureContainmentGateV1,
+        generation: ConsentLeaseGenerationV1,
+    ) -> Result<(), Attempt> {
+        self.validate_erasure_inventory_data_version()
+            .map_err(gate_refusal)
+            .and_then(|()| inventory(conn, gate, generation).map_err(Attempt::from))
+    }
+
     /// Verify every `Committed` row and reject extra rows (I5 steps 3 and 4).
     ///
     /// The transaction retries on the I4 schedule while it never begins,
@@ -284,7 +307,7 @@ impl SqliteStore {
             self.validated_erasure_gate()
                 .map_err(gate_refusal)
                 .and_then(|gate| {
-                    run_transaction(&self.conn, |conn| inventory(conn, &gate, generation))
+                    run_transaction(&self.conn, |conn| self.readback(conn, &gate, generation))
                 })
         })
     }
