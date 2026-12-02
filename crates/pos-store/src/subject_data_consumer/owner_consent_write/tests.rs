@@ -4,7 +4,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use pos_core::owner_consent_v2_permit::mint_owner_consent_v2_permit;
+use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::generate_keypair;
 use ulid::Ulid;
@@ -75,7 +75,7 @@ fn with_request<T>(
         purpose: "demo",
         grant_ordinal,
         document,
-        permit: mint_owner_consent_v2_permit()?,
+        permit: mint_owner_consent_permit()?,
         signing: &signing,
     }))
 }

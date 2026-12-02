@@ -5,7 +5,7 @@
 //! admission and its one guarded `BEGIN IMMEDIATE` (ADR-123 §6), the A5 gates
 //! in order:
 //!
-//! 1. the `OwnerConsentV2PermitV1` check applies to V2 drafts only (L8), and a
+//! 1. the `OwnerConsentPermitV1` check applies to consent grant drafts only (L8), and a
 //!    `subject.data.v1` draft is not one, so it has no check here;
 //! 2. the exact-Timeline ADR-097 B6 fence rows
 //!    ([`require_no_erasure_fence_rows`]): a present, unreadable or malformed

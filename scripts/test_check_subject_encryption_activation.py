@@ -24,7 +24,7 @@ class ActivationPolicyTests(unittest.TestCase):
         # ADR-137 G2: each constructor is confined to gated files; its type is not.
         for name in [
             "acquire_gateway_consent_lease",
-            "mint_owner_consent_v2_permit",
+            "mint_owner_consent_permit",
             "destroy_subject_key",
             "VolatileSubjectNonceLedgerV1",
             "OwnerEnrollmentAdapter",
@@ -44,7 +44,7 @@ class ActivationPolicyTests(unittest.TestCase):
         # Word boundaries keep longer identifiers that merely contain a name clean.
         for name in ["destroy_subject_key_v2", "my_destroy_subject_key", "xVolatileSubjectNonceLedgerV1"]:
             self.assertEqual(check_source("crates/x/src/lib.rs", f"fn build() {{ {name}(); }}"), [], name)
-        for name in ["GatewayConsentLeaseV1", "OwnerConsentV2PermitV1", "ConsentLeaseGenerationV1"]:
+        for name in ["GatewayConsentLeaseV1", "OwnerConsentPermitV1", "ConsentLeaseGenerationV1"]:
             self.assertEqual(check_source("crates/x/src/lib.rs", f"fn bind(_: {name}) {{}}"), [], name)
 
     def test_aliases_and_raw_names_do_not_hide_the_surface(self):

@@ -17,8 +17,13 @@ use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapErrorV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
     SubjectPrfOutputV1, SubjectRootKeyV1,
 };
+use pos_crypto::subject_nonce_ledger::{
+    SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
+    EXHAUSTED_SUBJECT_NONCE_COUNTER,
+};
 use pos_store::subject_data_consumer::{
     destroy_subject_key, SubjectDataConsumerErrorV1 as Refusal, SubjectKeyringV1,
+    SubjectNonceReservationPortV1, VolatileSubjectNonceLedgerV1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use ulid::Ulid;
@@ -297,5 +302,90 @@ fn unlock_refusals_leave_the_keyring_locked() -> TestResult {
     let identity = keys.key_identity(1);
     assert_eq!(keys.unlock(own.wrap.clone(), &own.prf()), Ok(identity));
     assert_eq!(keys.root_material_digest(1), Some(own.digest()));
+    Ok(())
+}
+
+#[test]
+fn the_nil_subject_cannot_hold_a_keyring() {
+    let (owner, identity) = signing("piglor-owner");
+    let public = owner.public_verification_key();
+    let nil = EntityId::from_ulid(Ulid::from_bytes([0; 16]));
+    let own = SubjectKeyringV1::new(SUBJECT, identity, public);
+    let nil_keyring = SubjectKeyringV1::new(nil, identity, public);
+    assert!(own.is_ok());
+    assert_eq!(nil_keyring.err(), Some(Refusal::InvalidSubject));
+}
+
+const LAST_USABLE: u64 = EXHAUSTED_SUBJECT_NONCE_COUNTER - 1;
+const STRANGER: EntityId = EntityId::from_ulid(Ulid::from_bytes([0x44; 16]));
+
+const fn digest(byte: u8) -> Hash {
+    Hash::from_bytes([byte; 32])
+}
+
+fn ledger_row(subject: EntityId, epoch: u64, data_next: u64) -> SubjectNonceLedgerRowV1 {
+    SubjectNonceLedgerRowV1 {
+        owner_id: subject_owner_id(subject).unwrap_or_default(),
+        epoch,
+        root_material_digest: *digest(1).as_bytes(),
+        store_file_id: SubjectStoreFileIdV1::Linux {
+            device: 0,
+            inode: 0,
+        },
+        data_next,
+        bootstrap_next: 1,
+    }
+}
+
+/// Rows that differ in exactly one of owner and epoch, and one at its last usable counter.
+fn volatile_ledger() -> Result<VolatileSubjectNonceLedgerV1, Box<dyn std::error::Error>> {
+    Ok(VolatileSubjectNonceLedgerV1::new(
+        SubjectNonceLedgerV1::new([
+            ledger_row(SUBJECT, 1, 1),
+            ledger_row(SUBJECT, 2, 5),
+            ledger_row(SUBJECT, 3, LAST_USABLE),
+            ledger_row(OTHER, 1, 7),
+        ])?,
+    ))
+}
+
+fn reserve(
+    ledger: &mut VolatileSubjectNonceLedgerV1,
+    (subject, epoch): (EntityId, u64),
+    digest_byte: u8,
+) -> Result<u64, Refusal> {
+    let identity = encryption_identity(subject, epoch)
+        .ok()
+        .ok_or(Refusal::InvalidSubject)?;
+    ledger.reserve_data_counter(identity, digest(digest_byte))
+}
+
+#[test]
+fn a_reservation_advances_only_the_row_that_matches_owner_epoch_and_digest() -> TestResult {
+    let mut ledger = volatile_ledger()?;
+    assert_eq!(reserve(&mut ledger, (OTHER, 1), 1), Ok(7));
+    assert_eq!(reserve(&mut ledger, (SUBJECT, 2), 1), Ok(5));
+    assert_eq!(reserve(&mut ledger, (SUBJECT, 1), 1), Ok(1));
+    assert_eq!(reserve(&mut ledger, (SUBJECT, 1), 1), Ok(2));
+
+    let before = ledger.clone();
+    let refused = Err(Refusal::NonceReservationRefused);
+    assert_eq!(reserve(&mut ledger, (SUBJECT, 1), 2), refused);
+    assert_eq!(reserve(&mut ledger, (SUBJECT, 4), 1), refused);
+    assert_eq!(reserve(&mut ledger, (STRANGER, 1), 1), refused);
+    assert_eq!(ledger, before);
+    Ok(())
+}
+
+#[test]
+fn an_exhausted_data_counter_is_refused_and_leaves_the_ledger_unchanged() -> TestResult {
+    let mut ledger = volatile_ledger()?;
+    assert_eq!(reserve(&mut ledger, (SUBJECT, 3), 1), Ok(LAST_USABLE));
+    let spent = ledger.clone();
+    assert_eq!(
+        reserve(&mut ledger, (SUBJECT, 3), 1),
+        Err(Refusal::NonceReservationRefused)
+    );
+    assert_eq!(ledger, spent);
     Ok(())
 }

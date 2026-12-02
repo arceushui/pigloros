@@ -1,33 +1,33 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The owner V2 consent permit mint (ADR-137 L8, G2).
+//! The owner consent permit mint (ADR-137 L8, G2).
 //!
 //! It stays in this test-support-gated module until activation (#1438):
-//! minting an [`OwnerConsentV2PermitV1`] outside test support is activation
+//! minting an [`OwnerConsentPermitV1`] outside test support is activation
 //! surface item (viii).
 
-use crate::consent::OwnerConsentV2PermitV1;
+use crate::consent::OwnerConsentPermitV1;
 use crate::CoreError;
 
 type Entropy = fn(&mut [u8]) -> Result<(), getrandom::Error>;
 
-/// Mint a fresh owner V2 consent permit from operating-system randomness.
+/// Mint a fresh owner consent permit from operating-system randomness.
 ///
 /// # Errors
 /// Returns a [`CoreError::Storage`] refusal when no randomness is available.
-pub fn mint_owner_consent_v2_permit() -> Result<OwnerConsentV2PermitV1, CoreError> {
+pub fn mint_owner_consent_permit() -> Result<OwnerConsentPermitV1, CoreError> {
     mint_with(getrandom::fill)
 }
 
 /// A fresh permit for unit tests in files that must not name the mint.
 #[cfg(test)]
-pub(crate) fn fresh_permit() -> Result<OwnerConsentV2PermitV1, CoreError> {
-    mint_owner_consent_v2_permit()
+pub(crate) fn fresh_permit() -> Result<OwnerConsentPermitV1, CoreError> {
+    mint_owner_consent_permit()
 }
 
-fn mint_with(fill: Entropy) -> Result<OwnerConsentV2PermitV1, CoreError> {
+fn mint_with(fill: Entropy) -> Result<OwnerConsentPermitV1, CoreError> {
     let mut nonce = [0; 32];
     fill(&mut nonce)
-        .map(|()| OwnerConsentV2PermitV1::from_nonce(nonce))
+        .map(|()| OwnerConsentPermitV1::from_nonce(nonce))
         .map_err(|_| CoreError::Storage("owner consent permit randomness unavailable".to_owned()))
 }
 
@@ -61,7 +61,7 @@ mod tests {
         })?;
         assert_eq!(first, same);
         assert_ne!(first, other);
-        assert_eq!(format!("{first:?}"), "OwnerConsentV2PermitV1(..)");
+        assert_eq!(format!("{first:?}"), "OwnerConsentPermitV1(..)");
         Ok(())
     }
 }

@@ -65,7 +65,7 @@ pub mod manifest_plugin_roster;
 pub mod manifest_roster_comparison;
 pub mod output_policy;
 #[cfg(any(test, feature = "test-support"))]
-pub mod owner_consent_v2_permit;
+pub mod owner_consent_permit;
 pub mod owntracks_enrollment;
 pub mod owntracks_ingress;
 pub mod pipeline;
@@ -406,7 +406,7 @@ pub use consent::{
     required_modality_for_event, ConsentAppendPermit, ConsentAuthority, ConsentCapabilityToken,
     ConsentCodecError, ConsentError, ConsentGate, ConsentGrantedV1, ConsentHistoryEntry,
     ConsentRevocationFoldListener, ConsentRevocationReservation, ConsentRevokedV1, FieldStateV1,
-    OwnerConsentV2PermitV1, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    OwnerConsentPermitV1, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
     HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION,
     MODALITY_MODEL_FIT, MODALITY_PERSONA,
 };
