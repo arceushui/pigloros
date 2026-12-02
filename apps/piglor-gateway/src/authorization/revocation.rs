@@ -24,7 +24,7 @@
 //! under, so the original answer is the same after any later authority,
 //! consent or mode change.
 
-use pos_core::{CorrelationId, EntityId, EventId, TimelineId};
+use pos_core::{CorrelationId, EntityId, EventId, Seq, TimelineId};
 use serde_json::{json, Value};
 use ulid::Ulid;
 
@@ -152,6 +152,33 @@ impl Gateway {
                     .principal_consents()
                     .and_then(|(consents, _)| {
                         consents.named_for(decision.actor_entity_id(), consent_ref)
+                    })
+            })
+    }
+
+    /// The consent whose grant is at consent Timeline sequence `grant_seq`,
+    /// as the decision of `permit` pinned it, when the decision's actor is
+    /// its subject or grantee.
+    ///
+    /// It is the lookup of [`Self::consent_pinned`] by the grant position a
+    /// decided request's consent evidence records: the consent an
+    /// `export.create` decision was bound to (ADR-142 P3).
+    pub(crate) fn consent_granted_at(
+        &self,
+        permit: &GatewayOperationPermitV1,
+        grant_seq: Seq,
+    ) -> Option<GatewayConsentV1> {
+        self.authorization
+            .as_deref()
+            .zip(permit.decision())
+            .and_then(|(authorization, decision)| {
+                authorization
+                    .principal_consents()
+                    .and_then(|(consents, _)| {
+                        consents
+                            .of_party(decision.actor_entity_id())
+                            .find(|consent| consent.grant_seq() == grant_seq)
+                            .copied()
                     })
             })
     }
