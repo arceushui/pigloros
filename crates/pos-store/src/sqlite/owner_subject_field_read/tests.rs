@@ -7,19 +7,23 @@ use std::cell::RefCell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 
+use pos_core::clock::Seq;
 use pos_core::{deletion_receipt, KeyDestructionRequestV1};
 use pos_core::{
-    CanonicalBytes, ErasureContainmentGateV1, EventDraft, EventStore, FieldStateV1,
+    CanonicalBytes, ErasureContainmentGateV1, EventDraft, EventId, EventStore, FieldStateV1,
     GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyRegistrationV1,
-    KeyRoleV1, Kind, OwnerIdV1, PublicKey,
+    KeyRoleV1, Kind, OwnerIdV1, PublicKey, TimelineEventEnvelopeInputV1, WallTime,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::generate_keypair;
-use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
+use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
+use pos_crypto::subject_data::{
+    subject_data_public_header, SubjectDataV1, SUBJECT_DATA_EVENT_TYPE,
+};
 use pos_crypto::subject_field_read::SubjectFieldReadError;
 use pos_crypto::subject_key::{
-    subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
-    SubjectRootKeyV1,
+    subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
+    SubjectPrfOutputV1, SubjectRootKeyV1, SubjectSubkeyV1,
 };
 use pos_crypto::subject_nonce_ledger::{
     SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
@@ -138,10 +142,10 @@ fn open_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     Ok(store)
 }
 
-fn subject_wrap() -> TestResult<SubjectKeyWrapV1> {
+fn subject_wrap(subject: EntityId) -> TestResult<SubjectKeyWrapV1> {
     Ok(SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
-            subject_id: SUBJECT,
+            subject_id: subject,
             epoch: 1,
             rp_id: "localhost".to_owned(),
             credential_id: pattern::<16>(0x12).to_vec(),
@@ -185,7 +189,7 @@ fn register_encryption(registry: &mut KeyRegistryStateV1) -> TestResult {
 fn unlocked_keyring(identity: KeyIdentityV1, public: PublicKey) -> TestResult<SubjectKeyringV1> {
     let mut keys = SubjectKeyringV1::new(SUBJECT, identity, public)?;
     keys.unlock(
-        subject_wrap()?,
+        subject_wrap(SUBJECT)?,
         &SubjectPrfOutputV1::from_bytes(pattern(0x11)),
     )?;
     Ok(keys)
@@ -276,6 +280,85 @@ fn file_identity(path: &std::path::Path) -> TestResult<SubjectStoreFileIdV1> {
         device: metadata.dev(),
         inode: metadata.ino(),
     })
+}
+
+fn data_subkey(subject: EntityId) -> TestResult<SubjectSubkeyV1> {
+    subject_wrap(subject)?
+        .derive_subkey(
+            &SubjectRootKeyV1::from_bytes(pattern(0x10)),
+            SubjectKeyUseV1::Data,
+        )
+        .map_err(|error| format!("{error:?}").into())
+}
+
+fn other_field_input(
+    timeline: TimelineId,
+    identity: KeyIdentityV1,
+) -> TimelineEventEnvelopeInputV1 {
+    TimelineEventEnvelopeInputV1 {
+        identity,
+        origin_timeline_id: timeline,
+        event_id: EventId::new(),
+        origin_logical_seq: Seq::from_u64(9),
+        entity_id: SUBJECT,
+        event_type: Kind::new(SUBJECT_DATA_EVENT_TYPE),
+        schema_version: 1,
+        wall_time: WallTime::from_micros(1),
+        causation_id: None,
+        correlation_id: None,
+    }
+}
+
+/// The ciphertext of `tag` sealed for `subject` in the finalized context.
+fn sealed_ciphertext(
+    input: &TimelineEventEnvelopeInputV1,
+    (subject, tag): (EntityId, &str),
+) -> TestResult<SubjectCiphertextV1> {
+    let header = subject_data_public_header(subject, tag).map_err(|error| format!("{error:?}"))?;
+    let event = TimelineEventEnvelopeInputV1 {
+        entity_id: subject,
+        ..input.clone()
+    };
+    SubjectCiphertextV1::encrypt(&data_subkey(subject)?, 9, &event, &header, tag, b"value")
+        .map_err(|error| format!("{error:?}").into())
+}
+
+/// An SDP1 payload sealing `sealed`, as a clear `subject.data.v1` row would carry it.
+fn raw_payload(
+    timeline: TimelineId,
+    identity: KeyIdentityV1,
+    sealed: (EntityId, &str),
+) -> TestResult<Vec<u8>> {
+    let input = other_field_input(timeline, identity);
+    let data = SubjectDataV1::new(sealed_ciphertext(&input, sealed)?)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(data.as_bytes().to_vec())
+}
+
+/// An SDP1 payload of the subject for a field other than the registered one.
+fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
+    raw_payload(timeline, identity, (SUBJECT, "other.field"))
+}
+
+impl Seed {
+    /// A clear `subject.data.v1` Event of the subject with `payload`.
+    fn append_raw(&mut self, timeline: TimelineId, payload: Vec<u8>) -> TestResult {
+        self.store.append(
+            timeline,
+            &[EventDraft::new(
+                SUBJECT,
+                Kind::new(SUBJECT_DATA_EVENT_TYPE),
+                CanonicalBytes::from_vec(payload),
+            )],
+        )?;
+        Ok(())
+    }
+
+    /// An Event of the subject for another field, newer than everything so far.
+    fn append_other_field(&mut self, timeline: TimelineId) -> TestResult {
+        let identity = self.owner_identity;
+        self.append_raw(timeline, other_field_payload(timeline, identity)?)
+    }
 }
 
 impl Seed {
@@ -859,4 +942,183 @@ fn a_connection_without_a_write_transaction_is_unavailable_not_fenced() -> TestR
     assert!(matches!(end, Ok(ReadEndV1::Unavailable)));
     assert_eq!(calls, 0);
     Ok(())
+}
+
+#[test]
+fn another_fields_newer_event_is_skipped_in_its_segment_and_across_the_fork_chain() -> TestResult {
+    let mut seed = seed()?;
+    let parent = seed.timeline;
+    seed.append(parent, "first")?;
+    seed.append_other_field(parent)?;
+    let child = seed.fork(parent, 2, "child")?;
+    seed.append_other_field(child)?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(world.read(&mut store, parent), present("first"));
+    assert_eq!(world.read(&mut store, child), present("first"));
+    closed(store)
+}
+
+#[test]
+fn only_another_fields_events_deliver_no_value() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append_other_field(timeline)?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        world.read(&mut store, world.timeline),
+        field(Err(SubjectFieldReadError::NoValue))
+    );
+    closed(store)
+}
+
+#[test]
+fn an_unparsable_latest_candidate_delivers_integrity_not_a_retry() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    seed.append_raw(timeline, b"not an SDP1 payload".to_vec())?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        world.read(&mut store, world.timeline),
+        field(Err(SubjectFieldReadError::Integrity))
+    );
+    closed(store)
+}
+
+fn seed_with_other_subject_row() -> TestResult<Seed> {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    seed.append_other_subject_data(timeline)?;
+    Ok(seed)
+}
+
+fn corrupt_event(store: &mut QualifiedSqliteStoreV1, timeline: TimelineId, n: u64) -> TestResult {
+    let sql = format!(
+        "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = {n}"
+    );
+    let changed = store.guarded(|binding| binding.store().conn.execute(&sql, []))??;
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+#[test]
+fn another_subjects_requester_meets_integrity_whatever_the_subjects_events_are() -> TestResult {
+    let world = seed_with_other_subject_row()?.install()?;
+    let mut store = world.open()?;
+    corrupt_event(&mut store, world.timeline, 2)?;
+    assert_eq!(world.read(&mut store, world.timeline), present("first"));
+    assert_eq!(
+        read_as(&mut store, &world.keys, world.timeline, OTHER),
+        field(Err(SubjectFieldReadError::Integrity))
+    );
+    closed(store)
+}
+
+#[test]
+fn a_found_row_whose_event_cannot_be_read_refuses_and_never_falls_back_to_an_older_value(
+) -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    seed.append(timeline, "second")?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    exec(
+        &mut store,
+        &format!(
+            "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = 2"
+        ),
+    )?;
+    assert_eq!(
+        world.read(&mut store, timeline),
+        refused(SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery)
+    );
+    closed(store)
+}
+
+#[test]
+fn another_subjects_requester_meets_integrity_even_when_the_lookup_would_fail() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    exec(&mut store, "DROP INDEX idx_events_entity_type")?;
+    assert_eq!(
+        read_as(&mut store, &world.keys, timeline, SUBJECT),
+        refused(SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery)
+    );
+    assert_eq!(
+        read_as(&mut store, &world.keys, timeline, OTHER),
+        field(Err(SubjectFieldReadError::Integrity))
+    );
+    closed(store)
+}
+
+fn integrity() -> Outcome {
+    field(Err(SubjectFieldReadError::Integrity))
+}
+
+fn seed_with_first() -> TestResult<Seed> {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    Ok(seed)
+}
+
+fn installed_with_row(sealed: (EntityId, &str)) -> TestResult<World> {
+    let mut seed = seed_with_first()?;
+    let timeline = seed.timeline;
+    seed.append_raw(
+        timeline,
+        raw_payload(timeline, seed.owner_identity, sealed)?,
+    )?;
+    seed.install()
+}
+
+fn read_after_row(sealed: (EntityId, &str)) -> TestResult<Outcome> {
+    let world = installed_with_row(sealed)?;
+    let mut store = world.open()?;
+    let outcome = world.read(&mut store, world.timeline);
+    closed(store).map(|()| outcome)
+}
+
+#[test]
+fn a_row_sealed_for_another_subject_with_the_same_tag_delivers_integrity() -> TestResult {
+    let sealed = (OTHER, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG);
+    assert_eq!(read_after_row(sealed)?, integrity());
+    assert_eq!(read_after_row((SUBJECT, "other.field"))?, present("first"));
+    Ok(())
+}
+
+#[test]
+fn a_row_sealed_for_another_subject_with_another_tag_delivers_integrity() -> TestResult {
+    assert_eq!(read_after_row((OTHER, "other.field"))?, integrity());
+    assert_eq!(read_after_row((SUBJECT, "other.field"))?, present("first"));
+    Ok(())
+}
+
+fn installed_forked_with_child_value() -> TestResult<(World, TimelineId)> {
+    let mut seed = seed_with_first()?;
+    let parent = seed.timeline;
+    let child = seed.fork(parent, 1, "child")?;
+    seed.append(child, "second")?;
+    Ok((seed.install()?, child))
+}
+
+#[test]
+fn an_unreadable_row_in_a_child_segment_never_falls_back_to_the_parents_value() -> TestResult {
+    let (world, child) = installed_forked_with_child_value()?;
+    let mut store = world.open()?;
+    assert_eq!(world.read(&mut store, child), present("second"));
+    corrupt_event(&mut store, child, 1)?;
+    assert_eq!(
+        world.read(&mut store, child),
+        refused(SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery)
+    );
+    closed(store)
 }
