@@ -28,6 +28,35 @@ const fn is_signature_rejection(result: &Read) -> bool {
     )
 }
 
+fn is_missing_timeline(result: &Read, timeline: TimelineId) -> bool {
+    let Err(StoreExecutorError::Store(CoreError::TimelineNotFound(found))) = result else {
+        return false;
+    };
+    *found == timeline
+}
+
+fn is_command_rejected(result: &Read) -> bool {
+    let Err(StoreExecutorError::Store(CoreError::Storage(message))) = result else {
+        return false;
+    };
+    message == "erasure host command rejected"
+}
+
+async fn host_read(
+    owner: &'static str,
+    timeline_of: fn(TimelineId) -> TimelineId,
+) -> TestResult<Read> {
+    let (host, timeline, _directory) = sqlite_host(owner)?;
+    let permit = ConsentAuthority::new().append_permit();
+    let executor = StoreExecutor::new_with_erasure_host(host, permit)?;
+    let read = executor
+        .read_consent_history(timeline_of(timeline), bounds())
+        .await;
+    assert!(executor.shutdown().await.is_ok());
+    drop(executor);
+    Ok(read)
+}
+
 fn sqlite_host(
     owner: &'static str,
 ) -> TestResult<(ErasureExecutionHostV1, TimelineId, tempfile::TempDir)> {
@@ -67,10 +96,9 @@ async fn every_test_store_variant_verifies_a_grant_and_propagates_read_errors() 
             return Err("the history read failed".into());
         };
         assert_eq!(grant_count(&items), 1);
-        let unknown = executor
-            .read_consent_history(TimelineId::new(), bounds())
-            .await;
-        assert!(matches!(unknown, Err(StoreExecutorError::Store(_))));
+        let missing = TimelineId::new();
+        let unknown = executor.read_consent_history(missing, bounds()).await;
+        assert!(is_missing_timeline(&unknown, missing));
         drop(executor);
     }
     Ok(())
@@ -78,32 +106,22 @@ async fn every_test_store_variant_verifies_a_grant_and_propagates_read_errors() 
 
 #[tokio::test]
 async fn the_erasure_host_verifies_a_grant_of_the_registered_owner() -> TestResult {
-    let (host, timeline, _directory) = sqlite_host(OWNER)?;
-    let permit = ConsentAuthority::new().append_permit();
-    let executor = StoreExecutor::new_with_erasure_host(host, permit)?;
-    let read = executor.read_consent_history(timeline, bounds()).await;
+    let read = host_read(OWNER, |timeline| timeline).await?;
     let Ok(items) = read else {
         return Err("the history read failed".into());
     };
     assert_eq!(grant_count(&items), 1);
-    let unknown = executor
-        .read_consent_history(TimelineId::new(), bounds())
-        .await;
-    assert!(matches!(unknown, Err(StoreExecutorError::Store(_))));
-    assert!(executor.shutdown().await.is_ok());
-    drop(executor);
+    let unknown = host_read(OWNER, |_| TimelineId::new()).await?;
+    assert!(is_command_rejected(&unknown));
     Ok(())
 }
 
 #[tokio::test]
 async fn the_erasure_host_rejects_a_grant_of_another_signer() -> TestResult {
-    let (host, timeline, _directory) = sqlite_host("someone-else")?;
-    let permit = ConsentAuthority::new().append_permit();
-    let executor = StoreExecutor::new_with_erasure_host(host, permit)?;
-    let read = executor.read_consent_history(timeline, bounds()).await;
-    assert!(is_signature_rejection(&read));
-    assert!(executor.shutdown().await.is_ok());
-    drop(executor);
+    let accepted = host_read(OWNER, |timeline| timeline).await?;
+    assert!(accepted.is_ok());
+    let rejected = host_read("someone-else", |timeline| timeline).await?;
+    assert!(is_signature_rejection(&rejected));
     Ok(())
 }
 

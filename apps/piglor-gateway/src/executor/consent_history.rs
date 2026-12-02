@@ -75,9 +75,12 @@ fn store_history(
     timeline: TimelineId,
     bounds: EventReadBounds,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
-    let events = store.read_bounded(timeline, HISTORY_RANGE, bounds)?;
-    let registry = store.load_key_registry()?;
-    verified_history(events, registry.as_ref(), |range, events, anchors| {
-        verify_signed_timeline_range_v1(store, timeline, range, events, anchors, None)
-    })
+    store
+        .read_bounded(timeline, HISTORY_RANGE, bounds)
+        .and_then(|events| store.load_key_registry().map(|registry| (events, registry)))
+        .and_then(|(events, registry)| {
+            verified_history(events, registry.as_ref(), |range, events, anchors| {
+                verify_signed_timeline_range_v1(store, timeline, range, events, anchors, None)
+            })
+        })
 }

@@ -287,6 +287,19 @@ fn grant_is_active(gateway: &Gateway, timeline: TimelineId, subject: EntityId) -
     checked.is_ok()
 }
 
+#[test]
+fn a_grant_typed_event_that_does_not_decode_is_an_integrity_failure() -> TestResult {
+    let owner = signer(OWNER, 1);
+    let mut ledger = memory_ledger(&[&owner])?;
+    let subject = EntityId::new();
+    let sound = append_grant(&mut ledger, &owner, subject, 1)?;
+    let undecodable = ledger.append(&owner, subject, GRANT, b"not a grant".to_vec())?;
+    assert!(verified(&ledger, vec![sound.clone()]).is_ok());
+    assert!(is_rejected(&verified(&ledger, vec![undecodable.clone()])));
+    assert!(is_rejected(&verified(&ledger, vec![sound, undecodable])));
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_gateway_restores_an_owner_signed_grant() -> TestResult {
     let owner = signer(OWNER, 1);
@@ -381,6 +394,10 @@ async fn a_revocation_after_a_verified_grant_fences_it() -> TestResult {
     let kind = Kind::new("world.observation.v1");
     let authority = &gateway.consent_authority;
     let token = authority.check_consent(timeline, subject, &kind, 0, 0)?;
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 1, 0),
+        Ok(())
+    );
     let fenced = authority.validate_on_timeline(timeline, &token, 2, 0);
     assert_eq!(fenced, Err(ConsentError::Revoked));
     Ok(())

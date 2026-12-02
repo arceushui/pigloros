@@ -39,7 +39,7 @@ pub(crate) enum ConsentHistoryItem {
 ///
 /// # Errors
 /// Returns the verifier's error, or `SignatureVerificationFailed` when the
-/// registry has no matching anchor or a grant does not verify.
+/// registry has no matching anchor or a grant does not decode or verify.
 pub(crate) fn verified_history<V>(
     events: Vec<Event>,
     registry: Option<&KeyRegistryStateV1>,
@@ -72,19 +72,14 @@ fn classify(
     anchors: &Anchors,
     verify: &mut RangeVerifier<'_>,
 ) -> Result<ConsentHistoryItem, CoreError> {
-    let Some(grant) = grant_of(&event) else {
-        return Ok(ConsentHistoryItem::Other(event));
-    };
-    require_verified(&event, anchors, verify)?;
-    Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
-}
-
-fn grant_of(event: &Event) -> Option<ConsentGrantPayloadV1> {
     if event.event_type.as_str() != EVENT_TYPE_CONSENT_GRANTED_V1 {
-        return None;
+        return Ok(ConsentHistoryItem::Other(event));
     }
     let payload = event.payload.as_slice();
-    ConsentGrantPayloadV1::from_bytes(payload).ok()
+    let grant = ConsentGrantPayloadV1::from_bytes(payload)
+        .map_err(|_| CoreError::SignatureVerificationFailed)?;
+    require_verified(&event, anchors, verify)?;
+    Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
 }
 
 fn require_verified(
@@ -94,10 +89,16 @@ fn require_verified(
 ) -> Result<(), CoreError> {
     let range = SeqRange::bounded(event.seq, event.seq);
     let report = verify(range, std::slice::from_ref(event), anchors)?;
-    if report.range_claim() == TimelineSignedRangeClaimV1::Rejected {
-        Err(CoreError::SignatureVerificationFailed)
-    } else {
+    let accepted = matches!(
+        report.range_claim(),
+        TimelineSignedRangeClaimV1::ContiguousOnly
+            | TimelineSignedRangeClaimV1::CompleteBounded
+            | TimelineSignedRangeClaimV1::CompleteThroughHead
+    );
+    if accepted {
         Ok(())
+    } else {
+        Err(CoreError::SignatureVerificationFailed)
     }
 }
 
