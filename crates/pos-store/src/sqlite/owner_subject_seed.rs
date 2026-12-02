@@ -33,14 +33,14 @@ use crate::subject_data_consumer::{
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// Seeded retry identities start here, above the small ones the tests pick.
-const RETRY_BASE: u8 = 0x80;
+const RETRY_BASE: u64 = 0x80;
 
 /// The owner's write-side state shared by every value a fixture seeds.
 pub(super) struct OwnerSeedWriterV1 {
     state: tempfile::TempDir,
     mac_key: SubjectAppendMacKeyV1,
     latest: BTreeMap<TimelineId, EventId>,
-    retries: u8,
+    retries: u64,
 }
 
 /// One value to seed into the store file of `directory`.
@@ -82,7 +82,8 @@ impl OwnerSeedWriterV1 {
     /// Commit one value through the owner write API and return its Event.
     pub(super) fn append(&mut self, request: SeedAppendV1<'_>) -> TestResult<Event> {
         self.retries += 1;
-        let retry = [RETRY_BASE + self.retries; 32];
+        let mut retry = [0_u8; 32];
+        retry[..8].copy_from_slice(&(RETRY_BASE + self.retries).to_le_bytes());
         let predecessor = self.latest.get(&request.timeline).copied();
         let mac_key = &self.mac_key;
         let outcome = installed(request.directory, request.main, move |store| {
