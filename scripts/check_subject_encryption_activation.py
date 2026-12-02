@@ -29,7 +29,7 @@ from check_trusted_clock_port_impls import SKIPPED_PARTS, strip_comments
 TYPES = (
     "SubjectEncryptorLock",
     "acquire_gateway_consent_lease",
-    "mint_owner_consent_v2_permit",
+    "mint_owner_consent_permit",
     "destroy_subject_key",
     "VolatileSubjectNonceLedgerV1",
     # E15 (v): the real owner adapter, built as an `EnrollmentPort` or an

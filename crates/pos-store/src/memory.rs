@@ -79,7 +79,7 @@ use pos_core::{
     ManifestOwnerAdmissionCommitV1, ManifestOwnerAdmissionErrorV1,
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerLinkAncestorV1, ManifestOwnerLinkCutIdentityV1,
-    ManifestOwnerLinkReadPortV1, ManifestOwnerLinkSnapshotV1, OwnerConsentV2PermitV1, OwnerIdV1,
+    ManifestOwnerLinkReadPortV1, ManifestOwnerLinkSnapshotV1, OwnerConsentPermitV1, OwnerIdV1,
     PersistedAuthorityV1, PreparedArtifactRegistrationBatchV1, PreparedErasureCasV1,
     PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1, PreparedLocalCutOwnerCommitV1,
     PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
@@ -5796,10 +5796,7 @@ impl EventStore for MemoryStore {
         self.consent_permits.bind_gateway(permit)
     }
 
-    fn bind_owner_consent_v2_permit(
-        &mut self,
-        permit: OwnerConsentV2PermitV1,
-    ) -> Result<(), CoreError> {
+    fn bind_owner_consent_permit(&mut self, permit: OwnerConsentPermitV1) -> Result<(), CoreError> {
         self.consent_permits.bind_owner(permit)
     }
 

@@ -102,7 +102,7 @@ use pos_core::{
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerMemberLeafV1, ManifestOwnerPolicyCopiesV1,
     ManifestOwnerScopeMembersV1, ManifestOwnerTimelineAdmissionV1, ManifestSlotAdmissionReceiptV1,
-    ManifestSlotBindingV1, OwnerConsentV2PermitV1, OwnerIdV1, PersistedAuthorityV1, PluginId,
+    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PluginId,
     PreparedArtifactRegistrationBatchV1, PreparedArtifactRegistrationRecordV1,
     PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
     PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
@@ -6096,10 +6096,7 @@ impl EventStore for SqliteStore {
         self.consent_permits.bind_gateway(permit)
     }
 
-    fn bind_owner_consent_v2_permit(
-        &mut self,
-        permit: OwnerConsentV2PermitV1,
-    ) -> Result<(), CoreError> {
+    fn bind_owner_consent_permit(&mut self, permit: OwnerConsentPermitV1) -> Result<(), CoreError> {
         self.consent_permits.bind_owner(permit)
     }
 

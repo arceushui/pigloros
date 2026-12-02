@@ -1507,12 +1507,12 @@ fn resolve_import_event_key(
 
 /// The consent permit bound to one store adapter (ADR-137 L8). A store
 /// carries the Gateway's [`pos_core::ConsentAppendPermit`] or the owner's
-/// [`pos_core::OwnerConsentV2PermitV1`], never both, and each binding accepts
+/// [`pos_core::OwnerConsentPermitV1`], never both, and each binding accepts
 /// only the same permit again; the Memory and `SQLite` adapters share it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ConsentPermitBinding {
     gateway: Option<pos_core::ConsentAppendPermit>,
-    owner: Option<pos_core::OwnerConsentV2PermitV1>,
+    owner: Option<pos_core::OwnerConsentPermitV1>,
 }
 
 impl ConsentPermitBinding {
@@ -1534,10 +1534,10 @@ impl ConsentPermitBinding {
         )
     }
 
-    /// Bind the owner V2 consent permit.
+    /// Bind the owner consent permit.
     pub(crate) fn bind_owner(
         &mut self,
-        permit: pos_core::OwnerConsentV2PermitV1,
+        permit: pos_core::OwnerConsentPermitV1,
     ) -> Result<(), pos_core::CoreError> {
         bind_consent_permit_once(
             &mut self.owner,
