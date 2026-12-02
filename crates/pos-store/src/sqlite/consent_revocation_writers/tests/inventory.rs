@@ -1,9 +1,12 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I5 steps 3 and 4: the journal readback.
+//! The startup journal readback (steps 3 and 4).
 
 use pos_core::EventStore;
 
-use super::{generation, no_sleep, EntityId, Failure, Refusal, Request, Seq, TestResult, World};
+use super::{
+    commit_generation, generation, no_sleep, EntityId, Failure, Refusal, Request, Seq, TestResult,
+    TimelineId, World,
+};
 
 type Verdict = Result<(), Refusal>;
 
@@ -64,6 +67,52 @@ impl World {
     fn own_timeline(&self) -> String {
         self.timeline.to_string()
     }
+
+    /// Move the `Committed` row's fence off its Event, so only a frozen verdict verifies it.
+    fn move_fence(&self) -> TestResult {
+        self.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))
+    }
+
+    /// Record a `Pending` row for a fresh grant.
+    fn add_pending(&mut self) -> TestResult {
+        let grant_seq = self.grant()?;
+        self.intent(&self.request(grant_seq))?;
+        Ok(())
+    }
+
+    /// A fork child of the journal Timeline and the first grant's sequence.
+    fn fork_child(&mut self) -> Result<(TimelineId, u64), Failure> {
+        let first = self.grant()?;
+        self.grant_to(self.timeline, EntityId::new())?;
+        let child = self
+            .store
+            .fork(self.timeline, Seq::from_u64(2), "child")?
+            .id();
+        Ok((child, first))
+    }
+}
+
+/// The verdict for a `Committed` row whose Event does not confirm it and whose Timeline has a B6 row of `lifecycle`.
+fn frozen_verdict(lifecycle: i64) -> Result<Verdict, Failure> {
+    let (world, _) = World::revoked()?;
+    world.move_fence()?;
+    world.freeze(&world.own_timeline(), lifecycle)?;
+    Ok(world.verify())
+}
+
+/// The verdict for an undamaged `Committed` row whose Timeline has a B6 row of a code outside the table's range.
+fn malformed_verdict(lifecycle: i64) -> Result<Verdict, Failure> {
+    let (world, _) = World::revoked()?;
+    world.freeze_out_of_range(&world.own_timeline(), lifecycle)?;
+    Ok(world.verify())
+}
+
+/// The verdict for a pending row damaged by `sql`.
+fn pending_damaged(sql: &str) -> Result<Verdict, Failure> {
+    let mut world = World::new()?;
+    world.add_pending()?;
+    world.raw(sql)?;
+    Ok(world.verify())
 }
 
 fn damaged(sql: &str) -> Result<Verdict, Failure> {
@@ -76,8 +125,7 @@ fn damaged(sql: &str) -> Result<Verdict, Failure> {
 fn an_empty_journal_and_a_pending_row_verify() -> TestResult {
     let mut world = World::new()?;
     assert_eq!(world.verify(), Ok(()));
-    let grant_seq = world.grant()?;
-    world.intent(&world.request(grant_seq))?;
+    world.add_pending()?;
     assert_eq!(world.verify(), Ok(()));
     Ok(())
 }
@@ -92,8 +140,7 @@ fn a_committed_row_is_verified_by_its_event() -> TestResult {
 #[test]
 fn a_committed_row_and_a_pending_row_verify_together() -> TestResult {
     let (mut world, _) = World::revoked()?;
-    let second = world.grant()?;
-    world.intent(&world.request(second))?;
+    world.add_pending()?;
     assert_eq!(world.rows()?.len(), 2);
     assert_eq!(world.verify(), Ok(()));
     Ok(())
@@ -102,12 +149,7 @@ fn a_committed_row_and_a_pending_row_verify_together() -> TestResult {
 #[test]
 fn a_committed_row_on_a_fork_child_is_verified_in_the_child_segment() -> TestResult {
     let mut world = World::new()?;
-    let first = world.grant()?;
-    world.grant_to(world.timeline, EntityId::new())?;
-    let child = world
-        .store
-        .fork(world.timeline, Seq::from_u64(2), "child")?
-        .id();
+    let (child, first) = world.fork_child()?;
     assert!(World::committed(
         &world.revoke(&world.request_on(child, first))?
     ));
@@ -127,6 +169,7 @@ fn a_committed_row_its_event_does_not_confirm_is_an_incomplete_inventory() -> Te
         format!("{JOURNAL} timeline_id = '{OTHER_ULID}'"),
         "UPDATE events SET event_type = 'consent.granted.v1' WHERE seq = 2".to_owned(),
         "UPDATE events SET payload = x'00' WHERE seq = 2".to_owned(),
+        format!("UPDATE events SET entity_id = '{OTHER_ULID}' WHERE seq = 2"),
         "DELETE FROM events WHERE seq = 2".to_owned(),
     ];
     for damage in damages {
@@ -142,7 +185,7 @@ fn a_committed_row_its_event_does_not_confirm_is_an_incomplete_inventory() -> Te
 #[test]
 fn a_frozen_timeline_is_verified_by_its_b6_row_without_reading_the_event() -> TestResult {
     let (world, _) = World::revoked()?;
-    world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
+    world.move_fence()?;
     assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
     world.freeze(&world.own_timeline(), 2)?;
     assert_eq!(world.verify(), Ok(()));
@@ -150,20 +193,18 @@ fn a_frozen_timeline_is_verified_by_its_b6_row_without_reading_the_event() -> Te
 }
 
 #[test]
-fn every_frozen_lifecycle_code_verifies_and_codes_outside_2_to_6_do_not_freeze() -> TestResult {
-    for lifecycle in 3..=6 {
-        let (world, _) = World::revoked()?;
-        world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
-        world.freeze(&world.own_timeline(), lifecycle)?;
-        assert_eq!(world.verify(), Ok(()), "{lifecycle}");
+fn every_frozen_lifecycle_code_verifies() -> TestResult {
+    for lifecycle in 2..=6 {
+        assert_eq!(frozen_verdict(lifecycle)?, Ok(()), "{lifecycle}");
     }
-    for lifecycle in [1, 7] {
-        let (world, _) = World::revoked()?;
-        world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
-        world.freeze_out_of_range(&world.own_timeline(), lifecycle)?;
-        // The Event check would fail, so only a frozen verdict could verify.
+    Ok(())
+}
+
+#[test]
+fn a_b6_row_that_does_not_parse_fails_closed_for_an_undamaged_row() -> TestResult {
+    for lifecycle in [1, 7, 9] {
         assert_eq!(
-            world.verify(),
+            malformed_verdict(lifecycle)?,
             Err(Refusal::InventoryIncomplete),
             "{lifecycle}"
         );
@@ -172,18 +213,9 @@ fn every_frozen_lifecycle_code_verifies_and_codes_outside_2_to_6_do_not_freeze()
 }
 
 #[test]
-fn a_b6_row_of_another_timeline_does_not_freeze_this_one() -> TestResult {
+fn a_b6_row_with_a_short_request_id_fails_closed_for_an_undamaged_row() -> TestResult {
     let (world, _) = World::revoked()?;
-    world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
-    world.freeze(OTHER_ULID, 2)?;
-    assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
-    Ok(())
-}
-
-#[test]
-fn a_b6_row_with_a_short_request_id_does_not_freeze_the_timeline() -> TestResult {
-    let (world, _) = World::revoked()?;
-    world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
+    assert_eq!(world.verify(), Ok(()));
     world.raw(&format!(
         "{} VALUES ('{}', zeroblob(16), 2)",
         World::FENCE_INSERT,
@@ -194,11 +226,104 @@ fn a_b6_row_with_a_short_request_id_does_not_freeze_the_timeline() -> TestResult
 }
 
 #[test]
-fn a_b6_row_that_does_not_parse_fails_closed() -> TestResult {
+fn a_malformed_b6_row_beside_a_valid_one_fails_closed() -> TestResult {
     let (world, _) = World::revoked()?;
-    world.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))?;
-    world.freeze_out_of_range(&world.own_timeline(), 9)?;
+    world.move_fence()?;
+    world.freeze(&world.own_timeline(), 2)?;
+    assert_eq!(world.verify(), Ok(()));
+    world.raw(&format!(
+        "{} VALUES ('{}', randomblob(32), 9)",
+        World::FENCE_INSERT,
+        world.own_timeline()
+    ))?;
     assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
+    Ok(())
+}
+
+#[test]
+fn a_b6_row_of_another_timeline_does_not_freeze_this_one() -> TestResult {
+    let (world, _) = World::revoked()?;
+    world.move_fence()?;
+    world.freeze(OTHER_ULID, 2)?;
+    assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
+    Ok(())
+}
+
+#[test]
+fn a_timeline_the_gate_freezes_without_a_b6_row_is_an_incomplete_inventory() -> TestResult {
+    let (world, _) = World::revoked()?;
+    assert_eq!(world.verify(), Ok(()));
+    let gate = world.store.erasure_gate.clone().ok_or("no gate")?;
+    gate.freeze_timeline_for_test(world.timeline);
+    assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
+    world.move_fence()?;
+    world.freeze(&world.own_timeline(), 2)?;
+    assert_eq!(world.verify(), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn an_abort_check_runs_under_the_gate_too() -> TestResult {
+    let (world, _) = World::revoked()?;
+    world.raw(&format!(
+        "{JOURNAL} state = 3, event_id = NULL, abort_reason = 1, requested_fence = requested_fence + 5"
+    ))?;
+    assert_eq!(world.verify(), Ok(()));
+    let gate = world.store.erasure_gate.clone().ok_or("no gate")?;
+    gate.freeze_timeline_for_test(world.timeline);
+    assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
+    Ok(())
+}
+
+#[test]
+fn an_unbound_gate_never_begins_the_readback() -> TestResult {
+    let (mut world, _) = World::revoked()?;
+    assert_eq!(world.verify(), Ok(()));
+    world.store = world.store.without_erasure_gate();
+    assert_eq!(world.verify(), Err(Refusal::RetryBoundExhausted));
+    Ok(())
+}
+
+#[test]
+fn a_row_of_an_earlier_generation_verifies_after_the_lease_moves_on() -> TestResult {
+    let (world, _) = World::revoked()?;
+    commit_generation(&world.store, 2)?;
+    assert_eq!(
+        world
+            .store
+            .verify_consent_revocation_journal(world.g2, &mut no_sleep),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pending_row_with_terminal_fields_is_corrupt() -> TestResult {
+    let event = format!("{JOURNAL} event_id = '{OTHER_ULID}'");
+    let abort = format!("{JOURNAL} abort_reason = 1");
+    for damage in [event, abort] {
+        assert_eq!(pending_damaged(&damage)?, Err(Refusal::Corrupt), "{damage}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_pending_row_is_corrupt() -> TestResult {
+    let mut world = World::new()?;
+    world.add_pending()?;
+    assert_eq!(world.verify(), Ok(()));
+    world.raw(
+        "DROP INDEX consent_revocation_single_pending;
+         INSERT INTO consent_revocation_journal (journal_seq, operation_id, generation,
+             timeline_id, subject_id, grantee_id, grant_seq, requested_fence,
+             binding_digest, state, abort_reason, event_id)
+         SELECT journal_seq + 10, randomblob(16), generation, timeline_id,
+             subject_id, grantee_id, grant_seq, requested_fence, binding_digest, state,
+             abort_reason, event_id
+         FROM consent_revocation_journal LIMIT 1",
+    )?;
+    assert_eq!(world.rows()?.len(), 2);
+    assert_eq!(world.verify(), Err(Refusal::Corrupt));
     Ok(())
 }
 

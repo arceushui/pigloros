@@ -220,6 +220,21 @@ impl World {
         self.append(request, operation_id, fence)
     }
 
+    /// A `Pending` row for a fresh grant and the append that completes it.
+    fn pending_append(&mut self) -> Result<ConsentRevocationAppendRequestV1, Failure> {
+        let grant_seq = self.grant()?;
+        let request = self.request(grant_seq);
+        let (operation_id, fence) = self.intent(&request)?;
+        self.append_request(&request, operation_id, fence)
+    }
+
+    /// Assert that no append wrote anything: one `Pending` row and no revocation Event.
+    fn assert_untouched(&self) -> TestResult {
+        assert_eq!(self.rows()?, vec![(1, None)]);
+        assert_eq!(self.revoked_events()?, 0);
+        Ok(())
+    }
+
     fn rows(&self) -> Result<Rows, Failure> {
         let mut statement = self.store.conn.prepare(
             "SELECT state, abort_reason FROM consent_revocation_journal ORDER BY journal_seq",
@@ -684,19 +699,34 @@ fn a_row_of_another_timeline_is_corrupt() -> TestResult {
 #[test]
 fn unavailable_containment_is_retried_on_the_schedule_and_never_indeterminate() -> TestResult {
     let mut world = World::new()?;
-    let grant_seq = world.grant()?;
-    let request = world.request(grant_seq);
-    let (operation_id, fence) = world.intent(&request)?;
+    let append = world.pending_append()?;
     world.store = world.store.without_erasure_gate();
-    let append = world.append_request(&request, operation_id, fence)?;
     let mut sleeps = Vec::new();
     let outcome = world
         .store
         .append_consent_revocation(&append, world.g1, &mut |delay| sleeps.push(delay));
     assert_eq!(outcome, Err(Refusal::RetryBoundExhausted));
     assert_eq!(sleeps, millis(&BACKOFF_MILLIS));
-    assert_eq!(world.rows()?, vec![(1, None)]);
-    assert_eq!(world.revoked_events()?, 0);
+    world.assert_untouched()
+}
+
+#[test]
+fn a_data_version_that_moved_inside_the_transaction_never_began() -> TestResult {
+    let mut world = World::new()?;
+    let append = world.pending_append()?;
+    world.store.erasure_inventory_data_version += 1;
+    let stale = run_transaction(&world.store.conn, |conn| {
+        world.store.append_body(conn, &append, world.g1)
+    });
+    assert!(matches!(stale, Err(Attempt::NeverBegan)));
+    world.assert_untouched()?;
+    world.store.erasure_inventory_data_version -= 1;
+    let current = run_transaction(&world.store.conn, |conn| {
+        world.store.append_body(conn, &append, world.g1)
+    });
+    assert!(current.is_ok());
+    assert_eq!(world.rows()?, vec![(2, None)]);
+    assert_eq!(world.revoked_events()?, 1);
     Ok(())
 }
 
