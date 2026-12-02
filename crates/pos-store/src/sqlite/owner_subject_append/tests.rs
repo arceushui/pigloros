@@ -903,8 +903,24 @@ fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
     closed(store)
 }
 
+fn full_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    seeded_registry(&seed.owner, &seed.gateway)
+}
+
+fn commits_with_registry(registry_of: RegistryOf) -> TestResult {
+    let mut seed = seed()?;
+    replace_registry(&mut seed, registry_of)?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let first = weight_set("first");
+    let request = write(world.timeline, &first, 1, None);
+    committed(world.append(&mut store, &request))?;
+    closed(store)
+}
+
 #[test]
 fn a_registry_without_this_epochs_exact_key_refuses_and_spends_no_counter() -> TestResult {
+    commits_with_registry(full_registry)?;
     refused_as_not_active(signing_only_registry)?;
     refused_as_not_active(other_root_registry)
 }
