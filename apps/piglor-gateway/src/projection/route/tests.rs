@@ -339,12 +339,12 @@ async fn a_frozen_timeline_is_a_403_deleted() {
     drop(served);
 }
 
-#[tokio::test]
-async fn a_fold_over_its_byte_budget_is_a_409_that_cannot_be_retried() {
-    let response = GatewayError::ProjectionFoldTooLarge { maximum: 7 }.into_response();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let bytes = must(axum::body::to_bytes(response.into_body(), 1 << 20).await);
-    let body: Value = must(serde_json::from_slice(&bytes));
+#[test]
+fn a_fold_over_its_byte_budget_is_a_409_that_cannot_be_retried() {
+    let problem =
+        crate::problem::ProblemV1::from(GatewayError::ProjectionFoldTooLarge { maximum: 7 });
+    assert_eq!(problem.status(), StatusCode::CONFLICT);
+    let body = problem.body("/v1/timelines/{timeline_id}/projection");
     assert_eq!(body["code"], "resource-limit-exceeded");
     assert_eq!(body["retryable"], false);
     let late = GatewayError::EventReadTimeExceeded { maximum_micros: 1 }.into_response();
