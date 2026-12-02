@@ -2,14 +2,17 @@
 //! The Gateway signature on the revocation Event, and its admission under the erasure fence.
 
 use pos_core::{
-    CanonicalBytes, CoreError, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Signature, TimelineEventEnvelopeV1,
+    deletion_receipt, CanonicalBytes, CoreError, Event, EventStore, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, SeqRange, Signature,
+    TimelineEventEnvelopeV1, TimelineEventVerificationV1, TimelineId,
 };
-use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
+use pos_crypto::key_roles::{
+    sign_timeline_event_for_registered_role, verify_committed_timeline_event_v1, SigningKeyMaterial,
+};
 
 use super::{
     no_sleep, ConsentRevocationAppendRequestV1, ConsentRevocationSigningV1, EntityId, Failure,
-    Outcome, Refusal, Request, Seq, TestResult, World,
+    Outcome, Refusal, Request, Seq, TestResult, World, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
 type Sign<'a> = &'a dyn Fn(
@@ -65,6 +68,36 @@ impl World {
             .append_consent_revocation(append, &signing, self.g1, &mut no_sleep)
     }
 
+    /// The committed revocation Event on `timeline` verifies against the registry and the
+    /// Gateway anchor, and the same Event with a zeroed signature does not.
+    fn assert_signed_revocation(&self, timeline: TimelineId) -> TestResult {
+        let registry = self.store.load_key_registry()?;
+        let revoked = Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1);
+        let events = self.store.read(timeline, SeqRange::all())?;
+        let event = events
+            .iter()
+            .find(|event| event.event_type == revoked)
+            .ok_or("no revocation Event")?;
+        let anchor = (self.identity, self.material.public_verification_key());
+        let verify = |event: &Event| {
+            verify_committed_timeline_event_v1(event, registry.as_ref(), Some(anchor))
+        };
+        assert_eq!(verify(event), TimelineEventVerificationV1::Verified);
+        let mut forged = event.clone();
+        forged.signature = Some(Signature::from_bytes([0; 64]));
+        assert_eq!(verify(&forged), TimelineEventVerificationV1::Invalid);
+        Ok(())
+    }
+
+    /// The destruction request for the Gateway's signing identity.
+    fn destruction(&self) -> KeyDestructionRequestV1 {
+        KeyDestructionRequestV1::new(
+            self.identity,
+            self.material.material_digest(),
+            Hash::from_bytes([93; 32]),
+        )
+    }
+
     /// The rows the refused append left behind: still `Pending`, with no Event.
     fn assert_still_pending(&self) -> TestResult {
         assert_eq!(self.rows()?, vec![(1, None)]);
@@ -83,14 +116,7 @@ fn the_revocation_is_signed_by_the_registered_gateway_identity() -> TestResult {
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     assert!(World::committed(&world.revoke(&request)?));
-    let signed = format!(
-        "SELECT count(*) FROM events
-         WHERE event_type = 'consent.revoked.v1' AND signature IS NOT NULL
-           AND signature_owner_id = 'gateway-signer' AND signature_role = {}
-           AND signature_epoch = 1",
-        KeyRoleV1::TimelineIntegritySigning.code()
-    );
-    assert_eq!(world.count(&signed)?, 1);
+    world.assert_signed_revocation(world.timeline)?;
     assert_eq!(
         world.count("SELECT count(*) FROM events WHERE signature IS NULL")?,
         1
@@ -144,16 +170,71 @@ fn a_rotated_away_identity_refuses_until_the_new_epoch_signs() -> TestResult {
 fn an_identity_pending_destruction_refuses() -> TestResult {
     let mut world = World::new()?;
     let (_, append) = world.pending()?;
-    world
-        .store
-        .begin_key_registry_destruction(KeyDestructionRequestV1::new(
-            world.identity,
-            world.material.material_digest(),
-            Hash::from_bytes([93; 32]),
-        ))?;
+    let request = world.destruction();
+    world.store.begin_key_registry_destruction(request)?;
     assert_eq!(
         world.append_as(&append, world.g1),
         Err(Refusal::SigningIdentityUnavailable)
+    );
+    world.assert_still_pending()
+}
+
+#[test]
+fn a_destroyed_identity_refuses() -> TestResult {
+    let mut world = World::new()?;
+    let (_, append) = world.pending()?;
+    let request = world.destruction();
+    world.store.begin_key_registry_destruction(request)?;
+    world
+        .store
+        .complete_key_registry_destruction(request, deletion_receipt(&request))?;
+    assert_eq!(
+        world.append_as(&append, world.g1),
+        Err(Refusal::SigningIdentityUnavailable)
+    );
+    world.assert_still_pending()
+}
+
+#[test]
+fn a_corrupt_registry_is_indeterminate_not_an_unavailable_identity() -> TestResult {
+    let mut world = World::new()?;
+    let (_, append) = world.pending()?;
+    world
+        .store
+        .conn
+        .execute_batch("UPDATE key_registry SET state_cbor = x'ff'")?;
+    assert_eq!(
+        world.append_as(&append, world.g1),
+        Err(Refusal::Indeterminate)
+    );
+    world.assert_still_pending()
+}
+
+#[test]
+fn an_identity_that_cannot_sign_a_timeline_is_indeterminate() -> TestResult {
+    let mut world = World::new()?;
+    let (_, append) = world.pending()?;
+    let sign = signer(&world.material);
+    assert_eq!(
+        world.append_signing(&append, gateway_identity(0), &world.material, &sign),
+        Err(Refusal::Indeterminate)
+    );
+    world.assert_still_pending()?;
+    assert!(World::committed(&world.append_as(&append, world.g1)));
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_chain_head_is_indeterminate() -> TestResult {
+    let mut world = World::new()?;
+    let (_, append) = world.pending()?;
+    world
+        .store
+        .conn
+        .execute_batch("UPDATE timelines SET chain_head = x'00'")?;
+    assert_eq!(
+        world.append_as(&append, world.g1),
+        Err(Refusal::Indeterminate)
     );
     world.assert_still_pending()
 }
@@ -214,7 +295,11 @@ fn a_frozen_timeline_takes_the_signed_revocation_and_still_refuses_a_grant() -> 
     let (operation_id, fence) = world.intent(&request)?;
     let gate = world.store.erasure_gate.clone().ok_or("no gate")?;
     gate.freeze_timeline_for_test(world.timeline);
-    assert!(world.grant().is_err());
+    let refusal = world.grant().err().ok_or("grant on a frozen Timeline")?;
+    assert!(matches!(
+        refusal.downcast_ref::<CoreError>(),
+        Some(CoreError::ErasureAccessFrozen)
+    ));
     let outcome = world.append(&request, operation_id, fence)?;
     assert!(World::committed(&outcome));
     assert_eq!(world.revoked_events()?, 1);
@@ -232,12 +317,12 @@ fn a_signed_revocation_on_a_fork_child_records_its_logical_coordinate() -> TestR
         .id();
     let request = world.request_on(child, first);
     assert!(World::committed(&world.revoke(&request)?));
-    let (local, logical, signed): (i64, i64, bool) = world.store.conn.query_row(
-        "SELECT seq, origin_logical_seq, signature IS NOT NULL FROM events
+    let (local, logical): (i64, i64) = world.store.conn.query_row(
+        "SELECT seq, origin_logical_seq FROM events
          WHERE timeline_id = ?1 AND event_type = 'consent.revoked.v1'",
         [child.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    assert_eq!((local, logical, signed), (1, 3, true));
-    Ok(())
+    assert_eq!((local, logical), (1, 3));
+    world.assert_signed_revocation(child)
 }

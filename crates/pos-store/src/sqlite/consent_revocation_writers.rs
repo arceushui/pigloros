@@ -162,7 +162,7 @@ const fn require(condition: bool, refusal: Refusal) -> Result<(), Refusal> {
     }
 }
 
-/// Run `effect` under the revocation append fence and keep its value (ADR-137 E1, I4).
+/// Run `effect` under the revocation append fence and keep its value.
 ///
 /// Only a refusal of the fence itself is an error here, so containment that
 /// turns unavailable after the effect committed cannot discard the committed
