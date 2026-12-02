@@ -469,11 +469,17 @@ fn node_facts(record: &CommunityCandidateRecordV1) -> Fallible<Option<(NodeKind,
 }
 
 fn lane_of(magic: [u8; 4], node: Option<(NodeKind, Reference)>) -> Lane {
-    match (&magic, node) {
-        (b"CIV1" | b"CRR1", _) => REPLAY,
-        (b"CAT1", _) => TRACE,
-        (_, Some((NodeKind::Measurement, _))) => MEASURED,
-        (_, Some((NodeKind::Annotation, _))) => ANNOTATED,
+    match &magic {
+        b"CIV1" | b"CRR1" => REPLAY,
+        b"CAT1" => TRACE,
+        _ => node_lane(node),
+    }
+}
+
+fn node_lane(node: Option<(NodeKind, Reference)>) -> Lane {
+    match node.map(|(kind, _)| kind) {
+        Some(NodeKind::Measurement) => MEASURED,
+        Some(NodeKind::Annotation) => ANNOTATED,
         _ => EXECUTION,
     }
 }
@@ -549,13 +555,30 @@ fn kept_for(items: &[Item], kept: &[u8]) -> Vec<Kept> {
         .collect()
 }
 
-/// The records of one pass of `shapes`, with `kept` members not invoked.
-fn base_of(shapes: &[Shape], kept: &[u8]) -> Fallible<Plan> {
-    let owned = owned(shapes)?;
-    let parts = parts(&owned)?;
-    let (invoked_ranks, kept_ranks) = ranks_of(&parts, kept);
-    let members = member_inputs(shapes, &parts, &invoked_ranks);
+fn prior_of(required: &[Reference]) -> CommunityPassPriorV1<'_> {
+    CommunityPassPriorV1 {
+        graph_counts: pos_core::community_lifecycle::CommunityGraphCountsV1 {
+            registrations: 20,
+            edges: 30,
+            keys: 3,
+            maximum_depth: 4,
+            registration_bytes: 4_000,
+            artifact_bytes: 90_000,
+        },
+        new_keys: 2,
+        required_nodes: required,
+    }
+}
+
+fn candidate_of(
+    shapes: &[Shape],
+    parts: &Parts<'_>,
+    kept: &[u8],
+) -> Fallible<CommunityPassCandidateV1> {
+    let (invoked_ranks, kept_ranks) = ranks_of(parts, kept);
+    let members = member_inputs(shapes, parts, &invoked_ranks);
     let retained = kept_members(kept, &kept_ranks);
+    let required = [native(100), native(2), native(101)];
     let input = CommunityPassCandidateInputV1 {
         store_incarnation: INCARNATION,
         reservation: reservation()?,
@@ -568,72 +591,102 @@ fn base_of(shapes: &[Shape], kept: &[u8]) -> Fallible<Plan> {
             simulation_time: SIMULATION,
             event_logical_head: Seq::from_u64(9),
         },
-        prior: CommunityPassPriorV1 {
-            graph_counts: pos_core::community_lifecycle::CommunityGraphCountsV1 {
-                registrations: 20,
-                edges: 30,
-                keys: 3,
-                maximum_depth: 4,
-                registration_bytes: 4_000,
-                artifact_bytes: 90_000,
-            },
-            new_keys: 2,
-            required_nodes: &[native(100), native(2), native(101)],
-        },
+        prior: prior_of(&required),
         event_draft_materialization: materialization(),
     };
-    let candidate = CommunityPassCandidateV1::build(&input)?;
-    let recording = candidate.replay_recording(&empty_plan(shapes.len()))?;
-    let mut items = Vec::new();
-    for (closure, prepared) in parts.closures.iter().zip(&parts.prepared) {
-        items.push(plain_item(
+    Ok(CommunityPassCandidateV1::build(&input)?)
+}
+
+/// The prepared invocations and the candidate's records, in dependency order.
+fn items_of(
+    parts: &Parts<'_>,
+    candidate: &CommunityPassCandidateV1,
+    shapes: usize,
+) -> Fallible<Vec<Item>> {
+    let recording = candidate.replay_recording(&empty_plan(shapes))?;
+    let mut items: Vec<Item> = (parts.closures.iter().zip(&parts.prepared))
+        .flat_map(|(closure, prepared)| prepared_items(closure, prepared))
+        .collect();
+    for record in candidate.records().chain(std::iter::once(&recording)) {
+        items.push(item_of(record)?);
+    }
+    Ok(items)
+}
+
+fn prepared_items(
+    closure: &CommunitySourceClosureV1<'_>,
+    prepared: &CommunityPreparedInvocationV1<'_>,
+) -> [Item; 2] {
+    [
+        plain_item(
             *b"CIR1",
             Kind::ExecutionProvenance,
             &closure.to_canonical_cbor(),
             closure.digest(),
             Vec::new(),
-        ));
-        items.push(plain_item(
+        ),
+        plain_item(
             *b"CIN1",
             Kind::PreparedInvocation,
             &prepared.to_canonical_cbor(),
             prepared.digest(),
             vec![(*b"CIR1", closure.digest())],
-        ));
-    }
-    for record in candidate.records().chain(std::iter::once(&recording)) {
-        items.push(item_of(record)?);
-    }
-    let kept_records = kept_for(&items, kept);
-    let spares = spares_of(&parts)?;
+        ),
+    ]
+}
+
+fn pass_facts() -> Fallible<Facts> {
+    Ok(Facts {
+        pass_key: pass_key()?,
+        profile: hash(64),
+        producer: PRODUCER,
+        owner: hash(MEMBER_OWNER),
+        cover: hash(70),
+        provenance: hash(72),
+        authorization: hash(71),
+        current: hash(61),
+        expected: hash(61),
+    })
+}
+
+/// The records of one pass of `shapes`, with `kept` members not invoked.
+fn base_of(shapes: &[Shape], kept: &[u8]) -> Fallible<Plan> {
+    let owned = owned(shapes)?;
+    let parts = parts(&owned)?;
+    let candidate = candidate_of(shapes, &parts, kept)?;
+    let items = items_of(&parts, &candidate, shapes.len())?;
+    planned(&parts, &candidate, items, kept)
+}
+
+fn planned(
+    parts: &Parts<'_>,
+    candidate: &CommunityPassCandidateV1,
+    items: Vec<Item>,
+    kept: &[u8],
+) -> Fallible<Plan> {
     Ok(Plan {
+        kept: kept_for(&items, kept),
         items,
-        kept: kept_records,
         root: candidate.graph_root().to_vec(),
         head: candidate.selected_head().to_vec(),
-        facts: Facts {
-            pass_key: pass_key()?,
-            profile: hash(64),
-            producer: PRODUCER,
-            owner: hash(MEMBER_OWNER),
-            cover: hash(70),
-            provenance: hash(72),
-            authorization: hash(71),
-            current: hash(61),
-            expected: hash(61),
-        },
-        members: parts
-            .bindings
-            .iter()
+        facts: pass_facts()?,
+        members: (parts.bindings.iter())
             .map(CommunityMemberBindingV1::digest)
             .collect(),
-        spares,
+        spares: spares_of(parts)?,
     })
 }
 
 /// Records of the first member that differ in one fact.
 fn spares_of(parts: &Parts<'_>) -> Fallible<BTreeMap<&'static str, Vec<u8>>> {
-    let other = CommunityPassKeyV1::new(T, G, 6)?;
+    let mut spares = BTreeMap::new();
+    spares.extend(spare_steps(parts)?);
+    spares.insert("cin1-timeline", spare_prepared(parts)?);
+    spares.insert("cir1-generation", spare_closure()?);
+    Ok(spares)
+}
+
+fn spare_steps(parts: &Parts<'_>) -> Fallible<[(&'static str, Vec<u8>); 2]> {
     let step = |pass: CommunityPassKeyV1, horizon: u64| {
         CommunityInvocationStepV1::new(
             pass,
@@ -644,20 +697,26 @@ fn spares_of(parts: &Parts<'_>) -> Fallible<BTreeMap<&'static str, Vec<u8>>> {
         )
         .map(|step| step.to_canonical_cbor().to_vec())
     };
-    let mut spares = BTreeMap::new();
-    spares.insert("cpi1-pass", step(other, GENERATION_HORIZON)?);
-    spares.insert("cpi1-horizon", step(pass_key()?, GENERATION_HORIZON - 1)?);
+    Ok([
+        (
+            "cpi1-pass",
+            step(CommunityPassKeyV1::new(T, G, 6)?, GENERATION_HORIZON)?,
+        ),
+        ("cpi1-horizon", step(pass_key()?, GENERATION_HORIZON - 1)?),
+    ])
+}
+
+fn spare_prepared(parts: &Parts<'_>) -> Fallible<Vec<u8>> {
     let mut fields = *parts.prepared[0].as_input();
     fields.timeline_position.timeline_id = [9; 16];
-    spares.insert(
-        "cin1-timeline",
-        CommunityPreparedInvocationV1::new(fields)?
-            .to_canonical_cbor()
-            .to_vec(),
-    );
+    Ok(CommunityPreparedInvocationV1::new(fields)?
+        .to_canonical_cbor()
+        .to_vec())
+}
+
+fn spare_closure() -> Fallible<Vec<u8>> {
     let list = refs(&shape(0, 1, 0));
-    spares.insert(
-        "cir1-generation",
+    Ok(
         CommunitySourceClosureV1::new(CommunitySourceClosureInputV1 {
             timeline: T,
             generation: [9; 16],
@@ -666,8 +725,7 @@ fn spares_of(parts: &Parts<'_>) -> Fallible<BTreeMap<&'static str, Vec<u8>>> {
         })?
         .to_canonical_cbor()
         .to_vec(),
-    );
-    Ok(spares)
+    )
 }
 
 fn base() -> Fallible<Plan> {
@@ -1039,7 +1097,6 @@ enum Edit {
     Kind(NodeKind, [u8; 4]),
 }
 
-/// The node with one field edited.
 /// The direct inputs of an index with each native node in `store`.
 fn rehomed(index: CommunityInputIndexV1<'_>, store: [u8; 16]) -> Vec<Typed<'_>> {
     match index {
@@ -1058,58 +1115,82 @@ fn rehomed(index: CommunityInputIndexV1<'_>, store: [u8; 16]) -> Vec<Typed<'_>> 
     }
 }
 
-fn edited(bytes: &[u8], edit: &Edit) -> Fallible<(Vec<u8>, Reference)> {
-    let node = CommunityNativeNodeV1::from_canonical_cbor(bytes)?;
-    let mut fields = *node.as_input();
-    let natives: Vec<Typed<'_>>;
+/// The direct inputs an edit sets, when it sets any.
+fn direct_of<'a>(index: CommunityInputIndexV1<'a>, edit: &'a Edit) -> Option<Vec<Typed<'a>>> {
+    match edit {
+        Edit::Store(store) => Some(rehomed(index, *store)),
+        Edit::Natives(list) => Some(list.iter().copied().map(Typed::Native).collect()),
+        Edit::Inputs(list) => Some(list.clone()),
+        _ => None,
+    }
+}
+
+/// The index regrouped over `list`, with the leaf total it had.
+fn regrouped<'a>(
+    index: CommunityInputIndexV1<'a>,
+    list: &'a [Reference],
+) -> CommunityInputIndexV1<'a> {
+    let total = match index {
+        CommunityInputIndexV1::Grouped {
+            total_leaf_count, ..
+        } => total_leaf_count,
+        _ => 0,
+    };
+    CommunityInputIndexV1::Grouped {
+        groups: CommunityNativeNodeReferencesV1::from_references(list),
+        total_leaf_count: total,
+    }
+}
+
+fn edit_coordinates(fields: &mut CommunityNativeNodeInputV1<'_>, edit: &Edit) {
     match edit {
         Edit::Ordinal(ordinal) => fields.node_ordinal = *ordinal,
-        Edit::Store(store) => {
-            fields.store_incarnation = *store;
-            natives = rehomed(fields.input_index, *store);
-            fields.input_index =
-                CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&natives));
-        }
+        Edit::Store(store) => fields.store_incarnation = *store,
         Edit::Producer(producer) => fields.producer_ordinal = *producer,
+        _ => {}
+    }
+}
+
+fn edit_commitments(fields: &mut CommunityNativeNodeInputV1<'_>, edit: &Edit) {
+    match edit {
         Edit::Scope(scope) => fields.scope_binding_digest = *scope,
         Edit::Authorization(digest) => fields.authorization_digest = *digest,
         Edit::Provenance(digest) => fields.provenance_digest = *digest,
+        _ => {}
+    }
+}
+
+fn edit_content(fields: &mut CommunityNativeNodeInputV1<'_>, edit: &Edit) {
+    match edit {
         Edit::Horizon(horizon) => fields.evidence_not_after_micros = *horizon,
         Edit::Class(class) => fields.dependency_class = *class,
-        Edit::Natives(list) => {
-            natives = list.iter().copied().map(Typed::Native).collect();
-            fields.input_index =
-                CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&natives));
-        }
-        Edit::Inputs(list) => {
-            fields.input_index =
-                CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(list));
-        }
-        Edit::Groups(list) => {
-            let total = match fields.input_index {
-                CommunityInputIndexV1::Grouped {
-                    total_leaf_count, ..
-                } => total_leaf_count,
-                _ => 0,
-            };
-            fields.input_index = CommunityInputIndexV1::Grouped {
-                groups: CommunityNativeNodeReferencesV1::from_references(list),
-                total_leaf_count: total,
-            };
-        }
-        Edit::Content(digest) => {
-            fields.content = CommunityContentReferenceV1 {
-                logical_digest: *digest,
-                ..fields.content
-            };
-        }
-        Edit::Kind(kind, magic) => {
-            fields.kind = *kind;
-            fields.content = CommunityContentReferenceV1 {
-                record_magic: *magic,
-                ..fields.content
-            };
-        }
+        Edit::Content(digest) => fields.content.logical_digest = *digest,
+        _ => {}
+    }
+}
+
+fn edit_kind(fields: &mut CommunityNativeNodeInputV1<'_>, edit: &Edit) {
+    if let Edit::Kind(kind, magic) = edit {
+        fields.kind = *kind;
+        fields.content.record_magic = *magic;
+    }
+}
+
+/// The node with one field edited.
+fn edited(bytes: &[u8], edit: &Edit) -> Fallible<(Vec<u8>, Reference)> {
+    let node = CommunityNativeNodeV1::from_canonical_cbor(bytes)?;
+    let mut fields = *node.as_input();
+    edit_coordinates(&mut fields, edit);
+    edit_commitments(&mut fields, edit);
+    edit_content(&mut fields, edit);
+    edit_kind(&mut fields, edit);
+    let direct = direct_of(fields.input_index, edit);
+    if let Some(list) = &direct {
+        fields.input_index =
+            CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(list));
+    }
+    if let Edit::Groups(list) = edit {
+        fields.input_index = regrouped(fields.input_index, list);
     }
     let made = CommunityNativeNodeV1::new(fields)?;
     Ok((made.to_canonical_cbor().to_vec(), made.reference()))
@@ -1126,6 +1207,10 @@ fn restep(plan: &mut Plan, step: Reference) -> TestResult {
 fn forge_step(plan: &mut Plan, from: &[u8], to: &[u8]) -> TestResult {
     let old = plan.items[plan.at(*b"CPI1")?].digest;
     let new = plan.patch(*b"CPI1", from, to)?;
+    renamed_step(plan, old, new)
+}
+
+fn renamed_step(plan: &mut Plan, old: Hash, new: Hash) -> TestResult {
     let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Content(new))?;
     let revision = plan.patch(*b"CSR1", old.as_bytes(), new.as_bytes())?;
     plan.edit_node(NodeKind::StateRevision, &Edit::Content(revision))?;
@@ -1148,7 +1233,19 @@ fn forge_evidence(plan: &mut Plan, from: &[u8], to: &[u8]) -> TestResult {
 
 /// The CSH1 with one fact changed, and the CGR1 naming it.
 fn rehead(plan: &mut Plan, frontier: Option<CommunityPassFrontierV1>, more: bool) -> TestResult {
-    let head = CommunitySelectedHeadV1::from_canonical_cbor(&plan.head)?;
+    let bytes = rebuilt_head(&plan.head, frontier, more)?;
+    let digest = domain_digest(*b"CSH1", &bytes)?;
+    plan.root = rerooted(&plan.root, digest)?;
+    plan.head = bytes;
+    Ok(())
+}
+
+fn rebuilt_head(
+    head: &[u8],
+    frontier: Option<CommunityPassFrontierV1>,
+    more: bool,
+) -> Fallible<Vec<u8>> {
+    let head = CommunitySelectedHeadV1::from_canonical_cbor(head)?;
     let fields = head.as_input();
     let mut members: Vec<CommunityMemberHeadV1> = fields.member_heads.iter().collect();
     if more {
@@ -1166,16 +1263,16 @@ fn rehead(plan: &mut Plan, frontier: Option<CommunityPassFrontierV1>, more: bool
         profile_digest: fields.profile_digest,
         host_progress_digest: fields.host_progress_digest,
     })?;
-    let bytes = made.to_canonical_cbor().to_vec();
-    let digest = domain_digest(*b"CSH1", &bytes)?;
-    plan.head = bytes;
-    let root = CommunityGraphRootV1::from_canonical_cbor(&plan.root)?;
+    Ok(made.to_canonical_cbor().to_vec())
+}
+
+fn rerooted(root: &[u8], head_digest: Hash) -> Fallible<Vec<u8>> {
+    let root = CommunityGraphRootV1::from_canonical_cbor(root)?;
     let moved = CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
-        selected_head_digest: digest,
+        selected_head_digest: head_digest,
         ..*root.as_input()
     })?;
-    plan.root = moved.to_canonical_cbor().to_vec();
-    Ok(())
+    Ok(moved.to_canonical_cbor().to_vec())
 }
 
 /// What an Annotation CPN1 and its CAT1 bind.
