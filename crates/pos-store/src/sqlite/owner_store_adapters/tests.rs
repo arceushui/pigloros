@@ -326,12 +326,7 @@ fn a_malformed_stored_receipt_is_refused_by_the_lookup() -> TestResult {
             "INSERT INTO subject_data_append_receipts
              (operation_key, subject_owner_id, request_digest, event_id, expires_at)
              VALUES (?1, ?2, ?3, ?4, 1)",
-            rusqlite::params![
-                KEY_A.to_vec(),
-                owner(3),
-                DIGEST_A.to_vec(),
-                "not-an-event-id"
-            ],
+            rusqlite::params![KEY_A.to_vec(), owner(3), DIGEST_A.to_vec(), "U".repeat(26)],
         )?;
         assert_eq!(
             lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
