@@ -37,7 +37,7 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}"
 PRODUCER_SHA256 = {
     "scripts/check_asan_ci_policy.py": "38c9cfe3e02ad74607790c59d2981943a772e6fcd5c67ff83c26bbdd974420e4",
     "scripts/ci_stage_policy.py": "1ff0e611958501bfef1bfb54ea4016c129ed717d01de23a51cf8f7bf2cfd373e",
-    "scripts/check_owner_runtime_custody_policy.py": "560aed1fd4634593a4027525642315740f7525a80cacb880249fd595e38fe02c",
+    "scripts/check_owner_runtime_custody_policy.py": "944afcaf83ff40b05c867c1ef59aeae124824b1e2cc3ca605f901cbf0f1a1563",
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
@@ -48,7 +48,7 @@ PRODUCER_SHA256 = {
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
     "deploy/nixos/qemu-evidence/guest.nix": "e7066879731d9f335a00b8d16a7a79fb320476d3b879962a0b6fc1e36e62c57a",
     "deploy/nixos/qemu-evidence/collect-evidence.sh": "475f7a7fcaa2431d2d1f42cc05ef81f960ef6cc98f6a2728ef91301527244288",
-    "deploy/nixos/qemu-evidence/build-images.sh": "a8be58ad9c58a3cd6ed4d4120aab8a632463c466dff385e1f038edb98e0b9672",
+    "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt": "baf9bb141cf6c289964a6bf0e07cb5490be7ecc78bba27cdca484c3a73ba547d",

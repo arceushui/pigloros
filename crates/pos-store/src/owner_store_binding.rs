@@ -1,7 +1,7 @@
 #![cfg(any(test, feature = "test-support"))]
 //! ADR-123 §4–§6 qualified owner-store binding (Redmine #1547).
 //!
-//! [`QualifiedSqliteStoreV1::open`] is the owner's qualified constructor. Under
+//! `QualifiedSqliteStoreV1::open` is the owner's qualified constructor. Under
 //! shared ADR-121 admission and the ADR-123 filesystem interlock it screens
 //! every existing main/WAL/SHM entry, provisions missing companions as empty
 //! private files, opens the installed main file read-write without following
@@ -89,6 +89,13 @@ pub enum OwnerStoreBindingErrorV1 {
     /// refuses owner readiness (ADR-110 E20 LC3). The connection was closed.
     #[error("protected owner store mode binding refused")]
     ModeBinding(GatewayModeBindingErrorV1),
+    /// The proven main identity differs from the root guard's pre-screen key
+    /// (ADR-123 Amendment 1 §5). Managed disposal of the connection was
+    /// proven: witnesses rechecked, connection closed under the interlock and
+    /// the identity claim released. Schema validation and the mode binding
+    /// did not run. It carries no identity, path or count.
+    #[error("protected owner store identity mismatch")]
+    IdentityMismatch,
     /// Closure was unproved or the native identity changed. The native
     /// connection and witnesses stay retained until process exit, the context
     /// is permanently quarantined and the main file's identity is refused by
@@ -204,6 +211,12 @@ impl OwnerStoreWitnessesV1 {
             .ok()
             .filter(|canonical| self.names_directory(canonical))
             .map(|canonical| canonical.join(main_basename))
+    }
+
+    /// Whether `directory` is the very directory object the retained
+    /// descriptor holds.
+    pub(crate) fn is_directory(&self, directory: &OwnedFd) -> bool {
+        same_object(&self.namespace.directory, directory) == Some(true)
     }
 
     /// Whether `directory` currently names the retained directory object.
@@ -862,12 +875,24 @@ mod tests {
                 "protected owner store mode binding refused",
             ),
             (
+                OwnerStoreBindingErrorV1::IdentityMismatch,
+                "protected owner store identity mismatch",
+            ),
+            (
                 OwnerStoreBindingErrorV1::Quarantined,
                 "protected owner store quarantined",
             ),
         ] {
             assert_eq!(error.to_string(), text);
         }
+    }
+
+    #[test]
+    fn the_identity_mismatch_carries_no_payload() {
+        assert_eq!(
+            format!("{:?}", OwnerStoreBindingErrorV1::IdentityMismatch),
+            "IdentityMismatch"
+        );
     }
 
     #[test]
