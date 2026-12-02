@@ -5,7 +5,7 @@
 //! authorized against the registry the transaction reads, and the signed Event
 //! is inserted in that same transaction. An identity that is absent, inactive,
 //! destroyed or pending destruction refuses the append with
-//! [`ConsentRevocationJournalErrorV1::SigningIdentityUnavailable`]; the
+//! [`super::consent_revocation_types::ConsentRevocationJournalErrorV1::SigningIdentityUnavailable`]; the
 //! transaction rolls back and the journal row stays `Pending`.
 //!
 //! Everything here stays test-support gated until owner activation.

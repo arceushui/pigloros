@@ -289,7 +289,7 @@ fn read_generation(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 /// Decide and store the next generation inside the open transaction.
-fn next_generation(
+pub(super) fn next_generation(
     conn: &Connection,
 ) -> Result<ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1> {
     read_generation(conn)

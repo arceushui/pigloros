@@ -3,7 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,13 +16,13 @@ use pos_core::{
     EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
-use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
 use super::{
     fenced, gate_refusal, run_transaction, with_begin_retry, Attempt,
     ConsentRevocationAppendRequestV1, Refusal, BACKOFF_MILLIS,
 };
 use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::owner_store_pre_screen::OwnerStorePreScreenV1;
 use crate::sqlite::consent_revocation_checks::revocation_binding;
 use crate::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
 use crate::sqlite::consent_revocation_types::{
@@ -30,7 +30,7 @@ use crate::sqlite::consent_revocation_types::{
     ConsentRevocationIntentV1, ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1,
     ConsentRevocationReceiptV1, ConsentRevocationRequestV1 as Request,
 };
-use crate::sqlite::gateway_consent_lease::acquire_gateway_consent_lease;
+use crate::sqlite::gateway_consent_lease::{acquire_gateway_consent_lease, next_generation};
 use crate::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1, SQLITE_BUSY_TIMEOUT};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -92,7 +92,6 @@ fn revocation_draft(request: &Request, fence: u64) -> Result<EventDraft, Failure
 /// A private store directory whose lease entry lets the real L5 acquisition run.
 struct LeaseFixture {
     directory: tempfile::TempDir,
-    identity: SubjectStoreFileIdV1,
 }
 
 impl LeaseFixture {
@@ -105,11 +104,7 @@ impl LeaseFixture {
         let path = directory.path().join(Self::MAIN);
         Self::create_main(&path)?;
         install_owner_store_namespace_v1(directory.path(), Self::MAIN)?;
-        let identity = Self::file_identity(&path)?;
-        Ok(Self {
-            directory,
-            identity,
-        })
+        Ok(Self { directory })
     }
 
     fn private_directory() -> Result<tempfile::TempDir, Failure> {
@@ -127,20 +122,21 @@ impl LeaseFixture {
         Ok(file.write_all(&Self::MAIN_BYTES)?)
     }
 
-    fn file_identity(path: &Path) -> Result<SubjectStoreFileIdV1, Failure> {
-        let metadata = fs::metadata(path)?;
-        Ok(SubjectStoreFileIdV1::Linux {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
+    /// Take and release the lease lock, then commit the next generation as the guarded transaction does.
+    fn acquire(&self, store: &SqliteStore) -> Result<ConsentLeaseGenerationV1, Failure> {
+        let pre_screen = OwnerStorePreScreenV1::screen(self.directory.path(), Self::MAIN)
+            .ok_or("pre-screen refused")?;
+        let _lease = acquire_gateway_consent_lease(&pre_screen)?;
+        Self::commit_next(store)
     }
 
-    /// Acquire and release the lease through the real L5 transaction; the generation it committed.
-    fn acquire(&self, store: &SqliteStore) -> Result<ConsentLeaseGenerationV1, Failure> {
-        Ok(
-            acquire_gateway_consent_lease(store, self.directory.path(), Self::MAIN, self.identity)?
-                .generation(),
-        )
+    fn commit_next(store: &SqliteStore) -> Result<ConsentLeaseGenerationV1, Failure> {
+        store.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let next = next_generation(&store.conn);
+        store
+            .conn
+            .execute_batch(if next.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        Ok(next?)
     }
 }
 
@@ -163,8 +159,7 @@ impl World {
     }
 
     fn from_store(mut store: SqliteStore) -> Result<Self, Failure> {
-        let permit = Self::bind(&mut store)?;
-        let (material, identity) = Self::register_signer(&mut store)?;
+        let (permit, material, identity) = Self::prepare(&mut store)?;
         let (lease, g1) = Self::leased(&store)?;
         let timeline = Self::journal_timeline(&mut store)?;
         Ok(Self {
@@ -179,6 +174,14 @@ impl World {
             g1,
             g2: generation(2)?,
         })
+    }
+
+    fn prepare(
+        store: &mut SqliteStore,
+    ) -> Result<(ConsentAppendPermit, SigningKeyMaterial, KeyIdentityV1), Failure> {
+        let permit = Self::bind(store)?;
+        let (material, identity) = Self::register_signer(store)?;
+        Ok((permit, material, identity))
     }
 
     fn bind(store: &mut SqliteStore) -> Result<ConsentAppendPermit, Failure> {
