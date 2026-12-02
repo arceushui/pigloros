@@ -369,14 +369,17 @@ fn tme2_checks_the_cbor_shape_of_runtime_timeout_literals() -> TestResult {
             "malformed service setting {position}",
         );
     }
-    let wrong_literal_and_type = edit(record.canonical_bytes(), |encoded| {
-        set(encoded, &[28, 1, 2], text("stop-post"))?;
-        set(encoded, &[28, 4, 7], Value::Null)
-    })?;
-    assert_eq!(
-        TerminationEvidence::from_systemd_canonical_cbor(&wrong_literal_and_type),
-        Err(ProtocolError::InvalidEncoding)
-    );
+    for path in [&[28, 0][..], &[28, 4, 7][..]] {
+        let wrong_literal_and_type = edit(record.canonical_bytes(), |encoded| {
+            set(encoded, &[28, 1, 2], text("stop-post"))?;
+            set(encoded, path, Value::Null)
+        })?;
+        assert_eq!(
+            TerminationEvidence::from_systemd_canonical_cbor(&wrong_literal_and_type),
+            Err(ProtocolError::InvalidEncoding),
+            "malformed evidence field {path:?} alongside an inconsistent state"
+        );
+    }
     Ok(())
 }
 

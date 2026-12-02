@@ -58,14 +58,9 @@ impl RuntimeTimeoutProof {
         let [started, running_checked, running_state, running_result] = array::<4>(running)?;
         let [stop_post_checked, stop_post_state, control_pid, stop_post_service] =
             array::<4>(stop_post)?;
-        let state = (
-            text(running_state)?,
-            uint(running_result)?,
-            text(stop_post_state)?,
-        );
+        let state_matches = state_matches(running_state, running_result, stop_post_state)?;
         let settings_match = profile_matches(settings)?;
-        consistent(state == ("running", 0, "stop-post") && settings_match)?;
-        Ok(Self {
+        let proof = Self {
             invocation_id: id16(invocation)?,
             running_started_at: monotonic(started)?,
             running_checked_at: monotonic(running_checked)?,
@@ -74,7 +69,8 @@ impl RuntimeTimeoutProof {
                 .ok_or(SandboxProviderProtocolError::FieldOutOfBounds)?,
             stop_post_service: service(stop_post_service)?,
             active_exit: monotonic(active_exit)?,
-        })
+        };
+        consistent(state_matches && settings_match).map(|()| proof)
     }
 
     pub(super) fn matches(self, fields: &TerminationEvidenceFields) -> bool {
@@ -105,6 +101,10 @@ impl RuntimeTimeoutProof {
 
 fn monotonic(value: &Value) -> Result<NonZeroU64> {
     NonZeroU64::new(uint(value)?).ok_or(SandboxProviderProtocolError::FieldOutOfBounds)
+}
+
+fn state_matches(running: &Value, result: &Value, stop_post: &Value) -> Result<bool> {
+    Ok((text(running)?, uint(result)?, text(stop_post)?) == ("running", 0, "stop-post"))
 }
 
 const REQUIRED_PROFILE: (&str, &str, &str, &str, u64, &str, bool, bool) = (
