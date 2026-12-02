@@ -419,9 +419,10 @@ fn a_transaction_that_cannot_commit_or_roll_back_is_indeterminate() -> TestResul
 
 #[test]
 fn a_begin_that_fails_for_another_reason_never_retries() -> TestResult {
-    let world = World::new()?;
+    let mut world = World::new()?;
+    let grant_seq = world.grant()?;
     world.store.conn.execute_batch("BEGIN")?;
-    let request = world.request(1);
+    let request = world.request(grant_seq);
     assert_eq!(
         world
             .state_intent(&request, ConsentRevocationPublishedStateV1::Active)
@@ -429,6 +430,9 @@ fn a_begin_that_fails_for_another_reason_never_retries() -> TestResult {
         Some(Refusal::Indeterminate)
     );
     world.store.conn.execute_batch("ROLLBACK")?;
+    assert!(world
+        .state_intent(&request, ConsentRevocationPublishedStateV1::Active)
+        .is_ok());
     Ok(())
 }
 
@@ -622,6 +626,12 @@ fn an_unknown_operation_appends_nothing() -> TestResult {
         Err(Refusal::UnknownOperation)
     );
     assert_eq!(world.revoked_events()?, 0);
+    let (operation_id, fence) = world.intent(&request)?;
+    assert!(World::committed(&world.append(
+        &request,
+        operation_id,
+        fence
+    )?));
     Ok(())
 }
 
@@ -722,6 +732,13 @@ fn a_row_whose_request_was_altered_is_corrupt() -> TestResult {
     Ok(())
 }
 
+fn assert_clean_world_commits() -> TestResult {
+    let mut world = World::new()?;
+    let grant_seq = world.grant()?;
+    assert!(World::committed(&world.revoke(&world.request(grant_seq))?));
+    Ok(())
+}
+
 fn out_of_range(assignment: &str) -> Result<Outcome, Failure> {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
@@ -741,8 +758,11 @@ fn a_stored_value_out_of_range_is_corrupt() -> TestResult {
     assert!(World::committed(&out_of_range("state = state")?));
     for assignment in [
         "generation = -1",
+        "generation = 0",
         "grant_seq = -1",
+        "grant_seq = 0",
         "requested_fence = -2",
+        "requested_fence = 0",
         "binding_digest = zeroblob(31)",
     ] {
         assert_eq!(
@@ -992,6 +1012,7 @@ fn a_fence_keeps_the_value_of_an_effect_that_made_containment_unavailable() {
 
 #[test]
 fn a_terminal_row_that_contradicts_its_state_is_corrupt() -> TestResult {
+    assert_clean_world_commits()?;
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
@@ -1025,6 +1046,7 @@ fn corrupt_column(column: &str) -> Result<Outcome, Box<dyn std::error::Error>> {
 
 #[test]
 fn an_identity_column_that_is_not_a_ulid_is_corrupt() -> TestResult {
+    assert_clean_world_commits()?;
     for column in ["timeline_id", "subject_id", "grantee_id", "event_id"] {
         assert_eq!(corrupt_column(column)?, Err(Refusal::Corrupt), "{column}");
     }
@@ -1075,6 +1097,14 @@ fn an_admitted_fork_is_refused_before_any_row_is_written() -> TestResult {
     }
     assert_eq!(world.rows()?, Vec::new());
     assert_eq!(world.revoked_events()?, 0);
+    let other = world
+        .store
+        .fork(world.timeline, Seq::from_u64(1), "other")?
+        .id();
+    let control = world.request_on(other, first);
+    assert!(world
+        .state_intent(&control, ConsentRevocationPublishedStateV1::Active)
+        .is_ok());
     Ok(())
 }
 
@@ -1162,6 +1192,12 @@ fn a_fork_point_beyond_its_parent_is_corrupt() -> TestResult {
         .store
         .fork(world.timeline, Seq::from_u64(1), "child")?
         .id();
+    let control = world
+        .store
+        .fork(world.timeline, Seq::from_u64(1), "control")?
+        .id();
+    let control_request = world.request_on(control, first);
+    assert!(World::committed(&world.revoke(&control_request)?));
     // Raw SQL: `fork` refuses a fork point beyond the parent head.
     world.store.conn.execute(
         "UPDATE timelines SET fork_seq = 5 WHERE id = ?1",
@@ -1174,6 +1210,7 @@ fn a_fork_point_beyond_its_parent_is_corrupt() -> TestResult {
 
 #[test]
 fn an_undecodable_stored_grant_or_revocation_is_corrupt() -> TestResult {
+    assert_clean_world_commits()?;
     let mut world = World::new()?;
     let first = world.grant()?;
     let request = world.request(first);
@@ -1269,6 +1306,36 @@ fn restamping_needs_the_current_lease_generation() -> TestResult {
     );
     bump_lease(&world)?;
     assert_eq!(restamped(&world), Ok(Some(operation_id)));
+    Ok(())
+}
+
+fn restamp_after(assignment: &str) -> Result<Result<Option<Operation>, Refusal>, Failure> {
+    let mut world = World::new()?;
+    let grant_seq = world.grant()?;
+    world.intent(&world.request(grant_seq))?;
+    bump_lease(&world)?;
+    // Raw SQL: the table `CHECK`s refuse these values, so only a damaged file holds them.
+    world.store.conn.execute_batch(&format!(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE consent_revocation_journal SET {assignment};
+         PRAGMA ignore_check_constraints = OFF;"
+    ))?;
+    Ok(restamped(&world))
+}
+
+#[test]
+fn a_pending_row_without_a_generation_is_never_restamped() -> TestResult {
+    assert!(matches!(
+        restamp_after("generation = generation")?,
+        Ok(Some(_))
+    ));
+    for assignment in ["generation = 0", "generation = -1"] {
+        assert_eq!(
+            restamp_after(assignment)?,
+            Err(Refusal::Corrupt),
+            "{assignment}"
+        );
+    }
     Ok(())
 }
 
