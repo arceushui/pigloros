@@ -391,14 +391,8 @@ impl MemoryCommunityDomainV1 {
             (authority.leaf_grant_id, &authority.request),
         )
         .and_then(|head| {
-            self.trust_row(
-                lifecycle.trust_scope(),
-                (
-                    operation.call.failure.0.implementation.plugin_id(),
-                    operation.member.pmf1_digest,
-                ),
-            )
-            .map(|trust_row| (head, trust_row))
+            self.operation_trust_row(lifecycle, operation)
+                .map(|trust_row| (head, trust_row))
         })
         .and_then(|(head, trust_row)| {
             self.current_view(
@@ -414,6 +408,21 @@ impl MemoryCommunityDomainV1 {
                 },
             )
         })
+    }
+
+    /// The trust row of the `SetReason`'s member.
+    fn operation_trust_row(
+        &self,
+        lifecycle: &CommunityLifecycleAuthorityV1,
+        operation: &OperationV1<'_>,
+    ) -> Result<CommunityTrustViewRowV1, Error> {
+        self.trust_row(
+            lifecycle.trust_scope(),
+            (
+                operation.call.failure.0.implementation.plugin_id(),
+                operation.member.pmf1_digest,
+            ),
+        )
     }
 
     /// The member's CAV1 trust row, read now from this domain's own

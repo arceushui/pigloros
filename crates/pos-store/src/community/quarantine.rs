@@ -677,8 +677,9 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// A retry of a `SetReason`: the original outcome for identical bound
-    /// content, otherwise 4; at or after the retained CQO1's horizon, 13,
-    /// judged before the CQO1 is opened (R16.9(1)).
+    /// content, otherwise 4; 12 when the retained records or key are gone,
+    /// then at or after the retained CQO1's horizon 13, judged before the
+    /// CQO1 is opened.
     fn retry_set_reason(
         &self,
         original: &CommittedQuarantineControlV1,
@@ -686,10 +687,10 @@ impl MemoryCommunityDomainV1 {
         sample_micros: u64,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
         match &original.kind {
-            RetainedControlV1::SetReason(held) if held.bound == *bound => {
-                outcome_live(&original.receipt, sample_micros)
-                    .and_then(|()| self.resolve_original(held, &original.receipt))
-            }
+            RetainedControlV1::SetReason(held) if held.bound == *bound => self
+                .sealed_present(&held.sealed)
+                .and_then(|()| outcome_live(&original.receipt, sample_micros))
+                .and_then(|()| self.resolve_original(held, &original.receipt)),
             _ => Err(Error::Conflict),
         }
     }

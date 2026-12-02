@@ -8,11 +8,11 @@
 
 use pos_core::community_lifecycle::{
     community_recipient_identity_digest_v1, CommunityArtifactOperationV1,
-    CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
-    CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityKeyIntentV1,
+    CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityAuthorityViewRowV1,
+    CommunityClockBoundV1, CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityKeyIntentV1,
     CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1,
 };
-use pos_core::Hash;
+use pos_core::{AuthorizationRequestV1, Hash, TimelineId};
 use zeroize::Zeroizing;
 
 use super::{CommunityQuarantineResetCallV1, ResetAuthorityV1, ResetRecordsV1, ResetSealedV1};
@@ -94,15 +94,27 @@ impl MemoryCommunityDomainV1 {
             &authority.administrative_request,
         )
         .and_then(|row| {
-            self.head_view(
+            self.joined_head(
                 facts.call.timeline,
-                vec![row],
+                row,
                 (
                     authority.metadata.leaf_grant_id,
                     &authority.metadata.request,
                 ),
             )
         })
+    }
+
+    /// T's selection with the authority row of the administrative decision
+    /// joined by the metadata `write` decision's (`metadata`: its leaf grant
+    /// and request).
+    pub(super) fn joined_head(
+        &self,
+        timeline: TimelineId,
+        administrative: CommunityAuthorityViewRowV1,
+        metadata: (Hash, &AuthorizationRequestV1),
+    ) -> Result<CommunityHeadViewV1, Error> {
+        self.head_view(timeline, vec![administrative], metadata)
     }
 
     /// The CAV1 of the reset, read inside its guard: T's selection with the

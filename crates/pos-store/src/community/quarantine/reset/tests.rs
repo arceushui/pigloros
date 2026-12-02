@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use pos_core::community_lifecycle::{
     community_recipient_identity_digest_v1, CommunityArtifactOperationV1,
-    CommunityAuthorityEvidenceV1, CommunityCopyHolderV1, CommunityCopyInventoryV1,
-    CommunityCopyStateV1, CommunityCurrentViewV1, CommunityDecisionRowV1,
+    CommunityAuthorityEvidenceV1, CommunityAuthorityViewRowV1, CommunityCopyHolderV1,
+    CommunityCopyInventoryV1, CommunityCopyStateV1, CommunityCurrentViewV1, CommunityDecisionRowV1,
     CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error, CommunityMetadataEnvelopeV1,
     CommunityMetadataPolicyV1, CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1,
     CommunityMetadataScopeV1, CommunityPassKeyV1, CommunityQuarantineControlV1,
@@ -1521,7 +1521,34 @@ fn the_reset_view_states_the_selection() -> TestResult {
     assert_eq!(fields.inventory_generation, a.inventory_before);
     assert_eq!(fields.generation, GENERATION);
     assert!(fields.scope_rows.is_empty());
-    assert!(fields.selected_head.is_some());
+    let domain = &a.case.domain.world.domain;
+    let selected = domain.agreed_view(target()).ok_or("no selected view")?;
+    assert!(fields.selected_head == Some(selected.head_ref));
+    assert_eq!(fields.timeline, target());
+    assert_eq!(fields.store_incarnation, domain.store_incarnation);
+    Ok(())
+}
+
+/// A distinct administrative chain joins the metadata chain's row, ascending.
+#[test]
+fn a_distinct_administrative_chain_joins_the_metadata_row() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let ready = staged(&mut case, &Setup::standard())?;
+    let metadata = (
+        ready.authority.metadata.leaf_grant_id,
+        &ready.authority.metadata.request,
+    );
+    let domain = &case.domain.world.domain;
+    let alone = domain.head_view(target(), vec![], metadata)?;
+    let chain = alone.authority_rows[0];
+    let later = CommunityAuthorityViewRowV1 {
+        head_seq: chain.head_seq + 1,
+        ..chain
+    };
+    let joined = domain.joined_head(target(), later, metadata)?;
+    assert_eq!(joined.authority_rows.len(), 2);
+    assert!(joined.authority_rows[0] == chain);
+    assert_eq!(joined.authority_rows[1].head_seq, chain.head_seq + 1);
     Ok(())
 }
 
@@ -1591,6 +1618,12 @@ fn the_reset_evidence_binds_the_request_and_the_view() -> TestResult {
     assert!(fields.operation == CommunityArtifactOperationV1::Control(CONTROL));
     assert_eq!(fields.input_identity, a.receipt.request_digest());
     assert!(fields.object_bindings.is_empty());
+    assert_eq!(fields.timeline, target());
+    assert_eq!(fields.generation, GENERATION);
+    assert_eq!(
+        fields.store_incarnation,
+        a.case.domain.world.domain.store_incarnation
+    );
     assert_eq!(fields.inventory_generation, a.inventory_before);
     assert_eq!(fields.current_premise_digest, view_of(&a)?.digest());
     assert_eq!(fields.evidence_not_after_micros, HORIZON);

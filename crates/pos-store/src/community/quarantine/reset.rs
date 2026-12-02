@@ -407,16 +407,7 @@ impl MemoryCommunityDomainV1 {
         (cqk1, bound): (CommunityQuarantineKeyV1<'_>, ResetBoundV1),
         decided: ResetDecidedV1,
     ) -> Result<ResetPreparedV1, Error> {
-        let authority = ResetAuthorityV1 {
-            leaf_grant_id: decided.administrative.leaf_grant_id(),
-            principal_ref: decided.administrative.principal_ref(),
-            authorization_ref: decided.administrative.authorization_ref(),
-            sample_micros: decided.authenticated.at_time().as_micros(),
-            bound_micros: decided.authenticated.decision_bound().as_micros(),
-            reservation_id: decided.authenticated.reservation_id(),
-            administrative_request: decided.administrative.request().clone(),
-            metadata: decided.write,
-        };
+        let authority = reset_authority(&decided);
         let premises = self.reset_premises(lifecycle, context, call, (cqk1, &authority))?;
         let sealed = self.seal_premises(lifecycle, context, call, (&authority, &premises))?;
         let staged = StagedResetV1 {
@@ -432,6 +423,20 @@ impl MemoryCommunityDomainV1 {
             Box::new(staged),
             decided.authenticated,
         ))
+    }
+
+    /// Room for the reset's metadata key under the key bound and the
+    /// metadata horizon.
+    fn check_reset_room(
+        &self,
+        context: CommunityQuarantineContextV1<'_>,
+        authority: &ResetAuthorityV1,
+    ) -> Result<(), Error> {
+        reset_room(
+            self.keys.len() as u64,
+            authority.bound_micros,
+            metadata_horizon(context),
+        )
     }
 
     /// The metadata key of a first reset and its records sealed under it.
@@ -551,11 +556,7 @@ impl MemoryCommunityDomainV1 {
         let (trust_snapshot_digest, member) =
             self.reset_member(lifecycle, context, call, authority.sample_micros)?;
         let (current, spent) = self.reset_ledger(call, cqk1.digest())?;
-        reset_room(
-            self.keys.len() as u64,
-            authority.bound_micros,
-            metadata_horizon(context),
-        )?;
+        self.check_reset_room(context, authority)?;
         reset_records(
             context,
             (cqk1, &member),
@@ -760,6 +761,20 @@ fn reset_receipt(staged: &StagedResetV1) -> CommunityQuarantineReceiptV1 {
     }
 }
 
+/// What the authority steps of a reset found.
+fn reset_authority(decided: &ResetDecidedV1) -> ResetAuthorityV1 {
+    ResetAuthorityV1 {
+        leaf_grant_id: decided.administrative.leaf_grant_id(),
+        principal_ref: decided.administrative.principal_ref(),
+        authorization_ref: decided.administrative.authorization_ref(),
+        sample_micros: decided.authenticated.at_time().as_micros(),
+        bound_micros: decided.authenticated.decision_bound().as_micros(),
+        reservation_id: decided.authenticated.reservation_id(),
+        administrative_request: decided.administrative.request().clone(),
+        metadata: decided.write.clone(),
+    }
+}
+
 /// Room for the reset's metadata key: one more live key within the
 /// store-wide bound (14), then the deadline `B` within the metadata horizon
 /// (13).
@@ -817,15 +832,31 @@ fn same_reasons(current: &QuarantineLedgerV1, call: &CommunityQuarantineResetCal
 }
 
 /// The CQC1 `AuthenticatedReset` with the host-derived refs, deadline `B`,
-/// TPS1 digest and the R8.5(4) provenance of the current admission, the CQR1
-/// with an empty active set whose horizon is the reset's own metadata
-/// horizon (R15.2(1)), and the CQO1.
+/// TPS1 digest and the provenance of the current admission, the CQR1 with an
+/// empty active set whose horizon is the reset's own metadata horizon, and
+/// the CQO1.
 fn reset_records(
     context: CommunityQuarantineContextV1<'_>,
     (cqk1, member): (CommunityQuarantineKeyV1<'_>, &MemberV1),
     current: &QuarantineLedgerV1,
     facts: &ResetFactsV1<'_>,
 ) -> Result<ResetRecordsV1, Error> {
+    reset_request(cqk1, member, current, facts).and_then(|request| {
+        reset_successor(
+            (cqk1, current),
+            facts.call,
+            (&request, metadata_horizon(context)),
+        )
+    })
+}
+
+/// The CQC1 of the reset.
+fn reset_request<'a>(
+    cqk1: CommunityQuarantineKeyV1<'a>,
+    member: &MemberV1,
+    current: &QuarantineLedgerV1,
+    facts: &ResetFactsV1<'a>,
+) -> Result<CommunityQuarantineControlV1<'a>, Error> {
     let call = facts.call;
     let provenance = community_decision_provenance_digest_v1(CommunityDecisionProvenanceInputV1 {
         pass_key: None,
@@ -834,8 +865,6 @@ fn reset_records(
         host_failure: None,
         trust_snapshot_digest: facts.trust_snapshot_digest,
     });
-    let horizon = metadata_horizon(context);
-    let ordinal = current.ordinal + 1;
     CommunityQuarantineControlV1::new(CommunityQuarantineControlInputV1 {
         control_operation_id: call.control_operation_id,
         key: cqk1,
@@ -850,38 +879,60 @@ fn reset_records(
         authorization_not_after_micros: facts.authority.bound_micros,
         host_decision_provenance_digest: provenance,
     })
-    .and_then(|request| {
-        CommunityQuarantineRevisionV1::new(CommunityQuarantineRevisionInputV1 {
-            key: cqk1,
-            ledger_ordinal: ordinal,
-            predecessor_ledger_digest: Some(current.head),
-            active_reasons: CommunityQuarantineReasonsV1::from_reasons(&[]),
-            control_request_digest: request.digest(),
-            evidence_not_after_micros: horizon,
-        })
-        .and_then(|revision| {
-            CommunityQuarantineOutcomeV1::new(CommunityQuarantineOutcomeInputV1 {
-                control_operation_id: call.control_operation_id,
-                control_request_digest: request.digest(),
-                prior_ledger_digest: Some(current.head),
-                selected_ledger_digest: revision.digest(),
-                disposition: CommunityQuarantineDispositionV1::Applied,
+}
+
+/// The CQR1 and CQO1 that follow `request`, and the ledger they select.
+fn reset_successor(
+    (cqk1, current): (CommunityQuarantineKeyV1<'_>, &QuarantineLedgerV1),
+    call: &CommunityQuarantineResetCallV1<'_>,
+    (request, horizon): (&CommunityQuarantineControlV1<'_>, u64),
+) -> Result<ResetRecordsV1, Error> {
+    let ordinal = current.ordinal + 1;
+    CommunityQuarantineRevisionV1::new(CommunityQuarantineRevisionInputV1 {
+        key: cqk1,
+        ledger_ordinal: ordinal,
+        predecessor_ledger_digest: Some(current.head),
+        active_reasons: CommunityQuarantineReasonsV1::from_reasons(&[]),
+        control_request_digest: request.digest(),
+        evidence_not_after_micros: horizon,
+    })
+    .and_then(|revision| {
+        reset_outcome(
+            call,
+            current.head,
+            (request.digest(), revision.digest()),
+            horizon,
+        )
+        .map(|outcome| ResetRecordsV1 {
+            request: request.to_canonical_cbor(),
+            request_digest: request.digest(),
+            revision: revision.to_canonical_cbor(),
+            outcome: outcome.to_canonical_cbor(),
+            ledger: QuarantineLedgerV1 {
+                head: revision.digest(),
+                ordinal,
+                reasons: Vec::new(),
                 evidence_not_after_micros: horizon,
-            })
-            .map(|outcome| ResetRecordsV1 {
-                request: request.to_canonical_cbor(),
-                request_digest: request.digest(),
-                revision: revision.to_canonical_cbor(),
-                outcome: outcome.to_canonical_cbor(),
-                ledger: QuarantineLedgerV1 {
-                    head: revision.digest(),
-                    ordinal,
-                    reasons: Vec::new(),
-                    evidence_not_after_micros: horizon,
-                    states: BTreeMap::new(),
-                },
-            })
+                states: BTreeMap::new(),
+            },
         })
+    })
+}
+
+/// The CQO1 that applies the reset: from `prior` to the `selected` revision.
+fn reset_outcome(
+    call: &CommunityQuarantineResetCallV1<'_>,
+    prior: Hash,
+    (request_digest, selected): (Hash, Hash),
+    horizon: u64,
+) -> Result<CommunityQuarantineOutcomeV1, Error> {
+    CommunityQuarantineOutcomeV1::new(CommunityQuarantineOutcomeInputV1 {
+        control_operation_id: call.control_operation_id,
+        control_request_digest: request_digest,
+        prior_ledger_digest: Some(prior),
+        selected_ledger_digest: selected,
+        disposition: CommunityQuarantineDispositionV1::Applied,
+        evidence_not_after_micros: horizon,
     })
 }
 
