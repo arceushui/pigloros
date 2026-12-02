@@ -110,6 +110,7 @@ fn run_gates(
         .and_then(|registry| {
             receipt_gate(&store.conn, request).and_then(|duplicate| match duplicate {
                 Some(event_id) => receipt_event(&store.conn, request.timeline, event_id)
+                    .and_then(|event| require_stored_grantee(event, gate.grantee))
                     .map(SubjectDataAppendOutcomeV1::Duplicate),
                 None => commit_grant(
                     store,
@@ -121,6 +122,20 @@ fn run_gates(
                 .map(SubjectDataAppendOutcomeV1::Committed),
             })
         })
+}
+
+/// Gate 5: a duplicate receipt answers only when the stored grant names the gate's grantee.
+fn require_stored_grantee(
+    event: Event,
+    grantee: EntityId,
+) -> Result<Event, SubjectDataConsumerErrorV1> {
+    let names_grantee = ConsentGrantPayloadV1::from_bytes(event.payload.as_slice())
+        .is_ok_and(|grant| grant.policy().grantee_id == grantee);
+    if names_grantee {
+        Ok(event)
+    } else {
+        Err(SubjectDataConsumerErrorV1::AppendRefused)
+    }
 }
 
 /// Gate 1: the presented permit must be the one this store binds.
