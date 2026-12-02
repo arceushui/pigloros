@@ -316,8 +316,19 @@ impl CommunityArtifactBatchFormV1<'_> {
         match self {
             Self::Closure(input) => prepare_closure(&input, keys),
             Self::Control(input) => prepare_control(input, keys),
+            records => records.prepare_records(keys),
+        }
+    }
+
+    /// The observation and pass forms; any other form is handed back.
+    fn prepare_records(
+        self,
+        keys: &[&CommunityArtifactProtectorV1],
+    ) -> Result<CommunityArtifactBatchV1, Error> {
+        match self {
             Self::Observation(input) => observation::prepare_observation(&input, keys),
             Self::Pass(input) => pass::prepare_pass(&input, keys),
+            other => other.prepare(keys),
         }
     }
 }
