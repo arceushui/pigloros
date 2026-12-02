@@ -578,6 +578,14 @@ pub struct CommunityStagedObservationV1 {
     records: Vec<CommunityStagedRecordV1>,
 }
 
+#[cfg(test)]
+impl CommunityStagedObservationV1 {
+    /// A batch of `records` assembled by a test.
+    pub(in crate::community) const fn from_records(records: Vec<CommunityStagedRecordV1>) -> Self {
+        Self { records }
+    }
+}
+
 impl CommunityStagedObservationV1 {
     /// The staged records.
     #[must_use]
