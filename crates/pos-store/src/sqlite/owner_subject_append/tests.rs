@@ -4,6 +4,7 @@
 //! Fork-inherited predecessor, restart with the same or a regenerated MAC key,
 //! and the indeterminate commit with its recovery.
 
+use std::cell::RefCell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 
@@ -27,7 +28,9 @@ use ulid::Ulid;
 
 use super::*;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
+use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use crate::sqlite::owner_subject_seed::{OwnerSeedWriterV1, SeedAppendV1};
 use crate::sqlite::subject_append_receipts::{
     purge_expired_subject_append_receipts, SubjectAppendMacKeyV1, APPEND_MAC_KEY_FILE_NAME,
@@ -370,6 +373,7 @@ impl Seed {
             state,
             directory,
             context: Arc::new(OwnerStoreContextV1::default()),
+            guards: RefCell::new(Vec::new()),
             timeline,
             owner,
             gateway,
@@ -385,6 +389,8 @@ struct World {
     state: tempfile::TempDir,
     key: SubjectStoreFileIdV1,
     context: Arc<OwnerStoreContextV1>,
+    /// The root guards of every open, which outlive its connection.
+    guards: RefCell<Vec<OwnerStoreRootGuardV1>>,
     timeline: TimelineId,
     owner: (SigningKeyMaterial, KeyIdentityV1),
     gateway: (SigningKeyMaterial, KeyIdentityV1),
@@ -457,12 +463,14 @@ fn append_as(
 
 impl World {
     fn open(&self) -> TestResult<QualifiedSqliteStoreV1> {
-        Ok(QualifiedSqliteStoreV1::open(
-            Arc::clone(&self.context),
+        let guard = OwnerStoreRootGuardV1::lock_lease_free(
             self.directory.path(),
             MAIN,
-            self.key,
-        )?)
+            OwnerStoreModeLockKindV1::Shared,
+        )?;
+        let store = QualifiedSqliteStoreV1::open(Arc::clone(&self.context), &guard)?;
+        self.guards.borrow_mut().push(guard);
+        Ok(store)
     }
 
     fn append(&mut self, store: &mut QualifiedSqliteStoreV1, request: &Write<'_>) -> Outcome {

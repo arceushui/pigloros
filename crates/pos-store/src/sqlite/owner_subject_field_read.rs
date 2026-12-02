@@ -152,7 +152,13 @@ const fn outer_result(
     match (finish, end) {
         (Err(OwnerStoreBindingErrorV1::Admission(refusal)), _) => Err(refusal),
         (
-            Err(OwnerStoreBindingErrorV1::Unavailable | OwnerStoreBindingErrorV1::ModeBinding(_)),
+            Err(
+                OwnerStoreBindingErrorV1::Unavailable
+                | OwnerStoreBindingErrorV1::ModeBinding(_)
+                // Only the constructor returns `IdentityMismatch`; `guarded`
+                // never does, so this arm exists for exhaustiveness alone.
+                | OwnerStoreBindingErrorV1::IdentityMismatch,
+            ),
             _,
         )
         | (Ok(_), ReadEndV1::Unavailable) => Err(Refusal::ReadUnavailableBeforeDelivery),

@@ -3,6 +3,7 @@
 //! latest lookup over the stitched Fork chain, exactly one delivery, and the
 //! closed outer results of ADR-121 §5.
 
+use std::cell::RefCell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 
@@ -33,8 +34,10 @@ use ulid::Ulid;
 use super::*;
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
+use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
+use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use crate::sqlite::owner_subject_seed::{OwnerSeedWriterV1, SeedAppendV1};
 use crate::subject_data_consumer::VolatileSubjectNonceLedgerV1;
 
@@ -499,6 +502,7 @@ impl Seed {
             key: file_identity(&path)?,
             directory,
             context: Arc::new(OwnerStoreContextV1::default()),
+            guards: RefCell::new(Vec::new()),
             timeline,
             keys,
             owner_identity,
@@ -512,6 +516,8 @@ struct World {
     directory: tempfile::TempDir,
     key: SubjectStoreFileIdV1,
     context: Arc<OwnerStoreContextV1>,
+    /// The root guards of every open, which outlive its connection.
+    guards: RefCell<Vec<OwnerStoreRootGuardV1>>,
     timeline: TimelineId,
     keys: SubjectKeyringV1,
     owner_identity: KeyIdentityV1,
@@ -531,12 +537,20 @@ impl Drop for World {
 
 impl World {
     fn open(&self) -> TestResult<QualifiedSqliteStoreV1> {
-        Ok(QualifiedSqliteStoreV1::open(
-            Arc::clone(&self.context),
+        let (store, guard) = self.open_guarded()?;
+        self.guards.borrow_mut().push(guard);
+        Ok(store)
+    }
+
+    /// A store opened under a fresh shared lease-free root guard.
+    fn open_guarded(&self) -> TestResult<(QualifiedSqliteStoreV1, OwnerStoreRootGuardV1)> {
+        let guard = OwnerStoreRootGuardV1::lock_lease_free(
             self.directory.path(),
             MAIN,
-            self.key,
-        )?)
+            OwnerStoreModeLockKindV1::Shared,
+        )?;
+        let store = QualifiedSqliteStoreV1::open(Arc::clone(&self.context), &guard)?;
+        Ok((store, guard))
     }
 
     fn locked_keys(&self) -> TestResult<SubjectKeyringV1> {
