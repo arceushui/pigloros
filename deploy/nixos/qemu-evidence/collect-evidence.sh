@@ -231,13 +231,40 @@ start_runtime() { # BINARY
 # SPR1 ordinals, digests); the attempt unit's lines come from PID 1's journal, the only source
 # of the unit's Result as systemd reports it ("Deactivated successfully" is Result=success).
 # Their absence is judged by the checker, never here.
+signal_fixture_payload() {
+  local listing unit pid executable
+  for _ in $(seq 600); do
+    listing="$(systemctl list-units --type=service --state=running --no-legend --plain --full 'pigloros-attempt-*.service')"
+    if [[ -n ${listing} && ${listing} != *$'\n'* ]]; then
+      read -r unit _ <<<"${listing}"
+      if [[ ${unit} =~ ^pigloros-attempt-[0-9a-f]{32}[.]service$ ]]; then
+        pid="$(systemctl show --property=MainPID --value "${unit}")"
+        if [[ ${pid} =~ ^[1-9][0-9]+$ ]] && executable="$(readlink "/proc/${pid}/exe")" \
+          && [[ ${executable} == */adapter ]]; then
+          systemctl kill --kill-whom=main --signal=SIGKILL "${unit}"
+          return
+        fi
+      fi
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
 execute_case() { # DIR EXPORT_DIRECTORY
-  local main_pid attempt status=0
+  local main_pid attempt signal_worker="" status=0
   local qualification="${TERMINAL_QUALIFICATION_ROOT}"
   install -d -m 0700 "${qualification}" "$1/execute-bundle"
   main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+  if [[ $1 == daemon/signal ]]; then
+    signal_fixture_payload &
+    signal_worker=$!
+  fi
   timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
     >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
+  if [[ -n ${signal_worker} ]] && ! wait "${signal_worker}"; then
+    status=1
+  fi
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
@@ -555,9 +582,9 @@ mkdir daemon
 positive_description="$(cat "${images}/positive.description")"
 daemon_case start "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
 daemon_case nonzero-exit "${images}/positive.raw" "${images}/positive.der" "${positive_description}" adapter-crash
-daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" adapter-signal
-daemon_case straggler "${images}/positive.raw" "${images}/positive.der" "${positive_description}" orphaned-child
-daemon_case runtime-timeout "${images}/positive.raw" "${images}/positive.der" "${positive_description}" watchdog-expiry 180000
+daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" idle 90000
+daemon_case straggler "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-straggler
+daemon_case runtime-timeout "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 
 # ADR-069 R14: the init namespace and its fallback tunnel devices, then the
 # unit namespace under each value of the fallback-tunnel sysctl. The modules
