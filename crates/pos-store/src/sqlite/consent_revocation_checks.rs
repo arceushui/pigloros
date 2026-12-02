@@ -1,5 +1,5 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I1 binding digest and I3 step 5 stitched grant and duplicate checks.
+//! I1 binding digest and I3 step 5 stitched grant and duplicate checks.
 //!
 //! The checks read only clear Event metadata and payloads, inside the caller's
 //! open transaction, and only through `idx_events_entity_type` on
@@ -24,7 +24,7 @@ const BINDING_DOMAIN: &[u8] = b"pigloros/consent-revocation-intent/v1\0";
 /// The canonical `consent.revoked.v1` payload of one intent and its I1 binding digest.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct RevocationBinding {
-    /// The canonical ADR-039 payload with `fence_seq = requested_fence`.
+    /// The canonical payload with `fence_seq = requested_fence`.
     pub(super) payload: CanonicalBytes,
     /// `BLAKE3(domain || timeline_id_bytes16 || requested_fence_u64be || payload)`.
     pub(super) digest: [u8; 32],

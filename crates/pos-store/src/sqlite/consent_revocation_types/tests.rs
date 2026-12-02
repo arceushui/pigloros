@@ -1,5 +1,5 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I8: the closed error texts and the operation identity.
+//! I8: the closed error texts and the operation identity.
 
 use super::{
     ConsentAuthorityErrorV1, ConsentRevocationJournalErrorV1, ConsentRevocationOperationIdV1,

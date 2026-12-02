@@ -1,9 +1,9 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I1, I3 and I8: the revocation journal's identities, receipts and closed errors.
+//! I1, I3 and I8: the revocation journal's identities, receipts and closed errors.
 //!
 //! Every error is payload-free: it names a refusal and carries no path, row
 //! content, token or `SQLite` diagnostic. Everything here stays test-support
-//! gated until owner activation (#1438).
+//! gated until owner activation.
 
 use std::fmt;
 
@@ -109,7 +109,7 @@ pub enum ConsentRevocationIntentV1 {
     AlreadyRevoked,
 }
 
-/// Why a Gateway consent path outside the journal writes refused (ADR-137 I8).
+/// Why a Gateway consent path outside the journal writes refused (I8).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentAuthorityErrorV1 {
     /// The store's lease generation differs from the caller's, or the caller holds no bound authority.
@@ -132,7 +132,7 @@ impl fmt::Display for ConsentAuthorityErrorV1 {
 
 impl std::error::Error for ConsentAuthorityErrorV1 {}
 
-/// Why a consent revocation journal operation refused (ADR-137 I8).
+/// Why a consent revocation journal operation refused (I8).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentRevocationJournalErrorV1 {
     /// The authority refused the write.

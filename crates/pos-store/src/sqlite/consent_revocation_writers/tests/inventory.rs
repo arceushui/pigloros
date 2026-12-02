@@ -418,6 +418,24 @@ fn a_row_that_does_not_decode_is_corrupt() -> TestResult {
 }
 
 #[test]
+fn a_row_with_a_negative_value_or_a_short_digest_is_corrupt() -> TestResult {
+    assert_eq!(damaged(&format!("{JOURNAL} state = state"))?, Ok(()));
+    for assignment in [
+        "generation = -1",
+        "grant_seq = -1",
+        "requested_fence = -2",
+        "binding_digest = zeroblob(31)",
+    ] {
+        assert_eq!(
+            damaged(&format!("{JOURNAL} {assignment}"))?,
+            Err(Refusal::Corrupt),
+            "{assignment}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_stale_generation_is_fenced() -> TestResult {
     let (world, _) = World::revoked()?;
     assert_eq!(

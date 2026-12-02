@@ -6,9 +6,7 @@ use pos_core::{
     KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, SeqRange, Signature,
     TimelineEventEnvelopeV1, TimelineEventVerificationV1, TimelineId,
 };
-use pos_crypto::key_roles::{
-    sign_timeline_event_for_registered_role, verify_committed_timeline_event_v1, SigningKeyMaterial,
-};
+use pos_crypto::key_roles::{verify_committed_timeline_event_v1, SigningKeyMaterial};
 
 use super::{
     no_sleep, ConsentRevocationAppendRequestV1, ConsentRevocationSigningV1, EntityId, Failure,
@@ -29,10 +27,7 @@ fn signer(
     &CanonicalBytes,
 ) -> Result<Signature, CoreError>
        + '_ {
-    move |registry, envelope, payload| {
-        sign_timeline_event_for_registered_role(registry, material, envelope, payload)
-            .map_err(|error| CoreError::Storage(error.to_string()))
-    }
+    move |registry, envelope, payload| super::sign_with(material, registry, envelope, payload)
 }
 
 fn fresh_material() -> SigningKeyMaterial {
@@ -96,6 +91,14 @@ impl World {
             self.material.material_digest(),
             Hash::from_bytes([93; 32]),
         )
+    }
+
+    /// An unfaulted world commits its pending append, so a refusal is the fault's.
+    fn assert_unfaulted_commits() -> TestResult {
+        let mut world = Self::new()?;
+        let (_, append) = world.pending()?;
+        assert!(Self::committed(&world.append_as(&append, world.g1)));
+        Ok(())
     }
 
     /// The rows the refused append left behind: still `Pending`, with no Event.
@@ -176,7 +179,8 @@ fn an_identity_pending_destruction_refuses() -> TestResult {
         world.append_as(&append, world.g1),
         Err(Refusal::SigningIdentityUnavailable)
     );
-    world.assert_still_pending()
+    world.assert_still_pending()?;
+    World::assert_unfaulted_commits()
 }
 
 #[test]
@@ -192,7 +196,8 @@ fn a_destroyed_identity_refuses() -> TestResult {
         world.append_as(&append, world.g1),
         Err(Refusal::SigningIdentityUnavailable)
     );
-    world.assert_still_pending()
+    world.assert_still_pending()?;
+    World::assert_unfaulted_commits()
 }
 
 #[test]
@@ -207,7 +212,8 @@ fn a_corrupt_registry_is_indeterminate_not_an_unavailable_identity() -> TestResu
         world.append_as(&append, world.g1),
         Err(Refusal::Indeterminate)
     );
-    world.assert_still_pending()
+    world.assert_still_pending()?;
+    World::assert_unfaulted_commits()
 }
 
 #[test]
@@ -236,7 +242,8 @@ fn an_unreadable_chain_head_is_indeterminate() -> TestResult {
         world.append_as(&append, world.g1),
         Err(Refusal::Indeterminate)
     );
-    world.assert_still_pending()
+    world.assert_still_pending()?;
+    World::assert_unfaulted_commits()
 }
 
 #[test]
@@ -248,7 +255,8 @@ fn an_absent_registry_refuses() -> TestResult {
         world.append_as(&append, world.g1),
         Err(Refusal::SigningIdentityUnavailable)
     );
-    world.assert_still_pending()
+    world.assert_still_pending()?;
+    World::assert_unfaulted_commits()
 }
 
 #[test]
@@ -276,7 +284,9 @@ fn a_failed_or_forged_signature_writes_nothing() -> TestResult {
     let forged = |_: &mut KeyRegistryStateV1, _: &TimelineEventEnvelopeV1, _: &CanonicalBytes| {
         Ok(Signature::from_bytes([0; 64]))
     };
-    for sign in [&failing as Sign<'_>, &forged] {
+    let other = fresh_material();
+    let mismatched = signer(&other);
+    for sign in [&failing as Sign<'_>, &forged, &mismatched] {
         assert_eq!(
             world.append_signing(&append, world.identity, &world.material, sign),
             Err(Refusal::Indeterminate)

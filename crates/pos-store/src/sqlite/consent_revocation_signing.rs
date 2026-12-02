@@ -95,27 +95,37 @@ impl SqliteStore {
                 signing.material_digest,
                 signing.public_verification_key,
                 || {
-                    let signature =
-                        (signing.sign)(&mut signing_registry, &envelope, &event.payload)?;
-                    crate::verify_new_timeline_signature(
-                        signing.public_verification_key,
-                        signing.identity,
-                        &envelope,
-                        &event.payload,
-                        &signature,
-                    )?;
-                    event.signature = Some(signature);
-                    event.signature_identity = Some(signing.identity);
-                    self.write_committed_rows(
+                    self.sign_and_write(
                         timeline,
-                        Seq::from_u64(owned_head),
-                        context.chain_head,
-                        std::slice::from_ref(&event),
+                        (Seq::from_u64(owned_head), context.chain_head),
+                        (&mut event, &envelope),
+                        (&mut signing_registry, signing),
                     )
                 },
             )
             .map_err(|error| registry_refusal(&error))
             .and_then(|written| written.map_err(Refusal::from))
             .map(|()| event)
+    }
+
+    /// Sign `event`, verify the signature against the registered key and write the Event.
+    fn sign_and_write(
+        &self,
+        timeline: TimelineId,
+        (head, chain_head): (Seq, Hash),
+        (event, envelope): (&mut Event, &TimelineEventEnvelopeV1),
+        (registry, signing): (&mut KeyRegistryStateV1, &ConsentRevocationSigningV1<'_>),
+    ) -> Result<(), CoreError> {
+        let signature = (signing.sign)(registry, envelope, &event.payload)?;
+        crate::verify_new_timeline_signature(
+            signing.public_verification_key,
+            signing.identity,
+            envelope,
+            &event.payload,
+            &signature,
+        )?;
+        event.signature = Some(signature);
+        event.signature_identity = Some(signing.identity);
+        self.write_committed_rows(timeline, head, chain_head, std::slice::from_ref(event))
     }
 }

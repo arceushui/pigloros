@@ -7,8 +7,9 @@
 //! read; any other `Committed` row must sit at its `requested_fence` in the
 //! stitched history with the exact revocation payload, subject and binding
 //! digest. Every Event read runs under the erasure read gate, so a Timeline
-//! the gate freezes without a B6 row is an incomplete inventory. Step 5 (re-driving the `Pending` row) and step 6 (publication)
-//! belong to the Gateway coordinator and are not part of this readback.
+//! the gate freezes without a B6 row is an incomplete inventory. Step 5
+//! (re-driving the `Pending` row) and step 6 (publication) belong to the
+//! Gateway coordinator and are not part of this readback.
 
 use std::time::Duration;
 
