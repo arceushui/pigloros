@@ -488,11 +488,12 @@ fn finalize_timeline_signing_event(
     Ok((event, envelope))
 }
 
-/// Check the exact ADR-097 order for a prepared protected append: active
-/// `SubjectDataEncryption` first, then active `TimelineIntegritySigning`.
+/// Check the order for a prepared protected append: an active encryption key
+/// first, then an active signing key.
 ///
 /// Neither check runs a crypto operation; both only fix the identities that
-/// the caller's serialization boundary keeps unchanged through commit.
+/// the caller's serialization boundary keeps unchanged through commit. The
+/// caller must already have pinned the signing identity's role.
 #[cfg(all(
     feature = "sqlite",
     target_os = "linux",
