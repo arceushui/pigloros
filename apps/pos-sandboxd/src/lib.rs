@@ -201,7 +201,6 @@ impl ExecutionOwnership {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn lower_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
 
