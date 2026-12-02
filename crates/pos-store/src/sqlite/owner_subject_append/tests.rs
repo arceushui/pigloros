@@ -894,11 +894,16 @@ fn assert_not_active(world: &mut World, store: &mut QualifiedSqliteStoreV1) -> T
     Ok(())
 }
 
-fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
+fn installed_with(registry_of: RegistryOf) -> TestResult<(World, QualifiedSqliteStoreV1)> {
     let mut seed = seed()?;
     replace_registry(&mut seed, registry_of)?;
-    let mut world = seed.install()?;
-    let mut store = world.open()?;
+    let world = seed.install()?;
+    let store = world.open()?;
+    Ok((world, store))
+}
+
+fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
+    let (mut world, mut store) = installed_with(registry_of)?;
     assert_not_active(&mut world, &mut store)?;
     closed(store)
 }
@@ -908,10 +913,7 @@ fn full_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
 }
 
 fn commits_with_registry(registry_of: RegistryOf) -> TestResult {
-    let mut seed = seed()?;
-    replace_registry(&mut seed, registry_of)?;
-    let mut world = seed.install()?;
-    let mut store = world.open()?;
+    let (mut world, mut store) = installed_with(registry_of)?;
     let first = weight_set("first");
     let request = write(world.timeline, &first, 1, None);
     committed(world.append(&mut store, &request))?;
