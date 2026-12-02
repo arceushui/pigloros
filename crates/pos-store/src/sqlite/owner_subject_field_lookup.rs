@@ -104,7 +104,7 @@ fn candidate_seq(
                 )
                 .map_err(drop)
                 .and_then(|mut rows| {
-                    rows.find_map(|row| matching_candidate(row, field_tag))
+                    rows.find_map(|row| matching_candidate(row, (subject, field_tag)))
                         .transpose()
                 });
             found
@@ -141,7 +141,7 @@ fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>)> {
 /// field's, and `Some(Err)` for a candidate row that does not read.
 fn matching_candidate(
     row: rusqlite::Result<(i64, Vec<u8>)>,
-    field_tag: &str,
+    key: (EntityId, &str),
 ) -> Option<Result<(Seq, bool), ()>> {
     row.ok()
         .and_then(|(seq, payload)| {
@@ -149,16 +149,18 @@ fn matching_candidate(
                 .ok()
                 .map(|seq| (Seq::from_u64(seq), SubjectDataV1::from_bytes(&payload).ok()))
         })
-        .map_or(Some(Err(())), |(seq, data)| classify(seq, data, field_tag))
+        .map_or(Some(Err(())), |(seq, data)| classify(seq, data, key))
 }
 
-/// An unparsed candidate stops the walk; a parsed one counts only for its own field.
+/// An unparsed candidate, or one sealed for another subject, stops the walk;
+/// a parsed one counts only for its own field.
 fn classify(
     seq: Seq,
     data: Option<SubjectDataV1>,
-    field_tag: &str,
+    (subject, field_tag): (EntityId, &str),
 ) -> Option<Result<(Seq, bool), ()>> {
-    data.map_or(Some(Ok((seq, false))), |data| {
-        (data.ciphertext().field_tag() == field_tag).then_some(Ok((seq, true)))
-    })
+    data.filter(|data| data.ciphertext().subject_id() == subject)
+        .map_or(Some(Ok((seq, false))), |data| {
+            (data.ciphertext().field_tag() == field_tag).then_some(Ok((seq, true)))
+        })
 }
