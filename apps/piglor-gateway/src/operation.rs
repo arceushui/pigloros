@@ -422,6 +422,15 @@ impl GatewayOperationPermitV1 {
         })
     }
 
+    /// A permit with this permit's decision and no fence.
+    #[cfg(test)]
+    pub(crate) fn without_fence_for_test(&self) -> Self {
+        Self {
+            decision: self.decision.clone(),
+            fence: None,
+        }
+    }
+
     /// The permit of an action `decision` taken under `fence` (ADR-141 P37).
     pub(crate) const fn for_action(
         decision: GatewayAuthorizationDecision,

@@ -371,7 +371,9 @@ async fn a_permit_covers_world_actions_only_when_the_grant_does() {
     assert!(denied.covers_world_actions(None, timeline));
     assert!(!denied.covers_world_actions(without_authorization, timeline));
     assert!(granted.covers_world_actions(with_authorization, timeline));
-    drop((undecided, denied, granted));
+    let unfenced = granted.without_fence_for_test();
+    assert!(!unfenced.covers_world_actions(with_authorization, timeline));
+    drop((undecided, denied, granted, unfenced));
     stop(&without).await;
     stop(&with).await;
     must(open.shutdown().await);
@@ -535,8 +537,10 @@ fn a_fold_overruns_only_past_a_budget() {
         time: Duration::from_secs(2),
         chunk_events: 4,
     };
-    let just_under = Duration::from_secs(2) - Duration::from_nanos(1);
-    assert!(fold_overrun(10, just_under, &budgets).is_none());
+    let a_microsecond_left = Duration::from_secs(2) - Duration::from_micros(1);
+    assert!(fold_overrun(10, a_microsecond_left, &budgets).is_none());
+    let half_a_microsecond_left = Duration::from_secs(2) - Duration::from_nanos(500);
+    assert!(fold_overrun(10, half_a_microsecond_left, &budgets).is_some());
     let bytes = fold_overrun(11, Duration::ZERO, &budgets);
     assert!(matches!(
         bytes,
@@ -783,6 +787,8 @@ fn an_event_is_bounded_by_its_payload_and_type_bytes() {
     );
 }
 
+/// Every error but a frozen Timeline is the time failure once the budget is
+/// spent: the host reports a read bound error as an internal failure.
 #[test]
 fn a_failed_read_past_the_time_budget_is_the_time_failure() {
     let budgets = ProjectionBudgetsV1 {
@@ -801,6 +807,13 @@ fn a_failed_read_past_the_time_budget_is_the_time_failure() {
     assert!(matches!(
         frozen,
         GatewayError::Store(CoreError::ErasureAccessFrozen)
+    ));
+    let nearly = Duration::from_secs(1) - Duration::from_nanos(500);
+    let spent = ProjectionRunV1::start(Seq::from_u64(1), budgets, clock_at(nearly));
+    let sub_micro = spent.read_failure(GatewayError::Store(CoreError::Storage("bound".into())));
+    assert!(matches!(
+        sub_micro,
+        GatewayError::EventReadTimeExceeded { .. }
     ));
     let early = ProjectionRunV1::start(Seq::from_u64(1), budgets, clock_at(Duration::ZERO));
     let kept = early.read_failure(GatewayError::Store(CoreError::Storage("bound".into())));

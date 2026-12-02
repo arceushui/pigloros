@@ -132,6 +132,12 @@ fn event_bytes(events: &[Event]) -> usize {
         .sum()
 }
 
+/// The whole microseconds of `time` left after `elapsed`: a read is never
+/// started under a zero bound.
+fn time_left_micros(elapsed: Duration, time: Duration) -> u64 {
+    micros_of(time.saturating_sub(elapsed))
+}
+
 /// The refusal of a fold that read `bytes` in `elapsed`, if it overran its
 /// budgets; the byte budget is checked first.
 fn fold_overrun(
@@ -143,7 +149,7 @@ fn fold_overrun(
         Some(GatewayError::ProjectionFoldTooLarge {
             maximum: budgets.bytes,
         })
-    } else if elapsed >= budgets.time {
+    } else if time_left_micros(elapsed, budgets.time) == 0 {
         Some(GatewayError::EventReadTimeExceeded {
             maximum_micros: micros_of(budgets.time),
         })
@@ -201,14 +207,14 @@ impl<E: Fn() -> Duration> ProjectionRunV1<E> {
                 from: Seq::from_u64(from),
                 to: Some(Seq::from_u64(to)),
             };
-            let left = self.budgets.time.saturating_sub((self.elapsed)());
+            let left = time_left_micros((self.elapsed)(), self.budgets.time);
             let bounds = EventReadBounds::new_with_total_bytes_and_elapsed(
                 MAX_EVENT_PAYLOAD_BYTES,
                 MAX_EVENT_TYPE_BYTES,
                 MAX_FORK_DEPTH,
                 events,
                 events.saturating_mul(MAX_EVENT_BYTES),
-                micros_of(left),
+                left,
             );
             (range, bounds)
         })
@@ -218,7 +224,7 @@ impl<E: Fn() -> Duration> ProjectionRunV1<E> {
     /// is the fold's time failure, except a frozen Timeline.
     fn read_failure(&self, error: GatewayError) -> GatewayError {
         let frozen = matches!(error, GatewayError::Store(CoreError::ErasureAccessFrozen));
-        if frozen || (self.elapsed)() < self.budgets.time {
+        if frozen || time_left_micros((self.elapsed)(), self.budgets.time) > 0 {
             error
         } else {
             GatewayError::EventReadTimeExceeded {
