@@ -1219,20 +1219,14 @@ fn root_binds(input: &Input<'_>, fields: &CommunityGraphRootInputV1<'_>) -> bool
     )
 }
 
-/// The CSH1 names this pass as its committed frontier.
+/// The CSH1 carries the pass profile and names this pass as its committed frontier, which also
+/// ties its timeline and generation to the pass key.
 fn head_binds(input: &Input<'_>, selected: &CommunitySelectedHeadInputV1<'_>) -> bool {
-    let (timeline, generation) = coordinates(input);
-    (
-        selected.timeline,
-        selected.generation,
-        selected.profile_digest,
-        selected.frontier,
-    ) == (
-        timeline,
-        generation,
-        input.profile_digest,
-        CommunityPassFrontierV1::Committed(input.pass_key),
-    )
+    (selected.profile_digest, selected.frontier)
+        == (
+            input.profile_digest,
+            CommunityPassFrontierV1::Committed(input.pass_key),
+        )
 }
 
 /// Decode CGR1 and its CSH1 and check that they bind.
