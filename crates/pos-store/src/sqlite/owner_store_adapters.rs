@@ -84,45 +84,70 @@ pub fn staging_epoch_ceiling(
         .subject_registry_epoch_ceiling(owner_id, timeline)
 }
 
-/// Stage one key identity for the bound store.
+/// Stage the key `(owner_id, epoch)` for the bound store.
+///
+/// The record names the store file identity the binding proved.
 ///
 /// # Errors
-/// Fails closed with the staging refusal for an invalid identity, a record
-/// that already exists or a failed write.
+/// Fails closed with the staging refusal for an invalid owner or epoch, a
+/// record that already exists or a failed write.
 pub fn commit_key_staging_record(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-    identity: &SubjectKeyStagingIdentityV1<'_>,
+    owner_id: &str,
+    epoch: u64,
 ) -> Result<(), CoreError> {
-    binding.store().commit_subject_key_staging_record(identity)
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding
+        .store()
+        .commit_subject_key_staging_record(&SubjectKeyStagingIdentityV1::new(
+            owner_id,
+            epoch,
+            &store_file_id,
+        ))
 }
 
 /// Register and activate a staged key and delete its staging record.
 ///
+/// The staging record must name the store file identity the binding proved.
+///
 /// # Errors
-/// Fails closed with the staging refusal for an invalid identity, a fence on
-/// `timeline`, an epoch at or below the high-water mark, a missing or foreign
-/// record or a failed write.
+/// Fails closed with the staging refusal for an invalid owner or epoch, a
+/// fence on `timeline`, an epoch at or below the high-water mark, a missing or
+/// foreign record or a failed write.
 pub fn register_staged_key(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-    identity: &SubjectKeyStagingIdentityV1<'_>,
+    owner_id: &str,
+    epoch: u64,
     timeline: TimelineId,
     root_material_digest: Hash,
 ) -> Result<(), CoreError> {
-    binding
-        .store()
-        .register_subject_key(identity, timeline, root_material_digest)
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding.store().register_subject_key(
+        &SubjectKeyStagingIdentityV1::new(owner_id, epoch, &store_file_id),
+        timeline,
+        root_material_digest,
+    )
 }
 
-/// Delete one of this store's own staging records; a missing record succeeds.
+/// Delete this store's own staging record of `(owner_id, epoch)`; a missing
+/// record and a record of another store both leave the table unchanged.
 ///
 /// # Errors
-/// Fails closed with the staging refusal for an invalid identity or a failed
-/// write.
+/// Fails closed with the staging refusal for an invalid owner or epoch or a
+/// failed write.
 pub fn delete_key_staging_record(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-    identity: &SubjectKeyStagingIdentityV1<'_>,
+    owner_id: &str,
+    epoch: u64,
 ) -> Result<(), CoreError> {
-    binding.store().delete_subject_key_staging_record(identity)
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding
+        .store()
+        .delete_subject_key_staging_record(&SubjectKeyStagingIdentityV1::new(
+            owner_id,
+            epoch,
+            &store_file_id,
+        ))
 }
 
 /// Read every staging record without changing the table.
@@ -136,18 +161,17 @@ pub fn read_key_staging_records(
     binding.store().read_subject_key_staging_records()
 }
 
-/// Delete the staging records that need no file work and return the orphans.
+/// Delete the staging records that need no file work and return the orphans
+/// of the store the binding proved.
 ///
 /// # Errors
-/// Fails closed with the staging refusal for an invalid `bound_store_file_id`,
-/// an absent registry, a row that does not parse or a failed write.
+/// Fails closed with the staging refusal for an absent registry, a row that
+/// does not parse or a failed write.
 pub fn recover_key_staging(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-    bound_store_file_id: &[u8],
 ) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
-    binding
-        .store()
-        .recover_subject_key_staging(bound_store_file_id)
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding.store().recover_subject_key_staging(&store_file_id)
 }
 
 /// The lifecycle of the subject key `(owner_id, epoch)`.

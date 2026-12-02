@@ -31,8 +31,8 @@
 //! `EnrollmentStore` and `UnlockStore` traits.
 //!
 //! Only the owner process writes the table; the Gateway composition has no API
-//! that does. Everything here stays test-support gated until owner activation
-//! (#1438). Only a writable open creates the table, so a read-only open
+//! that does. Everything here stays test-support gated until owner activation.
+//! Only a writable open creates the table, so a read-only open
 //! never creates it; the qualified owner open validates its shape. Ungating
 //! must remove both `cfg` gates together, this module's and the writable-open
 //! call in `sqlite.rs`.

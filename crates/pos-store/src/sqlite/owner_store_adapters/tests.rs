@@ -30,13 +30,13 @@ use crate::sqlite::SqliteStore;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MAIN: &str = "store.db";
-const STORE: [u8; 20] = [7; 20];
 const OTHER_STORE: [u8; 20] = [8; 20];
 const KEY_A: [u8; 32] = [0x11; 32];
 const KEY_B: [u8; 32] = [0x22; 32];
 const KEY_C: [u8; 32] = [0x33; 32];
 const DIGEST_A: [u8; 32] = [0x44; 32];
 const DIGEST_B: [u8; 32] = [0x55; 32];
+const REFUSED: &str = "subject key staging was refused";
 const HORIZON: u64 = APPEND_IDENTITY_RETENTION_MICROS;
 
 fn owner(number: u128) -> String {
@@ -178,8 +178,23 @@ fn receipt(operation_key: [u8; 32], request_digest: [u8; 32]) -> SubjectAppendRe
     }
 }
 
-fn staging<'a>(owner_id: &'a str, epoch: u64, store: &'a [u8]) -> SubjectKeyStagingIdentityV1<'a> {
-    SubjectKeyStagingIdentityV1::new(owner_id, epoch, store)
+fn insert_foreign_staging(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: i64,
+) -> TestResult {
+    binding.store().conn.execute(
+        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id) VALUES (?1, ?2, ?3)",
+        rusqlite::params![owner_id, epoch, OTHER_STORE.to_vec()],
+    )?;
+    Ok(())
+}
+
+fn assert_refused<T: std::fmt::Debug>(result: &Result<T, CoreError>) {
+    assert!(
+        matches!(result, Err(CoreError::Storage(text)) if text == REFUSED),
+        "{result:?}"
+    );
 }
 
 fn staged_ids(records: &[SubjectKeyStagingRecordV1]) -> Vec<(String, u64)> {
@@ -251,15 +266,78 @@ fn a_purge_removes_exactly_the_receipts_whose_retention_has_ended() -> TestResul
             purge_expired_append_receipts(binding, WallTime::from_micros(HORIZON + 50))?,
             2
         );
-        assert_eq!(
-            lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
-            Ok(SubjectAppendReceiptLookupV1::Absent)
-        );
+        Ok::<_, SubjectAppendReceiptRefusalV1>(())
+    })??;
+    store.guarded(|binding| {
+        for key in [KEY_A, KEY_B] {
+            assert_eq!(
+                lookup_append_receipt(binding, &key, &DIGEST_A),
+                Ok(SubjectAppendReceiptLookupV1::Absent),
+                "the purge committed"
+            );
+        }
         assert!(matches!(
             lookup_append_receipt(binding, &KEY_C, &DIGEST_A),
             Ok(SubjectAppendReceiptLookupV1::Duplicate(_))
         ));
         Ok::<_, SubjectAppendReceiptRefusalV1>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn a_purge_rolls_back_with_a_refused_guarded_operation() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    store.guarded(|binding| {
+        insert_append_receipt(
+            binding,
+            &receipt(KEY_A, DIGEST_A),
+            WallTime::from_micros(10),
+        )
+    })??;
+    let refused = store.guarded(|binding| {
+        assert_eq!(
+            purge_expired_append_receipts(binding, WallTime::from_micros(HORIZON + 50))?,
+            1
+        );
+        Err::<(), _>(SubjectAppendReceiptRefusalV1::NotStored)
+    })?;
+    assert_eq!(refused, Err(SubjectAppendReceiptRefusalV1::NotStored));
+    store.guarded(|binding| {
+        assert!(matches!(
+            lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
+            Ok(SubjectAppendReceiptLookupV1::Duplicate(_))
+        ));
+        Ok::<_, SubjectAppendReceiptRefusalV1>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn a_malformed_stored_receipt_is_refused_by_the_lookup() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    store.guarded(|binding| {
+        assert_eq!(
+            lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
+            Ok(SubjectAppendReceiptLookupV1::Absent),
+            "control: no row yet"
+        );
+        binding.store().conn.execute(
+            "INSERT INTO subject_data_append_receipts
+             (operation_key, subject_owner_id, request_digest, event_id, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 1)",
+            rusqlite::params![KEY_A.to_vec(), owner(3), DIGEST_A.to_vec(), "Z".repeat(26)],
+        )?;
+        assert_eq!(
+            lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
+            Err(SubjectAppendReceiptRefusalV1::Malformed)
+        );
+        assert_eq!(
+            lookup_append_receipt(binding, &KEY_A, &DIGEST_B),
+            Ok(SubjectAppendReceiptLookupV1::OperationConflict),
+            "a differing digest conflicts before the event text is read"
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
     })??;
     Ok(())
 }
@@ -292,7 +370,7 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         // The registry holds subject 1's epoch 1, but subject 3 is unknown.
         assert_eq!(staging_epoch_ceiling(binding, &owner(1), timeline)?, 1);
         assert_eq!(staging_epoch_ceiling(binding, &subject, timeline)?, 0);
-        commit_key_staging_record(binding, &staging(&subject, 4, &STORE))?;
+        commit_key_staging_record(binding, &subject, 4)?;
         assert_eq!(
             staged_ids(&read_key_staging_records(binding)?),
             vec![(subject.clone(), 4)]
@@ -304,7 +382,7 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
             key_lifecycle(binding, &subject, 4)?,
             SubjectKeyLifecycleV1::Absent
         );
-        register_staged_key(binding, &staging(&subject, 4, &STORE), timeline, digest(7))?;
+        register_staged_key(binding, &subject, 4, timeline, digest(7))?;
         assert_eq!(
             key_lifecycle(binding, &subject, 4)?,
             SubjectKeyLifecycleV1::Live(digest(7))
@@ -323,24 +401,71 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
 }
 
 #[test]
+fn a_staged_record_names_the_store_the_binding_proved() -> TestResult {
+    let (fixture, mut store) = opened()?;
+    let subject = owner(3);
+    store.guarded(|binding| {
+        commit_key_staging_record(binding, &subject, 2)?;
+        let records = read_key_staging_records(binding)?;
+        let [record] = records.as_slice() else {
+            return Err("one staged record".into());
+        };
+        assert_eq!(record.store_file_id, fixture.key.snl1_encoding());
+        assert_ne!(record.store_file_id, OTHER_STORE.to_vec());
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn the_store_file_encoding_is_the_one_the_ledger_rows_carry() -> TestResult {
+    let id = SubjectStoreFileIdV1::Linux {
+        device: 5,
+        inode: 300,
+    };
+    let ledger = pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1::new([
+        pos_crypto::subject_nonce_ledger::SubjectNonceLedgerRowV1 {
+            owner_id: owner(3),
+            epoch: 1,
+            root_material_digest: [1; 32],
+            store_file_id: id,
+            data_next: 1,
+            bootstrap_next: 1,
+        },
+    ])?;
+    let encoding = id.snl1_encoding();
+    assert_eq!(encoding.len(), 1 + 1 + 1 + 3);
+    assert!(ledger
+        .as_bytes()
+        .windows(encoding.len())
+        .any(|window| window == encoding.as_slice()));
+    Ok(())
+}
+
+#[test]
 fn key_staging_refusals_carry_through_the_adapters() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = owner(3);
     store.guarded(|binding| {
-        commit_key_staging_record(binding, &staging(&subject, 2, &STORE))?;
-        assert!(commit_key_staging_record(binding, &staging(&subject, 2, &STORE)).is_err());
-        assert!(
-            register_staged_key(
-                binding,
-                &staging(&subject, 9, &STORE),
-                TimelineId::new(),
-                digest(7)
-            )
-            .is_err(),
-            "no record was staged for epoch 9"
+        commit_key_staging_record(binding, &subject, 2)?;
+        assert_refused(&commit_key_staging_record(binding, &subject, 2));
+        assert_refused(&register_staged_key(
+            binding,
+            &subject,
+            9,
+            TimelineId::new(),
+            digest(7),
+        ));
+        assert_refused(&registered_key_root_digest(binding, &subject, 2));
+        assert_refused(&commit_key_staging_record(binding, "subject:x", 5));
+        Ok::<_, CoreError>(())
+    })??;
+    store.guarded(|binding| {
+        assert_eq!(
+            staged_ids(&read_key_staging_records(binding)?),
+            vec![(subject.clone(), 2)],
+            "the failed steps undid only themselves"
         );
-        assert!(registered_key_root_digest(binding, &subject, 2).is_err());
-        assert!(recover_key_staging(binding, &[]).is_err());
         Ok::<_, CoreError>(())
     })??;
     Ok(())
@@ -351,13 +476,13 @@ fn a_staged_record_rolls_back_with_a_refused_guarded_operation() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = owner(3);
     let refused = store.guarded(|binding| {
-        commit_key_staging_record(binding, &staging(&subject, 2, &STORE))?;
+        commit_key_staging_record(binding, &subject, 2)?;
         Err::<(), _>(CoreError::Storage("refuse".to_owned()))
     })?;
-    assert!(refused.is_err());
+    assert!(matches!(&refused, Err(CoreError::Storage(text)) if text == "refuse"));
     store.guarded(|binding| {
         assert!(read_key_staging_records(binding)?.is_empty());
-        commit_key_staging_record(binding, &staging(&subject, 2, &STORE))?;
+        commit_key_staging_record(binding, &subject, 2)?;
         Ok::<_, CoreError>(())
     })??;
     store.guarded(|binding| {
@@ -376,23 +501,23 @@ fn a_staged_record_is_deleted_and_recovery_keeps_only_its_own_orphans() -> TestR
     let (_fixture, mut store) = opened()?;
     let subject = owner(3);
     store.guarded(|binding| {
-        commit_key_staging_record(binding, &staging(&subject, 2, &STORE))?;
-        commit_key_staging_record(binding, &staging(&subject, 3, &OTHER_STORE))?;
-        commit_key_staging_record(binding, &staging(&subject, 4, &STORE))?;
+        commit_key_staging_record(binding, &subject, 2)?;
+        insert_foreign_staging(binding, &subject, 3)?;
+        commit_key_staging_record(binding, &subject, 4)?;
         assert_eq!(read_key_staging_records(binding)?.len(), 3);
-        delete_key_staging_record(binding, &staging(&subject, 4, &STORE))?;
+        delete_key_staging_record(binding, &subject, 4)?;
         assert_eq!(read_key_staging_records(binding)?.len(), 2);
         // A record of another store is left alone by a delete.
-        delete_key_staging_record(binding, &staging(&subject, 3, &STORE))?;
+        delete_key_staging_record(binding, &subject, 3)?;
         assert_eq!(read_key_staging_records(binding)?.len(), 2);
-        let orphans = recover_key_staging(binding, &STORE)?;
+        let orphans = recover_key_staging(binding)?;
         assert_eq!(staged_ids(&orphans), vec![(subject.clone(), 2)]);
         assert_eq!(
             staged_ids(&read_key_staging_records(binding)?),
             vec![(subject.clone(), 2)],
             "the foreign record was deleted and the orphan kept"
         );
-        Ok::<_, CoreError>(())
+        Ok::<_, Box<dyn std::error::Error>>(())
     })??;
     Ok(())
 }
@@ -432,6 +557,10 @@ fn the_lease_fence_holds_exactly_the_stored_generation() -> TestResult {
         assert_eq!(require_lease_generation(binding, generation(4)?), Ok(()));
         assert_eq!(
             require_lease_generation(binding, generation(5)?),
+            Err(GatewayConsentLeaseErrorV1::LeaseFenced)
+        );
+        assert_eq!(
+            require_lease_generation(binding, generation(3)?),
             Err(GatewayConsentLeaseErrorV1::LeaseFenced)
         );
         Ok::<_, Box<dyn std::error::Error>>(())
