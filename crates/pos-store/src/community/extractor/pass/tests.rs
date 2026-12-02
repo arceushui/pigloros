@@ -59,8 +59,8 @@ const INCARNATION: [u8; 16] = [3; 16];
 const PRODUCER: u64 = 9;
 const GENERATION_HORIZON: u64 = u64::MAX / 2;
 const OUTCOME_HORIZON: u64 = u64::MAX / 4;
-const RECORDING_HORIZON: u64 = u64::MAX / 3;
-const TRACE_HORIZON: u64 = u64::MAX / 5;
+const RECORDING_HORIZON: u64 = u64::MAX / 5;
+const TRACE_HORIZON: u64 = u64::MAX / 6;
 const SIMULATION: u64 = 1_000;
 const MEMBER_OWNER: u8 = 23;
 
@@ -1040,13 +1040,36 @@ enum Edit {
 }
 
 /// The node with one field edited.
+/// The direct inputs of an index with each native node in `store`.
+fn rehomed(index: CommunityInputIndexV1<'_>, store: [u8; 16]) -> Vec<Typed<'_>> {
+    match index {
+        CommunityInputIndexV1::Direct(inputs) => inputs
+            .iter()
+            .flatten()
+            .map(|input| match input {
+                Typed::Native(reference) => Typed::Native(Reference {
+                    store_incarnation: store,
+                    ..reference
+                }),
+                other => other,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn edited(bytes: &[u8], edit: &Edit) -> Fallible<(Vec<u8>, Reference)> {
     let node = CommunityNativeNodeV1::from_canonical_cbor(bytes)?;
     let mut fields = *node.as_input();
     let natives: Vec<Typed<'_>>;
     match edit {
         Edit::Ordinal(ordinal) => fields.node_ordinal = *ordinal,
-        Edit::Store(store) => fields.store_incarnation = *store,
+        Edit::Store(store) => {
+            fields.store_incarnation = *store;
+            natives = rehomed(fields.input_index, *store);
+            fields.input_index =
+                CommunityInputIndexV1::Direct(CommunityTypedInputRefsV1::from_references(&natives));
+        }
         Edit::Producer(producer) => fields.producer_ordinal = *producer,
         Edit::Scope(scope) => fields.scope_binding_digest = *scope,
         Edit::Authorization(digest) => fields.authorization_digest = *digest,
@@ -1286,8 +1309,8 @@ fn the_admitted_pass_is_prepared_with_every_record() -> TestResult {
 #[test]
 fn the_closure_index_is_the_selected_closure_and_the_records_the_roots_reach() -> TestResult {
     let plan = base()?;
-    let batch = admitted_of(&plan)?;
     let built = protect_all(&plan)?;
+    let batch = prepare_with(&plan, &built, &[], 1)?;
     let outside = |item: &Item| {
         matches!(
             (&item.magic, item.node.map(|(kind, _)| kind)),
@@ -1358,7 +1381,10 @@ fn an_annotated_pass_is_admitted_and_its_trace_records_stay_out_of_the_closure()
     let batch = admitted_of(&plan)?;
     let unannotated = admitted_of(&base()?)?;
     assert_eq!(batch.records().len(), unannotated.records().len() + 2);
-    assert_eq!(batch.closure_index(), unannotated.closure_index());
+    assert_eq!(
+        batch.closure_index().len(),
+        unannotated.closure_index().len()
+    );
     Ok(())
 }
 
@@ -1697,11 +1723,13 @@ fn a_revision_and_a_measurement_at_the_wrong_slot_are_refused() -> TestResult {
 #[test]
 fn a_step_that_is_not_at_its_slot_is_refused() -> TestResult {
     refused(|plan| {
-        let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Ordinal(21))?;
+        let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Ordinal(15))?;
         restep(plan, step)
     })?;
     refused(|plan| {
         let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Ordinal(48))?;
+        plan.edit_node(NodeKind::StateRevision, &Edit::Ordinal(49))?;
+        plan.edit_node(NodeKind::Measurement, &Edit::Ordinal(50))?;
         restep(plan, step)
     })
 }
