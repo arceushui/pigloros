@@ -33,6 +33,7 @@ use tower::ServiceExt;
 use ulid::Ulid;
 
 use super::erasure_fixture::{hold_subject, local_erasure};
+#[cfg(feature = "test-support")]
 use super::owner_fixture::record_owner_grants;
 use super::payload::{
     CaptureV2, CompositionV2, ExchangeV2, MethodV2, RouteV2, RouterV2, SubCaseV2, CONSENT_SLOT,
@@ -358,6 +359,12 @@ type FixtureDocument = (
     Option<EntityId>,
 );
 
+/// Without the test-support build the fixture owner cannot record grants.
+#[cfg(not(feature = "test-support"))]
+const fn record_owner_grants(_path: &str, _consent: &LocalConsentDraftV1) -> Option<()> {
+    None
+}
+
 /// Provision the fixture Local Principal of `composition` into `store`. Only its document is
 /// fixture data. A document with consents provisions in two phases, the fixture owner recording
 /// its consents between them.
@@ -379,8 +386,7 @@ fn provision_store(store: &ScratchStore, composition: CompositionV2) -> Option<(
         .and_then(|(provision, consent)| {
             provision_phase(store, &provision).and_then(|()| {
                 consent.map_or(Some(()), |consent| {
-                    store_host(store, &ErasureCoordinatorCompositionV1::closed())
-                        .and_then(|mut host| record_owner_grants(&mut host, &consent))
+                    record_owner_grants(&store.path_text(), &consent)
                         .and_then(|()| provision_phase(store, &provision))
                 })
             })

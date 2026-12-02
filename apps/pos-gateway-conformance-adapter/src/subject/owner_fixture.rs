@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 //! The fixture owner of the `authorized-consented` and `authorized-rooms` compositions.
 //!
 //! A Local Principal document with consents provisions in two phases, and the owner process
@@ -6,12 +7,15 @@
 //! `consent.granted.v1` Event per consent on the Principal's consent Timeline. Only the key, the
 //! subject key and the purpose ciphertext are fixture data.
 
+use std::sync::Arc;
+
 use piglor_gateway::local_principal::{
     local_principal_consent_timeline, LocalConsentDraftV1, LocalConsentGrantDraftV1,
 };
 use pos_core::{
-    CanonicalBytes, ConsentGrantPolicyV1, CoreError, EventDraft, EventId, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, Seq, TimelineEventEnvelopeInputV1,
+    store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError,
+    ErasureContainmentGateV1, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
+    KeyRegistryStateV1, KeyRoleV1, Kind, Seq, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_crypto::consent_grant::{
@@ -24,17 +28,15 @@ use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use pos_crypto::subject_key::{
     SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
 };
-use pos_runtime::ErasureExecutionHostV1;
+use pos_store::consent_seed::ConsentSeedingStoreV1;
+use pos_store::sqlite::SqliteStore;
 
 /// The owner id the Gateway accepts timeline-integrity signatures from.
 const OWNER_ID: &str = "piglor-owner";
 
-/// Record the owner's signed grants of `consent` on the consent Timeline of the store `host`
-/// owns, in document order.
-pub(super) fn record_owner_grants(
-    host: &mut ErasureExecutionHostV1,
-    consent: &LocalConsentDraftV1,
-) -> Option<()> {
+/// Record the owner's signed grants of `consent` on the consent Timeline of the `SQLite` store at
+/// `path`, in document order.
+pub(super) fn record_owner_grants(path: &str, consent: &LocalConsentDraftV1) -> Option<()> {
     let (secret, _) = generate_keypair();
     let material = SigningKeyMaterial::new(secret);
     let identity = KeyIdentityV1::new(OWNER_ID, KeyRoleV1::TimelineIntegritySigning, 1);
@@ -46,47 +48,40 @@ pub(super) fn record_owner_grants(
             material.material_digest(),
             Some(material.public_verification_key()),
         ))
-        .ok()
-        .and_then(|_| host.command_sender().ok())
-        .and_then(|mut sender| {
-            sender
-                .save_key_registry(timeline, &registry)
-                .ok()
-                .map(|()| sender)
-        })
-        .and_then(|mut sender| {
-            consent
-                .grants
-                .iter()
-                .zip(1_u64..)
-                .all(|(grant, grant_seq)| {
-                    grant_event(consent, grant, grant_seq, timeline)
-                        .and_then(|draft| {
-                            let mut sign =
-                                |authorized: &mut KeyRegistryStateV1,
-                                 envelope: &TimelineEventEnvelopeV1,
-                                 payload: &CanonicalBytes| {
-                                    sign_timeline_event_for_registered_role(
-                                        authorized, &material, envelope, payload,
-                                    )
-                                    .or(Err(CoreError::SignatureVerificationFailed))
-                                };
-                            sender
-                                .append_timeline_signed_authorized(
-                                    timeline,
-                                    &registry,
-                                    &draft,
-                                    identity,
-                                    material.material_digest(),
-                                    material.public_verification_key(),
-                                    &mut sign,
-                                )
-                                .ok()
-                        })
-                        .is_some()
+        .ok()?;
+    let mut store = SqliteStore::open(path).ok()?;
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .ok()?;
+    store.save_key_registry(&registry).ok()?;
+    let mut sign = |authorized: &mut KeyRegistryStateV1,
+                    envelope: &TimelineEventEnvelopeV1,
+                    payload: &CanonicalBytes| {
+        sign_timeline_event_for_registered_role(authorized, &material, envelope, payload)
+            .or(Err(CoreError::SignatureVerificationFailed))
+    };
+    consent
+        .grants
+        .iter()
+        .zip(1_u64..)
+        .all(|(grant, grant_seq)| {
+            grant_event(consent, grant, grant_seq, timeline)
+                .and_then(|draft| {
+                    store
+                        .seed_timeline_signed_authorized(
+                            timeline,
+                            &registry,
+                            draft,
+                            identity,
+                            material.material_digest(),
+                            material.public_verification_key(),
+                            &mut sign,
+                        )
+                        .ok()
                 })
-                .then_some(())
+                .is_some()
         })
+        .then_some(())
 }
 
 /// The draft of the grant Event of `grant` at consent Timeline sequence `grant_seq`.

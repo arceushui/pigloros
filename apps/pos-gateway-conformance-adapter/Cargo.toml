@@ -15,6 +15,10 @@ publish.workspace = true
 name = "pos-gateway-conformance-adapter"
 path = "src/main.rs"
 
+[features]
+# Seeds the fixture owner's consent grants; only the test builds enable it.
+test-support = ["pos-store/test-support"]
+
 [dependencies]
 axum = { workspace = true }
 blake3 = { workspace = true }
