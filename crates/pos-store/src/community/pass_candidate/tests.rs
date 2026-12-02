@@ -311,14 +311,25 @@ fn heights_for(list: &[Typed<'_>], fault: Fault) -> Vec<u64> {
         .enumerate()
         .map(|(at, input)| registered_height(input, at))
         .collect();
+    resize_heights(&mut heights, fault);
+    overwrite_height(&mut heights, fault);
+    heights
+}
+
+fn resize_heights(heights: &mut Vec<u64>, fault: Fault) {
     match fault {
         Fault::HeightsMissing => drop(heights.pop()),
         Fault::HeightsExtra => heights.push(1),
+        _ => {}
+    }
+}
+
+fn overwrite_height(heights: &mut [u64], fault: Fault) {
+    match fault {
         Fault::MetadataHeight => heights.iter_mut().rev().take(1).for_each(|h| *h = 1),
         Fault::ZeroHeight => heights.iter_mut().take(1).for_each(|h| *h = 0),
         _ => {}
     }
-    heights
 }
 
 fn owned(shapes: &[Shape], tweak: Tweak) -> Result<Owned, Box<dyn std::error::Error>> {
