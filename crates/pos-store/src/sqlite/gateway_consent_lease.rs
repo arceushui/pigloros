@@ -2,49 +2,55 @@
 //! ADR-137 L2-L6: the Gateway consent lease, its store generation and fence.
 //!
 //! In profile composition exactly one Gateway process per store holds a
-//! [`GatewayConsentLeaseV1`]. It is built only by
-//! [`acquire_gateway_consent_lease`] and follows ADR-137 L4 steps 1, 3 and 5:
+//! [`GatewayConsentLeaseV1`]. The lease is two calls of the one composition
+//! module, [`crate::owner_store_composition`], which owns ADR-137 L4 steps 1
+//! to 5 (ADR-137 Amendment 1, change C):
 //!
-//! 1. pre-screen the main file, which gives the coordination key
-//!    `(device, inode)`;
-//! 2. open the existing `gateway-consent-lease.v1.<dev016x>.<ino016x>.lock`
-//!    entry of the ADR-123 coordination child and take `flock(LOCK_EX |
-//!    LOCK_NB)` on it, so contention returns
-//!    [`GatewayConsentLeaseErrorV1::LeaseHeld`] and a missing child or entry
-//!    returns [`GatewayConsentLeaseErrorV1::LeaseUnavailable`]; nothing here
-//!    creates either (ADR-123 §3a installation does);
-//! 3. require the identity that the ADR-123 §5 proof produced to equal the
-//!    key, else [`GatewayConsentLeaseErrorV1::LeaseIdentityMismatch`];
-//! 4. commit the L5 generation in one shared-store `BEGIN IMMEDIATE`.
+//! - **L3, before the open (L4 step 3).** [`acquire_gateway_consent_lease`]
+//!   takes the coordination key from the root guard's pre-screen by
+//!   reference, opens the existing
+//!   `gateway-consent-lease.v1.<dev016x>.<ino016x>.lock` entry of the ADR-123
+//!   coordination child of the pre-screened directory and takes
+//!   `flock(LOCK_EX | LOCK_NB)` on it. Contention returns
+//!   [`GatewayConsentLeaseErrorV1::LeaseHeld`]; a missing or unsafe child or
+//!   entry returns [`GatewayConsentLeaseErrorV1::LeaseUnavailable`]. Nothing
+//!   here creates either (ADR-123 §3a installation does), derives a key from
+//!   the path or compares a second key: the qualified constructor checks the
+//!   proven identity once (L4 step 5).
+//! - **L5, after a successful L4 step 5.** The composition commits the new
+//!   generation inside the qualified store's guarded `BEGIN IMMEDIATE`, under
+//!   admission and the interlock, through a crate-internal call that takes
+//!   that already-open transaction instead of beginning its own.
 //!
-//! The Gateway mode lock (L4 step 2) and the full ADR-123 setup (step 4) belong
-//! to the composition root, which also owns the lease's lifetime: the lease
-//! holds its descriptor until it is dropped, and a quarantined authority keeps
-//! it until process exit. [`require_current_consent_lease_generation`] is the
-//! L6 store fence that every guarded transaction runs first.
+//! [`GatewayConsentLeaseErrorV1::LeaseIdentityMismatch`] is not an acquisition
+//! error: the composition returns it after the constructor's proven-disposal
+//! `IdentityMismatch` (ADR-137 I8 as amended).
+//! [`require_current_consent_lease_generation`] is the L6 store fence that
+//! every guarded transaction runs first.
 //!
 //! Everything here stays test-support gated until owner activation (#1438).
 //!
-//! Only a writable open creates and validates the table, so a read-only store
-//! fails closed: acquisition cannot begin its write transaction.
+//! A writable open creates and validates the table; the qualified owner-store
+//! open validates it without creating it, so a store without it fails closed.
 
 use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::Path;
 
-use pos_core::CoreError;
+use pos_core::{ConsentLeaseGenerationV1, CoreError};
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, FlockOperation, Mode, OFlags};
 use rustix::io::{self, Errno};
 
+use super::owner_store_binding::ProtectedStoreFileBindingV1;
 use super::{sqlite_schema_ddl, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore};
 use crate::owner_store_interlock::{
     check_regular, open_coordination_directory, reserved_names, verify_lock_entry,
     CheckedNamespace, OBSERVE, RESOLVE,
 };
+use crate::owner_store_pre_screen::OwnerStorePreScreenV1;
 
 /// The L5 singleton table that holds the lease generation.
 ///
@@ -112,38 +118,18 @@ const LOCK_FLAGS: OFlags = OFlags::RDWR
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
 
-/// A non-zero lease generation, the `G` of ADR-137 L5.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ConsentLeaseGenerationV1(NonZeroU64);
-
-impl ConsentLeaseGenerationV1 {
-    /// The generation `value`, or `None` for zero.
-    #[must_use]
-    pub const fn new(value: u64) -> Option<Self> {
-        match NonZeroU64::new(value) {
-            Some(generation) => Some(Self(generation)),
-            None => None,
-        }
-    }
-
-    /// The generation as an integer, always at least one.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
 /// Why acquiring or fencing the Gateway consent lease refused.
 ///
 /// Every variant fails closed and carries no path or OS diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatewayConsentLeaseErrorV1 {
-    /// The pre-screen failed or the coordination child or lease entry is
-    /// missing or unsafe.
+    /// The coordination child or the lease entry is missing or unsafe.
     LeaseUnavailable,
     /// Another process holds the lease.
     LeaseHeld,
-    /// The proven store identity differs from the coordination key.
+    /// The ADR-137 L4 step-5 result of a lease holder: the qualified
+    /// constructor proved an identity other than the pre-screen key and
+    /// disposed of its connection; the lease and the mode lock were released.
     LeaseIdentityMismatch,
     /// No generation row exists although the consent journal has rows.
     LeaseStateMissing,
@@ -183,78 +169,58 @@ impl From<rusqlite::Error> for GatewayConsentLeaseErrorV1 {
     }
 }
 
-/// The held Gateway consent lease: the lock descriptor and its generation.
+/// The held Gateway consent lease lock (ADR-137 L3).
 ///
-/// Dropping it releases the OS lock, so the composition root retains it for
-/// the process lifetime. It conveys no authority beyond the generation.
+/// Dropping it releases the OS lock, so the composition root's guard retains
+/// it and, after a successful open or on quarantine, moves it into the
+/// process-lifetime retirement slot. It conveys no authority by itself.
 #[must_use = "retain the lease for the process lifetime"]
 #[derive(Debug)]
 pub struct GatewayConsentLeaseV1 {
-    generation: ConsentLeaseGenerationV1,
     store_file_id: SubjectStoreFileIdV1,
     _lock: OwnedFd,
 }
 
 impl GatewayConsentLeaseV1 {
-    /// The generation committed by this acquisition.
-    #[must_use]
-    pub const fn generation(&self) -> ConsentLeaseGenerationV1 {
-        self.generation
-    }
-
-    /// The canonical store identity that keys this lease (ADR-137 L2).
+    /// The pre-screen key that names this lease's entry (ADR-137 L2).
     #[must_use]
     pub const fn store_file_id(&self) -> SubjectStoreFileIdV1 {
         self.store_file_id
     }
 }
 
-/// Acquire the Gateway consent lease and commit its new generation.
+/// Take the Gateway consent lease lock keyed on the root guard's pre-screen
+/// (ADR-137 L3, L4 step 3).
 ///
-/// `test_database_directory` and `main_basename` name the store's main file
-/// exactly as ADR-123 coordination does, and `proven_identity` is the identity
-/// of the ADR-123 §5 actual-native proof. Every step is nonblocking and the
-/// first failing step returns its own refusal, so no later step runs. A
-/// refusal after the lock was taken releases it again.
+/// The attempt never waits and commits nothing: the generation is L5, after
+/// the qualified open.
 ///
 /// # Errors
-/// Returns [`GatewayConsentLeaseErrorV1::LeaseUnavailable`] for a failed
-/// pre-screen or a missing or unsafe child or entry,
-/// [`GatewayConsentLeaseErrorV1::LeaseHeld`] on contention,
-/// [`GatewayConsentLeaseErrorV1::LeaseIdentityMismatch`] when the proven
-/// identity differs from the key, and the L5 refusals
-/// ([`GatewayConsentLeaseErrorV1::LeaseStateMissing`],
-/// [`GatewayConsentLeaseErrorV1::LeaseStateCorrupt`],
-/// [`GatewayConsentLeaseErrorV1::GenerationExhausted`] and
-/// [`GatewayConsentLeaseErrorV1::StoreUnreadable`]).
+/// Returns [`GatewayConsentLeaseErrorV1::LeaseHeld`] on contention and
+/// [`GatewayConsentLeaseErrorV1::LeaseUnavailable`] for a missing or unsafe
+/// child or entry.
 pub fn acquire_gateway_consent_lease(
-    store: &SqliteStore,
-    test_database_directory: &Path,
-    main_basename: &str,
-    proven_identity: SubjectStoreFileIdV1,
+    pre_screen: &OwnerStorePreScreenV1,
 ) -> Result<GatewayConsentLeaseV1, GatewayConsentLeaseErrorV1> {
-    CheckedNamespace::open(test_database_directory, main_basename)
-        .and_then(|namespace| {
-            lock_lease(&namespace).map(|lock| {
-                let key = SubjectStoreFileIdV1::Linux {
-                    device: namespace.main.stat.st_dev,
-                    inode: namespace.main.stat.st_ino,
-                };
-                (lock, key)
-            })
+    lock_lease(pre_screen.namespace())
+        .map(|lock| GatewayConsentLeaseV1 {
+            store_file_id: pre_screen.key(),
+            _lock: lock,
         })
         .map_err(classify)
-        .and_then(|(lock, key)| {
-            if key == proven_identity {
-                commit_generation(&store.conn).map(|generation| GatewayConsentLeaseV1 {
-                    generation,
-                    store_file_id: key,
-                    _lock: lock,
-                })
-            } else {
-                Err(GatewayConsentLeaseErrorV1::LeaseIdentityMismatch)
-            }
-        })
+}
+
+/// Commit the next lease generation inside the qualified store's guarded
+/// `BEGIN IMMEDIATE` (ADR-137 L5).
+///
+/// The held `_lease` and the guarded binding are the only way in, so the
+/// generation is written only by a lease holder whose qualified open proved
+/// the key. An `Err` rolls the guarded transaction back.
+pub(crate) fn commit_gateway_consent_lease_generation(
+    _lease: &GatewayConsentLeaseV1,
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1> {
+    next_generation(&binding.store().conn)
 }
 
 /// Require that the store still holds the generation `expected` (ADR-137 L6).
@@ -322,26 +288,6 @@ fn read_generation(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row(READ_GENERATION_SQL, [], |row| row.get::<_, i64>(0))
 }
 
-/// Run the L5 transaction: one `BEGIN IMMEDIATE` that commits the new generation.
-fn commit_generation(
-    conn: &Connection,
-) -> Result<ConsentLeaseGenerationV1, GatewayConsentLeaseErrorV1> {
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(GatewayConsentLeaseErrorV1::from)
-        .and_then(|()| {
-            next_generation(conn)
-                .and_then(|generation| {
-                    conn.execute_batch("COMMIT")
-                        .map(|()| generation)
-                        .map_err(GatewayConsentLeaseErrorV1::from)
-                })
-                .inspect_err(|_| {
-                    // A refused step or a failed COMMIT leaves the transaction open.
-                    conn.execute_batch("ROLLBACK").ok();
-                })
-        })
-}
-
 /// Decide and store the next generation inside the open transaction.
 fn next_generation(
     conn: &Connection,
@@ -370,7 +316,9 @@ fn next_generation(
                 .map_err(GatewayConsentLeaseErrorV1::from)
                 .map(|_| {
                     // `stored` is never negative here, so this equals `next`.
-                    ConsentLeaseGenerationV1(NonZeroU64::MIN.saturating_add(stored.unsigned_abs()))
+                    ConsentLeaseGenerationV1::from_non_zero(
+                        NonZeroU64::MIN.saturating_add(stored.unsigned_abs()),
+                    )
                 })
         })
 }
@@ -386,11 +334,14 @@ impl SqliteStore {
         self.conn
             .execute_batch(&sqlite_schema_ddl(GATEWAY_CONSENT_LEASE_SCHEMA_TABLES))
             .map_err(Self::into_storage_error)
-            .and_then(|()| {
-                GATEWAY_CONSENT_LEASE_SCHEMA_TABLES
-                    .iter()
-                    .try_for_each(|table| self.validate_sqlite_schema_table(table))
-            })
+            .and_then(|()| self.validate_gateway_consent_lease_schema())
+    }
+
+    /// Validate the L5 table's exact shape without creating it.
+    pub(super) fn validate_gateway_consent_lease_schema(&self) -> Result<(), CoreError> {
+        GATEWAY_CONSENT_LEASE_SCHEMA_TABLES
+            .iter()
+            .try_for_each(|table| self.validate_sqlite_schema_table(table))
     }
 }
 

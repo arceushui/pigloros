@@ -1,0 +1,428 @@
+#![cfg(any(test, feature = "test-support"))]
+//! ADR-137 L6, L8, L9: the leased read snapshot and the leased binding.
+
+use std::cell::Cell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+use pos_core::{
+    ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
+    ConsentLeaseGenerationV1,
+};
+
+use super::{read_in_consent_snapshot, ConsentSnapshotErrorV1};
+use crate::sqlite::SqliteStore;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+type Refused<E> = ConsentSnapshotErrorV1<E>;
+
+fn leased(generation: u64) -> Result<ConsentAuthority, Box<dyn std::error::Error>> {
+    let generation = ConsentLeaseGenerationV1::new(generation).ok_or("zero generation")?;
+    Ok(ConsentAuthority::with_origin(
+        ConsentAuthorityOriginV1::Leased(generation),
+    ))
+}
+
+/// An in-memory store whose generation row holds `generation`.
+fn store_at(generation: i64) -> Result<SqliteStore, Box<dyn std::error::Error>> {
+    let store = SqliteStore::open_in_memory()?;
+    seed_lease(&store, generation)?;
+    Ok(store)
+}
+
+/// Run a read that records whether it ran and whether it saw a transaction.
+fn probe(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+) -> (Result<u8, Refused<&'static str>>, bool, bool) {
+    let ran = Cell::new(false);
+    let in_transaction = Cell::new(false);
+    let result = read_in_consent_snapshot(store, authority, |conn| {
+        ran.set(true);
+        in_transaction.set(!conn.is_autocommit());
+        Ok(7)
+    });
+    (result, ran.get(), in_transaction.get())
+}
+
+#[test]
+fn a_current_generation_reads_inside_one_snapshot() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    assert_eq!(probe(&store, &authority), (Ok(7), true, true));
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert_eq!(probe(&store, &authority), (Ok(7), true, true));
+    Ok(())
+}
+
+#[test]
+fn a_different_generation_quarantines_before_the_read() -> TestResult {
+    for stored in [2, 4] {
+        let store = store_at(stored)?;
+        let authority = leased(3)?;
+        assert_eq!(
+            probe(&store, &authority),
+            (
+                Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced)),
+                false,
+                false
+            )
+        );
+        assert!(store.conn.is_autocommit());
+        assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_row_quarantines() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    let authority = leased(1)?;
+    assert_eq!(
+        probe(&store, &authority).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn a_quarantined_authority_never_reaches_the_store() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    authority.quarantine();
+    assert_eq!(
+        probe(&store, &authority),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined)),
+            false,
+            false
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_fenced_authority_stays_quarantined_when_the_row_is_repaired() -> TestResult {
+    let store = store_at(2)?;
+    let authority = leased(3)?;
+    assert_eq!(
+        probe(&store, &authority).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    store
+        .conn
+        .execute("UPDATE gateway_consent_lease SET generation = 3", [])?;
+    assert_eq!(
+        probe(&store, &authority).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unshared_authority_reads_without_a_fence() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    let authority = ConsentAuthority::new();
+    assert_eq!(probe(&store, &authority), (Ok(7), true, true));
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+/// A file store in rollback-journal mode, so a second connection can lock readers out.
+///
+/// `DELETE` mode is used only to force a `BUSY`; production runs WAL, where a
+/// second connection's exclusive lock does not block readers. The test using
+/// this store proves the error classification, not that `Busy` occurs under WAL.
+fn file_store(
+    generation: i64,
+) -> Result<(tempfile::TempDir, String, SqliteStore), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = path_in(&directory)?;
+    let store = SqliteStore::open(&path)?;
+    configure(&store, generation)?;
+    Ok((directory, path, store))
+}
+
+fn configure(store: &SqliteStore, generation: i64) -> TestResult {
+    seed_lease(store, generation)?;
+    force_delete_journal(store)?;
+    store.conn.busy_timeout(std::time::Duration::ZERO)?;
+    Ok(())
+}
+
+fn path_in(directory: &tempfile::TempDir) -> Result<String, Box<dyn std::error::Error>> {
+    let path = directory.path().join("fence.db");
+    Ok(path.to_str().ok_or("non-UTF-8 path")?.to_owned())
+}
+
+fn seed_lease(store: &SqliteStore, generation: i64) -> TestResult {
+    store.conn.execute(
+        "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
+         VALUES (1, 1, ?1)",
+        [generation],
+    )?;
+    Ok(())
+}
+
+fn force_delete_journal(store: &SqliteStore) -> TestResult {
+    let mode = store
+        .conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| {
+            row.get::<_, String>(0)
+        })?;
+    assert_eq!(mode, "delete", "the journal mode switch was ignored");
+    Ok(())
+}
+
+fn hold_exclusive(path: &str) -> Result<rusqlite::Connection, Box<dyn std::error::Error>> {
+    let holder = rusqlite::Connection::open(path)?;
+    holder.execute_batch("BEGIN EXCLUSIVE")?;
+    Ok(holder)
+}
+
+fn deny_pragmas(conn: &mut rusqlite::Connection) -> TestResult {
+    conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+        if matches!(context.action, rusqlite::hooks::AuthAction::Pragma { .. }) {
+            rusqlite::hooks::Authorization::Deny
+        } else {
+            rusqlite::hooks::Authorization::Allow
+        }
+    }))?;
+    Ok(())
+}
+
+#[test]
+fn contention_at_the_first_read_is_busy_and_the_authority_keeps_serving() -> TestResult {
+    let (_directory, path, store) = file_store(3)?;
+    let authority = leased(3)?;
+    let holder = hold_exclusive(&path)?;
+    assert_eq!(
+        probe(&store, &authority),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::Busy)),
+            false,
+            false
+        )
+    );
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    holder.execute_batch("ROLLBACK")?;
+    assert_eq!(probe(&store, &authority), (Ok(7), true, true));
+    Ok(())
+}
+
+#[test]
+fn a_transaction_already_open_quarantines_and_is_left_alone() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    store.conn.execute_batch("BEGIN")?;
+    assert_eq!(
+        probe(&store, &authority),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined)),
+            false,
+            false
+        )
+    );
+    assert!(!store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    store.conn.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_read_that_fails_without_contention_quarantines() -> TestResult {
+    let mut store = store_at(3)?;
+    let authority = leased(3)?;
+    deny_pragmas(&mut store.conn)?;
+    assert_eq!(
+        probe(&store, &authority),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined)),
+            false,
+            false
+        )
+    );
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn a_quarantine_during_the_read_refuses_its_value() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let clone = authority.clone();
+    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |_| {
+        clone.quarantine();
+        Ok(1)
+    });
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
+    assert!(store.conn.is_autocommit());
+    Ok(())
+}
+
+#[test]
+fn a_quarantine_during_a_failing_read_reports_the_quarantine() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let clone = authority.clone();
+    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |_| {
+        clone.quarantine();
+        Err("read failed")
+    });
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
+    assert!(store.conn.is_autocommit());
+    Ok(())
+}
+
+#[test]
+fn a_bound_permit_refuses_an_unshared_authority() -> TestResult {
+    let mut store = store_at(3)?;
+    store.bind_leased_consent_authority(leased(3)?.append_permit())?;
+    let unshared = ConsentAuthority::new();
+    assert_eq!(
+        probe(&store, &unshared),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced)),
+            false,
+            false
+        )
+    );
+    assert_eq!(unshared.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn a_bound_permit_refuses_another_leased_authority_of_the_same_generation() -> TestResult {
+    let mut store = store_at(3)?;
+    let bound = leased(3)?;
+    store.bind_leased_consent_authority(bound.append_permit())?;
+    let other = leased(3)?;
+    assert_eq!(
+        probe(&store, &other),
+        (
+            Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced)),
+            false,
+            false
+        )
+    );
+    assert_eq!(other.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(probe(&store, &bound), (Ok(7), true, true));
+    assert_eq!(bound.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn a_failing_read_is_returned_and_the_snapshot_is_closed() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let result: Result<u8, Refused<&str>> =
+        read_in_consent_snapshot(&store, &authority, |_| Err("read failed"));
+    assert_eq!(result, Err(Refused::Read("read failed")));
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn the_leased_binding_refuses_an_unshared_permit_without_effect() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    let unshared = ConsentAuthority::new().append_permit();
+    assert!(store.bind_leased_consent_authority(unshared).is_err());
+    let permit = leased(5)?.append_permit();
+    assert!(store.bind_leased_consent_authority(permit).is_ok());
+    Ok(())
+}
+
+#[test]
+fn the_leased_binding_accepts_the_same_permit_and_refuses_another() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    let permit = leased(5)?.append_permit();
+    assert!(store.bind_leased_consent_authority(permit).is_ok());
+    assert!(store.bind_leased_consent_authority(permit).is_ok());
+    let other = leased(5)?.append_permit();
+    assert!(store.bind_leased_consent_authority(other).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_panicking_read_still_closes_the_snapshot() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        read_in_consent_snapshot::<u8, &str>(&store, &authority, |_| {
+            resume_unwind(Box::new("read panicked"))
+        })
+        .is_ok()
+    }));
+    assert!(outcome.is_err());
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert_eq!(probe(&store, &authority), (Ok(7), true, true));
+    Ok(())
+}
+
+#[test]
+fn a_rollback_that_fails_quarantines_the_authority() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |conn| {
+        conn.execute_batch("COMMIT")
+            .map(|()| 1)
+            .map_err(|_| "commit failed")
+    });
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn a_stored_value_that_is_not_one_valid_row_fences() -> TestResult {
+    // The real table's CHECKs refuse a text generation, so this table has none
+    // and holds the text 'not an integer', which READ_GENERATION_SQL maps to -1.
+    // The empty-table case is covered by a_missing_row_quarantines.
+    let store = SqliteStore::open_in_memory()?;
+    store.conn.execute_batch(
+        "DROP TABLE gateway_consent_lease;
+         CREATE TABLE gateway_consent_lease (singleton, format_version, generation);
+         INSERT INTO gateway_consent_lease VALUES (1, 1, 'not an integer');",
+    )?;
+    let authority = leased(1)?;
+    assert_eq!(
+        probe(&store, &authority).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn generations_at_the_signed_boundary_compare_exactly() -> TestResult {
+    let store = store_at(i64::MAX)?;
+    let at_max = leased(i64::MAX.unsigned_abs())?;
+    assert_eq!(probe(&store, &at_max), (Ok(7), true, true));
+    for request in [i64::MAX.unsigned_abs() + 1, u64::MAX] {
+        let authority = leased(request)?;
+        assert_eq!(
+            probe(&store, &authority),
+            (
+                Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced)),
+                false,
+                false
+            )
+        );
+        assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    }
+    Ok(())
+}

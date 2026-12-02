@@ -56,6 +56,7 @@ pub mod operation;
 pub mod owntracks;
 pub mod owntracks_http;
 pub mod problem;
+pub mod receipt_maintenance;
 pub mod revision;
 pub mod scenario_room;
 // Public so its crate-only items satisfy `unreachable_pub` and
@@ -3397,28 +3398,42 @@ impl Gateway {
             ),
         ) {
             Ok(decision) => {
-                self.store
-                    .admit_action(
-                        timeline,
-                        Arc::clone(&self.action_registry),
-                        request.proposal,
-                        executor::AuthorizedActionContext::new(
-                            Arc::clone(&authorization),
-                            decision,
-                            self.bus.clone(),
-                        ),
-                        executor::ActionAttemptRequest::new(
-                            request.idempotency_key,
-                            request.observed_through,
-                        ),
-                        maximum,
-                    )
+                self.admit_when_ready((timeline, maximum), request, (&authorization, decision))
                     .await
             }
             Err(error) => Err(executor::ActionCommandError::Authorization(error)),
         };
         drop(fence);
         self.admission_outcome(&authorization, admitted, maximum)
+            .await
+    }
+
+    /// Admit the decided action unless receipt maintenance holds admission.
+    async fn admit_when_ready(
+        &self,
+        (timeline, maximum): (TimelineId, u64),
+        request: HumanActionRequest<'_>,
+        (authorization, decision): (&Arc<GatewayAuthorization>, GatewayAuthorizationDecision),
+    ) -> Result<(AdmittedAction, GatewayAuthorizationDecision), executor::ActionCommandError> {
+        if !self.action_readiness.admission_ready() {
+            return Err(executor::ActionCommandError::unavailable());
+        }
+        self.store
+            .admit_action(
+                timeline,
+                Arc::clone(&self.action_registry),
+                request.proposal,
+                executor::AuthorizedActionContext::new(
+                    Arc::clone(authorization),
+                    decision,
+                    self.bus.clone(),
+                ),
+                executor::ActionAttemptRequest::new(
+                    request.idempotency_key,
+                    request.observed_through,
+                ),
+                maximum,
+            )
             .await
     }
 

@@ -15,7 +15,7 @@ use pos_core::{
     clock::WallTime,
     event::{Event, EventDraft, Kind},
     geo_admission::{GeoLocationAdmissionOutcome, GeoLocationAdmissionRequestV1},
-    ids::{EntityId, TimelineId},
+    ids::{EntityId, EventId, TimelineId},
     store::{AppendDedupScope, EventReadBounds, EventStore, PurgeOutcome, SeqRange},
     timeline::Timeline,
     AuthorityErrorV1, AuthorityPersistenceErrorV1, AuthorizationOutcomeV1, ConsentAppendPermit,
@@ -934,6 +934,23 @@ pub(crate) enum ActionCommandError {
     AdmissionUnavailable,
 }
 
+impl ActionCommandError {
+    /// The action path cannot answer now: receipt maintenance holds
+    /// admission, or the committed Event its receipt names could not be read.
+    /// The action may still have committed, so an identical retry resolves
+    /// it.
+    ///
+    /// It borrows the admission's host-contract failure with its `Incomplete`
+    /// payload only because that failure is already answered as a retryable
+    /// `503`; nothing else depends on the choice, and the payload does not say
+    /// the pipeline contract was incomplete.
+    pub(crate) const fn unavailable() -> Self {
+        Self::Admission(HumanActionAdmissionErrorV1::HostContract(
+            pos_core::PipelineContractErrorV1::Incomplete,
+        ))
+    }
+}
+
 struct ActionCommandContext<'a> {
     timeline: TimelineId,
     registry: &'a PluginRegistry,
@@ -1340,6 +1357,32 @@ impl StoreExecutor {
                 command_deadline,
                 shutdown_deadline,
                 host_timelines: HostTimelinesV1::new(None),
+            }),
+        }
+    }
+
+    /// This executor's queue and worker with `deadline` as the time one
+    /// command may wait before it runs.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn with_command_deadline_for_test(&self, deadline: Duration) -> Self {
+        let control = &self.control;
+        let (join_completion, _join_receiver) = watch::channel(None);
+        Self {
+            control: Arc::new(ExecutorControl {
+                tx: control.tx.clone(),
+                global_budget: Arc::clone(&control.global_budget),
+                read_budget: Arc::clone(&control.read_budget),
+                next_admission_ordinal: Mutex::new(0),
+                observer: None,
+                state: Arc::clone(&control.state),
+                shutdown: Arc::clone(&control.shutdown),
+                join: Mutex::new(None),
+                join_task: Mutex::new(None),
+                join_completion,
+                command_deadline: deadline,
+                shutdown_deadline: control.shutdown_deadline,
+                host_timelines: control.host_timelines,
             }),
         }
     }
@@ -3789,14 +3832,35 @@ fn committed_receipt_action(
     receipt
         .committed_events()
         .first()
-        .ok_or_else(missing_committed_event)
-        .and_then(|committed| {
-            sender
-                .event_by_id(timeline, committed.event_id())
-                .map_err(host_action_error)
-        })
-        .and_then(|event| event.ok_or_else(missing_committed_event))
+        .ok_or(ActionCommandError::unavailable())
+        .and_then(|committed| committed_event(sender, timeline, committed.event_id()))
         .map(|event| AdmittedAction::new(receipt.clone(), event, recovered))
+}
+
+/// Read the committed Event `event` of `timeline`.
+fn committed_event(
+    sender: &mut pos_runtime::ErasureCommandSenderV1<'_>,
+    timeline: TimelineId,
+    event: EventId,
+) -> Result<Event, ActionCommandError> {
+    sender
+        .event_by_id(timeline, event)
+        .map_err(committed_read_failure)
+        .and_then(|found| found.ok_or(ActionCommandError::unavailable()))
+}
+
+/// The answer to a failed read of a committed Event: a stale mode binding
+/// keeps its own answer, any other failure leaves the commit indeterminate.
+const fn committed_read_failure(error: ErasureHostErrorV1) -> ActionCommandError {
+    match error {
+        ErasureHostErrorV1::ModeBindingStale => stale_binding_error(),
+        _ => ActionCommandError::unavailable(),
+    }
+}
+
+/// A stale mode binding refused the command.
+const fn stale_binding_error() -> ActionCommandError {
+    ActionCommandError::Executor(StoreExecutorError::Store(CoreError::ModeBindingStale))
 }
 
 fn publish_action_notice(
@@ -3897,12 +3961,6 @@ fn reauthorize_action(
 
 fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
     ActionCommandError::Executor(StoreExecutorError::Store(host_error_to_core(error)))
-}
-
-fn missing_committed_event() -> ActionCommandError {
-    ActionCommandError::Executor(StoreExecutorError::Store(CoreError::Storage(
-        "admitted receipt names a missing Event".to_owned(),
-    )))
 }
 
 fn execute_append_consent_grant_command(
@@ -4148,10 +4206,9 @@ mod tests {
     use super::ActionAttemptRequest;
     use super::{
         execute_admit_action_command, execute_append_command,
-        execute_append_consent_revocation_command, missing_committed_event,
-        prepare_owntracks_ingress, ActionCommand, ActionCommandContext, ActionCommandError,
-        AuthorizedActionContext, Command, ExecutorState, ExecutorStore, GatewayExecutorStore,
-        OwnTracksRateLimiter,
+        execute_append_consent_revocation_command, prepare_owntracks_ingress, ActionCommand,
+        ActionCommandContext, ActionCommandError, AuthorizedActionContext, Command, ExecutorState,
+        ExecutorStore, GatewayExecutorStore, OwnTracksRateLimiter,
     };
     use crate::authorization::{
         test_authorization_for, GatewayAuthorizationDecision, GatewayAuthorizationRequest,
@@ -5296,10 +5353,6 @@ mod tests {
         assert!(matches!(
             ActionCommandError::from(super::StoreExecutorError::Unhealthy),
             ActionCommandError::Executor(super::StoreExecutorError::Unhealthy)
-        ));
-        assert!(matches!(
-            missing_committed_event(),
-            ActionCommandError::Executor(super::StoreExecutorError::Store(CoreError::Storage(_)))
         ));
     }
 
