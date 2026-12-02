@@ -551,8 +551,7 @@ pub trait EventStore: Send {
         Ok(())
     }
 
-    /// Bind this adapter to the owner process's consent permit (ADR-137
-    /// L8; ADR-097 B1 as amended by ADR-137).
+    /// Bind this adapter to the owner process's consent permit.
     ///
     /// The owner composition root binds it before any consumer gets a handle.
     /// Concrete adapters accept the same permit again, refuse a different
