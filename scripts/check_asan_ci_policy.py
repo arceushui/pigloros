@@ -173,7 +173,7 @@ EXPECTED_BUILD_JOB = {
         },
         {
             "name": "Install cargo-nextest for the ASan archive",
-            "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
+            "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
             "with": {"tool": "cargo-nextest@0.9.146", "fallback": "none"},
         },
         {
@@ -310,7 +310,7 @@ EXPECTED_SETUP_STEPS = [
     },
     {
         "name": "Install cargo-nextest for partitioned ASan tests",
-        "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
+        "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
         "with": {"tool": "cargo-nextest@0.9.146", "fallback": "none"},
     },
     {
