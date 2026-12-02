@@ -15,7 +15,7 @@ use pos_core::{
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
-use pos_crypto::subject_data::subject_data_public_header;
+use pos_crypto::subject_data::{subject_data_public_header, SubjectDataV1};
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
@@ -279,12 +279,21 @@ fn other_field_input(
     }
 }
 
-/// An SDP1 payload of the subject for a field other than the registered one.
-fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
+/// An SDP1 payload sealing `sealed`, as a clear `subject.data.v1` row would carry it.
+fn raw_payload(
+    timeline: TimelineId,
+    identity: KeyIdentityV1,
+    sealed: (EntityId, &str),
+) -> TestResult<Vec<u8>> {
     let input = other_field_input(timeline, identity);
-    let data = SubjectDataV1::new(sealed_ciphertext(&input, (SUBJECT, "other.field"))?)
+    let data = SubjectDataV1::new(sealed_ciphertext(&input, sealed)?)
         .map_err(|error| format!("{error:?}"))?;
     Ok(data.as_bytes().to_vec())
+}
+
+/// An SDP1 payload of the subject for a field other than the registered one.
+fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
+    raw_payload(timeline, identity, (SUBJECT, "other.field"))
 }
 
 /// Install the owner-store namespace and name the installed file.
@@ -737,6 +746,26 @@ fn another_fields_value_is_skipped_and_an_unparsable_candidate_refuses() -> Test
 }
 
 #[test]
+fn another_fields_events_are_skipped_in_every_segment_of_the_fork_chain() -> TestResult {
+    let mut seed = seed()?;
+    let parent = seed.timeline;
+    let first = seed.append(parent, "first")?;
+    let identity = seed.owner.1;
+    seed.append_raw(parent, other_field_payload(parent, identity)?)?;
+    let child = seed.fork(parent, 2, "child")?;
+    seed.append_raw(child, other_field_payload(child, identity)?)?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let second = weight_set("second");
+    assert_eq!(
+        world.append(&mut store, &write(child, &second, 1, None)),
+        Err(Refusal::PredecessorChanged)
+    );
+    committed(world.append(&mut store, &write(child, &second, 1, Some(first.id))))?;
+    closed(store)
+}
+
+#[test]
 fn a_refused_tag_or_plaintext_spends_no_counter() -> TestResult {
     let mut world = seed()?.install()?;
     let mut store = world.open()?;
@@ -1138,6 +1167,111 @@ fn append_sealed(
     ))
 }
 
+fn seed_with_first() -> TestResult<(Seed, Event)> {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    let first = seed.append(timeline, "first")?;
+    Ok((seed, first))
+}
+
+/// A `subject.data.v1` row of the other subject for the registered field.
+fn append_other_subject_row(seed: &mut Seed) -> TestResult<Event> {
+    let timeline = seed.timeline;
+    let input = other_field_input(timeline, seed.owner.1);
+    let payload = sealed_payload(&input, (OTHER_SUBJECT, TAG)).ok_or("payload")?;
+    let mut events = seed.store.append(
+        timeline,
+        &[EventDraft::new(
+            OTHER_SUBJECT,
+            Kind::new(SUBJECT_DATA_EVENT_TYPE),
+            payload,
+        )],
+    )?;
+    Ok(events.pop().ok_or("event")?)
+}
+
+#[test]
+fn another_subjects_value_of_the_same_field_is_never_the_predecessor() -> TestResult {
+    let (mut seed, first) = seed_with_first()?;
+    let timeline = seed.timeline;
+    append_other_subject_row(&mut seed)?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let second = weight_set("second");
+    assert_eq!(
+        world.append(&mut store, &write(timeline, &second, 1, None)),
+        Err(Refusal::PredecessorChanged)
+    );
+    committed(world.append(&mut store, &write(timeline, &second, 1, Some(first.id))))?;
+    closed(store)
+}
+
+fn installed_with_other_subject_row_only() -> TestResult<(World, Event)> {
+    let mut seed = seed()?;
+    let other = append_other_subject_row(&mut seed)?;
+    Ok((seed.install()?, other))
+}
+
+#[test]
+fn another_subjects_value_alone_leaves_the_field_empty() -> TestResult {
+    let (mut world, other) = installed_with_other_subject_row_only()?;
+    let timeline = world.timeline;
+    let mut store = world.open()?;
+    let second = weight_set("second");
+    assert_eq!(
+        world.append(&mut store, &write(timeline, &second, 1, Some(other.id))),
+        Err(Refusal::PredecessorChanged)
+    );
+    committed(world.append(&mut store, &write(timeline, &second, 1, None)))?;
+    closed(store)
+}
+
+fn seed_with_raw_row(sealed: (EntityId, &str)) -> TestResult<(Seed, Event)> {
+    let (mut seed, first) = seed_with_first()?;
+    let timeline = seed.timeline;
+    let payload = raw_payload(timeline, seed.owner.1, sealed)?;
+    seed.append_raw(timeline, payload)?;
+    Ok((seed, first))
+}
+
+/// The outcomes of appending without a predecessor and then after the first value.
+fn outcomes_after_raw_row(sealed: (EntityId, &str)) -> TestResult<(Outcome, Outcome)> {
+    let (seed, first) = seed_with_raw_row(sealed)?;
+    let timeline = seed.timeline;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let second = weight_set("second");
+    let without = world.append(&mut store, &write(timeline, &second, 1, None));
+    let after_first = world.append(&mut store, &write(timeline, &second, 2, Some(first.id)));
+    closed(store).map(|()| (without, after_first))
+}
+
+fn assert_foreign_row_refuses(tag: &str) -> TestResult {
+    let (without, after_first) = outcomes_after_raw_row((OTHER_SUBJECT, tag))?;
+    assert_eq!(without, Err(Refusal::AppendRefused));
+    assert_eq!(after_first, Err(Refusal::AppendRefused));
+    Ok(())
+}
+
+fn assert_own_other_field_row_is_skipped() -> TestResult {
+    let (without, after_first) = outcomes_after_raw_row((SUBJECT, "other.field"))?;
+    assert_eq!(without, Err(Refusal::PredecessorChanged));
+    assert!(after_first.is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_row_sealed_for_another_subject_with_the_same_tag_refuses_the_append() -> TestResult {
+    assert_foreign_row_refuses(TAG)?;
+    assert_own_other_field_row_is_skipped()
+}
+
+#[test]
+fn a_row_sealed_for_another_subject_with_another_tag_refuses_the_append() -> TestResult {
+    assert_foreign_row_refuses("other.field")?;
+    assert_own_other_field_row_is_skipped()
+}
+
 #[test]
 fn a_payload_sealing_the_requested_subject_and_tag_commits() -> TestResult {
     let world = seed()?.install()?;
@@ -1199,4 +1333,61 @@ fn only_the_owner_id_with_the_signing_role_passes_gate_three() {
         require_owner_signing_identity(KeyIdentityV1::new("another-owner", signing, 1)),
         Err(Refusal::AppendRefused)
     );
+}
+
+#[test]
+fn a_found_row_whose_event_cannot_be_read_refuses_instead_of_accepting_an_older_predecessor(
+) -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    let first = seed.append(timeline, "first")?;
+    seed.append(timeline, "second")?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    exec(
+        &mut store,
+        &format!(
+            "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = 2"
+        ),
+    )?;
+    let third = weight_set("third");
+    assert_eq!(
+        world.append(&mut store, &write(timeline, &third, 1, Some(first.id))),
+        Err(Refusal::AppendRefused)
+    );
+    closed(store)
+}
+
+fn corrupt_event(store: &mut QualifiedSqliteStoreV1, timeline: TimelineId, n: u64) -> TestResult {
+    exec(
+        store,
+        &format!(
+            "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = {n}"
+        ),
+    )
+}
+
+fn installed_forked_with_child_value() -> TestResult<(World, TimelineId, Event)> {
+    let (mut seed, first) = seed_with_first()?;
+    let parent = seed.timeline;
+    let child = seed.fork(parent, 1, "child")?;
+    seed.append(child, "second")?;
+    Ok((seed.install()?, child, first))
+}
+
+#[test]
+fn an_unreadable_row_in_a_child_segment_never_falls_back_to_the_parents_value() -> TestResult {
+    let (mut world, child, first) = installed_forked_with_child_value()?;
+    let mut store = world.open()?;
+    let third = weight_set("third");
+    assert_eq!(
+        world.append(&mut store, &write(child, &third, 1, Some(first.id))),
+        Err(Refusal::PredecessorChanged)
+    );
+    corrupt_event(&mut store, child, 1)?;
+    assert_eq!(
+        world.append(&mut store, &write(child, &third, 2, Some(first.id))),
+        Err(Refusal::AppendRefused)
+    );
+    closed(store)
 }
