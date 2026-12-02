@@ -1,5 +1,5 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I2, I3, I4, I6 and I9 over an in-memory and a file store.
+//! I2, I3, I4, I6 and I9 over an in-memory and a file store.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -106,10 +106,18 @@ impl World {
         Self::from_store(SqliteStore::open_in_memory()?)
     }
 
+    fn parts(
+        store: &mut SqliteStore,
+    ) -> Result<(ConsentAppendPermit, ConsentLeaseGenerationV1, TimelineId), Failure> {
+        Ok((
+            Self::bind(store)?,
+            commit_generation(store, 1)?,
+            Self::journal_timeline(store)?,
+        ))
+    }
+
     fn from_store(mut store: SqliteStore) -> Result<Self, Failure> {
-        let permit = Self::bind(&mut store)?;
-        let g1 = commit_generation(&store, 1)?;
-        let timeline = Self::journal_timeline(&mut store)?;
+        let (permit, g1, timeline) = Self::parts(&mut store)?;
         Ok(Self {
             store,
             permit,
@@ -472,6 +480,7 @@ fn an_intent_with_a_foreign_generation_is_fenced() -> TestResult {
     );
     assert_eq!(fenced, Err(LEASED));
     assert_eq!(world.rows()?, Vec::new());
+    assert!(world.intent(&request).is_ok());
     Ok(())
 }
 
@@ -572,22 +581,129 @@ fn a_successor_compacts_the_other_terminal_rows() -> TestResult {
 }
 
 #[test]
-fn a_wrong_binding_digest_is_a_moved_coordinate() -> TestResult {
+fn a_binding_digest_that_does_not_match_its_row_is_corrupt() -> TestResult {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
+    let genuine = revocation_binding(&request, fence)?.digest;
     // Raw SQL: the digest is derived from the row, so no valid sequence stores a wrong one.
     world.store.conn.execute(
         "UPDATE consent_revocation_journal SET binding_digest = zeroblob(32)",
         [],
     )?;
     let outcome = world.append(&request, operation_id, fence)?;
-    assert!(matches!(
-        outcome,
-        Ok(ConsentRevocationAppendV1::CoordinateChanged { .. })
-    ));
+    assert_eq!(outcome, Err(Refusal::Corrupt));
+    assert_eq!(world.rows()?, vec![(1, None)]);
     assert_eq!(world.revoked_events()?, 0);
+    world.store.conn.execute(
+        "UPDATE consent_revocation_journal SET binding_digest = ?1",
+        [genuine.as_slice()],
+    )?;
+    assert!(World::committed(&world.append(
+        &request,
+        operation_id,
+        fence
+    )?));
+    Ok(())
+}
+
+#[test]
+fn a_row_whose_request_was_altered_is_corrupt() -> TestResult {
+    let mut world = World::new()?;
+    let grant_seq = world.grant()?;
+    let request = world.request(grant_seq);
+    let (operation_id, fence) = world.intent(&request)?;
+    // Raw SQL: the writers never change a stored request.
+    world.store.conn.execute(
+        "UPDATE consent_revocation_journal SET grantee_id = ?1",
+        [EntityId::new().to_string()],
+    )?;
+    let outcome = world.append(&request, operation_id, fence)?;
+    assert_eq!(outcome, Err(Refusal::Corrupt));
+    assert_eq!(world.rows()?, vec![(1, None)]);
+    world.store.conn.execute(
+        "UPDATE consent_revocation_journal SET grantee_id = ?1",
+        [world.grantee.to_string()],
+    )?;
+    assert!(World::committed(&world.append(
+        &request,
+        operation_id,
+        fence
+    )?));
+    Ok(())
+}
+
+fn out_of_range(assignment: &str) -> Result<Outcome, Failure> {
+    let mut world = World::new()?;
+    let grant_seq = world.grant()?;
+    let request = world.request(grant_seq);
+    let (operation_id, fence) = world.intent(&request)?;
+    // Raw SQL: the table `CHECK`s refuse these values, so only a damaged file holds them.
+    world.store.conn.execute_batch(&format!(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE consent_revocation_journal SET {assignment};
+         PRAGMA ignore_check_constraints = OFF;"
+    ))?;
+    world.append(&request, operation_id, fence)
+}
+
+#[test]
+fn a_stored_value_out_of_range_is_corrupt() -> TestResult {
+    assert!(World::committed(&out_of_range("state = state")?));
+    for assignment in [
+        "generation = -1",
+        "grant_seq = -1",
+        "requested_fence = -2",
+        "binding_digest = zeroblob(31)",
+    ] {
+        assert_eq!(
+            out_of_range(assignment)?,
+            Err(Refusal::Corrupt),
+            "{assignment}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_head_beyond_the_signed_integer_cannot_take_a_fence() -> TestResult {
+    let mut world = World::new()?;
+    let first = world.grant()?;
+    let child = world
+        .store
+        .fork(world.timeline, Seq::from_u64(1), "child")?
+        .id();
+    let request = world.request_on(child, first);
+    assert_eq!(world.intent(&request)?.1, 2);
+    world
+        .store
+        .conn
+        .execute("DELETE FROM consent_revocation_journal", [])?;
+    // Raw SQL: a Fork point this large needs a parent that no store could hold.
+    world.store.conn.execute(
+        "UPDATE timelines SET fork_seq = 9223372036854775807, head_seq = 1 WHERE id = ?1",
+        [child.to_string()],
+    )?;
+    assert_eq!(world.intent(&request).err(), Some(Refusal::Corrupt));
+    assert_eq!(world.rows()?, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn an_intent_compacts_the_older_terminal_rows() -> TestResult {
+    let mut world = World::new()?;
+    let first = world.grant()?;
+    let second = world.grant()?;
+    let third = world.grant()?;
+    assert!(World::committed(&world.revoke(&world.request(first))?));
+    assert!(World::committed(&world.revoke(&world.request(second))?));
+    let both = world.count("SELECT count(*) FROM consent_revocation_journal WHERE state = 2")?;
+    assert_eq!(both, 2);
+    world.intent(&world.request(third))?;
+    assert_eq!(world.rows()?, vec![(2, None), (1, None)]);
+    let oldest = world.count("SELECT min(journal_seq) FROM consent_revocation_journal")?;
+    assert_eq!(oldest, 2);
     Ok(())
 }
 
@@ -632,6 +748,8 @@ fn a_row_of_another_generation_or_a_stale_lease_is_fenced() -> TestResult {
     assert_eq!(world.append_as(&append, world.g2), Err(LEASED));
     assert_eq!(world.append_as(&append, world.g1), Err(LEASED));
     assert_eq!(world.revoked_events()?, 0);
+    assert_eq!(restamped(&world), Ok(Some(operation_id)));
+    assert!(World::committed(&world.append_as(&append, world.g2)));
     Ok(())
 }
 
@@ -651,6 +769,11 @@ fn only_the_bound_permit_appends() -> TestResult {
         unbound.append_as(&foreign, unbound.g1),
         Err(Refusal::UnknownOperation)
     );
+    assert!(World::committed(&world.append(
+        &request,
+        operation_id,
+        fence
+    )?));
     Ok(())
 }
 
@@ -680,6 +803,11 @@ fn a_draft_that_is_not_the_rows_revocation_is_corrupt() -> TestResult {
     );
     assert_eq!(world.revoked_events()?, 0);
     assert_eq!(world.rows()?, vec![(1, None)]);
+    assert!(World::committed(&world.append(
+        &request,
+        operation_id,
+        fence
+    )?));
     Ok(())
 }
 
@@ -693,6 +821,27 @@ fn a_row_of_another_timeline_is_corrupt() -> TestResult {
     let elsewhere = world.request_on(other, grant_seq);
     let append = world.append_request(&elsewhere, operation_id, fence)?;
     assert_eq!(world.append_as(&append, world.g1), Err(Refusal::Corrupt));
+    assert!(World::committed(&world.append(
+        &request,
+        operation_id,
+        fence
+    )?));
+    Ok(())
+}
+
+#[test]
+fn a_terminal_receipt_is_not_returned_for_another_timeline() -> TestResult {
+    let mut world = World::new()?;
+    let grant_seq = world.grant()?;
+    let request = world.request(grant_seq);
+    let (operation_id, fence) = world.intent(&request)?;
+    let first = world.append(&request, operation_id, fence)?;
+    assert!(World::committed(&first));
+    let other = world.store.create_timeline("other")?.id();
+    let elsewhere = world.request_on(other, grant_seq);
+    let append = world.append_request(&elsewhere, operation_id, fence)?;
+    assert_eq!(world.append_as(&append, world.g1), Err(Refusal::Corrupt));
+    assert_eq!(world.append(&request, operation_id, fence)?, first);
     Ok(())
 }
 
@@ -707,7 +856,11 @@ fn unavailable_containment_is_retried_on_the_schedule_and_never_indeterminate() 
         .append_consent_revocation(&append, world.g1, &mut |delay| sleeps.push(delay));
     assert_eq!(outcome, Err(Refusal::RetryBoundExhausted));
     assert_eq!(sleeps, millis(&BACKOFF_MILLIS));
-    world.assert_untouched()
+    world.assert_untouched()?;
+    let mut gated = World::new()?;
+    let gated_seq = gated.grant()?;
+    assert!(World::committed(&gated.revoke(&gated.request(gated_seq))?));
+    Ok(())
 }
 
 #[test]
@@ -1027,12 +1180,14 @@ fn restamping_without_a_pending_row_finds_none() -> TestResult {
 fn restamping_needs_the_current_lease_generation() -> TestResult {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
-    world.intent(&world.request(grant_seq))?;
+    let (operation_id, _) = world.intent(&world.request(grant_seq))?;
     assert_eq!(restamped(&world), Err(LEASED));
     assert_eq!(
         world.count("SELECT generation FROM consent_revocation_journal")?,
         1
     );
+    bump_lease(&world)?;
+    assert_eq!(restamped(&world), Ok(Some(operation_id)));
     Ok(())
 }
 
@@ -1040,7 +1195,7 @@ fn restamping_needs_the_current_lease_generation() -> TestResult {
 fn a_row_from_a_later_generation_is_corrupt() -> TestResult {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
-    world.intent(&world.request(grant_seq))?;
+    let (operation_id, _) = world.intent(&world.request(grant_seq))?;
     bump_lease(&world)?;
     // Raw SQL: a row never outruns the stored lease generation.
     world
@@ -1048,6 +1203,23 @@ fn a_row_from_a_later_generation_is_corrupt() -> TestResult {
         .conn
         .execute("UPDATE consent_revocation_journal SET generation = 3", [])?;
     assert_eq!(restamped(&world), Err(Refusal::Corrupt));
+    world
+        .store
+        .conn
+        .execute("UPDATE consent_revocation_journal SET generation = 2", [])?;
+    assert_eq!(restamped(&world), Ok(Some(operation_id)));
+    Ok(())
+}
+
+fn insert_terminal_row(world: &World, journal_seq: i64) -> Result<(), Failure> {
+    // Raw SQL: compaction keeps the journal at two rows, so no valid sequence stores three.
+    world.store.conn.execute(
+        "INSERT INTO consent_revocation_journal
+             (journal_seq, operation_id, generation, timeline_id, subject_id, grantee_id,
+              grant_seq, requested_fence, binding_digest, state, abort_reason)
+         VALUES (?1, randomblob(16), 1, 't', 's', 'g', 1, 2, zeroblob(32), 3, 2)",
+        [journal_seq],
+    )?;
     Ok(())
 }
 
@@ -1055,16 +1227,28 @@ fn a_row_from_a_later_generation_is_corrupt() -> TestResult {
 fn a_journal_of_three_rows_is_corrupt() -> TestResult {
     let world = World::new()?;
     bump_lease(&world)?;
-    // Raw SQL: compaction keeps the journal at two rows, so no valid sequence stores three.
-    for journal_seq in 1..=3 {
-        world.store.conn.execute(
-            "INSERT INTO consent_revocation_journal
-                 (journal_seq, operation_id, generation, timeline_id, subject_id, grantee_id,
-                  grant_seq, requested_fence, binding_digest, state, abort_reason)
-             VALUES (?1, randomblob(16), 1, 't', 's', 'g', 1, 2, zeroblob(32), 3, 2)",
-            [journal_seq],
-        )?;
+    for journal_seq in 1..=2 {
+        insert_terminal_row(&world, journal_seq)?;
     }
+    assert_eq!(restamped(&world), Ok(None));
+    insert_terminal_row(&world, 3)?;
+    assert_eq!(restamped(&world), Err(Refusal::Corrupt));
+    Ok(())
+}
+
+#[test]
+fn a_pending_row_with_a_short_operation_id_is_corrupt_on_restamp() -> TestResult {
+    let mut world = World::new()?;
+    let grant_seq = world.grant()?;
+    let (operation_id, _) = world.intent(&world.request(grant_seq))?;
+    bump_lease(&world)?;
+    assert_eq!(restamped(&world), Ok(Some(operation_id)));
+    // Raw SQL: the table `CHECK` fixes the identity length, so only a damaged file breaks it.
+    world.store.conn.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE consent_revocation_journal SET operation_id = zeroblob(15);
+         PRAGMA ignore_check_constraints = OFF;",
+    )?;
     assert_eq!(restamped(&world), Err(Refusal::Corrupt));
     Ok(())
 }

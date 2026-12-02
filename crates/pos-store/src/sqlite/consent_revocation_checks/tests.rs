@@ -1,5 +1,5 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I1 binding digest and I3 step 5 stitched checks.
+//! I1 binding digest and I3 step 5 stitched checks.
 
 use pos_core::{
     CanonicalBytes, ConsentGrantedV1, ConsentRevokedV1, EntityId, EventStore, TimelineId,
@@ -19,7 +19,7 @@ use crate::sqlite::SqliteStore;
 type Failure = Box<dyn std::error::Error>;
 type TestResult = Result<(), Failure>;
 
-// The accepted ADR-097 section 6 consent-purpose SDC1 vector.
+// The accepted section 6 consent-purpose SDC1 vector.
 const CIPHERTEXT: &str = concat!(
     "9044534443310178287375626a6563743a3030303130323033303430353036303730",
     "38303930613062306330643065306650000102030405060708090a0b0c0d0e0f00",
@@ -75,6 +75,16 @@ fn request(timeline: TimelineId, grantee: EntityId) -> Request {
 fn store_with_event(kind: &str, payload: &[u8]) -> Result<(SqliteStore, TimelineId), Failure> {
     let mut store = SqliteStore::open_in_memory()?;
     let timeline = store.create_timeline("raw")?.id();
+    insert_event(&store, timeline, kind, payload)?;
+    Ok((store, timeline))
+}
+
+fn insert_event(
+    store: &SqliteStore,
+    timeline: TimelineId,
+    kind: &str,
+    payload: &[u8],
+) -> Result<(), Failure> {
     store.conn.execute(
         "INSERT INTO events (timeline_id, seq, event_id, entity_id, event_type, payload,
              wall_time, schema_version, payload_hash, origin_timeline_id, origin_logical_seq)
@@ -91,7 +101,7 @@ fn store_with_event(kind: &str, payload: &[u8]) -> Result<(SqliteStore, Timeline
         "UPDATE timelines SET head_seq = 1 WHERE id = ?1",
         [timeline.to_string()],
     )?;
-    Ok((store, timeline))
+    Ok(())
 }
 
 fn segments(store: &SqliteStore, timeline: TimelineId) -> Result<Vec<super::Segment>, Failure> {
@@ -154,6 +164,25 @@ fn a_v2_grant_names_its_subject_and_grantee_from_clear_policy() -> TestResult {
     assert_eq!(grant_exists(&store.conn, &segments, &named), Ok(true));
     let other = request(timeline, entity(40));
     assert_eq!(grant_exists(&store.conn, &segments, &other), Ok(false));
+    Ok(())
+}
+
+#[test]
+fn a_v2_grant_of_another_subject_does_not_name_the_session() -> TestResult {
+    let payload = v2_payload()?;
+    let named = request(TimelineId::from_ulid(Ulid::from_bytes([3; 16])), entity(16));
+    assert_eq!(
+        grant_names_session("consent.granted.v2", &payload, &named),
+        Ok(true)
+    );
+    let other = Request {
+        subject_id: entity(40),
+        ..named
+    };
+    assert_eq!(
+        grant_names_session("consent.granted.v2", &payload, &other),
+        Ok(false)
+    );
     Ok(())
 }
 

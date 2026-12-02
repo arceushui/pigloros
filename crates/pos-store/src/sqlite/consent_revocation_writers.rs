@@ -1,5 +1,5 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I2, I3, I4, I6 and I9: the consent revocation journal writers.
+//! I2, I3, I4, I6 and I9: the consent revocation journal writers.
 //!
 //! [`SqliteStore::begin_consent_revocation_intent`] is I2 and
 //! [`SqliteStore::append_consent_revocation`] is I3. Each runs one
@@ -21,7 +21,7 @@
 //! to `Indeterminate` permanently until the Gateway-signed `consent.revoked.v1`
 //! append lands.
 //!
-//! Everything here stays test-support gated until owner activation (#1438).
+//! Everything here stays test-support gated until owner activation.
 
 use std::time::Duration;
 
@@ -111,6 +111,15 @@ impl From<Refusal> for Attempt {
     }
 }
 
+impl From<Attempt> for Refusal {
+    fn from(attempt: Attempt) -> Self {
+        match attempt {
+            Attempt::Failed(refusal) => refusal,
+            Attempt::NeverBegan => Self::RetryBoundExhausted,
+        }
+    }
+}
+
 /// What an I3 transaction committed.
 enum Decision {
     /// The outcome the caller receives.
@@ -145,16 +154,22 @@ impl Coordinates {
     const fn logical_head(&self) -> u64 {
         self.prefix + self.owned_head
     }
+
+    /// The fence the next Event takes, which must fit the signed integer the journal stores.
+    fn next_fence(&self) -> Result<u64, Refusal> {
+        let fence = self.logical_head() + 1;
+        require(i64::try_from(fence).is_ok(), Refusal::Corrupt).map(|()| fence)
+    }
 }
 
-/// The first bytes of `bytes`, zero-padded; the journal `CHECK`s fix both lengths.
-fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut array = [0; N];
-    array
-        .iter_mut()
-        .zip(bytes)
-        .for_each(|(slot, byte)| *slot = *byte);
-    array
+/// `bytes` as exactly `N` bytes, else `Corrupt`.
+fn exact<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Refusal> {
+    <[u8; N]>::try_from(bytes).map_err(|_| Refusal::Corrupt)
+}
+
+/// A stored integer that must not be negative.
+fn unsigned(value: i64) -> Result<u64, Refusal> {
+    u64::try_from(value).map_err(|_| Refusal::Corrupt)
 }
 
 /// `Ok` when `condition` holds, else `refusal`.
@@ -211,7 +226,7 @@ fn begin_failure(error: &rusqlite::Error) -> Attempt {
 
 /// Holds the connection busy timeout at zero and restores the previous value on drop.
 ///
-/// ADR-137 I4 lets the schedule alone govern retries, so a contended
+/// I4 lets the schedule alone govern retries, so a contended
 /// `BEGIN IMMEDIATE` must return `SQLITE_BUSY` at once instead of waiting out
 /// the store's busy timeout.
 struct ZeroBusyTimeout<'a> {
@@ -244,7 +259,7 @@ impl Drop for ZeroBusyTimeout<'_> {
 /// `ROLLBACK` that fails leaves the outcome unproved.
 ///
 /// The zero timeout also applies to the body and the `COMMIT`. That is harmless
-/// in WAL mode, which ADR-123 requires for every store file these writers
+/// in WAL mode, which the store requires for every store file these writers
 /// accept. In a rollback-journal database a `COMMIT` waiting on readers would
 /// return `SQLITE_BUSY` at once and map to `Indeterminate`.
 fn run_transaction<T, E: Into<Attempt>>(
@@ -276,26 +291,19 @@ fn with_begin_retry<T>(
     sleep: &mut dyn FnMut(Duration),
     mut attempt: impl FnMut() -> Result<T, Attempt>,
 ) -> Result<T, Refusal> {
-    let delays = std::iter::once(None).chain(
-        BACKOFF_MILLIS
-            .iter()
-            .map(|millis| Some(Duration::from_millis(*millis))),
-    );
-    for delay in delays {
-        if let Some(delay) = delay {
-            sleep(delay);
+    let mut outcome = attempt();
+    for millis in BACKOFF_MILLIS {
+        if !matches!(outcome, Err(Attempt::NeverBegan)) {
+            break;
         }
-        match attempt() {
-            Ok(value) => return Ok(value),
-            Err(Attempt::Failed(refusal)) => return Err(refusal),
-            Err(Attempt::NeverBegan) => {}
-        }
+        sleep(Duration::from_millis(millis));
+        outcome = attempt();
     }
-    Err(Refusal::RetryBoundExhausted)
+    outcome.map_err(Refusal::from)
 }
 
 impl JournalRow {
-    /// Decode the stored columns, refusing an identity that is not a ULID.
+    /// Decode the stored columns, refusing an identity that is not a ULID or a value out of range.
     fn decode(raw: RawRow) -> Result<Self, Refusal> {
         let (
             operation_id,
@@ -310,22 +318,17 @@ impl JournalRow {
             abort_reason,
             event_id,
         ) = raw;
+        let request = decode_request(&timeline, &subject, &grantee, grant_seq)?;
+        let (generation, requested_fence) = (unsigned(generation)?, unsigned(requested_fence)?);
         Ok(Self {
-            operation_id: ConsentRevocationOperationIdV1::from_bytes(fixed(&operation_id)),
-            generation: generation.unsigned_abs(),
-            request: ConsentRevocationRequestV1 {
-                timeline: parse_timeline_id(&timeline).map_err(|_| Refusal::Corrupt)?,
-                subject_id: parse_entity_id(&subject).map_err(|_| Refusal::Corrupt)?,
-                grantee_id: parse_entity_id(&grantee).map_err(|_| Refusal::Corrupt)?,
-                grant_seq: grant_seq.unsigned_abs(),
-            },
-            requested_fence: requested_fence.unsigned_abs(),
-            binding_digest: fixed(&digest),
+            operation_id: ConsentRevocationOperationIdV1::from_bytes(exact(&operation_id)?),
+            generation,
+            request,
+            requested_fence,
+            binding_digest: exact(&digest)?,
             state,
             abort_reason,
-            event_id: event_id
-                .map(|text| parse_event_id(&text).map_err(|_| Refusal::Corrupt))
-                .transpose()?,
+            event_id: decode_event_id(event_id)?,
         })
     }
 
@@ -344,6 +347,28 @@ impl JournalRow {
             _ => Err(Refusal::Corrupt),
         }
     }
+}
+
+/// The request a row stores.
+fn decode_request(
+    timeline: &str,
+    subject: &str,
+    grantee: &str,
+    grant_seq: i64,
+) -> Result<ConsentRevocationRequestV1, Refusal> {
+    Ok(ConsentRevocationRequestV1 {
+        timeline: parse_timeline_id(timeline).map_err(|_| Refusal::Corrupt)?,
+        subject_id: parse_entity_id(subject).map_err(|_| Refusal::Corrupt)?,
+        grantee_id: parse_entity_id(grantee).map_err(|_| Refusal::Corrupt)?,
+        grant_seq: unsigned(grant_seq)?,
+    })
+}
+
+/// The committed Event id a row stores, if any.
+fn decode_event_id(stored: Option<String>) -> Result<Option<EventId>, Refusal> {
+    stored
+        .map(|text| parse_event_id(&text).map_err(|_| Refusal::Corrupt))
+        .transpose()
 }
 
 /// The stored columns of the row the cursor is on.
@@ -425,7 +450,7 @@ fn record_intent(
     })
 }
 
-/// Refuse a Timeline that is an admitted Fork (ADR-099), whose Events need classified authority.
+/// Refuse a Timeline that is an admitted Fork, whose Events need classified authority.
 fn require_not_admitted_fork(conn: &Connection, timeline: TimelineId) -> Result<(), Refusal> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM fork_admissions WHERE child_id = ?1)",
@@ -462,15 +487,25 @@ fn insert_intent(
     .and_then(|coordinates| {
         let head = coordinates.logical_head();
         // A grant at sequence zero or beyond the head cannot exist.
-        require((1..=head).contains(&request.grant_seq), Refusal::NoConsent).and_then(|()| {
-            let operation_id = ConsentRevocationOperationIdV1::fresh();
-            let requested_fence = head + 1;
-            insert_pending_row(conn, request, generation, operation_id, requested_fence).map(|()| {
-                ConsentRevocationIntentV1::Recorded {
-                    operation_id,
-                    requested_fence,
-                }
-            })
+        require((1..=head).contains(&request.grant_seq), Refusal::NoConsent)
+            .and_then(|()| record_pending(conn, request, generation, &coordinates))
+    })
+}
+
+/// Insert the `Pending` row at the next fence and report it.
+fn record_pending(
+    conn: &Connection,
+    request: &ConsentRevocationRequestV1,
+    generation: ConsentLeaseGenerationV1,
+    coordinates: &Coordinates,
+) -> Result<ConsentRevocationIntentV1, Refusal> {
+    let operation_id = ConsentRevocationOperationIdV1::fresh();
+    coordinates.next_fence().and_then(|requested_fence| {
+        insert_pending_row(conn, request, generation, operation_id, requested_fence).map(|()| {
+            ConsentRevocationIntentV1::Recorded {
+                operation_id,
+                requested_fence,
+            }
         })
     })
 }
@@ -491,7 +526,7 @@ fn abort_with_successor(
     conn: &Connection,
     generation: ConsentLeaseGenerationV1,
     row: &JournalRow,
-    head: u64,
+    fence: u64,
 ) -> Result<Decision, Refusal> {
     let successor = ConsentRevocationOperationIdV1::fresh();
     conn.execute(
@@ -508,7 +543,7 @@ fn abort_with_successor(
         )
         .map_err(Refusal::from)
     })
-    .and_then(|_| insert_pending_row(conn, &row.request, generation, successor, head + 1))
+    .and_then(|_| insert_pending_row(conn, &row.request, generation, successor, fence))
     .map(|()| Decision::Done(ConsentRevocationAppendV1::CoordinateChanged { successor }))
 }
 
@@ -548,11 +583,15 @@ fn restamp_pending(
             .optional()
             .map_err(Refusal::from)
         })
-        .map(|stored| stored.map(|bytes| ConsentRevocationOperationIdV1::from_bytes(fixed(&bytes))))
+        .and_then(|stored| {
+            stored
+                .map(|bytes| exact(&bytes).map(ConsentRevocationOperationIdV1::from_bytes))
+                .transpose()
+        })
 }
 
 impl SqliteStore {
-    /// ADR-137 I5 steps 4 and 5: re-stamp the `Pending` row to the new lease generation.
+    /// I5 steps 4 and 5: re-stamp the `Pending` row to the new lease generation.
     ///
     /// The Gateway runs this under the coordinator after L5, then drives I3
     /// on the returned operation, so a row left by an earlier lease holder
@@ -576,7 +615,7 @@ impl SqliteStore {
         })
     }
 
-    /// ADR-137 I2: record the durable intent to revoke one session.
+    /// I2: record the durable intent to revoke one session.
     ///
     /// The caller holds the coordinator and the authority guard, and reads
     /// `published` under them. The transaction fences the lease generation,
@@ -611,7 +650,7 @@ impl SqliteStore {
         })
     }
 
-    /// ADR-137 I3: append one `consent.revoked.v1` idempotently for a journal row.
+    /// I3: append one `consent.revoked.v1` idempotently for a journal row.
     ///
     /// One transaction fences the lease generation, looks the row up
     /// (`UnknownOperation` when absent, its receipt when terminal), requires
@@ -707,6 +746,9 @@ impl SqliteStore {
     ) -> Result<Decision, Refusal> {
         load_row(conn, request.operation_id)
             .and_then(|row| row.ok_or(Refusal::UnknownOperation))
+            .and_then(|row| {
+                require(row.request.timeline == request.timeline, Refusal::Corrupt).map(|()| row)
+            })
             .and_then(|row| match row.state {
                 STATE_PENDING => self.append_pending(conn, request, generation, &row),
                 _ => row
@@ -727,18 +769,22 @@ impl SqliteStore {
             row.generation == generation.get(),
             Refusal::Authority(ConsentAuthorityErrorV1::LeaseFenced),
         )
-        .and_then(|()| require(row.request.timeline == request.timeline, Refusal::Corrupt))
         .and_then(|()| chain_coordinates(conn, row.request.timeline))
         .and_then(|coordinates| {
-            revocation_binding(&row.request, row.requested_fence).and_then(|binding| {
-                if coordinates.logical_head() + 1 == row.requested_fence
-                    && binding.digest == row.binding_digest
-                {
-                    self.decide_session(conn, request, row, &coordinates, &binding)
-                } else {
-                    abort_with_successor(conn, generation, row, coordinates.logical_head())
-                }
-            })
+            revocation_binding(&row.request, row.requested_fence)
+                .and_then(|binding| {
+                    require(binding.digest == row.binding_digest, Refusal::Corrupt)
+                        .map(|()| binding)
+                })
+                .and_then(|binding| {
+                    coordinates.next_fence().and_then(|fence| {
+                        if fence == row.requested_fence {
+                            self.decide_session(conn, request, row, &coordinates, &binding)
+                        } else {
+                            abort_with_successor(conn, generation, row, fence)
+                        }
+                    })
+                })
         })
     }
 
