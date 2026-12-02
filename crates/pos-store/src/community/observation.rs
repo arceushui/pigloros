@@ -58,6 +58,7 @@ use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
 mod evidence;
+#[cfg(target_os = "linux")]
 pub(super) use evidence::holds_reads;
 #[cfg(target_os = "linux")]
 mod minted;
