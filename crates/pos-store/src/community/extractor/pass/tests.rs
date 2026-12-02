@@ -2511,13 +2511,14 @@ fn a_revision_over_a_node_that_is_no_step_is_refused() -> TestResult {
 
 /// Two invoked members whose order in `shapes` is not their digest order.
 fn reversed_pair() -> Fallible<Plan> {
-    for second in 1..8 {
-        let plan = base_of(&[shape(0, 1, 0), shape(second, 1, 0)], &[])?;
-        if plan.members[0] > plan.members[1] {
-            return Ok(plan);
-        }
-    }
-    Err("a pair in reversed digest order".into())
+    (1..8)
+        .map(|second| base_of(&[shape(0, 1, 0), shape(second, 1, 0)], &[]))
+        .find(|built| {
+            !built
+                .as_ref()
+                .is_ok_and(|plan| plan.members[0] < plan.members[1])
+        })
+        .unwrap_or(Err("a pair in reversed digest order".into()))
 }
 
 #[test]
