@@ -272,7 +272,8 @@ fn bind_mode(
 /// their own Session, and hold no action, signal or network grant. `authorized-consented` may
 /// also revoke a consent, and its one consent, by the fixture actor to itself, governs Timeline
 /// creation. `authorized-rooms` may create Timelines, read its Session, revoke a consent,
-/// create, derive and read Scenario Rooms, and create and read Decision Previews (#305); it
+/// create, derive and read Scenario Rooms, create and read Decision Previews and submit
+/// simulated actions; it
 /// records the fixture governance record, and its one consent governs Timeline creation and
 /// permits export, so a room may name it as its `privacy_export_ref`. The `authorized-erasure`
 /// compositions (#1449) may request and read their own erasures and nothing else.
@@ -330,6 +331,7 @@ fn consented_document(
                 GatewayOperationV1::READ_SCENARIO_ROOM,
                 GatewayOperationV1::CREATE_DECISION_PREVIEW,
                 GatewayOperationV1::READ_DECISION_PREVIEW,
+                GatewayOperationV1::SUBMIT_WORLD_ACTION,
             ],
             Some(consent(true)),
             entity(GOVERNANCE_RECORD_ID),

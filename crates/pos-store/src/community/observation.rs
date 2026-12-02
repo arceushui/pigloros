@@ -737,7 +737,7 @@ impl Shared<'_> {
 }
 
 /// `H("ScopeSet", preferred array of the sorted, distinct rows)` (§3).
-fn scope_digest(members: &[CommunityScopeMemberV1]) -> Result<Hash, Error> {
+pub(super) fn scope_digest(members: &[CommunityScopeMemberV1]) -> Result<Hash, Error> {
     CommunityScopeMembersV1::from_members(&distinct_members(members))
         .to_canonical_cbor()
         .map(|rows| scope_set_digest(&rows))

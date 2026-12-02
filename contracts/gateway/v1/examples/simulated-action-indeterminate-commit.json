@@ -1,18 +1,18 @@
 {
-  "name": "draft-simulated-action-real-world-capability",
+  "name": "simulated-action-indeterminate-commit",
   "operation_id": "submitSimulatedAction",
   "request": {
     "path": {
       "preview_id": "01JC0GATEWAYW90PREV1EW0001"
     },
     "headers": {
-      "Idempotency-Key": "client-1-8",
+      "Idempotency-Key": "client-1-51",
       "content-type": "application/json"
     },
     "body": {
       "entity_id": "01JC0GATEWAYF1XTVREACT0R00",
       "event_type": "world.action.v1",
-      "capability": "device.actuate",
+      "capability": "world.action.v1.submit",
       "payload": {
         "actor_entity_id": "01JC0GATEWAYF1XTVREACT0R00",
         "body_entity_id": "01JC0GATEWAYF1XTVREB0DY000",
@@ -28,18 +28,18 @@
       "observed_seq": 2
     }
   },
-  "request_valid": false,
+  "request_valid": true,
   "response": {
-    "status": 400,
+    "status": 503,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:invalid-request",
-      "title": "Invalid request",
-      "status": 400,
-      "detail": "only simulated actions are accepted",
+      "type": "urn:pigloros:gateway:v1:problem:temporarily-unavailable",
+      "title": "Temporarily unavailable",
+      "status": 503,
+      "detail": "store executor command deadline exceeded",
       "instance": "/v1/decision-previews/{preview_id}/actions",
-      "code": "invalid-request",
+      "code": "temporarily-unavailable",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
-      "retryable": false
+      "retryable": true
     }
   }
 }

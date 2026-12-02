@@ -188,20 +188,23 @@ impl MemoryCommunityDomainV1 {
     /// already in the vault and, as the apply's checks give them, `Conflict`
     /// and `PassUnresolved`, and `CapacityExhausted` when a key cannot seal.
     /// A Reserve that mints carries exactly one `observation` and one that
-    /// reuses none (`InvalidBinding` otherwise). `InvalidBinding` also covers
-    /// a publication that is not the token's (its count, horizon or
-    /// Observation CPN1), a sealed CSB1, CPV1 or CAU1 that is not the batch's,
-    /// a COA1 that does not name the CAU1, a cohort key bound to no decision
-    /// and a retained CES1 whose catalogue row is another class or digest.
-    /// `EvidenceUnavailable` also covers a CAU1 or a COA1 of another
-    /// inventory generation (checked before the CAU1's other fields), a
-    /// retained CES1 nobody catalogued and a Timeline without pass state.
-    /// A sealed CSB1, CPV1 or CAU1 that is not a record is refused with the
-    /// codec's error (`InvalidEncoding`, or `BoundsExceeded` for oversized
-    /// bytes). `StaleFrontier` is the extractor's, for a head that is not
-    /// the CRI1's expected head, and the extractor's other refusals pass
-    /// through. `Conflict` also covers a registration the catalogue already
-    /// holds. The domain is unchanged.
+    /// reuses none (`InvalidBinding` otherwise). `InvalidBinding` also covers a
+    /// publication that is not the token's or the Reserve's (its count, horizon,
+    /// Observation CPN1 or `M_id`), a sealed CSB1, CPV1 or CAU1 that is not the
+    /// batch's (including the installed profile, the pass quote, the coverage rows and
+    /// the typed refs), a COA1 that does not name the CAU1, a CMI1 that does not bind
+    /// the batch, a cohort key that is not scoped to the materialization or bound as
+    /// its role requires, a role held twice or missing, source scopes that are not the
+    /// CSB1's members and the batch's CES1 scopes, and a retained CES1 whose catalogue
+    /// row is another class or digest. `EvidenceUnavailable` also covers a CAU1 or a
+    /// COA1 of another inventory generation, a retained CES1 nobody catalogued and a
+    /// Timeline without pass state; the first two are checked after the publication's
+    /// facts, keys, scopes, coordinates and `M_id` and before the rest of its content.
+    /// A sealed CSB1, CPV1 or CAU1 that is not a record is refused with the codec's
+    /// error (`InvalidEncoding`, or `BoundsExceeded` for oversized bytes).
+    /// `StaleFrontier` is the extractor's, for a head that is not the CRI1's expected
+    /// head, and the extractor's other refusals pass through. `Conflict` also covers a
+    /// registration the catalogue already holds. The domain is unchanged.
     ///
     /// The order matters: the CSI1 successor is built first, so a token
     /// staged before another Reserve published has stale ordinals and is
