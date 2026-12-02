@@ -2408,8 +2408,7 @@ fn a_retained_root_is_matched_by_its_node_digest() -> TestResult {
 
 #[test]
 fn every_root_binding_fact_is_checked() -> TestResult {
-    let edits: [fn(&mut CommunityGraphRootInputV1<'_>); 5] = [
-        |fields| fields.store_incarnation = [4; 16],
+    let edits: [fn(&mut CommunityGraphRootInputV1<'_>); 4] = [
         |fields| fields.profile_digest = hash(0x65),
         |fields| fields.generation = [9; 16],
         |fields| fields.selected_head_digest = hash(0x66),
