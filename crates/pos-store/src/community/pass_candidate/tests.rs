@@ -34,7 +34,7 @@ const INCARNATION: [u8; 16] = [3; 16];
 const PRODUCER: u64 = 9;
 const GENERATION_HORIZON: u64 = u64::MAX / 2;
 const OUTCOME_HORIZON: u64 = u64::MAX / 4;
-const RECORDING_HORIZON: u64 = u64::MAX / 3;
+const RECORDING_HORIZON: u64 = u64::MAX / 5;
 const SIMULATION: u64 = 1_000;
 const PRIOR_DEPTH: u64 = 4;
 const PREDECESSOR_HEIGHT: u64 = 4;
@@ -204,7 +204,7 @@ struct Retained {
 }
 
 fn retained(indices: &[u8]) -> Retained {
-    let members = indices
+    let members: Vec<CommunityRetainedMemberV1> = indices
         .iter()
         .map(|index| CommunityRetainedMemberV1 {
             roster_index: usize::from(*index),
@@ -215,7 +215,10 @@ fn retained(indices: &[u8]) -> Retained {
             root: native(100 + *index),
         })
         .collect();
-    let required = vec![native(100), native(2), native(101)];
+    let required = (members.iter())
+        .map(|member: &CommunityRetainedMemberV1| member.root)
+        .chain([native(2)])
+        .collect();
     Retained { members, required }
 }
 
@@ -1582,13 +1585,26 @@ fn a_trace_horizon_out_of_range_is_refused() -> TestResult {
 fn counts_at(
     horizon: u64,
 ) -> Result<(CommunityGraphCountsV1, CommunityGraphCountsV1), Box<dyn std::error::Error>> {
-    with_input(&[shape(0, 1, 0)], &[], normal(), &|input| {
+    let tweak = Tweak {
+        trace_horizon: 4_000,
+        ..normal()
+    };
+    with_input(&[shape(0, 1, 0)], &[], tweak, &|input| {
         let evidence = CommunityPassEvidenceV1 {
             execution_horizon_micros: horizon,
-            recording_horizon_micros: horizon,
+            recording_horizon_micros: 5_000,
             ..input.evidence
         };
-        let candidate = CommunityPassCandidateV1::build(&Input { evidence, ..*input })?;
+        let reservation = CommunityReservationInputV1 {
+            evidence_not_after_micros: horizon,
+            ..input.reservation
+        };
+        let changed = Input {
+            reservation,
+            evidence,
+            ..*input
+        };
+        let candidate = CommunityPassCandidateV1::build(&changed)?;
         Ok((
             candidate.graph_counts(),
             expected_additions(input, &candidate, horizon)?,
@@ -1745,7 +1761,7 @@ fn the_trace_horizon_bounds_are_inclusive() -> TestResult {
         Some(Error::InvalidBinding)
     );
     assert_eq!(
-        trace_error(maximum + 1, u64::MAX)?,
+        trace_error(maximum + 1, maximum)?,
         Some(Error::InvalidBinding)
     );
     Ok(())
@@ -2015,4 +2031,146 @@ fn the_seal_progress_digests_follow_the_member_order() -> TestResult {
             Ok(())
         },
     )
+}
+
+fn horizon_error(
+    recording: u64,
+    outcome: u64,
+    execution: u64,
+) -> Result<Option<Error>, Box<dyn std::error::Error>> {
+    let tweak = Tweak {
+        trace_horizon: 1,
+        ..normal()
+    };
+    with_input(&[shape(0, 1, 0)], &[], tweak, &|input| {
+        let evidence = CommunityPassEvidenceV1 {
+            execution_horizon_micros: execution,
+            recording_horizon_micros: recording,
+            ..input.evidence
+        };
+        let reservation = CommunityReservationInputV1 {
+            evidence_not_after_micros: outcome,
+            ..input.reservation
+        };
+        Ok(CommunityPassCandidateV1::build(&Input {
+            reservation,
+            evidence,
+            ..*input
+        })
+        .err())
+    })
+}
+
+#[test]
+fn the_recording_outcome_and_generation_horizons_must_be_ordered() -> TestResult {
+    assert_eq!(horizon_error(5, 5, 5)?, None);
+    assert_eq!(horizon_error(4, 5, 6)?, None);
+    let refused = Some(Error::InvalidBinding);
+    assert_eq!(horizon_error(6, 5, 7)?, refused);
+    assert_eq!(horizon_error(4, 6, 5)?, refused);
+    Ok(())
+}
+
+/// The error a build gives when the retained members are replaced.
+fn retained_error(
+    members: &[CommunityRetainedMemberV1],
+) -> Result<Option<Error>, Box<dyn std::error::Error>> {
+    with_input(&[shape(0, 1, 0)], &[1], normal(), &|input| {
+        let size = 1 + members.len();
+        let changed = Input {
+            retained: members,
+            roster_size: size,
+            ..*input
+        };
+        Ok(CommunityPassCandidateV1::build(&changed).err())
+    })
+}
+
+fn kept_member(index: u8) -> CommunityRetainedMemberV1 {
+    retained(&[index]).members[0]
+}
+
+#[test]
+fn a_sound_retained_member_is_accepted() -> TestResult {
+    assert_eq!(retained_error(&[kept_member(1)])?, None);
+    Ok(())
+}
+
+#[test]
+fn a_retained_root_outside_the_selected_closure_or_the_store_is_refused() -> TestResult {
+    let good = kept_member(1);
+    let foreign = Reference {
+        store_incarnation: [8; 16],
+        ..good.root
+    };
+    for root in [native(50), foreign] {
+        let case = CommunityRetainedMemberV1 { root, ..good };
+        assert_eq!(retained_error(&[case])?, Some(Error::InvalidBinding));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retained_head_with_a_zero_digest_is_refused() -> TestResult {
+    let good = kept_member(1);
+    let head = |binding: Hash, progress: Hash| CommunityMemberHeadV1 {
+        member_binding_digest: binding,
+        member_progress_digest: progress,
+    };
+    let zero_progress = head(good.head.member_binding_digest, Hash::zero());
+    for head in [zero_progress, head(Hash::zero(), hash(1))] {
+        let case = CommunityRetainedMemberV1 { head, ..good };
+        assert_eq!(retained_error(&[case])?, Some(Error::InvalidBinding));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retained_binding_that_repeats_another_member_is_refused() -> TestResult {
+    let refused = Some(Error::InvalidBinding);
+    let twin = CommunityRetainedMemberV1 {
+        roster_index: 2,
+        ..kept_member(1)
+    };
+    assert_eq!(retained_error(&[kept_member(1), twin])?, refused);
+    let invoked = with_input(&[shape(0, 1, 0)], &[1], normal(), &|input| {
+        let head = CommunityMemberHeadV1 {
+            member_binding_digest: input.members[0].binding.digest(),
+            member_progress_digest: hash(1),
+        };
+        let clash = CommunityRetainedMemberV1 {
+            head,
+            ..kept_member(1)
+        };
+        let changed = Input {
+            retained: &[clash],
+            ..*input
+        };
+        Ok(CommunityPassCandidateV1::build(&changed).err())
+    })?;
+    assert_eq!(invoked, refused);
+    Ok(())
+}
+
+#[test]
+fn a_raw_recording_deadline_above_the_outcome_horizon_is_refused() -> TestResult {
+    let refused = horizon_error(OUTCOME_HORIZON + 1, OUTCOME_HORIZON, GENERATION_HORIZON)?;
+    assert_eq!(refused, Some(Error::InvalidBinding));
+    Ok(())
+}
+
+#[test]
+fn two_retained_members_sharing_a_root_are_refused() -> TestResult {
+    let first = kept_member(1);
+    let head = CommunityMemberHeadV1 {
+        member_binding_digest: hash(0x99),
+        member_progress_digest: hash(0x98),
+    };
+    let twin = CommunityRetainedMemberV1 {
+        roster_index: 2,
+        head,
+        ..first
+    };
+    assert_eq!(retained_error(&[first, twin])?, Some(Error::InvalidBinding));
+    Ok(())
 }
