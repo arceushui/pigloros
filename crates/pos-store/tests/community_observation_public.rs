@@ -177,7 +177,8 @@ impl History {
     /// inherited prefix.
     fn visible(&self, timeline: TimelineId) -> &[Event] {
         if Some(timeline) == self.child {
-            &self.events[..usize::try_from(self.cut).unwrap_or(0)]
+            let cut = usize::try_from(self.cut).unwrap_or(0);
+            &self.events[..cut.min(self.events.len())]
         } else {
             &self.events
         }
