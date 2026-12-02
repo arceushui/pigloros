@@ -407,7 +407,11 @@ impl MemoryCommunityDomainV1 {
         (cqk1, bound): (CommunityQuarantineKeyV1<'_>, ResetBoundV1),
         decided: ResetDecidedV1,
     ) -> Result<ResetPreparedV1, Error> {
-        let authority = reset_authority(&decided);
+        let authority = reset_authority(
+            &decided.authenticated,
+            &decided.administrative,
+            decided.write,
+        );
         let premises = self.reset_premises(lifecycle, context, call, (cqk1, &authority))?;
         let sealed = self.seal_premises(lifecycle, context, call, (&authority, &premises))?;
         let staged = StagedResetV1 {
@@ -762,16 +766,20 @@ fn reset_receipt(staged: &StagedResetV1) -> CommunityQuarantineReceiptV1 {
 }
 
 /// What the authority steps of a reset found.
-fn reset_authority(decided: &ResetDecidedV1) -> ResetAuthorityV1 {
+fn reset_authority(
+    authenticated: &CommunityAuthorityCallV1,
+    administrative: &CommunityAuthorityAdmissionV1,
+    metadata: ResetMetadataV1,
+) -> ResetAuthorityV1 {
     ResetAuthorityV1 {
-        leaf_grant_id: decided.administrative.leaf_grant_id(),
-        principal_ref: decided.administrative.principal_ref(),
-        authorization_ref: decided.administrative.authorization_ref(),
-        sample_micros: decided.authenticated.at_time().as_micros(),
-        bound_micros: decided.authenticated.decision_bound().as_micros(),
-        reservation_id: decided.authenticated.reservation_id(),
-        administrative_request: decided.administrative.request().clone(),
-        metadata: decided.write.clone(),
+        leaf_grant_id: administrative.leaf_grant_id(),
+        principal_ref: administrative.principal_ref(),
+        authorization_ref: administrative.authorization_ref(),
+        sample_micros: authenticated.at_time().as_micros(),
+        bound_micros: authenticated.decision_bound().as_micros(),
+        reservation_id: authenticated.reservation_id(),
+        administrative_request: administrative.request().clone(),
+        metadata,
     }
 }
 
