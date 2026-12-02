@@ -8,7 +8,7 @@
 //! here is volatile.
 //!
 //! The one subject-data write is `owner_write`, over the qualified owner store.
-//! The owner field read delivers through `deliver_latest`.
+//! The owner field read delivers through `owner_read::deliver_latest`.
 //!
 //! Private bytes stay in `pos-crypto` values held by [`SubjectKeyringV1`];
 //! nothing here hands a root, subkey or plaintext to `pos-core` or to a store.
@@ -16,28 +16,20 @@
 use std::collections::BTreeMap;
 
 use pos_core::{
-    deletion_receipt, CanonicalBytes, EntityId, Event, EventStore, FieldStateV1, Hash,
-    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRecordV1,
-    KeyRegistryErrorV1, KeyRegistryHistoricalDecryptionPortV1, KeyRegistryStateV1, KeyRoleV1,
-    OwnerIdV1, PublicKey, TimelineEventEnvelopeV1, TimelineEventVerificationV1,
-};
-use pos_crypto::key_roles::verify_committed_timeline_event_v1;
-use pos_crypto::preference_weights::validate_preference_weights;
-use pos_crypto::subject_data::SubjectDataV1;
-use pos_crypto::subject_field_read::{
-    SubjectFieldReadCallbackErrorV1, SubjectFieldReadError, SubjectFieldReadResultV1,
+    deletion_receipt, EntityId, EventStore, Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRoleV1, OwnerIdV1, PublicKey,
 };
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
 };
 use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerRowV1, SubjectNonceLedgerV1};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
 /// The accepted field tag of `SubjectFieldSelectorV1::PersonaPreferenceWeights`.
 pub const PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG: &str = "persona.preference_weights";
 
 pub mod owner_consent_write;
+pub mod owner_read;
 pub mod owner_write;
 
 /// A closed, payload-free refusal of this consumer's key and write operations.
@@ -128,18 +120,16 @@ pub struct SubjectKeyringV1 {
 /// One unlocked root and the highest data counter this keyring has used with it.
 #[derive(Debug)]
 struct UnlockedEpoch {
+    #[cfg(all(feature = "sqlite", target_os = "linux"))]
     wrap: SubjectKeyWrapV1,
     root: SubjectRootKeyV1,
+    #[cfg(all(feature = "sqlite", target_os = "linux"))]
     last_data_counter: u64,
+    #[cfg(all(feature = "sqlite", target_os = "linux"))]
     last_bootstrap_counter: u64,
 }
 
 impl SubjectKeyringV1 {
-    /// Whether this keyring is the one that may read `subject`.
-    pub(crate) fn reads_subject(&self, subject: EntityId) -> bool {
-        self.subject == subject
-    }
-
     /// Create a keyring with every epoch locked.
     ///
     /// # Errors
@@ -159,6 +149,20 @@ impl SubjectKeyringV1 {
                 epochs: BTreeMap::new(),
             })
             .ok_or(SubjectDataConsumerErrorV1::InvalidSubject)
+    }
+
+    /// The pinned owner-process Timeline signing identity and public key.
+    #[must_use]
+    pub const fn timeline_signing_anchor(&self) -> (KeyIdentityV1, PublicKey) {
+        self.timeline_signing_anchor
+    }
+
+    /// The fingerprint of the root held for `epoch`, if it is unlocked.
+    #[must_use]
+    pub fn root_material_digest(&self, epoch: u64) -> Option<Hash> {
+        self.epochs
+            .get(&epoch)
+            .map(|unlocked| unlocked.root.material_digest())
     }
 
     /// The `SubjectDataEncryption` identity of this subject at `epoch`.
@@ -190,9 +194,12 @@ impl SubjectKeyringV1 {
         wrap.open(prf)
             .map(|root| {
                 let unlocked = UnlockedEpoch {
+                    #[cfg(all(feature = "sqlite", target_os = "linux"))]
                     wrap,
                     root,
+                    #[cfg(all(feature = "sqlite", target_os = "linux"))]
                     last_data_counter: 0,
+                    #[cfg(all(feature = "sqlite", target_os = "linux"))]
                     last_bootstrap_counter: 0,
                 };
                 self.epochs.insert(epoch, unlocked);
@@ -311,119 +318,6 @@ pub(crate) const fn row_counter(row: &SubjectNonceLedgerRowV1, key_use: SubjectK
     match key_use {
         SubjectKeyUseV1::Data => row.data_next,
         SubjectKeyUseV1::Bootstrap => row.bootstrap_next,
-    }
-}
-
-fn is_active_encryption_key(
-    registry: &KeyRegistryStateV1,
-    identity: KeyIdentityV1,
-    digest: Hash,
-) -> bool {
-    registry.active_key(&identity.owner_id, identity.role)
-        == Some(KeyRecordV1 {
-            identity,
-            private_material_digest: Some(digest),
-            public_verification_key: None,
-        })
-}
-
-pub(crate) fn deliver_latest<S: KeyRegistryHistoricalDecryptionPortV1>(
-    store: &mut S,
-    keys: &SubjectKeyringV1,
-    registry: Option<&KeyRegistryStateV1>,
-    (subject_id, latest): (EntityId, Option<&Event>),
-    field_tag: &str,
-    deliver: &mut dyn FnMut(
-        SubjectFieldReadResultV1,
-    ) -> Result<(), SubjectFieldReadCallbackErrorV1>,
-) -> Result<(), SubjectFieldReadCallbackErrorV1> {
-    // The requester's context is checked before any Event or key state, so
-    // another subject's keyring learns neither existence nor destruction.
-    if !keys.reads_subject(subject_id) {
-        return deliver(Err(SubjectFieldReadError::Integrity));
-    }
-    let Some(event) = latest else {
-        return deliver(Err(SubjectFieldReadError::NoValue));
-    };
-    let Some((data, envelope)) = verified_subject_data(keys, registry, event) else {
-        return deliver(Err(SubjectFieldReadError::Integrity));
-    };
-    let identity = keys.key_identity(data.ciphertext().epoch());
-    let Some(unlocked) = keys.epochs.get(&identity.epoch) else {
-        return deliver(locked_outcome(registry, identity));
-    };
-    let digest = unlocked.root.material_digest();
-    let authorized = store.with_decryption_authorization(identity, digest, || {
-        let staged = open_subject_field(unlocked, &data, &envelope, field_tag);
-        deliver(
-            staged
-                .as_ref()
-                .map(|plaintext| {
-                    FieldStateV1::Present(CanonicalBytes::from_vec(plaintext.to_vec()))
-                })
-                .map_err(|error| *error),
-        )
-    });
-    authorized.unwrap_or_else(|denial| deliver(denied_outcome(denial)))
-}
-
-fn verified_subject_data(
-    keys: &SubjectKeyringV1,
-    registry: Option<&KeyRegistryStateV1>,
-    event: &Event,
-) -> Option<(SubjectDataV1, TimelineEventEnvelopeV1)> {
-    SubjectDataV1::from_bytes(event.payload.as_slice())
-        .ok()
-        .zip(TimelineEventEnvelopeV1::from_committed_event(event).ok())
-        .filter(|(data, _)| {
-            data.ciphertext().subject_id() == keys.subject
-                && verify_committed_timeline_event_v1(
-                    event,
-                    registry,
-                    Some(keys.timeline_signing_anchor),
-                ) == TimelineEventVerificationV1::Verified
-        })
-}
-
-/// Every failure is the one payload-free `Integrity` outcome ADR-121 allows:
-/// a typed derivation, context, authentication or grammar cause never reaches
-/// the callback.
-fn open_subject_field(
-    unlocked: &UnlockedEpoch,
-    data: &SubjectDataV1,
-    envelope: &TimelineEventEnvelopeV1,
-    field_tag: &str,
-) -> Result<Zeroizing<Vec<u8>>, SubjectFieldReadError> {
-    unlocked
-        .wrap
-        .derive_subkey(&unlocked.root, SubjectKeyUseV1::Data)
-        .ok()
-        .and_then(|subkey| {
-            data.ciphertext()
-                .decrypt(&subkey, envelope.input(), &data.public_header(), field_tag)
-                .ok()
-        })
-        .filter(|plaintext| validate_preference_weights(plaintext).is_ok())
-        .ok_or(SubjectFieldReadError::Integrity)
-}
-
-fn locked_outcome(
-    registry: Option<&KeyRegistryStateV1>,
-    identity: KeyIdentityV1,
-) -> SubjectFieldReadResultV1 {
-    let destroyed = registry.and_then(|registry| registry.tombstone(identity));
-    if destroyed.is_some() {
-        Ok(FieldStateV1::RedactedDestroyed)
-    } else {
-        Err(SubjectFieldReadError::KeyUnavailable)
-    }
-}
-
-const fn denied_outcome(denial: KeyRegistryErrorV1) -> SubjectFieldReadResultV1 {
-    match denial {
-        KeyRegistryErrorV1::Destroyed => Ok(FieldStateV1::RedactedDestroyed),
-        KeyRegistryErrorV1::DestructionPending => Err(SubjectFieldReadError::KeyUnavailable),
-        _ => Err(SubjectFieldReadError::Integrity),
     }
 }
 

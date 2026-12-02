@@ -9,17 +9,18 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use pos_core::{Event, EventId, TimelineId};
 use pos_crypto::key_roles::SigningKeyMaterial;
-use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
 use super::subject_append_receipts::SubjectAppendMacKeyV1;
 use crate::owner_store_binding::{OwnerStoreContextV1, QualifiedSqliteStoreV1};
+use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use crate::protected_sqlite_namespace::COORDINATION_DIRECTORY;
 use crate::subject_data_consumer::owner_write::{
     append_owner_subject_field, OwnerSubjectFieldAppendV1, SubjectDataAppendOutcomeV1,
@@ -120,21 +121,14 @@ fn installed<T>(
     let path = directory.join(main);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     install_owner_store_namespace_v1(directory, main)?;
-    let metadata = std::fs::metadata(&path)?;
-    let key = SubjectStoreFileIdV1::Linux {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    };
-    let mut store = QualifiedSqliteStoreV1::open(
-        Arc::new(OwnerStoreContextV1::default()),
-        directory,
-        main,
-        key,
-    )?;
+    let guard =
+        OwnerStoreRootGuardV1::lock_lease_free(directory, main, OwnerStoreModeLockKindV1::Shared)?;
+    let mut store = QualifiedSqliteStoreV1::open(Arc::new(OwnerStoreContextV1::default()), &guard)?;
     let result = operation(&mut store);
     store
         .close()
         .map_err(|error| format!("owner store close failed: {error:?}"))?;
+    drop(guard);
     std::fs::remove_dir_all(directory.join(COORDINATION_DIRECTORY))?;
     Ok(result)
 }

@@ -3,7 +3,8 @@
 //! gate, the receipt outcomes, the sequence the grant is committed at, the
 //! payload check and the refusals before any reservation.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::cell::RefCell;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use pos_core::owner_consent_v2_permit::mint_owner_consent_v2_permit;
@@ -27,7 +28,9 @@ use ulid::Ulid;
 
 use super::*;
 use crate::owner_store_binding::OwnerStoreContextV1;
+use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use crate::sqlite::owner_subject_append::{read_owner_key_registry, OwnerSubjectAppendRequestV1};
 use crate::sqlite::subject_append_receipts::{
     subject_append_request_digest, SubjectAppendMacKeyV1, APPEND_MAC_KEY_FILE_NAME,
@@ -151,7 +154,8 @@ struct Writer {
 struct World {
     directory: tempfile::TempDir,
     _state: tempfile::TempDir,
-    key: SubjectStoreFileIdV1,
+    /// The root guards of every open, which outlive its connection.
+    guards: RefCell<Vec<OwnerStoreRootGuardV1>>,
     timeline: TimelineId,
     owner: Identity,
     permit: pos_core::OwnerConsentV2PermitV1,
@@ -161,7 +165,6 @@ struct World {
 fn world_as(owner_name: &'static str) -> TestResult<World> {
     let owner = signing(owner_name);
     let (directory, timeline) = installed_directory(&owner)?;
-    let metadata = std::fs::metadata(directory.path().join(MAIN))?;
     let state = private_directory()?;
     let key_path = state.path().join(APPEND_MAC_KEY_FILE_NAME);
     std::fs::write(&key_path, [7; 32])?;
@@ -184,10 +187,7 @@ fn world_as(owner_name: &'static str) -> TestResult<World> {
             bootstrap_next: BOOTSTRAP_START,
         }])?);
     Ok(World {
-        key: SubjectStoreFileIdV1::Linux {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        },
+        guards: RefCell::new(Vec::new()),
         directory,
         timeline,
         owner,
@@ -214,12 +214,14 @@ impl World {
     }
 
     fn open_unbound(&self) -> TestResult<QualifiedSqliteStoreV1> {
-        Ok(QualifiedSqliteStoreV1::open(
-            Arc::new(OwnerStoreContextV1::default()),
+        let guard = OwnerStoreRootGuardV1::lock_lease_free(
             self.directory.path(),
             MAIN,
-            self.key,
-        )?)
+            OwnerStoreModeLockKindV1::Shared,
+        )?;
+        let store = QualifiedSqliteStoreV1::open(Arc::new(OwnerStoreContextV1::default()), &guard)?;
+        self.guards.borrow_mut().push(guard);
+        Ok(store)
     }
 
     fn bootstrap_next(&self) -> u64 {
