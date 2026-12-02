@@ -2739,9 +2739,9 @@ fn records_ending_at_different_horizons_refuse_the_count() -> TestResult {
     Ok(())
 }
 
-/// A key of the replay-evidence purpose, whose records are of the `ReproManifest` class.
-fn replay_key(operation: [u8; 16]) -> Fallible<CommunityArtifactProtectorV1> {
-    let replay = (CommunityArtifactPurposeV1::ReplayEvidence, HORIZON);
+/// A key of the presentation-trace purpose, whose records are of the `CausalTrace` class.
+fn trace_key(operation: [u8; 16]) -> Fallible<CommunityArtifactProtectorV1> {
+    let trace = (CommunityArtifactPurposeV1::PresentationTrace, HORIZON);
     let kinds = [
         CommunityArtifactKindV1::BoundedRecordBundle,
         CommunityArtifactKindV1::ClassificationProof,
@@ -2749,7 +2749,7 @@ fn replay_key(operation: [u8; 16]) -> Fallible<CommunityArtifactProtectorV1> {
     cohort_with(
         operation,
         hash(0x61),
-        replay,
+        trace,
         (&kinds, (None, (hash(0x44), hash(0x45)))),
     )
 }
@@ -2790,7 +2790,7 @@ fn a_retained_ces_catalogued_in_another_class_refuses() -> TestResult {
     let (staged, mut observation) = retained_cut(&mut case, &rows)?;
     let domain = &mut case.domain.world.domain;
     assert_eq!(domain.check_catalogued(&staged, &observation), Ok(()));
-    let mut key = replay_key(observation.operation_id)?;
+    let mut key = trace_key(observation.operation_id)?;
     let (retained, row) = retained_in_class(&mut key, observation.retained_sources[0])?;
     domain.store.bind_erasure_rows_for_test(target(), vec![row]);
     observation.retained_sources[0] = retained;
