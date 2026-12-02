@@ -213,12 +213,12 @@ fn credential(case: &QuarantineCase, claim: &Claim, setup: &Setup) -> Fallible<V
 /// leaf grant `setup` replaces.
 fn metadata_policy(case: &QuarantineCase, setup: &Setup) -> Fallible<CommunityMetadataPolicyV1> {
     let mut input = *case.domain.policy.as_input();
-    if let Some(leaf) = setup.metadata_leaf {
-        input.metadata_authority_leaf_grant = leaf;
-    }
-    if let Some(horizon) = setup.metadata_not_after {
-        input.metadata_not_after_micros = horizon;
-    }
+    input.metadata_authority_leaf_grant = setup
+        .metadata_leaf
+        .unwrap_or(input.metadata_authority_leaf_grant);
+    input.metadata_not_after_micros = setup
+        .metadata_not_after
+        .unwrap_or(input.metadata_not_after_micros);
     Ok(CommunityMetadataPolicyV1::new(input)?)
 }
 

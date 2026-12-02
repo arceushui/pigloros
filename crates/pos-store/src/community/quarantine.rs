@@ -715,11 +715,10 @@ impl MemoryCommunityDomainV1 {
                 )
             })
         });
-        if published {
-            self.resolve_sealed(&original.sealed, receipt)
-        } else {
-            Err(Error::EvidenceUnavailable)
-        }
+        published
+            .then_some(())
+            .ok_or(Error::EvidenceUnavailable)
+            .and_then(|()| self.resolve_sealed(&original.sealed, receipt))
     }
 
     /// Whether the retained sealed records and their metadata key are still

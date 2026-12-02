@@ -412,8 +412,8 @@ impl MemoryCommunityDomainV1 {
             &decided.administrative,
             decided.write,
         );
-        let premises = self.reset_premises(lifecycle, context, call, (cqk1, &authority))?;
-        let sealed = self.seal_premises(lifecycle, context, call, (&authority, &premises))?;
+        let (premises, sealed) =
+            self.reset_sealed((lifecycle, context), call, (cqk1, &authority))?;
         let staged = StagedResetV1 {
             key: cqk1.digest(),
             control: (call.timeline, call.control_operation_id),
@@ -549,6 +549,21 @@ impl MemoryCommunityDomainV1 {
             ))
     }
 
+    /// The premises of a first reset and its records sealed under a fresh key.
+    fn reset_sealed(
+        &self,
+        (lifecycle, context): (
+            &CommunityLifecycleAuthorityV1,
+            CommunityQuarantineContextV1<'_>,
+        ),
+        call: &CommunityQuarantineResetCallV1<'_>,
+        (cqk1, authority): (CommunityQuarantineKeyV1<'_>, &ResetAuthorityV1),
+    ) -> Result<(ResetPremisesV1, ResetSealedV1), Error> {
+        let premises = self.reset_premises(lifecycle, context, call, (cqk1, authority))?;
+        let sealed = self.seal_premises(lifecycle, context, call, (authority, &premises))?;
+        Ok((premises, sealed))
+    }
+
     /// The premises of a first reset, in order, and its records.
     fn reset_premises(
         &self,
@@ -559,8 +574,7 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<ResetPremisesV1, Error> {
         let (trust_snapshot_digest, member) =
             self.reset_member(lifecycle, context, call, authority.sample_micros)?;
-        let (current, spent) = self.reset_ledger(call, cqk1.digest())?;
-        self.check_reset_room(context, authority)?;
+        let (current, spent) = self.reset_current(context, call, (cqk1.digest(), authority))?;
         reset_records(
             context,
             (cqk1, &member),
@@ -605,6 +619,19 @@ impl MemoryCommunityDomainV1 {
             return Err(Error::PassUnresolved);
         }
         Ok((trust, member))
+    }
+
+    /// The member's current ledger and shares ([`Self::reset_ledger`]), then
+    /// room for the reset's metadata key.
+    fn reset_current(
+        &self,
+        context: CommunityQuarantineContextV1<'_>,
+        call: &CommunityQuarantineResetCallV1<'_>,
+        (key, authority): (Hash, &ResetAuthorityV1),
+    ) -> Result<(&QuarantineLedgerV1, u64), Error> {
+        let ledger = self.reset_ledger(call, key)?;
+        self.check_reset_room(context, authority)?;
+        Ok(ledger)
     }
 
     /// The member's quarantine ledger under `key` (12 with none), the
