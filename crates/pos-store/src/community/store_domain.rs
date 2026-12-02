@@ -276,9 +276,17 @@ impl CommunityStoreDomainV1 for MemoryCommunityDomainV1 {
     }
 
     fn committed_host_tick(&self, timeline: TimelineId) -> u64 {
-        self.pass_states
-            .get(&timeline)
-            .map_or(0, |state| state.committed_tick)
+        #[cfg(target_os = "linux")]
+        {
+            self.pass_states
+                .get(&timeline)
+                .map_or(0, |state| state.committed_tick)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = timeline;
+            0
+        }
     }
 
     fn clock_latch(&self) -> Result<CommunityClockLatchV1, Error> {
