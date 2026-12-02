@@ -392,6 +392,10 @@ async fn a_revocation_after_a_verified_grant_fences_it() -> TestResult {
     let kind = Kind::new("world.observation.v1");
     let authority = &gateway.consent_authority;
     let token = authority.check_consent(timeline, subject, &kind, 0, 0)?;
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 1, 0),
+        Ok(())
+    );
     let fenced = authority.validate_on_timeline(timeline, &token, 2, 0);
     assert_eq!(fenced, Err(ConsentError::Revoked));
     Ok(())

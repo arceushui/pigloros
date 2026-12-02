@@ -419,5 +419,9 @@ fn a_bootstrap_reservation_refuses_what_a_data_reservation_refuses() -> TestResu
         Err(REFUSED)
     );
     assert_eq!(port.storage.replaces, 0);
+    assert_eq!(
+        port.reserve_bootstrap_counter(data(OWNER, 1)?, digest()),
+        Ok(5)
+    );
     Ok(())
 }

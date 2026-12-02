@@ -115,10 +115,16 @@ fn require_verified(
 ) -> Result<(), CoreError> {
     let range = SeqRange::bounded(event.seq, event.seq);
     let report = verify(range, std::slice::from_ref(event), anchors)?;
-    if report.range_claim() == TimelineSignedRangeClaimV1::Rejected {
-        Err(CoreError::SignatureVerificationFailed)
-    } else {
+    let accepted = matches!(
+        report.range_claim(),
+        TimelineSignedRangeClaimV1::ContiguousOnly
+            | TimelineSignedRangeClaimV1::CompleteBounded
+            | TimelineSignedRangeClaimV1::CompleteThroughHead
+    );
+    if accepted {
         Ok(())
+    } else {
+        Err(CoreError::SignatureVerificationFailed)
     }
 }
 

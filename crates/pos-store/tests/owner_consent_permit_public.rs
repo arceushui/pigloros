@@ -1,5 +1,5 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Public ADR-137 L8 vectors for the owner consent permit (Redmine #1480):
+//! Public vectors for the owner consent permit:
 //! a store binds the Gateway permit or the owner permit, once, never both.
 
 use std::sync::Arc;

@@ -1,7 +1,7 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The owner consent permit mint (ADR-137 L8, G2).
+//! The owner consent permit mint.
 //!
-//! It stays in this test-support-gated module until activation (#1438):
+//! It stays in this test-support-gated module until activation:
 //! minting an [`OwnerConsentPermitV1`] outside test support is activation
 //! surface item (viii).
 

@@ -870,7 +870,11 @@ fn a_key_that_is_not_the_active_epoch_refuses_before_any_reservation() -> TestRe
     );
     assert_eq!(world.bootstrap_next(), BOOTSTRAP_START);
     assert_eq!(count(&mut store, GRANT_EVENTS)?, 0);
-    closed(store)
+    closed(store)?;
+    let mut keyed = world_with("piglor-owner", true)?;
+    let mut keyed_store = keyed.open()?;
+    committed(append(&mut keyed, &mut keyed_store, &grant(0)))?;
+    closed(keyed_store)
 }
 
 #[test]
@@ -886,7 +890,11 @@ fn an_unreadable_registry_refuses_before_any_reservation() -> TestResult {
         Err(Refusal::RegistryUnavailable)
     );
     assert_eq!(world.bootstrap_next(), BOOTSTRAP_START);
-    closed(store)
+    closed(store)?;
+    let mut sound = world_as("piglor-owner")?;
+    let mut sound_store = sound.open()?;
+    committed(append(&mut sound, &mut sound_store, &grant(0)))?;
+    closed(sound_store)
 }
 
 #[test]
@@ -922,6 +930,7 @@ fn a_grant_to_a_timeline_that_does_not_exist_refuses_and_spends_its_counter() ->
     );
     assert_eq!(world.bootstrap_next(), BOOTSTRAP_START + 1);
     assert_eq!(count(&mut store, GRANT_EVENTS)?, 0);
+    committed(append(&mut world, &mut store, &grant(0)))?;
     closed(store)
 }
 
@@ -1065,6 +1074,15 @@ fn owner_signature(
 }
 
 fn run(world: &World, store: &mut QualifiedSqliteStoreV1, attempt: &Attempt) -> Outcome {
+    run_for(GRANTEE, world, store, attempt)
+}
+
+fn run_for(
+    grantee: EntityId,
+    world: &World,
+    store: &mut QualifiedSqliteStoreV1,
+    attempt: &Attempt,
+) -> Outcome {
     let mut prepare_payload =
         |input: &TimelineEventEnvelopeInputV1| forged(input, attempt.payload).ok().flatten();
     let mut sign = |authorized: &mut KeyRegistryStateV1,
@@ -1081,7 +1099,7 @@ fn run(world: &World, store: &mut QualifiedSqliteStoreV1, attempt: &Attempt) -> 
         store,
         &attempt.request,
         &OwnerConsentGateV1 {
-            grantee: GRANTEE,
+            grantee,
             permit: world.permit,
         },
         &attempt.authority,
@@ -1121,6 +1139,21 @@ fn with_payload(
         payload,
         ..attempt(world, store, retry)?
     })
+}
+
+#[test]
+fn a_duplicate_receipt_answers_only_the_grantee_the_stored_grant_names() -> TestResult {
+    let world = world()?;
+    let mut store = world.open()?;
+    let first = attempt(&world, &mut store, 1)?;
+    let event = committed(run(&world, &mut store, &first))?;
+    assert_eq!(duplicate(run(&world, &mut store, &first))?.id, event.id);
+    assert_eq!(
+        run_for(OTHER, &world, &mut store, &first),
+        Err(Refusal::AppendRefused)
+    );
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 1);
+    closed(store)
 }
 
 #[test]
