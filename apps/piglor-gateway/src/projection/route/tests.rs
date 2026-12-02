@@ -403,6 +403,30 @@ fn a_page_always_shows_its_first_entry() {
 }
 
 #[test]
+fn the_page_constants_are_the_documented_sizes() {
+    assert_eq!(ENVELOPE_RESERVE_BYTES, 16_384);
+    assert_eq!(MAX_ENTRY_BYTES, 1_048_576 - 16_384);
+}
+
+/// An entry whose serialized member is `size` bytes.
+fn entry_of_size(size: usize) -> ProjectionEntryV1 {
+    let empty = entry_json(&entry_of(pos_core::EntityId::new(), "k", &json!("")), true);
+    let text = "x".repeat(size - empty.to_string().len());
+    entry_of(pos_core::EntityId::new(), "k", &json!(text))
+}
+
+#[test]
+fn a_page_holds_entries_up_to_the_exact_entry_byte_limit() {
+    let first = entry_of_size(1_000);
+    let fits = entry_of_size(MAX_ENTRY_BYTES - 1_000);
+    let over = entry_of_size(MAX_ENTRY_BYTES - 1_000 + 1);
+    let held = shown_page(&[first.clone(), fits], true, MAX_ENTRY_BYTES);
+    assert_eq!((held.entries.len(), held.stopped), (2, false));
+    let cut = shown_page(&[first, over], true, MAX_ENTRY_BYTES);
+    assert_eq!((cut.entries.len(), cut.stopped), (1, true));
+}
+
+#[test]
 fn withheld_members_are_bounded_only_when_values_are_withheld() {
     let entries = entries_of(MAX_WITHHELD_MEMBERS + 1);
     let withheld = shown_page(&entries, false, MAX_ENTRY_BYTES);

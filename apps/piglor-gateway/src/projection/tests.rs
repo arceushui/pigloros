@@ -776,3 +776,11 @@ fn a_chunk_always_holds_an_event() {
     });
     assert_eq!(chunk, Some((1, Some(1), 1)));
 }
+
+#[test]
+fn an_event_is_bounded_by_its_payload_and_type_bytes() {
+    assert_eq!(
+        MAX_EVENT_BYTES,
+        MAX_EVENT_PAYLOAD_BYTES + MAX_EVENT_TYPE_BYTES
+    );
+}
