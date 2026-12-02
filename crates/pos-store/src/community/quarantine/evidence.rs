@@ -35,7 +35,7 @@ use pos_core::community_lifecycle::{
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
 
-use super::super::current_view_head::CommunityViewRowsV1;
+use super::super::current_view_head::{CommunityHeadViewV1, CommunityViewRowsV1};
 use super::super::extractor::{
     prepare_community_artifact_batch_v1, CommunityArtifactBatchFormV1, CommunityArtifactBatchV1,
     CommunityArtifactRecordInputV1, CommunityControlBatchInputV1,
@@ -384,30 +384,35 @@ impl MemoryCommunityDomainV1 {
         keys: &[&CommunityKeyIntentV1],
         inventory_generation: u64,
     ) -> Result<CommunityCurrentViewV1, Error> {
+        self.operation_head(operation)
+            .and_then(|head| {
+                self.operation_trust_row(lifecycle, operation)
+                    .map(|trust_row| (head, trust_row))
+            })
+            .and_then(|(head, trust_row)| {
+                self.current_view(
+                    head,
+                    CommunityViewRowsV1 {
+                        coordinates: (
+                            operation.timeline(),
+                            operation.member.generation,
+                            inventory_generation,
+                        ),
+                        trust_rows: vec![trust_row],
+                        keys,
+                    },
+                )
+            })
+    }
+
+    /// T's selection with the metadata chain's authority row.
+    fn operation_head(&self, operation: &OperationV1<'_>) -> Result<CommunityHeadViewV1, Error> {
         let authority = &operation.authority;
         self.head_view(
             operation.timeline(),
             vec![],
             (authority.leaf_grant_id, &authority.request),
         )
-        .and_then(|head| {
-            self.operation_trust_row(lifecycle, operation)
-                .map(|trust_row| (head, trust_row))
-        })
-        .and_then(|(head, trust_row)| {
-            self.current_view(
-                head,
-                CommunityViewRowsV1 {
-                    coordinates: (
-                        operation.timeline(),
-                        operation.member.generation,
-                        inventory_generation,
-                    ),
-                    trust_rows: vec![trust_row],
-                    keys,
-                },
-            )
-        })
     }
 
     /// The trust row of the `SetReason`'s member.

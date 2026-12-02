@@ -908,15 +908,20 @@ fn reset_successor(
             request_digest: request.digest(),
             revision: revision.to_canonical_cbor(),
             outcome: outcome.to_canonical_cbor(),
-            ledger: QuarantineLedgerV1 {
-                head: revision.digest(),
-                ordinal,
-                reasons: Vec::new(),
-                evidence_not_after_micros: horizon,
-                states: BTreeMap::new(),
-            },
+            ledger: cleared_ledger(revision.digest(), ordinal, horizon),
         })
     })
+}
+
+/// The ledger of a reset: no active reason, headed by `head`.
+const fn cleared_ledger(head: Hash, ordinal: u64, horizon: u64) -> QuarantineLedgerV1 {
+    QuarantineLedgerV1 {
+        head,
+        ordinal,
+        reasons: Vec::new(),
+        evidence_not_after_micros: horizon,
+        states: BTreeMap::new(),
+    }
 }
 
 /// The CQO1 that applies the reset: from `prior` to the `selected` revision.
