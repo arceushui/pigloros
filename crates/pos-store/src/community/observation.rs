@@ -57,9 +57,15 @@ use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
 mod evidence;
+mod staging;
 pub use evidence::{
     CommunityObservationAuthorityInputV1, CommunityObservationAuthorityV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
+};
+pub use staging::{
+    CommunityObservationProtectedSourcesV1, CommunityObservationProtectedV1,
+    CommunityObservationSourceKeyV1, CommunityObservationStageInputV1,
+    CommunityObservationUnionKeyV1, CommunityStagedObservationV1, CommunityStagedRecordV1,
 };
 
 /// One prefix Event as the publisher folded it (R9.6).
@@ -222,7 +228,16 @@ pub struct CommunityObservationBindingsV1<'a> {
 }
 
 /// One canonical CIB1 group with its `InputIndex` CPN1.
-type MintedGroup = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+pub struct CommunityObservationGroupV1 {
+    /// Canonical CIB1.
+    pub group: Zeroizing<Vec<u8>>,
+    /// `H(CIB1)`, the node's content.
+    pub group_digest: Hash,
+    /// Canonical `InputIndex` CPN1.
+    pub node: Zeroizing<Vec<u8>>,
+    /// The `InputIndex` CPN1 reference.
+    pub node_reference: CommunityNativeNodeReferenceV1,
+}
 
 /// One minted CPN1: its canonical bytes and reference.
 type MintedNode = (Zeroizing<Vec<u8>>, CommunityNativeNodeReferenceV1);
@@ -241,7 +256,7 @@ pub struct CommunityObservationRecordsV1 {
     /// `H(CPE1)`, the materialization's `input_identity`.
     pub source_proof_digest: Hash,
     /// Canonical CIB1 groups with their `InputIndex` CPN1s, in node order.
-    pub input_groups: Vec<MintedGroup>,
+    pub input_groups: Vec<CommunityObservationGroupV1>,
     /// Canonical Observation CPN1, the producer's last node.
     pub observation_node: Zeroizing<Vec<u8>>,
     /// The Observation CPN1 reference.
@@ -838,7 +853,7 @@ impl CommunityObservationSourcesV1 {
                 records
                     .input_groups
                     .iter()
-                    .map(|(group, node)| group.len() + node.len()),
+                    .map(|minted| minted.group.len() + minted.node.len()),
             )
             .sum::<usize>()
             + self.observation_value.len()
@@ -877,10 +892,10 @@ impl CommunityObservationSourcesV1 {
             .zip(self.sources.chunks(MAX_COMMUNITY_DIRECT_INPUTS_V1))
             .fold(
                 CommunityPassGraphTermsV1::default(),
-                |total, ((group, node), chunk)| {
+                |total, (minted, chunk)| {
                     total
-                        .plus(sizes.record(group.len() as u64, 0))
-                        .plus(sizes.record(node.len() as u64, 1 + chunk.len() as u64))
+                        .plus(sizes.record(minted.group.len() as u64, 0))
+                        .plus(sizes.record(minted.node.len() as u64, 1 + chunk.len() as u64))
                 },
             );
         fresh
@@ -1056,7 +1071,7 @@ impl CommunityObservationSourcesV1 {
         bindings: CommunityObservationBindingsV1<'_>,
         authority: Hash,
         refs: &[CommunityTypedInputRefV1<'_>],
-    ) -> Result<(Vec<MintedGroup>, MintedNode), Error> {
+    ) -> Result<(Vec<CommunityObservationGroupV1>, MintedNode), Error> {
         let content = CommunityContentReferenceV1 {
             record_magic: *b"COV1",
             logical_digest: self.observation_value_digest,
@@ -1108,12 +1123,18 @@ impl CommunityObservationSourcesV1 {
                         },
                         CommunityInputIndexV1::Direct(leaves),
                     )
-                    .map(|(bytes, reference)| ((group.to_canonical_cbor(), bytes), reference))
+                    .map(|(bytes, reference)| CommunityObservationGroupV1 {
+                        group: group.to_canonical_cbor(),
+                        group_digest: group.digest(),
+                        node: bytes,
+                        node_reference: reference,
+                    })
                 })
             })
             .collect::<Result<Vec<_>, Error>>()
-            .and_then(|minted| {
-                let (groups, group_refs): (Vec<_>, Vec<_>) = minted.into_iter().unzip();
+            .and_then(|groups| {
+                let group_refs: Vec<_> =
+                    groups.iter().map(|minted| minted.node_reference).collect();
                 // At most 16 groups, so the ordinal always fits.
                 let ordinal = u32::try_from(group_refs.len()).unwrap_or(u32::MAX);
                 node(
