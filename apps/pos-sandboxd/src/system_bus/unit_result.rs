@@ -227,13 +227,11 @@ pub enum SystemdUnitResultError {
     },
     /// The unit had not settled, so its result could still change.
     ///
-    /// Each `InvocationID` is validated as its snapshot is read, before this
-    /// check, so a malformed ID is reported as `InvocationIdMalformed` even
-    /// for an unsettled unit. `NotSettled` therefore does not imply that the
-    /// ID was well formed or matched.
-    #[error("systemd unit is {active_state:?}, not inactive or failed")]
+    /// The first snapshot's `InvocationID` is validated before this check.
+    /// The attempt's invocation is checked once both snapshots agree.
+    #[error("systemd unit is {active_state:?}, expected inactive or failed")]
     NotSettled { active_state: String },
-    /// `ActiveState` or `InvocationID` changed while the result was read.
+    /// The unit's active state, substate or invocation changed while the result was read.
     #[error("systemd unit state changed while its result was read")]
     StateChanged,
     /// The unit's `InvocationID` is not exactly 16 bytes, or is all zero.
@@ -266,26 +264,38 @@ pub enum SystemdUnitResultError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct UnitState {
     active_state: String,
+    sub_state: String,
     invocation_id: [u8; 16],
 }
 
 impl UnitState {
-    /// Check, in order: a settled `ActiveState`, an identical state in both
-    /// snapshots, and the attempt's `InvocationID`.
-    ///
-    /// `InvocationMismatch` is reported only when both snapshots carry the
-    /// same ID; an ID that changes between them is `StateChanged`.
-    fn settled(
-        self,
-        after: &Self,
-        invocation_id: [u8; 16],
-    ) -> Result<Self, SystemdUnitResultError> {
+    /// Whether `after` is the same run in the same unit state.
+    fn same_run(&self, after: &Self) -> bool {
+        self.active_state == after.active_state
+            && self.sub_state == after.sub_state
+            && self.invocation_id == after.invocation_id
+    }
+
+    /// Require a settled state before querying the service result.
+    fn require_settled(self) -> Result<Self, SystemdUnitResultError> {
         if !SETTLED_STATES.contains(&self.active_state.as_str()) {
             return Err(SystemdUnitResultError::NotSettled {
                 active_state: self.active_state,
             });
         }
-        if self != *after {
+        Ok(self)
+    }
+
+    /// Require both snapshots to describe the same state and invocation.
+    ///
+    /// `InvocationMismatch` is reported only when both snapshots carry the
+    /// same ID. An ID that changes between them is `StateChanged`.
+    fn confirm(
+        self,
+        after: &Self,
+        invocation_id: [u8; 16],
+    ) -> Result<Self, SystemdUnitResultError> {
+        if !self.same_run(after) {
             return Err(SystemdUnitResultError::StateChanged);
         }
         if self.invocation_id != invocation_id {
@@ -352,6 +362,7 @@ impl SystemdUnitResultObservation {
     ) -> Result<Self, SystemdUnitResultError> {
         let state = UnitState {
             active_state: "failed".to_owned(),
+            sub_state: "failed".to_owned(),
             invocation_id: [0x11; 16],
         };
         Self::decode(started, state, result, code, status)
@@ -369,7 +380,7 @@ impl SystemdUnitResultObservation {
         &self.unit_path
     }
 
-    /// Return the settled `ActiveState`: `inactive` or `failed`.
+    /// Return the observed `ActiveState`: `inactive` or `failed`.
     #[must_use]
     pub fn active_state(&self) -> &str {
         &self.state.active_state
@@ -407,14 +418,14 @@ impl SystemdTransientUnitTransport {
     ///
     /// One `GetAll` of the `Service` interface returns `Result`,
     /// `ExecMainCode` and `ExecMainStatus` together. A `GetAll` of the `Unit`
-    /// interface before and after must report the same settled
-    /// `ActiveState` (`inactive` or `failed`) and `InvocationID`, and that
+    /// interface before and after must report the same settled unit state
+    /// (`ActiveState` and `SubState`) and `InvocationID`, and that
     /// `InvocationID` must equal `invocation_id`, the attempt's invocation
     /// captured at start. A reused unit path therefore cannot substitute a
     /// later run, or a unit that never ran. Every read targets the exact
     /// object path verified at start, never a name lookup, and nothing is
-    /// cached. The caller reads after the main exit, while the unit is still
-    /// loaded.
+    /// cached. The first `Unit` snapshot must be inactive or failed before
+    /// the `Service` read is attempted.
     ///
     /// Like the rest of this transport, the proxy addresses the well-known
     /// name `org.freedesktop.systemd1`. It assumes the transport's bus
@@ -452,10 +463,20 @@ async fn read_with_proxy(
     invocation_id: [u8; 16],
 ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
     let properties = properties.map_err(SystemdUnitResultError::Proxy)?;
-    let before = read_unit_state(&properties).await?;
-    let mut service = snapshot(&properties, SERVICE_INTERFACE).await?;
+    let before = read_unit_state(&properties)
+        .await
+        .and_then(UnitState::require_settled)?;
+    let service = snapshot(&properties, SERVICE_INTERFACE).await?;
     let after = read_unit_state(&properties).await?;
-    let state = before.settled(&after, invocation_id)?;
+    let state = before.confirm(&after, invocation_id)?;
+    decode_service_snapshot(service, started, state)
+}
+
+fn decode_service_snapshot(
+    mut service: PropertySnapshot,
+    started: &SystemdVerifiedStart,
+    state: UnitState,
+) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
     let result: String = take(&mut service, "Result")?;
     let code = take(&mut service, "ExecMainCode")?;
     let status = take(&mut service, "ExecMainStatus")?;
@@ -465,12 +486,18 @@ async fn read_with_proxy(
 async fn read_unit_state(
     properties: &PropertiesProxy<'_>,
 ) -> Result<UnitState, SystemdUnitResultError> {
-    let mut unit = snapshot(properties, UNIT_INTERFACE).await?;
+    unit_state_of(snapshot(properties, UNIT_INTERFACE).await?)
+}
+
+/// The state of one unit snapshot.
+fn unit_state_of(mut unit: PropertySnapshot) -> Result<UnitState, SystemdUnitResultError> {
     let active_state = take(&mut unit, "ActiveState")?;
     let raw: Vec<u8> = take(&mut unit, "InvocationID")?;
+    let invocation_id = invocation_id(&raw)?;
     Ok(UnitState {
         active_state,
-        invocation_id: invocation_id(&raw)?,
+        sub_state: take(&mut unit, "SubState")?,
+        invocation_id,
     })
 }
 
@@ -538,17 +565,33 @@ mod tests {
         states: Vec<(String, Vec<u8>)>,
         state_reads: AtomicUsize,
         invocation_reads: AtomicUsize,
+        sub_state_reads: AtomicUsize,
+        sub_states: Vec<&'static str>,
         failing: Option<&'static str>,
     }
 
     impl UnitFixture {
         fn new(states: Vec<(String, Vec<u8>)>) -> Self {
             Self {
+                sub_states: vec!["dead"; states.len()],
                 states,
                 state_reads: AtomicUsize::new(0),
                 invocation_reads: AtomicUsize::new(0),
+                sub_state_reads: AtomicUsize::new(0),
                 failing: None,
             }
+        }
+
+        /// The same unit, reporting `sub_state` as its `SubState`.
+        fn with_sub_state(mut self, sub_state: &'static str) -> Self {
+            self.sub_states.fill(sub_state);
+            self
+        }
+
+        /// The unit states returned by successive unit snapshots.
+        fn with_sub_states(mut self, sub_states: &[&'static str]) -> Self {
+            self.sub_states = sub_states.to_vec();
+            self
         }
 
         fn state(&self, reads: &AtomicUsize) -> &(String, Vec<u8>) {
@@ -577,6 +620,14 @@ mod tests {
         fn invocation_id(&self) -> fdo::Result<Vec<u8>> {
             self.check("InvocationID")
                 .map(|()| self.state(&self.invocation_reads).1.clone())
+        }
+
+        #[zbus(property, name = "SubState")]
+        fn sub_state(&self) -> fdo::Result<String> {
+            self.check("SubState").map(|()| {
+                let read = self.sub_state_reads.fetch_add(1, Ordering::SeqCst);
+                self.sub_states[read.min(self.sub_states.len() - 1)].to_owned()
+            })
         }
     }
 
@@ -972,6 +1023,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deactivating_unit_cannot_supply_a_settled_result() -> TestResult {
+        for (state, sub_state) in [
+            ("deactivating", "stop-post"),
+            ("deactivating", "final-sigterm"),
+            ("deactivating", "final-sigkill"),
+            ("deactivating", "final-watchdog"),
+            ("deactivating", "stop"),
+            ("deactivating", "stop-sigterm"),
+            ("deactivating", "stop-sigkill"),
+            ("deactivating", "dead"),
+            ("deactivating", ""),
+            ("active", "running"),
+            ("active", "stop-post"),
+            ("activating", "stop-post"),
+            ("reloading", "final-sigterm"),
+        ] {
+            let unit = UnitFixture::new(vec![(state.to_owned(), INVOCATION.to_vec())])
+                .with_sub_state(sub_state);
+            let observed = read_from(unit, None::<ServiceFixture>).await?;
+            assert!(
+                matches!(&observed, Err(SystemdUnitResultError::NotSettled { .. })),
+                "{state} {sub_state}: {observed:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_malformed_invocation_id_wins_over_an_unsettled_state() -> TestResult {
         for (state, raw) in [("activating", vec![0; 16]), ("active", Vec::new())] {
             let unit = UnitFixture::new(vec![(state.to_owned(), raw)]);
@@ -1051,6 +1130,16 @@ mod tests {
                 "{after:?}: {observed:?}"
             );
         }
+        let unit = UnitFixture::new(vec![
+            ("inactive".to_owned(), INVOCATION.to_vec()),
+            ("inactive".to_owned(), INVOCATION.to_vec()),
+        ])
+        .with_sub_states(&["dead", "dead-resources-pinned"]);
+        let observed = read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
+        assert!(matches!(
+            observed,
+            Err(SystemdUnitResultError::StateChanged)
+        ));
         let unit = UnitFixture::new(vec![("active".to_owned(), INVOCATION.to_vec()), settled]);
         let observed = read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
         assert!(matches!(
@@ -1068,7 +1157,7 @@ mod tests {
             let observed = read_from(UnitFixture::new(failed()), Some(service)).await?;
             assert_property(&observed, property);
         }
-        for property in ["ActiveState", "InvocationID"] {
+        for property in ["ActiveState", "InvocationID", "SubState"] {
             let mut unit = UnitFixture::new(failed());
             unit.failing = Some(property);
             let observed =

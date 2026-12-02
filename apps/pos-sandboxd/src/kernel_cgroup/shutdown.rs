@@ -91,7 +91,9 @@ impl BoundAttemptCgroup {
     /// requested as a fail-safe, but the operation returns a deadline failure.
     /// Later emptiness cannot repair a missed phase or overall deadline.
     ///
-    /// A genuinely deleted original cgroup needs no further process signalling.
+    /// A genuinely deleted original cgroup needs no further process signalling, but the unit is
+    /// still asked to stop: a unit can stay loaded and `active` after its cgroup is gone, and
+    /// cleanup could then neither reset nor prove it absent.
     /// Success proves only process emptiness at the observation time. It does
     /// not prove unit absence, prevent a later unit start, authorize unmount or
     /// intent deletion, reopen admission, or constitute terminal evidence.
@@ -108,7 +110,13 @@ impl BoundAttemptCgroup {
             return Err(AttemptShutdownError::DeadlineElapsed);
         }
         match self.observe_before(deadlines.overall) {
-            Ok(empty) if empty.basis() == AttemptCgroupEmptyBasis::Deleted => return Ok(empty),
+            Ok(empty) if empty.basis() == AttemptCgroupEmptyBasis::Deleted => {
+                // The processes are gone, but the unit may still be loaded and `active`: it must be
+                // stopped for its failed state to be reset and its absence proved. No kill is
+                // addressed to the deleted cgroup.
+                drop(timeout_at(deadlines.grace, host.stop(self.identity.unit_name.clone())).await);
+                return Ok(empty);
+            }
             Ok(_) | Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => {}
             Err(error) => return Err(error),
         }

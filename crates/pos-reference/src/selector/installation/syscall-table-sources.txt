@@ -1,0 +1,3 @@
+# The kernel syscall tables the syscall-table-*.txt files were extracted from, by `derive-guest-syscall-trace.py table`.
+x86_64 linux-libc-dev 5.15.0-204.214 /usr/include/x86_64-linux-gnu/asm/unistd_64.h sha256 9f1c975001d7cd39af3a2c14d518d80b0aaaab8bec3ad12b5e56419bdc8cafbe
+aarch64 linux-libc-dev 5.15.0-204.214 /usr/include/asm-generic/unistd.h sha256 118feeb870e8e1607a2706014975ec4dca10820e29f1ac31b1cfba1462245c75

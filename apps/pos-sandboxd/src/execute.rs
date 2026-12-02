@@ -24,8 +24,8 @@
 //!    input is fed to the adapter's stdin and its stdout captured (R10 §4.5
 //!    and §4.6), until the attempt's ending stops both;
 //! 6. a Local proxy serves FD 3 until the channel ends or the attempt
-//!    watchdog closes it, and the cgroup is observed until it is empty or the
-//!    broker's escalation deadline `D + G` passes, which kills the unit;
+//!    watchdog closes it, and the unit is observed until its cgroup is empty
+//!    or the broker's escalation deadline `D + G` passes, which kills the unit;
 //!    systemd's `RuntimeMaxUSec` has stopped it at `D` already. A proxy
 //!    protocol failure kills the unit at once and keeps the evidence.
 //!
@@ -84,7 +84,7 @@ const MIN_TERMINATION_CALL: Duration = Duration::from_secs(1);
 const MAX_TERMINATION_CALL: Duration = Duration::from_secs(10);
 
 /// How often the attempt cgroup is polled for emptiness.
-const EMPTY_POLL: Duration = Duration::from_millis(10);
+const CGROUP_EMPTY_POLL: Duration = Duration::from_millis(10);
 
 /// How long after the watchdog deadline `D` the broker escalates (ADR-069 R9
 /// §4.6.5, `G`): systemd's `RuntimeMaxUSec` stops the unit at `D`, so a kill
@@ -146,7 +146,7 @@ pub trait UnitHost {
     /// so `ReleaseV1` is not sent (ADR-069 R9 Amendment 1 change F).
     fn evidence_timed(evidence: &Self::Evidence) -> bool;
 
-    /// Stop the unit, replacing a queued start job.
+    /// Request a stop, replacing a queued start job. The caller observes termination.
     fn stop(
         &self,
         unit_name: TransientServiceUnitName,
@@ -1421,7 +1421,7 @@ fn bind_planned<C>(planned: Planned<C>) -> Bound<C> {
 /// How the supervision of a released attempt ended.
 #[derive(Clone, Copy)]
 enum Finish {
-    /// The cgroup was observed empty before the watchdog expired.
+    /// The attempt's cgroup was observed empty before the watchdog expired.
     Empty,
     /// The watchdog expired; `killed` is whether SIGKILL was acknowledged.
     Watchdog { killed: bool },
@@ -1585,7 +1585,7 @@ async fn observe_unless_cancelled<H>(
 where
     H: UnitHost + Sync,
 {
-    match unless(cancel, wait_empty(cgroup, bounds.deadline)).await {
+    match unless(cancel, wait_cgroup_empty(cgroup, bounds.deadline)).await {
         None => {
             request_stop(host, unit, bounds.call).await;
             Ok(Supervised::Cancelled { watchdog: None })
@@ -1622,9 +1622,9 @@ where
 /// requested stop (5) the cgroup is observed again until it is empty, at most
 /// for one termination call. An unacknowledged kill (2, 4 and 7) or a failed
 /// supervision (`None`) is never observed: its capture aborts.
-async fn observed_empty<K>(cgroup: &mut K, ending: Option<Supervised>, call: Duration) -> bool
+async fn observed_empty<C>(cgroup: &mut C, ending: Option<Supervised>, call: Duration) -> bool
 where
-    K: UnitCgroup + Send,
+    C: UnitCgroup,
 {
     match ending.map(Supervised::ending) {
         Some(AttemptEnding::CgroupEmpty) => true,
@@ -1634,7 +1634,7 @@ where
             | AttemptEnding::Cancelled {
                 watchdog: None | Some(true),
             },
-        ) => wait_empty(cgroup, Instant::now() + call)
+        ) => wait_cgroup_empty(cgroup, Instant::now() + call)
             .await
             .unwrap_or(false),
         None
@@ -1658,20 +1658,23 @@ where
     within(call, async { host.stop(unit.clone()).await.ok() }).await;
 }
 
-/// Poll until the cgroup is empty (`true`) or `deadline` passes (`false`).
-async fn wait_empty<K>(cgroup: &mut K, deadline: Instant) -> Result<bool, ExecuteError>
+/// Poll until the cgroup is observed empty (`true`) or `deadline` passes (`false`).
+async fn wait_cgroup_empty<C>(cgroup: &mut C, deadline: Instant) -> Result<bool, ExecuteError>
 where
-    K: UnitCgroup + Send,
+    C: UnitCgroup,
 {
     loop {
-        let empty = cgroup
+        if cgroup
             .is_empty()
-            .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if empty || remaining.is_zero() {
-            return Ok(empty);
+            .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?
+        {
+            return Ok(true);
         }
-        tokio::time::sleep(EMPTY_POLL.min(remaining)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        tokio::time::sleep(CGROUP_EMPTY_POLL.min(remaining)).await;
     }
 }
 
