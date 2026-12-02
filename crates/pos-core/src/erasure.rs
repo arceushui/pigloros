@@ -291,7 +291,7 @@ pub enum ErasureProtectedOperationV1 {
     PluginInput,
     /// Create a Fork whose lineage may extend an erasure scope.
     Fork,
-    /// Append a Gateway-signed `consent.revoked.v1` Event (ADR-137 E1).
+    /// Append a Gateway-signed `consent.revoked.v1` Event.
     ///
     /// This is the one operation admitted from `AccessFrozen` onward. It is
     /// still refused while containment state is unavailable.
@@ -1424,7 +1424,7 @@ impl ErasureContainmentGateV1 {
 
     /// Decide the state-derived verdict for `timeline`.
     ///
-    /// With `lift_frozen` (ADR-137 E1, the consent revocation append) the
+    /// With `lift_frozen` (the consent revocation append) the
     /// frozen refusal alone is lifted, per state: every state is still
     /// evaluated, so an unavailable state later in the set refuses. Only a
     /// final `AccessFrozen` verdict is admitted.
@@ -8366,33 +8366,41 @@ mod coverage_paths {
 
     #[test]
     fn revocation_append_lifts_the_frozen_verdict_of_an_installed_inventory(
-    ) -> Result<(), ErasureContainmentErrorV1> {
+    ) -> Result<(), ErasureErrorV1> {
         let gate = ErasureContainmentGateV1::new_fail_closed();
         let timeline = TimelineId::new();
+        let unclassified = TimelineId::new();
         let state = inventory_state_with_timelines(
             reference(92),
             reference(93),
             reference(94),
             ErasureLifecycleV1::AccessFrozen,
             vec![timeline],
-        )
-        .map_err(|_| ErasureContainmentErrorV1::RecoveryUnavailable)?;
+        )?;
         let proof = ErasureVerifiedTopologyProofV1::from_verified_recovery(
             state.manifest_digest(),
             vec![(timeline, reference(94))],
             Vec::new(),
         );
-        gate.install_verified_state_with_topology(&state, &proof)?;
+        let inventory = ErasureVerifiedInventoryV1::from_verified_recovery(
+            vec![(state, proof)],
+            vec![timeline],
+            4,
+        )?;
+        gate.install_verified_inventory(
+            Arc::new(inventory),
+            ErasureRecoveryLimitsV1::from_maximum_requests(4)?,
+        )
+        .map_err(|_| ErasureErrorV1::ProvenanceMissing)?;
+        let append = ErasureProtectedOperationV1::ConsentRevocationAppend;
         assert_eq!(
             gate.authorize(timeline, ErasureProtectedOperationV1::Read),
             Err(ErasureContainmentErrorV1::AccessFrozen)
         );
+        assert_eq!(gate.authorize(timeline, append), Ok(()));
         assert_eq!(
-            gate.authorize(
-                timeline,
-                ErasureProtectedOperationV1::ConsentRevocationAppend
-            ),
-            Ok(())
+            gate.authorize(unclassified, append),
+            Err(ErasureContainmentErrorV1::RecoveryUnavailable)
         );
         Ok(())
     }

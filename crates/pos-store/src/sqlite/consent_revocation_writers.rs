@@ -180,7 +180,7 @@ fn fenced<T>(
     .map_err(|error| gate_refusal(pos_core::store::erasure_containment_error(error)))
 }
 
-/// Classify a refusal of the erasure gate (ADR-137 I4).
+/// Classify a refusal of the erasure gate (I4).
 ///
 /// Unavailable containment state at the fence is transient: the fence refused
 /// before the effect ran, so the same `operation_id` is retried on the
@@ -247,9 +247,9 @@ impl Drop for ZeroBusyTimeout<'_> {
 /// in WAL mode, which ADR-123 requires for every store file these writers
 /// accept. In a rollback-journal database a `COMMIT` waiting on readers would
 /// return `SQLITE_BUSY` at once and map to `Indeterminate`.
-fn run_transaction<T>(
+fn run_transaction<T, E: Into<Attempt>>(
     conn: &Connection,
-    body: impl FnOnce(&Connection) -> Result<T, Refusal>,
+    body: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, Attempt> {
     let _immediate = ZeroBusyTimeout::enter(conn);
     conn.execute_batch("BEGIN IMMEDIATE")
@@ -260,10 +260,10 @@ fn run_transaction<T>(
                 conn.execute_batch("ROLLBACK").ok();
                 Attempt::Failed(Refusal::Indeterminate)
             }),
-            Err(refusal) => conn
+            Err(failure) => conn
                 .execute_batch("ROLLBACK")
                 .map_err(|_| Attempt::Failed(Refusal::Indeterminate))
-                .and_then(|()| Err(Attempt::Failed(refusal))),
+                .and_then(|()| Err(failure.into())),
         })
 }
 
@@ -683,20 +683,40 @@ impl SqliteStore {
             })
     }
 
-    /// I3 steps 1 to 3: fence, look the row up and answer a terminal row.
+    /// I3 steps 1 to 3: fence, recheck the inventory data version and answer from the row.
+    ///
+    /// A data version that moved after the gate was validated fails before
+    /// any write, so the attempt never began and is retried.
     fn append_body(
         &self,
         conn: &Connection,
         request: &ConsentRevocationAppendRequestV1,
         signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
-    ) -> Result<Decision, Refusal> {
+    ) -> Result<Decision, Attempt> {
         fence(conn, generation)
+            .map_err(Attempt::from)
             .and_then(|()| {
                 self.validate_erasure_inventory_data_version()
-                    .map_err(Refusal::from)
+                    .map_err(gate_refusal)
             })
-            .and_then(|()| load_row(conn, request.operation_id))
+            .and_then(|()| {
+                self.append_row(conn, (request, signing), generation)
+                    .map_err(Attempt::from)
+            })
+    }
+
+    /// I3 steps 2 and 3: look the row up and answer a terminal row.
+    fn append_row(
+        &self,
+        conn: &Connection,
+        (request, signing): (
+            &ConsentRevocationAppendRequestV1,
+            &ConsentRevocationSigningV1<'_>,
+        ),
+        generation: ConsentLeaseGenerationV1,
+    ) -> Result<Decision, Refusal> {
+        load_row(conn, request.operation_id)
             .and_then(|row| row.ok_or(Refusal::UnknownOperation))
             .and_then(|row| match row.state {
                 STATE_PENDING => self.append_pending(conn, (request, signing), generation, &row),

@@ -257,6 +257,27 @@ impl World {
             .append_consent_revocation(request, &signing, generation, sleep)
     }
 
+    fn append_body_once(
+        &self,
+        request: &ConsentRevocationAppendRequestV1,
+        generation: ConsentLeaseGenerationV1,
+    ) -> Result<(), Attempt> {
+        let sign =
+            |registry: &mut KeyRegistryStateV1,
+             envelope: &TimelineEventEnvelopeV1,
+             payload: &CanonicalBytes| self.sign(registry, envelope, payload);
+        let signing = ConsentRevocationSigningV1 {
+            identity: self.identity,
+            material_digest: self.material.material_digest(),
+            public_verification_key: self.material.public_verification_key(),
+            sign: &sign,
+        };
+        run_transaction(&self.store.conn, |conn| {
+            self.store.append_body(conn, request, &signing, generation)
+        })
+        .map(|_| ())
+    }
+
     fn append_as(
         &self,
         request: &ConsentRevocationAppendRequestV1,
@@ -278,6 +299,21 @@ impl World {
     fn revoke(&self, request: &Request) -> Result<Outcome, Failure> {
         let (operation_id, fence) = self.intent(request)?;
         self.append(request, operation_id, fence)
+    }
+
+    /// A `Pending` row for a fresh grant and the append that completes it.
+    fn pending_append(&mut self) -> Result<ConsentRevocationAppendRequestV1, Failure> {
+        let grant_seq = self.grant()?;
+        let request = self.request(grant_seq);
+        let (operation_id, fence) = self.intent(&request)?;
+        self.append_request(&request, operation_id, fence)
+    }
+
+    /// Assert that no append wrote anything: one `Pending` row and no revocation Event.
+    fn assert_untouched(&self) -> TestResult {
+        assert_eq!(self.rows()?, vec![(1, None)]);
+        assert_eq!(self.revoked_events()?, 0);
+        Ok(())
     }
 
     fn rows(&self) -> Result<Rows, Failure> {
@@ -744,17 +780,27 @@ fn a_row_of_another_timeline_is_corrupt() -> TestResult {
 #[test]
 fn unavailable_containment_is_retried_on_the_schedule_and_never_indeterminate() -> TestResult {
     let mut world = World::new()?;
-    let grant_seq = world.grant()?;
-    let request = world.request(grant_seq);
-    let (operation_id, fence) = world.intent(&request)?;
+    let append = world.pending_append()?;
     world.store = world.store.without_erasure_gate();
-    let append = world.append_request(&request, operation_id, fence)?;
     let mut sleeps = Vec::new();
     let outcome = world.append_slept(&append, world.g1, &mut |delay| sleeps.push(delay));
     assert_eq!(outcome, Err(Refusal::RetryBoundExhausted));
     assert_eq!(sleeps, millis(&BACKOFF_MILLIS));
-    assert_eq!(world.rows()?, vec![(1, None)]);
-    assert_eq!(world.revoked_events()?, 0);
+    world.assert_untouched()
+}
+
+#[test]
+fn a_data_version_that_moved_inside_the_transaction_never_began() -> TestResult {
+    let mut world = World::new()?;
+    let append = world.pending_append()?;
+    world.store.erasure_inventory_data_version += 1;
+    let stale = world.append_body_once(&append, world.g1);
+    assert_eq!(stale, Err(Attempt::NeverBegan));
+    world.assert_untouched()?;
+    world.store.erasure_inventory_data_version -= 1;
+    assert_eq!(world.append_body_once(&append, world.g1), Ok(()));
+    assert_eq!(world.rows()?, vec![(2, None)]);
+    assert_eq!(world.revoked_events()?, 1);
     Ok(())
 }
 

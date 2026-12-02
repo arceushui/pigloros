@@ -1,22 +1,26 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 I5 steps 3 and 4: the startup readback of the journal rows.
+//! The startup readback of the journal rows (steps 3 and 4).
 //!
 //! [`SqliteStore::verify_consent_revocation_journal`] reads every row in one
 //! `BEGIN IMMEDIATE` transaction behind the L6 fence. A `Committed` row on a
-//! frozen Timeline (E5) is verified by that Timeline's B6 row alone and no
-//! Event is read; any other `Committed` row must sit at its `requested_fence`
-//! in the stitched history with the exact revocation payload and binding
-//! digest. Step 5 (re-driving the `Pending` row) and step 6 (publication)
+//! frozen Timeline is verified by that Timeline's B6 row alone and no Event is
+//! read; any other `Committed` row must sit at its `requested_fence` in the
+//! stitched history with the exact revocation payload, subject and binding
+//! digest. Every Event read runs under the erasure read gate, so a Timeline
+//! the gate freezes without a B6 row is an incomplete inventory. Step 5 (re-driving the `Pending` row) and step 6 (publication)
 //! belong to the Gateway coordinator and are not part of this readback.
 
 use std::time::Duration;
 
-use pos_core::{ConsentLeaseGenerationV1, EVENT_TYPE_CONSENT_REVOKED_V1};
+use pos_core::{
+    ConsentLeaseGenerationV1, ErasureContainmentGateV1, ErasureProtectedOperationV1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    chain_coordinates, fence, read_raw, require, run_transaction, with_begin_retry, JournalRow,
-    Refusal, SqliteStore, ROW_COLUMNS, STATE_ABORTED, STATE_COMMITTED, STATE_PENDING,
+    chain_coordinates, fence, gate_refusal, read_raw, require, run_transaction, with_begin_retry,
+    JournalRow, Refusal, SqliteStore, ROW_COLUMNS, STATE_ABORTED, STATE_COMMITTED, STATE_PENDING,
 };
 use crate::sqlite::consent_revocation_checks::{
     revocation_binding, sql_integer, stitched_segments, Segment,
@@ -26,8 +30,8 @@ use crate::sqlite::erasure_fence_rows::row_parses_sql;
 /// The most rows the journal may hold (I6).
 const MAX_ROWS: usize = 2;
 
-/// The `(event_id, event_type, payload)` columns of one stored Event.
-type StoredEvent = (String, String, Vec<u8>);
+/// The `(event_id, event_type, payload, entity_id)` columns of one stored Event.
+type StoredEvent = (String, String, Vec<u8>, String);
 
 /// The two counts of the B6 row query.
 fn read_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64)> {
@@ -74,12 +78,7 @@ fn timeline_is_frozen(conn: &Connection, row: &JournalRow) -> Result<bool, Refus
     })
 }
 
-/// The Event stored at logical sequence `logical` of the stitched chain, as `(id, type, payload)`.
-///
-/// This reads the `events` table directly and skips the erasure read gate. The
-/// ADR requires a read refused with `ErasureAccessFrozen` and no B6 row to be
-/// an `InventoryIncomplete`; that cannot occur here, because a frozen
-/// Timeline always has its B6 row and is verified without reading an Event.
+/// The Event stored at logical sequence `logical` of the stitched chain.
 fn event_at(
     conn: &Connection,
     segments: &[Segment],
@@ -90,7 +89,7 @@ fn event_at(
         .find_map(|segment| segment.locate(logical))
         .map_or(Ok(None), |(timeline, local)| {
             conn.query_row(
-                "SELECT event_id, event_type, payload FROM events
+                "SELECT event_id, event_type, payload, entity_id FROM events
                  WHERE timeline_id = ?1 AND seq = ?2",
                 params![timeline.to_string(), sql_integer(local)],
                 read_stored,
@@ -100,15 +99,34 @@ fn event_at(
         })
 }
 
-/// The Event of the row's `requested_fence` in the stitched history, if any.
-fn stored_event(conn: &Connection, row: &JournalRow) -> Result<Option<StoredEvent>, Refusal> {
-    chain_coordinates(conn, row.request.timeline)
-        .and_then(|coordinates| stitched_segments(conn, &coordinates.chain))
-        .and_then(|segments| event_at(conn, &segments, row.requested_fence))
+/// The Event of the row's `requested_fence` in the stitched history, read under the erasure read gate.
+///
+/// A refusal of the gate is an incomplete inventory.
+fn stored_event(
+    conn: &Connection,
+    gate: &ErasureContainmentGateV1,
+    row: &JournalRow,
+) -> Result<Option<StoredEvent>, Refusal> {
+    let read = || {
+        chain_coordinates(conn, row.request.timeline)
+            .and_then(|coordinates| stitched_segments(conn, &coordinates.chain))
+            .and_then(|segments| event_at(conn, &segments, row.requested_fence))
+    };
+    gate.with_fence_value(
+        row.request.timeline,
+        ErasureProtectedOperationV1::Read,
+        read,
+    )
+    .map_err(|_| Refusal::InventoryIncomplete)
+    .and_then(std::convert::identity)
 }
 
 /// I5 step 3 for one `Committed` row on an unfrozen Timeline.
-fn verify_event(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+fn verify_event(
+    conn: &Connection,
+    gate: &ErasureContainmentGateV1,
+    row: &JournalRow,
+) -> Result<(), Refusal> {
     row.event_id.ok_or(Refusal::Corrupt).and_then(|event_id| {
         revocation_binding(&row.request, row.requested_fence).and_then(|binding| {
             require(binding.digest == row.binding_digest, Refusal::Corrupt).and_then(|()| {
@@ -116,8 +134,9 @@ fn verify_event(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
                     event_id.to_string(),
                     EVENT_TYPE_CONSENT_REVOKED_V1.to_owned(),
                     binding.payload.as_slice().to_vec(),
+                    row.request.subject_id.to_string(),
                 );
-                stored_event(conn, row)
+                stored_event(conn, gate, row)
                     .and_then(|stored| require(stored == Some(expected), Refusal::Corrupt))
             })
         })
@@ -125,7 +144,11 @@ fn verify_event(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
 }
 
 /// I5 step 3 for one row: only a `Committed` row is checked.
-fn verify_committed(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+fn verify_committed(
+    conn: &Connection,
+    gate: &ErasureContainmentGateV1,
+    row: &JournalRow,
+) -> Result<(), Refusal> {
     if row.state != STATE_COMMITTED {
         return Ok(());
     }
@@ -133,24 +156,32 @@ fn verify_committed(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> 
         if frozen {
             Ok(())
         } else {
-            verify_event(conn, row)
+            verify_event(conn, gate, row)
         }
     })
 }
 
 /// I5 step 3 over every row; any failure is an incomplete inventory.
-fn verify_committed_rows(conn: &Connection, rows: &[JournalRow]) -> Result<(), Refusal> {
+fn verify_committed_rows(
+    conn: &Connection,
+    gate: &ErasureContainmentGateV1,
+    rows: &[JournalRow],
+) -> Result<(), Refusal> {
     rows.iter()
-        .try_for_each(|row| verify_committed(conn, row))
+        .try_for_each(|row| verify_committed(conn, gate, row))
         .map_err(|_| Refusal::InventoryIncomplete)
 }
 
 /// I5 step 4 for one `Aborted` row on an unfrozen Timeline: the revocation Event must not exist at its fence.
-fn reject_abort_event(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+fn reject_abort_event(
+    conn: &Connection,
+    gate: &ErasureContainmentGateV1,
+    row: &JournalRow,
+) -> Result<(), Refusal> {
     revocation_binding(&row.request, row.requested_fence).and_then(|binding| {
-        stored_event(conn, row).and_then(|stored| {
+        stored_event(conn, gate, row).and_then(|stored| {
             require(
-                !stored.is_some_and(|(_, kind, payload)| {
+                !stored.is_some_and(|(_, kind, payload, _)| {
                     kind == EVENT_TYPE_CONSENT_REVOKED_V1 && payload == binding.payload.as_slice()
                 }),
                 Refusal::Corrupt,
@@ -160,7 +191,11 @@ fn reject_abort_event(conn: &Connection, row: &JournalRow) -> Result<(), Refusal
 }
 
 /// I5 step 4 for one row: only an `Aborted` row is checked, and a frozen Timeline's Event is never read.
-fn reject_contradicted_abort(conn: &Connection, row: &JournalRow) -> Result<(), Refusal> {
+fn reject_contradicted_abort(
+    conn: &Connection,
+    gate: &ErasureContainmentGateV1,
+    row: &JournalRow,
+) -> Result<(), Refusal> {
     if row.state != STATE_ABORTED {
         return Ok(());
     }
@@ -168,57 +203,75 @@ fn reject_contradicted_abort(conn: &Connection, row: &JournalRow) -> Result<(), 
         if frozen {
             Ok(())
         } else {
-            reject_abort_event(conn, row)
+            reject_abort_event(conn, gate, row)
         }
     })
 }
 
-/// I5 step 4: no extra row, no newer generation and no terminal row that contradicts its fields or Event.
+/// Whether a row's fields agree with its state: a `Pending` row has no Event or abort reason.
+const fn row_is_consistent(row: &JournalRow) -> bool {
+    if row.state == STATE_PENDING {
+        row.event_id.is_none() && row.abort_reason.is_none()
+    } else {
+        row.receipt().is_ok()
+    }
+}
+
+/// The row count, generation and `Pending` count the journal may hold.
+fn rows_within_bounds(rows: &[JournalRow], generation: ConsentLeaseGenerationV1) -> bool {
+    rows.len() <= MAX_ROWS
+        && rows.iter().all(|row| row.generation <= generation.get())
+        && rows.iter().filter(|row| row.state == STATE_PENDING).count() <= 1
+}
+
+/// I5 step 4: no extra row, no newer generation and no row that contradicts its fields or Event.
 fn reject_extra_rows(
     conn: &Connection,
+    gate: &ErasureContainmentGateV1,
     rows: &[JournalRow],
     generation: ConsentLeaseGenerationV1,
 ) -> Result<(), Refusal> {
-    require(rows.len() <= MAX_ROWS, Refusal::Corrupt)?;
     require(
-        rows.iter().all(|row| row.generation <= generation.get()),
+        rows_within_bounds(rows, generation) && rows.iter().all(row_is_consistent),
         Refusal::Corrupt,
-    )?;
-    require(
+    )
+    .and_then(|()| {
         rows.iter()
-            .all(|row| row.state == STATE_PENDING || row.receipt().is_ok()),
-        Refusal::Corrupt,
-    )?;
-    rows.iter()
-        .try_for_each(|row| reject_contradicted_abort(conn, row))
+            .try_for_each(|row| reject_contradicted_abort(conn, gate, row))
+    })
 }
 
 /// One I5 readback transaction body.
-fn inventory(conn: &Connection, generation: ConsentLeaseGenerationV1) -> Result<(), Refusal> {
+fn inventory(
+    conn: &Connection,
+    gate: &ErasureContainmentGateV1,
+    generation: ConsentLeaseGenerationV1,
+) -> Result<(), Refusal> {
     fence(conn, generation)
         .and_then(|()| all_rows(conn))
         .and_then(|rows| {
-            verify_committed_rows(conn, &rows)
-                .and_then(|()| reject_extra_rows(conn, &rows, generation))
+            verify_committed_rows(conn, gate, &rows)
+                .and_then(|()| reject_extra_rows(conn, gate, &rows, generation))
         })
 }
 
 impl SqliteStore {
-    /// ADR-137 I5 steps 3 and 4: verify every `Committed` row and reject extra rows.
+    /// Verify every `Committed` row and reject extra rows (I5 steps 3 and 4).
     ///
-    /// The transaction retries on the I4 schedule while it never begins.
+    /// The transaction retries on the I4 schedule while it never begins,
+    /// including while the erasure gate is unbound or unavailable.
     ///
     /// Any failure of step 3 gives `InventoryIncomplete` (the ADR's literal
     /// wording), including a failed or indeterminate read of the B6 row or the
-    /// Event. Step 4 and the row reads may instead give `Corrupt` or
-    /// `Indeterminate`.
+    /// Event, and a refusal of the erasure read gate. Step 4 and the row reads
+    /// may instead give `Corrupt` or `Indeterminate`.
     ///
     /// # Errors
     /// Returns `Authority(LeaseFenced)` for a stale lease generation,
     /// `InventoryIncomplete` when a `Committed` row cannot be verified (by its
     /// B6 row on a frozen Timeline, otherwise by its Event), `Corrupt` for a
-    /// row that does not decode, a row of a newer generation, a third row or a
-    /// terminal row whose fields contradict each other, and
+    /// row that does not decode, a row of a newer generation, a third row, a
+    /// second `Pending` row or a row whose fields contradict its state, and
     /// `RetryBoundExhausted` or `Indeterminate` for a transaction that never
     /// began or whose outcome is unknown.
     pub fn verify_consent_revocation_journal(
@@ -227,7 +280,11 @@ impl SqliteStore {
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<(), Refusal> {
         with_begin_retry(sleep, || {
-            run_transaction(&self.conn, |conn| inventory(conn, generation))
+            self.validated_erasure_gate()
+                .map_err(gate_refusal)
+                .and_then(|gate| {
+                    run_transaction(&self.conn, |conn| inventory(conn, &gate, generation))
+                })
         })
     }
 }

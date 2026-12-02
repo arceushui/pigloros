@@ -261,3 +261,26 @@ fn a_v1_grant_of_another_grantee_does_not_name_the_session() -> TestResult {
     assert!(!v1_grant_names_session(entity(0), entity(40))?);
     Ok(())
 }
+
+#[test]
+fn a_segment_locates_only_the_logical_sequences_it_holds() {
+    let timeline = TimelineId::new();
+    let segment = super::Segment {
+        timeline,
+        prefix: 2,
+        visible: 3,
+    };
+    assert_eq!(segment.locate(0), None);
+    assert_eq!(segment.locate(1), None);
+    assert_eq!(segment.locate(2), None);
+    assert_eq!(segment.locate(3), Some((timeline, 1)));
+    assert_eq!(segment.locate(5), Some((timeline, 3)));
+    assert_eq!(segment.locate(6), None);
+    let root = super::Segment {
+        timeline,
+        prefix: 0,
+        visible: 1,
+    };
+    assert_eq!(root.locate(0), None);
+    assert_eq!(root.locate(1), Some((timeline, 1)));
+}
