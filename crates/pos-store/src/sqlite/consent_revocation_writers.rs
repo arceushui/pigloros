@@ -26,8 +26,8 @@
 use std::time::Duration;
 
 use pos_core::{
-    AppendDedupScope, ConsentAppendPermit, ErasureProtectedOperationV1, EventDraft, EventId,
-    TimelineId,
+    AppendDedupScope, ConsentAppendPermit, ConsentLeaseGenerationV1, ErasureProtectedOperationV1,
+    EventDraft, EventId, TimelineId,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -41,9 +41,7 @@ use super::consent_revocation_types::{
     ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1, ConsentRevocationReceiptV1,
     ConsentRevocationRequestV1,
 };
-use super::gateway_consent_lease::{
-    require_current_consent_lease_generation, ConsentLeaseGenerationV1,
-};
+use super::gateway_consent_lease::require_current_consent_lease_generation;
 use super::{
     parse_entity_id, parse_event_id, parse_timeline_id, ForkChain, SqliteStore, SQLITE_BUSY_TIMEOUT,
 };

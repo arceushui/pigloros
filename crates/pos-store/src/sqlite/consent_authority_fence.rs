@@ -1,0 +1,214 @@
+#![cfg(any(test, feature = "test-support"))]
+//! ADR-137 L6, L8, L9: the leased consent authority at the store boundary.
+//!
+//! [`read_in_consent_snapshot`] runs a read, such as a token issuance, inside
+//! one deferred read transaction. A schema read starts the snapshot, then the
+//! L6 store fence ([`require_current_consent_lease_generation`]) runs as the
+//! first data read, so the generation is read in the same snapshot as the data
+//! it guards. A fence refusal quarantines the
+//! authority. A snapshot that cannot start because of contention at the first
+//! read, such as WAL recovery or a checkpoint restart, returns `Busy` and
+//! leaves the authority serving; a transaction already open on the
+//! connection, or any other failure to start, quarantines.
+//! A quarantined authority never reaches the store.
+//!
+//! [`SqliteStore::bind_leased_consent_authority`] is the profile-composition
+//! binding: it accepts only a permit whose origin is `Leased`.
+//!
+//! Everything here stays test-support gated until owner activation (#1438).
+
+use pos_core::{
+    ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
+    CoreError,
+};
+use rusqlite::{Connection, ErrorCode};
+
+use super::gateway_consent_lease::require_current_consent_lease_generation;
+use super::SqliteStore;
+
+/// Why a read inside the consent snapshot did not produce its value.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ConsentSnapshotErrorV1<E> {
+    /// The authority refused before the read ran.
+    Authority(ConsentAuthorityErrorV1),
+    /// The read ran inside the fenced snapshot and failed.
+    Read(E),
+}
+
+/// Run `read` in a fenced read snapshot of `store` (ADR-137 L6, L9).
+///
+/// When the store has a bound Gateway consent permit, the authority's permit
+/// must equal it, else the authority is quarantined and refused as
+/// `LeaseFenced`. A `Leased` authority then re-reads
+/// `gateway_consent_lease.generation` and requires it to equal its own; an
+/// `Unshared` authority has no generation and is not fenced. The snapshot is
+/// always closed again by rolling back; it never commits. `read` holds the raw connection but MUST NOT end the transaction:
+/// if it does, the snapshot guard's rollback fails and the authority is
+/// quarantined.
+///
+/// # Errors
+/// Returns [`ConsentAuthorityErrorV1::Quarantined`] for a quarantined
+/// authority (also when it is quarantined during the read or by the closing
+/// rollback, so a quarantined authority never hands out a value, even when
+/// the read itself failed),
+/// [`ConsentAuthorityErrorV1::Busy`] on contention at the first snapshot
+/// read, such as WAL recovery or a checkpoint restart (the authority stays serving),
+/// [`ConsentAuthorityErrorV1::Quarantined`] too when a transaction is already
+/// open on the connection, and [`ConsentAuthorityErrorV1::LeaseFenced`]
+/// when the authority's permit differs from the permit bound on the store,
+/// the generation differs, the row is missing or corrupt, or its read fails;
+/// the authority is then quarantined. A failing `read` is returned as
+/// [`ConsentSnapshotErrorV1::Read`].
+pub fn read_in_consent_snapshot<T, E>(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+    read: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, ConsentSnapshotErrorV1<E>> {
+    let result = authority
+        .require_serving()
+        .and_then(|()| require_bound_permit(store, authority))
+        .map_err(ConsentSnapshotErrorV1::Authority)
+        .and_then(|()| run_snapshot(&store.conn, authority, read));
+    recheck_serving(authority, result)
+}
+
+/// L8: an authority quarantined during the read, or by a failed rollback,
+/// never hands out the value, and a failed read reports the quarantine too.
+/// A refusal that already came from the authority is returned unchanged.
+fn recheck_serving<T, E>(
+    authority: &ConsentAuthority,
+    result: Result<T, ConsentSnapshotErrorV1<E>>,
+) -> Result<T, ConsentSnapshotErrorV1<E>> {
+    if matches!(result, Ok(_) | Err(ConsentSnapshotErrorV1::Read(_))) {
+        authority
+            .require_serving()
+            .map_err(ConsentSnapshotErrorV1::Authority)
+            .and(result)
+    } else {
+        result
+    }
+}
+
+/// Require the authority to be the permit bound on the store, if one is bound.
+///
+/// A mismatch (an unshared authority, or another leased one) is a fence
+/// refusal: the authority is quarantined and `LeaseFenced` is returned, as for
+/// a generation mismatch. A store with no bound gateway permit accepts any.
+fn require_bound_permit(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+) -> Result<(), ConsentAuthorityErrorV1> {
+    store
+        .consent_permits
+        .gateway()
+        .filter(|bound| *bound != authority.append_permit())
+        .map_or(Ok(()), |_| {
+            authority.quarantine();
+            Err(ConsentAuthorityErrorV1::LeaseFenced)
+        })
+}
+
+/// Open the snapshot, fence it and run `read`; the snapshot is closed on return.
+fn run_snapshot<T, E>(
+    conn: &Connection,
+    authority: &ConsentAuthority,
+    read: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, ConsentSnapshotErrorV1<E>> {
+    conn.execute_batch("BEGIN").map_err(|_| {
+        // A transaction already open on the connection is a programming error:
+        // fail closed. The caller's transaction is left untouched.
+        authority.quarantine();
+        ConsentSnapshotErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined)
+    })?;
+    let _snapshot = SnapshotGuard { conn, authority };
+    start_snapshot(conn, authority)
+        .and_then(|()| fence(conn, authority))
+        .map_err(ConsentSnapshotErrorV1::Authority)
+        .and_then(|()| read(conn).map_err(ConsentSnapshotErrorV1::Read))
+}
+
+/// Begin the read snapshot for real.
+///
+/// A plain `BEGIN` takes no lock, so the snapshot starts at the first read. A
+/// schema read forces it: contention there (`SQLITE_BUSY` or `SQLITE_LOCKED`)
+/// is `Busy` and leaves the authority serving; any other failure is not
+/// contention, so the authority is quarantined.
+fn start_snapshot(
+    conn: &Connection,
+    authority: &ConsentAuthority,
+) -> Result<(), ConsentAuthorityErrorV1> {
+    conn.query_row("PRAGMA schema_version", [], |_| Ok(()))
+        .map_err(|error| {
+            if held_by_another_connection(&error) {
+                ConsentAuthorityErrorV1::Busy
+            } else {
+                authority.quarantine();
+                ConsentAuthorityErrorV1::Quarantined
+            }
+        })
+}
+
+/// Whether another connection holding the store caused the failure.
+fn held_by_another_connection(error: &rusqlite::Error) -> bool {
+    error
+        .sqlite_error_code()
+        .is_some_and(|code| code == ErrorCode::DatabaseBusy || code == ErrorCode::DatabaseLocked)
+}
+
+/// Closes the read snapshot on every exit, including a panic in the read.
+///
+/// A rollback that fails leaves the connection in an unknown state, so the
+/// authority is quarantined rather than left to report `Busy` forever.
+struct SnapshotGuard<'a> {
+    conn: &'a Connection,
+    authority: &'a ConsentAuthority,
+}
+
+impl Drop for SnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if self.conn.execute_batch("ROLLBACK").is_err() {
+            self.authority.quarantine();
+        }
+    }
+}
+
+/// Require the store generation of a leased authority, quarantining on refusal.
+fn fence(conn: &Connection, authority: &ConsentAuthority) -> Result<(), ConsentAuthorityErrorV1> {
+    authority
+        .origin()
+        .generation()
+        .map_or(Ok(()), |generation| {
+            require_current_consent_lease_generation(conn, generation).map_err(|_| {
+                authority.quarantine();
+                ConsentAuthorityErrorV1::LeaseFenced
+            })
+        })
+}
+
+impl SqliteStore {
+    /// Bind the Gateway consent permit of a profile composition (ADR-137 L8).
+    ///
+    /// Only a permit whose origin is `Leased` is bound; an `Unshared` permit is
+    /// refused with no effect. The binding rules of the plain trait method
+    /// otherwise apply: the same permit again is accepted and a different one
+    /// is refused.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] for an unshared permit, a different
+    /// permit, or when an owner permit is already bound.
+    pub fn bind_leased_consent_authority(
+        &mut self,
+        permit: ConsentAppendPermit,
+    ) -> Result<(), CoreError> {
+        match permit.origin() {
+            ConsentAuthorityOriginV1::Unshared => Err(CoreError::Storage(
+                "profile composition binds only a leased consent permit".to_owned(),
+            )),
+            ConsentAuthorityOriginV1::Leased(_) => self.consent_permits.bind_gateway(permit),
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

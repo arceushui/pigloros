@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pos_core::{
-    AppendDedupScope, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1, ConsentRevokedV1,
-    EntityId, ErasureContainmentGateV1, EventDraft, EventStore, Kind, Seq, TimelineId,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    AppendDedupScope, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1,
+    ConsentLeaseGenerationV1, ConsentRevokedV1, EntityId, ErasureContainmentGateV1, EventDraft,
+    EventStore, Kind, Seq, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 
@@ -27,7 +28,6 @@ use crate::sqlite::consent_revocation_types::{
     ConsentRevocationReceiptV1, ConsentRevocationRequestV1 as Request,
 };
 use crate::sqlite::gateway_consent_lease::acquire_gateway_consent_lease;
-use crate::sqlite::gateway_consent_lease::ConsentLeaseGenerationV1;
 use crate::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1, SQLITE_BUSY_TIMEOUT};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

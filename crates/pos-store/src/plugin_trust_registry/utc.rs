@@ -8,7 +8,8 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 
 /// One signed UTC second sampled from the sealed `PluginTrustWallSourceV1` (ADR-061 revision 8).
 ///
-/// The only production constructor is [`Self::from_source`]. Because
+/// The only public constructor is [`Self::from_source`] (crate-internal trusted-clock
+/// reservations also convert via `from_micros`). Because
 /// `PluginTrustWallSourceV1` is sealed, the source is either a trusted ADR-112 wall source or the
 /// feature-gated fixture instant, which only the Plugin-conformance adapter may enable. No
 /// caller, TPS1, PTR1, PRV1, or Plugin can supply another source.
@@ -31,10 +32,15 @@ impl TrustedUtcSecondV1 {
             .or(Err(
                 PluginTrustPolicyRegistryErrorV1::TrustedTimeUnavailable,
             ))
-            .map(|sample| {
-                // The quotient is at most `i64::MAX / 1_000_000`, so the saturation never applies.
-                Self(i64::try_from(sample.as_micros() / MICROS_PER_SECOND).unwrap_or(i64::MAX))
-            })
+            .map(|sample| Self::from_micros(sample.as_micros()))
+    }
+
+    /// The whole second a trusted sample of `micros` microseconds falls in.
+    ///
+    /// Even `u64::MAX / 1_000_000` fits in an `i64`, so the saturation never applies.
+    #[must_use]
+    pub(crate) fn from_micros(micros: u64) -> Self {
+        Self(i64::try_from(micros / MICROS_PER_SECOND).unwrap_or(i64::MAX))
     }
 
     /// The UTC second since the Unix epoch.
