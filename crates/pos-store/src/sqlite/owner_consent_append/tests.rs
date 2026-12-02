@@ -24,7 +24,7 @@ use pos_crypto::subject_ciphertext::{
 };
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
-    SubjectPrfOutputV1, SubjectRootKeyV1,
+    SubjectPrfOutputV1, SubjectRootKeyV1, SubjectSubkeyV1,
 };
 use pos_crypto::subject_nonce_ledger::{
     SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
@@ -134,41 +134,82 @@ fn signing(owner: &'static str) -> Identity {
     )
 }
 
-/// An ordinary store holding the registry and one Timeline, closed and installed as an owner store.
-///
+fn owner_registration(owner: &Identity) -> KeyRegistrationV1 {
+    KeyRegistrationV1::new(
+        owner.1,
+        owner.0.material_digest(),
+        Some(owner.0.public_verification_key()),
+    )
+}
+
+fn other_registration() -> TestResult<KeyRegistrationV1> {
+    Ok(KeyRegistrationV1::new(
+        encryption_identity_of(OTHER)?,
+        other_root_digest(),
+        None,
+    ))
+}
+
+fn subject_registration() -> TestResult<KeyRegistrationV1> {
+    Ok(KeyRegistrationV1::new(
+        encryption_identity()?,
+        root_digest(),
+        None,
+    ))
+}
+
+fn registry_with(registrations: Vec<KeyRegistrationV1>) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = KeyRegistryStateV1::new();
+    for registration in registrations {
+        registry.register_key(registration)?;
+    }
+    Ok(registry)
+}
+
 /// The registry always holds the other subject's encryption key; the subject's own only on request.
+fn registry_for(owner: &Identity, with_subject_key: bool) -> TestResult<KeyRegistryStateV1> {
+    let mut registrations = vec![owner_registration(owner), other_registration()?];
+    registrations.extend(with_subject_key.then(subject_registration).transpose()?);
+    registry_with(registrations)
+}
+
+fn bind_test_mode(store: &mut SqliteStore) -> TestResult {
+    let profile = GatewayModeProfileRefV1::try_new("owner-consent-append-test", [7; 32])?;
+    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    Ok(())
+}
+
+fn open_bound(path: &str) -> TestResult<SqliteStore> {
+    let mut store = SqliteStore::open(path)?;
+    bind_test_mode(&mut store)?;
+    Ok(store)
+}
+
+fn seeded_store(path: &str, registry: &KeyRegistryStateV1) -> TestResult<TimelineId> {
+    let mut store = open_bound(path)?;
+    store.save_key_registry(registry)?;
+    Ok(store.create_timeline("consent")?.id())
+}
+
+fn seeded_main(
+    directory: &std::path::Path,
+    registry: &KeyRegistryStateV1,
+) -> TestResult<TimelineId> {
+    let path = directory.join(MAIN);
+    let timeline = seeded_store(path.to_str().ok_or("path")?, registry)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(timeline)
+}
+
+/// An ordinary store holding the registry and one Timeline, closed and installed as an owner store.
 fn installed_directory(
     owner: &Identity,
     with_subject_key: bool,
 ) -> TestResult<(tempfile::TempDir, TimelineId)> {
     let directory = private_directory()?;
-    let path = directory.path().join(MAIN);
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
-    let profile = GatewayModeProfileRefV1::try_new("owner-consent-append-test", [7; 32])?;
-    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let mut registry = KeyRegistryStateV1::new();
-    registry.register_key(KeyRegistrationV1::new(
-        owner.1,
-        owner.0.material_digest(),
-        Some(owner.0.public_verification_key()),
-    ))?;
-    registry.register_key(KeyRegistrationV1::new(
-        encryption_identity_of(OTHER)?,
-        other_root_digest(),
-        None,
-    ))?;
-    if with_subject_key {
-        registry.register_key(KeyRegistrationV1::new(
-            encryption_identity()?,
-            root_digest(),
-            None,
-        ))?;
-    }
-    store.save_key_registry(&registry)?;
-    let timeline = store.create_timeline("consent")?.id();
-    drop(store);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let registry = registry_for(owner, with_subject_key)?;
+    let timeline = seeded_main(directory.path(), &registry)?;
     install_owner_store_namespace_v1(directory.path(), MAIN)?;
     Ok((directory, timeline))
 }
@@ -195,20 +236,25 @@ fn world_as(owner_name: &'static str) -> TestResult<World> {
     world_with(owner_name, true)
 }
 
-fn world_with(owner_name: &'static str, with_subject_key: bool) -> TestResult<World> {
-    let owner = signing(owner_name);
-    let (directory, timeline) = installed_directory(&owner, with_subject_key)?;
-    let state = private_directory()?;
-    let key_path = state.path().join(APPEND_MAC_KEY_FILE_NAME);
+fn write_mac_key(state: &std::path::Path) -> TestResult {
+    let key_path = state.join(APPEND_MAC_KEY_FILE_NAME);
     std::fs::write(&key_path, [7; 32])?;
     std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn unlocked_keyring(owner: &Identity) -> TestResult<SubjectKeyringV1> {
     let mut keys = SubjectKeyringV1::new(SUBJECT, owner.1, owner.0.public_verification_key())?;
     keys.unlock(
         subject_wrap(SUBJECT)?,
         &SubjectPrfOutputV1::from_bytes(pattern(0x11)),
     )?;
-    let nonces =
-        VolatileSubjectNonceLedgerV1::new(SubjectNonceLedgerV1::new([SubjectNonceLedgerRowV1 {
+    Ok(keys)
+}
+
+fn fresh_nonces() -> TestResult<VolatileSubjectNonceLedgerV1> {
+    Ok(VolatileSubjectNonceLedgerV1::new(
+        SubjectNonceLedgerV1::new([SubjectNonceLedgerRowV1 {
             owner_id: subject_owner_id(SUBJECT)?,
             epoch: 1,
             root_material_digest: *root_digest().as_bytes(),
@@ -218,18 +264,32 @@ fn world_with(owner_name: &'static str, with_subject_key: bool) -> TestResult<Wo
             },
             data_next: 1,
             bootstrap_next: BOOTSTRAP_START,
-        }])?);
+        }])?,
+    ))
+}
+
+fn writer_state(owner: &Identity) -> TestResult<(tempfile::TempDir, Writer)> {
+    let state = private_directory()?;
+    write_mac_key(state.path())?;
+    let writer = Writer {
+        keys: unlocked_keyring(owner)?,
+        nonces: fresh_nonces()?,
+        mac_key: SubjectAppendMacKeyV1::load_or_create(state.path())?,
+    };
+    Ok((state, writer))
+}
+
+fn world_with(owner_name: &'static str, with_subject_key: bool) -> TestResult<World> {
+    let owner = signing(owner_name);
+    let (directory, timeline) = installed_directory(&owner, with_subject_key)?;
+    let (state, writer) = writer_state(&owner)?;
     Ok(World {
         guards: RefCell::new(Vec::new()),
         directory,
         timeline,
         owner,
         permit: mint_owner_consent_permit()?,
-        writer: Writer {
-            keys,
-            nonces,
-            mac_key: SubjectAppendMacKeyV1::load_or_create(state.path())?,
-        },
+        writer,
         _state: state,
     })
 }
@@ -993,6 +1053,47 @@ fn forged(
     }
 }
 
+fn grant_policy(
+    context: &TimelineEventEnvelopeInputV1,
+    forged: &Forged,
+    purpose: &[u8],
+) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
+        subject_id: forged.subject,
+        grantee_id: forged.grantee,
+        purpose_digest: consent_purpose_digest(forged.subject, forged.grantee, purpose),
+        modalities: 3,
+        min_geo_resolution: 1,
+        fork_permitted: false,
+        export_permitted: true,
+        retention_days: 30,
+        expiry_secs: 3600,
+        grant_seq: context.origin_logical_seq.as_u64(),
+    }
+}
+
+fn bootstrap_subkey(subject: EntityId, epoch: u64) -> TestResult<SubjectSubkeyV1> {
+    Ok(subject_wrap_at(subject, epoch)?.derive_subkey(
+        &SubjectRootKeyV1::from_bytes(pattern(0x10)),
+        SubjectKeyUseV1::Bootstrap,
+    )?)
+}
+
+fn grant_ciphertext(
+    context: &TimelineEventEnvelopeInputV1,
+    policy: &ConsentGrantPolicyV1,
+    (epoch, purpose): (u64, &[u8]),
+) -> TestResult<SubjectCiphertextV1> {
+    Ok(SubjectCiphertextV1::encrypt(
+        &bootstrap_subkey(policy.subject_id, epoch)?,
+        1,
+        context,
+        &policy.public_header()?,
+        "purpose",
+        purpose,
+    )?)
+}
+
 fn grant_payload(
     input: &TimelineEventEnvelopeInputV1,
     forged: Forged,
@@ -1001,30 +1102,8 @@ fn grant_payload(
     context.entity_id = forged.subject;
     (forged.edit)(&mut context);
     let purpose = consent_purpose_plaintext("demo")?;
-    let policy = ConsentGrantPolicyV1 {
-        subject_id: forged.subject,
-        grantee_id: forged.grantee,
-        purpose_digest: consent_purpose_digest(forged.subject, forged.grantee, &purpose),
-        modalities: 3,
-        min_geo_resolution: 1,
-        fork_permitted: false,
-        export_permitted: true,
-        retention_days: 30,
-        expiry_secs: 3600,
-        grant_seq: context.origin_logical_seq.as_u64(),
-    };
-    let subkey = subject_wrap_at(forged.subject, forged.epoch)?.derive_subkey(
-        &SubjectRootKeyV1::from_bytes(pattern(0x10)),
-        SubjectKeyUseV1::Bootstrap,
-    )?;
-    let ciphertext = SubjectCiphertextV1::encrypt(
-        &subkey,
-        1,
-        &context,
-        &policy.public_header()?,
-        "purpose",
-        &purpose,
-    )?;
+    let policy = grant_policy(&context, &forged, &purpose);
+    let ciphertext = grant_ciphertext(&context, &policy, (forged.epoch, &purpose))?;
     let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
     Ok(CanonicalBytes::from_vec(grant.as_bytes().to_vec()))
 }
