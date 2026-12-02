@@ -5983,6 +5983,188 @@ impl KeyRegistryHistoricalDecryptionPortV1 for SqliteStore {
     }
 }
 
+impl SqliteStore {
+    pub(crate) fn append_timeline_signed_screened<S: crate::AppendScreenV1>(
+        &mut self,
+        timeline: TimelineId,
+        expected_registry: &KeyRegistryStateV1,
+        draft: EventDraft,
+        identity: KeyIdentityV1,
+        material_digest: Hash,
+        public_verification_key: pos_core::PublicKey,
+        sign: &mut dyn FnMut(
+            &mut KeyRegistryStateV1,
+            &pos_core::TimelineEventEnvelopeV1,
+            &CanonicalBytes,
+        ) -> Result<pos_core::Signature, CoreError>,
+    ) -> Result<Event, CoreError> {
+        self.conn
+            .execute_batch(begin_immediate_sql())
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        let prepared = (|| {
+            let persisted = self.load_key_registry().and_then(|registry| {
+                registry.ok_or_else(|| {
+                    CoreError::Storage("durable key registry is unavailable".to_owned())
+                })
+            })?;
+            if persisted != *expected_registry {
+                return Err(CoreError::Storage(
+                    "durable key registry changed during signing".to_owned(),
+                ));
+            }
+            crate::ensure_plaintext_preference_allowed(
+                Some(&persisted),
+                draft.entity,
+                draft.event_type.as_str(),
+            )?;
+            let owning_timeline = self
+                .get_timeline(timeline)
+                .and_then(|head| head.ok_or(CoreError::TimelineNotFound(timeline)))?;
+            let inherited_prefix = owning_timeline
+                .meta
+                .fork_point
+                .map_or(0, |(_, at)| at.as_u64());
+            let (event, envelope) = crate::prepare_timeline_signing_event(
+                timeline,
+                owning_timeline.head,
+                inherited_prefix,
+                draft,
+                identity,
+                self.hasher.as_ref(),
+            )?;
+            Ok((persisted, event, envelope))
+        })();
+        let (mut persisted, mut event, envelope) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return finish_immediate_transaction(&self.conn, Err(error)),
+        };
+        let mut signing_registry = persisted.clone();
+        let authorization = persisted.with_signing_authorization(
+            identity,
+            material_digest,
+            public_verification_key,
+            || {
+                let signed = (|| {
+                    let signature = sign(&mut signing_registry, &envelope, &event.payload)?;
+                    crate::verify_new_timeline_signature(
+                        public_verification_key,
+                        identity,
+                        &envelope,
+                        &event.payload,
+                        &signature,
+                    )?;
+                    event.signature = Some(signature);
+                    event.signature_identity = Some(identity);
+                    self.append_committed_screened::<S>(timeline, std::slice::from_ref(&event))?;
+                    Ok(event)
+                })();
+                finish_immediate_transaction(&self.conn, signed)
+            },
+        );
+        let committed = match authorization {
+            Ok(committed) => committed,
+            Err(error) => finish_immediate_transaction(
+                &self.conn,
+                Err(CoreError::Storage(format!(
+                    "Timeline signing authorization: {error}"
+                ))),
+            ),
+        };
+        committed
+    }
+
+    pub(crate) fn append_committed_screened<S: crate::AppendScreenV1>(
+        &mut self,
+        timeline: TimelineId,
+        events: &[Event],
+    ) -> Result<(), CoreError> {
+        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
+            store.ensure_generic_fork_append_is_rejected(timeline)?;
+            if events.is_empty() {
+                let _ = store
+                    .get_timeline(timeline)?
+                    .ok_or(CoreError::TimelineNotFound(timeline))?;
+                return store.empty_commit_mode_check();
+            }
+            S::screen(events, timeline)
+                .and_then(|()| store.ensure_generic_timeline_visibility(timeline))
+                .and_then(|()| {
+                    let (head_seq, prev_hash, inherited_prefix) = match store.conn.query_row(
+                        "SELECT head_seq, chain_head, fork_seq FROM timelines WHERE id = ?1",
+                        params![timeline.to_string()],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, Option<i64>>(2)?,
+                            ))
+                        },
+                    ) {
+                        Ok((n, bytes, fork_seq)) => {
+                            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                                CoreError::Serialization("bad hash length".to_owned())
+                            })?;
+                            let inherited_prefix = sqlite_fork_prefix(fork_seq)?;
+                            (
+                                Seq::from_u64(u64::try_from(n).unwrap_or(0)),
+                                pos_core::Hash::from_bytes(arr),
+                                inherited_prefix,
+                            )
+                        }
+                        Err(rusqlite::Error::QueryReturnedNoRows) => {
+                            return Err(CoreError::TimelineNotFound(timeline));
+                        }
+                        Err(e) => return Err(CoreError::Storage(e.to_string())),
+                    };
+
+                    let mut ordered = pos_core::store::validate_committed_batch(
+                        head_seq,
+                        events,
+                        &mut |id| {
+                            store
+                                .conn
+                                .query_row(
+                                    "SELECT 1 FROM events WHERE event_id = ?1",
+                                    params![id.to_string()],
+                                    |_| Ok(()),
+                                )
+                                .optional()
+                                .map_or(true, |row| row.is_some()) // treat lookup failure as taken to fail closed
+                        },
+                        &*store.hasher,
+                    )?;
+                    crate::finalize_committed_origins(timeline, inherited_prefix, &mut ordered)?;
+
+                    // Join an outer import transaction when present; otherwise own the txn.
+                    let own_tx = store.conn.is_autocommit();
+                    if own_tx {
+                        store
+                            .conn
+                            .execute_batch(begin_immediate_sql())
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    }
+                    let applied = store
+                        .ensure_generic_fork_append_is_rejected(timeline)
+                        .and_then(|()| {
+                            store.write_committed_rows(timeline, head_seq, prev_hash, &ordered)
+                        });
+                    if own_tx {
+                        match &applied {
+                            Ok(()) => store
+                                .conn
+                                .execute_batch("COMMIT")
+                                .map_err(|e| CoreError::Storage(e.to_string()))?,
+                            Err(_) => match store.conn.execute_batch("ROLLBACK") {
+                                Ok(()) | Err(_) => {}
+                            },
+                        }
+                    }
+                    applied
+                })
+        })
+    }
+}
+
 impl EventStore for SqliteStore {
     fn commit_artifact_registration_batch(
         &mut self,
@@ -6256,79 +6438,15 @@ impl EventStore for SqliteStore {
             &CanonicalBytes,
         ) -> Result<pos_core::Signature, CoreError>,
     ) -> Result<Event, CoreError> {
-        self.conn
-            .execute_batch(begin_immediate_sql())
-            .map_err(|error| CoreError::Storage(error.to_string()))?;
-        let prepared = (|| {
-            let persisted = self.load_key_registry().and_then(|registry| {
-                registry.ok_or_else(|| {
-                    CoreError::Storage("durable key registry is unavailable".to_owned())
-                })
-            })?;
-            if persisted != *expected_registry {
-                return Err(CoreError::Storage(
-                    "durable key registry changed during signing".to_owned(),
-                ));
-            }
-            crate::ensure_plaintext_preference_allowed(
-                Some(&persisted),
-                draft.entity,
-                draft.event_type.as_str(),
-            )?;
-            let owning_timeline = self
-                .get_timeline(timeline)
-                .and_then(|head| head.ok_or(CoreError::TimelineNotFound(timeline)))?;
-            let inherited_prefix = owning_timeline
-                .meta
-                .fork_point
-                .map_or(0, |(_, at)| at.as_u64());
-            let (event, envelope) = crate::prepare_timeline_signing_event(
-                timeline,
-                owning_timeline.head,
-                inherited_prefix,
-                draft,
-                identity,
-                self.hasher.as_ref(),
-            )?;
-            Ok((persisted, event, envelope))
-        })();
-        let (mut persisted, mut event, envelope) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => return finish_immediate_transaction(&self.conn, Err(error)),
-        };
-        let mut signing_registry = persisted.clone();
-        let authorization = persisted.with_signing_authorization(
+        self.append_timeline_signed_screened::<crate::GenericAppendScreenV1>(
+            timeline,
+            expected_registry,
+            draft,
             identity,
             material_digest,
             public_verification_key,
-            || {
-                let signed = (|| {
-                    let signature = sign(&mut signing_registry, &envelope, &event.payload)?;
-                    crate::verify_new_timeline_signature(
-                        public_verification_key,
-                        identity,
-                        &envelope,
-                        &event.payload,
-                        &signature,
-                    )?;
-                    event.signature = Some(signature);
-                    event.signature_identity = Some(identity);
-                    self.append_committed(timeline, std::slice::from_ref(&event))?;
-                    Ok(event)
-                })();
-                finish_immediate_transaction(&self.conn, signed)
-            },
-        );
-        let committed = match authorization {
-            Ok(committed) => committed,
-            Err(error) => finish_immediate_transaction(
-                &self.conn,
-                Err(CoreError::Storage(format!(
-                    "Timeline signing authorization: {error}"
-                ))),
-            ),
-        };
-        committed
+            sign,
+        )
     }
 
     fn begin_key_registry_destruction(
@@ -6961,90 +7079,7 @@ impl EventStore for SqliteStore {
         timeline: TimelineId,
         events: &[Event],
     ) -> Result<(), CoreError> {
-        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
-            store.ensure_generic_fork_append_is_rejected(timeline)?;
-            if events.is_empty() {
-                let _ = store
-                    .get_timeline(timeline)?
-                    .ok_or(CoreError::TimelineNotFound(timeline))?;
-                return store.empty_commit_mode_check();
-            }
-            crate::ensure_non_geographic_events(events, timeline)
-                .and_then(|()| store.ensure_generic_timeline_visibility(timeline))
-                .and_then(|()| {
-                    let (head_seq, prev_hash, inherited_prefix) = match store.conn.query_row(
-                        "SELECT head_seq, chain_head, fork_seq FROM timelines WHERE id = ?1",
-                        params![timeline.to_string()],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, Vec<u8>>(1)?,
-                                row.get::<_, Option<i64>>(2)?,
-                            ))
-                        },
-                    ) {
-                        Ok((n, bytes, fork_seq)) => {
-                            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                                CoreError::Serialization("bad hash length".to_owned())
-                            })?;
-                            let inherited_prefix = sqlite_fork_prefix(fork_seq)?;
-                            (
-                                Seq::from_u64(u64::try_from(n).unwrap_or(0)),
-                                pos_core::Hash::from_bytes(arr),
-                                inherited_prefix,
-                            )
-                        }
-                        Err(rusqlite::Error::QueryReturnedNoRows) => {
-                            return Err(CoreError::TimelineNotFound(timeline));
-                        }
-                        Err(e) => return Err(CoreError::Storage(e.to_string())),
-                    };
-
-                    let mut ordered = pos_core::store::validate_committed_batch(
-                        head_seq,
-                        events,
-                        &mut |id| {
-                            store
-                                .conn
-                                .query_row(
-                                    "SELECT 1 FROM events WHERE event_id = ?1",
-                                    params![id.to_string()],
-                                    |_| Ok(()),
-                                )
-                                .optional()
-                                .map_or(true, |row| row.is_some()) // treat lookup failure as taken to fail closed
-                        },
-                        &*store.hasher,
-                    )?;
-                    crate::finalize_committed_origins(timeline, inherited_prefix, &mut ordered)?;
-
-                    // Join an outer import transaction when present; otherwise own the txn.
-                    let own_tx = store.conn.is_autocommit();
-                    if own_tx {
-                        store
-                            .conn
-                            .execute_batch(begin_immediate_sql())
-                            .map_err(|e| CoreError::Storage(e.to_string()))?;
-                    }
-                    let applied = store
-                        .ensure_generic_fork_append_is_rejected(timeline)
-                        .and_then(|()| {
-                            store.write_committed_rows(timeline, head_seq, prev_hash, &ordered)
-                        });
-                    if own_tx {
-                        match &applied {
-                            Ok(()) => store
-                                .conn
-                                .execute_batch("COMMIT")
-                                .map_err(|e| CoreError::Storage(e.to_string()))?,
-                            Err(_) => match store.conn.execute_batch("ROLLBACK") {
-                                Ok(()) | Err(_) => {}
-                            },
-                        }
-                    }
-                    applied
-                })
-        })
+        self.append_committed_screened::<crate::GenericAppendScreenV1>(timeline, events)
     }
 
     /// Deletes a Timeline that has no child Fork and is not an admitted Fork.
