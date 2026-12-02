@@ -1165,17 +1165,27 @@ fn restamping_needs_the_current_lease_generation() -> TestResult {
     Ok(())
 }
 
-fn restamp_after(assignment: &str) -> Result<Result<Option<Operation>, Refusal>, Failure> {
+fn pending_world() -> Result<World, Failure> {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
     world.intent(&world.request(grant_seq))?;
     bump_lease(&world)?;
+    Ok(world)
+}
+
+fn damage_journal(world: &World, assignment: &str) -> Result<(), Failure> {
     // Raw SQL: the table `CHECK`s refuse these values, so only a damaged file holds them.
     world.store.conn.execute_batch(&format!(
         "PRAGMA ignore_check_constraints = ON;
          UPDATE consent_revocation_journal SET {assignment};
          PRAGMA ignore_check_constraints = OFF;"
     ))?;
+    Ok(())
+}
+
+fn restamp_after(assignment: &str) -> Result<Result<Option<Operation>, Refusal>, Failure> {
+    let world = pending_world()?;
+    damage_journal(&world, assignment)?;
     Ok(restamped(&world))
 }
 
