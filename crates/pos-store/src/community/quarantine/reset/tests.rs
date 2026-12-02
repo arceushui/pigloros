@@ -1273,28 +1273,44 @@ fn the_trust_is_evaluated_at_the_second_of_the_reservation_sample() -> TestResul
     Ok(())
 }
 
-/// The reset evaluates the member's trust at T's committed host Tick: a
-/// revocation in force from Tick 5 does not block a reset at Tick 0 and
-/// blocks one at Tick 5, leaving the ledger as it was.
-#[test]
-fn a_reset_evaluates_trust_at_the_committed_host_tick() -> TestResult {
-    let mut baseline = seeded(Revocation::ArtifactFromTick5)?;
-    reset(&mut baseline, &Claim::of_seeded())??;
-    assert_ne!(ledger(&baseline)?.head, HEAD);
-
-    let mut case = seeded(Revocation::ArtifactFromTick5)?;
+/// [`seeded`] with T's committed host Tick set to `tick`.
+fn seeded_at_tick(revocation: Revocation, tick: u64) -> Fallible<QuarantineCase> {
+    let mut case = seeded(revocation)?;
     case.domain
         .world
         .domain
         .pass_states
         .get_mut(&target())
         .ok_or("the initialized pass state")?
-        .committed_tick = 5;
+        .committed_tick = tick;
+    Ok(case)
+}
+
+/// The reset evaluates the member's trust at T's committed host Tick: a
+/// revocation in force from Tick 5 does not block a reset at Tick 0 and
+/// blocks one at Tick 5, leaving the ledger as it was.
+#[test]
+fn a_reset_evaluates_trust_at_the_committed_host_tick() -> TestResult {
+    let mut baseline = seeded_at_tick(Revocation::ArtifactFromTick5, 0)?;
+    reset(&mut baseline, &Claim::of_seeded())??;
+    assert_ne!(ledger(&baseline)?.head, HEAD);
+
+    let mut case = seeded_at_tick(Revocation::ArtifactFromTick5, 5)?;
     assert_eq!(
         reset(&mut case, &Claim::of_seeded())?.err(),
         Some(Error::EvidenceUnavailable)
     );
     assert_eq!(ledger(&case)?.head, HEAD);
+    Ok(())
+}
+
+/// A nonzero committed host Tick alone does not fail the reset: with no
+/// revocation the member's trust still holds at Tick 5.
+#[test]
+fn a_nonzero_committed_host_tick_keeps_an_unrevoked_member_trusted() -> TestResult {
+    let mut case = seeded_at_tick(Revocation::None, 5)?;
+    reset(&mut case, &Claim::of_seeded())??;
+    assert_ne!(ledger(&case)?.head, HEAD);
     Ok(())
 }
 
