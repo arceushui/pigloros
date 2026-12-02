@@ -231,7 +231,9 @@ execution or establish resource absence; intent remains available for recovery.
 
 `ExecStart=` is requested as `a(sasb)`: the bind-mounted launcher at
 `/.pigloros/release-launcher`, `launch-barrier` and one lowercase-hexadecimal
-LPV1 argument, and read back as path, argument vector and ignore-failure flag.
+LPV1 argument, and read back as path, argument vector and ignore-failure flag. It is the only
+requested `Exec*` property.
+The provider root image must carry the mount points the unit mounts onto (`/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/var/tmp`, `/work`, `/home`, `/root`) as empty directories, and `/.pigloros/release-launcher` as an empty file: systemd cannot create a bind-mount point in a read-only erofs root, and the unit then fails mount namespacing.
 `ProviderReleaseBarrier` is the production `LaunchBarrier`. Its `prepare`
 operation checks the complete admitted attempt before handing over a descriptor,
 and release checks the active attempt against that same record again.
@@ -300,13 +302,29 @@ argv. One mode is `launch-barrier <lpv1-hex>`: the Sandbox Release Launcher,
 started by the provider as the transient unit's main process. It
 adopts the descriptors systemd passes (`sd-listen-fds`), validates their names,
 types, count, order and the absence of any other open descriptor, accepts the
-release channel only from a root `SO_PEERCRED` peer, opens and hashes the
-adapter beneath the activated root, sends one `ReadyV1` with
+release channel only from the peer whose `SO_PEERPIDFD` has the provider's
+pidfs identity recorded in LPV1 (the provider's uid and pid are not visible in
+the unit's namespaces; the check needs pidfs inodes, Linux 6.9 or later, and
+refuses a kernel where the launcher's own pidfd has the same identity; a provider
+that runs as pid 1, for example in a container, always refuses by design,
+because its identity cannot differ from pid 1's),
+opens and hashes the adapter beneath the activated root, sends one `ReadyV1` with
 `SCM_CREDENTIALS`, waits for one `ReleaseV1` (attempt, nonce, `ReadyV1` digest
 and monotonic deadline), closes the release channel and replaces its process
 image with the held adapter descriptor through `nix`'s safe `execveat`
 wrapper (`src/launcher/exec.rs`, the only file allowed to name it). Any other
 outcome, including EOF, ends the process without running adapter bytes.
+The launcher's standard error is `/dev/null` in the unit, so its exit status is
+the trace of why it did not run the adapter. Each closed failure has its own
+status (`launcher::failure_status`): 64 launch parameters not a valid LPV1, 65
+launch environment invalid, 66 inherited descriptor layout invalid, 67 release
+channel peer not the provider, 68 adapter not a regular file, 69 launcher or
+adapter identity unreadable, 70 `ReadyV1` not sent, 71 `ReleaseV1` not received,
+72 `ReleaseV1` rejected, 73 adapter exec failed, 74 adapter ELF header
+unreadable, 75 adapter not a 64-bit little-endian ELF executable for this
+architecture, and 100 plus the OS error number when the adapter could not be
+opened beneath the root (102 is a missing adapter). Any other mode failure
+exits 1 and a usage error 2.
 
 The launcher code path never calls admission or the verifier (a hosted source
 test enforces it). CI builds the binary for `x86_64` and `aarch64`

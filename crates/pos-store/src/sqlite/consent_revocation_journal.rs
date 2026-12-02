@@ -15,8 +15,9 @@
 //!
 //! The ADR-137 A3 lookup needs `idx_events_entity_type` on
 //! `events(timeline_id, entity_id, event_type, seq)`, so the same writable
-//! open creates it. Only a writable open creates and validates these objects;
-//! a read-only open neither creates nor validates them. Ungating in #1438 must
+//! open creates it. Only a writable open creates these objects; it and the
+//! qualified owner-store open validate them, and an ordinary read-only open
+//! neither creates nor validates them. Ungating in #1438 must
 //! remove both `cfg` gates together, this module's and the writable-open call
 //! in `sqlite.rs`.
 
@@ -106,11 +107,14 @@ impl SqliteStore {
                     )
                     .map_err(Self::into_storage_error)
             })
-            .and_then(|()| {
-                JOURNAL_SCHEMA_OBJECTS
-                    .iter()
-                    .try_for_each(|object| self.validate_consent_revocation_journal_object(object))
-            })
+            .and_then(|()| self.validate_consent_revocation_journal_schema())
+    }
+
+    /// Validate the stored text of every journal object without creating any.
+    pub(super) fn validate_consent_revocation_journal_schema(&self) -> Result<(), CoreError> {
+        JOURNAL_SCHEMA_OBJECTS
+            .iter()
+            .try_for_each(|object| self.validate_consent_revocation_journal_object(object))
     }
 
     /// Refuse an object of that name, in any letter case, that has another type or belongs to another table (compared in any letter case too).
