@@ -2,12 +2,13 @@ use std::{
     error::Error,
     ffi::CString,
     fs::{self, File},
-    io::{self, IoSlice, IoSliceMut},
+    io::{self, IoSlice, IoSliceMut, Read},
     mem::MaybeUninit,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::fs::symlink,
     },
+    path::Path,
     sync::Mutex,
     thread,
     time::Duration,
@@ -18,6 +19,7 @@ use pos_reference::sandbox_provider_protocol::{
     LaunchParameters, LauncherReady, SandboxExecutionMode,
 };
 use rustix::{
+    fs::{mknodat, FileType, Mode, CWD},
     net::{
         recvmsg, send, sendmsg, socketpair, AddressFamily, RecvAncillaryBuffer,
         RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
@@ -35,7 +37,7 @@ use super::{
         RELEASE_NAME,
     },
     environment::LaunchEnvironment,
-    error::{LauncherError, ReleaseDefect},
+    error::{AdapterFault, LauncherError, ReleaseDefect},
     host::{LaunchHost, ProcessHost},
 };
 
@@ -47,6 +49,35 @@ fn nonce() -> [u8; 32] {
     std::array::from_fn(|_| 9)
 }
 const SIM1: [u8; 32] = [3; 32];
+
+#[test]
+fn terminal_hold_retries_interruptions_without_extending_the_deadline() {
+    use rustix::{io::Errno, time::Timespec};
+
+    let start = Timespec {
+        tv_sec: 17,
+        tv_nsec: 3,
+    };
+    let mut replies = [Err(Errno::INTR), Err(Errno::INTR), Ok(())].into_iter();
+    let mut calls = 0;
+    let result = super::sleep_terminal_hold(start, |deadline| {
+        calls += 1;
+        assert_eq!(deadline.tv_sec, 47);
+        assert_eq!(deadline.tv_nsec, 3);
+        replies.next().unwrap_or(Err(Errno::IO))
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, 3);
+
+    let mut calls = 0;
+    let failed = super::sleep_terminal_hold(start, |_| {
+        calls += 1;
+        assert_eq!(calls, 1, "a permanent sleep failure was retried");
+        Err(Errno::ACCESS)
+    });
+    assert_eq!(failed, Err(Errno::ACCESS));
+    assert_eq!(calls, 1);
+}
 
 fn pair(kind: SocketType) -> Result<(OwnedFd, OwnedFd), Box<dyn Error>> {
     Ok(socketpair(
@@ -87,6 +118,20 @@ fn elf_header(machine: u16) -> Vec<u8> {
     header
 }
 
+/// The identity LPV1 gives the provider, and that the test host reports for the release peer.
+const PROVIDER_IDENTITY: pos_reference::sandbox_provider_protocol::FdIdentity =
+    pos_reference::sandbox_provider_protocol::FdIdentity {
+        mount_id: 21,
+        inode: 4_242,
+    };
+
+/// The launcher's own identity in the test host: another process than the provider.
+const LAUNCHER_IDENTITY: pos_reference::sandbox_provider_protocol::FdIdentity =
+    pos_reference::sandbox_provider_protocol::FdIdentity {
+        mount_id: 21,
+        inode: 4_243,
+    };
+
 fn parameters(arguments: Vec<String>) -> Result<LaunchParameters, Box<dyn Error>> {
     Ok(LaunchParameters::new(
         ATTEMPT,
@@ -95,6 +140,7 @@ fn parameters(arguments: Vec<String>) -> Result<LaunchParameters, Box<dyn Error>
         "/adapter".to_owned(),
         arguments,
         fdl1_digest(SandboxExecutionMode::AirGapped, &release_layout())?,
+        PROVIDER_IDENTITY,
     )?)
 }
 
@@ -109,7 +155,8 @@ struct TestHost {
     root: File,
     launcher: File,
     launcher_missing: bool,
-    provider_uid: u32,
+    peer: Option<pos_reference::sandbox_provider_protocol::FdIdentity>,
+    own: Option<pos_reference::sandbox_provider_protocol::FdIdentity>,
     open: io::Result<Vec<u32>>,
     now: io::Result<u64>,
     executions: Mutex<Vec<Vec<CString>>>,
@@ -130,7 +177,8 @@ impl TestHost {
             root: File::open(directory.path())?,
             launcher: File::open(directory.path().join("launcher"))?,
             launcher_missing: false,
-            provider_uid: getuid().as_raw(),
+            peer: Some(PROVIDER_IDENTITY),
+            own: Some(LAUNCHER_IDENTITY),
             open: Ok(vec![u32::try_from(release.as_raw_fd())?]),
             now: Ok(1_000),
             executions: Mutex::new(Vec::new()),
@@ -141,8 +189,15 @@ impl TestHost {
 }
 
 impl LaunchHost for TestHost {
-    fn provider_uid(&self) -> u32 {
-        self.provider_uid
+    fn own_identity(&self) -> Option<pos_reference::sandbox_provider_protocol::FdIdentity> {
+        self.own
+    }
+
+    fn peer_identity(
+        &self,
+        _: &OwnedFd,
+    ) -> Option<pos_reference::sandbox_provider_protocol::FdIdentity> {
+        self.peer
     }
 
     fn open_descriptors(&self) -> io::Result<Vec<u32>> {
@@ -408,20 +463,6 @@ fn directory_with(name: &str, bytes: &[u8]) -> Result<(tempfile::TempDir, File),
 }
 
 #[test]
-fn open_beneath_refuses_symlinks_and_escapes() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    fs::write(directory.path().join("real"), b"x")?;
-    symlink("real", directory.path().join("link"))?;
-    let root = File::open(directory.path())?;
-    let opened = open_beneath(&root, "/real")?;
-    assert!(rustix::io::fcntl_getfd(&opened)?.contains(rustix::io::FdFlags::CLOEXEC));
-    assert!(open_beneath(&root, "link").is_err());
-    assert!(open_beneath(&root, "../escape").is_err());
-    assert!(open_beneath(&root, "missing").is_err());
-    Ok(())
-}
-
-#[test]
 fn hold_adapter_accepts_a_native_elf_and_binds_its_digest_and_identity() -> TestResult {
     let bytes = elf_header(NATIVE_MACHINE);
     let (_directory, file) = directory_with("adapter", &bytes)?;
@@ -455,8 +496,13 @@ fn hold_adapter_rejects_everything_but_a_regular_native_64_bit_le_elf() -> TestR
     cases.push(mutate(17, 1));
     for bytes in cases {
         let (_directory, file) = directory_with("adapter", &bytes)?;
+        let expected = if bytes.len() < ELF_HEADER_BYTES {
+            AdapterFault::Unreadable
+        } else {
+            AdapterFault::NotNative
+        };
         assert!(
-            matches!(hold_adapter(file), Err(LauncherError::Adapter)),
+            matches!(hold_adapter(file), Err(LauncherError::Adapter(fault)) if fault == expected),
             "{bytes:?}"
         );
     }
@@ -470,7 +516,7 @@ fn hold_adapter_rejects_everything_but_a_regular_native_64_bit_le_elf() -> TestR
     let directory = File::open("/")?;
     assert!(matches!(
         hold_adapter(directory),
-        Err(LauncherError::Adapter)
+        Err(LauncherError::Adapter(AdapterFault::NotRegular))
     ));
     Ok(())
 }
@@ -758,17 +804,37 @@ fn a_release_carrying_a_descriptor_is_rejected() -> TestResult {
 
 #[test]
 fn a_launch_that_cannot_prove_itself_never_sends_ready() -> TestResult {
-    let not_root = launch(
-        |host| host.provider_uid = host.provider_uid.wrapping_add(1),
-        &elf(),
-        Vec::new(),
-        |_, _| Ok(()),
-    )?;
-    assert!(matches!(not_root.error, LauncherError::Peer));
-    assert!(not_root.ready.is_none());
+    // A peer whose pidfd has another identity (the inode or the mount differs), or none at all,
+    // is not the provider.
+    for peer in [
+        Some(pos_reference::sandbox_provider_protocol::FdIdentity {
+            mount_id: PROVIDER_IDENTITY.mount_id,
+            inode: PROVIDER_IDENTITY.inode + 1,
+        }),
+        Some(pos_reference::sandbox_provider_protocol::FdIdentity {
+            mount_id: PROVIDER_IDENTITY.mount_id + 1,
+            inode: PROVIDER_IDENTITY.inode,
+        }),
+        None,
+    ] {
+        let other = launch(|host| host.peer = peer, &elf(), Vec::new(), |_, _| Ok(()))?;
+        assert!(matches!(other.error, LauncherError::Peer), "{peer:?}");
+        assert!(other.ready.is_none());
+    }
+
+    // On a kernel without pidfs inodes the launcher's own pidfd has the provider's identity (or
+    // none can be read): the peer check names no process and refuses.
+    for own in [Some(PROVIDER_IDENTITY), None] {
+        let blind = launch(|host| host.own = own, &elf(), Vec::new(), |_, _| Ok(()))?;
+        assert!(matches!(blind.error, LauncherError::Peer), "{own:?}");
+        assert!(blind.ready.is_none());
+    }
 
     let script = launch(|_| {}, b"#!/bin/sh\n", Vec::new(), |_, _| Ok(()))?;
-    assert!(matches!(script.error, LauncherError::Adapter));
+    assert!(matches!(
+        script.error,
+        LauncherError::Adapter(AdapterFault::Unreadable)
+    ));
     assert!(script.ready.is_none());
 
     let no_listing = launch(
@@ -802,7 +868,10 @@ fn a_launch_that_cannot_prove_itself_never_sends_ready() -> TestResult {
         Vec::new(),
         |_, _| Ok(()),
     )?;
-    assert!(matches!(no_adapter.error, LauncherError::Adapter));
+    assert!(matches!(
+        no_adapter.error,
+        LauncherError::Adapter(AdapterFault::Open(_))
+    ));
     Ok(())
 }
 
@@ -973,11 +1042,149 @@ fn the_local_layout_keeps_the_proxy_open_for_the_adapter() -> TestResult {
     Ok(())
 }
 
+/// The files of the `open_beneath` tests: plain files and directories.
+fn beneath_files(top: &Path) -> TestResult {
+    fs::create_dir_all(top.join("a/b"))?;
+    fs::write(top.join("a/b/file"), b"x")?;
+    fs::write(top.join("top"), b"y")?;
+    Ok(())
+}
+
+/// Symlinks and a FIFO of the `open_beneath` tests.
+fn beneath_links(top: &Path) -> TestResult {
+    symlink("a", top.join("link"))?;
+    symlink("top", top.join("a/final"))?;
+    mknodat(
+        CWD,
+        top.join("fifo"),
+        FileType::Fifo,
+        Mode::RUSR | Mode::WUSR,
+        0,
+    )?;
+    Ok(())
+}
+
+fn beneath_tree() -> Result<(tempfile::TempDir, File), Box<dyn Error>> {
+    let tree = tempfile::tempdir()?;
+    beneath_files(tree.path())?;
+    beneath_links(tree.path())?;
+    let root = File::open(tree.path())?;
+    Ok((tree, root))
+}
+
+#[test]
+fn open_beneath_walks_plain_names() -> TestResult {
+    let (_tree, root) = beneath_tree()?;
+    let mut text = String::new();
+    let mut opened = open_beneath(&root, "/a/b/file")?;
+    assert!(rustix::io::fcntl_getfd(&opened)?.contains(rustix::io::FdFlags::CLOEXEC));
+    opened.read_to_string(&mut text)?;
+    assert_eq!(text, "x");
+    // Leading and doubled separators collapse.
+    assert!(open_beneath(&root, "a//b/file").is_ok());
+    assert!(open_beneath(&root, "///top").is_ok());
+    Ok(())
+}
+
+#[test]
+fn open_beneath_refuses_every_other_path() -> TestResult {
+    let (_tree, root) = beneath_tree()?;
+    let long = "x".repeat(256);
+    for refused in [
+        "",
+        "/",
+        ".",
+        "a/./b/file",
+        "..",
+        "../escape",
+        "a/../top",
+        "a/b/..",
+        "link/b/file",
+        "a/final",
+        "missing",
+        "a/missing/file",
+        "top/file",
+        "top/",
+        "a/b/file/",
+        "a/\0b",
+        long.as_str(),
+    ] {
+        assert!(
+            open_beneath(&root, refused).is_err(),
+            "{refused:?} must be refused"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn open_beneath_refuses_a_magic_link() -> TestResult {
+    // `/proc/<pid>/exe` is a magic link: it names a file without being a symlink to a path.
+    let host_root = File::open("/")?;
+    let pid = std::process::id();
+    // The control: an ordinary file of the same directory opens.
+    assert!(open_beneath(&host_root, &format!("proc/{pid}/status")).is_ok());
+    for path in [format!("proc/{pid}/exe"), format!("proc/{pid}/cwd")] {
+        assert!(open_beneath(&host_root, &path).is_err(), "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn open_beneath_refuses_a_magic_link_as_a_parent() -> TestResult {
+    // `/proc/<pid>/fd/<n>` is a magic link to a directory the process holds: a walk through it as
+    // a parent component would leave the root, so it is refused although the path resolves.
+    let (tree, _root) = beneath_tree()?;
+    let held = File::open(tree.path())?;
+    let through = format!("{}/fd/{}/top", std::process::id(), held.as_raw_fd());
+    let host_root = File::open("/proc")?;
+    // The control: the same path opens when the magic link may be followed.
+    assert!(File::open(format!("/proc/{through}")).is_ok());
+    assert!(open_beneath(&host_root, &through).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_directory_opens_and_is_not_an_adapter() -> TestResult {
+    let (_tree, root) = beneath_tree()?;
+    let directory = open_beneath(&root, "a/b")?;
+    assert!(matches!(
+        hold_adapter(directory),
+        Err(LauncherError::Adapter(AdapterFault::NotRegular))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_fifo_opens_without_blocking_and_is_not_an_adapter() -> TestResult {
+    let (_tree, root) = beneath_tree()?;
+    let fifo = open_beneath(&root, "fifo")?;
+    assert!(matches!(
+        hold_adapter(fifo),
+        Err(LauncherError::Adapter(AdapterFault::NotRegular))
+    ));
+    Ok(())
+}
+
 #[test]
 fn the_process_host_reads_the_real_process() -> TestResult {
-    let host = ProcessHost::root();
-    assert_eq!(host.provider_uid(), 0);
-    assert_eq!(ProcessHost { provider_uid: 4242 }.provider_uid(), 4242);
+    let host = ProcessHost;
+    // The peer of a release channel made by this process is this process.
+    let (release, _other) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    assert!(host.peer_identity(&release).is_some());
+    assert_eq!(
+        host.own_identity(),
+        super::process_identity::own_process_identity()
+    );
+    assert_eq!(
+        host.peer_identity(&release),
+        super::process_identity::own_process_identity()
+    );
     let probe = File::open("/")?;
     let listed = host.open_descriptors()?;
     assert!(listed.contains(&u32::try_from(probe.as_raw_fd())?));
@@ -1087,4 +1294,28 @@ fn the_real_entry_point_refuses_bad_parameters_and_a_missing_environment() -> Te
         LauncherError::Environment
     ));
     Ok(())
+}
+
+#[test]
+fn every_launcher_failure_has_its_own_exit_status() {
+    let failures = [
+        (LauncherError::Parameters, 64),
+        (LauncherError::Environment, 65),
+        (LauncherError::Layout, 66),
+        (LauncherError::Peer, 67),
+        (LauncherError::Adapter(AdapterFault::NotRegular), 68),
+        (LauncherError::Adapter(AdapterFault::Unreadable), 74),
+        (LauncherError::Adapter(AdapterFault::NotNative), 75),
+        (LauncherError::Adapter(AdapterFault::Open(2)), 102),
+        (LauncherError::Adapter(AdapterFault::Open(0)), 100),
+        (LauncherError::Adapter(AdapterFault::Open(27)), 127),
+        (LauncherError::Identity, 69),
+        (LauncherError::Ready, 70),
+        (LauncherError::ReleaseUnavailable, 71),
+        (LauncherError::Release(ReleaseDefect::Nonce), 72),
+        (LauncherError::Exec(io::Error::other("exec")), 73),
+    ];
+    for (error, status) in failures {
+        assert_eq!(super::failure_status(&error), status);
+    }
 }

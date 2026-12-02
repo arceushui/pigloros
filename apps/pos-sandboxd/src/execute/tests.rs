@@ -98,6 +98,8 @@ enum Fault {
     HangEvidence,
     Kill,
     ReadCgroup,
+    /// The cgroup's second emptiness poll fails.
+    ReadCgroupAfterFirst,
     KillCgroup,
     HangStart,
     HangBind,
@@ -105,6 +107,8 @@ enum Fault {
     HangStop,
     /// A kill or stop is acknowledged, but the unit's tasks linger.
     Lingering,
+    /// A task keeps the attempt cgroup populated after the adapter is done, until a kill or stop.
+    CgroupRemainsPopulated,
 }
 
 type ExecCommands = Vec<(String, Vec<String>, bool)>;
@@ -279,7 +283,7 @@ fn exec_start_of(request: &TransientUnitRequest) -> ExecCommands {
         .requested_properties()
         .iter()
         .find_map(|property| match property.value() {
-            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
         .unwrap_or_default()
@@ -305,20 +309,30 @@ struct FakeCgroup {
     polls: Arc<AtomicUsize>,
     kills: Arc<AtomicUsize>,
     empty_after: usize,
-    fail_read: bool,
+    first_read_finishes_at: Option<Instant>,
+    read_failure: CgroupReadFailure,
     fail_kill: bool,
+    /// A task keeps the cgroup populated until a kill or stop ends the unit's tasks.
+    remains_populated: bool,
     /// No unit task remains once the stdio adapter finished.
     adapter_done: Arc<AtomicBool>,
     /// No unit task remains once a kill or stop ended them.
     host_ended: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CgroupReadFailure {
+    Never,
+    FirstRead,
+    AfterFirst,
+}
+
 impl FakeCgroup {
     /// Whether no unit task remains at poll `polls`: the adapter finished and
     /// enough polls passed, or a kill or stop ended the tasks.
     fn tasks_gone(&self, polls: usize) -> bool {
-        (polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst))
-            || self.host_ended.load(Ordering::SeqCst)
+        let finished = polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst);
+        (finished && !self.remains_populated) || self.host_ended.load(Ordering::SeqCst)
     }
 }
 
@@ -326,8 +340,21 @@ impl UnitCgroup for FakeCgroup {
     type Error = Injected;
 
     fn is_empty(&mut self) -> Result<bool, Injected> {
+        if let Some(deadline) = self.first_read_finishes_at.take() {
+            let before_read = Instant::now();
+            assert!(
+                before_read < deadline,
+                "the read must start before the cutoff"
+            );
+            thread::sleep(deadline.duration_since(before_read));
+        }
         let polls = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.fail_read {
+        let failed = match self.read_failure {
+            CgroupReadFailure::Never => false,
+            CgroupReadFailure::FirstRead => polls == 1,
+            CgroupReadFailure::AfterFirst => polls > 1,
+        };
+        if failed {
             Err(Injected)
         } else {
             Ok(self.tasks_gone(polls))
@@ -353,8 +380,8 @@ impl UnitCgroup for FakeCgroup {
     }
 }
 
-/// The fake's start is its unit name; its RQE1 records that name as its
-/// one requested property, and an empty name is no valid RQE1.
+/// The fake's RQE1 records the unit name in its root directory. An
+/// empty name represents a start with no valid RQE1.
 impl RequestedConfiguration for String {
     fn requested_configuration_evidence(
         &self,
@@ -373,8 +400,8 @@ impl RequestedConfiguration for String {
             return Err(SandboxProviderProtocolError::FieldOutOfBounds);
         }
         let unit = DbusProperty {
-            name: "Description".to_owned(),
-            value: DbusValue::String(self.clone()),
+            name: "RootDirectory".to_owned(),
+            value: DbusValue::String(format!("/attempts/{self}")),
         };
         let policy = DbusProperty {
             name: "RootImagePolicy".to_owned(),
@@ -465,8 +492,16 @@ impl UnitHost for FakeHost {
                     polls: Arc::clone(&self.polls),
                     kills: Arc::clone(&self.cgroup_kills),
                     empty_after: self.empty_after,
-                    fail_read: self.faulty(Fault::ReadCgroup),
+                    first_read_finishes_at: None,
+                    read_failure: if self.faulty(Fault::ReadCgroup) {
+                        CgroupReadFailure::FirstRead
+                    } else if self.faulty(Fault::ReadCgroupAfterFirst) {
+                        CgroupReadFailure::AfterFirst
+                    } else {
+                        CgroupReadFailure::Never
+                    },
                     fail_kill: self.faulty(Fault::KillCgroup),
+                    remains_populated: self.faulty(Fault::CgroupRemainsPopulated),
                     adapter_done: Arc::clone(&self.adapter_done),
                     host_ended: Arc::clone(&self.host_ended),
                 })
@@ -1992,6 +2027,45 @@ async fn expired(
     Ok((scenario, outcome?))
 }
 
+/// A populated cgroup cannot produce the `CgroupEmpty` ending; the watchdog must end it instead.
+#[tokio::test]
+async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
+    let (scenario, execution) = expired(&[Fault::CgroupRemainsPopulated]).await?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
+    assert!(scenario.cgroup_kills() > 0);
+    assert!(scenario.entries().contains(&"kill".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_populated_read_that_crosses_the_cutoff_does_not_wait_again() -> TestResult {
+    use futures_util::FutureExt as _;
+
+    let scenario = Scenario::new()?;
+    let mut cgroup = scenario.host.bind_cgroup(&String::new()).await?;
+    cgroup.remains_populated = true;
+    let cutoff = Instant::now() + Duration::from_millis(250);
+    cgroup.first_read_finishes_at = Some(cutoff);
+
+    let empty = wait_cgroup_empty(&mut cgroup, cutoff)
+        .now_or_never()
+        .ok_or("waited again after the cutoff")??;
+    assert!(!empty);
+    assert_eq!(cgroup.polls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_second_cgroup_read_is_reported() -> TestResult {
+    let (_, failed) =
+        faulted(&[Fault::CgroupRemainsPopulated, Fault::ReadCgroupAfterFirst]).await?;
+    assert!(matches!(failed.error, ExecuteError::Cgroup(_)));
+    Ok(())
+}
+
+/// A unit that reports its main phase not ended (the fake's default answer) and whose cgroup never
+/// empties is ended by the watchdog alone: the hold changes nothing for a payload that does not
+/// exit.
 #[tokio::test]
 async fn the_watchdog_kills_an_attempt_that_never_empties() -> TestResult {
     let started = Instant::now();
