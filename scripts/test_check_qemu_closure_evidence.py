@@ -18,6 +18,7 @@ import io
 from contextlib import redirect_stderr
 
 import check_qemu_closure_evidence as checker
+from test_qemu_timeout_proof import record as encode_tme2_fixture
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -586,7 +587,7 @@ def daemon_files() -> dict[str, bytes | str]:
     base = "guest/daemon/start"
     raw = {name: name.encode() for name in
            ("agr1", "rqe1", "koe1", "spr1", "spy1", "ready1", "release1", "sau1-0", "sau1-1")}
-    raw["tme2"] = b"\x82\x98\x1d\x64TME2"
+    raw["tme2"] = encode_tme2_fixture({(13,): [0, 1, 0], (28,): None})
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
@@ -600,9 +601,9 @@ def daemon_files() -> dict[str, bytes | str]:
         f"{base}/runtime-properties": RUNTIME_PROPERTIES, f"{base}/runtime-exe": PROVIDER_BINARY + "\n",
         f"{base}/runtime-credentials": RUNTIME_CREDENTIALS,
         f"{base}/runtime-tree": RUNTIME_TREE, f"{base}/runtime-log": RUNTIME_LOG,
-        f"{base}/execute-report": EXECUTE_REPORT, f"{base}/execute-stderr": "",
-        f"{base}/execute-bundle-sha256": "".join(
-            f"{hashlib.sha256(content).hexdigest()}  {name}\n" for name, content in raw.items()),
+        f"{base}/execute-report": EXECUTE_REPORT + "".join(
+            f"bundle-record\t{name}\t{hashlib.sha256(content).hexdigest()}\n" for name, content in raw.items()),
+        f"{base}/execute-stderr": "",
         **{f"{base}/execute-bundle/{name}": content for name, content in raw.items()},
         f"{base}/execute-status": "0\n", f"{base}/attempt-journal": ATTEMPT_JOURNAL,
         f"{base}/exchange-journal": "", f"{base}/executable-diagnostics": "",
@@ -1676,7 +1677,7 @@ class EvidenceTests(unittest.TestCase):
             (edit(f"output\t6\t{D1}", f"output\t0\t{D1}"), "no nonempty output"),
             (edit("bundle\tverified\n", ""), "did not verify the terminal bundle"),
             (lambda f: f.pop(f"{base}/execute-bundle/tme2"), "execute bundle is incomplete"),
-            (lambda f: f.update({f"{base}/execute-bundle/tme2": b"tampered"}), "differs from its recorded hash"),
+            (lambda f: f.update({f"{base}/execute-bundle/tme2": b"tampered"}), "differs from the guest verifier's record"),
             # An `agr1` line is not satisfied by `raw agr1` alone, nor the other way round.
             (edit(f"agr1\t{D1}\nraw", "raw"), "no nonzero digest for agr1"),
             (lambda f: f.update({report: EXECUTE_REPORT + "outcome\tCompleted\n"}), "malformed or repeated"),

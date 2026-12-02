@@ -119,6 +119,10 @@ struct SignedGrant {
 /// The AGR1 of the test attempt under ELM1 `[0xe1; 32]`, the digest
 /// `IssuedGrant::fixture` names, signed by the test key.
 fn signed_grant() -> TestResult<SignedGrant> {
+    signed_grant_under([0xe1; 32])
+}
+
+fn signed_grant_under(elm1_digest: [u8; 32]) -> TestResult<SignedGrant> {
     let digest = |byte| [byte; 32];
     let fields = AdmissionGrantFields {
         request_id: [0x31; 16],
@@ -141,7 +145,7 @@ fn signed_grant() -> TestResult<SignedGrant> {
         trust_epoch: 1,
         revocation_epoch: 2,
         policy_epoch: 3,
-        elm1_digest: digest(0xe1),
+        elm1_digest,
         input_digest: digest(0x51),
         exchange_plan_digests: Vec::new(),
         expected_launch_policy_digest: digest(0x45),
@@ -944,6 +948,65 @@ fn missing_evidence_and_failed_cleanup_are_code_2() -> TestResult {
         SandboxTerminalOutcome::Cancelled
     );
     assert!(cancelled.classification().quarantined());
+    Ok(())
+}
+
+#[test]
+fn a_qualified_input_failure_signs_only_with_the_admitted_evidence_context() -> TestResult {
+    use pos_reference::sandbox_provider_protocol::{
+        AttemptEvidenceProfile, EffectiveLimitRecord, SandboxArchitecture, TerminationEvidence,
+    };
+
+    let mode = SandboxExecutionMode::AirGapped;
+    let caps = limits();
+    let authority = EffectiveLimitRecord {
+        limits: &caps,
+        broker_caps_digest: [0x61; 32],
+        apt1_digest: [0x47; 32],
+        lps1_digest: [0x45; 32],
+        execution_profile_digest: [0x44; 32],
+        fixture_digest: [0x43; 32],
+        runtime_attestation_key_id: KEY_ID,
+    };
+    let qualified = IssuedGrant::fixture(AGR1, caps.clone(), mode)
+        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+    let grant = signed_grant_under(qualified.effective_limits_digest())?;
+    let signed = IssuedGrant::fixture(grant.grant.grant_digest(), caps.clone(), mode)
+        .with_bytes(&grant.bytes);
+    let public = signing_key().verifying_key();
+    let key = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
+    let observed = KernelObservation::fixture(INVOCATION);
+    let namespaces = crate::ProviderNamespaces::for_test(*observed.provider_namespaces());
+    let end = |grant| {
+        let mut admission = AttemptAdmission::new(grant, Some(input(false)));
+        admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
+        EndedAttempt::<SystemdVerifiedStart>::for_test(
+            ATTEMPT,
+            admission,
+            None,
+            AttemptProgress::InputFailed,
+            (Ok(None), Some(CLEANED_AT)),
+        )
+    };
+
+    assert!(matches!(
+        end(signed.clone()).signed_response(&signer(), key, Some(namespaces)),
+        Err(crate::ResponseFault::Evidence(
+            EvidenceFault::Unrepresentable
+        ))
+    ));
+    let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+    let response = end(verified).signed_response(&signer(), key, Some(namespaces))?;
+    let record = TerminationEvidence::from_systemd_canonical_cbor(
+        response.records().termination().canonical_bytes(),
+    )?;
+    assert_eq!(record.fields().progress, AttemptProgressCode::NotStarted);
+    assert_eq!(
+        record.fields().terminal_code,
+        Some(TerminalCode::ProtocolFailure)
+    );
+    assert!(!response.response().audit.is_empty());
+    assert!(response.response().release.is_none());
     Ok(())
 }
 
