@@ -195,7 +195,7 @@ impl MemoryCommunityDomainV1 {
         check_counted(minted, observation)?;
         check_evidence(observation, sealed)?;
         let request = community_event_source_authority_digest_v1(&observation.authority_rows)?;
-        let expected = self.batch_binding((staged, minted), observation);
+        let expected = self.batch_binding((staged, minted), observation)?;
         check_cohort_keys(observation, (request, sealed, &expected)).map(|()| request)
     }
 
@@ -211,7 +211,7 @@ impl MemoryCommunityDomainV1 {
         sealed: &SealedV1<'_>,
     ) -> Result<(), Error> {
         ensure(staged.materialization_id == Some(observation.operation_id))?;
-        let expected = self.batch_binding((staged, minted), observation);
+        let expected = self.batch_binding((staged, minted), observation)?;
         check_sealed_bindings(observation, (&expected, minted.reference), sealed)
     }
 
@@ -249,29 +249,38 @@ impl MemoryCommunityDomainV1 {
         ),
         sealed: &SealedV1<'_>,
     ) -> Result<(), Error> {
-        let facts = self.batch_facts(staged)?;
+        let expected = self.expected_rows(staged, observation)?;
         let found = sealed.authority.as_input();
         let pass = (profile, staged.record.reserved.cbq1_digest);
-        ensure(
-            Self::follows_batch(found, observation)
-                && names_pass(sealed, pass, (observation, &facts)),
-        )
+        ensure(Self::follows_batch(found, observation) && names_pass(sealed, pass, &expected))
     }
 
-    /// The catalogue owner reference of the CES1s, and the coverage row of the `SourceGenesis`
-    /// an empty cut names.
-    fn batch_facts(&self, staged: &CommunityStagedReserveV1) -> Result<BatchFacts, Error> {
+    /// The `(typed ref digest, source scope)` the coverage rows must be: one for each CES1
+    /// entry of the batch, or, when it has none, the cut's one `SourceGenesis` row, which
+    /// is read only then.
+    fn expected_rows(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        observation: &CommunityObservationPublicationV1,
+    ) -> Result<Vec<(Hash, Hash)>, Error> {
         let generation = staged.record.reserved.reservation.pass_key.generation();
         let owner = community_catalogue_owner_reference_v1(staged.key.0, generation)?;
-        let (timeline, genesis_chain_hash) = self.genesis_of(staged.key.0)?;
+        let sources = batch_sources(observation, owner);
+        if sources.is_empty() {
+            self.genesis_row(staged.key.0).map(|row| vec![row])
+        } else {
+            Ok(sources)
+        }
+    }
+
+    /// The `(typed ref digest, empty scope)` of the `SourceGenesis` an empty cut names.
+    fn genesis_row(&self, timeline: TimelineId) -> Result<(Hash, Hash), Error> {
+        let (root, genesis_chain_hash) = self.genesis_of(timeline)?;
         let genesis = CommunityTypedInputRefV1::SourceGenesis {
-            timeline,
+            timeline: root,
             genesis_chain_hash,
         };
-        Ok(BatchFacts {
-            owner,
-            genesis: (genesis.digest(), scope_digest(&[])?),
-        })
+        Ok((genesis.digest(), scope_digest(&[])?))
     }
 
     /// The root of T's Fork chain and the pinned Hasher's genesis hash: the one
@@ -286,13 +295,19 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// What the batch binds, with the `input_identity` of the batch's one CPE1.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` for a batch without exactly one CPE1.
     fn batch_binding(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
         observation: &CommunityObservationPublicationV1,
-    ) -> BindingV1 {
-        let identity = proof_identity(observation);
-        self.expected_binding((staged, minted), observation.operation_id, identity)
+    ) -> Result<BindingV1, Error> {
+        proof_identity(observation)
+            .ok_or(Error::InvalidBinding)
+            .map(|identity| {
+                self.expected_binding((staged, minted), observation.operation_id, identity)
+            })
     }
 
     /// What the batch binds in every sealed record of the materialization.
@@ -527,37 +542,28 @@ const fn authority_binding_of(input: &CommunityAuthorityEvidenceInputV1) -> Bind
     }
 }
 
-/// What the domain knows of the cut besides the publication: the catalogue owner
-/// reference of the CES1s and the coverage row of an empty cut's `SourceGenesis`.
-struct BatchFacts {
-    owner: Hash,
-    genesis: (Hash, Hash),
-}
-
 /// Whether the CSB1 carries the profile's source catalogue, the CPV1 its execution
 /// profile and the pass quote, and the coverage rows and typed refs are the batch's
 /// ([`covers_batch`]).
 fn names_pass(
     sealed: &SealedV1<'_>,
     (profile, cbq1): (&CommunityDurableProfileV1<'_>, Hash),
-    cut: (&CommunityObservationPublicationV1, &BatchFacts),
+    expected: &[(Hash, Hash)],
 ) -> bool {
     let (scope, provenance) = (sealed.scope.as_input(), sealed.provenance.as_input());
     let installed = profile.as_input();
     scope.policy_revision == installed.source_catalogue_digest
         && provenance.rule_bundle_digest == installed.execution_profile_digest
         && provenance.budget_identity == cbq1
-        && covers_batch(sealed, cut)
+        && covers_batch(sealed, expected)
 }
 
 /// Whether the CSB1's coverage rows and the CPV1's typed input refs are those of the
 /// batch's CES1s, each with its source scope, or of the one `SourceGenesis` of an empty
 /// cut with the empty scope.
-fn covers_batch(
-    sealed: &SealedV1<'_>,
-    (observation, facts): (&CommunityObservationPublicationV1, &BatchFacts),
-) -> bool {
-    let expected = expected_rows(observation, facts);
+fn covers_batch(sealed: &SealedV1<'_>, expected: &[(Hash, Hash)]) -> bool {
+    let rows_wanted: BTreeSet<(Hash, Hash)> = expected.iter().copied().collect();
+    let digests_wanted: BTreeSet<Hash> = expected.iter().map(|row| row.0).collect();
     sealed
         .typed_refs()
         .zip(sealed.coverage_rows())
@@ -567,34 +573,19 @@ fn covers_batch(
                 .copied()
                 .map(CommunityTypedInputRefV1::digest)
                 .collect();
-            let named: BTreeSet<Hash> = expected.iter().map(|row| row.0).collect();
-            rows.iter().copied().collect::<BTreeSet<_>>() == expected
+            rows.iter().copied().collect::<BTreeSet<_>>() == rows_wanted
                 && rows.len() == expected.len()
-                && digests == named
-                && refs.len() == named.len()
+                && digests == digests_wanted
+                && refs.len() == expected.len()
         })
 }
 
-/// The `(typed ref digest, source scope)` the coverage rows must be: the batch's CES1s,
-/// or the cut's one `SourceGenesis` with the empty scope when it has none.
-fn expected_rows(
-    observation: &CommunityObservationPublicationV1,
-    facts: &BatchFacts,
-) -> BTreeSet<(Hash, Hash)> {
-    let sources = batch_sources(observation, facts.owner);
-    if sources.is_empty() {
-        BTreeSet::from([facts.genesis])
-    } else {
-        sources
-    }
-}
-
 /// The `(typed ref digest, source scope)` of every CES1 of the batch, new and
-/// retained: the typed refs the CSB1 covers and the CPV1 lists.
+/// retained, one for each entry: the typed refs the CSB1 covers and the CPV1 lists.
 fn batch_sources(
     observation: &CommunityObservationPublicationV1,
     owner: Hash,
-) -> BTreeSet<(Hash, Hash)> {
+) -> Vec<(Hash, Hash)> {
     let held = observation.retained_sources.iter().map(|retained| {
         let edge = &retained.edge;
         let reference = (retained.digest, edge.registration_address);
@@ -628,14 +619,14 @@ fn ces_records(
     staged_inputs(observation).filter(|input| input.record_magic == *b"CES1")
 }
 
-/// The `input_identity` of the batch: the logical digest of its one CPE1, or the zero
-/// digest, which no sealed record carries, for a batch without exactly one.
-pub(super) fn proof_identity(observation: &CommunityObservationPublicationV1) -> Hash {
+/// The `input_identity` of the batch: the logical digest of its one CPE1, none for a batch
+/// without exactly one.
+pub(super) fn proof_identity(observation: &CommunityObservationPublicationV1) -> Option<Hash> {
     let mut proofs = staged_inputs(observation)
         .filter(|input| input.record_magic == *b"CPE1")
         .map(|input| input.logical_record_digest);
     let (first, second) = (proofs.next(), proofs.next());
-    first.filter(|_| second.is_none()).unwrap_or(Hash::zero())
+    first.filter(|_| second.is_none())
 }
 
 /// The source scopes of the CES1s the batch mints.
@@ -847,6 +838,22 @@ impl<'a> SealedV1<'a> {
         rows.ok()
     }
 
+    /// The `[source Timeline, one-row scope set digest]` of each of the CSB1's scope members.
+    fn member_scopes(&self) -> Option<BTreeSet<(TimelineId, Hash)>> {
+        let members: Result<BTreeSet<(TimelineId, Hash)>, Error> = self
+            .scope
+            .as_input()
+            .scope_members
+            .iter()
+            .map(|member| {
+                member.and_then(|member| {
+                    scope_digest(&[member]).map(|digest| (member.source_timeline, digest))
+                })
+            })
+            .collect();
+        members.ok()
+    }
+
     /// The `ScopeSet` digest of the CSB1's scope members: the union key's scope set.
     fn union_scope(&self) -> Result<Hash, Error> {
         let rows = self.scope.as_input().scope_members.to_canonical_cbor()?;
@@ -897,18 +904,7 @@ fn check_cohort_keys(
 /// `[source Timeline, one-row scope set digest]` for each and a Timeline once, and their
 /// distinct scopes are those of the batch's CES1s (none for a cut without any).
 fn names_scopes(sealed: &SealedV1<'_>, observation: &CommunityObservationPublicationV1) -> bool {
-    let members: Result<BTreeSet<(TimelineId, Hash)>, Error> = sealed
-        .scope
-        .as_input()
-        .scope_members
-        .iter()
-        .map(|member| {
-            member.and_then(|member| {
-                scope_digest(&[member]).map(|digest| (member.source_timeline, digest))
-            })
-        })
-        .collect();
-    members.ok().is_some_and(|expected| {
+    sealed.member_scopes().is_some_and(|expected| {
         let given: BTreeSet<(TimelineId, Hash)> =
             observation.source_scopes.iter().copied().collect();
         let timelines: BTreeSet<TimelineId> = given.iter().map(|row| row.0).collect();

@@ -56,7 +56,7 @@ use crate::community::{
     CommunityObservationSourceKeyV1, CommunityObservationSourcesV1,
     CommunityObservationStageInputV1, CommunityObservationUnionKeyV1, CommunityProtectedRecordV1,
     CommunityProtectionCohortV1, CommunityRecordEvidenceV1, CommunityRetainedSourceV1,
-    CommunityStagedObservationV1,
+    CommunityStagedObservationV1, CommunityStagedRecordV1,
 };
 use crate::community::{CommunityObservationAuthorityV1, CommunityObservationEventV1};
 use crate::community_initialization_fixture::GENERATION;
@@ -477,19 +477,7 @@ fn ces_phase(
         return empty_ces_phase(sources);
     };
     let scope = source_scope(first)?;
-    let bound = (
-        facts.ces_authority.unwrap_or(READ_REQUEST),
-        facts.ces_scope.unwrap_or(scope),
-    );
-    let cover = facts.ces_cover.unwrap_or(scope);
-    let horizon = if facts.early_ces {
-        HORIZON - 1
-    } else {
-        HORIZON
-    };
-    let execution = (CommunityArtifactPurposeV1::ExecutionState, horizon);
-    let (operation, kinds) = (sources.operation_id(), &CES_KINDS[..]);
-    let mut key = cohort_with(operation, cover, execution, (kinds, (None, bound)))?;
+    let mut key = ces_key(sources, scope, facts)?;
     let (retained, catalogued) = retained_first(&mut key, first, retain_first)?;
     let mut keys = [CommunityObservationSourceKeyV1 {
         timeline: target(),
@@ -504,6 +492,27 @@ fn ces_phase(
         catalogued,
         scope: Some(scope),
     })
+}
+
+/// The CES1 cohort key of a cut whose CES1s have the source scope `scope`.
+fn ces_key(
+    sources: &CommunityObservationSourcesV1,
+    scope: Hash,
+    facts: KeyFacts,
+) -> Fallible<CommunityArtifactProtectorV1> {
+    let bound = (
+        facts.ces_authority.unwrap_or(READ_REQUEST),
+        facts.ces_scope.unwrap_or(scope),
+    );
+    let horizon = if facts.early_ces {
+        HORIZON - 1
+    } else {
+        HORIZON
+    };
+    let execution = (CommunityArtifactPurposeV1::ExecutionState, horizon);
+    let (operation, kinds) = (sources.operation_id(), &CES_KINDS[..]);
+    let cover = facts.ces_cover.unwrap_or(scope);
+    cohort_with(operation, cover, execution, (kinds, (None, bound)))
 }
 
 /// The CES1 phase of a cut with no events.
@@ -2367,6 +2376,35 @@ fn ref_digest_at(observation: &CommunityObservationPublicationV1, address: Hash)
     Err("a typed ref of the CES1".into())
 }
 
+/// The typed ref of the CES1 registered at `address` under another source scope.
+fn rescope_ref(refs: &mut [CommunityTypedInputRefV1<'_>], (address, scope): (Hash, Hash)) {
+    for reference in refs {
+        if let CommunityTypedInputRefV1::Artifact {
+            registration_address,
+            source_scope_binding_digest,
+            ..
+        } = reference
+        {
+            if *registration_address == address {
+                *source_scope_binding_digest = scope;
+            }
+        }
+    }
+}
+
+/// The coverage row of the typed ref `old` as the row of `new` under `scope`.
+fn rescope_row(rows: &mut [CommunityScopeCoverageRowV1], (old, new, scope): (Hash, Hash, Hash)) {
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.typed_input_ref_digest == old)
+    {
+        *row = CommunityScopeCoverageRowV1 {
+            typed_input_ref_digest: new,
+            scope_set_digest: scope,
+        };
+    }
+}
+
 /// The retained CES1 under another source scope: its retained entry, its typed ref and
 /// its coverage row follow.
 fn move_retained_scope(
@@ -2376,31 +2414,10 @@ fn move_retained_scope(
     let address = observation.retained_sources[0].edge.registration_address;
     observation.retained_sources[0].source_scope_binding_digest = scope;
     let old = ref_digest_at(observation, address)?;
-    rewrite_refs(observation, |refs| {
-        for reference in refs.iter_mut() {
-            if let CommunityTypedInputRefV1::Artifact {
-                registration_address,
-                source_scope_binding_digest,
-                ..
-            } = reference
-            {
-                if *registration_address == address {
-                    *source_scope_binding_digest = scope;
-                }
-            }
-        }
-    })?;
+    rewrite_refs(observation, |refs| rescope_ref(refs, (address, scope)))?;
     let new = ref_digest_at(observation, address)?;
     rewrite_rows(observation, |rows| {
-        for row in rows
-            .iter_mut()
-            .filter(|row| row.typed_input_ref_digest == old)
-        {
-            *row = CommunityScopeCoverageRowV1 {
-                typed_input_ref_digest: new,
-                scope_set_digest: scope,
-            };
-        }
+        rescope_row(rows, (old, new, scope));
         rows.sort_by_key(|row| row.typed_input_ref_digest);
     })
 }
@@ -2649,8 +2666,7 @@ fn the_batchs_identity_is_its_cpe1s_logical_digest() -> TestResult {
     let (_, observation) = minted(&mut case, &rows, None)?;
     let proof = cmi1_of(&cmi1_inputs(&observation)?, *b"CPE1")?;
     let identity = proof_identity(&observation);
-    assert_eq!(identity, proof.logical_record_digest);
-    assert_ne!(identity, Hash::zero());
+    assert_eq!(identity, Some(proof.logical_record_digest));
     Ok(())
 }
 
@@ -2780,6 +2796,118 @@ fn a_retained_ces_catalogued_in_another_class_refuses() -> TestResult {
     observation.retained_sources[0] = retained;
     let refused = domain.check_catalogued(&staged, &observation);
     assert_eq!(refused, Err(Error::InvalidBinding));
+    Ok(())
+}
+
+/// Whether `record` is the CPE1.
+fn is_proof(record: &CommunityStagedRecordV1) -> bool {
+    CommunityMaterializationV1::from_canonical_cbor(record.materialization())
+        .is_ok_and(|cmi| cmi.as_input().record_magic == *b"CPE1")
+}
+
+/// The publication's staged records without its CPE1.
+fn drop_proof(observation: &mut CommunityObservationPublicationV1) {
+    let empty = CommunityStagedObservationV1::from_records(Vec::new());
+    let records = std::mem::replace(&mut observation.staged, empty).into_records();
+    let kept = records
+        .into_iter()
+        .filter(|record| !is_proof(record))
+        .collect();
+    observation.staged = CommunityStagedObservationV1::from_records(kept);
+}
+
+/// The publication's staged records with the CPE1 of `other` beside its own.
+fn add_proof(
+    observation: &mut CommunityObservationPublicationV1,
+    other: CommunityObservationPublicationV1,
+) {
+    let empty = CommunityStagedObservationV1::from_records(Vec::new());
+    let mut records = std::mem::replace(&mut observation.staged, empty).into_records();
+    records.extend(other.staged.into_records().into_iter().filter(is_proof));
+    observation.staged = CommunityStagedObservationV1::from_records(records);
+}
+
+/// A batch with no CPE1, or with two, has no identity.
+#[test]
+fn a_batch_without_exactly_one_cpe1_has_no_identity() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (_, mut none) = minted(&mut case, &rows, None)?;
+    drop_proof(&mut none);
+    assert_eq!(proof_identity(&none), None);
+    let (_, mut two) = minted(&mut case, &rows, None)?;
+    let (sources, plan) = minting_plan(&mut case, &rows, (None, false), KeyFacts::default())?;
+    add_proof(&mut two, publication_of(&mut case, &sources, plan)?);
+    assert_eq!(proof_identity(&two), None);
+    Ok(())
+}
+
+/// A batch without a CPE1 refuses though its sealed records, keys and counts agree: the
+/// identity every sealed record carries is the CPE1's.
+#[test]
+fn a_batch_without_a_cpe1_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (mut staged, mut observation) = minted(&mut case, &rows, None)?;
+    drop_proof(&mut observation);
+    let token = staged.minted.as_mut().ok_or("a minting Reserve")?;
+    token.rows -= 1;
+    assert_eq!(
+        check(&case, &staged, &observation),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// The first fresh CES1 listed again as a retained one, catalogued as such.
+fn repeat_fresh_ces(
+    case: &mut Case<'_>,
+    observation: &mut CommunityObservationPublicationV1,
+) -> TestResult {
+    let record = observation.staged.records().first().ok_or("a record")?;
+    let fresh = cmi1_of(&cmi1_inputs(observation)?, *b"CES1")?;
+    let registration = record.protected().registration();
+    let mut entry = observation.retained_sources[0];
+    entry.digest = fresh.logical_record_digest;
+    entry.source_scope_binding_digest = fresh.scope_binding_digest;
+    entry.edge = ArtifactChildEdgeV1 {
+        artifact_class: registration.fields().artifact_class,
+        artifact_digest: registration.fields().artifact_digest,
+        registration_address: registration.address(),
+        required: true,
+    };
+    let row = catalogue_row_of(record.protected())?;
+    let store = &mut case.domain.world.domain.store;
+    store.bind_erasure_rows_for_test(target(), vec![row]);
+    observation.retained_sources.push(entry);
+    Ok(())
+}
+
+/// A retained entry that repeats another entry, a retained one or a fresh CES1, refuses
+/// though the sealed rows and refs name it once.
+#[test]
+fn a_ces_listed_twice_in_the_batch_refuses() -> TestResult {
+    type Repeat = fn(&mut Case<'_>, &mut CommunityObservationPublicationV1) -> TestResult;
+    let repeat_retained: Repeat = |_, observation| {
+        let entry = observation.retained_sources[0];
+        observation.retained_sources.push(entry);
+        Ok(())
+    };
+    let repeats: [Repeat; 2] = [repeat_retained, repeat_fresh_ces];
+    for (index, repeat) in repeats.into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        append_events(&mut case, 2)?;
+        let keys = KeyFacts::default();
+        let (staged, mut observation) = minted_keyed(&mut case, &rows, (None, true), keys)?;
+        assert!(check(&case, &staged, &observation).is_ok());
+        repeat(&mut case, &mut observation)?;
+        let refused = check(&case, &staged, &observation);
+        assert_eq!(refused, Err(Error::InvalidBinding), "case {index}");
+    }
     Ok(())
 }
 
