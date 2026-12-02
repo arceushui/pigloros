@@ -1244,6 +1244,7 @@ dependencies = [
  "pos-plugin-society",
  "pos-plugin-world",
  "pos-runtime",
+ "pos-state",
  "pos-store",
  "rand",
  "rustix",
