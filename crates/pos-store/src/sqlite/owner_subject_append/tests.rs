@@ -882,6 +882,7 @@ fn other_root_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
 fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
     let mut seed = seed()?;
     let registry = registry_of(&seed)?;
+    seed.store.conn.execute_batch("DELETE FROM key_registry")?;
     seed.store.save_key_registry(&registry)?;
     let mut world = seed.install()?;
     let mut store = world.open()?;
