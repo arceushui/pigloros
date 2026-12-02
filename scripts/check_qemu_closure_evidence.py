@@ -200,7 +200,7 @@ DAEMON_RUNTIME_FILES = {"runtime-properties", "runtime-credentials", "runtime-ex
                         "runtime-log", "provider-sha256", "start-state", "start-journal",
                         "execute-report", "execute-stderr", "execute-status", "attempt-journal",
                         "exchange-journal", "leftover-mounts", "leftover-umount-failures",
-                        "executable-diagnostics", "execute-bundle", "execute-bundle-sha256"}
+                        "executable-diagnostics", "execute-bundle"}
 # R11 5.2 gives the unit no environment, no descriptor and no credential. These environment and
 # descriptor lists must be empty or omitted (systemctl show omits some empty lists); the
 # credential lists cannot be read that way and are checked through `runtime-credentials`
@@ -1425,7 +1425,9 @@ def execute_observations(report: list[str]) -> dict[tuple[str, ...], list[str]]:
         fields = line.split("\t")
         if not fields or not fields[0]:
             raise EvidenceError(f"the execute report has a malformed line: {line!r}")
-        width = 3 if fields[0] == "raw" and fields[1:2] == ["sau1"] else 2 if fields[0] == "raw" else 1
+        width = 1
+        if fields[0] in {"raw", "bundle-record"}:
+            width = 3 if fields[:2] == ["raw", "sau1"] else 2
         key = tuple(fields[:width])
         if len(fields) <= width or key in seen:
             raise EvidenceError(f"the execute report has a malformed or repeated line: {line!r}")
@@ -1436,7 +1438,7 @@ def execute_observations(report: list[str]) -> dict[tuple[str, ...], list[str]]:
         } and not (
             len(key) == 3 and key[:2] == ("raw", "sau1")
             and re.fullmatch(r"0|[1-9][0-9]*", key[2])
-        ):
+        ) and key[:1] != ("bundle-record",):
             raise EvidenceError(f"the execute report has an unknown key: {line!r}")
         values = fields[width:]
         if key == ("attempt",) and (
@@ -1491,7 +1493,7 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
         raise EvidenceError(f"the {name} execute report has no valid attempt identity")
     if seen.get(("bundle",)) != ["verified"]:
         raise EvidenceError(f"the {name} selector did not verify the terminal bundle")
-    check_execute_bundle(evidence, base)
+    check_execute_bundle(evidence, base, seen)
     unit = f"pigloros-attempt-{attempt[0]}.service"
     deactivated = re.compile(
         rf"^\[[^\]]+\] \S+ systemd\[1\]: {re.escape(unit)}: Deactivated successfully\.$", re.M
@@ -1503,25 +1505,20 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     return {"outcome": "Completed", "events": events[0]}
 
 
-def check_execute_bundle(evidence: Evidence, base: str) -> None:
+def check_execute_bundle(evidence: Evidence, base: str, observations: dict) -> None:
     path = f"{base}/execute-bundle"
     directory = evidence.root / path
     expected = {"agr1", "rqe1", "koe1", "tme2", "spr1", "spy1", "ready1", "release1",
                 "sau1-0", "sau1-1"}
     if not directory.is_dir() or {entry.name for entry in directory.iterdir()} != expected:
         raise EvidenceError("the execute bundle is incomplete or contains unexpected records")
-    hashes = {}
-    for line in evidence.text(f"{base}/execute-bundle-sha256").splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([a-z0-9-]+)", line)
-        if not match or match[2] in hashes:
-            raise EvidenceError("the execute bundle has malformed or repeated hashes")
-        hashes[match[2]] = match[1]
+    hashes = {key[1]: values for key, values in observations.items() if key[0] == "bundle-record"}
     if set(hashes) != expected:
-        raise EvidenceError("the execute bundle hashes do not cover exactly its records")
+        raise EvidenceError("the guest verifier hashes do not cover exactly the execute bundle")
     for name, digest in hashes.items():
         raw = evidence.raw(f"{path}/{name}")
-        if not raw or hashlib.sha256(raw).hexdigest() != digest:
-            raise EvidenceError(f"the execute bundle record {name} differs from its recorded hash")
+        if not raw or digest != [hashlib.sha256(raw).hexdigest()]:
+            raise EvidenceError(f"the execute bundle record {name} differs from the guest verifier's record")
     if not evidence.raw(f"{path}/tme2").startswith(b"\x82\x98\x1d\x64TME2"):
         raise EvidenceError("the execute bundle has no TME2 record")
 

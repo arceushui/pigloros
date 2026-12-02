@@ -201,6 +201,17 @@ impl ExecutionOwnership {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        // Writing to a `String` cannot fail.
+        write!(hex, "{byte:02x}").ok();
+        hex
+    })
+}
+
 /// Facts copied only from the authenticated, retained SIC1 provider binary.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Eq, PartialEq)]

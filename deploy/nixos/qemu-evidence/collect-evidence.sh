@@ -240,10 +240,8 @@ execute_case() { # DIR EXPORT_DIRECTORY
     >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
-  : >"$1/execute-bundle-sha256"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
     cp -a -- "${qualification}/${attempt}/." "$1/execute-bundle/"
-    (cd "$1/execute-bundle" && sha256sum -- *) >"$1/execute-bundle-sha256"
   fi
   journalctl --sync
   # Diagnostics for an attempt that did not complete: everything the guest logged lately.

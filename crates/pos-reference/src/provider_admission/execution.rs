@@ -257,7 +257,7 @@ pub struct IssuedGrant {
 }
 
 /// The admitted facts an [`IssuedGrant`] retains.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct GrantedFacts {
     limits: Vec<SandboxLimit>,
     limits_digest: [u8; 32],
@@ -451,6 +451,22 @@ impl IssuedGrant {
                 evidence: None,
             }),
         }
+    }
+
+    /// Supply the ELM1 context retained by a real issued grant in evidence tests.
+    ///
+    /// # Errors
+    /// Returns the protocol error if the limits cannot be encoded.
+    pub fn with_evidence_authority(
+        mut self,
+        architecture: SandboxArchitecture,
+        limits: EffectiveLimitRecord<'_>,
+    ) -> Result<Self, crate::sandbox_provider_protocol::SandboxProviderProtocolError> {
+        let facts = Arc::make_mut(&mut self.admitted);
+        facts.limits = limits.limits.to_vec();
+        facts.limits_digest = limits.digest()?;
+        facts.evidence = Some(GrantEvidenceAuthority::of(architecture, limits));
+        Ok(self)
     }
 
     /// The same grant carrying the Local `admission`, for tests that serve a

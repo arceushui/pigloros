@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest as _, Sha256};
+
 use pos_reference::provider_transport::guest::{GuestCommitment, GuestExecution};
 use pos_reference::sandbox_provider_protocol::{
     AdmissionGrant, AdmittedSandboxProvider, AttemptEvidence, AttemptEvidenceContext,
@@ -22,7 +24,7 @@ pub(super) fn check(
     commitment: &GuestCommitment,
     execution: &GuestExecution,
     provider_pid: u32,
-) -> Result<(), ConformanceError> {
+) -> Result<Vec<String>, ConformanceError> {
     let grant = AdmissionGrant::from_canonical_cbor(execution.agr1_bytes()).map_err(refused)?;
     let result =
         SandboxProviderResult::from_canonical_cbor(execution.spy1_bytes()).map_err(refused)?;
@@ -60,7 +62,8 @@ pub(super) fn check(
             admitted.host_profile().negative_probe_evidence,
             admitted.runtime_attestation_key(),
         )
-        .map_err(refused)
+        .map_err(refused)?;
+    Ok(records.hash_report())
 }
 
 fn evidence_directory(attempt_id: [u8; 16]) -> Result<PathBuf, ConformanceError> {
@@ -135,6 +138,29 @@ impl ExportedRecords {
         run().map_err(refused)
     }
 
+    fn hash_report(&self) -> Vec<String> {
+        let records = [
+            ("agr1", Some(self.agr1.as_slice())),
+            ("rqe1", Some(self.rqe1.as_slice())),
+            ("koe1", Some(self.koe1.as_slice())),
+            ("tme2", Some(self.tme2.as_slice())),
+            ("spr1", Some(self.spr1.as_slice())),
+            ("spy1", Some(self.spy1.as_slice())),
+            ("ready1", self.ready.as_deref()),
+            ("release1", self.release.as_deref()),
+        ];
+        records
+            .into_iter()
+            .filter_map(|(name, content)| Some(hash_line(name, content?)))
+            .chain(
+                self.audit
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bytes)| hash_line(&format!("sau1-{index}"), bytes)),
+            )
+            .collect()
+    }
+
     fn response(&self) -> AttemptResponse<'_> {
         AttemptResponse {
             grant: &self.agr1,
@@ -144,6 +170,11 @@ impl ExportedRecords {
             release: self.release.as_deref(),
         }
     }
+}
+
+fn hash_line(name: &str, bytes: &[u8]) -> String {
+    let digest = crate::lower_hex(&Sha256::digest(bytes));
+    format!("bundle-record\t{name}\t{digest}")
 }
 
 fn record(directory: &Path, name: &str) -> io::Result<Vec<u8>> {

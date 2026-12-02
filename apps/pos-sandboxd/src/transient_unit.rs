@@ -338,7 +338,7 @@ impl LauncherInvocation {
         parameters: &LaunchParameters,
     ) -> Result<Self, SandboxProviderProtocolError> {
         parameters.to_canonical_cbor().map(|bytes| Self {
-            lpv1_hex: lower_hex(&bytes),
+            lpv1_hex: crate::lower_hex(&bytes),
         })
     }
 
@@ -355,16 +355,6 @@ impl LauncherInvocation {
             false,
         )]
     }
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        // Writing to a `String` cannot fail.
-        write!(hex, "{byte:02x}").ok();
-        hex
-    })
 }
 
 /// The verified attempt root, rechecked immediately before launch (ADR-087

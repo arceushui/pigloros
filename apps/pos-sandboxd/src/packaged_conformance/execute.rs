@@ -132,8 +132,9 @@ pub(super) fn run_execute(
             )
             .map_err(refused)?;
         let pid = u32::try_from(case.main_pid.get()).map_err(refused)?;
-        qualified::check(admitted.provider(), &grant, &execution, pid)?;
-        for line in execution.report().map_err(refused)? {
+        let verified = qualified::check(admitted.provider(), &grant, &execution, pid)?;
+        let report_lines = execution.report().map_err(refused)?;
+        for line in report_lines.into_iter().chain(verified) {
             report_line(report, &line)?;
         }
         return report_line(report, "bundle\tverified");

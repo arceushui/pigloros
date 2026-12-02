@@ -7,49 +7,87 @@ use crate::{
     TransientServiceUnitName,
 };
 use pos_reference::sandbox_provider_protocol::{ExecutionReleaseFields, SandboxExecutionMode};
-use std::os::unix::fs::MetadataExt as _;
+use std::io::Write as _;
+use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use zbus::OwnedObjectPath;
+use std::sync::Arc;
+use tokio::sync::Notify;
+use zbus::{fdo, OwnedObjectPath};
 
 const UNIT: &str = "/org/freedesktop/systemd1/unit/capture";
-const INVOCATION: [u8; 16] = [0x20; 16];
+pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
 
 #[derive(Default)]
-struct Manager(AtomicBool);
+struct Manager {
+    subscribed: Arc<AtomicBool>,
+    stopped: Arc<Notify>,
+    unpinned: Arc<AtomicBool>,
+}
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
 impl Manager {
     fn subscribe(&self) {
-        self.0.store(true, Ordering::Release);
+        self.subscribed.store(true, Ordering::Release);
+    }
+
+    fn stop_unit(&self, name: &str, mode: &str) -> fdo::Result<OwnedObjectPath> {
+        require_attempt(name)?;
+        if mode != "replace" {
+            return Err(fdo::Error::InvalidArgs(mode.to_owned()));
+        }
+        self.stopped.notify_one();
+        OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1")
+            .map_err(|error| fdo::Error::Failed(error.to_string()))
+    }
+
+    fn unref_unit(&self, name: &str) -> fdo::Result<()> {
+        require_attempt(name)?;
+        self.unpinned.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
-struct Unit([u8; 16]);
+fn require_attempt(name: &str) -> fdo::Result<()> {
+    if TransientServiceUnitName::from_attempt_id(ATTEMPT).is_ok_and(|unit| unit.as_str() == name) {
+        Ok(())
+    } else {
+        Err(fdo::Error::InvalidArgs(name.to_owned()))
+    }
+}
+
+struct Unit {
+    settled: Arc<AtomicBool>,
+    settled_invocation: [u8; 16],
+}
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
 impl Unit {
     #[zbus(property, name = "InvocationID")]
     fn invocation_id(&self) -> Vec<u8> {
-        self.0.to_vec()
+        if self.settled.load(Ordering::Acquire) {
+            self.settled_invocation.to_vec()
+        } else {
+            INVOCATION.to_vec()
+        }
     }
 
     #[zbus(property, name = "ActiveState")]
     fn active_state(&self) -> &str {
-        if self.0 == INVOCATION {
-            "deactivating"
-        } else {
+        if self.settled.load(Ordering::Acquire) {
             "inactive"
+        } else {
+            "deactivating"
         }
     }
 
     #[zbus(property, name = "SubState")]
     fn sub_state(&self) -> &str {
-        if self.0 == INVOCATION {
-            "stop-post"
-        } else {
+        if self.settled.load(Ordering::Acquire) {
             "dead"
+        } else {
+            "stop-post"
         }
     }
 }
@@ -133,6 +171,10 @@ fn cgroup_fixture(
         ("memory.swap.events", "max 0\n"),
         ("pids.events.local", "max 0\n"),
         ("cpu.stat", "nr_throttled 0\nthrottled_usec 0\n"),
+        ("memory.max", "max\n"),
+        ("memory.swap.max", "max\n"),
+        ("pids.max", "max\n"),
+        ("cpu.max", "max 100000\n"),
     ] {
         std::fs::write(path.join(name), bytes)?;
     }
@@ -180,18 +222,95 @@ fn released(observed: ObservedUnit) -> TestResult<ReleaseOutcome> {
     ))
 }
 
-#[tokio::test]
-async fn the_verified_helper_is_retired_and_emptiness_requires_another_observation() -> TestResult {
-    let mut child = Sleeper(Command::new("sleep").arg("90").spawn()?);
-    let pid = child.0.id();
-    let (_server, connection) = peer_connections(|server| {
+pub(crate) struct TerminalFixture {
+    pub(crate) manager: SystemdTransientUnitTransport,
+    pub(crate) started: SystemdVerifiedStart,
+    pub(crate) cgroup: BoundAttemptCgroup,
+    pub(crate) attempt: AdmittedAttempt,
+    pub(crate) release: ReleaseOutcome,
+    pub(crate) processes: FixtureProcesses,
+}
+
+pub(crate) struct FixtureProcesses {
+    _server: zbus::Connection,
+    root: tempfile::TempDir,
+    helper: Sleeper,
+    payload: Sleeper,
+    settled: Arc<AtomicBool>,
+    stopped: Arc<Notify>,
+    unpinned: Arc<AtomicBool>,
+}
+
+impl FixtureProcesses {
+    fn exit_payload(&mut self) -> std::io::Result<()> {
+        self.payload.0.kill()?;
+        self.payload.0.wait().map(drop)
+    }
+
+    fn cgroup_file(&self, file: &str) -> std::path::PathBuf {
+        self.root.path().join("attempt").join(file)
+    }
+
+    pub(crate) async fn finish_after_retirement(
+        &mut self,
+        await_stop: bool,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        tokio::time::timeout(limit, async {
+            if await_stop {
+                self.stopped.notified().await;
+            }
+            self.exit_payload()?;
+            let status = loop {
+                if let Some(status) = self.helper.0.try_wait()? {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            };
+            assert_eq!(
+                status.signal(),
+                Some(rustix::process::Signal::KILL.as_raw())
+            );
+            // A post-retirement read would get this changed count. Only now is
+            // the cgroup empty and the same unit free to report a settled state.
+            std::fs::write(self.cgroup_file("pids.events.local"), b"max 1\n")?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.cgroup_file("cgroup.events"))?
+                .write_all(b"populated 0\n")?;
+            self.settled.store(true, Ordering::Release);
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    pub(crate) fn unpinned(&self) -> bool {
+        self.unpinned.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) async fn terminal_fixture(settled_invocation: [u8; 16]) -> TestResult<TerminalFixture> {
+    let helper = Sleeper(Command::new("sleep").arg("90").spawn()?);
+    let pid = helper.0.id();
+    let peer = Manager::default();
+    let subscribed = Arc::clone(&peer.subscribed);
+    let stopped = Arc::clone(&peer.stopped);
+    let unpinned = Arc::clone(&peer.unpinned);
+    let settled = Arc::new(AtomicBool::new(false));
+    let unit = Unit {
+        settled: Arc::clone(&settled),
+        settled_invocation,
+    };
+    let (server, connection) = peer_connections(|server| {
         server
-            .serve_at("/org/freedesktop/systemd1", Manager::default())
-            .serve_at(UNIT, Unit(INVOCATION))
+            .serve_at("/org/freedesktop/systemd1", peer)
+            .serve_at(UNIT, unit)
             .serve_at(UNIT, Service(pid))
     })
     .await?;
     let manager = SystemdTransientUnitTransport::from_connection(connection).await?;
+    assert!(subscribed.load(Ordering::Acquire));
     let started =
         SystemdVerifiedStart::for_test(TransientServiceUnitName::from_attempt_id(ATTEMPT)?, UNIT)?;
     let root = tempfile::tempdir()?;
@@ -205,31 +324,59 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
     };
     let attempt = AdmittedAttempt::for_test(ATTEMPT, authority(), SandboxExecutionMode::AirGapped)?
         .with_launcher(launcher);
-    let mut payload = Sleeper(Command::new("sleep").arg("90").spawn()?);
+    let payload = Sleeper(Command::new("sleep").arg("90").spawn()?);
     let release = released(ObservedUnit::terminal_fixture(
         INVOCATION,
         payload.0.id(),
         cgroup.identity(),
     )?)?;
+    Ok(TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        processes: FixtureProcesses {
+            _server: server,
+            root,
+            helper,
+            payload,
+            settled,
+            stopped,
+            unpinned,
+        },
+    })
+}
+
+#[tokio::test]
+async fn the_verified_helper_is_retired_and_emptiness_requires_another_observation() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION).await?;
     let cutoff = Instant::now() + Duration::from_secs(10);
     let lease = || manager.terminal_helper(&started, &cgroup, &attempt, &release, cutoff);
     assert!(
         lease().await?.is_none(),
         "the payload still holds its pidfd"
     );
-    payload.0.kill()?;
-    payload.0.wait()?;
-    let processes = root.path().join("attempt/cgroup.procs");
+    processes.exit_payload()?;
+    let pid = processes.helper.0.id();
+    let membership = processes.cgroup_file("cgroup.procs");
     let helper = lease().await?.ok_or("the helper was not observed")?;
-    std::fs::write(&processes, format!("{pid}\n{}\n", std::process::id()))?;
+    std::fs::write(&membership, format!("{pid}\n{}\n", std::process::id()))?;
     assert!(matches!(
         helper.capture(cutoff).await,
         Err(TerminalCaptureError::Cgroup(
             AttemptCgroupError::ControlProcessNotAlone
         ))
     ));
-    assert!(child.0.try_wait()?.is_none());
-    std::fs::write(processes, format!("{pid}\n"))?;
+    assert!(processes.helper.0.try_wait()?.is_none());
+    std::fs::write(membership, format!("{pid}\n"))?;
     let helper = lease()
         .await?
         .ok_or("the helper was not observed after the recheck")?;
@@ -240,12 +387,12 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
             .raw(AttemptLimitEventSource::PidsEventsLocal),
         b"max 0\n"
     );
-    assert!(!child.0.wait()?.success());
+    assert!(!processes.helper.0.wait()?.success());
     assert!(matches!(
         prove_empty(&cgroup, Instant::now() + Duration::from_millis(30)).await,
         Err(TerminalCaptureError::Deadline)
     ));
-    std::fs::write(root.path().join("attempt/cgroup.events"), b"populated 0\n")?;
+    std::fs::write(processes.cgroup_file("cgroup.events"), b"populated 0\n")?;
     prove_empty(&cgroup, cutoff).await?;
     Ok(())
 }
