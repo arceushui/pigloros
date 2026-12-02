@@ -73,6 +73,11 @@ impl World {
         self.raw(&format!("{JOURNAL} requested_fence = requested_fence + 1"))
     }
 
+    /// Damage the `Committed` row's Event, so only a frozen verdict verifies it.
+    fn unconfirm_event(&self) -> TestResult {
+        self.raw("UPDATE events SET payload = x'00' WHERE seq = 2")
+    }
+
     /// Record a `Pending` row for a fresh grant.
     fn add_pending(&mut self) -> TestResult {
         let grant_seq = self.grant()?;
@@ -96,7 +101,7 @@ impl World {
 fn frozen_verdict(lifecycle: i64) -> Result<Verdict, Failure> {
     let (world, _) = World::revoked()?;
     assert_eq!(world.verify(), Ok(()));
-    world.move_fence()?;
+    world.unconfirm_event()?;
     world.freeze(&world.own_timeline(), lifecycle)?;
     Ok(world.verify())
 }
@@ -190,7 +195,7 @@ fn a_committed_row_its_event_does_not_confirm_is_an_incomplete_inventory() -> Te
 #[test]
 fn a_frozen_timeline_is_verified_by_its_b6_row_without_reading_the_event() -> TestResult {
     let (world, _) = World::revoked()?;
-    world.move_fence()?;
+    world.unconfirm_event()?;
     assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
     world.freeze(&world.own_timeline(), 2)?;
     assert_eq!(world.verify(), Ok(()));
@@ -233,7 +238,7 @@ fn a_b6_row_with_a_short_request_id_fails_closed_for_an_undamaged_row() -> TestR
 #[test]
 fn a_malformed_b6_row_beside_a_valid_one_fails_closed() -> TestResult {
     let (world, _) = World::revoked()?;
-    world.move_fence()?;
+    world.unconfirm_event()?;
     world.freeze(&world.own_timeline(), 2)?;
     assert_eq!(world.verify(), Ok(()));
     world.raw(&format!(
@@ -248,7 +253,7 @@ fn a_malformed_b6_row_beside_a_valid_one_fails_closed() -> TestResult {
 #[test]
 fn a_b6_row_of_another_timeline_does_not_freeze_this_one() -> TestResult {
     let (world, _) = World::revoked()?;
-    world.move_fence()?;
+    world.unconfirm_event()?;
     world.freeze(OTHER_ULID, 2)?;
     assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
     world.freeze(&world.own_timeline(), 2)?;
@@ -263,7 +268,7 @@ fn a_timeline_the_gate_freezes_without_a_b6_row_is_an_incomplete_inventory() -> 
     let gate = world.store.erasure_gate.clone().ok_or("no gate")?;
     gate.freeze_timeline_for_test(world.timeline);
     assert_eq!(world.verify(), Err(Refusal::InventoryIncomplete));
-    world.move_fence()?;
+    world.unconfirm_event()?;
     world.freeze(&world.own_timeline(), 2)?;
     assert_eq!(world.verify(), Ok(()));
     Ok(())
