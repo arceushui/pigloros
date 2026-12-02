@@ -78,6 +78,7 @@ use crate::community::lifecycle_authority::{
 };
 use crate::community::memory_domain::MemoryCommunityDomainV1;
 use crate::community::metadata_authority::{CommunityMetadataAuthorityV1, MetadataActionV1};
+use crate::community::pass_planner::CommunityPassReadPortV1;
 use crate::community::sealer::SealedMetadataV1;
 use crate::community::store_domain::CommunityStoreDomainV1;
 use crate::community::vault::VaultKeyV1;
@@ -437,7 +438,7 @@ impl MemoryCommunityDomainV1 {
         authority: &ResetAuthorityV1,
     ) -> Result<(), Error> {
         reset_room(
-            self.keys.len() as u64,
+            CommunityPassReadPortV1::live_keys(self),
             authority.bound_micros,
             metadata_horizon(context),
         )
