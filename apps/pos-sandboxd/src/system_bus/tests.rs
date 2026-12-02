@@ -1214,6 +1214,7 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
         [0x05; 32],
         &requested,
         Some(&readback),
+        AttemptEvidenceProfile::Historical,
     )?;
     assert_eq!(
         evidence.fields().status,

@@ -321,7 +321,10 @@ impl BoundAttemptCgroup {
         Ok((terminal, work))
     }
 
-    fn require_sole_process(&self, control_pid: NonZeroU32) -> Result<(), AttemptCgroupError> {
+    pub(crate) fn require_sole_process(
+        &self,
+        control_pid: NonZeroU32,
+    ) -> Result<(), AttemptCgroupError> {
         const STAT: &str = "cgroup.stat";
         self.verify_limit_event_identity()?;
         let stat = self.read_cgroup_source(STAT)?;

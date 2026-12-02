@@ -92,27 +92,31 @@ pub fn unverified_requested_configuration(
     agr1_digest: [u8; 32],
     requested: &[RequestedConfigurationProperty],
     readback: Option<&[SystemdTransientUnitReadback]>,
+    profile: AttemptEvidenceProfile,
 ) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
     let status = readback.map_or(RequestedConfigurationStatus::ReadbackUnavailable, |_| {
         RequestedConfigurationStatus::Mismatch
     });
-    RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
-        attempt_id,
-        agr1_digest,
-        status,
-        requested: Some(requested_properties(requested)),
-        readback: readback.map(|readback| {
-            sorted(
-                readback
-                    .iter()
-                    .map(|property| DbusProperty {
-                        name: property.name().to_owned(),
-                        value: readback_value(property.value()),
-                    })
-                    .collect(),
-            )
-        }),
-    })
+    encode_requested_configuration(
+        &RequestedConfigurationEvidenceFields {
+            attempt_id,
+            agr1_digest,
+            status,
+            requested: Some(requested_properties(requested)),
+            readback: readback.map(|readback| {
+                sorted(
+                    readback
+                        .iter()
+                        .map(|property| DbusProperty {
+                            name: property.name().to_owned(),
+                            value: readback_value(property.value()),
+                        })
+                        .collect(),
+                )
+            }),
+        },
+        profile,
+    )
 }
 
 /// The requested properties as RQE1 records them, sorted.

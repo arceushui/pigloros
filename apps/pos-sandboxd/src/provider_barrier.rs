@@ -39,7 +39,6 @@ use std::{
     fs::File,
     future::Future,
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, Instant},
 };
@@ -801,12 +800,9 @@ fn verify_launcher(file: &File, facts: &crate::LauncherFacts) -> Result<(), Barr
 }
 
 fn verify_launcher_identity(file: &File, facts: &crate::LauncherFacts) -> Result<(), BarrierError> {
-    file.metadata()
-        .ok()
-        .filter(|metadata| {
-            (metadata.dev(), metadata.ino()) == facts.identity && metadata.len() == facts.length
-        })
-        .map(|_| ())
+    facts
+        .matches_executable(file)
+        .then_some(())
         .ok_or(BarrierError::LauncherIdentity)
 }
 

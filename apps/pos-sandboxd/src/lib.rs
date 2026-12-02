@@ -92,6 +92,10 @@ mod runtime_signer;
 #[cfg(target_os = "linux")]
 mod staging;
 mod system_bus;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[path = "system_bus/terminal_capture.rs"]
+pub mod terminal_capture;
 // Shared by the tests of several modules. Keeping it public, like the sibling
 // crates' test support modules, avoids suppressing visibility lints.
 #[cfg(all(test, unix))]
@@ -206,6 +210,28 @@ pub(crate) struct LauncherFacts {
     length: u64,
     identity: (u64, u64),
 }
+
+#[cfg(target_os = "linux")]
+impl LauncherFacts {
+    fn matches_executable(&self, file: &std::fs::File) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().is_ok_and(|metadata| {
+            (metadata.dev(), metadata.ino()) == self.identity && metadata.len() == self.length
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunningTimeoutWitness {
+    started_at: std::num::NonZeroU64,
+    checked_at: std::num::NonZeroU64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const ACTIVE_EVIDENCE_PROFILE:
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile =
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical;
 
 #[cfg(target_os = "linux")]
 /// The root facts a PAI3 record retained at activation.

@@ -427,6 +427,12 @@ pub enum SystemdTransientUnitTransportError {
     /// The unit's `ActiveEnterTimestampMonotonic` is zero or unrepresentable.
     #[error("the systemd attempt unit has no activation time")]
     ActivationUnset,
+    /// Qualified release requires the pinned invocation's fresh running timeout profile.
+    #[error("the qualified unit's running timeout settings could not be verified")]
+    RunningTimeout(#[source] SystemdUnitResultError),
+    /// The unit did not supply a running and successful timeout observation.
+    #[error("the qualified unit is not running with Result=success")]
+    NoRunningTimeoutWitness,
     /// The manager's `InvocationID` is not exactly 16 bytes.
     #[error("systemd returned a malformed InvocationID")]
     InvocationIdMalformed,

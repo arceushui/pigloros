@@ -2027,3 +2027,4 @@ async fn a_second_release_of_a_local_barrier_is_already_attempted_not_missing_it
     assert_eq!(launcher.join().map_err(|_| "launcher thread")?, None);
     Ok(())
 }
+use std::os::unix::fs::MetadataExt as _;

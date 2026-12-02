@@ -545,6 +545,7 @@ trait AttemptSteps<I: AdmittedInput>: Sync {
         attempt: AdmittedAttempt,
         recheck: RootRecheck<'a>,
         cancel: CancelSignal,
+        budget: CleanupBudget,
     ) -> impl Future<Output = Executed<Self::Started, Self::Cgroup>> + Send + 'a;
 
     /// Read the terminal evidence of `progress`, then finish the attempt's
@@ -602,6 +603,7 @@ pub struct SystemdAttemptSteps<'a, N, F> {
     network: &'a N,
     capture_store: Arc<NetworkCaptureStore>,
     barrier: PhantomData<fn(F)>,
+    profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile,
 }
 
 impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
@@ -611,12 +613,14 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
         transport: &'a SystemdTransientUnitTransport,
         network: &'a N,
         capture_store: Arc<NetworkCaptureStore>,
+        profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile,
     ) -> Self {
         Self {
             transport,
             network,
             capture_store,
             barrier: PhantomData,
+            profile,
         }
     }
 }
@@ -637,6 +641,7 @@ where
         attempt: AdmittedAttempt,
         recheck: RootRecheck<'a>,
         cancel: CancelSignal,
+        budget: CleanupBudget,
     ) -> impl Future<Output = Executed<SystemdVerifiedStart, crate::BoundAttemptCgroup>> + Send + 'a
     {
         let barrier = launch.barrier.barrier(&attempt, recheck, cancel.clone());
@@ -649,6 +654,11 @@ where
         async move {
             match barrier {
                 Ok(mut barrier) => {
+                    if self.profile == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold {
+                        return self.transport.execute_terminal_hold(
+                            &mut barrier, self.network, job, recheck, budget
+                        ).await;
+                    }
                     let executed =
                         crate::execute(self.transport, &mut barrier, self.network, job, recheck)
                             .await;
@@ -678,7 +688,7 @@ where
         let unit = directory.intent().unit_name().clone();
         let settle_by = settle_deadline(Instant::now(), deadlines.shutdown().grace());
         async move {
-            conclude(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
+            conclude_for_profile(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
             finish_with(self.transport, directory, cgroup, root, deadlines).await
         }
     }
@@ -750,6 +760,29 @@ async fn conclude(
         .await;
     let bound = invocation.map(|invocation| (invocation, crate::UnitCgroup::identity(cgroup)));
     evidence.conclude(bound, terminal);
+}
+
+async fn conclude_for_profile(
+    transport: &SystemdTransientUnitTransport,
+    progress: &mut AttemptProgress<SystemdVerifiedStart>,
+    unit: &TransientServiceUnitName,
+    cgroup: Option<&BoundAttemptCgroup>,
+    settle_by: Instant,
+) {
+    if let Some((_, evidence)) = progress.reached() {
+        if evidence.terminal_deadlines().is_some() {
+            // A qualified release may only use its live snapshot. Always
+            // release custody of /work and try to release the manager pin.
+            drop(evidence.take_work());
+            if evidence.terminal().is_none() {
+                tokio::time::timeout_at(settle_by, transport.unpin(unit))
+                    .await
+                    .ok();
+            }
+            return;
+        }
+    }
+    conclude(transport, progress, unit, cgroup, settle_by).await;
 }
 
 /// What an attempt's run shares with cancellation and the recovery snapshot.
@@ -1677,6 +1710,7 @@ async fn activate_and_execute<I: AdmittedInput, S: AttemptSteps<I>>(
     input: &I,
     directory: &PreparedAttemptDirectory,
     cancel: CancelSignal,
+    budget: CleanupBudget,
 ) -> (
     AttemptProgress<S::Started>,
     Option<S::Cgroup>,
@@ -1708,7 +1742,9 @@ async fn activate_and_execute<I: AdmittedInput, S: AttemptSteps<I>>(
         Err(error) => return (AttemptProgress::NotActivated(error), None, None, None),
     };
     let recheck = || checker(&root, directory);
-    let executed = steps.execute(launch, attempt, &recheck, cancel).await;
+    let executed = steps
+        .execute(launch, attempt, &recheck, cancel, budget)
+        .await;
     let (progress, cgroup, removal) = match executed {
         Ok(execution) => (
             AttemptProgress::Executed {
@@ -1752,9 +1788,12 @@ async fn run_prepared<I: AdmittedInput, S: AttemptSteps<I>>(
     let (mut progress, cgroup, root, removal) = if cancel.is_requested() {
         (AttemptProgress::CancelledBeforeActivation, None, None, None)
     } else {
-        activate_and_execute(steps, launch, input, &directory, cancel).await
+        activate_and_execute(steps, launch, input, &directory, cancel, budget).await
     };
-    let deadlines = budget.deadlines(Instant::now());
+    let deadlines = progress
+        .reached()
+        .and_then(|(_, evidence)| evidence.terminal_deadlines())
+        .unwrap_or_else(|| budget.deadlines(Instant::now()));
     let cleanup = steps
         .finish(&mut progress, directory, cgroup, root, deadlines)
         .await

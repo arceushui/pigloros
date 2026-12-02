@@ -41,6 +41,8 @@ use crate::{
     ReadbackError, WorkCapacity,
 };
 
+mod terminal_helper;
+
 /// The five namespace types KOE1 records before the network namespace, in
 /// its order.
 const OTHER_NAMESPACES: [&str; 5] = ["mnt", "pid", "ipc", "uts", "user"];
@@ -736,6 +738,9 @@ pub enum KernelObservationError {
     /// The target of `exe` could not be identified.
     #[error("the launcher executable could not be observed")]
     Executable,
+    /// The verified stop-post process could not be signalled through its pidfd.
+    #[error("the stop-post helper could not be retired")]
+    ControlSignal(#[source] Errno),
     /// The adapter could not be identified beneath the unit's root.
     #[error("the adapter could not be observed beneath the unit root")]
     Adapter,

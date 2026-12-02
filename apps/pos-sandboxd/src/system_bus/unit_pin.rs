@@ -76,18 +76,40 @@ impl SystemdTransientUnitTransport {
         started: &SystemdVerifiedStart,
         cgroup: &BoundAttemptCgroup,
     ) -> TransportResult<(u64, ReleaseResources)> {
+        let (activated, running) = self.activation_and_timeout_profile(started, cgroup).await?;
+        let baseline = cgroup.capture_limit_events()?;
+        let effective = cgroup.read_effective_limits()?;
+        Ok((
+            activated,
+            ReleaseResources::new(activated, baseline, effective).with_running(running),
+        ))
+    }
+
+    async fn activation_and_timeout_profile(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+    ) -> TransportResult<(u64, Option<crate::RunningTimeoutWitness>)> {
         let unit = UnitProxy::builder(&self.connection)
             .path(started.unit_path.clone())
             .cache_properties(CacheProperties::No)
             .build()
             .await;
         let activated = activated_with(unit).await?;
-        let baseline = cgroup.capture_limit_events()?;
-        let effective = cgroup.read_effective_limits()?;
-        Ok((
-            activated,
-            ReleaseResources::new(activated, baseline, effective),
-        ))
+        if started.profile
+            == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical
+        {
+            return Ok((activated, None));
+        }
+        let invocation = cgroup
+            .invocation_id()
+            .ok_or(SystemdTransientUnitTransportError::InvocationIdMalformed)?;
+        let running = self
+            .read_running_timeout_witness(started, invocation)
+            .await
+            .map_err(SystemdTransientUnitTransportError::RunningTimeout)?
+            .ok_or(SystemdTransientUnitTransportError::NoRunningTimeoutWitness)?;
+        Ok((activated, Some(running)))
     }
 
     /// The terminal evidence of the exited `unit`, before teardown: its
@@ -117,7 +139,7 @@ impl SystemdTransientUnitTransport {
     }
 
     /// Read the settled result before `settle_by`, including time spent on the bus.
-    async fn settled_result(
+    pub(crate) async fn settled_result(
         &self,
         started: Option<(&SystemdVerifiedStart, [u8; 16])>,
         settle_by: Instant,

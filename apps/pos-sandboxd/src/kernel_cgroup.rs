@@ -328,6 +328,19 @@ fn events_basis(
 }
 
 impl BoundAttemptCgroup {
+    /// Duplicate only this binding for bounded observation work. The observer
+    /// uses checked directory-relative reads and never moves the events offset.
+    pub(crate) fn retain_for_observation(&self) -> Result<Self, AttemptCgroupError> {
+        let duplicate = |file: &File| file.try_clone().map_err(AttemptCgroupError::Metadata);
+        Ok(Self {
+            root: CgroupRoot(duplicate(&self.root.0)?),
+            directory: duplicate(&self.directory)?,
+            events: duplicate(&self.events)?,
+            identity: self.identity.clone(),
+            invocation: self.invocation,
+        })
+    }
+
     pub(crate) fn open(
         root: CgroupRoot,
         unit_name: TransientServiceUnitName,

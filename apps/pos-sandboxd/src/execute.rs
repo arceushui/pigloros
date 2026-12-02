@@ -76,6 +76,8 @@ use crate::{
     TransientServiceUnitName, TransientUnitLaunchInputs, TransientUnitRequest, UnitStdio,
 };
 
+mod terminal_hold;
+
 /// The least time a terminating host call is given, however short the
 /// attempt's watchdog.
 const MIN_TERMINATION_CALL: Duration = Duration::from_secs(1);
@@ -400,6 +402,9 @@ impl UnverifiedStart {
 /// Why an execution could not start or continue.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecuteError {
+    /// Terminal capture, helper retirement or settling could not be proved.
+    #[error("released terminal capture could not be proved")]
+    TerminalCapture(#[source] Box<dyn Error + Send + Sync>),
     /// This prepared directory's execution ownership was already consumed,
     /// or terminal cleanup fenced it before the unit start was requested.
     #[error("the attempt already has an execution owner")]
@@ -858,6 +863,31 @@ enum Submission {
     Unconfirmed,
 }
 
+struct ReleasedUnit<S, C, E, N> {
+    active: ActiveAttempt,
+    started: S,
+    cgroup: C,
+    evidence: E,
+    bound: Bound<N>,
+    store: Arc<NetworkCaptureStore>,
+    bounds: Bounds,
+    cancel: CancelSignal,
+    channels: AdapterChannels,
+}
+
+#[derive(Clone, Copy)]
+struct PrepareUnit<'a> {
+    report: &'a RemovalReport,
+    profile: AttemptEvidenceProfile,
+}
+
+type Released<H, N> = ReleasedUnit<
+    <H as UnitHost>::Started,
+    <H as UnitHost>::Cgroup,
+    <H as UnitHost>::Evidence,
+    OwnedConnector<<N as LocalNetworkPort>::Connector>,
+>;
+
 async fn drive<H, B, N>(
     host: &H,
     barrier: &mut B,
@@ -872,8 +902,82 @@ where
     B: LaunchBarrier + Send,
     N: LocalNetworkPort + Sync,
 {
+    let ReleasedUnit {
+        active,
+        started,
+        mut cgroup,
+        evidence,
+        bound,
+        store,
+        bounds,
+        cancel,
+        channels,
+    } = release_unit(
+        host,
+        barrier,
+        network,
+        job,
+        recheck,
+        guard,
+        PrepareUnit {
+            report,
+            profile: AttemptEvidenceProfile::Historical,
+        },
+    )
+    .await?;
+    let unit = active.unit_name();
+    // The feed and the capture run from the release to the attempt's ending.
+    let (ended, on_end) = watch::channel(None);
+    let supervision = async {
+        let supervised = supervise(host, unit, &mut cgroup, bound, store, bounds, cancel).await;
+        let ending = supervised.as_ref().ok().map(|(_, ending)| *ending);
+        let empty = observed_empty(&mut cgroup, ending, bounds.call).await;
+        ended.send_replace(Some(empty));
+        supervised
+    };
+    let (supervised, adapter) = join(supervision, channels.run(on_end)).await;
+    let (network, finish) = match supervised {
+        Ok(supervised) => supervised,
+        Err(error) => {
+            let aborted = abort(
+                host,
+                unit,
+                Some(cgroup),
+                error,
+                Submission::Confirmed,
+                bounds,
+            );
+            return Err(reached(aborted.await, started, Some(evidence)));
+        }
+    };
+    Ok(AttemptExecution {
+        network_removal: None,
+        attempt_id: active.attempt_id(),
+        started,
+        cgroup,
+        ending: finish.ending(),
+        network,
+        evidence,
+        adapter,
+    })
+}
+
+async fn release_unit<H, B, N>(
+    host: &H,
+    barrier: &mut B,
+    network: &N,
+    job: ExecuteJob,
+    recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError> + Send,
+    guard: &mut SubmissionGuard<H::Killer>,
+    prepare_unit: PrepareUnit<'_>,
+) -> Result<Released<H, N>, Failure<H>>
+where
+    H: UnitHost + Sync,
+    B: LaunchBarrier + Send,
+    N: LocalNetworkPort + Sync,
+{
     let prepared =
-        prepare(barrier, network, job, recheck, report).map_err(|error| ExecuteFailure {
+        prepare(barrier, network, job, recheck, prepare_unit).map_err(|error| ExecuteFailure {
             network_removal: None,
             error,
             unit: UnitState::NotStarted,
@@ -895,9 +999,8 @@ where
         deadline: Instant::now() + watchdog,
         call: watchdog.clamp(MIN_TERMINATION_CALL, MAX_TERMINATION_CALL),
     };
-    let (started, mut cgroup, evidence, anchored, requested) =
+    let (started, cgroup, evidence, anchored, requested) =
         submit_anchored(host, &attempt, request, bounds, watchdog, guard).await?;
-    let attempt_id = attempt.attempt_id();
     let timed = pre_release_timed::<H>(&attempt, &evidence);
     let active = ActiveAttempt::record(attempt, anchored.release, requested);
     let bound = bind_planned(planned);
@@ -922,40 +1025,16 @@ where
         );
         return Err(reached(aborted.await, started, Some(evidence)));
     }
-    // The feed and the capture run from the release to the attempt's ending.
-    let (ended, on_end) = watch::channel(None);
-    let supervision = async {
-        let supervised = supervise(host, &unit, &mut cgroup, bound, store, bounds, cancel).await;
-        let ending = supervised.as_ref().ok().map(|(_, ending)| *ending);
-        let empty = observed_empty(&mut cgroup, ending, bounds.call).await;
-        ended.send_replace(Some(empty));
-        supervised
-    };
-    let (supervised, adapter) = join(supervision, channels.run(on_end)).await;
-    let (network, finish) = match supervised {
-        Ok(supervised) => supervised,
-        Err(error) => {
-            let aborted = abort(
-                host,
-                &unit,
-                Some(cgroup),
-                error,
-                Submission::Confirmed,
-                bounds,
-            );
-            return Err(reached(aborted.await, started, Some(evidence)));
-        }
-    };
-    let ending = finish.ending();
-    Ok(AttemptExecution {
-        network_removal: None,
-        attempt_id,
+    Ok(ReleasedUnit {
+        active,
         started,
         cgroup,
-        ending,
-        network,
         evidence,
-        adapter,
+        bound,
+        store,
+        bounds,
+        cancel,
+        channels,
     })
 }
 
@@ -1282,12 +1361,13 @@ fn prepare<B, N>(
     network: &N,
     job: ExecuteJob,
     recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError>,
-    report: &RemovalReport,
+    options: PrepareUnit<'_>,
 ) -> Result<Prepared<OwnedConnector<N::Connector>>, ExecuteError>
 where
     B: LaunchBarrier,
     N: LocalNetworkPort,
 {
+    let PrepareUnit { report, profile } = options;
     let ExecuteJob {
         attempt,
         mode,
@@ -1346,7 +1426,7 @@ where
             inputs,
             attempt.system_call_filter(),
             &service_limits,
-            AttemptEvidenceProfile::Historical,
+            profile,
         ),
         watchdog: service_limits.watchdog(),
         attempt,
