@@ -1,39 +1,14 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Test-support `SubjectDataEncryption` consumer over ordinary `EventStore` adapters.
+//! Test-support keyring, volatile nonce reservation and shared read delivery for
+//! `SubjectDataEncryption`.
 //!
-//! This module joins the accepted pieces of ADR-091, ADR-097 and ADR-121 into
-//! one executable path: an unlocked subject root, a reserved nonce counter, the
-//! combined two-identity prepared append, the owner field read with its five
-//! callback outcomes, and confirmed key destruction.
+//! This is not the protected owner adapter: it has no native file binding,
+//! Gateway lease, durable intent or receipt protocol, or durable nonce
+//! reservation. The only implementation of [`SubjectNonceReservationPortV1`]
+//! here is volatile.
 //!
-//! This module is deliberately not the protected owner adapter. Its own read
-//! path is a consumer over ordinary `EventStore` adapters and claims none of:
-//!
-//! - an implementation, constructor or bound context of
-//!   [`SubjectFieldOwnerReadPortV1`](pos_crypto::subject_field_read::SubjectFieldOwnerReadPortV1);
-//!   the read here is a free function with that port's callback and error
-//!   shapes, without shared admission or quarantine;
-//! - the ADR-123 native file binding, the Gateway lease, the durable
-//!   intent/receipt protocol, or activation;
-//! - one `BEGIN IMMEDIATE` covering the erasure check, Event lookup, decrypt
-//!   and callback; the erasure boundary of this read is the store's existing
-//!   containment gate on the Timeline read, and it consults no ADR-097 B6
-//!   fence row;
-//! - durable nonce reservation under the ADR-110 E16 lock; reservations go
-//!   through [`SubjectNonceReservationPortV1`], and the only implementation
-//!   here is volatile.
-//!
-//! The child module `owner_write` is different. It writes over the qualified
-//! owner store (`QualifiedSqliteStoreV1`): the native file binding comes from
-//! that store, and the append runs in one guarded `BEGIN IMMEDIATE` that checks
-//! the ADR-097 B6 fence rows (the owner's erasure check), looks up the
-//! predecessor, authorizes, encrypts, signs, appends and records the receipt.
-//! It still has no Gateway lease, durable intent protocol, durable nonce
-//! reservation or activation.
-//!
-//! Both append and read enforce the ADR-097 B4 plaintext grammar of
-//! [`pos_crypto::preference_weights`], which includes the inherited 8,192-byte
-//! raw cap.
+//! The one subject-data write is `owner_write`, over the qualified owner store.
+//! The owner field read delivers through `deliver_latest`.
 //!
 //! Private bytes stay in `pos-crypto` values held by [`SubjectKeyringV1`];
 //! nothing here hands a root, subkey or plaintext to `pos-core` or to a store.
@@ -41,23 +16,16 @@
 use std::collections::BTreeMap;
 
 use pos_core::{
-    deletion_receipt, CanonicalBytes, CoreError, EntityId, Event, EventDraft, EventStore,
-    FieldStateV1, Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRecordV1, KeyRegistryErrorV1, KeyRegistryHistoricalDecryptionPortV1, KeyRegistryStateV1,
-    KeyRoleV1, Kind, OwnerIdV1, PreparedSubjectAppendAuthorizationV1, PublicKey, SeqRange,
-    TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, TimelineEventVerificationV1, TimelineId,
+    deletion_receipt, CanonicalBytes, EntityId, Event, EventStore, FieldStateV1, Hash,
+    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRecordV1,
+    KeyRegistryErrorV1, KeyRegistryHistoricalDecryptionPortV1, KeyRegistryStateV1, KeyRoleV1,
+    OwnerIdV1, PublicKey, TimelineEventEnvelopeV1, TimelineEventVerificationV1,
 };
-use pos_crypto::key_roles::{
-    sign_timeline_event_for_registered_role, verify_committed_timeline_event_v1, SigningKeyMaterial,
-};
+use pos_crypto::key_roles::verify_committed_timeline_event_v1;
 use pos_crypto::preference_weights::validate_preference_weights;
-use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
-use pos_crypto::subject_data::{
-    subject_data_public_header, SubjectDataV1, SUBJECT_DATA_EVENT_TYPE,
-};
+use pos_crypto::subject_data::SubjectDataV1;
 use pos_crypto::subject_field_read::{
-    SubjectFieldOwnerReadErrorV1, SubjectFieldReadCallbackErrorV1, SubjectFieldReadError,
-    SubjectFieldReadResultV1, SubjectFieldSelectorV1,
+    SubjectFieldReadCallbackErrorV1, SubjectFieldReadError, SubjectFieldReadResultV1,
 };
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
@@ -66,7 +34,7 @@ use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-/// The accepted field tag of [`SubjectFieldSelectorV1::PersonaPreferenceWeights`].
+/// The accepted field tag of `SubjectFieldSelectorV1::PersonaPreferenceWeights`.
 pub const PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG: &str = "persona.preference_weights";
 
 pub mod owner_write;
@@ -302,128 +270,6 @@ impl SubjectNonceReservationPortV1 for VolatileSubjectNonceLedgerV1 {
     }
 }
 
-/// One complete `persona.preference_weights` value to append for the keyring's subject.
-pub struct SubjectDataAppendV1<'a> {
-    /// The subject Timeline that receives the `subject.data.v1` Event.
-    pub timeline_id: TimelineId,
-    /// The unlocked, active `SubjectDataEncryption` epoch.
-    pub epoch: u64,
-    /// The owner-process `TimelineIntegritySigning` material of the keyring's anchor.
-    pub signing: &'a SigningKeyMaterial,
-    /// The complete plaintext weight set in the ADR-097 B4 grammar of
-    /// [`pos_crypto::preference_weights`].
-    pub weights: &'a [u8],
-}
-
-/// Encrypt and append one `subject.data.v1` Event through the combined
-/// two-identity prepared append.
-///
-/// The order is: plaintext grammar, unlocked epoch, loaded registry, active registry
-/// identity and root fingerprint, nonce reservation, the keyring's counter
-/// high-water, then the store's combined boundary, inside which AES-256-GCM
-/// and the Timeline signature run.
-///
-/// # Errors
-/// Returns the closed [`SubjectDataConsumerErrorV1`] of the first refusal. A
-/// refusal before the reservation spends no counter; a later refusal commits
-/// no Event and never returns its counter.
-pub fn append_subject_preference_weights<S: EventStore + ?Sized>(
-    store: &mut S,
-    keys: &mut SubjectKeyringV1,
-    nonces: &mut dyn SubjectNonceReservationPortV1,
-    request: &SubjectDataAppendV1<'_>,
-) -> Result<Event, SubjectDataConsumerErrorV1> {
-    if validate_preference_weights(request.weights).is_err() {
-        return Err(SubjectDataConsumerErrorV1::InvalidPlaintext);
-    }
-    let subject = keys.subject;
-    let identity = keys.key_identity(request.epoch);
-    let signing_identity = keys.timeline_signing_anchor.0;
-    let Some(unlocked) = keys.epochs.get_mut(&request.epoch) else {
-        return Err(SubjectDataConsumerErrorV1::KeyLocked);
-    };
-    let digest = unlocked.root.material_digest();
-    let Ok(loaded) = store.load_key_registry() else {
-        return Err(SubjectDataConsumerErrorV1::RegistryUnavailable);
-    };
-    let active = loaded.filter(|registry| is_active_encryption_key(registry, identity, digest));
-    let Some(registry) = active else {
-        return Err(SubjectDataConsumerErrorV1::KeyNotActive);
-    };
-    nonces
-        .reserve_data_counter(identity, digest)
-        .and_then(|counter| {
-            if counter > unlocked.last_data_counter {
-                unlocked.last_data_counter = counter;
-                Ok(counter)
-            } else {
-                Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
-            }
-        })
-        .and_then(|counter| {
-            // Every failure of this callback is one closed refusal: the store
-            // reports it as a payload-free append failure, and no typed cause
-            // of key derivation, header or AES-GCM refusal crosses the boundary.
-            let mut prepare_payload = |input: &TimelineEventEnvelopeInputV1| {
-                unlocked
-                    .wrap
-                    .derive_subkey(&unlocked.root, SubjectKeyUseV1::Data)
-                    .ok()
-                    .zip(
-                        subject_data_public_header(subject, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG)
-                            .ok(),
-                    )
-                    .and_then(|(subkey, header)| {
-                        SubjectCiphertextV1::encrypt(
-                            &subkey,
-                            counter,
-                            input,
-                            &header,
-                            PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
-                            request.weights,
-                        )
-                        .ok()
-                    })
-                    .and_then(|ciphertext| SubjectDataV1::new(ciphertext).ok())
-                    .map(|data| CanonicalBytes::from_vec(data.as_bytes().to_vec()))
-                    .ok_or_else(|| {
-                        CoreError::Storage("subject field encryption refused".to_owned())
-                    })
-            };
-            let mut sign = |authorized: &mut KeyRegistryStateV1,
-                            envelope: &TimelineEventEnvelopeV1,
-                            payload: &CanonicalBytes| {
-                sign_timeline_event_for_registered_role(
-                    authorized,
-                    request.signing,
-                    envelope,
-                    payload,
-                )
-                .map_err(|error| CoreError::Storage(error.to_string()))
-            };
-            store
-                .append_prepared_subject_encrypted_timeline_signed(
-                    request.timeline_id,
-                    &registry,
-                    EventDraft::new(
-                        subject,
-                        Kind::new(SUBJECT_DATA_EVENT_TYPE),
-                        CanonicalBytes::from_static(&[]),
-                    ),
-                    PreparedSubjectAppendAuthorizationV1 {
-                        encryption_identity: identity,
-                        encryption_material_digest: digest,
-                        signing_identity,
-                        signing_material_digest: request.signing.material_digest(),
-                        signing_public_key: request.signing.public_verification_key(),
-                    },
-                    &mut prepare_payload,
-                    &mut sign,
-                )
-                .map_err(|_| SubjectDataConsumerErrorV1::AppendRefused)
-        })
-}
-
 fn is_active_encryption_key(
     registry: &KeyRegistryStateV1,
     identity: KeyIdentityV1,
@@ -434,62 +280,6 @@ fn is_active_encryption_key(
             identity,
             private_material_digest: Some(digest),
             public_verification_key: None,
-        })
-}
-
-/// Read the latest committed value of `field` for `subject_id` and hand its
-/// outcome to `deliver` exactly once.
-///
-/// A keyring reads only its own subject: any other `subject_id` delivers
-/// `Integrity`, whatever that keyring's lock or destruction state and whether
-/// or not a value exists. The latest `subject.data.v1` Event of the subject in
-/// Timeline Order is selected without fallback. Its ciphertext must name the
-/// keyring's subject and the Event must verify under the keyring's pinned
-/// owner-process trust anchor; decryption runs inside the store's
-/// historical-decryption authorization, and `Present` moves one fresh
-/// allocation while the adapter-owned staging is wiped after the callback.
-///
-/// # Errors
-/// Returns [`SubjectFieldOwnerReadErrorV1::ErasureFenced`] when the store's
-/// erasure containment refuses the Timeline read, and
-/// [`SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery`] for any
-/// other store failure; both deliver zero times. Returns
-/// [`SubjectFieldOwnerReadErrorV1::CallbackFailed`] when `deliver` fails.
-pub fn read_subject_field<S>(
-    store: &mut S,
-    keys: &SubjectKeyringV1,
-    timeline_id: TimelineId,
-    subject_id: EntityId,
-    field: SubjectFieldSelectorV1,
-    deliver: &mut dyn FnMut(
-        SubjectFieldReadResultV1,
-    ) -> Result<(), SubjectFieldReadCallbackErrorV1>,
-) -> Result<(), SubjectFieldOwnerReadErrorV1>
-where
-    S: EventStore + KeyRegistryHistoricalDecryptionPortV1,
-{
-    // The closed selector has exactly one accepted field; a second variant
-    // must not compile here until its tag is bound.
-    let SubjectFieldSelectorV1::PersonaPreferenceWeights = field;
-    store
-        .read(timeline_id, SeqRange::all())
-        .and_then(|events| store.load_key_registry().map(|registry| (events, registry)))
-        .map_err(|error| read_refusal(&error))
-        .and_then(|(events, registry)| {
-            let latest = events.iter().rev().find(|event| {
-                event.entity == subject_id && event.event_type.as_str() == SUBJECT_DATA_EVENT_TYPE
-            });
-            deliver_latest(
-                store,
-                keys,
-                registry.as_ref(),
-                (subject_id, latest),
-                PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
-                deliver,
-            )
-            .map_err(|SubjectFieldReadCallbackErrorV1::Failed| {
-                SubjectFieldOwnerReadErrorV1::CallbackFailed
-            })
         })
 }
 
@@ -590,15 +380,6 @@ const fn denied_outcome(denial: KeyRegistryErrorV1) -> SubjectFieldReadResultV1 
         KeyRegistryErrorV1::Destroyed => Ok(FieldStateV1::RedactedDestroyed),
         KeyRegistryErrorV1::DestructionPending => Err(SubjectFieldReadError::KeyUnavailable),
         _ => Err(SubjectFieldReadError::Integrity),
-    }
-}
-
-const fn read_refusal(error: &CoreError) -> SubjectFieldOwnerReadErrorV1 {
-    match error {
-        CoreError::ErasureAccessFrozen | CoreError::ErasureContainmentUnavailable => {
-            SubjectFieldOwnerReadErrorV1::ErasureFenced
-        }
-        _ => SubjectFieldOwnerReadErrorV1::ReadUnavailableBeforeDelivery,
     }
 }
 

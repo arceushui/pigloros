@@ -35,10 +35,8 @@ use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
-use crate::subject_data_consumer::{
-    append_subject_preference_weights, SubjectDataAppendV1, SubjectDataConsumerErrorV1 as Refusal,
-    VolatileSubjectNonceLedgerV1,
-};
+use crate::sqlite::owner_subject_seed::{OwnerSeedWriterV1, SeedAppendV1};
+use crate::subject_data_consumer::VolatileSubjectNonceLedgerV1;
 
 /// The ADR-137 A3 lookup index, copied from the revocation journal slice
 /// (#1553), which owns it in the production schema.
@@ -107,6 +105,7 @@ struct Seed {
     owner_identity: KeyIdentityV1,
     keys: SubjectKeyringV1,
     nonces: VolatileSubjectNonceLedgerV1,
+    writer: OwnerSeedWriterV1,
 }
 
 fn private_directory() -> TestResult<tempfile::TempDir> {
@@ -120,10 +119,14 @@ fn open_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
 }
 
+fn mode_profile() -> TestResult<GatewayModeProfileRefV1> {
+    let profile = GatewayModeProfileRefV1::try_new("owner-subject-field-read-test", [7; 32])?;
+    Ok(profile)
+}
+
 fn bind_mode(store: &mut SqliteStore) -> TestResult {
-    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(
-        GatewayModeProfileRefV1::try_new("owner-subject-field-read-test", [7; 32])?,
-    ))?;
+    let profile = mode_profile()?;
+    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
     Ok(())
 }
 
@@ -135,6 +138,14 @@ fn bind_gate(store: &mut SqliteStore) -> TestResult {
 fn open_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     let mut store = open_store(directory)?;
     bind_mode(&mut store)?;
+    bind_gate(&mut store)?;
+    Ok(store)
+}
+
+/// Open a store whose mode binding an earlier handle already committed.
+fn reopen_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
+    let mut store = open_store(directory)?;
+    store.attach_mode_binding(&mode_profile()?)?;
     bind_gate(&mut store)?;
     Ok(store)
 }
@@ -261,6 +272,7 @@ fn seed() -> TestResult<Seed> {
         owner_identity,
         keys,
         nonces,
+        writer: OwnerSeedWriterV1::new()?,
     })
 }
 
@@ -321,6 +333,62 @@ fn other_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestRes
     Ok(data.as_bytes().to_vec())
 }
 
+/// A well-formed value of the registered field, sealed under the subject's
+/// key but never signed.
+fn own_field_payload(timeline: TimelineId, identity: KeyIdentityV1) -> TestResult<Vec<u8>> {
+    let input = other_field_input(timeline, identity);
+    let header = subject_data_public_header(SUBJECT, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG)
+        .map_err(|error| format!("{error:?}"))?;
+    let ciphertext = SubjectCiphertextV1::encrypt(
+        &data_subkey()?,
+        9,
+        &input,
+        &header,
+        PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
+        &weight_set("unsigned"),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let data = SubjectDataV1::new(ciphertext).map_err(|error| format!("{error:?}"))?;
+    Ok(data.as_bytes().to_vec())
+}
+
+/// A keyring holding a root the registry never registered for the subject.
+fn forged_keyring(world: &World) -> TestResult<SubjectKeyringV1> {
+    let prf = SubjectPrfOutputV1::from_bytes(pattern(0x71));
+    let wrap = SubjectKeyWrapV1::seal(
+        SubjectKeyWrapParamsV1 {
+            subject_id: SUBJECT,
+            epoch: 1,
+            rp_id: "localhost".to_owned(),
+            credential_id: pattern::<16>(0x72).to_vec(),
+            prf_input: pattern(0x73),
+            wrap_salt: pattern(0x74),
+            subkey_salt: pattern(0x75),
+            wrap_nonce: pattern(0x76),
+        },
+        &SubjectRootKeyV1::from_bytes(pattern(0x70)),
+        &prf,
+    )?;
+    let mut keys = world.locked_keys()?;
+    keys.unlock(wrap, &prf)?;
+    Ok(keys)
+}
+
+/// A keyring with the subject's real root, pinned to another signing key.
+fn repinned_keyring(world: &World) -> TestResult<SubjectKeyringV1> {
+    let (other, _) = signing("another-signer");
+    let mut keys = SubjectKeyringV1::new(
+        SUBJECT,
+        world.owner_identity,
+        other.public_verification_key(),
+    )?;
+    keys.unlock(
+        subject_wrap()?,
+        &SubjectPrfOutputV1::from_bytes(pattern(0x11)),
+    )?;
+    Ok(keys)
+}
+
 impl Seed {
     /// A clear `subject.data.v1` Event of the subject with `payload`.
     fn append_raw(&mut self, timeline: TimelineId, payload: Vec<u8>) -> TestResult {
@@ -343,18 +411,22 @@ impl Seed {
 }
 
 impl Seed {
-    fn append(&mut self, timeline: TimelineId, name: &str) -> Result<Event, Refusal> {
-        append_subject_preference_weights(
-            &mut self.store,
-            &mut self.keys,
-            &mut self.nonces,
-            &SubjectDataAppendV1 {
-                timeline_id: timeline,
-                epoch: 1,
-                signing: &self.owner,
-                weights: &weight_set(name),
-            },
-        )
+    /// Commit one value through the owner write API, then reopen the ordinary store.
+    fn append(&mut self, timeline: TimelineId, name: &str) -> TestResult<Event> {
+        // The owner store cannot be installed while the ordinary one is open.
+        let ordinary = std::mem::replace(&mut self.store, SqliteStore::open_in_memory()?);
+        drop(ordinary);
+        let event = self.writer.append(SeedAppendV1 {
+            directory: self.directory.path(),
+            main: MAIN,
+            keys: &mut self.keys,
+            nonces: &mut self.nonces,
+            signing: &self.owner,
+            timeline,
+            plaintext: &weight_set(name),
+        });
+        self.store = reopen_bound_store(&self.directory)?;
+        event
     }
 
     /// A clear Event that is not the subject's field value: another type of
@@ -403,7 +475,9 @@ impl Seed {
     }
 
     fn fork(&mut self, parent: TimelineId, at: u64, name: &str) -> TestResult<TimelineId> {
-        Ok(self.store.fork(parent, Seq::from_u64(at), name)?.id())
+        let child = self.store.fork(parent, Seq::from_u64(at), name)?.id();
+        self.writer.forked(parent, child);
+        Ok(child)
     }
 
     /// Close the ordinary store, create the lookup index on a raw connection and install the namespace.
@@ -955,6 +1029,40 @@ fn an_unparsable_latest_candidate_delivers_integrity_not_a_retry() -> TestResult
         world.read(&mut store, world.timeline),
         field(Err(SubjectFieldReadError::Integrity))
     );
+    closed(store)
+}
+
+#[test]
+fn a_latest_value_this_keyring_cannot_verify_or_open_meets_integrity() -> TestResult {
+    let integrity = || field(Err(SubjectFieldReadError::Integrity));
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    // The matching keyring reads the value; a root the registry never
+    // registered is denied, and a keyring pinned to another signing key trusts
+    // no Event.
+    assert_eq!(world.read(&mut store, timeline), present("first"));
+    assert_eq!(
+        read_as(&mut store, &forged_keyring(&world)?, timeline, SUBJECT),
+        integrity()
+    );
+    assert_eq!(
+        read_as(&mut store, &repinned_keyring(&world)?, timeline, SUBJECT),
+        integrity()
+    );
+    closed(store)?;
+
+    // A well-formed value newer than the signed one, but never signed.
+    let mut seed = self::seed()?;
+    let timeline = seed.timeline;
+    seed.append(timeline, "first")?;
+    let identity = seed.owner_identity;
+    seed.append_raw(timeline, own_field_payload(timeline, identity)?)?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(world.read(&mut store, timeline), integrity());
     closed(store)
 }
 

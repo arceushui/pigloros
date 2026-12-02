@@ -28,6 +28,7 @@ use ulid::Ulid;
 use super::*;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
 use crate::owner_store_installation::install_owner_store_namespace_v1;
+use crate::sqlite::owner_subject_seed::{OwnerSeedWriterV1, SeedAppendV1};
 use crate::sqlite::subject_append_receipts::{
     purge_expired_subject_append_receipts, SubjectAppendMacKeyV1, APPEND_MAC_KEY_FILE_NAME,
 };
@@ -35,9 +36,8 @@ use crate::subject_data_consumer::owner_write::{
     append_owner_subject_field, bind_refusal, operation_key, OwnerSubjectFieldAppendV1,
 };
 use crate::subject_data_consumer::{
-    append_subject_preference_weights, SubjectDataAppendV1, SubjectDataConsumerErrorV1 as Refusal,
-    SubjectKeyringV1, SubjectNonceReservationPortV1, VolatileSubjectNonceLedgerV1,
-    PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG as TAG,
+    SubjectDataConsumerErrorV1 as Refusal, SubjectKeyringV1, SubjectNonceReservationPortV1,
+    VolatileSubjectNonceLedgerV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG as TAG,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -87,8 +87,13 @@ fn open_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
 }
 
-fn bind_mode(store: &mut SqliteStore) -> TestResult {
+fn mode_profile() -> TestResult<GatewayModeProfileRefV1> {
     let profile = GatewayModeProfileRefV1::try_new("owner-subject-append-test", [7; 32])?;
+    Ok(profile)
+}
+
+fn bind_mode(store: &mut SqliteStore) -> TestResult {
+    let profile = mode_profile()?;
     store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
     Ok(())
 }
@@ -101,6 +106,14 @@ fn bind_gate(store: &mut SqliteStore) -> TestResult {
 fn open_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     let mut store = open_store(directory)?;
     bind_mode(&mut store)?;
+    bind_gate(&mut store)?;
+    Ok(store)
+}
+
+/// Open a store whose mode binding an earlier handle already committed.
+fn reopen_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
+    let mut store = open_store(directory)?;
+    store.attach_mode_binding(&mode_profile()?)?;
     bind_gate(&mut store)?;
     Ok(store)
 }
@@ -187,6 +200,7 @@ struct Seed {
     gateway: (SigningKeyMaterial, KeyIdentityV1),
     keys: SubjectKeyringV1,
     nonces: VolatileSubjectNonceLedgerV1,
+    writer: OwnerSeedWriterV1,
 }
 
 fn seeded_registry(
@@ -234,6 +248,7 @@ impl Seed {
         Ok(Self {
             keys: unlocked_keyring(&owner)?,
             nonces: nonce_ledger()?,
+            writer: OwnerSeedWriterV1::new()?,
             store,
             directory,
             timeline,
@@ -297,19 +312,22 @@ fn install_namespace(directory: &tempfile::TempDir) -> TestResult<SubjectStoreFi
 }
 
 impl Seed {
-    /// Commit one value through the ordinary consumer, before installation.
+    /// Commit one value through the owner write API, then reopen the ordinary store.
     fn append(&mut self, timeline: TimelineId, name: &str) -> TestResult<Event> {
-        Ok(append_subject_preference_weights(
-            &mut self.store,
-            &mut self.keys,
-            &mut self.nonces,
-            &SubjectDataAppendV1 {
-                timeline_id: timeline,
-                epoch: 1,
-                signing: &self.owner.0,
-                weights: &weight_set(name),
-            },
-        )?)
+        // The owner store cannot be installed while the ordinary one is open.
+        let ordinary = std::mem::replace(&mut self.store, SqliteStore::open_in_memory()?);
+        drop(ordinary);
+        let event = self.writer.append(SeedAppendV1 {
+            directory: self.directory.path(),
+            main: MAIN,
+            keys: &mut self.keys,
+            nonces: &mut self.nonces,
+            signing: &self.owner.0,
+            timeline,
+            plaintext: &weight_set(name),
+        });
+        self.store = reopen_bound_store(&self.directory)?;
+        event
     }
 
     /// A clear `subject.data.v1` Event of the subject with `payload`.
@@ -326,10 +344,12 @@ impl Seed {
     }
 
     fn fork(&mut self, parent: TimelineId, at: u64, name: &str) -> TestResult<TimelineId> {
-        Ok(self.store.fork(parent, Seq::from_u64(at), name)?.id())
+        let child = self.store.fork(parent, Seq::from_u64(at), name)?.id();
+        self.writer.forked(parent, child);
+        Ok(child)
     }
 
-    /// Close the ordinary store, install the namespace and load a fresh MAC key.
+    /// Close the ordinary store, install the namespace and keep the seeding MAC key.
     fn install(self) -> TestResult<World> {
         let Self {
             store,
@@ -339,12 +359,13 @@ impl Seed {
             gateway,
             keys,
             nonces,
+            writer,
         } = self;
         drop(store);
         let key = install_namespace(&directory)?;
-        let state = private_directory()?;
+        let (state, mac_key) = writer.into_state();
         Ok(World {
-            mac_key: SubjectAppendMacKeyV1::load_or_create(state.path())?,
+            mac_key,
             key,
             state,
             directory,
