@@ -49,7 +49,8 @@ pub(super) struct TerminalCaptureDecision {
     pub(super) running: Option<RunningTimeoutWitness>,
 }
 
-type PendingStop<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type Refresh = Result<Option<RunningTimeoutWitness>, TerminalCaptureError>;
 
 type SystemdExecution =
     AttemptExecution<SystemdVerifiedStart, BoundAttemptCgroup, ResourceEvidence>;
@@ -376,6 +377,7 @@ impl TerminalOwner<'_> {
     ) -> Result<VerifiedTerminalHelper<'a>, TerminalCaptureError> {
         let mut stop_requested = false;
         let mut pending_stop = None;
+        let mut pending_refresh: Option<Pending<'_, Refresh>> = None;
         let start = self
             .running
             .and_then(|witness| instant_at_monotonic(witness.started_at.get()))
@@ -398,9 +400,16 @@ impl TerminalOwner<'_> {
                     stop_requested = true;
                     pending_stop = self.request_payload_stop(schedule)?;
                 }
-                () = poll_stop(&mut pending_stop) => pending_stop = None,
-                _ = refresh.tick(), if !stop_requested => {
-                    self.refresh_running(running, cutoff).await;
+                () = poll_pending(&mut pending_stop) => pending_stop = None,
+                _ = refresh.tick(), if !stop_requested && pending_refresh.is_none() => {
+                    pending_refresh = Some(Box::pin(self.refresh_running(cutoff)));
+                }
+                refreshed = poll_pending(&mut pending_refresh) => {
+                    pending_refresh = None;
+                    let witness = refreshed?;
+                    if let Some(witness) = witness {
+                        *running = Some(witness);
+                    }
                 }
                 helper = try_helper => {
                     let helper = helper?;
@@ -412,9 +421,9 @@ impl TerminalOwner<'_> {
         }
     }
 
-    async fn refresh_running(&self, running: &mut Option<RunningTimeoutWitness>, cutoff: Instant) {
+    async fn refresh_running(&self, cutoff: Instant) -> Refresh {
         let Some(invocation) = self.cgroup.invocation_id() else {
-            return;
+            return Err(TerminalCaptureError::ReleasedInvocation);
         };
         let refresh_by = cutoff.min(Instant::now() + WITNESS_CALL);
         let read = by(
@@ -424,12 +433,13 @@ impl TerminalOwner<'_> {
         )
         .await;
         match read {
-            Ok(Ok(Some(witness))) => *running = Some(witness),
+            Ok(Ok(witness)) => Ok(witness),
             Ok(Err(
-                SystemdUnitResultError::TimeoutConfigurationMismatch
-                | SystemdUnitResultError::InvocationMismatch,
-            )) => *running = None,
-            _ => {}
+                error @ (SystemdUnitResultError::TimeoutConfigurationMismatch
+                | SystemdUnitResultError::StopPostConfigurationMismatch
+                | SystemdUnitResultError::InvocationMismatch),
+            )) => Err(error.into()),
+            _ => Ok(None),
         }
     }
 
@@ -456,7 +466,7 @@ impl TerminalOwner<'_> {
     fn request_payload_stop<'a>(
         &'a self,
         schedule: &mut Option<TerminalDeadlines>,
-    ) -> Result<Option<PendingStop<'a>>, TerminalCaptureError> {
+    ) -> Result<Option<Pending<'a, ()>>, TerminalCaptureError> {
         let release = self
             .release
             .released_observation()
@@ -485,10 +495,10 @@ impl TerminalOwner<'_> {
     }
 }
 
-async fn poll_stop(stop: &mut Option<PendingStop<'_>>) {
-    match stop {
-        Some(stop) => stop.await,
-        None => std::future::pending::<()>().await,
+async fn poll_pending<T>(operation: &mut Option<Pending<'_, T>>) -> T {
+    match operation {
+        Some(future) => future.await,
+        None => std::future::pending().await,
     }
 }
 

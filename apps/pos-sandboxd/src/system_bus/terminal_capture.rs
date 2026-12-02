@@ -313,6 +313,11 @@ pub(crate) async fn by<T>(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "terminal_capture/tests.rs"]
+mod custody_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::future::{pending, ready};

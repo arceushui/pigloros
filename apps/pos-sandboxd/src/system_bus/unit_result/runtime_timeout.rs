@@ -32,6 +32,9 @@ impl SystemdTransientUnitTransport {
         let mut service = snapshot(&proxy, SERVICE_INTERFACE).await?;
         let after = read_unit_state(&proxy).await?;
         let checked_at = witness_time()?;
+        if after.invocation_id != invocation {
+            return Err(SystemdUnitResultError::InvocationMismatch);
+        }
         if before != after {
             return Err(SystemdUnitResultError::StateChanged);
         }

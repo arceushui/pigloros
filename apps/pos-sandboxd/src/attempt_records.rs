@@ -39,6 +39,8 @@ use crate::{
     ResourceEvidence, UnitState, UnverifiedStart,
 };
 
+#[cfg(feature = "test-support")]
+mod qualification_artifact;
 mod qualified;
 use qualified::VerifiedQualification;
 

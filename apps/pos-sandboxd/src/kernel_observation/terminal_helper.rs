@@ -3,7 +3,8 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use rustix::process::{pidfd_send_signal, Signal};
+use rustix::process::pidfd_send_signal;
+use rustix::process::Signal;
 
 use super::{alive, pidfd_exited, AsFd, Errno, KernelObservationError, MainProcess};
 use crate::LauncherFacts;

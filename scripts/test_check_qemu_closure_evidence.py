@@ -570,10 +570,23 @@ LAUNCHER_HEADERS = ("ELF Header:\n  Type:                              EXEC (Exe
                     "Program Headers:\n  Type           Offset   VirtAddr\n  LOAD           0x000000 0x400000\n"
                     "  GNU_STACK      0x000000 0x000000\n\nThere is no dynamic section in this file.\n")
 LAUNCHER_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+D1, D2, D3 = "1" * 64, "2" * 64, "3" * 64
+EXECUTE_REPORT = ("execute\texecuted\noutcome\tCompleted\nattempt\t0123456789abcdef0123456789abcdef\n"
+                  "events\t11,12\nready1\tpresent\n"
+                  "release1\tpresent\n" + f"rqe1\t{D1}\nkoe1\t{D2}\ntermination\t{D3}\nagr1\t{D1}\n"
+                  + f"raw\tagr1\t{D2}\nraw\tspr1\t{D3}\nraw\tspy1\t{D1}\nraw\tsau1\t0\t{D2}\n"
+                  + f"raw\tsau1\t1\t{D3}\noutput\t6\t{D1}\nbundle\tverified\n")
+ATTEMPT_JOURNAL = (
+    f"[ 110.0] {HOST} systemd[1]: "
+    "pigloros-attempt-0123456789abcdef0123456789abcdef.service: Deactivated successfully.\n"
+)
 
 
 def daemon_files() -> dict[str, bytes | str]:
     base = "guest/daemon/start"
+    raw = {name: name.encode() for name in
+           ("agr1", "rqe1", "koe1", "spr1", "spy1", "ready1", "release1", "sau1-0", "sau1-1")}
+    raw["tme2"] = b"\x82\x98\x1d\x64TME2"
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
@@ -587,6 +600,14 @@ def daemon_files() -> dict[str, bytes | str]:
         f"{base}/runtime-properties": RUNTIME_PROPERTIES, f"{base}/runtime-exe": PROVIDER_BINARY + "\n",
         f"{base}/runtime-credentials": RUNTIME_CREDENTIALS,
         f"{base}/runtime-tree": RUNTIME_TREE, f"{base}/runtime-log": RUNTIME_LOG,
+        f"{base}/execute-report": EXECUTE_REPORT, f"{base}/execute-stderr": "",
+        f"{base}/execute-bundle-sha256": "".join(
+            f"{hashlib.sha256(content).hexdigest()}  {name}\n" for name, content in raw.items()),
+        **{f"{base}/execute-bundle/{name}": content for name, content in raw.items()},
+        f"{base}/execute-status": "0\n", f"{base}/attempt-journal": ATTEMPT_JOURNAL,
+        f"{base}/exchange-journal": "", f"{base}/executable-diagnostics": "",
+        f"{base}/leftover-mounts": "",
+        f"{base}/leftover-umount-failures": "",
     }
 
 
@@ -1582,6 +1603,119 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(daemon["binary"], PROVIDER_BINARY)
         self.assertEqual(daemon["properties"]["Type"], "notify")
         self.assertEqual(sorted(daemon["endpoints"]), ["provider-control.sock", "provider-execute.sock"])
+
+    def test_the_execute_evidence_is_the_selectors_own_observation(self):
+        execution = self.verdict()["provider_runtime"]["start"]["execution"]
+        self.assertEqual(execution, {"outcome": "Completed", "events": "11,12"})
+
+    def test_a_leaked_mount_or_a_failed_detach_fails_closed(self):
+        base = "guest/daemon/start"
+        for name in ("leftover-mounts", "leftover-umount-failures"):
+            for content in ("/run/pigloros/sandbox/attempts/x/root erofs\n", "\n", " "):
+                with self.subTest(name=name, content=content):
+                    with self.assertRaisesRegex(checker.EvidenceError, f"left mounts behind \\({name}\\)"):
+                        self.verdict(change=lambda f, n=name, c=content: f.update({f"{base}/{n}": c}))
+
+    def test_the_attempt_unit_line_may_follow_other_lines_of_the_journal(self):
+        noise = f"[ 109.0] {HOST} systemd[1]: Started something.service.\n"
+        journal = noise + ATTEMPT_JOURNAL + noise
+        self.assertEqual(
+            self.verdict(change=lambda f: f.update({"guest/daemon/start/attempt-journal": journal}))
+            ["provider_runtime"]["start"]["execution"]["outcome"], "Completed")
+
+    def test_another_attempt_unit_cannot_supply_the_execute_success_line(self):
+        journal = (
+            f"[ 110.0] {HOST} systemd[1]: "
+            "pigloros-attempt-ffffffffffffffffffffffffffffffff.service: Deactivated successfully.\n"
+        )
+        with self.assertRaisesRegex(checker.EvidenceError, "no Deactivated successfully line"):
+            self.verdict(change=lambda f: f.update({"guest/daemon/start/attempt-journal": journal}))
+
+    def test_execute_fabrication_fails_closed(self):
+        base = "guest/daemon/start"
+        report, journal = f"{base}/execute-report", f"{base}/attempt-journal"
+
+        def edit(old: str, new: str):
+            return lambda f: f.update({report: EXECUTE_REPORT.replace(old, new, 1)})
+
+        zero = "0" * 64
+        changes = [
+            (lambda f: f.pop(report), "malformed daemon record start"),
+            (lambda f: f.pop(journal), "malformed daemon record start"),
+            (lambda f: f.update({f"{base}/execute-status": "1\n"}), "did not execute"),
+            (lambda f: f.update({report: "execute\trefused\tSandboxUnavailable\n"}), "did not execute"),
+            (lambda f: f.update({report: ""}), "did not execute"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "\n"}), "malformed line"),
+            (edit("outcome\tCompleted", "outcome\tCancelled"), "not Completed"),
+            (edit("outcome\tCompleted\n", ""), "not Completed"),
+            (edit("outcome\tCompleted", "outcome\tCompleted\textra"), "not Completed"),
+            (edit("attempt\t0123456789abcdef0123456789abcdef", "attempt\tbad"),
+             "malformed attempt identity"),
+            (edit("attempt\t0123456789abcdef0123456789abcdef\n", ""), "no valid attempt identity"),
+            (edit("ready1\tpresent", "ready1\tabsent"), "no ready1"),
+            (edit("release1\tpresent", "release1\tabsent"), "no release1"),
+            (edit("release1\tpresent\n", ""), "no release1"),
+            *[(edit(f"{key}\t{digest}", f"{key}\t{bad}"), f"no nonzero digest for {key}")
+              for key, digest in (("rqe1", D1), ("koe1", D2), ("termination", D3), ("agr1", D1))
+              for bad in (zero, "x", D1[:-1], "A" * 64)],
+            *[(edit(f"raw\t{key}\t{digest}", f"raw\t{key}\t{zero}"), f"no nonzero digest for raw {key}")
+              for key, digest in (("agr1", D2), ("spr1", D3), ("spy1", D1))],
+            (edit("raw\tspy1\t" + D1 + "\n", ""), "no nonzero digest for raw spy1"),
+            (edit(f"raw\tsau1\t0\t{D2}\nraw\tsau1\t1\t{D3}\n", ""), "no SAU1 record"),
+            (edit(f"raw\tsau1\t0\t{D2}", f"raw\tsau1\tbad\t{D2}"), "unknown key"),
+            (edit(f"raw\tsau1\t0\t{D2}", f"raw\tsau1\t0\t{zero}"), "no nonzero digest for raw sau1 0"),
+            (edit("events\t11,12\n", ""), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\t"), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\t11,12\textra"), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\tgarbage"), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\t12,11"), "invalid lifecycle events"),
+            (edit(f"raw\tsau1\t1\t{D3}\n", ""), "one raw SAU1 record per event"),
+            (edit(f"raw\tsau1\t1\t{D3}", f"raw\tsau1\t1\t{D3}\nraw\tsau1\t2\t{D1}"),
+             "one raw SAU1 record per event"),
+            (edit(f"output\t6\t{D1}\n", ""), "no nonempty output"),
+            (edit(f"output\t6\t{D1}", f"output\t0\t{D1}"), "no nonempty output"),
+            (edit("bundle\tverified\n", ""), "did not verify the terminal bundle"),
+            (lambda f: f.pop(f"{base}/execute-bundle/tme2"), "execute bundle is incomplete"),
+            (lambda f: f.update({f"{base}/execute-bundle/tme2": b"tampered"}), "differs from its recorded hash"),
+            # An `agr1` line is not satisfied by `raw agr1` alone, nor the other way round.
+            (edit(f"agr1\t{D1}\nraw", "raw"), "no nonzero digest for agr1"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "outcome\tCompleted\n"}), "malformed or repeated"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "execute\texecuted\n"}), "malformed or repeated"),
+            # A digest line holds exactly one digest, matched whole.
+            (edit(f"rqe1\t{D1}", f"rqe1\t{D1}\t{D1}"), "no nonzero digest for rqe1"),
+            (edit(f"koe1\t{D2}", f"koe1\tx{D2}"), "no nonzero digest for koe1"),
+            (edit(f"koe1\t{D2}", f"koe1\t{D2}0"), "no nonzero digest for koe1"),
+            (edit(f"koe1\t{D2}", f"koe1\t{D2}\n"), "malformed line"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "stray\n"}), "malformed or repeated"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "mystery\tvalue\n"}),
+             "unknown key"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "raw\tmystery\t" + D1 + "\n"}),
+             "unknown key"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "output\t0\tbad\n"}),
+             "malformed or repeated line"),
+            (lambda f: f.update({
+                report: EXECUTE_REPORT.replace("raw\tsau1\t1\t" + D3, "raw\tsau1\t2\t" + D3)
+            }), "one raw SAU1 record per event"),
+            (lambda f: f.update({journal: ""}), "no Deactivated successfully"),
+            (lambda f: f.update({journal: DEACTIVATED}), "no Deactivated successfully"),
+            (lambda f: f.update({
+                journal: f"[ 110.0] {HOST} systemd[1]: systemd-sysctl.service: Deactivated successfully.\n"
+            }), "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("successfully", "with result")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("systemd[1]", "other[7]")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("systemd[1]", "systemd[2]")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("successfully.", "successfully.x")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("successfully.", "successfully")}),
+             "no Deactivated successfully"),
+        ]
+        for change, message in changes:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(checker.EvidenceError, re.escape(message)):
+                    self.verdict(change=change)
 
     def test_provider_runtime_fabrication_fails_closed(self):
         base = "guest/daemon/start"

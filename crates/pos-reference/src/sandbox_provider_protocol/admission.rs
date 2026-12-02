@@ -1442,7 +1442,8 @@ impl SelectorGrantCommitment {
 
     /// The original inputs that reproduced ELM1 when the grant was admitted.
     #[cfg(unix)]
-    pub(crate) fn effective_limit_record<'a>(
+    #[must_use]
+    pub fn effective_limit_record<'a>(
         &'a self,
         provider: &'a AdmittedSandboxProvider,
     ) -> EffectiveLimitRecord<'a> {

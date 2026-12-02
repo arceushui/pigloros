@@ -754,6 +754,7 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
     let mut expected = vec![
         "execute\texecuted".to_owned(),
         format!("outcome\t{:?}", result.outcome),
+        format!("attempt\t{:032x}", u128::from_be_bytes(result.attempt_id)),
         format!(
             "events\t{}",
             result
@@ -773,7 +774,10 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
             "koe1\t{}",
             lower_hex_of(&receipt.kernel_observation_evidence)
         ),
-        format!("tme1\t{}", lower_hex_of(&receipt.termination_evidence)),
+        format!(
+            "termination\t{}",
+            lower_hex_of(&receipt.termination_evidence)
+        ),
         format!("agr1\t{}", lower_hex_of(&execution.agr1_digest())),
         format!("raw\tagr1\t{}", digest_hex(&fixture.agr1)),
         format!("raw\tspr1\t{}", digest_hex(&fixture.spr1)),

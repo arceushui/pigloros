@@ -63,6 +63,8 @@ class Shell:
         environment = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
         # writeShellApplication runs the collector with the same options.
         prelude = "set -o errexit -o nounset -o pipefail\n" if source == COLLECTOR else ""
+        if source == COLLECTOR:
+            script = f'TERMINAL_QUALIFICATION_ROOT="{self.bin.parent}/terminal-qualification"\n{script}'
         return subprocess.run(["bash", "-c", f'{prelude}source "{source}"\n{script}'], env=environment,
                               capture_output=True, text=True, check=False)
 

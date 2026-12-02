@@ -17,6 +17,11 @@ pub(super) struct VerifiedQualification {
 }
 
 impl VerifiedQualification {
+    #[cfg(feature = "test-support")]
+    pub(super) const fn ready(&self) -> Option<&LauncherReady> {
+        self.ready.as_ref()
+    }
+
     pub(super) fn first(
         records: &AttemptRecords,
         grant: &IssuedGrant,

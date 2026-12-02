@@ -187,6 +187,10 @@ impl RetainedResponse {
 /// reading G2, Redmine #443 journal 22723).
 #[derive(Debug, thiserror::Error)]
 pub enum ResponseFault {
+    /// The qualification guest could not export its verified raw evidence.
+    #[cfg(feature = "test-support")]
+    #[error("could not export the verified qualification bundle")]
+    QualificationArtifact(#[source] std::io::Error),
     /// The attempt's records could not be assembled.
     #[error(transparent)]
     Evidence(#[from] EvidenceFault),

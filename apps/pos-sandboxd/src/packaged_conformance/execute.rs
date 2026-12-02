@@ -41,6 +41,8 @@ use pos_reference::selector::installation::InstalledSelectorState;
 
 use super::{report_line, ConformanceError};
 
+mod qualified;
+
 /// The file the stager writes the SPX1 request to, and this mode reads.
 pub(super) const SPX1_FILE: &str = "spx1";
 /// The file of the EVR1 evaluation.
@@ -115,6 +117,27 @@ pub(super) fn run_execute(
             .map_err(refused)?;
     let client =
         GuestProviderClient::for_admitted_provider(&admitted, case.main_pid).map_err(refused)?;
+    if crate::QUALIFY_TERMINAL_EVIDENCE {
+        let mut execution = client
+            .execute_when_open(
+                admitted.provider(),
+                &grant,
+                &GuestExecuteJob {
+                    evaluation: &case.evaluation,
+                    spx1: &case.spx1,
+                },
+                &mut Cursor::new(case.input),
+                &GuestInstantClock::start(),
+                EXECUTE_WINDOW,
+            )
+            .map_err(refused)?;
+        let pid = u32::try_from(case.main_pid.get()).map_err(refused)?;
+        qualified::check(admitted.provider(), &grant, &execution, pid)?;
+        for line in execution.report().map_err(refused)? {
+            report_line(report, &line)?;
+        }
+        return report_line(report, "bundle\tverified");
+    }
     client
         .execute_report(
             admitted.provider(),

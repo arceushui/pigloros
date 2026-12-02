@@ -197,7 +197,10 @@ DAEMON_STAGE_FILES = {"stage-report", "stage-stderr", "stage-status", "start-sta
 # `start-state` and `start-journal` are diagnostics: required to exist, and read only to explain
 # a failed start.
 DAEMON_RUNTIME_FILES = {"runtime-properties", "runtime-credentials", "runtime-exe", "runtime-tree",
-                        "runtime-log", "provider-sha256", "start-state", "start-journal"}
+                        "runtime-log", "provider-sha256", "start-state", "start-journal",
+                        "execute-report", "execute-stderr", "execute-status", "attempt-journal",
+                        "exchange-journal", "leftover-mounts", "leftover-umount-failures",
+                        "executable-diagnostics", "execute-bundle", "execute-bundle-sha256"}
 # R11 5.2 gives the unit no environment, no descriptor and no credential. These environment and
 # descriptor lists must be empty or omitted (systemctl show omits some empty lists); the
 # credential lists cannot be read that way and are checked through `runtime-credentials`
@@ -216,6 +219,19 @@ RUNTIME_STOPPED = re.compile(
     r"^\[[^\]]+\] \S+ systemd\[1\]: Stopping [^\n]*\n(?:[^\n]*\n)*?"
     r"\[[^\]]+\] \S+ systemd\[1\]: piglor-sandbox-runtime\.service: Deactivated successfully\.$",
     re.M)
+# The selector client's report of one execute exchange (`pos-sandboxd-conformance execute`): one
+# tab-separated line per observation, each key matched exactly (`agr1` is the execution's
+# authenticated digest, `raw agr1` the BLAKE3 of the raw signed bytes: different lines). These
+# are the selector's own observations. The pidfd-anchored /proc procedure that observed the
+# attempt unit is proven only by ReleaseV1 having been sent, a barrier that needed it; nothing
+# more is claimed. TME2 and KOE1 are provided separately from the selector report.
+EXECUTE_DIGESTS = ("rqe1", "koe1", "termination", "agr1")
+EXECUTE_RAW = ("agr1", "spr1", "spy1")
+HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
+# A Completed SPY1 has exactly the ReadyV1 and ReleaseV1 events, in that order.
+COMPLETED_EVENTS = ("11", "12")
+# PID 1's line for the exact attempt unit derived from the SPY1 identity.
+# "Deactivated successfully" is what systemd v260.5 says for Result=success.
 PROVIDER_BINARY_PATH = re.compile(r"/var/lib/pigloros/sandbox/providers/[0-9a-f]{64}")
 RUNTIME_UNIT_PROPERTIES = {
     "Id": "piglor-sandbox-runtime.service", "ActiveState": "active", "SubState": "running",
@@ -1402,6 +1418,114 @@ def check_network_case(evidence: Evidence, name: str, value: str, init: tuple[st
             "routes6": require_loopback_routes(evidence, f"{base}/routes6", ROUTES6_ALLOWED)}
 
 
+def execute_observations(report: list[str]) -> dict[tuple[str, ...], list[str]]:
+    """Parse the closed execute report, including indexed raw SAU1 digests."""
+    seen: dict[tuple[str, ...], list[str]] = {}
+    for line in report:
+        fields = line.split("\t")
+        if not fields or not fields[0]:
+            raise EvidenceError(f"the execute report has a malformed line: {line!r}")
+        width = 3 if fields[0] == "raw" and fields[1:2] == ["sau1"] else 2 if fields[0] == "raw" else 1
+        key = tuple(fields[:width])
+        if len(fields) <= width or key in seen:
+            raise EvidenceError(f"the execute report has a malformed or repeated line: {line!r}")
+        if key not in {
+            ("execute",), ("outcome",), ("attempt",), ("events",), ("ready1",), ("release1",), ("bundle",),
+            ("rqe1",), ("koe1",), ("termination",), ("agr1",), ("output",),
+            ("raw", "agr1"), ("raw", "spr1"), ("raw", "spy1"),
+        } and not (
+            len(key) == 3 and key[:2] == ("raw", "sau1")
+            and re.fullmatch(r"0|[1-9][0-9]*", key[2])
+        ):
+            raise EvidenceError(f"the execute report has an unknown key: {line!r}")
+        values = fields[width:]
+        if key == ("attempt",) and (
+            len(values) != 1 or not re.fullmatch(r"[0-9a-f]{32}", values[0])
+        ):
+            raise EvidenceError(f"the execute report has a malformed attempt identity: {line!r}")
+        if key == ("output",) and (
+            len(values) != 2
+            or not re.fullmatch(r"0|[1-9][0-9]*", values[0])
+            or not HEX_DIGEST.fullmatch(values[1])
+            or values[1] == "0" * 64
+        ):
+            raise EvidenceError(f"the execute report has a malformed output line: {line!r}")
+        seen[key] = values
+    return seen
+
+
+def check_execute(evidence: Evidence, base: str, name: str) -> dict:
+    """The selector client saw a Completed attempt, ReadyV1 and ReleaseV1, and nonzero digests."""
+    report = evidence.text(f"{base}/execute-report").splitlines()
+    if evidence.line(f"{base}/execute-status") != "0" or report[:1] != ["execute\texecuted"]:
+        raise EvidenceError(f"the {name} execute exchange did not execute: {report[:1]}; stderr: "
+                            f"{evidence.text(f'{base}/execute-stderr').strip()[:400]!r}")
+    seen = execute_observations(report)
+    if seen.get(("outcome",)) != ["Completed"]:
+        raise EvidenceError(f"the {name} attempt outcome is {seen.get(('outcome',))}, not Completed")
+    for ordinal in ("ready1", "release1"):
+        if seen.get((ordinal,)) != ["present"]:
+            raise EvidenceError(f"the {name} receipt has no {ordinal}: {seen.get((ordinal,))}")
+    events = seen.get(("events",))
+    if events != [",".join(COMPLETED_EVENTS)]:
+        raise EvidenceError(f"the {name} Completed execute report has invalid lifecycle events")
+    for key in EXECUTE_DIGESTS + tuple(("raw", raw) for raw in EXECUTE_RAW):
+        key = (key,) if isinstance(key, str) else key
+        value = seen.get(key, [""])
+        if len(value) != 1 or not HEX_DIGEST.fullmatch(value[0]) or value[0] == "0" * 64:
+            raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
+    sau1_keys = [key for key in seen if key[:2] == ("raw", "sau1")]
+    if not sau1_keys:
+        raise EvidenceError(f"the {name} execute report names no SAU1 record or no events")
+    if {key[2] for key in sau1_keys} != {str(index) for index in range(len(COMPLETED_EVENTS))}:
+        raise EvidenceError(f"the {name} execute report needs one raw SAU1 record per event in order")
+    for key in sau1_keys:
+        value = seen[key]
+        if len(value) != 1 or not HEX_DIGEST.fullmatch(value[0]) or value[0] == "0" * 64:
+            raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
+    output = seen.get(("output",))
+    if output is None or output[0] == "0":
+        raise EvidenceError(f"the {name} Completed fixture has no nonempty output")
+    attempt = seen.get(("attempt",))
+    if attempt is None or attempt[0] == "0" * 32:
+        raise EvidenceError(f"the {name} execute report has no valid attempt identity")
+    if seen.get(("bundle",)) != ["verified"]:
+        raise EvidenceError(f"the {name} selector did not verify the terminal bundle")
+    check_execute_bundle(evidence, base)
+    unit = f"pigloros-attempt-{attempt[0]}.service"
+    deactivated = re.compile(
+        rf"^\[[^\]]+\] \S+ systemd\[1\]: {re.escape(unit)}: Deactivated successfully\.$", re.M
+    )
+    if not deactivated.search(evidence.text(f"{base}/attempt-journal")):
+        raise EvidenceError(
+            f"the {name} attempt unit {unit} has no Deactivated successfully line from systemd[1]"
+        )
+    return {"outcome": "Completed", "events": events[0]}
+
+
+def check_execute_bundle(evidence: Evidence, base: str) -> None:
+    path = f"{base}/execute-bundle"
+    directory = evidence.root / path
+    expected = {"agr1", "rqe1", "koe1", "tme2", "spr1", "spy1", "ready1", "release1",
+                "sau1-0", "sau1-1"}
+    if not directory.is_dir() or {entry.name for entry in directory.iterdir()} != expected:
+        raise EvidenceError("the execute bundle is incomplete or contains unexpected records")
+    hashes = {}
+    for line in evidence.text(f"{base}/execute-bundle-sha256").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([a-z0-9-]+)", line)
+        if not match or match[2] in hashes:
+            raise EvidenceError("the execute bundle has malformed or repeated hashes")
+        hashes[match[2]] = match[1]
+    if set(hashes) != expected:
+        raise EvidenceError("the execute bundle hashes do not cover exactly its records")
+    for name, digest in hashes.items():
+        raw = evidence.raw(f"{path}/{name}")
+        if not raw or hashlib.sha256(raw).hexdigest() != digest:
+            raise EvidenceError(f"the execute bundle record {name} differs from its recorded hash")
+    if not evidence.raw(f"{path}/tme2").startswith(b"\x82\x98\x1d\x64TME2"):
+        raise EvidenceError("the execute bundle has no TME2 record")
+
+
 def check_daemon_case(evidence: Evidence, name: str) -> dict:
     """The composed runtime started as exactly the staged provider binary and was stopped."""
     base = f"guest/daemon/{name}"
@@ -1454,6 +1578,13 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
         raise EvidenceError(f"the {name} runtime unit did not stop with Result=success: "
                             f"{failures or 'no Stopping and Deactivated successfully lines from systemd[1]'}; "
                             f"log: {log.strip()[-600:]!r}")
+    execution = check_execute(evidence, base, name)
+    # A mount that outlives the runtime is a leak; the collector writes both files empty when
+    # nothing leaked and every detach succeeded.
+    for leftover in ("leftover-mounts", "leftover-umount-failures"):
+        if evidence.text(f"{base}/{leftover}") != "":
+            raise EvidenceError(f"the {name} runtime left mounts behind ({leftover}): "
+                                f"{evidence.text(f'{base}/{leftover}').strip()[:400]!r}")
     tree = {}
     for line in evidence.text(f"{base}/runtime-tree").splitlines():
         path, kind, mode = tab_fields(line, 3, "runtime-tree")
@@ -1467,7 +1598,8 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
     loose = sorted(path for path, (kind, mode) in tree.items() if kind == "d" and mode != DIRECTORY_MODE)
     if loose:
         raise EvidenceError(f"the {name} runtime directories {loose} are not mode {DIRECTORY_MODE}")
-    return {"binary": binary, "properties": unit, "endpoints": {e: tree[e] for e in RUNTIME_ENDPOINTS}}
+    return {"binary": binary, "properties": unit, "execution": execution,
+            "endpoints": {e: tree[e] for e in RUNTIME_ENDPOINTS}}
 
 
 def check_credentials(evidence: Evidence, path: str, name: str) -> None:
