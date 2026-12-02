@@ -39,8 +39,10 @@
 //! It re-arms only the `F_q` shares a pre-execution `SetReason` spent
 //! (R15.3(6)).
 //!
-//! The reset runs under the context guard, and its trust evaluation reads
-//! T's committed host Tick under it.
+//! The reset, the `SetReason` and both Aborts run under the context-wide
+//! operation guard: a call on a latched context gives 17, and one that finds
+//! another call active gives 15, both before any other check. The reset's
+//! trust evaluation reads T's committed host Tick under it.
 //!
 //! The commit advances the inventory generation once, as every committed
 //! control does. The reset's CAV1, CAU1, metadata key and sealed records are
