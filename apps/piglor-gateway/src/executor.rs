@@ -8,6 +8,7 @@ use crate::{
         DenialEvidenceBatch, DenialEvidenceReceipt, GatewayAuthorization,
         GatewayAuthorizationDecision, GatewayAuthorizationError,
     },
+    consent_read::ConsentHistoryItem,
     host_timelines::HostTimelinesV1,
     AdmittedAction, EventNotice,
 };
@@ -56,8 +57,10 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 mod action_admission;
+mod consent_history;
 
 use action_admission::GatewayActionAdmission;
+use consent_history::execute_consent_history_read;
 
 pub(crate) const QUEUE_CAPACITY: usize = 64;
 pub(crate) const RESERVED_WRITE_CAPACITY: usize = 8;
@@ -470,6 +473,11 @@ enum Command {
         expected_generation: Option<ErasureReferenceV1>,
         reply: oneshot::Sender<Result<ProtectedReadPage, StoreExecutorError>>,
     },
+    ReadConsentHistory {
+        timeline: TimelineId,
+        bounds: EventReadBounds,
+        reply: oneshot::Sender<Result<Vec<ConsentHistoryItem>, StoreExecutorError>>,
+    },
     Append {
         timeline: TimelineId,
         drafts: Vec<EventDraft>,
@@ -543,6 +551,7 @@ impl Command {
         match self {
             Self::RootCount { .. }
             | Self::Read { .. }
+            | Self::ReadConsentHistory { .. }
             | Self::ProtectedLogicalHead { .. }
             | Self::ErasureStatus { .. } => true,
             #[cfg(test)]
@@ -1807,6 +1816,17 @@ impl StoreExecutor {
             bounds,
             expected_generation,
             reply,
+        })
+    }
+    pub(crate) async fn read_consent_history(
+        &self,
+        timeline: TimelineId,
+        bounds: EventReadBounds,
+    ) -> Result<Vec<ConsentHistoryItem>, StoreExecutorError> {
+        submit!(self, |reply| Command::ReadConsentHistory {
+            timeline,
+            bounds,
+            reply
         })
     }
     pub(crate) async fn append(
@@ -3137,6 +3157,9 @@ fn expire_command_impl(command: Command) {
         Command::Read { reply, .. } => {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
         }
+        Command::ReadConsentHistory { reply, .. } => {
+            drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
+        }
         Command::Append { reply, .. } => {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
         }
@@ -3313,6 +3336,11 @@ fn execute_command_impl(state: &mut ExecutorState, command: Command) -> CommandE
             expected_generation,
             reply,
         } => execute_read_page_command(state, timeline, range, bounds, expected_generation, reply),
+        Command::ReadConsentHistory {
+            timeline,
+            bounds,
+            reply,
+        } => execute_consent_history_read(state, timeline, bounds, reply),
         Command::Append {
             timeline,
             drafts,

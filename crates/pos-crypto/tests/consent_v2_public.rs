@@ -1,10 +1,10 @@
 //! CGV1 tests use literal vectors and independent ciborium encoding.
 
 use ciborium::Value;
-use pos_core::EntityId;
+use pos_core::{ConsentPolicyV2, EntityId};
 use pos_crypto::consent_v2::{
-    consent_purpose_digest, consent_purpose_plaintext, ConsentGrantedV2, ConsentPolicyV2,
-    ConsentV2Error, CONSENT_GRANTED_V2_EVENT_TYPE, MAX_CONSENT_V2_BYTES,
+    consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
+    ConsentGrantedV2, ConsentV2Error, CONSENT_GRANTED_V2_EVENT_TYPE, MAX_CONSENT_V2_BYTES,
 };
 use pos_crypto::subject_ciphertext::{SubjectCiphertextErrorV1, SubjectCiphertextV1};
 use ulid::Ulid;
@@ -83,7 +83,7 @@ fn accepted_vector_preserves_all_clear_policy_without_keys() -> TestResult {
     let payload = ConsentGrantedV2::new(policy, ciphertext.clone())?;
     assert_eq!(payload.as_bytes(), encode(&outer()?)?);
     assert_eq!(payload.public_header(), hex(HEADER)?);
-    assert_eq!(policy.public_header()?, hex(HEADER)?);
+    assert_eq!(consent_policy_public_header(&policy)?, hex(HEADER)?);
     assert_eq!(payload.policy(), &policy);
     assert_eq!(payload.encrypted_purpose(), &ciphertext);
     assert_eq!(ciphertext.event_type(), CONSENT_GRANTED_V2_EVENT_TYPE);
@@ -115,7 +115,7 @@ fn permits_v1_policy_extremes_without_changing_session_or_expiry_semantics() -> 
     assert_eq!(payload.policy(), &expected);
     values.remove(5);
     assert_eq!(payload.public_header(), encode(&values)?);
-    assert_eq!(expected.public_header()?, encode(&values)?);
+    assert_eq!(consent_policy_public_header(&expected)?, encode(&values)?);
     let mut no_modalities = outer()?;
     no_modalities[6] = Value::Integer(0.into());
     assert_eq!(
@@ -177,7 +177,10 @@ fn rejects_every_invalid_clear_policy_and_numeric_overflow() -> TestResult {
             ..policy()
         },
     ] {
-        assert_eq!(bad.public_header(), Err(ConsentV2Error::InvalidPolicy));
+        assert_eq!(
+            consent_policy_public_header(&bad),
+            Err(ConsentV2Error::InvalidPolicy)
+        );
         assert_eq!(
             ConsentGrantedV2::new(bad, SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?),
             Err(ConsentV2Error::InvalidPolicy)

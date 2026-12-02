@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use pos_core::owner_consent_v2_permit::mint_owner_consent_v2_permit;
 use pos_core::{
-    ConsentAuthority, ErasureContainmentGateV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1,
-    PreparedSubjectAppendAuthorizationV1, Seq, TimelineEventEnvelopeV1, TimelineId,
+    ConsentAuthority, ConsentPolicyV2, ErasureContainmentGateV1, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1,
+    OwnerIdV1, PreparedSubjectAppendAuthorizationV1, Seq, TimelineEventEnvelopeV1, TimelineId,
 };
-use pos_crypto::consent_v2::{consent_purpose_digest, consent_purpose_plaintext, ConsentPolicyV2};
+use pos_crypto::consent_v2::{
+    consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
+};
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
@@ -790,7 +792,7 @@ fn forged(
         &subkey,
         1,
         &context,
-        &policy.public_header()?,
+        &consent_policy_public_header(&policy)?,
         "purpose",
         &purpose,
     )?;

@@ -1,0 +1,173 @@
+//! Signed consent Timelines for the verified-read tests.
+
+use std::sync::Arc;
+
+use pos_core::{
+    clock::WallTime, store::EventStore, CanonicalBytes, ConsentPolicyV2, CoreError, EntityId,
+    ErasureContainmentGateV1, Event, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
+    KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, Seq, TimelineEventEnvelopeInputV1,
+    TimelineEventEnvelopeV1, TimelineId,
+};
+use pos_crypto::{
+    consent_v2::{consent_policy_public_header, consent_purpose_plaintext, ConsentGrantedV2},
+    key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
+    signing::generate_keypair,
+    subject_ciphertext::SubjectCiphertextV1,
+    subject_key::{
+        SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
+        SubjectRootKeyV1,
+    },
+};
+
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+pub(crate) const OWNER: &str = "piglor-owner";
+
+/// One signing identity with its private material.
+pub(crate) struct Signer {
+    pub(crate) identity: KeyIdentityV1,
+    material: SigningKeyMaterial,
+}
+
+pub(crate) fn signer(owner: &'static str, epoch: u64) -> Signer {
+    signer_with_role(owner, KeyRoleV1::TimelineIntegritySigning, epoch)
+}
+
+pub(crate) fn signer_with_role(owner: &'static str, role: KeyRoleV1, epoch: u64) -> Signer {
+    let (secret, _) = generate_keypair();
+    Signer {
+        identity: KeyIdentityV1::new(owner, role, epoch),
+        material: SigningKeyMaterial::new(secret),
+    }
+}
+
+impl Signer {
+    pub(crate) const fn public_key(&self) -> PublicKey {
+        self.material.public_verification_key()
+    }
+
+    pub(crate) const fn registration(&self) -> KeyRegistrationV1 {
+        let digest = self.material.material_digest();
+        KeyRegistrationV1::new(self.identity, digest, Some(self.public_key()))
+    }
+}
+
+/// A store holding one consent Timeline and the registry that signed it.
+pub(crate) struct Ledger<S> {
+    pub(crate) store: S,
+    pub(crate) registry: KeyRegistryStateV1,
+    pub(crate) timeline: TimelineId,
+}
+
+pub(crate) fn new_ledger<S: EventStore>(
+    mut store: S,
+    signers: &[&Signer],
+) -> TestResult<Ledger<S>> {
+    let mut registry = KeyRegistryStateV1::new();
+    for signer in signers {
+        registry.register_key(signer.registration())?;
+    }
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    store.save_key_registry(&registry)?;
+    let timeline = store.create_timeline("consent")?.id();
+    Ok(Ledger {
+        store,
+        registry,
+        timeline,
+    })
+}
+
+impl<S: EventStore> Ledger<S> {
+    /// Append a signed Event; `signer` must be the active identity.
+    pub(crate) fn append(
+        &mut self,
+        signer: &Signer,
+        entity: EntityId,
+        kind: &str,
+        body: Vec<u8>,
+    ) -> TestResult<Event> {
+        let material = &signer.material;
+        let mut sign = |authorized: &mut KeyRegistryStateV1,
+                        envelope: &TimelineEventEnvelopeV1,
+                        payload: &CanonicalBytes| {
+            sign_timeline_event_for_registered_role(authorized, material, envelope, payload)
+                .map_err(|error| CoreError::Storage(error.to_string()))
+        };
+        let draft = EventDraft::new(entity, Kind::new(kind), CanonicalBytes::from_vec(body));
+        let event = self.store.append_timeline_signed_authorized(
+            self.timeline,
+            &self.registry,
+            draft,
+            signer.identity,
+            signer.material.material_digest(),
+            signer.public_key(),
+            &mut sign,
+        )?;
+        Ok(event)
+    }
+
+    /// Register `next` as the active identity, retaining earlier keys.
+    pub(crate) fn rotate(&mut self, next: &Signer) -> TestResult {
+        self.registry.register_key(next.registration())?;
+        self.store.save_key_registry(&self.registry)?;
+        Ok(())
+    }
+}
+
+/// The clear policy of a grant of `subject` to `grantee` at `grant_seq`.
+pub(crate) const fn policy(
+    subject: EntityId,
+    grantee: EntityId,
+    grant_seq: u64,
+) -> ConsentPolicyV2 {
+    ConsentPolicyV2 {
+        subject_id: subject,
+        grantee_id: grantee,
+        purpose_digest: [5; 32],
+        modalities: 3,
+        min_geo_resolution: 1,
+        fork_permitted: false,
+        export_permitted: true,
+        retention_days: 30,
+        expiry_secs: 0,
+        grant_seq,
+    }
+}
+
+/// The exact payload of an encrypted grant naming `policy`.
+pub(crate) fn grant_payload(policy: ConsentPolicyV2) -> TestResult<Vec<u8>> {
+    let purpose = consent_purpose_plaintext("demo")?;
+    let root = SubjectRootKeyV1::from_bytes([7; 32]);
+    let wrap = SubjectKeyWrapV1::seal(
+        SubjectKeyWrapParamsV1 {
+            subject_id: policy.subject_id,
+            epoch: 1,
+            rp_id: "localhost".to_owned(),
+            credential_id: vec![9; 16],
+            prf_input: [1; 32],
+            wrap_salt: [2; 32],
+            subkey_salt: [3; 32],
+            wrap_nonce: [4; 12],
+        },
+        &root,
+        &SubjectPrfOutputV1::from_bytes([8; 32]),
+    )?;
+    let subkey = wrap.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?;
+    let context = TimelineEventEnvelopeInputV1 {
+        identity: KeyIdentityV1::new(OWNER, KeyRoleV1::TimelineIntegritySigning, 1),
+        origin_timeline_id: TimelineId::new(),
+        event_id: EventId::new(),
+        origin_logical_seq: Seq::from_u64(policy.grant_seq),
+        entity_id: policy.subject_id,
+        event_type: Kind::new("consent.granted.v1"),
+        schema_version: 1,
+        wall_time: WallTime::from_micros(1),
+        causation_id: None,
+        correlation_id: None,
+    };
+    let header = consent_policy_public_header(&policy)?;
+    let ciphertext =
+        SubjectCiphertextV1::encrypt(&subkey, 1, &context, &header, "purpose", &purpose)?;
+    let grant = ConsentGrantedV2::new(policy, ciphertext)?;
+    Ok(grant.as_bytes().to_vec())
+}

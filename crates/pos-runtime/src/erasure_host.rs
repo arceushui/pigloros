@@ -8,6 +8,7 @@ mod local_lifecycle;
 mod local_owner;
 #[cfg(target_os = "linux")]
 mod local_projection;
+mod signed_range_read;
 mod subject_export_reads;
 mod world_replay_read;
 

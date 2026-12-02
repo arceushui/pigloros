@@ -6,7 +6,7 @@
 //! issues capabilities nor decrypts purpose; locked or destroyed purpose
 //! cannot change the clear policy it represents.
 
-use pos_core::{consent::MAX_PURPOSE_BYTES, EntityId};
+use pos_core::{consent::MAX_PURPOSE_BYTES, ConsentPolicyV2, EntityId};
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -54,53 +54,26 @@ impl StrictCborError for ConsentV2Error {
     }
 }
 
-/// The clear fields of a grant. These values alone confer no authority.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConsentPolicyV2 {
-    /// The non-nil subject and committed Event entity.
-    pub subject_id: EntityId,
-    /// The non-nil grantee.
-    pub grantee_id: EntityId,
-    /// The unkeyed digest of the purpose plaintext, see [`consent_purpose_digest`].
-    pub purpose_digest: [u8; 32],
-    /// The four modality bits.
-    pub modalities: u8,
-    /// 0 = no floor, 1 = the ADR-026 geographic floor.
-    pub min_geo_resolution: u8,
-    /// Whether the grant permits a Fork.
-    pub fork_permitted: bool,
-    /// Whether the grant permits export.
-    pub export_permitted: bool,
-    /// 0 remains session-only.
-    pub retention_days: u16,
-    /// 0 remains no expiry.
-    pub expiry_secs: u32,
-    /// The positive committed logical sequence and first-commit origin sequence.
-    pub grant_seq: u64,
+/// Encode all twelve clear fields of `policy`, omitting only encrypted purpose.
+/// Use these exact bytes as SDC1's public header before encryption.
+///
+/// # Errors
+/// Rejects nil IDs, unknown modality bits, an unsupported geographic
+/// floor, or a zero grant sequence.
+pub fn consent_policy_public_header(policy: &ConsentPolicyV2) -> Result<Vec<u8>, ConsentV2Error> {
+    validate_policy(policy).map(|()| encode_header(policy))
 }
 
-impl ConsentPolicyV2 {
-    /// Encode all twelve clear fields, omitting only encrypted purpose.
-    /// Use these exact bytes as SDC1's public header before encryption.
-    ///
-    /// # Errors
-    /// Rejects nil IDs, unknown modality bits, an unsupported geographic
-    /// floor, or a zero grant sequence.
-    pub fn public_header(&self) -> Result<Vec<u8>, ConsentV2Error> {
-        self.validate().map(|()| encode_header(self))
-    }
-
-    fn validate(&self) -> Result<(), ConsentV2Error> {
-        if self.subject_id.inner().to_bytes() == [0; 16]
-            || self.grantee_id.inner().to_bytes() == [0; 16]
-            || self.modalities & !0x0f != 0
-            || self.min_geo_resolution > 1
-            || self.grant_seq == 0
-        {
-            Err(ConsentV2Error::InvalidPolicy)
-        } else {
-            Ok(())
-        }
+fn validate_policy(policy: &ConsentPolicyV2) -> Result<(), ConsentV2Error> {
+    if policy.subject_id.inner().to_bytes() == [0; 16]
+        || policy.grantee_id.inner().to_bytes() == [0; 16]
+        || policy.modalities & !0x0f != 0
+        || policy.min_geo_resolution > 1
+        || policy.grant_seq == 0
+    {
+        Err(ConsentV2Error::InvalidPolicy)
+    } else {
+        Ok(())
     }
 }
 
@@ -125,7 +98,7 @@ impl ConsentGrantedV2 {
         policy: ConsentPolicyV2,
         purpose: SubjectCiphertextV1,
     ) -> Result<Self, ConsentV2Error> {
-        policy.validate()?;
+        validate_policy(&policy)?;
         if purpose.subject_id() != policy.subject_id
             || purpose.origin_logical_seq() != policy.grant_seq
             || purpose.key_use() != SubjectKeyUseV1::Bootstrap

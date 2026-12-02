@@ -1,0 +1,118 @@
+use super::*;
+use crate::ErasureExecutionHostV1;
+use pos_core::{
+    CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventDraft, KeyRegistrationV1,
+    KeyRegistryStateV1, KeyRoleV1, Kind, TimelineEventEnvelopeV1, TimelineEventVerificationV1,
+};
+use pos_crypto::{
+    key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
+    signing::generate_keypair,
+};
+use pos_store::{memory::MemoryStore, TimelineSignedRangeClaimV1};
+use std::sync::Arc;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Fixture {
+    host: ErasureExecutionHostV1,
+    timeline: TimelineId,
+    event: Event,
+    identity: KeyIdentityV1,
+    key: PublicKey,
+}
+
+fn fixture() -> TestResult<Fixture> {
+    let (secret, _) = generate_keypair();
+    let material = SigningKeyMaterial::new(secret);
+    let identity = KeyIdentityV1::new("range-owner", KeyRoleV1::TimelineIntegritySigning, 1);
+    let key = material.public_verification_key();
+    let digest = material.material_digest();
+    let mut registry = KeyRegistryStateV1::new();
+    registry.register_key(KeyRegistrationV1::new(identity, digest, Some(key)))?;
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    store.save_key_registry(&registry)?;
+    let timeline = store.create_timeline("signed-range")?.id();
+    let mut sign = |authorized: &mut KeyRegistryStateV1,
+                    envelope: &TimelineEventEnvelopeV1,
+                    payload: &CanonicalBytes| {
+        sign_timeline_event_for_registered_role(authorized, &material, envelope, payload)
+            .map_err(|error| CoreError::Storage(error.to_string()))
+    };
+    let draft = EventDraft::new(
+        EntityId::new(),
+        Kind::new("range.test.v1"),
+        CanonicalBytes::from_static(b"payload"),
+    );
+    let event = store.append_timeline_signed_authorized(
+        timeline, &registry, draft, identity, digest, key, &mut sign,
+    )?;
+    let store = store.detach_fixture_gate_for_host()?;
+    let host = ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)?;
+    Ok(Fixture {
+        host,
+        timeline,
+        event,
+        identity,
+        key,
+    })
+}
+
+#[test]
+fn an_anchored_signed_event_verifies_through_the_host_store() -> TestResult {
+    let mut fixture = fixture()?;
+    let anchors = [(fixture.identity, fixture.key)];
+    let events = [fixture.event.clone()];
+    let mut sender = fixture.host.read_sender()?;
+    let report = sender.verify_signed_timeline_range(
+        fixture.timeline,
+        SeqRange::all(),
+        &events,
+        &anchors,
+        None,
+    )?;
+    assert_eq!(report.per_event(), [TimelineEventVerificationV1::Verified]);
+    assert_eq!(
+        report.range_claim(),
+        TimelineSignedRangeClaimV1::ContiguousOnly
+    );
+    Ok(())
+}
+
+#[test]
+fn an_event_signed_by_an_unanchored_identity_is_rejected() -> TestResult {
+    let mut fixture = fixture()?;
+    let stranger = KeyIdentityV1::new("someone-else", KeyRoleV1::TimelineIntegritySigning, 1);
+    let anchors = [(stranger, fixture.key)];
+    let events = [fixture.event.clone()];
+    let mut sender = fixture.host.read_sender()?;
+    let report = sender.verify_signed_timeline_range(
+        fixture.timeline,
+        SeqRange::all(),
+        &events,
+        &anchors,
+        None,
+    )?;
+    let missing = TimelineEventVerificationV1::MissingRequiredContext;
+    assert_eq!(report.per_event(), [missing]);
+    assert_eq!(report.range_claim(), TimelineSignedRangeClaimV1::Rejected);
+    Ok(())
+}
+
+#[test]
+fn an_invalid_anchor_configuration_is_a_host_error() -> TestResult {
+    let mut fixture = fixture()?;
+    let epoch_zero = KeyIdentityV1::new("range-owner", KeyRoleV1::TimelineIntegritySigning, 0);
+    let anchors = [(epoch_zero, fixture.key)];
+    let events = [fixture.event.clone()];
+    let mut sender = fixture.host.read_sender()?;
+    let refused = sender.verify_signed_timeline_range(
+        fixture.timeline,
+        SeqRange::all(),
+        &events,
+        &anchors,
+        None,
+    );
+    assert!(refused.is_err());
+    Ok(())
+}
