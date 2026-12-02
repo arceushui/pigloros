@@ -39,6 +39,7 @@ use crate::community::quarantine::evidence::{metadata_key, MetadataFactsV1};
 use crate::community::quarantine::{
     CommunityQuarantineReceiptV1, QuarantineLedgerV1, QuarantineReasonStateV1, RetainedControlV1,
 };
+use crate::community::store_domain::CommunityStoreDomainV1;
 use crate::community::vault::VaultKeyV1;
 use crate::community::{
     CommunityDomainBindingV1, CommunityLifecycleAuthorityV1, CommunityMetadataAuthorityV1,
@@ -1362,18 +1363,25 @@ struct Found {
     administrative_request: Hash,
     metadata_decision: Hash,
     metadata_request: Hash,
+    administrative_row: CommunityAuthorityViewRowV1,
 }
 
-fn found_of(staged: &StagedResetV1) -> Found {
+fn found_of(domain: &MemoryCommunityDomainV1, staged: &StagedResetV1) -> Result<Found, Error> {
     let authority = &staged.authority;
-    Found {
+    let administrative_row = CommunityStoreDomainV1::authority_row(
+        domain,
+        authority.leaf_grant_id,
+        &authority.administrative_request,
+    )?;
+    Ok(Found {
         reservation_id: authority.reservation_id,
         sample_micros: authority.sample_micros,
         authorization_digest: Hash::from_bytes(authority.authorization_ref.digest),
         administrative_request: authority.administrative_request.binding_digest(),
         metadata_decision: authority.metadata.decision_digest,
         metadata_request: authority.metadata.request.binding_digest(),
-    }
+        administrative_row,
+    })
 }
 
 /// A committed reset with what it read and left.
@@ -1389,8 +1397,10 @@ struct Applied {
 /// The seeded claim reset, with the facts its authority steps found.
 fn run_applied(case: &mut QuarantineCase) -> Fallible<(CommunityQuarantineReceiptV1, Found)> {
     let mut found = None;
-    let receipt = reset_between(case, |_, staged| found = Some(found_of(staged)))??;
-    Ok((receipt, found.ok_or("no staged reset")?))
+    let receipt = reset_between(case, |domain, staged| {
+        found = Some(found_of(domain, staged));
+    })??;
+    Ok((receipt, found.ok_or("no staged reset")??))
 }
 
 fn applied() -> Fallible<Applied> {
@@ -1604,7 +1614,18 @@ fn the_reset_view_holds_the_decisions_authority_rows() -> TestResult {
             && row.head_seq == decision.head_seq
             && row.revocation_epoch == decision.revocation_epoch
     })));
-    assert!(!rows.is_empty() && rows.len() <= decisions.len());
+    let distinct: std::collections::BTreeSet<_> = decisions
+        .iter()
+        .map(|decision| {
+            (
+                decision.authority_timeline.inner().to_bytes(),
+                decision.head_seq,
+                decision.revocation_epoch,
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), distinct.len());
+    assert!(rows.contains(&a.found.administrative_row));
     Ok(())
 }
 
