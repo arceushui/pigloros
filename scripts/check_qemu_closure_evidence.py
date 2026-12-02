@@ -75,6 +75,8 @@ import re
 import struct
 import sys
 
+from qemu_timeout_proof import MAX_RECORD_BYTES, TimeoutProofError, check_timeout_proof
+
 
 PINNED_NIXPKGS_REV = "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0"
 PINNED_NIXPKGS_URL = f"https://github.com/NixOS/nixpkgs/archive/{PINNED_NIXPKGS_REV}.tar.gz"
@@ -1515,12 +1517,19 @@ def check_execute_bundle(evidence: Evidence, base: str, observations: dict) -> N
     hashes = {key[1]: values for key, values in observations.items() if key[0] == "bundle-record"}
     if set(hashes) != expected:
         raise EvidenceError("the guest verifier hashes do not cover exactly the execute bundle")
+    records = {}
     for name, digest in hashes.items():
-        raw = evidence.raw(f"{path}/{name}")
-        if not raw or digest != [hashlib.sha256(raw).hexdigest()]:
+        with (directory / name).open("rb") as stream:
+            raw = stream.read(MAX_RECORD_BYTES + 1)
+        if not raw or len(raw) > MAX_RECORD_BYTES or digest != [hashlib.sha256(raw).hexdigest()]:
             raise EvidenceError(f"the execute bundle record {name} differs from the guest verifier's record")
-    if not evidence.raw(f"{path}/tme2").startswith(b"\x82\x98\x1d\x64TME2"):
-        raise EvidenceError("the execute bundle has no TME2 record")
+        records[name] = raw
+    try:
+        timed_out = check_timeout_proof(records["tme2"])
+    except TimeoutProofError as error:
+        raise EvidenceError(f"the execute bundle has invalid TME2 timeout evidence: {error}") from error
+    if timed_out:
+        raise EvidenceError("the Completed execute fixture has runtime timeout proof")
 
 
 def check_daemon_case(evidence: Evidence, name: str) -> dict:

@@ -18,6 +18,7 @@ import io
 from contextlib import redirect_stderr
 
 import check_qemu_closure_evidence as checker
+from test_qemu_timeout_proof import record as encode_tme2_fixture
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -586,7 +587,7 @@ def daemon_files() -> dict[str, bytes | str]:
     base = "guest/daemon/start"
     raw = {name: name.encode() for name in
            ("agr1", "rqe1", "koe1", "spr1", "spy1", "ready1", "release1", "sau1-0", "sau1-1")}
-    raw["tme2"] = b"\x82\x98\x1d\x64TME2"
+    raw["tme2"] = encode_tme2_fixture({(13,): [0, 1, 0], (28,): None})
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
