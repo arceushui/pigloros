@@ -176,8 +176,8 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<Hash, Error> {
         let sealed = SealedV1::decode(observation)?;
         let token = (staged, minted);
-        let request = self.check_facts(token, observation, &sealed)?;
-        self.check_coordinates(token, observation, &sealed)
+        let (request, expected) = self.check_facts(token, observation, &sealed)?;
+        Self::check_coordinates(staged, observation, (&sealed, &expected, minted.reference))
             .and_then(|()| self.check_unavailable(staged, observation, &sealed))
             .and_then(|()| self.check_content(staged, (profile, observation), &sealed))
             .map(|()| request)
@@ -185,18 +185,19 @@ impl MemoryCommunityDomainV1 {
 
     /// The facts of the publication the domain recomputes without its state: the counts,
     /// the sealed evidence, the cohort keys and the source scopes. Gives the CPE1's
-    /// `authority_request_digest` the `authority_rows` derive.
+    /// `authority_request_digest` the `authority_rows` derive, with the binding the
+    /// batch expects of every sealed record.
     fn check_facts(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
         observation: &CommunityObservationPublicationV1,
         sealed: &SealedV1<'_>,
-    ) -> Result<Hash, Error> {
+    ) -> Result<(Hash, BindingV1), Error> {
         check_counted(minted, observation)?;
         check_evidence(observation, sealed)?;
         let request = community_event_source_authority_digest_v1(&observation.authority_rows)?;
         let expected = self.batch_binding((staged, minted), observation)?;
-        check_cohort_keys(observation, (request, sealed, &expected)).map(|()| request)
+        check_cohort_keys(observation, (request, sealed, &expected)).map(|()| (request, expected))
     }
 
     /// The publication belongs to the Reserve's `M_id`, and the sealed CSB1, CPV1, CAU1
@@ -205,14 +206,12 @@ impl MemoryCommunityDomainV1 {
     /// # Errors
     /// Returns `InvalidBinding` for any difference.
     fn check_coordinates(
-        &self,
-        (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
+        staged: &CommunityStagedReserveV1,
         observation: &CommunityObservationPublicationV1,
-        sealed: &SealedV1<'_>,
+        (sealed, expected, reference): (&SealedV1<'_>, &BindingV1, CommunityNativeNodeReferenceV1),
     ) -> Result<(), Error> {
         ensure(staged.materialization_id == Some(observation.operation_id))?;
-        let expected = self.batch_binding((staged, minted), observation)?;
-        check_sealed_bindings(observation, (&expected, minted.reference), sealed)
+        check_sealed_bindings(observation, (expected, reference), sealed)
     }
 
     /// The inventory generation of the CAU1 and every COA1 is the domain's and every
