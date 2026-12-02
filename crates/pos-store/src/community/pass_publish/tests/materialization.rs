@@ -2361,20 +2361,26 @@ fn second_member() -> CommunityScopeMemberV1 {
 /// The digest of the typed ref of the CES1 registered at `address`.
 fn ref_digest_at(observation: &CommunityObservationPublicationV1, address: Hash) -> Fallible<Hash> {
     let bytes = observation.evidence.provenance.clone();
-    let input = *CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?.as_input();
-    for reference in input.source_root_refs.iter() {
-        let reference = reference?;
-        if let CommunityTypedInputRefV1::Artifact {
-            registration_address,
-            ..
-        } = reference
-        {
-            if registration_address == address {
-                return Ok(reference.digest());
-            }
-        }
-    }
-    Err("a typed ref of the CES1".into())
+    let provenance = CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?;
+    let refs = provenance
+        .as_input()
+        .source_root_refs
+        .iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    refs.iter()
+        .copied()
+        .find(|reference| is_ref_at(reference, address))
+        .map(CommunityTypedInputRefV1::digest)
+        .ok_or_else(|| "a typed ref of the CES1".into())
+}
+
+/// Whether `reference` is the Artifact ref registered at `address`.
+fn is_ref_at(reference: &CommunityTypedInputRefV1<'_>, address: Hash) -> bool {
+    matches!(
+        reference,
+        CommunityTypedInputRefV1::Artifact { registration_address, .. }
+            if *registration_address == address
+    )
 }
 
 /// The typed ref of the CES1 registered at `address` under another source scope.
@@ -3136,23 +3142,36 @@ fn staging_refuses(tamper: fn(&mut CommunityObservationRecordsV1)) -> TestResult
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
     let (ordinal, sources) = burned_sources(&mut case, &rows)?;
+    let outcome = staging_outcome(&case, (&sources, ordinal), tamper)?;
+    assert_eq!(outcome, (Some(Error::InvalidBinding), 0));
+    Ok(())
+}
+
+/// The refusal of staging the records `tamper` changed, and the credits the union key
+/// burned.
+fn staging_outcome(
+    case: &Case<'_>,
+    (sources, ordinal): (&CommunityObservationSourcesV1, u64),
+    tamper: fn(&mut CommunityObservationRecordsV1),
+) -> Fallible<(Option<Error>, u32)> {
     let held = sources.protect_sources(&mut [], &[], COB)?;
-    let domain = &case.domain.world.domain;
     let Evidenced {
         evidence,
         mut records,
-    } = evidenced(domain, &sources, (ordinal, &[]))?;
+    } = evidenced(&case.domain.world.domain, sources, (ordinal, &[]))?;
     tamper(&mut records);
-    let bound = (hash(0x44), hash(0x71));
-    let mut key = union_key(&sources, evidence.scope_binding_digest, None, bound)?;
+    let mut key = union_key(
+        sources,
+        evidence.scope_binding_digest,
+        None,
+        (hash(0x44), hash(0x71)),
+    )?;
     let mut union = CommunityObservationUnionKeyV1 {
         key: &mut key,
         owner_binding_digest: COB,
     };
     let refused = sources.protect_records(&mut union, &evidence, held, &records);
-    assert_eq!(refused.err(), Some(Error::InvalidBinding));
-    assert_eq!(key.burned_credits(), 0);
-    Ok(())
+    Ok((refused.err(), key.burned_credits()))
 }
 
 /// Staging derives nothing from a claimed digest: the CPE1's digest and the
