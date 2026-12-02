@@ -26,6 +26,7 @@ use ulid::Ulid;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const SUBJECT: EntityId = EntityId::from_ulid(Ulid::from_bytes([0x22; 16]));
+const OTHER: EntityId = EntityId::from_ulid(Ulid::from_bytes([0x33; 16]));
 
 /// Distinct, non-repeating bytes for one seed.
 fn pattern<const N: usize>(seed: u8) -> [u8; N] {
@@ -274,4 +275,27 @@ fn exercise_wrong_role<S: EventStore>(store: &mut S) -> TestResult {
 fn another_role_of_the_same_owner_and_epoch_is_refused_in_both_adapters() -> TestResult {
     exercise_wrong_role(&mut MemoryStore::new())?;
     exercise_wrong_role(&mut SqliteStore::open_in_memory()?)
+}
+
+#[test]
+fn unlock_refusals_leave_the_keyring_locked() -> TestResult {
+    let (owner, owner_identity) = signing("piglor-owner");
+    let mut keys = SubjectKeyringV1::new(SUBJECT, owner_identity, owner.public_verification_key())?;
+    let other = subject_key(OTHER, 1, 0x10)?;
+    assert_eq!(
+        keys.unlock(other.wrap.clone(), &other.prf()),
+        Err(Refusal::WrapSubjectMismatch)
+    );
+    let own = subject_key(SUBJECT, 1, 0x10)?;
+    let wrong_prf = SubjectPrfOutputV1::from_bytes(pattern(0x70));
+    assert_eq!(
+        keys.unlock(own.wrap.clone(), &wrong_prf),
+        Err(Refusal::UnlockFailed)
+    );
+    assert_eq!(keys.root_material_digest(1), None);
+
+    let identity = keys.key_identity(1);
+    assert_eq!(keys.unlock(own.wrap.clone(), &own.prf()), Ok(identity));
+    assert_eq!(keys.root_material_digest(1), Some(own.digest()));
+    Ok(())
 }

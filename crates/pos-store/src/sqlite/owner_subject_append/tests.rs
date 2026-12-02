@@ -243,20 +243,35 @@ fn seeded_store(
     Ok((store, timeline, owner, gateway))
 }
 
+fn seed_state(
+    owner: &Identity,
+) -> TestResult<(
+    SubjectKeyringV1,
+    VolatileSubjectNonceLedgerV1,
+    OwnerSeedWriterV1,
+)> {
+    Ok((
+        unlocked_keyring(owner)?,
+        nonce_ledger()?,
+        OwnerSeedWriterV1::new()?,
+    ))
+}
+
 impl Seed {
     fn assemble(
         directory: tempfile::TempDir,
         (store, timeline, owner, gateway): (SqliteStore, TimelineId, Identity, Identity),
     ) -> TestResult<Self> {
+        let (keys, nonces, writer) = seed_state(&owner)?;
         Ok(Self {
-            keys: unlocked_keyring(&owner)?,
-            nonces: nonce_ledger()?,
-            writer: OwnerSeedWriterV1::new()?,
             store,
             directory,
             timeline,
             owner,
             gateway,
+            keys,
+            nonces,
+            writer,
         })
     }
 }
@@ -832,6 +847,49 @@ fn an_unreadable_or_inactive_registry_spends_no_counter() -> TestResult {
     );
     assert_eq!(world.data_next(), 1);
     closed(store)
+}
+
+type RegistryOf = fn(&Seed) -> TestResult<KeyRegistryStateV1>;
+
+fn signing_only_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = KeyRegistryStateV1::new();
+    register_signing(&mut registry, &seed.owner)?;
+    register_signing(&mut registry, &seed.gateway)?;
+    Ok(registry)
+}
+
+fn other_root_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = signing_only_registry(seed)?;
+    let encryption = KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(SUBJECT)?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    );
+    let other_root = pos_core::Hash::from_bytes([0x66; 32]);
+    registry.register_key(KeyRegistrationV1::new(encryption, other_root, None))?;
+    Ok(registry)
+}
+
+fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
+    let mut seed = seed()?;
+    let registry = registry_of(&seed)?;
+    seed.store.save_key_registry(&registry)?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    let first = weight_set("first");
+    let request = write(world.timeline, &first, 1, None);
+    assert_eq!(
+        world.append(&mut store, &request),
+        Err(Refusal::KeyNotActive)
+    );
+    assert_eq!((world.data_next(), count(&mut store, DATA_EVENTS)?), (1, 0));
+    closed(store)
+}
+
+#[test]
+fn a_registry_without_this_epochs_exact_key_refuses_and_spends_no_counter() -> TestResult {
+    refused_as_not_active(signing_only_registry)?;
+    refused_as_not_active(other_root_registry)
 }
 
 #[test]

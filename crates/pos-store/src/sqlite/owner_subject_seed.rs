@@ -119,17 +119,32 @@ fn installed<T>(
     main: &str,
     operation: impl FnOnce(&mut QualifiedSqliteStoreV1) -> T,
 ) -> TestResult<T> {
-    let path = directory.join(main);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    install_owner_store_namespace_v1(directory, main)?;
-    let guard =
-        OwnerStoreRootGuardV1::lock_lease_free(directory, main, OwnerStoreModeLockKindV1::Shared)?;
+    let guard = install_and_lock(directory, main)?;
     let mut store = QualifiedSqliteStoreV1::open(Arc::new(OwnerStoreContextV1::default()), &guard)?;
     let result = operation(&mut store);
+    close_and_remove(store, guard, directory)?;
+    Ok(result)
+}
+
+fn install_and_lock(directory: &Path, main: &str) -> TestResult<OwnerStoreRootGuardV1> {
+    std::fs::set_permissions(directory.join(main), std::fs::Permissions::from_mode(0o600))?;
+    install_owner_store_namespace_v1(directory, main)?;
+    Ok(OwnerStoreRootGuardV1::lock_lease_free(
+        directory,
+        main,
+        OwnerStoreModeLockKindV1::Shared,
+    )?)
+}
+
+fn close_and_remove(
+    store: QualifiedSqliteStoreV1,
+    guard: OwnerStoreRootGuardV1,
+    directory: &Path,
+) -> TestResult {
     store
         .close()
         .map_err(|error| format!("owner store close failed: {error:?}"))?;
     drop(guard);
     std::fs::remove_dir_all(directory.join(COORDINATION_DIRECTORY))?;
-    Ok(result)
+    Ok(())
 }
