@@ -12,7 +12,7 @@ use pos_core::community_lifecycle::{
     CommunityArtifactOperationV1 as Operation, CommunityArtifactPurposeV1 as Purpose,
     CommunityContentReferenceV1, CommunityDigestListV1, CommunityEventDraftFragmentInputV1,
     CommunityEventDraftFragmentV1, CommunityEventDraftManifestV1, CommunityGraphRootInputV1,
-    CommunityGraphRootV1, CommunityInputGroupV1, CommunityInputIndexV1,
+    CommunityGraphRootV1, CommunityInputGroupInputV1, CommunityInputGroupV1, CommunityInputIndexV1,
     CommunityInvocationEvidenceV1, CommunityInvocationStepV1, CommunityLifecycleErrorV1 as Error,
     CommunityLocatorProducerV1, CommunityMemberBindingInputV1, CommunityMemberBindingV1,
     CommunityMemberHeadV1, CommunityMemberHeadsV1, CommunityMemberSlotsV1,
@@ -22,8 +22,8 @@ use pos_core::community_lifecycle::{
     CommunityPassKeyV1, CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1,
     CommunityRecordKindsV1, CommunityReservationInputV1, CommunitySelectedHeadInputV1,
     CommunitySelectedHeadV1, CommunitySourceClosureInputV1, CommunitySourceClosureV1,
-    CommunityStateRevisionV1, CommunityTypedInputRefV1 as Typed, CommunityTypedInputRefsV1,
-    MeteringV1, TimelinePositionV1,
+    CommunityStateProducerV1, CommunityStateRevisionInputV1, CommunityStateRevisionV1,
+    CommunityTypedInputRefV1 as Typed, CommunityTypedInputRefsV1, MeteringV1, TimelinePositionV1,
 };
 use pos_core::{
     ArtifactChildEdgeV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1, ErasureArtifactClassV1,
@@ -882,11 +882,24 @@ fn prepare_with(
     more: &[&CommunityArtifactProtectorV1],
     copies: usize,
 ) -> Result<CommunityArtifactBatchV1, Error> {
+    let total = built.records.iter().filter(|(_, omit)| !omit).count() * copies;
+    prepare_total(plan, built, more, total)
+}
+
+/// Prepare exactly `total` record inputs, cycling through the built records.
+fn prepare_total(
+    plan: &Plan,
+    built: &Built,
+    more: &[&CommunityArtifactProtectorV1],
+    total: usize,
+) -> Result<CommunityArtifactBatchV1, Error> {
     let inputs: Vec<CommunityArtifactRecordInputV1<'_>> = built
         .records
         .iter()
         .filter(|(_, omit)| !omit)
-        .flat_map(|(record, _)| std::iter::repeat_n(record, copies))
+        .map(|(record, _)| record)
+        .cycle()
+        .take(total)
         .map(|record| CommunityArtifactRecordInputV1 {
             object: record.object(),
             registration: record.registration(),
@@ -1000,22 +1013,25 @@ impl Plan {
         }
     }
 
-    /// Replace bytes inside a record and give it the digest of its new bytes.
-    fn patch(&mut self, magic: [u8; 4], from: &[u8], to: &[u8]) -> Fallible<Hash> {
+    /// Replace a record's bytes and give it the digest of its new bytes.
+    fn swap(&mut self, magic: [u8; 4], bytes: Vec<u8>) -> Fallible<Hash> {
         let at = self.at(magic)?;
-        let start = self.items[at]
-            .bytes
-            .windows(from.len())
-            .position(|window| window == from)
-            .ok_or("bytes to patch")?;
-        self.items[at]
-            .bytes
-            .splice(start..start + from.len(), to.iter().copied());
         let old = self.items[at].digest;
-        let new = domain_digest(magic, &self.items[at].bytes)?;
+        let new = domain_digest(magic, &bytes)?;
+        self.items[at].bytes = bytes;
         self.items[at].digest = new;
         self.rekey((magic, old), (magic, new));
         Ok(new)
+    }
+
+    /// Replace bytes inside a record and give it the digest of its new bytes.
+    fn patch(&mut self, magic: [u8; 4], from: &[u8], to: &[u8]) -> Fallible<Hash> {
+        let mut bytes = self.items[self.at(magic)?].bytes.clone();
+        let start = (bytes.windows(from.len()))
+            .position(|window| window == from)
+            .ok_or("bytes to patch")?;
+        bytes.splice(start..start + from.len(), to.iter().copied());
+        self.swap(magic, bytes)
     }
 
     fn reroot(&mut self, map: &dyn Fn(&[Reference]) -> Vec<Reference>) -> TestResult {
@@ -1062,20 +1078,24 @@ impl Plan {
     /// The record is no longer republished: the batch lists it as retained.
     fn retain(&mut self, magic: [u8; 4]) -> TestResult {
         let at = self.at(magic)?;
-        let key = (magic, self.items[at].digest);
         self.items[at].omit = true;
-        self.kept.push(Kept {
-            key,
-            edge: ArtifactChildEdgeV1 {
-                artifact_class: ErasureArtifactClassV1::TimelineReplay,
-                artifact_digest: key.1,
-                registration_address: address_of(key.1),
-                required: true,
-            },
-            in_closure: true,
-            registered: true,
-        });
+        self.kept.push(kept_of((magic, self.items[at].digest)));
         Ok(())
+    }
+}
+
+/// A registered retained record of the selected closure.
+fn kept_of(key: Key) -> Kept {
+    Kept {
+        key,
+        edge: ArtifactChildEdgeV1 {
+            artifact_class: ErasureArtifactClassV1::TimelineReplay,
+            artifact_digest: key.1,
+            registration_address: address_of(key.1),
+            required: true,
+        },
+        in_closure: true,
+        registered: true,
     }
 }
 
@@ -1210,6 +1230,77 @@ fn forge_step(plan: &mut Plan, from: &[u8], to: &[u8]) -> TestResult {
     renamed_step(plan, old, new)
 }
 
+/// The CPI1 replaced by `bytes`, and everything that names it.
+fn forge_step_with(plan: &mut Plan, bytes: &[u8]) -> TestResult {
+    let old = plan.items[plan.at(*b"CPI1")?].digest;
+    let new = plan.swap(*b"CPI1", bytes.to_vec())?;
+    renamed_step(plan, old, new)
+}
+
+/// The CSR1 bytes with one field changed.
+fn remade_revision(
+    source: &[u8],
+    edit: impl FnOnce(&mut CommunityStateRevisionInputV1),
+) -> Fallible<Vec<u8>> {
+    let revision = CommunityStateRevisionV1::from_canonical_cbor(source)?;
+    let mut fields = *revision.as_input();
+    edit(&mut fields);
+    Ok(CommunityStateRevisionV1::new(fields)?
+        .to_canonical_cbor()
+        .to_vec())
+}
+
+/// The CSR1 with one field changed, and the node that names it.
+fn forge_revision_with(
+    plan: &mut Plan,
+    edit: impl FnOnce(&mut CommunityStateRevisionInputV1),
+) -> TestResult {
+    let source = plan.items[plan.at(*b"CSR1")?].bytes.clone();
+    let new = plan.swap(*b"CSR1", remade_revision(&source, edit)?)?;
+    plan.edit_node(NodeKind::StateRevision, &Edit::Content(new))
+        .map(|_| ())
+}
+
+/// The CIB1 bytes with one field changed, and the digest it had.
+fn remade_group(
+    source: &[u8],
+    edit: impl FnOnce(&mut CommunityInputGroupInputV1<'_>),
+) -> Fallible<(Vec<u8>, Hash)> {
+    let group = CommunityInputGroupV1::from_canonical_cbor(source)?;
+    let mut fields = *group.as_input();
+    edit(&mut fields);
+    let bytes = CommunityInputGroupV1::new(fields)?.to_canonical_cbor();
+    Ok((bytes.to_vec(), group.digest()))
+}
+
+/// The first CIB1 with one field changed, and the group and step that name it.
+fn forge_group_with(
+    plan: &mut Plan,
+    edit: impl FnOnce(&mut CommunityInputGroupInputV1<'_>),
+) -> TestResult {
+    let source = plan.items[plan.at(*b"CIB1")?].bytes.clone();
+    let (bytes, old) = remade_group(&source, edit)?;
+    swap_group(plan, bytes, old)?;
+    regroup(plan)
+}
+
+fn swap_group(plan: &mut Plan, bytes: Vec<u8>, old: Hash) -> TestResult {
+    let new = plan.swap(*b"CIB1", bytes)?;
+    let node = group_node_of(plan, old)?;
+    plan.edit_at(node, &Edit::Content(new)).map(|_| ())
+}
+
+/// The group node whose content is the CIB1 `digest`.
+fn group_node_of(plan: &Plan, digest: Hash) -> Fallible<usize> {
+    for at in plan.nodes(NodeKind::InputIndex) {
+        let node = CommunityNativeNodeV1::from_canonical_cbor(&plan.items[at].bytes)?;
+        if node.as_input().content.logical_digest == digest {
+            return Ok(at);
+        }
+    }
+    Err("a group node".into())
+}
+
 fn renamed_step(plan: &mut Plan, old: Hash, new: Hash) -> TestResult {
     let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Content(new))?;
     let revision = plan.patch(*b"CSR1", old.as_bytes(), new.as_bytes())?;
@@ -1233,9 +1324,36 @@ fn forge_evidence(plan: &mut Plan, from: &[u8], to: &[u8]) -> TestResult {
 
 /// The CSH1 with one fact changed, and the CGR1 naming it.
 fn rehead(plan: &mut Plan, frontier: Option<CommunityPassFrontierV1>, more: bool) -> TestResult {
-    let bytes = rebuilt_head(&plan.head, frontier, more)?;
+    rehead_with(plan, frontier, |members| {
+        if more {
+            members.push(CommunityMemberHeadV1 {
+                member_binding_digest: hash(0xf0),
+                member_progress_digest: hash(0xf1),
+            });
+        }
+    })
+}
+
+/// The CSH1 over the roster `order`, and the CGR1 naming it.
+fn reroster(plan: &mut Plan, order: &[Hash]) -> TestResult {
+    rehead_with(plan, None, |members| {
+        *members = (order.iter())
+            .map(|digest| CommunityMemberHeadV1 {
+                member_binding_digest: *digest,
+                member_progress_digest: hash(0xf1),
+            })
+            .collect();
+    })
+}
+
+fn rehead_with(
+    plan: &mut Plan,
+    frontier: Option<CommunityPassFrontierV1>,
+    members: impl FnOnce(&mut Vec<CommunityMemberHeadV1>),
+) -> TestResult {
+    let bytes = rebuilt_head(&plan.head, frontier, members)?;
     let digest = domain_digest(*b"CSH1", &bytes)?;
-    plan.root = rerooted(&plan.root, digest)?;
+    with_root(plan, |fields| fields.selected_head_digest = digest)?;
     plan.head = bytes;
     Ok(())
 }
@@ -1243,17 +1361,12 @@ fn rehead(plan: &mut Plan, frontier: Option<CommunityPassFrontierV1>, more: bool
 fn rebuilt_head(
     head: &[u8],
     frontier: Option<CommunityPassFrontierV1>,
-    more: bool,
+    edit: impl FnOnce(&mut Vec<CommunityMemberHeadV1>),
 ) -> Fallible<Vec<u8>> {
     let head = CommunitySelectedHeadV1::from_canonical_cbor(head)?;
     let fields = head.as_input();
     let mut members: Vec<CommunityMemberHeadV1> = fields.member_heads.iter().collect();
-    if more {
-        members.push(CommunityMemberHeadV1 {
-            member_binding_digest: hash(0xf0),
-            member_progress_digest: hash(0xf1),
-        });
-    }
+    edit(&mut members);
     let made = CommunitySelectedHeadV1::new(CommunitySelectedHeadInputV1 {
         timeline: fields.timeline,
         generation: fields.generation,
@@ -1266,13 +1379,16 @@ fn rebuilt_head(
     Ok(made.to_canonical_cbor().to_vec())
 }
 
-fn rerooted(root: &[u8], head_digest: Hash) -> Fallible<Vec<u8>> {
-    let root = CommunityGraphRootV1::from_canonical_cbor(root)?;
-    let moved = CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
-        selected_head_digest: head_digest,
-        ..*root.as_input()
-    })?;
-    Ok(moved.to_canonical_cbor().to_vec())
+/// The CGR1 with one field changed.
+fn with_root(plan: &mut Plan, edit: impl FnOnce(&mut CommunityGraphRootInputV1<'_>)) -> TestResult {
+    let source = plan.root.clone();
+    let root = CommunityGraphRootV1::from_canonical_cbor(&source)?;
+    let mut fields = *root.as_input();
+    edit(&mut fields);
+    plan.root = CommunityGraphRootV1::new(fields)?
+        .to_canonical_cbor()
+        .to_vec();
+    Ok(())
 }
 
 /// What an Annotation CPN1 and its CAT1 bind.
@@ -1303,12 +1419,16 @@ fn note_of(plan: &Plan) -> Fallible<Note> {
     })
 }
 
-/// Add a CAT1 and its Annotation CPN1 to the pass.
-fn annotate(plan: &mut Plan, note: &Note) -> TestResult {
-    let step = plan.items[plan.node(NodeKind::InvocationStep)?]
+fn step_reference(plan: &Plan) -> Fallible<Reference> {
+    plan.items[plan.node(NodeKind::InvocationStep)?]
         .node
         .map(|(_, reference)| reference)
-        .ok_or("no step")?;
+        .ok_or_else(|| "no step".into())
+}
+
+/// Add a CAT1 and its Annotation CPN1 to the pass.
+fn annotate(plan: &mut Plan, note: &Note) -> TestResult {
+    let step = step_reference(plan)?;
     let digests = [hash(5)];
     let manifest = CommunityAnnotationManifestV1::new(
         pos_core::community_lifecycle::CommunityAnnotationManifestInputV1 {
@@ -1347,7 +1467,13 @@ fn annotate(plan: &mut Plan, note: &Note) -> TestResult {
         provenance_digest: hash(72),
         evidence_not_after_micros: TRACE_HORIZON,
     })?;
-    let children = vec![(*b"CAT1", manifest.digest()), (*b"CPN1", step.node_digest)];
+    let children: Vec<Key> = std::iter::once((*b"CAT1", manifest.digest()))
+        .chain(
+            (note.inputs.clone().unwrap_or_else(|| vec![step]))
+                .iter()
+                .map(|input| (*b"CPN1", input.node_digest)),
+        )
+        .collect();
     plan.items.push(Item {
         lane: TRACE,
         ..plain_item(
@@ -1516,11 +1642,13 @@ fn a_stale_head_is_refused_before_any_record_is_read() -> TestResult {
 }
 
 #[test]
-fn more_than_2048_records_are_refused() -> TestResult {
+fn the_record_bound_is_2048() -> TestResult {
     let plan = base()?;
     let built = protect_all(&plan)?;
-    let result = prepare_with(&plan, &built, &[], 2048 / plan.items.len() + 1);
-    assert_eq!(result.err(), Some(Error::BoundsExceeded));
+    let at_bound = prepare_total(&plan, &built, &[], 2048).err();
+    assert_ne!(at_bound, Some(Error::BoundsExceeded));
+    let over = prepare_total(&plan, &built, &[], 2049).err();
+    assert_eq!(over, Some(Error::BoundsExceeded));
     Ok(())
 }
 
@@ -1619,40 +1747,26 @@ fn closure_and_prepared_records_of_another_coordinate_are_refused() -> TestResul
 }
 
 #[test]
-fn a_step_record_of_another_pass_or_horizon_is_refused() -> TestResult {
-    refused(|plan| {
-        let bytes = plan.spare("cpi1-pass")?;
-        plan.replace(*b"CPI1", &bytes)
-    })?;
-    refused(|plan| {
-        let bytes = plan.spare("cpi1-horizon")?;
-        plan.replace(*b"CPI1", &bytes)
-    })
-}
-
-#[test]
-fn a_revision_of_another_pass_owner_or_horizon_is_refused() -> TestResult {
-    for edit in 0..3 {
+fn a_step_record_of_another_pass_or_horizon_alone_is_refused() -> TestResult {
+    for spare in ["cpi1-pass", "cpi1-horizon"] {
         refused(|plan| {
-            let at = plan.at(*b"CSR1")?;
-            let revision = CommunityStateRevisionV1::from_canonical_cbor(&plan.items[at].bytes)?;
-            let mut fields = *revision.as_input();
-            match edit {
-                0 => {
-                    fields.producer_origin =
-                        pos_core::community_lifecycle::CommunityStateProducerV1::Pass(
-                            CommunityPassKeyV1::new(T, G, 6)?,
-                        );
-                }
-                1 => fields.protected_owner_binding_digest = hash(0x77),
-                _ => fields.evidence_not_after_micros -= 1,
-            }
-            let bytes = CommunityStateRevisionV1::new(fields)?.to_canonical_cbor();
-            plan.set_bytes(at, &bytes);
-            Ok(())
+            let bytes = plan.spare(spare)?;
+            forge_step_with(plan, &bytes)
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn a_revision_of_another_pass_owner_or_horizon_alone_is_refused() -> TestResult {
+    let other = CommunityStateProducerV1::Pass(CommunityPassKeyV1::new(T, G, 6)?);
+    refused(|plan| forge_revision_with(plan, |fields| fields.producer_origin = other))?;
+    refused(|plan| {
+        forge_revision_with(plan, |fields| {
+            fields.protected_owner_binding_digest = hash(0x77);
+        })
+    })?;
+    refused(|plan| forge_revision_with(plan, |fields| fields.evidence_not_after_micros -= 1))
 }
 
 #[test]
@@ -1768,25 +1882,13 @@ fn an_input_index_node_of_another_class_is_refused() -> TestResult {
 }
 
 #[test]
-fn a_group_of_another_coordinate_or_consumer_is_refused() -> TestResult {
-    for other in [false, true] {
-        let mut plan = grouped()?;
-        let at = plan.at(*b"CIB1")?;
-        let group = CommunityInputGroupV1::from_canonical_cbor(&plan.items[at].bytes)?;
-        let mut fields = *group.as_input();
-        if other {
-            fields.consumer_content = CommunityContentReferenceV1 {
-                record_magic: *b"CSR1",
-                ..fields.consumer_content
-            };
-        } else {
-            fields.generation = [9; 16];
-        }
-        let bytes = CommunityInputGroupV1::new(fields)?.to_canonical_cbor();
-        plan.set_bytes(at, &bytes);
-        refuses_plan(&plan)?;
-    }
-    Ok(())
+fn a_group_of_another_coordinate_or_consumer_alone_is_refused() -> TestResult {
+    refused_grouped(|plan| forge_group_with(plan, |fields| fields.generation = [9; 16]))?;
+    refused_grouped(|plan| {
+        forge_group_with(plan, |fields| {
+            fields.consumer_content.record_magic = *b"CSR1";
+        })
+    })
 }
 
 #[test]
@@ -2172,5 +2274,237 @@ fn an_annotation_over_no_step_or_a_second_annotation_is_refused() -> TestResult 
 fn an_annotation_whose_cat1_is_retained_is_refused() -> TestResult {
     let mut plan = annotated()?;
     plan.retain(*b"CAT1")?;
+    refuses_plan(&plan)
+}
+
+/// The inputs of the base pass's step, with each artifact at `address`.
+fn rehomed_artifacts(address: Hash) -> Vec<Typed<'static>> {
+    let members = Shape {
+        metadata: 1,
+        ..shape(0, 1, 1)
+    };
+    refs(&members)
+        .into_iter()
+        .map(|input| match input {
+            Typed::Artifact {
+                owner_reference,
+                artifact_class,
+                artifact_digest,
+                source_scope_binding_digest,
+                ..
+            } => Typed::Artifact {
+                owner_reference,
+                artifact_class,
+                artifact_digest,
+                registration_address: address,
+                source_scope_binding_digest,
+            },
+            other => other,
+        })
+        .collect()
+}
+
+#[test]
+fn a_ces1_input_that_names_another_registration_address_is_refused() -> TestResult {
+    refused(|plan| {
+        let list = rehomed_artifacts(hash(0xcc));
+        let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Inputs(list))?;
+        restep(plan, step)
+    })
+}
+
+#[test]
+fn a_foreign_input_beside_valid_ones_is_refused() -> TestResult {
+    refused(|plan| {
+        let foreign = Typed::Artifact {
+            owner_reference: hash(10),
+            artifact_class: ErasureArtifactClassV1::CausalTrace,
+            artifact_digest: indexed(7),
+            registration_address: address_of(indexed(7)),
+            source_scope_binding_digest: hash(12),
+        };
+        let at = plan.node(NodeKind::InvocationStep)?;
+        let step = [1, 2]
+            .into_iter()
+            .find_map(|position| {
+                let mut list = rehomed_artifacts(address_of(indexed(0)));
+                list.insert(position, foreign);
+                plan.edit_at(at, &Edit::Inputs(list)).ok()
+            })
+            .ok_or("an ordered input list")?;
+        restep(plan, step)
+    })
+}
+
+#[test]
+fn a_retained_twin_that_no_ard1_lists_is_ignored() -> TestResult {
+    let mut plan = base()?;
+    let kept = (plan.kept.iter())
+        .find(|kept| kept.key.0 == *b"CPN1")
+        .cloned()
+        .ok_or("a retained node")?;
+    let twin = ArtifactChildEdgeV1 {
+        registration_address: hash(0xcd),
+        ..kept.edge
+    };
+    plan.kept.push(Kept { edge: twin, ..kept });
+    admitted_of(&plan)?;
+    Ok(())
+}
+
+/// A copy of the last group node at another ordinal, which no step names.
+fn group_twin(plan: &mut Plan) -> Fallible<Reference> {
+    let last = *plan.nodes(NodeKind::InputIndex).last().ok_or("group")?;
+    let (bytes, made) = edited(&plan.items[last].bytes.clone(), &Edit::Ordinal(15))?;
+    let mut twin = plan.items[last].clone();
+    twin.bytes = bytes;
+    twin.digest = made.node_digest;
+    twin.node = Some((NodeKind::InputIndex, made));
+    plan.items.push(twin);
+    Ok(made)
+}
+
+/// An Annotation CPN1 over the step and `extra`.
+fn name_in_annotation(plan: &mut Plan, extra: Reference) -> TestResult {
+    let step = step_reference(plan)?;
+    let note = Note {
+        inputs: Some(vec![extra, step]),
+        ..note_of(plan)?
+    };
+    annotate(plan, &note)
+}
+
+#[test]
+fn an_input_index_node_only_an_annotation_names_is_refused() -> TestResult {
+    let mut plan = grouped()?;
+    let twin = group_twin(&mut plan)?;
+    name_in_annotation(&mut plan, twin)?;
+    refuses_plan(&plan)
+}
+
+#[test]
+fn a_root_that_is_not_a_retained_node_is_refused() -> TestResult {
+    let mut plan = base_of(&[shape(0, 1, 0)], &[1])?;
+    plan.reroot(&|roots| {
+        (roots.iter())
+            .map(|root| {
+                if *root == native(101) {
+                    native(77)
+                } else {
+                    *root
+                }
+            })
+            .collect()
+    })?;
+    refuses_plan(&plan)
+}
+
+#[test]
+fn a_retained_root_is_matched_by_its_node_digest() -> TestResult {
+    let plan = base_of(&[shape(0, 0, 0)], &[1])?;
+    admitted_of(&plan)?;
+    Ok(())
+}
+
+#[test]
+fn every_root_binding_fact_is_checked() -> TestResult {
+    let edits: [fn(&mut CommunityGraphRootInputV1<'_>); 5] = [
+        |fields| fields.store_incarnation = [4; 16],
+        |fields| fields.profile_digest = hash(0x65),
+        |fields| fields.generation = [9; 16],
+        |fields| fields.selected_head_digest = hash(0x66),
+        |fields| fields.timeline = TimelineId::from_ulid(Ulid::from_bytes([8; 16])),
+    ];
+    for edit in edits {
+        refused(|plan| with_root(plan, edit))?;
+    }
+    Ok(())
+}
+
+/// The pass's nodes moved into the block of roster rank `rank`.
+fn renumber(plan: &mut Plan, rank: u8) -> TestResult {
+    let block = u32::from(rank) * 32;
+    let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Ordinal(block + 16))?;
+    plan.edit_node(NodeKind::StateRevision, &Edit::Ordinal(block + 17))?;
+    plan.edit_node(NodeKind::Measurement, &Edit::Ordinal(block + 18))?;
+    restep(plan, step)
+}
+
+/// The roster lists `rank` retained members before the pass's member.
+fn list_before(plan: &mut Plan, rank: u8) -> TestResult {
+    let roots: Vec<Reference> = (0..rank).map(|at| native(110 + at)).collect();
+    let mut order: Vec<Hash> = (0..rank).map(|at| hash(0xa0 + at)).collect();
+    order.extend(plan.members.iter().copied());
+    reroster(plan, &order)?;
+    plan.reroot(&|current| [current, roots.as_slice()].concat())?;
+    plan.kept.extend(
+        roots
+            .iter()
+            .map(|root| kept_of((*b"CPN1", root.node_digest))),
+    );
+    Ok(())
+}
+
+/// A one-member pass whose roster lists `rank` retained members before it.
+fn at_rank(rank: u8) -> Fallible<Plan> {
+    let mut plan = base()?;
+    renumber(&mut plan, rank)?;
+    list_before(&mut plan, rank)?;
+    Ok(plan)
+}
+
+#[test]
+fn a_member_at_the_last_roster_rank_is_admitted_and_one_past_it_is_not() -> TestResult {
+    admitted_of(&at_rank(2)?)?;
+    refuses_plan(&at_rank(3)?)
+}
+
+/// The nodes of `kind` in ordinal order.
+fn by_ordinal(plan: &Plan, kind: NodeKind) -> Vec<usize> {
+    let mut found = plan.nodes(kind);
+    found.sort_by_key(|at| plan.items[*at].node.map(|(_, node)| node.node_ordinal));
+    found
+}
+
+/// The records of the second member's step, measurement and evidence are
+/// left out, and the CRR1 no longer lists them.
+fn drop_records(plan: &mut Plan, dropped: &[usize]) -> TestResult {
+    let keys: Vec<Key> = dropped[1..]
+        .iter()
+        .map(|at| (plan.items[*at].magic, plan.items[*at].digest))
+        .collect();
+    for at in dropped {
+        plan.items[*at].omit = true;
+    }
+    let recording = plan.at(*b"CRR1")?;
+    plan.items[recording]
+        .children
+        .retain(|child| !keys.contains(child));
+    Ok(())
+}
+
+/// The second member keeps a revision that follows the first member's
+/// measurement instead of a step of its own.
+fn strand_second_member(plan: &mut Plan) -> TestResult {
+    let revisions = by_ordinal(plan, NodeKind::StateRevision);
+    let (steps, measurements) = (
+        by_ordinal(plan, NodeKind::InvocationStep),
+        by_ordinal(plan, NodeKind::Measurement),
+    );
+    let measured = plan.items[measurements[0]].node.ok_or("no node")?.1;
+    let evidence = plan.items.iter().rposition(|item| item.magic == *b"CIV1");
+    let stepless = plan.items[steps[1]].digest;
+    plan.edit_at(revisions[1], &Edit::Natives(vec![measured]))?;
+    plan.rekey((*b"CPN1", stepless), (*b"CPN1", measured.node_digest));
+    drop_records(
+        plan,
+        &[steps[1], measurements[1], evidence.ok_or("a CIV1")?],
+    )
+}
+
+#[test]
+fn a_revision_over_a_node_that_is_no_step_is_refused() -> TestResult {
+    let mut plan = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
+    strand_second_member(&mut plan)?;
     refuses_plan(&plan)
 }

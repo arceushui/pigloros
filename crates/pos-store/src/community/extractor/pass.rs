@@ -1289,7 +1289,7 @@ fn check_roots(
     let counted = [
         heads.roots.len() == heads.members.len(),
         new.len() == revisions.len(),
-        members.len() == revisions.len() && members.iter().all(|m| heads.members.contains(m)),
+        members.len() == revisions.len(),
     ];
     if counted.iter().all(|fact| *fact) {
         Ok(new)
