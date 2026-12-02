@@ -86,12 +86,12 @@ thread_local! {
 /// The digest is computed from the same fields the transaction checks, so
 /// the two cannot disagree.
 pub struct OwnerSubjectAppendRequestV1<'a> {
-    timeline: TimelineId,
-    subject: EntityId,
+    pub(super) timeline: TimelineId,
+    pub(super) subject: EntityId,
     field_tag: &'a str,
     expected_predecessor: Option<EventId>,
-    operation: SubjectDataOperationIdV1,
-    request_digest: [u8; 32],
+    pub(super) operation: SubjectDataOperationIdV1,
+    pub(super) request_digest: [u8; 32],
 }
 
 impl<'a> OwnerSubjectAppendRequestV1<'a> {
@@ -181,7 +181,7 @@ pub fn append_owner_subject_data(
 }
 
 /// Map the guarded operation's result: an unproved finish is indeterminate.
-fn transaction_result(
+pub(super) fn transaction_result(
     finish: Result<
         Result<SubjectDataAppendOutcomeV1, SubjectDataConsumerErrorV1>,
         OwnerStoreBindingErrorV1,
@@ -224,7 +224,7 @@ fn run_gates(
 }
 
 /// Gate 3: only the owner-process identity signs `subject.data.v1`.
-fn require_owner_signing_identity(
+pub(super) fn require_owner_signing_identity(
     identity: KeyIdentityV1,
 ) -> Result<(), SubjectDataConsumerErrorV1> {
     if (identity.owner_id.as_str(), identity.role) == (OWNER_SIGNING_OWNER_ID, OWNER_SIGNING_ROLE) {
@@ -235,7 +235,7 @@ fn require_owner_signing_identity(
 }
 
 /// Gate 4: the registry read in this transaction must equal the expected one.
-fn reread_registry(
+pub(super) fn reread_registry(
     conn: &Connection,
     expected: &KeyRegistryStateV1,
 ) -> Result<KeyRegistryStateV1, SubjectDataConsumerErrorV1> {
@@ -247,7 +247,7 @@ fn reread_registry(
 }
 
 /// Gate 5: `Some` names the Event of an equal receipt.
-fn receipt_gate(
+pub(super) fn receipt_gate(
     conn: &Connection,
     request: &OwnerSubjectAppendRequestV1<'_>,
 ) -> Result<Option<EventId>, SubjectDataConsumerErrorV1> {
@@ -273,7 +273,7 @@ const fn receipt_answer(
 }
 
 /// The stored Event a duplicate receipt names; a missing one refuses.
-fn receipt_event(
+pub(super) fn receipt_event(
     conn: &Connection,
     timeline: TimelineId,
     event_id: EventId,
@@ -387,7 +387,10 @@ fn payload_matches_request(
 }
 
 /// The receiving Timeline's local head, chain hash and inherited Fork prefix.
-fn timeline_head(conn: &Connection, timeline: TimelineId) -> Option<(Seq, pos_core::Hash, u64)> {
+pub(super) fn timeline_head(
+    conn: &Connection,
+    timeline: TimelineId,
+) -> Option<(Seq, pos_core::Hash, u64)> {
     conn.query_row(TIMELINE_HEAD_SQL, params![timeline.to_string()], |row| {
         row.get::<_, i64>(0).and_then(|head| {
             row.get::<_, Vec<u8>>(1)
@@ -415,7 +418,7 @@ fn timeline_head(conn: &Connection, timeline: TimelineId) -> Option<(Seq, pos_co
 /// An admitted Fork refuses, as on every generic append. The Event was
 /// finalized at that head with a fresh id, so no batch re-validation runs;
 /// the `events` keys still refuse a duplicate row.
-fn insert_event(
+pub(super) fn insert_event(
     store: &SqliteStore,
     timeline: TimelineId,
     (head, chain_head): (Seq, pos_core::Hash),
@@ -430,7 +433,7 @@ fn insert_event(
 }
 
 /// Insert the receipt in the append's transaction at the store-owned admission time.
-fn insert_receipt(
+pub(super) fn insert_receipt(
     store: &mut SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
     event: Event,

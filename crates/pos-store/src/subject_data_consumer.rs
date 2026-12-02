@@ -30,13 +30,14 @@ use pos_crypto::subject_field_read::{
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
 };
-use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerRowV1, SubjectNonceLedgerV1};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 /// The accepted field tag of `SubjectFieldSelectorV1::PersonaPreferenceWeights`.
 pub const PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG: &str = "persona.preference_weights";
 
+pub mod owner_consent_write;
 pub mod owner_write;
 
 /// A closed, payload-free refusal of this consumer's key and write operations.
@@ -70,6 +71,9 @@ pub enum SubjectDataConsumerErrorV1 {
     /// value, including one over its 8,192-byte raw cap.
     #[error("subject field plaintext is not an accepted preference weight set")]
     InvalidPlaintext,
+    /// The consent grant's purpose or clear policy fields are not accepted.
+    #[error("consent grant policy is not accepted")]
+    InvalidConsentPolicy,
     /// No exact nonce row exists, its data counter is exhausted, or the port
     /// returned a counter that is not above the last one this keyring used
     /// for the epoch.
@@ -127,6 +131,7 @@ struct UnlockedEpoch {
     wrap: SubjectKeyWrapV1,
     root: SubjectRootKeyV1,
     last_data_counter: u64,
+    last_bootstrap_counter: u64,
 }
 
 impl SubjectKeyringV1 {
@@ -188,6 +193,7 @@ impl SubjectKeyringV1 {
                     wrap,
                     root,
                     last_data_counter: 0,
+                    last_bootstrap_counter: 0,
                 };
                 self.epochs.insert(epoch, unlocked);
                 self.key_identity(epoch)
@@ -219,6 +225,17 @@ pub trait SubjectNonceReservationPortV1 {
         identity: KeyIdentityV1,
         root_material_digest: Hash,
     ) -> Result<u64, SubjectDataConsumerErrorV1>;
+
+    /// Reserve the next consent-bootstrap counter of `identity` under `root_material_digest`.
+    ///
+    /// # Errors
+    /// Returns [`SubjectDataConsumerErrorV1::NonceReservationRefused`] when no
+    /// exact row exists or the counter is exhausted.
+    fn reserve_bootstrap_counter(
+        &mut self,
+        identity: KeyIdentityV1,
+        root_material_digest: Hash,
+    ) -> Result<u64, SubjectDataConsumerErrorV1>;
 }
 
 /// An in-memory SNL1 artifact advanced in place: structurally exact, never durable.
@@ -241,11 +258,12 @@ impl VolatileSubjectNonceLedgerV1 {
     }
 }
 
-impl SubjectNonceReservationPortV1 for VolatileSubjectNonceLedgerV1 {
-    fn reserve_data_counter(
+impl VolatileSubjectNonceLedgerV1 {
+    fn reserve(
         &mut self,
         identity: KeyIdentityV1,
         root_material_digest: Hash,
+        key_use: SubjectKeyUseV1,
     ) -> Result<u64, SubjectDataConsumerErrorV1> {
         let reserved = self
             .ledger
@@ -257,9 +275,9 @@ impl SubjectNonceReservationPortV1 for VolatileSubjectNonceLedgerV1 {
             })
             .and_then(|row| {
                 self.ledger
-                    .advance_counter(row, SubjectKeyUseV1::Data)
+                    .advance_counter(row, key_use)
                     .ok()
-                    .map(|next| (row.data_next, next))
+                    .map(|next| (row_counter(row, key_use), next))
             });
         reserved
             .map(|(counter, next)| {
@@ -267,6 +285,32 @@ impl SubjectNonceReservationPortV1 for VolatileSubjectNonceLedgerV1 {
                 counter
             })
             .ok_or(SubjectDataConsumerErrorV1::NonceReservationRefused)
+    }
+}
+
+impl SubjectNonceReservationPortV1 for VolatileSubjectNonceLedgerV1 {
+    fn reserve_data_counter(
+        &mut self,
+        identity: KeyIdentityV1,
+        root_material_digest: Hash,
+    ) -> Result<u64, SubjectDataConsumerErrorV1> {
+        self.reserve(identity, root_material_digest, SubjectKeyUseV1::Data)
+    }
+
+    fn reserve_bootstrap_counter(
+        &mut self,
+        identity: KeyIdentityV1,
+        root_material_digest: Hash,
+    ) -> Result<u64, SubjectDataConsumerErrorV1> {
+        self.reserve(identity, root_material_digest, SubjectKeyUseV1::Bootstrap)
+    }
+}
+
+/// The next counter of `row` for `key_use`.
+pub(crate) const fn row_counter(row: &SubjectNonceLedgerRowV1, key_use: SubjectKeyUseV1) -> u64 {
+    match key_use {
+        SubjectKeyUseV1::Data => row.data_next,
+        SubjectKeyUseV1::Bootstrap => row.bootstrap_next,
     }
 }
 

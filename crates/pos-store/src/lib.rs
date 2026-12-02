@@ -1522,6 +1522,16 @@ impl ConsentPermitBinding {
         self.gateway
     }
 
+    /// The bound owner consent permit, if any.
+    #[cfg(all(
+        feature = "sqlite",
+        target_os = "linux",
+        any(test, feature = "test-support")
+    ))]
+    pub(crate) const fn owner(&self) -> Option<pos_core::OwnerConsentV2PermitV1> {
+        self.owner
+    }
+
     /// Bind the Gateway consent permit.
     pub(crate) fn bind_gateway(
         &mut self,

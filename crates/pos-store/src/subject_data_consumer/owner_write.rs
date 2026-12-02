@@ -205,7 +205,7 @@ fn validated_plaintext(plaintext: &[u8]) -> Result<(), SubjectDataConsumerErrorV
 }
 
 /// The registry, read in its own guarded transaction, holding the epoch as active.
-fn active_registry(
+pub(super) fn active_registry(
     store: &mut QualifiedSqliteStoreV1,
     identity: KeyIdentityV1,
     unlocked: &UnlockedEpoch,

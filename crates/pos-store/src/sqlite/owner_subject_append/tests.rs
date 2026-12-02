@@ -580,6 +580,14 @@ impl SubjectNonceReservationPortV1 for FixedCounter {
     ) -> Result<u64, Refusal> {
         Ok(self.0)
     }
+
+    fn reserve_bootstrap_counter(
+        &mut self,
+        _identity: KeyIdentityV1,
+        _root_material_digest: pos_core::Hash,
+    ) -> Result<u64, Refusal> {
+        Err(Refusal::NonceReservationRefused)
+    }
 }
 
 #[test]

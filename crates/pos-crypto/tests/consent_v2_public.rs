@@ -1,30 +1,35 @@
-//! CGV2 tests use literal ADR-097 vectors and independent ciborium encoding.
+//! CGV1 tests use literal vectors and independent ciborium encoding.
 
 use ciborium::Value;
 use pos_core::EntityId;
 use pos_crypto::consent_v2::{
-    ConsentGrantedV2, ConsentPolicyV2, ConsentV2Error, CONSENT_GRANTED_V2_EVENT_TYPE,
-    MAX_CONSENT_V2_BYTES,
+    consent_purpose_digest, consent_purpose_plaintext, ConsentGrantedV2, ConsentPolicyV2,
+    ConsentV2Error, CONSENT_GRANTED_V2_EVENT_TYPE, MAX_CONSENT_V2_BYTES,
 };
 use pos_crypto::subject_ciphertext::{SubjectCiphertextErrorV1, SubjectCiphertextV1};
 use ulid::Ulid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-// Literal accepted ADR-097 section 6 consent-purpose SDC1 vector and header.
+// Literal consent-purpose SDC1 vector and header; the purpose is "demo".
 const CIPHERTEXT: &str = concat!(
     "9044534443310178287375626a6563743a3030303130323033303430353036303730",
     "38303930613062306330643065306650000102030405060708090a0b0c0d0e0f00",
     "010150202122232425262728292a2b2c2d2e2f0150303132333435363738393a3b",
-    "3c3d3e3f72636f6e73656e742e6772616e7465642e76320167707572706f736558",
-    "20513dd9edf3114e25d2d84b53ab30c0bb572d15ecd39d483b0aaed14fbf575612",
-    "4c00000000000000000000000155ce7d381b6e54d7843023c0999e3b55b3f78a0a",
-    "d82f",
+    "3c3d3e3f72636f6e73656e742e6772616e7465642e76310167707572706f736558",
+    "2029912e16e26659a32c9cbe72ad2faee631968da84ca4b992240d8542ed0876c9",
+    "4c00000000000000000000000155ce7d381b6e03fcbcf76cc067b39356cdf25044",
+    "a214",
 );
 const HEADER: &str = concat!(
-    "8b44434756320250000102030405060708090a0b0c0d0e0f50101112131415161718",
-    "191a1b1c1d1e1f0101f4f4000001",
+    "8c44434756310150000102030405060708090a0b0c0d0e0f50101112131415161718",
+    "191a1b1c1d1e1f5820475f23ebef0a90c913df736d1dcded89772b09624ebc485f",
+    "676de429730fe00c0101f4f4000001",
 );
+const PURPOSE_DIGEST: [u8; 32] = [
+    0x47, 0x5f, 0x23, 0xeb, 0xef, 0x0a, 0x90, 0xc9, 0x13, 0xdf, 0x73, 0x6d, 0x1d, 0xcd, 0xed, 0x89,
+    0x77, 0x2b, 0x09, 0x62, 0x4e, 0xbc, 0x48, 0x5f, 0x67, 0x6d, 0xe4, 0x29, 0x73, 0x0f, 0xe0, 0x0c,
+];
 
 fn hex(value: &str) -> TestResult<Vec<u8>> {
     value
@@ -44,7 +49,7 @@ fn outer() -> TestResult<Vec<Value>> {
     // Insert ciphertext between the grantee and policy, independently of
     // the production encoder. No encryption or key is needed to read policy.
     let mut values: Vec<Value> = ciborium::de::from_reader(hex(HEADER)?.as_slice())?;
-    values.insert(4, Value::Bytes(hex(CIPHERTEXT)?));
+    values.insert(5, Value::Bytes(hex(CIPHERTEXT)?));
     Ok(values)
 }
 
@@ -60,6 +65,7 @@ const fn policy() -> ConsentPolicyV2 {
         grantee_id: EntityId::from_ulid(Ulid::from_bytes([
             16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
         ])),
+        purpose_digest: PURPOSE_DIGEST,
         modalities: 1,
         min_geo_resolution: 1,
         fork_permitted: false,
@@ -90,12 +96,12 @@ fn accepted_vector_preserves_all_clear_policy_without_keys() -> TestResult {
 #[test]
 fn permits_v1_policy_extremes_without_changing_session_or_expiry_semantics() -> TestResult {
     let mut values = outer()?;
-    values[5] = Value::Integer(15.into());
-    values[6] = Value::Integer(0.into());
-    values[7] = Value::Bool(true);
+    values[6] = Value::Integer(15.into());
+    values[7] = Value::Integer(0.into());
     values[8] = Value::Bool(true);
-    values[9] = Value::Integer(u16::MAX.into());
-    values[10] = Value::Integer(u32::MAX.into());
+    values[9] = Value::Bool(true);
+    values[10] = Value::Integer(u16::MAX.into());
+    values[11] = Value::Integer(u32::MAX.into());
     let payload = ConsentGrantedV2::from_bytes(&encode(&values)?)?;
     let expected = ConsentPolicyV2 {
         modalities: 15,
@@ -107,11 +113,11 @@ fn permits_v1_policy_extremes_without_changing_session_or_expiry_semantics() -> 
         ..policy()
     };
     assert_eq!(payload.policy(), &expected);
-    values.remove(4);
+    values.remove(5);
     assert_eq!(payload.public_header(), encode(&values)?);
     assert_eq!(expected.public_header()?, encode(&values)?);
     let mut no_modalities = outer()?;
-    no_modalities[5] = Value::Integer(0.into());
+    no_modalities[6] = Value::Integer(0.into());
     assert_eq!(
         ConsentGrantedV2::from_bytes(&encode(&no_modalities)?)?
             .policy()
@@ -125,18 +131,20 @@ fn permits_v1_policy_extremes_without_changing_session_or_expiry_semantics() -> 
 fn rejects_every_invalid_clear_policy_and_numeric_overflow() -> TestResult {
     let original = outer()?;
     for (index, value) in [
-        (0, Value::Bytes(b"CGV1".to_vec())),
-        (1, Value::Integer(1.into())),
+        (0, Value::Bytes(b"CGV2".to_vec())),
+        (1, Value::Integer(2.into())),
         (2, Value::Bytes(vec![0; 16])),
         (3, Value::Bytes(vec![0; 16])),
-        (5, Value::Integer(16.into())),
-        (5, Value::Integer(256.into())),
-        (6, Value::Integer(2.into())),
+        (4, Value::Bytes(vec![0; 31])),
+        (4, Value::Bytes(vec![0; 33])),
+        (6, Value::Integer(16.into())),
         (6, Value::Integer(256.into())),
-        (9, Value::Integer(65_536.into())),
-        (10, Value::Integer(0x1_0000_0000_u64.into())),
-        (11, Value::Integer(0.into())),
-        (11, Value::Integer(2.into())),
+        (7, Value::Integer(2.into())),
+        (7, Value::Integer(256.into())),
+        (10, Value::Integer(65_536.into())),
+        (11, Value::Integer(0x1_0000_0000_u64.into())),
+        (12, Value::Integer(0.into())),
+        (12, Value::Integer(2.into())),
         (2, Value::Bytes(vec![1; 16])),
     ] {
         let mut values = original.clone();
@@ -207,7 +215,7 @@ fn rejects_nested_subject_sequence_use_type_schema_and_tag_substitution() -> Tes
         Err(ConsentV2Error::InvalidPolicy)
     );
     let mut values = outer()?;
-    values[4] = Value::Bytes(vec![0]);
+    values[5] = Value::Bytes(vec![0]);
     assert!(ConsentGrantedV2::from_bytes(&encode(&values)?).is_err());
     Ok(())
 }
@@ -222,7 +230,7 @@ fn rejects_wrong_types_truncation_trailing_and_noncanonical_encodings() -> TestR
             "prefix {end}"
         );
     }
-    for index in 0..12 {
+    for index in 0..13 {
         let mut values = original.clone();
         values[index] = Value::Null;
         assert!(
@@ -230,12 +238,12 @@ fn rejects_wrong_types_truncation_trailing_and_noncanonical_encodings() -> TestR
             "null field {index}"
         );
     }
-    for head in [0x8b, 0x8d, 0x9f, 0xac, 0xc0] {
+    for head in [0x8c, 0x8e, 0x9f, 0xac, 0xc0] {
         let mut altered = bytes.clone();
         altered[0] = head;
         assert!(ConsentGrantedV2::from_bytes(&altered).is_err());
     }
-    let mut overlong = vec![0x98, 12];
+    let mut overlong = vec![0x98, 13];
     overlong.extend_from_slice(&bytes[1..]);
     assert_eq!(
         ConsentGrantedV2::from_bytes(&overlong),
@@ -263,7 +271,7 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
         Err(ConsentV2Error::InvalidPolicy)
     );
     let mut tag_only_grant = outer()?;
-    tag_only_grant[4] = Value::Bytes(encode(&values)?);
+    tag_only_grant[5] = Value::Bytes(encode(&values)?);
     assert_eq!(
         ConsentGrantedV2::from_bytes(&encode(&tag_only_grant)?),
         Err(ConsentV2Error::InvalidPolicy)
@@ -305,7 +313,7 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
     );
     // An oversized declared byte-string length is refused before allocation.
     let mut bytes = encode(&outer()?)?;
-    let purpose_offset = 1 + 5 + 1 + 17 + 17;
+    let purpose_offset = 1 + 5 + 1 + 17 + 17 + 34;
     bytes.truncate(purpose_offset);
     bytes.extend_from_slice(&[0x5a, 0, 4, 0, 1]);
     assert_eq!(
@@ -326,4 +334,38 @@ fn errors_are_closed_and_disclose_no_purpose() {
         assert!(!error.to_string().is_empty());
         assert!(!error.to_string().contains("demo"));
     }
+}
+
+#[test]
+fn purpose_digest_is_the_unkeyed_derivation_over_both_parties_and_the_purpose() -> TestResult {
+    let policy = policy();
+    let (subject, grantee) = (policy.subject_id, policy.grantee_id);
+    let demo = consent_purpose_plaintext("demo")?;
+    assert_eq!(demo, b"\x64demo");
+    let baseline = consent_purpose_digest(subject, grantee, &demo);
+    assert_eq!(baseline, PURPOSE_DIGEST);
+    let other_purpose = consent_purpose_plaintext("demp")?;
+    for changed in [
+        consent_purpose_digest(grantee, grantee, &demo),
+        consent_purpose_digest(subject, subject, &demo),
+        consent_purpose_digest(grantee, subject, &demo),
+        consent_purpose_digest(subject, grantee, &other_purpose),
+    ] {
+        assert_ne!(changed, baseline);
+    }
+    Ok(())
+}
+
+#[test]
+fn purpose_plaintext_is_a_canonical_text_string_bounded_at_128_bytes() -> TestResult {
+    assert_eq!(consent_purpose_plaintext("")?, vec![0x60]);
+    let longest = "p".repeat(128);
+    let encoded = consent_purpose_plaintext(&longest)?;
+    assert_eq!(&encoded[..3], &[0x78, 128, b'p']);
+    assert_eq!(encoded.len(), 130);
+    assert_eq!(
+        consent_purpose_plaintext(&"p".repeat(129)),
+        Err(ConsentV2Error::BoundsExceeded)
+    );
+    Ok(())
 }
