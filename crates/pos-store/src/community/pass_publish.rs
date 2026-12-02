@@ -393,12 +393,21 @@ impl MemoryCommunityDomainV1 {
         (metadata, failure): (&mut KeyedV1, &KeyedV1),
         inputs: &SealInputsV1<'_>,
     ) -> Result<(Vec<SealedMetadataV1>, SealedMetadataV1), Error> {
-        let scope = reserve_scope(
+        reserve_scope(
             self.store_incarnation,
             inputs.anchor,
             &metadata.key,
             inputs.horizon,
-        )?;
+        )
+        .and_then(|scope| Self::seal_reserve_records(staged, (metadata, failure), (inputs, &scope)))
+    }
+
+    /// The reserve's records sealed under the metadata key within `scope`.
+    fn seal_reserve_records(
+        staged: &CommunityStagedReserveV1,
+        (metadata, failure): (&mut KeyedV1, &KeyedV1),
+        (inputs, scope): (&SealInputsV1<'_>, &CommunityMetadataScopeV1<'_>),
+    ) -> Result<(Vec<SealedMetadataV1>, SealedMetadataV1), Error> {
         let [request, pass] = reserve_plaintexts(staged)?;
         let copies = [
             metadata.copy.to_canonical_cbor(),
@@ -413,9 +422,10 @@ impl MemoryCommunityDomainV1 {
             ],
             inputs,
         );
-        let mut sealed = seal_records(&mut metadata.key, &scope, &plaintexts)?;
-        let selection = sealed.pop().ok_or(Error::EvidenceUnavailable)?;
-        Ok((sealed, selection))
+        seal_records(&mut metadata.key, scope, &plaintexts).and_then(|mut sealed| {
+            let selection = sealed.pop().ok_or(Error::EvidenceUnavailable)?;
+            Ok((sealed, selection))
+        })
     }
 
     /// The writer's compares before anything is published: the apply's own
