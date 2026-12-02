@@ -26,11 +26,10 @@ from check_trusted_clock_port_impls import SKIPPED_PARTS, strip_comments
 
 # ADR-137 G2 adds four activation constructors. Their types (the lease, the
 # owner permit and the lease generation) stay out: ungated code must name them.
-# They cover ADR-137 G1's E15 items (vii) and (viii): constructing a
-# `GatewayConsentLeaseV1` is `acquire_gateway_consent_lease` (and the L4 root
-# guard below, its only caller); minting an `OwnerConsentV2PermitV1` is
-# `mint_owner_consent_v2_permit`. The `Leased` origin of (vii) is not defined
-# yet: add it to TYPES when it lands (#1438).
+# Constructing a `GatewayConsentLeaseV1` is `acquire_gateway_consent_lease`
+# (and the root guard below, its only caller); minting an
+# `OwnerConsentV2PermitV1` is `mint_owner_consent_v2_permit`. The `Leased`
+# origin is not defined yet: add it to TYPES when it lands.
 TYPES = (
     "SubjectEncryptorLock",
     "acquire_gateway_consent_lease",

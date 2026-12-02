@@ -1,10 +1,10 @@
 #![cfg(any(test, feature = "test-support"))]
 #![cfg(target_os = "linux")]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! ADR-137 G3 evidence at the public boundary of the L4 composition root: the
+//! Evidence at the public boundary of the L4 composition root: the
 //! two-process lease contention, the release of both locks when the holder is
 //! killed, the lock order seen from a second process, and the
-//! `LeaseIdentityMismatch` release after a rename race (Redmine #1566).
+//! `LeaseIdentityMismatch` release after a rename race.
 //!
 //! A second process is the test binary itself, re-executed with a role in its
 //! environment and an exact filter for `child_process_entry`. A holder child
@@ -130,7 +130,7 @@ mod tests {
     }
 
     /// Create the bound store `MAIN` in `directory`, make it private and install
-    /// the ADR-123 coordination child for it.
+    /// the coordination child for it.
     fn install_store(directory: &Path) -> TestResult {
         let path = directory.join(MAIN);
         create_store(&path)?;
@@ -336,8 +336,9 @@ mod tests {
             let staging = private_directory()?;
             create_store(&staging.path().join(MAIN))?;
             self.move_into_place(staging.path())?;
-            install_owner_store_namespace_v1(self.path(), MAIN)?;
-            Ok(())
+            install_owner_store_namespace_v1(self.path(), MAIN)
+                .map(drop)
+                .map_err(Into::into)
         }
 
         fn move_into_place(&self, staging: &Path) -> TestResult {
@@ -429,12 +430,24 @@ mod tests {
     fn an_exclusive_mode_lock_in_another_process_refuses_at_the_mode_lock_before_the_lease(
     ) -> TestResult {
         let world = World::new()?;
-        let holder = world.park(EXCLUSIVE)?;
+        let exclusive = world.park(EXCLUSIVE)?;
         world.parent_sees(LEASED, MAIN, Err(MODE_LOCK));
         world.parent_sees(SHARED, MAIN, Err(MODE_LOCK));
-        assert_eq!(holder.kill()?, Some(SIGKILL));
-        // The refused attempts took no lease: a lease holder now gets all of it.
+        world.parent_sees(EXCLUSIVE, MAIN, Err(MODE_LOCK));
+        assert_eq!(exclusive.kill()?, Some(SIGKILL));
         world.parent_sees(LEASED, MAIN, Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_holder_in_another_process_refuses_an_exclusive_writer_only() -> TestResult {
+        let world = World::new()?;
+        let holder = world.park(SHARED)?;
+        world.parent_sees(EXCLUSIVE, MAIN, Err(MODE_LOCK));
+        world.parent_sees(LEASED, MAIN, Ok(()));
+        world.parent_sees(SHARED, MAIN, Ok(()));
+        assert_eq!(holder.kill()?, Some(SIGKILL));
+        world.parent_sees(EXCLUSIVE, MAIN, Ok(()));
         Ok(())
     }
 
@@ -443,6 +456,7 @@ mod tests {
         let world = World::new()?;
         let holder = world.park(LEASED)?;
         world.parent_sees(LEASED, MAIN, Err(LEASE_HELD));
+        world.parent_sees(EXCLUSIVE, MAIN, Err(MODE_LOCK));
         assert_eq!(holder.kill()?, Some(SIGKILL));
         world.parent_sees(LEASED, MAIN, Ok(()));
         world.parent_sees(EXCLUSIVE, MAIN, Ok(()));
@@ -454,6 +468,7 @@ mod tests {
         let world = World::new()?;
         let holder = world.park(EXCLUSIVE)?;
         world.parent_sees(SHARED, MAIN, Err(MODE_LOCK));
+        world.parent_sees(EXCLUSIVE, MAIN, Err(MODE_LOCK));
         assert_eq!(holder.kill()?, Some(SIGKILL));
         world.parent_sees(SHARED, MAIN, Ok(()));
         world.parent_sees(EXCLUSIVE, MAIN, Ok(()));
@@ -464,6 +479,8 @@ mod tests {
     fn a_holder_that_exits_in_order_releases_the_lease_and_the_mode_lock() -> TestResult {
         let world = World::new()?;
         let holder = world.hold(LEASED)?;
+        world.parent_sees(LEASED, MAIN, Err(LEASE_HELD));
+        world.parent_sees(EXCLUSIVE, MAIN, Err(MODE_LOCK));
         assert_eq!(holder.finish()?, Some(0));
         world.parent_sees(EXCLUSIVE, MAIN, Ok(()));
         world.parent_sees(LEASED, MAIN, Ok(()));
