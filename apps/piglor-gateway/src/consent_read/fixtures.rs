@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use pos_core::{
-    clock::WallTime, store::EventStore, CanonicalBytes, ConsentGrantPolicyV1, CoreError, EntityId,
+    clock::WallTime, CanonicalBytes, ConsentGrantPolicyV1, CoreError, EntityId,
     ErasureContainmentGateV1, Event, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
     KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, Seq, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId,
@@ -20,6 +20,7 @@ use pos_crypto::{
         SubjectRootKeyV1,
     },
 };
+use pos_store::consent_seed::ConsentSeedingStoreV1;
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -61,7 +62,7 @@ pub(crate) struct Ledger<S> {
     pub(crate) timeline: TimelineId,
 }
 
-pub(crate) fn new_ledger<S: EventStore>(
+pub(crate) fn new_ledger<S: ConsentSeedingStoreV1>(
     mut store: S,
     signers: &[&Signer],
 ) -> TestResult<Ledger<S>> {
@@ -79,7 +80,7 @@ pub(crate) fn new_ledger<S: EventStore>(
     })
 }
 
-impl<S: EventStore> Ledger<S> {
+impl<S: ConsentSeedingStoreV1> Ledger<S> {
     /// Append a signed Event; `signer` must be the active identity.
     pub(crate) fn append(
         &mut self,
@@ -96,7 +97,7 @@ impl<S: EventStore> Ledger<S> {
                 .map_err(|error| CoreError::Storage(error.to_string()))
         };
         let draft = EventDraft::new(entity, Kind::new(kind), CanonicalBytes::from_vec(body));
-        let event = self.store.append_timeline_signed_authorized(
+        let event = self.store.seed_timeline_signed_authorized(
             self.timeline,
             &self.registry,
             draft,
