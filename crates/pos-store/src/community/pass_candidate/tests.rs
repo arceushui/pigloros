@@ -390,13 +390,14 @@ fn ranked_binding<'a>(
     at: usize,
     around: &[(usize, Hash)],
 ) -> Result<CommunityMemberBindingV1<'a>, Error> {
-    for nonce in 0..=u16::MAX {
-        let binding = binding_with(owned, at, nonce)?;
-        if fits(owned.indices[at], binding.digest(), around) {
-            return Ok(binding);
-        }
-    }
-    Err(Error::InvalidBinding)
+    (0..=u16::MAX)
+        .map(|nonce| binding_with(owned, at, nonce))
+        .find(|built| {
+            built.as_ref().map_or(true, |binding| {
+                fits(owned.indices[at], binding.digest(), around)
+            })
+        })
+        .unwrap_or(Err(Error::InvalidBinding))
 }
 
 fn bindings<'a>(
