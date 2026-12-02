@@ -292,6 +292,7 @@ const fn faulty(fault: Fault) -> Tweak {
 struct Owned {
     key: ImplementationKeyV1,
     entries: Vec<String>,
+    indices: Vec<usize>,
     payload: Vec<u8>,
     heights: Vec<Vec<u64>>,
     outputs: Vec<CommunityPassWorkerOutputV1>,
@@ -342,6 +343,7 @@ fn owned(shapes: &[Shape], tweak: Tweak) -> Result<Owned, Box<dyn std::error::Er
         entries: (shapes.iter())
             .map(|shape| format!("entry-{:02}", shape.roster_index))
             .collect(),
+        indices: shapes.iter().map(|shape| shape.roster_index).collect(),
         payload: vec![6_u8; 300],
         heights: (inputs.iter())
             .map(|list| heights_for(list, tweak.fault))
@@ -358,23 +360,57 @@ fn owned(shapes: &[Shape], tweak: Tweak) -> Result<Owned, Box<dyn std::error::Er
     })
 }
 
-fn bindings(owned: &Owned) -> Result<Vec<CommunityMemberBindingV1<'_>>, Error> {
-    owned
-        .entries
+fn binding_with(
+    owned: &Owned,
+    at: usize,
+    nonce: u16,
+) -> Result<CommunityMemberBindingV1<'_>, Error> {
+    CommunityMemberBindingV1::new(CommunityMemberBindingInputV1 {
+        stable_entry: &owned.entries[at],
+        implementation: &owned.key,
+        pmf1_digest: hash(20),
+        state_schema_digest: hash(5),
+        negotiated_tuple_digest: indexed((at << 16) + usize::from(nonce)),
+        initial_state_content_digest: hash(22),
+        protected_owner_binding_digest: indexed(0x100_0000_0000 + at),
+    })
+}
+
+/// Whether `digest` ranks at `index` among the digests of `around`.
+fn fits(index: usize, digest: Hash, around: &[(usize, Hash)]) -> bool {
+    around
         .iter()
-        .zip(21_u8..)
-        .map(|(entry, tuple)| {
-            CommunityMemberBindingV1::new(CommunityMemberBindingInputV1 {
-                stable_entry: entry,
-                implementation: &owned.key,
-                pmf1_digest: hash(20),
-                state_schema_digest: hash(5),
-                negotiated_tuple_digest: hash(tuple),
-                initial_state_content_digest: hash(22),
-                protected_owner_binding_digest: hash(tuple + 40),
-            })
-        })
-        .collect()
+        .all(|(other, held)| *other == index || (*other < index) == (*held < digest))
+}
+
+/// The binding of the member at `at` whose digest ranks consistently with
+/// its roster index among the members chosen so far.
+fn ranked_binding<'a>(
+    owned: &'a Owned,
+    at: usize,
+    around: &[(usize, Hash)],
+) -> Result<CommunityMemberBindingV1<'a>, Error> {
+    for nonce in 0..=u16::MAX {
+        let binding = binding_with(owned, at, nonce)?;
+        if fits(owned.indices[at], binding.digest(), around) {
+            return Ok(binding);
+        }
+    }
+    Err(Error::InvalidBinding)
+}
+
+fn bindings<'a>(
+    owned: &'a Owned,
+    kept: &[(usize, Hash)],
+) -> Result<Vec<CommunityMemberBindingV1<'a>>, Error> {
+    let mut around = kept.to_vec();
+    let mut chosen = Vec::new();
+    for at in 0..owned.indices.len() {
+        let binding = ranked_binding(owned, at, &around)?;
+        around.push((owned.indices[at], binding.digest()));
+        chosen.push(binding);
+    }
+    Ok(chosen)
 }
 
 fn closures(owned: &Owned, fault: Fault) -> Result<Vec<CommunitySourceClosureV1<'_>>, Error> {
@@ -498,8 +534,12 @@ fn candidate_input<'a>(
     })
 }
 
-fn fixture_parts(owned: &Owned, fault: Fault) -> Result<Parts<'_>, Error> {
-    let bindings = bindings(owned)?;
+fn fixture_parts<'a>(
+    owned: &'a Owned,
+    kept: &[(usize, Hash)],
+    fault: Fault,
+) -> Result<Parts<'a>, Error> {
+    let bindings = bindings(owned, kept)?;
     let closures = closures(owned, fault)?;
     let prepared = prepared(owned, (&bindings, &closures), fault)?;
     Ok(Parts {
@@ -519,9 +559,12 @@ fn with_input<R>(
     test: &Probe<'_, R>,
 ) -> Result<R, Box<dyn std::error::Error>> {
     let owned = owned(shapes, tweak)?;
-    let parts = fixture_parts(&owned, tweak.fault)?;
-    let members = member_inputs(shapes, &parts, tweak);
     let kept_members = retained(kept);
+    let around: Vec<(usize, Hash)> = (kept_members.members.iter())
+        .map(|member| (member.roster_index, member.head.member_binding_digest))
+        .collect();
+    let parts = fixture_parts(&owned, &around, tweak.fault)?;
+    let members = member_inputs(shapes, &parts, tweak);
     let size = shapes.len() + kept.len();
     test(&candidate_input(&members, &kept_members, size, tweak)?)
 }
@@ -2183,5 +2226,55 @@ fn two_retained_members_sharing_a_root_are_refused() -> TestResult {
         ..first
     };
     assert_eq!(retained_error(&[first, twin])?, Some(Error::InvalidBinding));
+    Ok(())
+}
+
+fn relabelled<'a>(
+    member: &CommunityPassMemberInputV1<'a>,
+    roster_index: usize,
+) -> CommunityPassMemberInputV1<'a> {
+    CommunityPassMemberInputV1 {
+        roster_index,
+        ..*member
+    }
+}
+
+#[test]
+fn a_roster_index_is_the_rank_of_the_binding_digest() -> TestResult {
+    let outcome = with_input(&[shape(0, 1, 0), shape(1, 1, 0)], &[], normal(), &|input| {
+        let (first, second) = (input.members[0], input.members[1]);
+        let wrong = [relabelled(&second, 0), relabelled(&first, 1)];
+        let changed = Input {
+            members: &wrong,
+            ..*input
+        };
+        Ok((
+            CommunityPassCandidateV1::build(input).err(),
+            CommunityPassCandidateV1::build(&changed).err(),
+        ))
+    })?;
+    assert_eq!(outcome, (None, Some(Error::InvalidBinding)));
+    Ok(())
+}
+
+#[test]
+fn a_retained_index_is_the_rank_of_its_binding_digest() -> TestResult {
+    let outcome = with_input(&[shape(0, 1, 0)], &[1], normal(), &|input| {
+        let member = CommunityPassMemberInputV1 {
+            roster_index: 1,
+            ..input.members[0]
+        };
+        let kept = CommunityRetainedMemberV1 {
+            roster_index: 0,
+            ..input.retained[0]
+        };
+        let changed = Input {
+            members: &[member],
+            retained: &[kept],
+            ..*input
+        };
+        Ok(CommunityPassCandidateV1::build(&changed).err())
+    })?;
+    assert_eq!(outcome, Some(Error::InvalidBinding));
     Ok(())
 }
