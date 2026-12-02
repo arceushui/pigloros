@@ -7,7 +7,11 @@ use futures_util::TryFutureExt as _;
 use rustix::process::Signal;
 use zbus::{fdo::PropertiesProxy, names::InterfaceName, OwnedVariant};
 
-use super::{SystemdTransientUnitTransport, SystemdVerifiedStart, TransientServiceUnitName};
+use super::{
+    requested_commands, ExecCommandReadback, SystemdTransientUnitTransport, SystemdVerifiedStart,
+    TransientServiceUnitName,
+};
+use crate::TransientUnitRequest;
 
 const SYSTEMD_DESTINATION: &str = "org.freedesktop.systemd1";
 const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
@@ -248,6 +252,9 @@ pub enum SystemdUnitResultError {
     /// The stop-post state reported no control process.
     #[error("systemd stop-post has no control process")]
     MissingStopPostControlPid,
+    /// The observed command or the stop timeout differs from the terminal-hold profile.
+    #[error("systemd's stop-post command or timeout differs from the terminal-hold profile")]
+    StopPostConfigurationMismatch,
     /// systemd reported a `Result` outside its `service_result_table`.
     #[error("systemd returned unknown service Result {0:?}")]
     UnknownResult(String),
@@ -472,10 +479,12 @@ impl SystemdTransientUnitTransport {
 
     /// Read the stop-post report for the retained unit and expected invocation.
     ///
+    /// The same service snapshot must match the terminal-hold command and stop timeout.
     /// The manager's PID is a lookup key for the separate process and cgroup checks.
     ///
     /// # Errors
-    /// Rejects unreadable or changing state, a different invocation, or invalid service facts.
+    /// Rejects unreadable or changing state, a different invocation, invalid service facts,
+    /// or a changed stop-post configuration.
     pub async fn read_stop_post(
         &self,
         started: &SystemdVerifiedStart,
@@ -528,6 +537,13 @@ fn stop_post_observation(
         .ok_or(SystemdUnitResultError::MissingStopPostControlPid)?;
     let (result, code, status) = service_fields(&mut service)?;
     let (result, main_exit) = service_facts(&result, code, status)?;
+    let commands: Vec<ExecCommandReadback> = take(&mut service, "ExecStopPost")?;
+    let timeout: u64 = take(&mut service, "TimeoutStopUSec")?;
+    if requested_commands(commands) != [TransientUnitRequest::terminal_hold_command()]
+        || timeout != TransientUnitRequest::TERMINAL_STOP_TIMEOUT_USEC
+    {
+        return Err(SystemdUnitResultError::StopPostConfigurationMismatch);
+    }
     Ok(SystemdStopPostObservation {
         control_pid,
         result,
@@ -732,6 +748,8 @@ mod tests {
         code: i32,
         status: i32,
         control_pid: u32,
+        stop_post: Vec<ExecCommandReadback>,
+        stop_timeout: u64,
         failing: Option<&'static str>,
     }
 
@@ -742,6 +760,8 @@ mod tests {
                 code,
                 status,
                 control_pid: 0,
+                stop_post: Vec::new(),
+                stop_timeout: 0,
                 failing: None,
             }
         }
@@ -760,6 +780,16 @@ mod tests {
         #[zbus(property, name = "ControlPID")]
         fn control_pid(&self) -> fdo::Result<u32> {
             self.read("ControlPID", self.control_pid)
+        }
+
+        #[zbus(property, name = "ExecStopPost")]
+        fn exec_stop_post(&self) -> fdo::Result<Vec<ExecCommandReadback>> {
+            self.read("ExecStopPost", self.stop_post.clone())
+        }
+
+        #[zbus(property, name = "TimeoutStopUSec")]
+        fn timeout_stop_usec(&self) -> fdo::Result<u64> {
+            self.read("TimeoutStopUSec", self.stop_timeout)
         }
 
         #[zbus(property, name = "Result")]
@@ -921,8 +951,22 @@ mod tests {
     }
 
     fn exited_service() -> ServiceFixture {
+        let launcher = "/.pigloros/release-launcher".to_owned();
         ServiceFixture {
             control_pid: 42,
+            stop_post: vec![(
+                launcher.clone(),
+                vec![launcher, "terminal-hold".to_owned()],
+                true,
+                1,
+                2,
+                3,
+                4,
+                42,
+                0,
+                0,
+            )],
+            stop_timeout: 60_000_000,
             ..ServiceFixture::new("success", CLD_EXITED, 0)
         }
     }
@@ -978,7 +1022,7 @@ mod tests {
             read_stop_post_from(stopping(), None).await?,
             Err(SystemdUnitResultError::PropertyRead { .. })
         ));
-        for property in ["ControlPID", "Result"] {
+        for property in ["ControlPID", "Result", "ExecStopPost", "TimeoutStopUSec"] {
             let mut service = exited_service();
             service.failing = Some(property);
             assert!(matches!(
@@ -998,6 +1042,21 @@ mod tests {
             read_stop_post_from(stopping(), Some(service)).await?,
             Err(SystemdUnitResultError::UnknownResult(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_post_rejects_a_different_command_or_stop_timeout() -> TestResult {
+        let mut wrong_command = exited_service();
+        wrong_command.stop_post[0].1.push("extra".to_owned());
+        let mut wrong_timeout = exited_service();
+        wrong_timeout.stop_timeout -= 1;
+        for service in [wrong_command, wrong_timeout] {
+            assert!(matches!(
+                read_stop_post_from(stopping(), Some(service)).await?,
+                Err(SystemdUnitResultError::StopPostConfigurationMismatch)
+            ));
+        }
         Ok(())
     }
 

@@ -1096,11 +1096,11 @@ async fn read_dynamic_property(
 }
 
 /// The manager's `a(sasbttttuii)` command record.
-type ExecStartCommand = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+type ExecCommandReadback = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 
 /// The path, argument vector and ignore-failure flag of each command; the
 /// manager's timestamps, PID and status fields are not part of the request.
-fn exec_start_commands(commands: Vec<ExecStartCommand>) -> Vec<(String, Vec<String>, bool)> {
+fn requested_commands(commands: Vec<ExecCommandReadback>) -> Vec<(String, Vec<String>, bool)> {
     commands
         .into_iter()
         .map(|(path, arguments, ignore_failure, ..)| (path, arguments, ignore_failure))
@@ -1138,7 +1138,7 @@ async fn read_last_property(
 ) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
     match kind {
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
-            SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
+            SystemdTransientUnitReadbackValue::ExecCommands(requested_commands(commands))
         }),
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()

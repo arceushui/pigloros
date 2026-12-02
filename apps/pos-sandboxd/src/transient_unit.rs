@@ -21,6 +21,8 @@ const HOST_SERVICE_DESCRIPTOR_NAME: &str = "piglor-host-service-v1";
 const ELM1_LIMIT_COUNT: usize = 17;
 /// The one launcher-mode argument (`crate::launcher::LAUNCH_BARRIER_MODE`).
 const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
+/// The stop-post helper argument (`crate::launcher::TERMINAL_HOLD_MODE`).
+const TERMINAL_HOLD_ARGUMENT: &str = "terminal-hold";
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
 /// The sole writable mount point (ADR-069 section 6).
@@ -995,6 +997,21 @@ pub struct TransientUnitRequest {
 }
 
 impl TransientUnitRequest {
+    /// The qualified systemd stop phase timeout, in microseconds.
+    pub(crate) const TERMINAL_STOP_TIMEOUT_USEC: u64 = 60_000_000;
+
+    /// The exact stop-post command tuple, including its ignore-failure flag.
+    pub(crate) fn terminal_hold_command() -> (String, Vec<String>, bool) {
+        (
+            LAUNCHER_DESTINATION.to_owned(),
+            vec![
+                LAUNCHER_DESTINATION.to_owned(),
+                TERMINAL_HOLD_ARGUMENT.to_owned(),
+            ],
+            true,
+        )
+    }
+
     /// Compile one deterministic closed transient-unit property bundle.
     #[must_use]
     pub fn compile(
