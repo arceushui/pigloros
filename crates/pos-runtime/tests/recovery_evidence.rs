@@ -357,10 +357,10 @@ fn scheduler_skips_metadata_only_plugins_and_rejects_cadence_overflow() {
     let mut cadenced = gated_registry();
     let key = ProjectionKey::new(EntityId::new());
     let authority = pos_core::ConsentAuthority::new();
-    let grant = pos_core::ConsentGrantedV1 {
+    let grant = pos_core::ConsentPolicyV2 {
         subject_id: key.entity_id().to_owned(),
         grantee_id: EntityId::new(),
-        purpose: "cadence-overflow-test".to_owned(),
+        purpose_digest: [0; 32],
         modalities: 0,
         min_geo_resolution: 0,
         fork_permitted: false,
@@ -369,7 +369,7 @@ fn scheduler_skips_metadata_only_plugins_and_rejects_cadence_overflow() {
         expiry_secs: 0,
         grant_seq: 1,
     };
-    let token = authority.record_grant_on_timeline(timeline, &grant);
+    let token = authority.record_grant_on_timeline_policy(timeline, &grant);
     cadenced = cadenced.with_consent_authority(authority);
     cadenced.register_test_driver(Box::new(CadencedDriver {
         subscriptions: vec![key],

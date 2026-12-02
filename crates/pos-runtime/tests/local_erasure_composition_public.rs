@@ -3480,12 +3480,12 @@ fn publish_export_as(
     )?;
     let consent = pos_core::ConsentAuthority::new();
     sqlite.bind_consent_authority(consent.append_permit())?;
-    let token = consent.record_grant_on_timeline(
+    let token = consent.record_grant_on_timeline_policy(
         timeline,
-        &pos_core::ConsentGrantedV1 {
+        &pos_core::ConsentPolicyV2 {
             subject_id: subject,
             grantee_id: grantee,
-            purpose: "local-erasure-export".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_EXPORT,
             min_geo_resolution: 0,
             fork_permitted: false,

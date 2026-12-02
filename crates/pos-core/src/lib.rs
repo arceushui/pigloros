@@ -404,7 +404,7 @@ pub use composition_fallback::{
 pub use consent::{
     is_consent_event_type, is_consent_sensitive_event_type, is_subject_controlled_event_type,
     required_modality_for_event, ConsentAppendPermit, ConsentAuthority, ConsentCapabilityToken,
-    ConsentCodecError, ConsentError, ConsentGate, ConsentGrantedV1, ConsentHistoryEntry,
+    ConsentCodecError, ConsentError, ConsentGate, ConsentHistoryEntry,
     ConsentRevocationFoldListener, ConsentRevocationReservation, ConsentRevokedV1, FieldStateV1,
     OwnerConsentV2PermitV1, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
     HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION,

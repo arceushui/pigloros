@@ -3267,7 +3267,7 @@ mod tests {
     use pos_core::{
         ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
         ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentCapabilityToken,
-        ConsentGrantedV1, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
+        ConsentPolicyV2, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
         ErasureReplayClaimV1, Event, EventDraft, EventId, Hash, Kind, RegisteredArtifactV1,
         ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq, Timeline,
         TimelineExport, TimelineId, TimelineMeta, TimelineMode, WallTime,
@@ -3352,12 +3352,12 @@ mod tests {
         )?;
         let authority = ConsentAuthority::new();
         store.bind_consent_authority(authority.append_permit())?;
-        let token = authority.record_grant_on_timeline(
+        let token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentGrantedV1 {
+            &ConsentPolicyV2 {
                 subject_id: subject,
                 grantee_id: owner.grantee_id,
-                purpose: "recipient-publication-coverage".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: pos_core::MODALITY_EXPORT,
                 min_geo_resolution: 0,
                 fork_permitted: false,
@@ -4557,12 +4557,12 @@ mod tests {
         let mut fixture = recipient_publication_fixture()?;
         let expected_logical_head =
             SqliteStore::logical_head_unchecked_on(&fixture.store.conn, fixture.timeline)?;
-        let wrong_owner_token = fixture.authority.record_grant_on_timeline(
+        let wrong_owner_token = fixture.authority.record_grant_on_timeline_policy(
             fixture.timeline,
-            &ConsentGrantedV1 {
+            &ConsentPolicyV2 {
                 subject_id: EntityId::new(),
                 grantee_id: fixture.owner.grantee_id,
-                purpose: "wrong-recipient-publication-owner".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: pos_core::MODALITY_EXPORT,
                 min_geo_resolution: 0,
                 fork_permitted: false,

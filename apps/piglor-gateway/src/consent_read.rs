@@ -34,12 +34,23 @@ pub(crate) enum ConsentHistoryItem {
     Other(Event),
 }
 
+impl ConsentHistoryItem {
+    /// The Event and clear policy of a verified grant.
+    pub(crate) const fn grant(&self) -> Option<(&Event, &ConsentPolicyV2)> {
+        match self {
+            Self::Grant(event, policy) => Some((event, policy)),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// Classify `events` in Timeline Order and verify every grant of the current
 /// encoding against the owner signing identities of `registry`.
 ///
 /// # Errors
 /// Returns the verifier's error, or `SignatureVerificationFailed` when the
-/// registry has no matching anchor or a grant does not verify.
+/// registry has no matching anchor, a grant does not verify, or an Event of the
+/// grant type does not decode as an encrypted grant.
 pub(crate) fn verified_history<V>(
     events: Vec<Event>,
     registry: Option<&KeyRegistryStateV1>,
@@ -72,19 +83,21 @@ fn classify(
     anchors: &Anchors,
     verify: &mut RangeVerifier<'_>,
 ) -> Result<ConsentHistoryItem, CoreError> {
-    let Some(grant) = grant_of(&event) else {
+    let Some(grant) = grant_of(&event)? else {
         return Ok(ConsentHistoryItem::Other(event));
     };
     require_verified(&event, anchors, verify)?;
     Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
 }
 
-fn grant_of(event: &Event) -> Option<ConsentGrantedV2> {
+fn grant_of(event: &Event) -> Result<Option<ConsentGrantedV2>, CoreError> {
     if event.event_type.as_str() != EVENT_TYPE_CONSENT_GRANTED_V1 {
-        return None;
+        return Ok(None);
     }
     let payload = event.payload.as_slice();
-    ConsentGrantedV2::from_bytes(payload).ok()
+    ConsentGrantedV2::from_bytes(payload)
+        .map(Some)
+        .map_err(|_| CoreError::SignatureVerificationFailed)
 }
 
 fn require_verified(

@@ -23,7 +23,7 @@ use pos_core::trusted_clock::{
 use pos_core::trusted_clock_fixture::{TrustedClockFixtureFaultV1 as Fault, TrustedClockFixtureV1};
 use pos_core::{
     AssuranceLevelV1, AuthenticatedPrincipalDraftV1, AuthenticatedPrincipalResultV1,
-    ConsentGrantRefDraftV1, ConsentGrantRefV1, ConsentGrantStatusV1, ConsentGrantedV1, EntityId,
+    ConsentGrantRefDraftV1, ConsentGrantRefV1, ConsentGrantStatusV1, ConsentPolicyV2, EntityId,
     Hash, PrincipalRefV1, Seq, TimelineId, WallTime,
 };
 use std::fmt::Debug;
@@ -132,11 +132,11 @@ fn consent_reference(valid_until: u64) -> ConsentGrantRefV1 {
     }))
 }
 
-fn consent_grant(expiry_secs: u32) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn consent_grant(expiry_secs: u32) -> ConsentPolicyV2 {
+    ConsentPolicyV2 {
         subject_id: EntityId::new(),
         grantee_id: EntityId::new(),
-        purpose: "care".to_owned(),
+        purpose_digest: [2; 32],
         modalities: 1,
         min_geo_resolution: 0,
         fork_permitted: false,

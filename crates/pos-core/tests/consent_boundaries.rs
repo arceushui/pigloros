@@ -1,9 +1,9 @@
 use pos_core::{
     clock::WallTime,
-    consent::{ConsentGate, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1},
+    consent::{ConsentGate, EVENT_TYPE_CONSENT_REVOKED_V1},
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
-    ConsentAuthority, ConsentError, ConsentGrantedV1, ConsentRevokedV1, EntityId, EventId, Hash,
-    TimelineId,
+    ConsentAuthority, ConsentError, ConsentHistoryEntry, ConsentPolicyV2, ConsentRevokedV1,
+    EntityId, EventId, Hash, TimelineId,
 };
 
 fn test_ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -30,11 +30,11 @@ fn event(event_type: &str, entity: EntityId, payload: CanonicalBytes, seq: u64) 
     }
 }
 
-fn grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn grant(subject_id: EntityId, grant_seq: u64) -> ConsentPolicyV2 {
+    ConsentPolicyV2 {
         subject_id,
         grantee_id: EntityId::new(),
-        purpose: "public-consent-boundary".to_owned(),
+        purpose_digest: [3; 32],
         modalities: 0,
         min_geo_resolution: 0,
         fork_permitted: true,
@@ -57,24 +57,21 @@ fn durable_revocation_decode_and_timeline_fence_are_public_seams() {
         grant_seq: durable_grant.grant_seq,
         fence_seq: 2,
     };
-    let token = authority.record_grant_on_timeline(timeline, &durable_grant);
+    let token = authority.record_grant_on_timeline_policy(timeline, &durable_grant);
+
+    let revocation_event = event(
+        EVENT_TYPE_CONSENT_REVOKED_V1,
+        durable_revocation.subject_id,
+        test_ok(durable_revocation.encode()),
+        durable_revocation.fence_seq,
+    );
 
     authority
-        .restore_from_history(
+        .restore_from_history_entries(
             timeline,
             &[
-                event(
-                    EVENT_TYPE_CONSENT_GRANTED_V1,
-                    durable_grant.subject_id,
-                    test_ok(durable_grant.encode()),
-                    durable_grant.grant_seq,
-                ),
-                event(
-                    EVENT_TYPE_CONSENT_REVOKED_V1,
-                    durable_revocation.subject_id,
-                    test_ok(durable_revocation.encode()),
-                    durable_revocation.fence_seq,
-                ),
+                ConsentHistoryEntry::Grant(durable_grant),
+                ConsentHistoryEntry::Event(&revocation_event),
             ],
         )
         .unwrap_or_else(|error| {
@@ -90,8 +87,8 @@ fn durable_revocation_decode_and_timeline_fence_are_public_seams() {
     let fenced_timeline = TimelineId::new();
     let first = grant(EntityId::new(), 1);
     let second = grant(EntityId::new(), 2);
-    let first_token = authority.record_grant_on_timeline(fenced_timeline, &first);
-    let second_token = authority.record_grant_on_timeline(fenced_timeline, &second);
+    let first_token = authority.record_grant_on_timeline_policy(fenced_timeline, &first);
+    let second_token = authority.record_grant_on_timeline_policy(fenced_timeline, &second);
     test_ok(ConsentGate::fence_timeline_at(
         &authority,
         fenced_timeline,

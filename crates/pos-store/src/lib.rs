@@ -840,18 +840,15 @@ pub(crate) fn ensure_non_geographic_drafts(
     }
 }
 
-/// Validate that a batch is restricted to the dedicated V1 consent types.
+/// Validate that a batch holds only consent revocations.
 pub(crate) fn ensure_gateway_consent_types(
     drafts: &[EventDraft],
     timeline: TimelineId,
 ) -> Result<(), CoreError> {
     if drafts.is_empty()
-        || drafts.iter().any(|draft| {
-            !matches!(
-                draft.event_type.as_str(),
-                pos_core::EVENT_TYPE_CONSENT_GRANTED_V1 | pos_core::EVENT_TYPE_CONSENT_REVOKED_V1
-            )
-        })
+        || drafts
+            .iter()
+            .any(|draft| draft.event_type.as_str() != pos_core::EVENT_TYPE_CONSENT_REVOKED_V1)
     {
         Err(CoreError::TimelineNotFound(timeline))
     } else {
@@ -872,7 +869,7 @@ pub(crate) fn ensure_gateway_consent_revocation(
     }
 }
 
-/// Validate the dedicated Gateway-owned V1 consent append seam, including the
+/// Validate the dedicated Gateway-owned consent revocation seam, including the
 /// canonical payload and logical Timeline coordinates.
 pub(crate) fn ensure_gateway_consent_drafts(
     drafts: &[EventDraft],
@@ -888,32 +885,17 @@ pub(crate) fn ensure_gateway_consent_drafts(
     for (index, draft) in drafts.iter().enumerate() {
         let expected_seq =
             expected_first_seq.saturating_add(u64::try_from(index).unwrap_or(u64::MAX));
-        if draft.event_type.as_str() == pos_core::EVENT_TYPE_CONSENT_GRANTED_V1 {
-            let grant = pos_core::ConsentGrantedV1::decode(&draft.payload)
-                .map_err(|error| CoreError::Storage(error.to_string()))?;
-            if draft.entity != grant.subject_id || grant.grant_seq != expected_seq {
-                return Err(CoreError::Storage(
-                    "consent grant coordinate mismatch".to_owned(),
-                ));
-            }
-            if owner != grant.subject_id {
-                return Err(CoreError::Storage(
-                    "consent Timeline owner mismatch".to_owned(),
-                ));
-            }
-        } else {
-            let revocation = pos_core::ConsentRevokedV1::decode(&draft.payload)
-                .map_err(|error| CoreError::Storage(error.to_string()))?;
-            if draft.entity != revocation.subject_id || revocation.fence_seq != expected_seq {
-                return Err(CoreError::Storage(
-                    "consent revocation coordinate mismatch".to_owned(),
-                ));
-            }
-            if owner != revocation.subject_id {
-                return Err(CoreError::Storage(
-                    "consent Timeline owner mismatch".to_owned(),
-                ));
-            }
+        let revocation = pos_core::ConsentRevokedV1::decode(&draft.payload)
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        if draft.entity != revocation.subject_id || revocation.fence_seq != expected_seq {
+            return Err(CoreError::Storage(
+                "consent revocation coordinate mismatch".to_owned(),
+            ));
+        }
+        if owner != revocation.subject_id {
+            return Err(CoreError::Storage(
+                "consent Timeline owner mismatch".to_owned(),
+            ));
         }
     }
     Ok(owner)
@@ -1784,37 +1766,12 @@ mod tests {
         let timeline = pos_core::TimelineId::new();
         let subject = pos_core::EntityId::new();
         let other = pos_core::EntityId::new();
-        let grant = pos_core::ConsentGrantedV1 {
-            subject_id: subject,
-            grantee_id: pos_core::EntityId::new(),
-            purpose: "store-guard".to_owned(),
-            modalities: pos_core::MODALITY_LOCATION,
-            min_geo_resolution: 1,
-            fork_permitted: false,
-            export_permitted: false,
-            retention_days: 0,
-            expiry_secs: 0,
-            grant_seq: 1,
-        };
-        let grant_draft = EventDraft::new(
-            subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            grant.encode().test_ok(),
-        );
         assert!(ensure_gateway_consent_revocation(&[], timeline).is_err());
-        let grant_owner_error = ensure_gateway_consent_drafts(
-            std::slice::from_ref(&grant_draft),
-            timeline,
-            Some(other),
-            1,
-        )
-        .test_err();
-        assert!(grant_owner_error.to_string().contains("owner mismatch"));
 
         let revocation = pos_core::ConsentRevokedV1 {
             subject_id: subject,
-            grantee_id: grant.grantee_id,
-            grant_seq: grant.grant_seq,
+            grantee_id: pos_core::EntityId::new(),
+            grant_seq: 1,
             fence_seq: 1,
         };
         let revocation_draft = EventDraft::new(
@@ -1839,13 +1796,14 @@ mod tests {
         let subject = EntityId::new();
         let draft = EventDraft::new(
             subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            CanonicalBytes::from_static(b"grant"),
+            Kind::new(pos_core::EVENT_TYPE_CONSENT_REVOKED_V1),
+            CanonicalBytes::from_static(b"revocation"),
         );
         let authority = pos_core::ConsentAuthority::new();
         let permit = authority.append_permit();
+        let scope = AppendDedupScope::from_keyed_hash([2; 32]);
         let missing = store
-            .append_consent_bounded(timeline.id(), &[draft], permit, 1)
+            .append_consent_revocation_bounded(timeline.id(), &[draft], permit, 1, scope)
             .test_err();
         assert!(missing.to_string().contains("not bound"));
 
@@ -2770,6 +2728,18 @@ mod coverage_entrypoints {
             CanonicalBytes::from_static(b"invalid"),
         );
         assert!(ensure_gateway_consent_types(&[invalid], timeline).is_err());
+        let grant = EventDraft::new(
+            EntityId::new(),
+            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
+            CanonicalBytes::from_static(b"grant"),
+        );
+        assert!(ensure_gateway_consent_types(&[grant], timeline).is_err());
+        let revocation = EventDraft::new(
+            EntityId::new(),
+            Kind::new(pos_core::EVENT_TYPE_CONSENT_REVOKED_V1),
+            CanonicalBytes::from_static(b"revocation"),
+        );
+        assert!(ensure_gateway_consent_types(&[revocation], timeline).is_ok());
     }
 
     #[test]
@@ -2780,61 +2750,6 @@ mod coverage_entrypoints {
             CanonicalBytes::from_static(b"invalid"),
         );
         assert!(ensure_gateway_consent_drafts(&[invalid], TimelineId::new(), None, 1,).is_err());
-    }
-
-    #[test]
-    fn consent_grant_boundaries_are_instrumented() {
-        let timeline = TimelineId::new();
-        let subject = EntityId::new();
-        let grant = pos_core::ConsentGrantedV1 {
-            subject_id: subject,
-            grantee_id: EntityId::new(),
-            purpose: "coverage".to_owned(),
-            modalities: pos_core::MODALITY_LOCATION,
-            min_geo_resolution: 1,
-            fork_permitted: false,
-            export_permitted: false,
-            retention_days: 0,
-            expiry_secs: 0,
-            grant_seq: 1,
-        };
-        let grant_draft = EventDraft::new(
-            subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            ok(grant.encode()),
-        );
-        assert!(ensure_gateway_consent_drafts(&[grant_draft], timeline, None, 1).is_ok());
-
-        let malformed_grant = EventDraft::new(
-            subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            CanonicalBytes::from_static(b"malformed-grant"),
-        );
-        assert!(ensure_gateway_consent_drafts(&[malformed_grant], timeline, None, 1).is_err());
-
-        let mut mismatched_grant = EventDraft::new(
-            EntityId::new(),
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            ok(grant.encode()),
-        );
-        mismatched_grant.payload = ok((pos_core::ConsentGrantedV1 {
-            grant_seq: 2,
-            ..grant.clone()
-        })
-        .encode());
-        assert!(ensure_gateway_consent_drafts(&[mismatched_grant], timeline, None, 1).is_err());
-        let owner_mismatch_grant = EventDraft::new(
-            subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            ok(grant.encode()),
-        );
-        assert!(ensure_gateway_consent_drafts(
-            &[owner_mismatch_grant],
-            timeline,
-            Some(EntityId::new()),
-            1,
-        )
-        .is_err());
     }
 
     #[test]

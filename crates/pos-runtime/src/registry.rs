@@ -707,8 +707,8 @@ mod coverage_entrypoints {
             OutputAuthorityV1, OutputDeclarationV1, OutputFidelityV1, OutputPolicyInputV1,
             OutputPolicyV1,
         },
-        ConsentAuthority, ConsentGrantedV1, ExecutableBudgetPolicyInputV1,
-        ExecutableBudgetPolicyV1, FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
+        ConsentAuthority, ConsentPolicyV2, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
+        FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
     };
     use std::sync::Arc;
 
@@ -948,12 +948,12 @@ mod coverage_entrypoints {
 
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
-        let token = authority.record_grant_on_timeline(
+        let token = authority.record_grant_on_timeline_policy(
             timeline,
-            &ConsentGrantedV1 {
+            &ConsentPolicyV2 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
-                purpose: "coverage".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: 0,
                 min_geo_resolution: 0,
                 fork_permitted: false,
@@ -4783,9 +4783,9 @@ mod tests {
             OutputAuthorityV1, OutputDeclarationV1, OutputFidelityV1, OutputPolicyInputV1,
             OutputPolicyV1,
         },
-        Capability, ConsentGrantedV1, ConsentRevokedV1, CoreError, ErasureContainmentErrorV1,
-        Event, EventStore, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
-        FidelityBudgetV1, Plugin, PluginCpuReservationV1, Reducer, State, WorkloadProfileV1,
+        Capability, ConsentPolicyV2, ConsentRevokedV1, CoreError, ErasureContainmentErrorV1, Event,
+        EventStore, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1, FidelityBudgetV1,
+        Plugin, PluginCpuReservationV1, Reducer, State, WorkloadProfileV1,
     };
     use pos_store::{open_store, StoreConfig};
     use std::{
@@ -7659,12 +7659,12 @@ mod tests {
         let timeline = TimelineId::new();
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
-        let token = authority.record_grant_on_timeline(
+        let token = authority.record_grant_on_timeline_policy(
             timeline,
-            &ConsentGrantedV1 {
+            &ConsentPolicyV2 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
-                purpose: "projection-seam".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: 0,
                 min_geo_resolution: 0,
                 fork_permitted: false,
@@ -8124,10 +8124,10 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn protected_operation_validation_fails_closed_and_checks_the_bound_authority() {
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
-            purpose: "runtime-test".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -8138,7 +8138,7 @@ mod tests {
         };
         let timeline = TimelineId::new();
         let authority = ConsentAuthority::new();
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let operation = OperationContext::Protected { token, now_secs: 1 };
 
         let mut unbound = PluginRegistry::new();
@@ -8173,10 +8173,10 @@ mod tests {
         let timeline = TimelineId::new();
         let key = ProjectionKey::new(EntityId::new());
         let authority = ConsentAuthority::new();
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id: key.entity_id().to_owned(),
             grantee_id: EntityId::new(),
-            purpose: "missing-gate-coverage".to_owned(),
+            purpose_digest: [0; 32],
             modalities: 0,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -8185,7 +8185,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let registry = PluginRegistry::new().without_consent_gate();
         let operation = OperationContext::Protected { token, now_secs: 0 };
         assert!(matches!(
@@ -8493,10 +8493,10 @@ mod tests {
         reg.projections.register("counter", Box::new(CountReducer));
         reg.projections.apply_event(timeline.id(), &event);
         let authority = ConsentAuthority::new();
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id: observed_entity,
             grantee_id: EntityId::new(),
-            purpose: "projection-test".to_owned(),
+            purpose_digest: [0; 32],
             modalities: 0,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -8505,7 +8505,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline(timeline.id(), &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline.id(), &grant);
         reg = reg.with_consent_authority(authority);
         register_output_driver(
             &mut reg,
@@ -8596,10 +8596,10 @@ mod tests {
         };
         let plugin = plugin_with_caps("dup-key-plugin", &[], true, false);
         let authority = ConsentAuthority::new();
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id,
             grantee_id: EntityId::new(),
-            purpose: "projection-dedup-test".to_owned(),
+            purpose_digest: [0; 32],
             modalities: 0,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -8608,7 +8608,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline(timeline.id(), &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline.id(), &grant);
         let mut reg = gated_registry().with_consent_authority(authority);
         reg.register_generated(&plugin, None, Some(Box::new(driver)))
             .test_ok();
@@ -8750,10 +8750,10 @@ mod tests {
         let timeline = TimelineId::new();
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id: subject,
             grantee_id: EntityId::new(),
-            purpose: "cadenced-boundary".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -8762,7 +8762,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let mut registry = gated_registry().with_consent_authority(authority);
         register_output_driver(
             &mut registry,
@@ -9023,10 +9023,10 @@ mod tests {
         let shared_key = ProjectionKey::new(EntityId::new());
         let observed = Arc::new(Mutex::new(Vec::new()));
         let authority = ConsentAuthority::new();
-        let grant = pos_core::ConsentGrantedV1 {
+        let grant = pos_core::ConsentPolicyV2 {
             subject_id: shared_key.entity_id().to_owned(),
             grantee_id: EntityId::new(),
-            purpose: "projection-dedup-test".to_owned(),
+            purpose_digest: [0; 32],
             modalities: 0,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -9035,7 +9035,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline(timeline.id(), &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline.id(), &grant);
         let mut reg = gated_registry().with_consent_authority(authority);
 
         reg.register_test_driver(Box::new(SnapshotDriver {
@@ -9686,7 +9686,7 @@ mod coverage_public_error_paths {
         clock::Seq,
         event::{CanonicalBytes, EventDraft, Kind},
         ids::{EntityId, TimelineId},
-        ConsentGrantedV1, ConsentRevokedV1,
+        ConsentPolicyV2, ConsentRevokedV1,
     };
     use std::sync::Arc;
 
@@ -9732,11 +9732,11 @@ mod coverage_public_error_paths {
         }
     }
 
-    fn grant(subject_id: EntityId) -> ConsentGrantedV1 {
-        ConsentGrantedV1 {
+    fn grant(subject_id: EntityId) -> ConsentPolicyV2 {
+        ConsentPolicyV2 {
             subject_id,
             grantee_id: EntityId::new(),
-            purpose: "coverage".to_owned(),
+            purpose_digest: [0; 32],
             modalities: 0,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -9747,7 +9747,7 @@ mod coverage_public_error_paths {
         }
     }
 
-    fn revoke(authority: &ConsentAuthority, timeline: TimelineId, grant: &ConsentGrantedV1) {
+    fn revoke(authority: &ConsentAuthority, timeline: TimelineId, grant: &ConsentPolicyV2) {
         assert!(authority
             .record_revocation_on_timeline(
                 timeline,
@@ -9767,7 +9767,7 @@ mod coverage_public_error_paths {
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
         let consent_grant = grant(subject);
-        let token = authority.record_grant_on_timeline(timeline, &consent_grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &consent_grant);
         let mut mismatch = gated_registry().with_consent_authority(authority);
         mismatch.register_test_driver(Box::new(MismatchedSensitiveDriver {
             entity: EntityId::new(),
@@ -9791,7 +9791,7 @@ mod coverage_public_error_paths {
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
         let consent_grant = grant(subject);
-        let token = authority.record_grant_on_timeline(timeline, &consent_grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &consent_grant);
         let mut commit = gated_registry().with_consent_authority(authority.clone());
         commit.register_test_driver(Box::new(EmptyDriver));
         assert!(commit.compose_non_participant_drivers().is_ok());

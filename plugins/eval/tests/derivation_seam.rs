@@ -12,7 +12,7 @@ use pos_core::{
     store::SeqRange,
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, AuthorityErrorV1, Capability, ConsentAuthority,
-    ConsentCapabilityToken, ConsentGrantedV1, ErasureArtifactClassV1, ErasureContainmentGateV1,
+    ConsentCapabilityToken, ConsentPolicyV2, ErasureArtifactClassV1, ErasureContainmentGateV1,
     ErasureReferenceV1, ErasureReplayClaimV1, Plugin, RegisteredArtifactV1, ReplayClaimEvaluatorV1,
     MODALITY_PERSONA,
 };
@@ -113,12 +113,12 @@ fn persona_token(
     timeline: TimelineId,
     subject: EntityId,
 ) -> ConsentCapabilityToken {
-    authority.record_grant_on_timeline(
+    authority.record_grant_on_timeline_policy(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentPolicyV2 {
             subject_id: subject,
             grantee_id: EntityId::new(),
-            purpose: "eval-derivation-seam".to_owned(),
+            purpose_digest: [0; 32],
             modalities: MODALITY_PERSONA,
             min_geo_resolution: 0,
             fork_permitted: false,

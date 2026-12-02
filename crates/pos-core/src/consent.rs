@@ -38,13 +38,11 @@ pub fn is_consent_event_type(event_type: &Kind) -> bool {
     event_type.as_str().starts_with("consent.")
 }
 
-// magic ASCII "CGV1" = h'43475631'
-const MAGIC_CGV1: [u8; 4] = *b"CGV1";
 // magic ASCII "CRV1" = h'43525631'
 const MAGIC_CRV1: [u8; 4] = *b"CRV1";
 const VERSION_V1: u8 = 1;
 
-/// Maximum UTF-8 bytes for the `purpose` field in `ConsentGrantedV1`.
+/// Maximum UTF-8 bytes of a grant's `purpose`.
 pub const MAX_PURPOSE_BYTES: usize = 128;
 
 /// Modality bitmask: location data.
@@ -70,8 +68,6 @@ pub enum ConsentCodecError {
     WrongArrayLength,
     #[error("wrong field type")]
     WrongFieldType,
-    #[error("purpose string too long: {size} bytes (max {MAX_PURPOSE_BYTES})")]
-    PurposeTooLong { size: usize },
     #[error("trailing bytes after CBOR item")]
     TrailingBytes,
     #[error("CBOR decode error")]
@@ -161,24 +157,8 @@ fn cbor_u8(v: u8) -> Value {
     Value::Integer(ciborium::value::Integer::from(v))
 }
 
-fn cbor_u16(v: u16) -> Value {
-    Value::Integer(ciborium::value::Integer::from(v))
-}
-
-fn cbor_u32(v: u32) -> Value {
-    Value::Integer(ciborium::value::Integer::from(v))
-}
-
 fn cbor_u64(v: u64) -> Value {
     Value::Integer(ciborium::value::Integer::from(v))
-}
-
-const fn cbor_bool(v: bool) -> Value {
-    Value::Bool(v)
-}
-
-fn cbor_tstr(s: &str) -> Value {
-    Value::Text(s.to_owned())
 }
 
 fn cbor_id(id: EntityId) -> Value {
@@ -228,37 +208,9 @@ fn decode_version(val: &Value) -> Result<(), ConsentCodecError> {
     }
 }
 
-fn decode_u8(val: &Value) -> Result<u8, ConsentCodecError> {
-    match val {
-        Value::Integer(n) => u8::try_from(*n).map_err(|_| ConsentCodecError::WrongFieldType),
-        _ => Err(ConsentCodecError::WrongFieldType),
-    }
-}
-
-fn decode_u16(val: &Value) -> Result<u16, ConsentCodecError> {
-    match val {
-        Value::Integer(n) => u16::try_from(*n).map_err(|_| ConsentCodecError::WrongFieldType),
-        _ => Err(ConsentCodecError::WrongFieldType),
-    }
-}
-
-fn decode_u32(val: &Value) -> Result<u32, ConsentCodecError> {
-    match val {
-        Value::Integer(n) => u32::try_from(*n).map_err(|_| ConsentCodecError::WrongFieldType),
-        _ => Err(ConsentCodecError::WrongFieldType),
-    }
-}
-
 fn decode_u64(val: &Value) -> Result<u64, ConsentCodecError> {
     match val {
         Value::Integer(n) => u64::try_from(*n).map_err(|_| ConsentCodecError::WrongFieldType),
-        _ => Err(ConsentCodecError::WrongFieldType),
-    }
-}
-
-const fn decode_bool(val: &Value) -> Result<bool, ConsentCodecError> {
-    match val {
-        Value::Bool(b) => Ok(*b),
         _ => Err(ConsentCodecError::WrongFieldType),
     }
 }
@@ -273,175 +225,6 @@ fn decode_id(val: &Value) -> Result<EntityId, ConsentCodecError> {
         }
         _ => Err(ConsentCodecError::WrongFieldType),
     }
-}
-
-fn decode_tstr_max(val: &Value, max: usize) -> Result<String, ConsentCodecError> {
-    match val {
-        Value::Text(s) => {
-            if s.len() > max {
-                Err(ConsentCodecError::PurposeTooLong { size: s.len() })
-            } else {
-                Ok(s.clone())
-            }
-        }
-        _ => Err(ConsentCodecError::WrongFieldType),
-    }
-}
-
-/// A `consent.granted.v1` event.
-///
-/// Array (12 elements):
-/// `[magic_bstr4="CGV1", version_u8=1, subject_id_bstr16, grantee_id_bstr16,
-///   purpose_tstr, modalities_u8, min_geo_resolution_u8,
-///   fork_permitted_bool, export_permitted_bool,
-///   retention_days_u16, expiry_secs_u32, grant_seq_u64]`
-///
-/// `expiry_secs`: 0 = no expiry. `retention_days`: 0 = session-only.
-/// `grant_seq`: Timeline.seq at the time this event was appended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConsentGrantedV1 {
-    pub subject_id: EntityId,
-    pub grantee_id: EntityId,
-    /// UTF-8 string, max 128 bytes.
-    pub purpose: String,
-    /// Bitmask of the documented modality constants.
-    pub modalities: u8,
-    /// 0 = no floor, 1 = 0.1-degree.
-    pub min_geo_resolution: u8,
-    pub fork_permitted: bool,
-    pub export_permitted: bool,
-    /// 0 = session-only.
-    pub retention_days: u16,
-    /// 0 = no expiry.
-    pub expiry_secs: u32,
-    /// Timeline.seq at grant time.
-    pub grant_seq: u64,
-}
-
-impl ConsentGrantedV1 {
-    /// Validate every value-level constraint of the V1 grant contract.
-    ///
-    /// This single validation boundary is used both before encoding and after
-    /// decoding so the encoder cannot emit a grant its decoder rejects.
-    ///
-    /// # Errors
-    /// Returns a closed codec error when a field is outside the V1 contract.
-    pub const fn validate(&self) -> Result<(), ConsentCodecError> {
-        if self.purpose.len() > MAX_PURPOSE_BYTES {
-            return Err(ConsentCodecError::PurposeTooLong {
-                size: self.purpose.len(),
-            });
-        }
-        if self.modalities & !0x0F != 0 || self.min_geo_resolution > 1 {
-            return Err(ConsentCodecError::FieldOutOfBounds);
-        }
-        Ok(())
-    }
-
-    /// Encode to canonical CBOR bytes.
-    ///
-    /// # Errors
-    /// Returns [`ConsentCodecError::PurposeTooLong`] if `purpose` exceeds 128 bytes.
-    pub fn encode(&self) -> Result<CanonicalBytes, ConsentCodecError> {
-        self.validate().and_then(|()| {
-            let arr = Value::Array(vec![
-                cbor_bytes(&MAGIC_CGV1),
-                cbor_u8(VERSION_V1),
-                cbor_id(self.subject_id),
-                cbor_id(self.grantee_id),
-                cbor_tstr(&self.purpose),
-                cbor_u8(self.modalities),
-                cbor_u8(self.min_geo_resolution),
-                cbor_bool(self.fork_permitted),
-                cbor_bool(self.export_permitted),
-                cbor_u16(self.retention_days),
-                cbor_u32(self.expiry_secs),
-                cbor_u64(self.grant_seq),
-            ]);
-            cbor_encode(&arr).map(CanonicalBytes::from_vec)
-        })
-    }
-
-    /// Decode from canonical CBOR bytes.
-    ///
-    /// # Errors
-    /// Returns a [`ConsentCodecError`] on any malformed input.
-    pub fn decode(bytes: &CanonicalBytes) -> Result<Self, ConsentCodecError> {
-        decode_array(bytes.as_slice(), 12).and_then(|items| {
-            decode_magic(&items[0], MAGIC_CGV1)
-                .and_then(|()| decode_version(&items[1]))
-                .and_then(|()| decode_grant_parties(&items))
-                .and_then(|(subject_id, grantee_id, purpose)| {
-                    decode_grant_permissions(&items).and_then(|permissions| {
-                        decode_grant_retention(&items).map(|retention| Self {
-                            subject_id,
-                            grantee_id,
-                            purpose,
-                            modalities: permissions.modalities,
-                            min_geo_resolution: permissions.min_geo_resolution,
-                            fork_permitted: permissions.fork_permitted,
-                            export_permitted: permissions.export_permitted,
-                            retention_days: retention.retention_days,
-                            expiry_secs: retention.expiry_secs,
-                            grant_seq: retention.grant_seq,
-                        })
-                    })
-                })
-                .and_then(|grant| grant.validate().map(|()| grant))
-        })
-    }
-}
-
-// Grant fields decode in three groups, in array order.
-fn decode_grant_parties(
-    items: &[Value],
-) -> Result<(EntityId, EntityId, String), ConsentCodecError> {
-    decode_id(&items[2]).and_then(|subject_id| {
-        decode_id(&items[3]).and_then(|grantee_id| {
-            decode_tstr_max(&items[4], MAX_PURPOSE_BYTES)
-                .map(|purpose| (subject_id, grantee_id, purpose))
-        })
-    })
-}
-
-struct GrantPermissions {
-    modalities: u8,
-    min_geo_resolution: u8,
-    fork_permitted: bool,
-    export_permitted: bool,
-}
-
-fn decode_grant_permissions(items: &[Value]) -> Result<GrantPermissions, ConsentCodecError> {
-    decode_u8(&items[5]).and_then(|modalities| {
-        decode_u8(&items[6]).and_then(|min_geo_resolution| {
-            decode_bool(&items[7]).and_then(|fork_permitted| {
-                decode_bool(&items[8]).map(|export_permitted| GrantPermissions {
-                    modalities,
-                    min_geo_resolution,
-                    fork_permitted,
-                    export_permitted,
-                })
-            })
-        })
-    })
-}
-
-struct GrantRetention {
-    retention_days: u16,
-    expiry_secs: u32,
-    grant_seq: u64,
-}
-
-fn decode_grant_retention(items: &[Value]) -> Result<GrantRetention, ConsentCodecError> {
-    decode_u16(&items[9]).and_then(|retention_days| {
-        decode_u32(&items[10]).and_then(|expiry_secs| {
-            decode_u64(&items[11]).map(|grant_seq| GrantRetention {
-                retention_days,
-                expiry_secs,
-                grant_seq,
-            })
-        })
-    })
 }
 
 /// A `consent.revoked.v1` event.
@@ -702,22 +485,6 @@ struct GrantFacts {
     grant_seq: u64,
 }
 
-impl From<&ConsentGrantedV1> for GrantFacts {
-    fn from(grant: &ConsentGrantedV1) -> Self {
-        Self {
-            subject_id: grant.subject_id,
-            grantee_id: grant.grantee_id,
-            modalities: grant.modalities,
-            min_geo_resolution: grant.min_geo_resolution,
-            fork_permitted: grant.fork_permitted,
-            export_permitted: grant.export_permitted,
-            retention_days: grant.retention_days,
-            expiry_secs: grant.expiry_secs,
-            grant_seq: grant.grant_seq,
-        }
-    }
-}
-
 impl From<&ConsentPolicyV2> for GrantFacts {
     fn from(policy: &ConsentPolicyV2) -> Self {
         Self {
@@ -954,16 +721,6 @@ impl ConsentAuthority {
             authority_id: self.authority_id,
             origin: self.origin,
         }
-    }
-
-    /// Record a durably committed grant bound to one Timeline.
-    #[must_use]
-    pub fn record_grant_on_timeline(
-        &self,
-        timeline_id: TimelineId,
-        grant: &ConsentGrantedV1,
-    ) -> ConsentCapabilityToken {
-        self.record_facts(timeline_id, GrantFacts::from(grant))
     }
 
     /// Record a grant whose Event the host has authenticated and whose clear
@@ -1258,30 +1015,14 @@ impl ConsentAuthority {
         Ok(())
     }
 
-    /// Restore a complete Timeline-bound snapshot from durable consent history.
+    /// Restore a Timeline-bound snapshot from history in Timeline Order whose
+    /// grants the host has already authenticated and decoded to clear policy.
     ///
     /// Existing sessions for `timeline_id` are replaced atomically by the
     /// decoded history; sessions on other Timelines are retained. An empty
     /// history therefore clears the target Timeline. Malformed or unmatched
-    /// history leaves all current sessions unchanged.
-    ///
-    /// # Errors
-    /// Returns [`ConsentCodecError`] when a durable consent payload is invalid
-    /// or a revocation has no matching grant in the same Timeline history.
-    pub fn restore_from_history(
-        &self,
-        timeline_id: TimelineId,
-        events: &[crate::event::Event],
-    ) -> Result<(), ConsentCodecError> {
-        let entries: Vec<_> = events.iter().map(ConsentHistoryEntry::Event).collect();
-        self.restore_from_history_entries(timeline_id, &entries)
-    }
-
-    /// Restore a Timeline-bound snapshot from history in Timeline Order whose
-    /// grants the host has already authenticated and decoded to clear policy.
-    ///
-    /// The replacement and failure behaviour is that of
-    /// [`Self::restore_from_history`].
+    /// history leaves all current sessions unchanged. A grant Event handed
+    /// over undecoded is refused: grants arrive only as verified policies.
     ///
     /// # Errors
     /// Returns [`ConsentCodecError`] when a durable consent payload is invalid
@@ -1365,22 +1106,10 @@ fn decode_history_event(
     event: &crate::event::Event,
 ) -> Result<Option<RestoredConsentEvent>, ConsentCodecError> {
     match event.event_type.as_str() {
-        EVENT_TYPE_CONSENT_GRANTED_V1 => decode_history_grant(event).map(Some),
         EVENT_TYPE_CONSENT_REVOKED_V1 => decode_history_revocation(event).map(Some),
         event_type if event_type.starts_with("consent.") => Err(ConsentCodecError::WrongVersion),
         _ => Ok(None),
     }
-}
-
-fn decode_history_grant(
-    event: &crate::event::Event,
-) -> Result<RestoredConsentEvent, ConsentCodecError> {
-    let grant = ConsentGrantedV1::decode(&event.payload)?;
-    if event.entity != grant.subject_id || event.seq.as_u64() != grant.grant_seq {
-        return Err(ConsentCodecError::HistoryCoordinateMismatch);
-    }
-    let facts = GrantFacts::from(&grant);
-    Ok(RestoredConsentEvent::Granted(facts))
 }
 
 fn decode_history_revocation(
@@ -1790,12 +1519,7 @@ mod history_entries_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        clock::WallTime,
-        crypto::Hash,
-        event::{Event, Kind, SchemaVersion},
-        ids::{EntityId, EventId},
-    };
+    use crate::{event::Kind, ids::EntityId};
 
     trait TestValueExt<T> {
         fn test_ok(self) -> T;
@@ -1826,11 +1550,11 @@ mod tests {
         }
     }
 
-    fn sample_granted() -> ConsentGrantedV1 {
-        ConsentGrantedV1 {
+    fn sample_granted() -> ConsentPolicyV2 {
+        ConsentPolicyV2 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
-            purpose: "decision-preview".to_owned(),
+            purpose_digest: [7; 32],
             modalities: MODALITY_LOCATION | MODALITY_PERSONA,
             min_geo_resolution: 1,
             fork_permitted: true,
@@ -1841,7 +1565,7 @@ mod tests {
         }
     }
 
-    fn sample_revoked(grant: &ConsentGrantedV1) -> ConsentRevokedV1 {
+    fn sample_revoked(grant: &ConsentPolicyV2) -> ConsentRevokedV1 {
         ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -1852,10 +1576,10 @@ mod tests {
 
     fn record_test_grant(
         authority: &ConsentAuthority,
-        grant: &ConsentGrantedV1,
+        grant: &ConsentPolicyV2,
     ) -> (TimelineId, ConsentCapabilityToken) {
         let timeline = TimelineId::new();
-        let token = authority.record_grant_on_timeline(timeline, grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, grant);
         (timeline, token)
     }
 
@@ -1878,7 +1602,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let grant = sample_granted();
         let timeline = TimelineId::new();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         assert_eq!(
             authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0,),
@@ -1910,327 +1634,6 @@ mod tests {
         )));
         assert!(is_consent_event_type(&Kind::new("consent.granted.v2")));
         assert!(!is_consent_event_type(&Kind::new("world.observation.v1")));
-    }
-
-    // -- ConsentGrantedV1 --
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_round_trip() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok();
-        let d = ConsentGrantedV1::decode(&bytes).test_ok();
-        assert_eq!(d.subject_id, g.subject_id);
-        assert_eq!(d.grantee_id, g.grantee_id);
-        assert_eq!(d.purpose, g.purpose);
-        assert_eq!(d.modalities, g.modalities);
-        assert_eq!(d.min_geo_resolution, g.min_geo_resolution);
-        assert_eq!(d.fork_permitted, g.fork_permitted);
-        assert_eq!(d.export_permitted, g.export_permitted);
-        assert_eq!(d.retention_days, g.retention_days);
-        assert_eq!(d.expiry_secs, g.expiry_secs);
-        assert_eq!(d.grant_seq, g.grant_seq);
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_all_modalities() {
-        let mut g = sample_granted();
-        g.modalities = MODALITY_LOCATION | MODALITY_PERSONA | MODALITY_MODEL_FIT | MODALITY_EXPORT;
-        g.export_permitted = true;
-        let bytes = g.encode().test_ok();
-        let d = ConsentGrantedV1::decode(&bytes).test_ok();
-        assert_eq!(d.modalities, 0x0F);
-        assert!(d.export_permitted);
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_non_zero_expiry() {
-        let mut g = sample_granted();
-        g.expiry_secs = 86_400;
-        let bytes = g.encode().test_ok();
-        let d = ConsentGrantedV1::decode(&bytes).test_ok();
-        assert_eq!(d.expiry_secs, 86_400);
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_purpose_too_long_rejected() {
-        let mut g = sample_granted();
-        g.purpose = "x".repeat(MAX_PURPOSE_BYTES + 1);
-        assert!(matches!(
-            g.encode(),
-            Err(ConsentCodecError::PurposeTooLong { .. })
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_accepts_a_purpose_at_the_documented_byte_limit() {
-        let mut grant = sample_granted();
-        grant.purpose = "x".repeat(MAX_PURPOSE_BYTES);
-
-        let encoded = grant.encode().test_ok();
-        assert_eq!(ConsentGrantedV1::decode(&encoded).test_ok(), grant);
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_magic_rejected() {
-        let g = sample_granted();
-        let mut bytes = g.encode().test_ok().as_slice().to_vec();
-        // byte[2] is the first payload byte of the magic bstr
-        bytes[2] = b'X';
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(bytes)),
-            Err(ConsentCodecError::WrongMagic)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_trailing_bytes_rejected() {
-        let g = sample_granted();
-        let mut bytes = g.encode().test_ok().as_slice().to_vec();
-        bytes.push(0x00);
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(bytes)),
-            Err(ConsentCodecError::TrailingBytes)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_non_canonical_array_encoding_is_rejected() {
-        let grant = sample_granted();
-        let canonical = grant.encode().test_ok();
-        let mut non_canonical = vec![0x98, 12];
-        non_canonical.extend_from_slice(&canonical.as_slice()[1..]);
-        assert_eq!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(non_canonical)).test_err(),
-            ConsentCodecError::NonCanonicalEncoding
-        );
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_version_rejected() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            items[1] = Value::Integer(99_i64.into());
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongVersion)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_array_length_rejected() {
-        let truncated = Value::Array(vec![
-            Value::Bytes(b"CGV1".to_vec()),
-            Value::Integer(1.into()),
-        ]);
-        let mut buf = Vec::new();
-        ciborium::into_writer(&truncated, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongArrayLength)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_root_non_array_rejected() {
-        let scalar = Value::Integer(42.into());
-        let mut buf = Vec::new();
-        ciborium::into_writer(&scalar, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::CborError)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_field_type_for_subject_id() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            items[2] = Value::Integer(42.into());
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongFieldType)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_length_bytes_for_subject_id() {
-        // decode_id rejects bstr that is not exactly 16 bytes
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            items[2] = Value::Bytes(vec![0u8; 15]); // wrong length (15 not 16)
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongFieldType)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_field_type_for_fork_permitted() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            items[7] = Value::Integer(1.into()); // integer not bool
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongFieldType)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_field_type_for_retention_days() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            items[9] = Value::Text("not_u16".to_owned());
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongFieldType)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_field_type_for_expiry_secs() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            items[10] = Value::Text("not_u32".to_owned());
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongFieldType)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_wrong_field_type_for_modalities() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            // modalities is at index 5; put a text value there
-            items[5] = Value::Text("not_a_u8".to_owned());
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongFieldType)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_purpose_wrong_type_rejected() {
-        let g = sample_granted();
-        let bytes = g.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut val: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(ref mut items) = val {
-            items[4] = Value::Integer(99.into()); // purpose should be tstr
-        }
-        let mut buf = Vec::new();
-        ciborium::into_writer(&val, &mut buf).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(buf)),
-            Err(ConsentCodecError::WrongFieldType)
-        ));
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_decoding_rejects_overlong_purpose_and_unknown_bounds() {
-        let grant = sample_granted();
-        let bytes = grant.encode().test_ok().as_slice().to_vec();
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut value: Value = ciborium::from_reader(&mut cursor).test_ok();
-        if let Value::Array(items) = &mut value {
-            items[4] = Value::Text("x".repeat(MAX_PURPOSE_BYTES + 1));
-        }
-        let mut overlong = Vec::new();
-        ciborium::into_writer(&value, &mut overlong).test_ok();
-        assert!(matches!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(overlong)),
-            Err(ConsentCodecError::PurposeTooLong { .. })
-        ));
-
-        let mut value: Value = ciborium::from_reader(&mut std::io::Cursor::new(bytes)).test_ok();
-        if let Value::Array(items) = &mut value {
-            items[5] = Value::Integer(0x10_u8.into());
-        }
-        let mut out_of_bounds = Vec::new();
-        ciborium::into_writer(&value, &mut out_of_bounds).test_ok();
-        assert_eq!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(out_of_bounds)).test_err(),
-            ConsentCodecError::FieldOutOfBounds
-        );
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn consent_granted_decoding_rejects_an_excessive_geo_resolution() {
-        let grant = sample_granted();
-        let bytes = grant.encode().test_ok().as_slice().to_vec();
-        let mut value: Value = ciborium::from_reader(&mut std::io::Cursor::new(bytes)).test_ok();
-        if let Value::Array(items) = &mut value {
-            items[6] = Value::Integer(2_u8.into());
-        }
-        let mut encoded = Vec::new();
-        ciborium::into_writer(&value, &mut encoded).test_ok();
-
-        assert_eq!(
-            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(encoded)).test_err(),
-            ConsentCodecError::FieldOutOfBounds
-        );
     }
 
     // -- ConsentRevokedV1 --
@@ -2374,7 +1777,7 @@ mod tests {
         grant.fork_permitted = false;
         grant.export_permitted = true;
         grant.retention_days = 7;
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         assert_eq!(token.min_geo_resolution(), 0);
         assert!(!token.fork_permitted());
@@ -2390,7 +1793,8 @@ mod tests {
         let mut no_modalities = grant;
         no_modalities.modalities = 0;
         no_modalities.grant_seq = 2;
-        let no_modalities_token = authority.record_grant_on_timeline(timeline, &no_modalities);
+        let no_modalities_token =
+            authority.record_grant_on_timeline_policy(timeline, &no_modalities);
         assert_eq!(
             no_modalities_token.authorize_event_type(&Kind::new("persona.update.v1")),
             Err(ConsentError::ModalityNotGranted)
@@ -2746,7 +2150,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         assert!(authority
             .check_consent(
@@ -2807,7 +2211,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -2851,7 +2255,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -2881,280 +2285,12 @@ mod tests {
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn restore_from_history_rebuilds_and_revokes_timeline_sessions() {
-        fn event(event_type: &str, payload: CanonicalBytes, entity: EntityId, seq: u64) -> Event {
-            Event {
-                id: EventId::new(),
-                entity,
-                event_type: Kind::new(event_type),
-                payload,
-                wall_time: WallTime::from_micros(1),
-                seq: crate::clock::Seq::from_u64(seq),
-                causation_id: None,
-                correlation_id: None,
-                schema_version: SchemaVersion::V1,
-                signature: None,
-                signature_identity: None,
-                origin: None,
-                payload_hash: Hash::from_bytes([0; 32]),
-            }
-        }
-
-        let authority = ConsentAuthority::new();
-        let timeline = TimelineId::new();
-        let grant = sample_granted();
-        let grant_payload = grant.encode().test_ok();
-        let revocation = sample_revoked(&grant);
-        let revocation_payload = revocation.encode().test_ok();
-
-        authority
-            .restore_from_history(
-                timeline,
-                &[
-                    event(
-                        EVENT_TYPE_CONSENT_GRANTED_V1,
-                        grant_payload,
-                        grant.subject_id,
-                        grant.grant_seq,
-                    ),
-                    event(
-                        "world.observation.v1",
-                        CanonicalBytes::from_static(b"ignored"),
-                        EntityId::new(),
-                        1,
-                    ),
-                ],
-            )
-            .test_ok();
-        let token = authority
-            .check_consent(
-                timeline,
-                grant.subject_id,
-                &Kind::new("world.observation.v1"),
-                0,
-                0,
-            )
-            .test_ok();
-
-        authority
-            .restore_from_history(
-                timeline,
-                &[
-                    event(
-                        EVENT_TYPE_CONSENT_GRANTED_V1,
-                        grant.encode().test_ok(),
-                        grant.subject_id,
-                        grant.grant_seq,
-                    ),
-                    event(
-                        EVENT_TYPE_CONSENT_REVOKED_V1,
-                        revocation_payload,
-                        revocation.subject_id,
-                        revocation.fence_seq,
-                    ),
-                ],
-            )
-            .test_ok();
-        assert_eq!(
-            authority.validate_on_timeline(timeline, &token, 100, 0),
-            Err(ConsentError::Revoked)
-        );
-        assert_eq!(
-            ConsentAuthority::new()
-                .restore_from_history(
-                    timeline,
-                    &[event(
-                        EVENT_TYPE_CONSENT_REVOKED_V1,
-                        CanonicalBytes::from_static(b"malformed"),
-                        revocation.subject_id,
-                        revocation.fence_seq,
-                    )],
-                )
-                .test_err(),
-            ConsentCodecError::CborError
-        );
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn restore_from_history_rejects_unknown_consent_schema_versions() {
-        fn event(event_type: &str, payload: CanonicalBytes, entity: EntityId, seq: u64) -> Event {
-            Event {
-                id: EventId::new(),
-                entity,
-                event_type: Kind::new(event_type),
-                payload,
-                wall_time: WallTime::from_micros(1),
-                seq: crate::clock::Seq::from_u64(seq),
-                causation_id: None,
-                correlation_id: None,
-                schema_version: SchemaVersion::V1,
-                signature: None,
-                signature_identity: None,
-                origin: None,
-                payload_hash: Hash::from_bytes([0; 32]),
-            }
-        }
-
-        let grant = sample_granted();
-        let result = ConsentAuthority::new().restore_from_history(
-            TimelineId::new(),
-            &[event(
-                "consent.granted.v2",
-                grant.encode().test_ok(),
-                grant.subject_id,
-                grant.grant_seq,
-            )],
-        );
-        assert_eq!(result.test_err(), ConsentCodecError::WrongVersion);
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn restore_from_history_rejects_an_unmatched_revocation() {
-        fn event(payload: CanonicalBytes, entity: EntityId, seq: u64) -> Event {
-            Event {
-                id: EventId::new(),
-                entity,
-                event_type: Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1),
-                payload,
-                wall_time: WallTime::from_micros(1),
-                seq: crate::clock::Seq::from_u64(seq),
-                causation_id: None,
-                correlation_id: None,
-                schema_version: SchemaVersion::V1,
-                signature: None,
-                signature_identity: None,
-                origin: None,
-                payload_hash: Hash::from_bytes([0; 32]),
-            }
-        }
-
-        let grant = sample_granted();
-        let timeline = TimelineId::new();
-        let authority = ConsentAuthority::new();
-        let token = authority.record_grant_on_timeline(timeline, &grant);
-        let mut revocation = sample_revoked(&grant);
-        revocation.grant_seq = revocation.grant_seq.saturating_add(1);
-        let error = authority
-            .restore_from_history(
-                timeline,
-                &[event(
-                    revocation.encode().test_ok(),
-                    revocation.subject_id,
-                    revocation.fence_seq,
-                )],
-            )
-            .test_err();
-        assert_eq!(error, ConsentCodecError::UnmatchedRevocation);
-        assert!(authority
-            .validate_on_timeline(timeline, &token, 0, 0)
-            .is_ok());
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn restore_from_history_rejects_coordinate_mismatches() {
-        fn event(event_type: &str, payload: CanonicalBytes, entity: EntityId, seq: u64) -> Event {
-            Event {
-                id: EventId::new(),
-                entity,
-                event_type: Kind::new(event_type),
-                payload,
-                wall_time: WallTime::from_micros(1),
-                seq: crate::clock::Seq::from_u64(seq),
-                causation_id: None,
-                correlation_id: None,
-                schema_version: SchemaVersion::V1,
-                signature: None,
-                signature_identity: None,
-                origin: None,
-                payload_hash: Hash::from_bytes([0; 32]),
-            }
-        }
-
-        let timeline = TimelineId::new();
-        let grant = sample_granted();
-        let grant_payload = grant.encode().test_ok();
-        assert_eq!(
-            ConsentAuthority::new()
-                .restore_from_history(
-                    timeline,
-                    &[event(
-                        EVENT_TYPE_CONSENT_GRANTED_V1,
-                        grant_payload,
-                        EntityId::new(),
-                        grant.grant_seq,
-                    )],
-                )
-                .test_err(),
-            ConsentCodecError::HistoryCoordinateMismatch
-        );
-
-        let authority = ConsentAuthority::new();
-        let existing_timeline = TimelineId::new();
-        let existing_grant = sample_granted();
-        let existing_token = authority.record_grant_on_timeline(existing_timeline, &existing_grant);
-        assert_eq!(
-            authority
-                .restore_from_history(
-                    existing_timeline,
-                    &[event(
-                        EVENT_TYPE_CONSENT_GRANTED_V1,
-                        existing_grant.encode().test_ok(),
-                        EntityId::new(),
-                        existing_grant.grant_seq,
-                    )],
-                )
-                .test_err(),
-            ConsentCodecError::HistoryCoordinateMismatch
-        );
-        assert!(authority
-            .validate_on_timeline(existing_timeline, &existing_token, 0, 0)
-            .is_ok());
-        assert_eq!(
-            authority
-                .restore_from_history(
-                    existing_timeline,
-                    &[event(
-                        EVENT_TYPE_CONSENT_GRANTED_V1,
-                        CanonicalBytes::from_static(b"malformed"),
-                        existing_grant.subject_id,
-                        existing_grant.grant_seq,
-                    )],
-                )
-                .test_err(),
-            ConsentCodecError::CborError
-        );
-        assert!(authority
-            .validate_on_timeline(existing_timeline, &existing_token, 0, 0)
-            .is_ok());
-
-        let revocation = sample_revoked(&grant);
-        assert_eq!(
-            ConsentAuthority::new()
-                .restore_from_history(
-                    timeline,
-                    &[event(
-                        EVENT_TYPE_CONSENT_REVOKED_V1,
-                        revocation.encode().test_ok(),
-                        revocation.subject_id,
-                        revocation.fence_seq + 1,
-                    )],
-                )
-                .test_err(),
-            ConsentCodecError::HistoryCoordinateMismatch
-        );
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn consent_gate_enforces_known_event_modalities() {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let mut grant = sample_granted();
         grant.modalities = MODALITY_LOCATION;
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         assert_eq!(
             authority.check_consent(
@@ -3183,7 +2319,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         assert_eq!(
             authority.authorize_event(
@@ -3233,7 +2369,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let mut denied_grant = sample_granted();
         denied_grant.modalities = MODALITY_EXPORT;
-        let denied_token = authority.record_grant_on_timeline(timeline, &denied_grant);
+        let denied_token = authority.record_grant_on_timeline_policy(timeline, &denied_grant);
         assert_eq!(
             denied_token.authorize_event_type(&Kind::new("export.bundle.v1")),
             Err(ConsentError::ExportNotPermitted)
@@ -3253,7 +2389,7 @@ mod tests {
         full_grant.modalities =
             MODALITY_LOCATION | MODALITY_PERSONA | MODALITY_MODEL_FIT | MODALITY_EXPORT;
         full_grant.export_permitted = true;
-        let full_token = authority.record_grant_on_timeline(timeline, &full_grant);
+        let full_token = authority.record_grant_on_timeline_policy(timeline, &full_grant);
         assert!(full_token
             .authorize_event_type(&Kind::new("timeline.fork.v1"))
             .is_ok());
@@ -3286,7 +2422,8 @@ mod tests {
         constrained_grant.fork_permitted = false;
         constrained_grant.min_geo_resolution = 1;
         constrained_grant.retention_days = 0;
-        let constrained_token = authority.record_grant_on_timeline(timeline, &constrained_grant);
+        let constrained_token =
+            authority.record_grant_on_timeline_policy(timeline, &constrained_grant);
         assert_eq!(
             constrained_token.authorize_event_type(&Kind::new("timeline.fork.v1")),
             Err(ConsentError::ForkNotPermitted)
@@ -3363,7 +2500,7 @@ mod tests {
         grant.modalities = MODALITY_LOCATION;
         grant.fork_permitted = false;
         grant.retention_days = 0;
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         assert_eq!(
             token.authorize_event_type(&Kind::new("persona.update.v1")),
@@ -3398,7 +2535,7 @@ mod tests {
             Err(ConsentError::NoConsent)
         );
         let other_authority = ConsentAuthority::new();
-        let other_token = other_authority.record_grant_on_timeline(timeline, &grant);
+        let other_token = other_authority.record_grant_on_timeline_policy(timeline, &grant);
         assert_eq!(
             ConsentGate::with_token_fence(&authority, timeline, &other_token, 0, 0, &mut || {},),
             Err(ConsentError::NoConsent)
@@ -3417,7 +2554,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
@@ -3439,7 +2576,7 @@ mod tests {
         let reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
         assert_eq!(reservation.commit_durable(), Err(ConsentError::NoConsent));
 
         let reservation = authority
@@ -3463,7 +2600,9 @@ mod tests {
         let reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok();
-        authority.restore_from_history(timeline, &[]).test_ok();
+        authority
+            .restore_from_history_entries(timeline, &[])
+            .test_ok();
         assert_eq!(reservation.commit_durable(), Err(ConsentError::NoConsent));
     }
 
@@ -3472,7 +2611,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let revocation = sample_revoked(&grant);
         let mut reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
@@ -3489,7 +2628,7 @@ mod tests {
         let timeline = TimelineId::new();
         let mut grant = sample_granted();
         grant.expiry_secs = 10;
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
 
         assert_eq!(
             authority.check_consent(
@@ -3500,59 +2639,6 @@ mod tests {
                 10,
             ),
             Err(ConsentError::Expired)
-        );
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn restore_from_history_rejects_an_oversized_history_before_decoding() {
-        let event = Event {
-            id: EventId::new(),
-            entity: EntityId::new(),
-            event_type: Kind::new("world.observation.v1"),
-            payload: CanonicalBytes::from_static(b"ignored"),
-            wall_time: WallTime::from_micros(1),
-            seq: crate::clock::Seq::from_u64(1),
-            causation_id: None,
-            correlation_id: None,
-            schema_version: SchemaVersion::V1,
-            signature: None,
-            signature_identity: None,
-            origin: None,
-            payload_hash: Hash::from_bytes([0; 32]),
-        };
-        let events = vec![event; MAX_CONSENT_HISTORY_EVENTS + 1];
-
-        assert_eq!(
-            ConsentAuthority::new().restore_from_history(TimelineId::new(), &events),
-            Err(ConsentCodecError::HistoryTooLong {
-                count: MAX_CONSENT_HISTORY_EVENTS + 1,
-            })
-        );
-    }
-
-    #[test]
-    fn restore_from_history_accepts_the_history_limit() {
-        let event = Event {
-            id: EventId::new(),
-            entity: EntityId::new(),
-            event_type: Kind::new("world.observation.v1"),
-            payload: CanonicalBytes::from_static(b"ignored"),
-            wall_time: WallTime::from_micros(1),
-            seq: crate::clock::Seq::from_u64(1),
-            causation_id: None,
-            correlation_id: None,
-            schema_version: SchemaVersion::V1,
-            signature: None,
-            signature_identity: None,
-            origin: None,
-            payload_hash: Hash::from_bytes([0; 32]),
-        };
-        let events = vec![event; MAX_CONSENT_HISTORY_EVENTS];
-
-        assert_eq!(
-            ConsentAuthority::new().restore_from_history(TimelineId::new(), &events),
-            Ok(())
         );
     }
 
@@ -3609,7 +2695,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let gate = DefaultGate;
 
         assert_eq!(
@@ -3676,8 +2762,8 @@ mod tests {
         let first = sample_granted();
         let mut second = sample_granted();
         second.subject_id = EntityId::new();
-        let first_token = authority.record_grant_on_timeline(timeline, &first);
-        let second_token = authority.record_grant_on_timeline(timeline, &second);
+        let first_token = authority.record_grant_on_timeline_policy(timeline, &first);
+        let second_token = authority.record_grant_on_timeline_policy(timeline, &second);
 
         assert!(authority
             .fence_subject_at(timeline, first.subject_id, 5)
@@ -3702,8 +2788,8 @@ mod tests {
         let first = sample_granted();
         let mut second = sample_granted();
         second.subject_id = EntityId::new();
-        let first_token = authority.record_grant_on_timeline(timeline, &first);
-        let second_token = authority.record_grant_on_timeline(timeline, &second);
+        let first_token = authority.record_grant_on_timeline_policy(timeline, &first);
+        let second_token = authority.record_grant_on_timeline_policy(timeline, &second);
 
         let mut appended = false;
         authority
@@ -3722,65 +2808,14 @@ mod tests {
     }
 
     #[test]
-    fn public_restore_decodes_revocation_history() {
-        fn event(event_type: &str, entity: EntityId, payload: CanonicalBytes, seq: u64) -> Event {
-            Event {
-                id: EventId::new(),
-                entity,
-                event_type: Kind::new(event_type),
-                payload,
-                wall_time: WallTime::from_micros(1),
-                seq: crate::clock::Seq::from_u64(seq),
-                causation_id: None,
-                correlation_id: None,
-                schema_version: SchemaVersion::V1,
-                signature: None,
-                signature_identity: None,
-                origin: None,
-                payload_hash: Hash::from_bytes([0; 32]),
-            }
-        }
-
-        let authority = ConsentAuthority::new();
-        let timeline = TimelineId::new();
-        let grant = sample_granted();
-        let token = authority.record_grant_on_timeline(timeline, &grant);
-        let revocation = sample_revoked(&grant);
-        authority
-            .restore_from_history(
-                timeline,
-                &[
-                    event(
-                        EVENT_TYPE_CONSENT_GRANTED_V1,
-                        grant.subject_id,
-                        grant.encode().test_ok(),
-                        grant.grant_seq,
-                    ),
-                    event(
-                        EVENT_TYPE_CONSENT_REVOKED_V1,
-                        revocation.subject_id,
-                        revocation.encode().test_ok(),
-                        revocation.fence_seq,
-                    ),
-                ],
-            )
-            .test_ok();
-
-        assert_eq!(
-            authority.validate_on_timeline(timeline, &token, 100, 0),
-            Err(ConsentError::Revoked)
-        );
-    }
-
-    #[test]
     fn public_timeline_fence_invalidates_all_active_subjects() {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let first = sample_granted();
         let mut second = sample_granted();
         second.subject_id = EntityId::new();
-        let first_token = authority.record_grant_on_timeline(timeline, &first);
-        let second_token = authority.record_grant_on_timeline(timeline, &second);
+        let first_token = authority.record_grant_on_timeline_policy(timeline, &first);
+        let second_token = authority.record_grant_on_timeline_policy(timeline, &second);
         let append_count = std::cell::Cell::new(0);
 
         authority
@@ -3847,7 +2882,6 @@ mod tests {
         assert!(!ConsentCodecError::HistoryCoordinateMismatch
             .to_string()
             .is_empty());
-        assert!(!format!("{}", ConsentCodecError::PurposeTooLong { size: 200 }).is_empty());
     }
 
     #[test]

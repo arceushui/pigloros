@@ -6,7 +6,7 @@ use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentGate, ConsentGrantedV1,
+    ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentGate, ConsentPolicyV2,
     CoreError, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureErrorV1,
     ErasureInventoryPersistencePortV1, ErasureReferenceV1, ErasureReplayClaimV1, EventDraft,
     EventStore, Hash, KeyDestructionRequestV1, KeyRegistryErrorV1, Kind, OwnerIdV1,
@@ -54,11 +54,15 @@ fn evaluation() -> TestResult<pos_core::ReplayClaimEvaluationV1> {
     .map_err(|error| error.to_string().into())
 }
 
-fn grant(subject_id: EntityId, grantee_id: EntityId, export_permitted: bool) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+const fn grant(
+    subject_id: EntityId,
+    grantee_id: EntityId,
+    export_permitted: bool,
+) -> ConsentPolicyV2 {
+    ConsentPolicyV2 {
         subject_id,
         grantee_id,
-        purpose: "recipient-export-public-contract".to_owned(),
+        purpose_digest: [0; 32],
         modalities: pos_core::MODALITY_EXPORT,
         min_geo_resolution: 0,
         fork_permitted: false,
@@ -101,7 +105,7 @@ fn fixture(export_permitted: bool) -> TestResult<Fixture> {
     let authority = ConsentAuthority::new();
     store.bind_consent_authority(authority.append_permit())?;
     let grant = grant(subject, grantee, export_permitted);
-    let token = authority.record_grant_on_timeline(timeline.id(), &grant);
+    let token = authority.record_grant_on_timeline_policy(timeline.id(), &grant);
     let owner = RecipientKeyOwnerV1::open(&directory, grantee)?;
     let descriptor = store.enroll_recipient_key(&owner)?;
     Ok(Fixture {
@@ -189,7 +193,7 @@ fn publication_rejects_a_token_without_export_permission() -> TestResult {
 fn publication_rejects_an_authority_that_is_not_bound_to_the_store() -> TestResult {
     let mut fixture = fixture(true)?;
     let foreign_authority = ConsentAuthority::new();
-    let foreign_token = foreign_authority.record_grant_on_timeline(
+    let foreign_token = foreign_authority.record_grant_on_timeline_policy(
         fixture.timeline,
         &grant(fixture.token.subject_id(), fixture.token.grantee_id(), true),
     );
@@ -407,7 +411,7 @@ fn publish_affected_and_unaffected(
             &fixture.token,
         ),
     )?;
-    let unaffected_token = fixture.authority.record_grant_on_timeline(
+    let unaffected_token = fixture.authority.record_grant_on_timeline_policy(
         fixture.unaffected_timeline,
         &grant(fixture.token.subject_id(), fixture.token.grantee_id(), true),
     );

@@ -20,13 +20,13 @@ use pos_core::{
     store::{AppendDedupScope, EventReadBounds, EventStore, PurgeOutcome, SeqRange},
     timeline::Timeline,
     AuthorityErrorV1, AuthorityPersistenceErrorV1, AuthorizationOutcomeV1, ConsentAppendPermit,
-    ConsentGrantedV1, ConsentRevocationReservation, ConsentRevokedV1, CoreError, CorrelationId,
-    ErasureHostErrorV1, ErasureProtectedOperationV1, ErasureReferenceV1,
-    ForkAdmissionHostCommandV1, ForkAdmissionOperationResultV1, ForkAdmissionRecoveryProofV1,
-    ForkAuthenticationPolicyV1, ForkClassifierSourceV1, GatewayRevisionErrorV1,
-    GatewayRevisionPortV1, Hash, OwnTracksIngressInputV1, OwnTracksIngressRateKeyV1,
-    PersistedAuthorityV1, PipelineCommitReceiptV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1,
-    ProposedAction, Seq, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ConsentRevocationReservation, ConsentRevokedV1, CoreError, CorrelationId, ErasureHostErrorV1,
+    ErasureProtectedOperationV1, ErasureReferenceV1, ForkAdmissionHostCommandV1,
+    ForkAdmissionOperationResultV1, ForkAdmissionRecoveryProofV1, ForkAuthenticationPolicyV1,
+    ForkClassifierSourceV1, GatewayRevisionErrorV1, GatewayRevisionPortV1, Hash,
+    OwnTracksIngressInputV1, OwnTracksIngressRateKeyV1, PersistedAuthorityV1,
+    PipelineCommitReceiptV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1, ProposedAction, Seq,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 #[cfg(test)]
 use pos_core::{
@@ -61,6 +61,19 @@ mod consent_history;
 
 use action_admission::GatewayActionAdmission;
 use consent_history::execute_consent_history_read;
+
+/// The verified history of the consent Timeline `timeline` as read through
+/// `host`.
+///
+/// # Errors
+/// Returns the host's or the verification's refusal.
+pub(crate) fn host_consent_history(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    bounds: EventReadBounds,
+) -> Result<Vec<crate::consent_read::ConsentHistoryItem>, CoreError> {
+    consent_history::host_history(host, timeline, bounds)
+}
 
 pub(crate) const QUEUE_CAPACITY: usize = 64;
 pub(crate) const RESERVED_WRITE_CAPACITY: usize = 8;
@@ -486,13 +499,6 @@ enum Command {
     },
     /// A boxed Write-class command that owns its execution and expiry.
     Action(Box<dyn WorkerCommandV1>),
-    AppendConsentGrant {
-        timeline: TimelineId,
-        grant: ConsentGrantedV1,
-        permit: ConsentAppendPermit,
-        maximum: u64,
-        reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
-    },
     AppendConsentRevocation {
         timeline: TimelineId,
         revocation: (ConsentRevokedV1, Option<CorrelationId>),
@@ -1872,21 +1878,6 @@ impl StoreExecutor {
         }
         await_command_result(self, result, lifecycle, deadline).await
     }
-    pub(crate) async fn append_consent_grant(
-        &self,
-        timeline: TimelineId,
-        grant: ConsentGrantedV1,
-        permit: ConsentAppendPermit,
-        maximum: u64,
-    ) -> Result<Event, StoreExecutorError> {
-        submit!(self, |reply| Command::AppendConsentGrant {
-            timeline,
-            grant,
-            permit,
-            maximum,
-            reply,
-        })
-    }
     pub(crate) async fn append_consent_revocation(
         &self,
         timeline: TimelineId,
@@ -3164,9 +3155,6 @@ fn expire_command_impl(command: Command) {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
         }
         Command::Action(command) => command.expire_unrun(),
-        Command::AppendConsentGrant { reply, .. } => {
-            drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
-        }
         Command::AppendConsentRevocation {
             reservation, reply, ..
         } => {
@@ -3348,13 +3336,6 @@ fn execute_command_impl(state: &mut ExecutorState, command: Command) -> CommandE
             reply,
         } => execute_append_command(state, timeline, &drafts, maximum, reply),
         Command::Action(command) => command.run_on_worker(state),
-        Command::AppendConsentGrant {
-            timeline,
-            grant,
-            permit,
-            maximum,
-            reply,
-        } => execute_append_consent_grant_command(state, timeline, &grant, permit, maximum, reply),
         command @ Command::AppendConsentRevocation { .. } => {
             execute_append_consent_revocation_command_from_command(state, command);
         }
@@ -3990,48 +3971,6 @@ fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
     ActionCommandError::Executor(StoreExecutorError::Store(host_error_to_core(error)))
 }
 
-fn execute_append_consent_grant_command(
-    state: &mut ExecutorState,
-    timeline: TimelineId,
-    grant: &ConsentGrantedV1,
-    permit: ConsentAppendPermit,
-    maximum: u64,
-    reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
-) {
-    let head = state.store.protected_logical_head(timeline);
-    let result = head
-        .and_then(|head| {
-            if grant.grant_seq != head.as_u64().saturating_add(1) {
-                return Err(CoreError::Storage(
-                    "consent grant sequence mismatch".to_owned(),
-                ));
-            }
-            grant
-                .encode()
-                .map_err(|error| CoreError::Storage(error.to_string()))
-        })
-        .and_then(|payload| {
-            let drafts = [EventDraft::new(
-                grant.subject_id,
-                Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
-                payload,
-            )];
-            state.store.execute(
-                |host| {
-                    host.command_sender().and_then(|mut sender| {
-                        sender.append_consent_bounded(timeline, &drafts, permit, maximum)
-                    })
-                },
-                |store| store.append_consent_bounded(timeline, &drafts, permit, maximum),
-            )
-        })
-        .and_then(|events| {
-            events.ok_or_else(|| CoreError::Storage("event limit reached".to_owned()))
-        })
-        .map(|mut events| events.remove(0));
-    send_store_result(reply, result);
-}
-
 fn execute_append_consent_revocation_command_from_command(
     state: &mut ExecutorState,
     command: Command,
@@ -4249,7 +4188,7 @@ mod tests {
             EventStore, SeqRange,
         },
         timeline::Timeline,
-        CanonicalBytes, ConsentAuthority, ConsentGate, ConsentGrantedV1, ConsentRevokedV1,
+        CanonicalBytes, ConsentAuthority, ConsentGate, ConsentPolicyV2, ConsentRevokedV1,
         CoreError, EntityId, Kind, OwnTracksIngressRateKeyV1, ProposedAction, TimelineId,
     };
     use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
@@ -4568,10 +4507,10 @@ mod tests {
             .test_ok()?
             .id();
         let authority = ConsentAuthority::new();
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
-            purpose: "lost-session".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -4580,7 +4519,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -4591,7 +4530,7 @@ mod tests {
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok()
             .test_value();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
         store.bind_consent_authority(authority.append_permit())?;
         let mut state = ExecutorState {
             store: ExecutorStore::Generic(Box::new(store)),
@@ -5409,35 +5348,12 @@ mod tests {
     #[test]
     fn expired_consent_write_commands_reply() {
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        assert_expired(
-            Command::AppendConsentGrant {
-                timeline: TimelineId::new(),
-                grant: ConsentGrantedV1 {
-                    subject_id: EntityId::new(),
-                    grantee_id: EntityId::new(),
-                    purpose: "expired".to_owned(),
-                    modalities: pos_core::MODALITY_LOCATION,
-                    min_geo_resolution: 1,
-                    fork_permitted: false,
-                    export_permitted: false,
-                    retention_days: 0,
-                    expiry_secs: 0,
-                    grant_seq: 1,
-                },
-                permit: pos_core::ConsentAuthority::new().append_permit(),
-                maximum: 1,
-                reply,
-            },
-            receiver,
-        );
-
-        let (reply, receiver) = tokio::sync::oneshot::channel();
         let authority = pos_core::ConsentAuthority::new();
         let timeline = TimelineId::new();
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
-            purpose: "expired".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 1,
             fork_permitted: false,
@@ -5452,7 +5368,7 @@ mod tests {
             grant_seq: grant.grant_seq,
             fence_seq: 1,
         };
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok()
@@ -5492,10 +5408,10 @@ mod tests {
             super::ExecutorStore::Generic(Box::new(store)),
             Arc::clone(&observer),
         );
-        let grant = ConsentGrantedV1 {
+        let grant = ConsentPolicyV2 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
-            purpose: "queued-cancellation".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 1,
             fork_permitted: false,
@@ -5504,7 +5420,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline(timeline, &grant);
+        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,

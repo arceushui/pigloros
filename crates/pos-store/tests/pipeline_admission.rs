@@ -13,28 +13,27 @@ use pos_core::{
     AppendDedupScope, AppendIdentity, AuthorityGranteeV1, AuthorityPersistenceHostV1,
     AuthorityPersistencePortV1, AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentGrantedV1,
-    ConsentRevokedV1, CoreError, CounterfactualDependencyReadPortV1, DelegateClassV1,
-    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
-    DependencyPageRequestV1, DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, Event,
-    EventDraft, EventNodeBindingV1, EventStore, FactualCutV1, FactualDriverStepV1,
-    FactualFoldBindingV1, FactualFoldSourceV1, FactualHeadV1, FactualIngressEventV1,
-    FactualInputV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
-    FactualPriorNodeV1, FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1,
-    FactualTickShapeV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, Hash, Kind, OutputNodeBindingV1, PipelineAdmissionBasisDraftV1,
-    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
-    PipelineAdmissionPortV1, PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1,
-    PipelineCommitReceiptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
-    PipelineObservationAnchorV1, PipelineOutcomeV1, PipelinePreconditionV1,
-    PipelineReceiptLookupV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1,
-    PrincipalRefV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
-    SeqRange, TentativePipelineResultV1, TickDependencyRecordV1, TimelineId, WallTime,
-    APPEND_IDENTITY_RETENTION_MICROS, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE,
-    HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_DEPENDENCY_NODE_INPUTS_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
-    MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_TICK_DEPENDENCY_EDGES_V1, MAX_TICK_DEPENDENCY_NODES_V1,
-    MODALITY_LOCATION, PIPELINE_CONTRACT_VERSION_V1,
+    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentRevokedV1, CoreError,
+    CounterfactualDependencyReadPortV1, DelegateClassV1, DependencyEdgeRecordV1,
+    DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageRequestV1,
+    DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, Event, EventDraft,
+    EventNodeBindingV1, EventStore, FactualCutV1, FactualDriverStepV1, FactualFoldBindingV1,
+    FactualFoldSourceV1, FactualHeadV1, FactualIngressEventV1, FactualInputV1, FactualNodeKeyV1,
+    FactualOutputV1, FactualOwnerIdV1, FactualPrefixReadPortV1, FactualPriorNodeV1,
+    FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1,
+    GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, Kind,
+    OutputNodeBindingV1, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
+    PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1, PipelineCommitReceiptV1,
+    PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1, PipelineObservationAnchorV1,
+    PipelineOutcomeV1, PipelinePreconditionV1, PipelineReceiptLookupV1,
+    PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, PrincipalRefV1,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange,
+    TentativePipelineResultV1, TickDependencyRecordV1, TimelineId, WallTime,
+    APPEND_IDENTITY_RETENTION_MICROS, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    MAX_DEPENDENCY_NODE_INPUTS_V1, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_RECORDED_DEPENDENCY_NODES_V1,
+    MAX_TICK_DEPENDENCY_EDGES_V1, MAX_TICK_DEPENDENCY_NODES_V1, PIPELINE_CONTRACT_VERSION_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use tempfile::tempdir;
@@ -3064,46 +3063,38 @@ fn bound_seqs(declaration: &FactualTickDependenciesV1) -> Vec<u64> {
     seqs.collect()
 }
 
-/// Append a consent grant at `first_seq` and its revocation after it through
-/// the Gateway's consent seam: the generic append refuses consent drafts, and
-/// the seam requires each Event's entity to be its subject and its payload
-/// well formed.
+/// Append a host consent-closed marker at `first_seq` and a consent
+/// revocation after it. The generic append takes the marker; the revocation
+/// goes through the Gateway's consent seam, which requires its entity to be
+/// its subject and its payload well formed.
 fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64) {
     let authority = ConsentAuthority::new();
     ok(store.bind_consent_authority(authority.append_permit()));
     let subject = entity(50);
-    let grant = ConsentGrantedV1 {
-        subject_id: subject,
-        grantee_id: entity(51),
-        purpose: "fold".to_owned(),
-        modalities: MODALITY_LOCATION,
-        min_geo_resolution: 1,
-        fork_permitted: false,
-        export_permitted: false,
-        retention_days: 1,
-        expiry_secs: 0,
-        grant_seq: first_seq,
-    };
+    let marker = EventDraft::new(
+        subject,
+        Kind::new(HOST_CONSENT_CLOSED_EVENT_TYPE),
+        CanonicalBytes::from_static(b"closed"),
+    );
+    ok(store.append(timeline, &[marker]));
     let revocation = ConsentRevokedV1 {
         subject_id: subject,
-        grantee_id: grant.grantee_id,
+        grantee_id: entity(51),
         grant_seq: first_seq,
         fence_seq: first_seq + 1,
     };
-    let granted = Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1);
     let revoked = Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1);
-    let consent = [
-        EventDraft::new(subject, granted, ok(grant.encode())),
-        EventDraft::new(subject, revoked, ok(revocation.encode())),
-    ];
+    let consent = [EventDraft::new(subject, revoked, ok(revocation.encode()))];
+    let scope = AppendDedupScope::from_keyed_hash([52; 32]);
     let permit = authority.append_permit();
-    let appended = ok(store.append_consent_bounded(timeline, &consent, permit, 10));
-    assert_eq!(appended.as_ref().map(Vec::len), Some(2));
+    let appended =
+        ok(store.append_consent_revocation_bounded(timeline, &consent, permit, 10, scope));
+    assert_eq!(appended.as_ref().map(Vec::len), Some(1));
 }
 
 /// A Timeline whose Tick 1 is a human action over Events 1 to 3 and whose
-/// scheduled Tick 2 folds them and outputs Event 4; then a consent grant (5),
-/// its revocation (6) and a plain Event (7). Returns Tick 2's declaration and
+/// scheduled Tick 2 folds them and outputs Event 4; then a consent-closed
+/// marker (5), a consent revocation (6) and a plain Event (7). Returns Tick 2's declaration and
 /// the attempt of Tick 3, observed through Event 7.
 fn consent_timeline(store: &mut dyn Harness) -> (FactualTickDependenciesV1, Attempt) {
     let fixture = prepare(store);
@@ -3139,7 +3130,7 @@ fn assert_three_folded_ticks(name: &str, store: &mut dyn Harness) {
 
     // Tick 3 chains to Tick 2's fold node and inputs Tick 2's output, the
     // revocation and the plain Event, the last two through new ingress
-    // nodes; the consent grant is no fold input.
+    // nodes; the consent-closed marker is no fold input.
     let declaration = folded_declaration(store, &third, Vec::new());
     let three = commit_declared(store, &third, declaration);
     assert_eq!(bound_seqs(&three), [6, 7], "{name}");
@@ -3269,7 +3260,7 @@ fn assert_fold_refusals(name: &str, store: &mut dyn Harness) {
             fold_declared(&third, without_event(&source, 7)),
         ),
         invalid_for(
-            "fold node that inputs a consent grant",
+            "fold node that inputs a consent-closed marker",
             third.clone(),
             fold_declared(&third, retyped(&source, 5)),
         ),

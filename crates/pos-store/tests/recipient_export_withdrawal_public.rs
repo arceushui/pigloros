@@ -14,7 +14,7 @@ use std::{
 use pos_core::{
     local_erasure_export_recipient_v1, ArtifactClaimInputV1, ArtifactDataClassV1,
     ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, CanonicalBytes,
-    ConsentAuthority, ConsentGrantedV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
+    ConsentAuthority, ConsentPolicyV2, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
     ErasureErrorV1, ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
     ErasureReplayClaimV1, EventDraft, EventStore, Hash, Kind, LocalErasureOwnerResultV1,
     LocalErasureRecipientExportWithdrawalV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1,
@@ -145,12 +145,12 @@ impl Fixture {
                 CanonicalBytes::from_static(b"recipient-export-withdrawal"),
             )],
         )?;
-        let token = self.authority.record_grant_on_timeline(
+        let token = self.authority.record_grant_on_timeline_policy(
             timeline,
-            &ConsentGrantedV1 {
+            &ConsentPolicyV2 {
                 subject_id: subject,
                 grantee_id: self.grantee,
-                purpose: "recipient-export-withdrawal".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: pos_core::MODALITY_EXPORT,
                 min_geo_resolution: 0,
                 fork_permitted: false,

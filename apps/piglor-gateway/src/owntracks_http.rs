@@ -254,7 +254,7 @@ mod tests {
         http::{header, HeaderMap, HeaderValue, StatusCode},
     };
     use pos_core::{
-        ConsentGrantedV1, CoreError, EntityId, EventStore, GeoLocationAdmissionFenceV1,
+        ConsentPolicyV2, CoreError, EntityId, EventStore, GeoLocationAdmissionFenceV1,
         OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, TimelineId,
     };
     use pos_store::{memory::MemoryStore, open_store, StoreConfig};
@@ -379,11 +379,11 @@ mod tests {
         Ok((store, timeline.id(), entity))
     }
 
-    fn consent_grant(subject_id: EntityId) -> ConsentGrantedV1 {
-        ConsentGrantedV1 {
+    fn consent_grant(subject_id: EntityId) -> ConsentPolicyV2 {
+        ConsentPolicyV2 {
             subject_id,
             grantee_id: EntityId::new(),
-            purpose: "owntracks-http-test".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 1,
             fork_permitted: false,
@@ -697,10 +697,7 @@ mod tests {
             ))
             .test_ok()?;
         let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
-        gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(entity))
-            .await
-            .test_ok()?;
+        let _token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity));
         let mut notices = gateway.subscribe();
         let response = post_owntracks(
             gateway.clone(),
@@ -748,10 +745,7 @@ mod tests {
         const OWNER_KEY: [u8; 32] = [7; 32];
         let (store, timeline, entity) = enrolled_store()?;
         let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
-        gateway
-            .issue_consent_grant(&timeline.to_string(), consent_grant(entity))
-            .await
-            .test_ok()?;
+        let _token = gateway.record_grant_for_test(timeline, &consent_grant(entity));
         let mut notices = gateway.subscribe();
         let response = post_owntracks(
             gateway.clone(),
@@ -777,7 +771,7 @@ mod tests {
             Gateway::new_with_owntracks_ingress_for_test(revoked_store, OWNER_KEY);
         let _revoked_token = revoked_gateway
             .consent_authority
-            .record_grant_on_timeline(revoked_timeline, &consent_grant(revoked_entity));
+            .record_grant_on_timeline_policy(revoked_timeline, &consent_grant(revoked_entity));
         let response = post_owntracks(
             revoked_gateway.clone(),
             authenticated_headers("application/json")?,
@@ -822,10 +816,7 @@ mod tests {
             ))
             .test_ok()?;
         let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
-        gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(entity))
-            .await
-            .test_ok()?;
+        let _token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity));
 
         for _ in 0..5 {
             let response = post_owntracks(

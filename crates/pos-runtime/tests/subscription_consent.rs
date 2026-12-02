@@ -22,7 +22,7 @@ use pos_core::{
     event::{CanonicalBytes, Event, EventDraft, Kind, SchemaVersion},
     ids::{EntityId, EventId, PluginId, TimelineId},
     is_subject_controlled_event_type, Capability, ConsentAuthority, ConsentCapabilityToken,
-    ConsentGrantedV1, ErasureContainmentGateV1, Plugin, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentPolicyV2, ErasureContainmentGateV1, Plugin, EVENT_TYPE_CONSENT_GRANTED_V1,
     HOST_CONSENT_CLOSED_EVENT_TYPE, MODALITY_EXPORT, MODALITY_LOCATION, MODALITY_MODEL_FIT,
     MODALITY_PERSONA,
 };
@@ -167,11 +167,11 @@ fn event(seq: u64, event_type: &str, entity: EntityId) -> Event {
     }
 }
 
-fn grant(subject: EntityId, modalities: u8) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn grant(subject: EntityId, modalities: u8) -> ConsentPolicyV2 {
+    ConsentPolicyV2 {
         subject_id: subject,
         grantee_id: EntityId::new(),
-        purpose: "subscription-consent".to_owned(),
+        purpose_digest: [0; 32],
         modalities,
         min_geo_resolution: 0,
         fork_permitted: false,
@@ -286,8 +286,8 @@ fn a_protected_pass_sees_only_its_subject_within_the_granted_modalities() {
     let other = EntityId::new();
     let authority = ConsentAuthority::new();
     let mut fixture = verified_fixture(&authority, subject, other);
-    let persona =
-        authority.record_grant_on_timeline(fixture.timeline, &grant(subject, MODALITY_PERSONA));
+    let persona = authority
+        .record_grant_on_timeline_policy(fixture.timeline, &grant(subject, MODALITY_PERSONA));
 
     // The other entity's source, the unpermitted Fork request and the
     // retention record stay hidden.
@@ -297,7 +297,7 @@ fn a_protected_pass_sees_only_its_subject_within_the_granted_modalities() {
     );
 
     // A token without the Persona modality sees no Persona source.
-    let bare = authority.record_grant_on_timeline(fixture.timeline, &grant(subject, 0));
+    let bare = authority.record_grant_on_timeline_policy(fixture.timeline, &grant(subject, 0));
     assert_eq!(
         fixture.protected_view(bare),
         vec![(ORDINARY.to_owned(), other)]
@@ -314,12 +314,12 @@ fn a_later_grant_delivers_every_earlier_hidden_event() {
 
     // A public pass, then a protected pass without the Persona modality.
     assert_eq!(fixture.public_view(), ordinary_only);
-    let bare = authority.record_grant_on_timeline(fixture.timeline, &grant(subject, 0));
+    let bare = authority.record_grant_on_timeline_policy(fixture.timeline, &grant(subject, 0));
     assert_eq!(fixture.protected_view(bare), ordinary_only);
 
     // The later grant shows the earlier source: nothing was lost.
-    let persona =
-        authority.record_grant_on_timeline(fixture.timeline, &grant(subject, MODALITY_PERSONA));
+    let persona = authority
+        .record_grant_on_timeline_policy(fixture.timeline, &grant(subject, MODALITY_PERSONA));
     assert_eq!(
         fixture.protected_view(persona),
         vec![(PERSONA.to_owned(), subject), (ORDINARY.to_owned(), other)]
@@ -339,8 +339,8 @@ fn a_consent_event_never_reaches_a_driver_even_for_its_own_subject() {
             event(2, ORDINARY, subject),
         ],
     );
-    let persona =
-        authority.record_grant_on_timeline(fixture.timeline, &grant(subject, MODALITY_PERSONA));
+    let persona = authority
+        .record_grant_on_timeline_policy(fixture.timeline, &grant(subject, MODALITY_PERSONA));
 
     assert_eq!(
         fixture.protected_view(persona),
@@ -397,7 +397,7 @@ fn driver_visibility_agrees_with_the_shared_subject_controlled_predicate() {
     everything.fork_permitted = true;
     everything.export_permitted = true;
     everything.retention_days = 1;
-    let token = authority.record_grant_on_timeline(fixture.timeline, &everything);
+    let token = authority.record_grant_on_timeline_policy(fixture.timeline, &everything);
     let protected: Vec<String> = fixture
         .protected_view(token)
         .into_iter()
@@ -528,8 +528,8 @@ fn a_cursor_based_subscriber_to_ordinary_types_keeps_its_view() {
     // Host-owned consent Events never reach it, in a public or a protected
     // pass; ordinary Events are unchanged.
     assert_eq!(fixture.public_view(), ordinary);
-    let persona =
-        authority.record_grant_on_timeline(fixture.timeline, &grant(subject, MODALITY_PERSONA));
+    let persona = authority
+        .record_grant_on_timeline_policy(fixture.timeline, &grant(subject, MODALITY_PERSONA));
     assert_eq!(fixture.protected_view(persona), ordinary);
 }
 
@@ -552,8 +552,8 @@ fn a_later_change_of_a_cursor_drivers_declarations_has_no_effect() {
         ],
     );
     changed.store(true, Ordering::SeqCst);
-    let persona =
-        authority.record_grant_on_timeline(fixture.timeline, &grant(subject, MODALITY_PERSONA));
+    let persona = authority
+        .record_grant_on_timeline_policy(fixture.timeline, &grant(subject, MODALITY_PERSONA));
 
     // No newly added type is delivered, the Driver keeps cursor delivery,
     // and the pass is not failed for the change.
@@ -583,8 +583,8 @@ fn a_later_change_of_a_verified_drivers_declarations_has_no_effect() {
     // The registered verified prefix is still consent-filtered: a public
     // pass hides the source, and a later grant shows it.
     assert_eq!(fixture.public_view(), vec![(ORDINARY.to_owned(), subject)]);
-    let persona =
-        authority.record_grant_on_timeline(fixture.timeline, &grant(subject, MODALITY_PERSONA));
+    let persona = authority
+        .record_grant_on_timeline_policy(fixture.timeline, &grant(subject, MODALITY_PERSONA));
     assert_eq!(
         fixture.protected_view(persona),
         vec![

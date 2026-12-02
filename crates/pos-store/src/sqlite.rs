@@ -6405,27 +6405,6 @@ impl EventStore for SqliteStore {
         })
     }
 
-    fn append_consent_bounded(
-        &mut self,
-        timeline: TimelineId,
-        drafts: &[EventDraft],
-        permit: ConsentAppendPermit,
-        max_owned_events: u64,
-    ) -> Result<Option<Vec<Event>>, CoreError> {
-        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
-            crate::ensure_gateway_consent_types(drafts, timeline).and_then(|()| {
-                store.append_bounded_visible(
-                    timeline,
-                    drafts,
-                    max_owned_events,
-                    true,
-                    Some(permit),
-                    None,
-                )
-            })
-        })
-    }
-
     fn append_consent_revocation_bounded(
         &mut self,
         timeline: TimelineId,
@@ -27057,36 +27036,6 @@ mod coverage_entrypoints {
             None
         );
 
-        let consent = ok(store.create_timeline("sqlite-bounded-consent"));
-        let subject = EntityId::new();
-        let grant = pos_core::ConsentGrantedV1 {
-            subject_id: subject,
-            grantee_id: EntityId::new(),
-            purpose: "bounded-consent".to_owned(),
-            modalities: pos_core::MODALITY_LOCATION,
-            min_geo_resolution: 1,
-            fork_permitted: false,
-            export_permitted: false,
-            retention_days: 0,
-            expiry_secs: 0,
-            grant_seq: 1,
-        };
-        let grant_draft = EventDraft::new(
-            subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            ok(grant.encode()),
-        );
-        let authority = ConsentAuthority::new();
-        let permit = authority.append_permit();
-        ok(store.bind_consent_authority(permit));
-        let consent_event = ok(store.append_consent_bounded(
-            consent.id(),
-            std::slice::from_ref(&grant_draft),
-            permit,
-            1,
-        ));
-        assert_eq!(some(consent_event).len(), 1);
-
         let scope = AppendDedupScope::from_keyed_hash([91; 32]);
         let identity = |key: u8| {
             AppendIdentity::new(pos_core::AppendDedupKey::from_keyed_hash([key; 32]), scope)
@@ -27124,33 +27073,12 @@ mod coverage_entrypoints {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn grant_draft(subject: EntityId, grantee: EntityId, grant_seq: u64) -> EventDraft {
-        let grant = pos_core::ConsentGrantedV1 {
-            subject_id: subject,
-            grantee_id: grantee,
-            purpose: "owner-boundary".to_owned(),
-            modalities: pos_core::MODALITY_LOCATION,
-            min_geo_resolution: 1,
-            fork_permitted: false,
-            export_permitted: false,
-            retention_days: 1,
-            expiry_secs: 0,
-            grant_seq,
-        };
-        EventDraft::new(
-            subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            ok(grant.encode()),
-        )
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn revocation_draft(subject: EntityId, grantee: EntityId) -> EventDraft {
+    fn revocation_draft(subject: EntityId, grantee: EntityId, fence_seq: u64) -> EventDraft {
         let revocation = pos_core::ConsentRevokedV1 {
             subject_id: subject,
             grantee_id: grantee,
             grant_seq: 1,
-            fence_seq: 1,
+            fence_seq,
         };
         EventDraft::new(
             subject,
@@ -27195,10 +27123,10 @@ mod coverage_entrypoints {
         ok(append_store.bind_consent_authority(permit));
         let timeline = ok(append_store.create_timeline("owner-append"));
         let scope = AppendDedupScope::from_keyed_hash([121; 32]);
-        let revocation_draft = revocation_draft(subject, grantee);
+        let first_revocation = revocation_draft(subject, grantee, 1);
         let committed = ok(append_store.append_consent_revocation_bounded(
             timeline.id(),
-            std::slice::from_ref(&revocation_draft),
+            std::slice::from_ref(&first_revocation),
             permit,
             1,
             scope,
@@ -27218,25 +27146,23 @@ mod coverage_entrypoints {
         let mut existing_owner = tests::new_store();
         ok(existing_owner.bind_consent_authority(permit));
         let existing_timeline = ok(existing_owner.create_timeline("existing-owner"));
-        ok(existing_owner.append_consent_bounded(
-            existing_timeline.id(),
-            std::slice::from_ref(&grant_draft(subject, grantee, 1)),
-            permit,
-            2,
-        ));
-        ok(existing_owner.append_consent_bounded(
-            existing_timeline.id(),
-            std::slice::from_ref(&grant_draft(subject, grantee, 2)),
-            permit,
-            2,
-        ));
+        for fence_seq in [1, 2] {
+            ok(existing_owner.append_consent_revocation_bounded(
+                existing_timeline.id(),
+                std::slice::from_ref(&revocation_draft(subject, grantee, fence_seq)),
+                permit,
+                2,
+                scope,
+            ));
+        }
     }
 
     #[test]
     fn consent_owner_storage_failures_fail_closed() {
         let subject = EntityId::new();
         let permit = ConsentAuthority::new().append_permit();
-        let grant = grant_draft(subject, EntityId::new(), 1);
+        let revocation = revocation_draft(subject, EntityId::new(), 1);
+        let scope = AppendDedupScope::from_keyed_hash([122; 32]);
 
         let mut owner_query_error = tests::new_store();
         let owner_query_timeline = ok(owner_query_error.create_timeline("owner-query-error"));
@@ -27251,11 +27177,12 @@ mod coverage_entrypoints {
         ok(owner_tx_error
             .conn
             .execute_batch("DROP TABLE timeline_owners"));
-        expect_err(owner_tx_error.append_consent_bounded(
+        expect_err(owner_tx_error.append_consent_revocation_bounded(
             owner_tx_timeline.id(),
-            std::slice::from_ref(&grant),
+            std::slice::from_ref(&revocation),
             permit,
             1,
+            scope,
         ));
 
         let mut owner_write_error = tests::new_store();
@@ -27265,11 +27192,12 @@ mod coverage_entrypoints {
             "CREATE TRIGGER deny_timeline_owner BEFORE INSERT ON timeline_owners
              BEGIN SELECT RAISE(ABORT, 'owner write denied'); END",
         ));
-        expect_err(owner_write_error.append_consent_bounded(
+        expect_err(owner_write_error.append_consent_revocation_bounded(
             owner_write_timeline.id(),
-            std::slice::from_ref(&grant),
+            std::slice::from_ref(&revocation),
             permit,
             1,
+            scope,
         ));
     }
 
@@ -27441,7 +27369,7 @@ mod coverage_entrypoints {
     fn cleanup_storage_failures_fail_closed() {
         let subject = EntityId::new();
         let permit = ConsentAuthority::new().append_permit();
-        let revocation = revocation_draft(subject, EntityId::new());
+        let revocation = revocation_draft(subject, EntityId::new(), 1);
         let mut cleanup_write_error = tests::new_store();
         ok(cleanup_write_error.bind_consent_authority(permit));
         let cleanup_timeline = ok(cleanup_write_error.create_timeline("cleanup-write-error"));
@@ -27550,11 +27478,12 @@ mod coverage_entrypoints {
             pos_core::timeline::TimelineMeta::root_owned("pre-owned-consent", subject),
         ));
         ok(owned.bind_consent_authority(permit));
-        ok(owned.append_consent_bounded(
+        ok(owned.append_consent_revocation_bounded(
             timeline.id(),
-            std::slice::from_ref(&grant_draft(subject, EntityId::new(), 1)),
+            std::slice::from_ref(&revocation_draft(subject, EntityId::new(), 1)),
             permit,
             1,
+            AppendDedupScope::from_keyed_hash([123; 32]),
         ));
 
         let mut begin_error = tests::new_store();

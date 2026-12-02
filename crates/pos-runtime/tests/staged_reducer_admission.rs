@@ -7,7 +7,7 @@ use pos_core::{
     crypto::Hash,
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
     ids::{EntityId, EventId, TimelineId},
-    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentGrantedV1,
+    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentPolicyV2,
     ConsentRevokedV1, ErasureContainmentGateV1, Plugin, PluginId, ProposedAction, Reducer, State,
     EVENT_TYPE_CONSENT_REVOKED_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
 };
@@ -427,11 +427,11 @@ fn entity_state_projection_is_not_admitted() {
     );
 }
 
-fn grant(subject_id: EntityId) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn grant(subject_id: EntityId) -> ConsentPolicyV2 {
+    ConsentPolicyV2 {
         subject_id,
         grantee_id: EntityId::new(),
-        purpose: "staged-candidate-parity".to_owned(),
+        purpose_digest: [0; 32],
         modalities: pos_core::MODALITY_LOCATION,
         min_geo_resolution: 0,
         fork_permitted: false,
@@ -463,7 +463,7 @@ fn revocation(subject: EntityId, seq: u64) -> Event {
 /// fixture binds the open test gate before any projection read.
 fn live_fold_state(timeline: TimelineId, subject: EntityId, events: &[Event]) -> Option<State> {
     let authority = ConsentAuthority::new();
-    let token = authority.record_grant_on_timeline(timeline, &grant(subject));
+    let token = authority.record_grant_on_timeline_policy(timeline, &grant(subject));
     let mut live = PluginRegistry::new()
         .with_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .with_consent_authority(authority);

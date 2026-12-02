@@ -8,8 +8,8 @@ use pos_core::{
     AuthorityGranteeV1, AuthorityPersistenceHostV1, AuthorityPersistenceStateV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes, Capability,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1, CapabilityScopeV1,
-    ConsentAuthority, ConsentGrantedV1, EntityId, ErasureContainmentGateV1, Event, EventDraft,
-    Hash, Kind, Plugin, PluginId, PrincipalRefV1, Seq, TimelineId, WallTime,
+    ConsentAuthority, ConsentPolicyV2, EntityId, ErasureContainmentGateV1, Event, EventDraft, Hash,
+    Kind, Plugin, PluginId, PrincipalRefV1, Seq, TimelineId, WallTime,
 };
 use pos_experiment::{Experiment, ExperimentConfig, StopCondition, TickOutcome};
 use pos_plugin_agent::{
@@ -753,10 +753,10 @@ fn register_experiment(
         .test_ok()?;
     register_probe(&mut experiment, scenario, &probe)?;
     let authority = ConsentAuthority::new();
-    let grant = ConsentGrantedV1 {
+    let grant = ConsentPolicyV2 {
         subject_id: scenario.human_entity,
         grantee_id: EntityId::new(),
-        purpose: "multi-rate-projection-observation".to_owned(),
+        purpose_digest: [0; 32],
         modalities: 0,
         min_geo_resolution: 0,
         fork_permitted: false,
@@ -765,7 +765,7 @@ fn register_experiment(
         expiry_secs: 0,
         grant_seq: 1,
     };
-    let token = authority.record_grant_on_timeline(scenario.timeline, &grant);
+    let token = authority.record_grant_on_timeline_policy(scenario.timeline, &grant);
     Ok((
         experiment.with_consent_authority(authority.clone()),
         token,
@@ -921,12 +921,12 @@ fn assert_projection_state(
     authority: &ConsentAuthority,
 ) -> Result<Vec<LiveProjectionState>, Box<dyn std::error::Error + Send + Sync>> {
     let read_state = |reducer: &str, subject: EntityId| {
-        let token = authority.record_grant_on_timeline(
+        let token = authority.record_grant_on_timeline_policy(
             scenario.timeline,
-            &ConsentGrantedV1 {
+            &ConsentPolicyV2 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
-                purpose: "multi-rate-projection-read".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: 0,
                 min_geo_resolution: 0,
                 fork_permitted: false,
