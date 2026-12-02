@@ -104,7 +104,7 @@
 //! ```
 
 use crate::authority::{AuthenticatedPrincipalResultV1, ConsentGrantRefV1, PrincipalRefV1};
-use crate::consent_policy::ConsentPolicyV2;
+use crate::consent_policy::ConsentGrantPolicyV1;
 use crate::retention::WorldRetentionLeaseV1;
 use crate::{Hash, WallTime};
 use std::collections::BTreeMap;
@@ -1333,7 +1333,7 @@ pub struct ExpiryPremisesV1<'a> {
     /// Every applicable RLS1 lease; at least one is required.
     pub retention_leases: &'a [WorldRetentionLeaseV1],
     /// Every applicable consent grant; `expiry_secs` is absolute Unix seconds.
-    pub consent_grants: &'a [ConsentPolicyV2],
+    pub consent_grants: &'a [ConsentGrantPolicyV1],
     /// Every applicable consent reference.
     pub consent_references: &'a [ConsentGrantRefV1],
     /// The caller's access authorization; required.

@@ -3267,7 +3267,7 @@ mod tests {
     use pos_core::{
         ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
         ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentCapabilityToken,
-        ConsentPolicyV2, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
+        ConsentGrantPolicyV1, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
         ErasureReplayClaimV1, Event, EventDraft, EventId, Hash, Kind, RegisteredArtifactV1,
         ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq, Timeline,
         TimelineExport, TimelineId, TimelineMeta, TimelineMode, WallTime,
@@ -3354,7 +3354,7 @@ mod tests {
         store.bind_consent_authority(authority.append_permit())?;
         let token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: owner.grantee_id,
                 purpose_digest: [0; 32],
@@ -4559,7 +4559,7 @@ mod tests {
             SqliteStore::logical_head_unchecked_on(&fixture.store.conn, fixture.timeline)?;
         let wrong_owner_token = fixture.authority.record_grant_on_timeline_policy(
             fixture.timeline,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: fixture.owner.grantee_id,
                 purpose_digest: [0; 32],

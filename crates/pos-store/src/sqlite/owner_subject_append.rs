@@ -88,8 +88,8 @@ thread_local! {
 pub struct OwnerSubjectAppendRequestV1<'a> {
     pub(super) timeline: TimelineId,
     pub(super) subject: EntityId,
-    field_tag: &'a str,
-    expected_predecessor: Option<EventId>,
+    pub(super) field_tag: &'a str,
+    pub(super) expected_predecessor: Option<EventId>,
     pub(super) operation: SubjectDataOperationIdV1,
     pub(super) request_digest: [u8; 32],
 }

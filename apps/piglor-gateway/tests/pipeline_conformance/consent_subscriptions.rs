@@ -16,7 +16,7 @@ use std::sync::{
 };
 
 use pos_core::{
-    ActionApprover, ConsentAuthority, ConsentCapabilityToken, ConsentPolicyV2, EntityId, Hash,
+    ActionApprover, ConsentAuthority, ConsentCapabilityToken, ConsentGrantPolicyV1, EntityId, Hash,
     Kind, TimelineId,
 };
 use pos_runtime::{
@@ -361,7 +361,7 @@ fn bare_token(
 ) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline_policy(
         timeline,
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],

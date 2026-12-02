@@ -6,8 +6,9 @@ use pos_core::{
     event::{CanonicalBytes, Event, EventDraft, Kind, SchemaVersion},
     ids::{EntityId, EventId, TimelineId},
     ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentCapabilityToken,
-    ConsentError, ConsentGate, ConsentPolicyV2, ErasureContainmentGateV1, PipelineCommitReceiptV1,
-    PipelineSecurityRevisionsV1, Plugin, PluginId, ProposedAction, Reducer, State,
+    ConsentError, ConsentGate, ConsentGrantPolicyV1, ErasureContainmentGateV1,
+    PipelineCommitReceiptV1, PipelineSecurityRevisionsV1, Plugin, PluginId, ProposedAction,
+    Reducer, State,
 };
 use pos_runtime::{
     schema::EventTypeSchema, ActionRejectionOriginV1, ActionSubmissionError, Driver,
@@ -596,8 +597,8 @@ impl Driver for SubscribedDriver {
     }
 }
 
-fn grant(subject_id: EntityId) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+fn grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id: EntityId::new(),
         purpose_digest: [0; 32],

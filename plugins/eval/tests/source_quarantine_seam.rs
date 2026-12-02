@@ -11,7 +11,7 @@ use pos_core::{
     event::{CanonicalBytes, Event, EventDraft, Kind},
     ids::{EntityId, EventId, PluginId, TimelineId},
     store::SeqRange,
-    Capability, ConsentAuthority, ConsentCapabilityToken, ConsentPolicyV2,
+    Capability, ConsentAuthority, ConsentCapabilityToken, ConsentGrantPolicyV1,
     ErasureContainmentGateV1, Plugin, MODALITY_PERSONA,
 };
 use pos_plugin_eval::{
@@ -160,7 +160,7 @@ fn persona_token(
 ) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline_policy(
         timeline,
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],

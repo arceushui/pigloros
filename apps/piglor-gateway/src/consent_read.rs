@@ -5,11 +5,11 @@
 //! authority then receives the clear policy alone; the purpose is never read.
 
 use pos_core::{
-    store::SeqRange, ConsentCodecError, ConsentHistoryEntry, ConsentPolicyV2, CoreError, Event,
-    KeyIdentityV1, KeyRecordV1, KeyRegistryStateV1, KeyRoleV1, PublicKey,
+    store::SeqRange, ConsentCodecError, ConsentGrantPolicyV1, ConsentHistoryEntry, CoreError,
+    Event, KeyIdentityV1, KeyRecordV1, KeyRegistryStateV1, KeyRoleV1, PublicKey,
     EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_crypto::consent_v2::ConsentGrantedV2;
+use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use pos_store::{TimelineSignedRangeClaimV1, TimelineSignedRangeReportV1};
 
 #[cfg(test)]
@@ -30,7 +30,7 @@ type RangeVerifier<'a> = dyn FnMut(SeqRange, &[Event], &Anchors) -> RangeResult 
 #[derive(Clone, Debug)]
 pub enum ConsentHistoryItem {
     /// A grant whose Event verified, with its structurally decoded policy.
-    Grant(Event, ConsentPolicyV2),
+    Grant(Event, ConsentGrantPolicyV1),
     /// Any other Event, which the authority decodes itself.
     Other(Event),
 }
@@ -44,7 +44,7 @@ impl ConsentHistoryItem {
     }
 
     /// The Event and clear policy of a verified grant.
-    pub(crate) const fn grant(&self) -> Option<(&Event, &ConsentPolicyV2)> {
+    pub(crate) const fn grant(&self) -> Option<(&Event, &ConsentGrantPolicyV1)> {
         match self {
             Self::Grant(event, policy) => Some((event, policy)),
             Self::Other(_) => None,
@@ -98,12 +98,12 @@ fn classify(
     Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
 }
 
-fn grant_of(event: &Event) -> Result<Option<ConsentGrantedV2>, CoreError> {
+fn grant_of(event: &Event) -> Result<Option<ConsentGrantPayloadV1>, CoreError> {
     if event.event_type.as_str() != EVENT_TYPE_CONSENT_GRANTED_V1 {
         return Ok(None);
     }
     let payload = event.payload.as_slice();
-    ConsentGrantedV2::from_bytes(payload)
+    ConsentGrantPayloadV1::from_bytes(payload)
         .map(Some)
         .map_err(|_| CoreError::SignatureVerificationFailed)
 }
@@ -149,7 +149,7 @@ fn entry_of(item: &ConsentHistoryItem) -> Result<ConsentHistoryEntry<'_>, Consen
     }
 }
 
-fn grant_matches(event: &Event, policy: &ConsentPolicyV2) -> bool {
+fn grant_matches(event: &Event, policy: &ConsentGrantPolicyV1) -> bool {
     let origin = event.origin.map(|o| o.origin_logical_seq.as_u64());
     event.entity == policy.subject_id
         && event.seq.as_u64() == policy.grant_seq

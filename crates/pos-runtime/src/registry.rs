@@ -707,8 +707,8 @@ mod coverage_entrypoints {
             OutputAuthorityV1, OutputDeclarationV1, OutputFidelityV1, OutputPolicyInputV1,
             OutputPolicyV1,
         },
-        ConsentAuthority, ConsentPolicyV2, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
-        FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
+        ConsentAuthority, ConsentGrantPolicyV1, ExecutableBudgetPolicyInputV1,
+        ExecutableBudgetPolicyV1, FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
     };
     use std::sync::Arc;
 
@@ -950,7 +950,7 @@ mod coverage_entrypoints {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -4783,9 +4783,9 @@ mod tests {
             OutputAuthorityV1, OutputDeclarationV1, OutputFidelityV1, OutputPolicyInputV1,
             OutputPolicyV1,
         },
-        Capability, ConsentPolicyV2, ConsentRevokedV1, CoreError, ErasureContainmentErrorV1, Event,
-        EventStore, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1, FidelityBudgetV1,
-        Plugin, PluginCpuReservationV1, Reducer, State, WorkloadProfileV1,
+        Capability, ConsentGrantPolicyV1, ConsentRevokedV1, CoreError, ErasureContainmentErrorV1,
+        Event, EventStore, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
+        FidelityBudgetV1, Plugin, PluginCpuReservationV1, Reducer, State, WorkloadProfileV1,
     };
     use pos_store::{open_store, StoreConfig};
     use std::{
@@ -7661,7 +7661,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -8124,7 +8124,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn protected_operation_validation_fails_closed_and_checks_the_bound_authority() {
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -8173,7 +8173,7 @@ mod tests {
         let timeline = TimelineId::new();
         let key = ProjectionKey::new(EntityId::new());
         let authority = ConsentAuthority::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: key.entity_id().to_owned(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -8493,7 +8493,7 @@ mod tests {
         reg.projections.register("counter", Box::new(CountReducer));
         reg.projections.apply_event(timeline.id(), &event);
         let authority = ConsentAuthority::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: observed_entity,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -8596,7 +8596,7 @@ mod tests {
         };
         let plugin = plugin_with_caps("dup-key-plugin", &[], true, false);
         let authority = ConsentAuthority::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -8750,7 +8750,7 @@ mod tests {
         let timeline = TimelineId::new();
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -9023,7 +9023,7 @@ mod tests {
         let shared_key = ProjectionKey::new(EntityId::new());
         let observed = Arc::new(Mutex::new(Vec::new()));
         let authority = ConsentAuthority::new();
-        let grant = pos_core::ConsentPolicyV2 {
+        let grant = pos_core::ConsentGrantPolicyV1 {
             subject_id: shared_key.entity_id().to_owned(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -9686,7 +9686,7 @@ mod coverage_public_error_paths {
         clock::Seq,
         event::{CanonicalBytes, EventDraft, Kind},
         ids::{EntityId, TimelineId},
-        ConsentPolicyV2, ConsentRevokedV1,
+        ConsentGrantPolicyV1, ConsentRevokedV1,
     };
     use std::sync::Arc;
 
@@ -9732,8 +9732,8 @@ mod coverage_public_error_paths {
         }
     }
 
-    fn grant(subject_id: EntityId) -> ConsentPolicyV2 {
-        ConsentPolicyV2 {
+    fn grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -9747,7 +9747,7 @@ mod coverage_public_error_paths {
         }
     }
 
-    fn revoke(authority: &ConsentAuthority, timeline: TimelineId, grant: &ConsentPolicyV2) {
+    fn revoke(authority: &ConsentAuthority, timeline: TimelineId, grant: &ConsentGrantPolicyV1) {
         assert!(authority
             .record_revocation_on_timeline(
                 timeline,

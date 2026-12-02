@@ -24,9 +24,10 @@ use pos_core::{
     store::{EventStore, PurgeOutcome},
     AuthorityCommitOutcomeV1, AuthorityMutationPermitV1, AuthorityPersistenceBindingV1,
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, CapabilityGrantV1,
-    CapabilityRevocationV1, ConsentAuthority, ConsentPolicyV2, CoreError, ErasureContainmentGateV1,
-    Hash, PersistedAuthorityV1, PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1,
-    PipelineAdmissionFenceV1, PipelineAdmissionPortV1, PipelineOutcomeV1, Timeline,
+    CapabilityRevocationV1, ConsentAuthority, ConsentGrantPolicyV1, CoreError,
+    ErasureContainmentGateV1, Hash, PersistedAuthorityV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
+    PipelineOutcomeV1, Timeline,
 };
 use pos_experiment::{
     BacktestConfig, BacktestRunner, Experiment, ExperimentConfig, ExperimentError,
@@ -1142,7 +1143,7 @@ fn public_branch_guards_reject_protected_history_and_invalid_capabilities() {
         stop: StopCondition::MaxTicks(1),
         store_config: StoreConfig::Memory,
     };
-    let grant = |fork_permitted: bool| ConsentPolicyV2 {
+    let grant = |fork_permitted: bool| ConsentGrantPolicyV1 {
         subject_id: EntityId::new(),
         grantee_id: EntityId::new(),
         purpose_digest: [0; 32],
@@ -1241,7 +1242,7 @@ fn protected_result_export_and_faulted_projection_fail_closed() {
     let session = experiment.start().test_ok();
     let token = authority.record_grant_on_timeline_policy(
         session.timeline().id(),
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -1276,7 +1277,7 @@ fn protected_result_export_and_faulted_projection_fail_closed() {
         .test_ok();
     let fault_token = fault_authority.record_grant_on_timeline_policy(
         faulted.timeline().id(),
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -1316,7 +1317,7 @@ fn protected_result_export_succeeds_with_a_durable_authority() {
     let session = experiment.start().test_ok();
     let token = authority.record_grant_on_timeline_policy(
         session.timeline().id(),
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -1363,7 +1364,7 @@ fn protected_session_fork_succeeds_from_a_durable_timeline() {
     let parent_id = session.timeline().id();
     let token = authority.record_grant_on_timeline_policy(
         parent_id,
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: host.agent,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -1388,7 +1389,7 @@ fn public_branch_with_token_and_durable_session_boundaries_are_reachable() {
     let timeline = store.create_timeline("public-branch-success").test_ok();
     let token = authority.record_grant_on_timeline_policy(
         timeline.id(),
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -1447,7 +1448,7 @@ fn durable_session_reads_appends_empty_boundaries_and_revocations() {
     let timeline = session.timeline().id();
     let token = authority.record_grant_on_timeline_policy(
         timeline,
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -1609,7 +1610,7 @@ fn live_boundaries_are_atomic_byte_stable_and_provider_free_on_replay() {
     let timeline = session.timeline().id();
     let token = authority.record_grant_on_timeline_policy(
         timeline,
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: host.agent,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -1751,7 +1752,7 @@ fn append_fault_commits_neither_pair_nor_tick_and_fresh_session_recovers() {
     let timeline = failed_session.timeline().id();
     let token = authority.record_grant_on_timeline_policy(
         timeline,
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: host.agent,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],

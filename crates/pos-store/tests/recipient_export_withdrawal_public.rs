@@ -14,15 +14,15 @@ use std::{
 use pos_core::{
     local_erasure_export_recipient_v1, ArtifactClaimInputV1, ArtifactDataClassV1,
     ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, CanonicalBytes,
-    ConsentAuthority, ConsentPolicyV2, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
-    ErasureErrorV1, ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, EventDraft, EventStore, Hash, Kind, LocalErasureOwnerResultV1,
-    LocalErasureRecipientExportWithdrawalV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1,
-    OwnerIdV1, PreparedLocalOwnerEffectV1, RecipientExportPublicationRowV1,
-    RecipientExportWithdrawalBindingV1, RecipientExportWithdrawalRowV1,
-    RecipientExportWithdrawalStateV1, RecipientKeyDescriptorV1, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, TimelineId, TimelineMeta,
-    ERASURE_MAX_OBLIGATIONS_PER_CATEGORY,
+    ConsentAuthority, ConsentGrantPolicyV1, EntityId, ErasureArtifactClassV1,
+    ErasureContainmentGateV1, ErasureErrorV1, ErasureInventoryPersistencePortV1,
+    ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventStore,
+    Hash, Kind, LocalErasureOwnerResultV1, LocalErasureRecipientExportWithdrawalV1,
+    LocalOwnerEffectV1, LocalOwnerResultBindingV1, OwnerIdV1, PreparedLocalOwnerEffectV1,
+    RecipientExportPublicationRowV1, RecipientExportWithdrawalBindingV1,
+    RecipientExportWithdrawalRowV1, RecipientExportWithdrawalStateV1, RecipientKeyDescriptorV1,
+    RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, TimelineId,
+    TimelineMeta, ERASURE_MAX_OBLIGATIONS_PER_CATEGORY,
 };
 use pos_store::{
     memory::MemoryStore,
@@ -147,7 +147,7 @@ impl Fixture {
         )?;
         let token = self.authority.record_grant_on_timeline_policy(
             timeline,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: self.grantee,
                 purpose_digest: [0; 32],

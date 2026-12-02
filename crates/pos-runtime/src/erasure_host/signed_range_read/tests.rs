@@ -1,8 +1,9 @@
 use super::*;
 use crate::ErasureExecutionHostV1;
 use pos_core::{
-    CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventDraft, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, Kind, TimelineEventEnvelopeV1, TimelineEventVerificationV1,
+    CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, ErasureReferenceV1, EventDraft,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, TimelineEventEnvelopeV1,
+    TimelineEventVerificationV1,
 };
 use pos_crypto::{
     key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
@@ -83,14 +84,24 @@ fn an_anchored_signed_event_verifies_through_the_host_store() -> TestResult {
 fn an_event_signed_by_an_unanchored_identity_is_rejected() -> TestResult {
     let mut fixture = fixture()?;
     let stranger = KeyIdentityV1::new("someone-else", KeyRoleV1::TimelineIntegritySigning, 1);
-    let anchors = [(stranger, fixture.key)];
     let events = [fixture.event.clone()];
     let mut sender = fixture.host.read_sender()?;
+    let anchored = sender.verify_signed_timeline_range(
+        fixture.timeline,
+        SeqRange::all(),
+        &events,
+        &[(fixture.identity, fixture.key)],
+        None,
+    )?;
+    assert_eq!(
+        anchored.range_claim(),
+        TimelineSignedRangeClaimV1::ContiguousOnly
+    );
     let report = sender.verify_signed_timeline_range(
         fixture.timeline,
         SeqRange::all(),
         &events,
-        &anchors,
+        &[(stranger, fixture.key)],
         None,
     )?;
     let missing = TimelineEventVerificationV1::MissingRequiredContext;
@@ -103,16 +114,52 @@ fn an_event_signed_by_an_unanchored_identity_is_rejected() -> TestResult {
 fn an_invalid_anchor_configuration_is_a_host_error() -> TestResult {
     let mut fixture = fixture()?;
     let epoch_zero = KeyIdentityV1::new("range-owner", KeyRoleV1::TimelineIntegritySigning, 0);
-    let anchors = [(epoch_zero, fixture.key)];
     let events = [fixture.event.clone()];
     let mut sender = fixture.host.read_sender()?;
+    let valid = sender.verify_signed_timeline_range(
+        fixture.timeline,
+        SeqRange::all(),
+        &events,
+        &[(fixture.identity, fixture.key)],
+        None,
+    );
+    assert!(valid.is_ok());
     let refused = sender.verify_signed_timeline_range(
+        fixture.timeline,
+        SeqRange::all(),
+        &events,
+        &[(epoch_zero, fixture.key)],
+        None,
+    );
+    assert_eq!(refused.err(), Some(ErasureHostErrorV1::AdapterFailure));
+    Ok(())
+}
+
+#[test]
+fn a_stale_sender_verifies_nothing() -> TestResult {
+    let mut fixture = fixture()?;
+    let events = [fixture.event.clone()];
+    let anchors = [(fixture.identity, fixture.key)];
+    let mut sender = fixture.host.read_sender()?;
+    let current = sender.verify_signed_timeline_range(
         fixture.timeline,
         SeqRange::all(),
         &events,
         &anchors,
         None,
     );
-    assert!(refused.is_err());
+    assert!(current.is_ok());
+    let mut stale = ErasureReadSenderV1 {
+        host: &mut fixture.host,
+        generation: ErasureReferenceV1::from_digest([129; 32]),
+    };
+    let refused = stale.verify_signed_timeline_range(
+        fixture.timeline,
+        SeqRange::all(),
+        &events,
+        &anchors,
+        None,
+    );
+    assert_eq!(refused.err(), Some(ErasureHostErrorV1::StaleGeneration));
     Ok(())
 }

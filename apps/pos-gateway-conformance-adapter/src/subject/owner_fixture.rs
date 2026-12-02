@@ -10,13 +10,13 @@ use piglor_gateway::local_principal::{
     local_principal_consent_timeline, LocalConsentDraftV1, LocalConsentGrantDraftV1,
 };
 use pos_core::{
-    CanonicalBytes, ConsentPolicyV2, CoreError, EventDraft, EventId, KeyIdentityV1,
+    CanonicalBytes, ConsentGrantPolicyV1, CoreError, EventDraft, EventId, KeyIdentityV1,
     KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, Seq, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_crypto::consent_v2::{
+use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
-    ConsentGrantedV2,
+    ConsentGrantPayloadV1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
@@ -99,7 +99,7 @@ fn grant_event(
     consent_purpose_plaintext(&grant.purpose)
         .ok()
         .and_then(|purpose| {
-            let policy = ConsentPolicyV2 {
+            let policy = ConsentGrantPolicyV1 {
                 subject_id: consent.subject,
                 grantee_id: consent.grantee,
                 purpose_digest: consent_purpose_digest(consent.subject, consent.grantee, &purpose),
@@ -123,7 +123,11 @@ fn grant_event(
 }
 
 /// The canonical grant payload of `policy` with `purpose` sealed under the fixture subject key.
-fn grant_payload(policy: ConsentPolicyV2, purpose: &[u8], timeline: TimelineId) -> Option<Vec<u8>> {
+fn grant_payload(
+    policy: ConsentGrantPolicyV1,
+    purpose: &[u8],
+    timeline: TimelineId,
+) -> Option<Vec<u8>> {
     let root = SubjectRootKeyV1::from_bytes([7; 32]);
     let prf = SubjectPrfOutputV1::from_bytes([8; 32]);
     SubjectKeyWrapV1::seal(
@@ -160,7 +164,7 @@ fn grant_payload(policy: ConsentPolicyV2, purpose: &[u8], timeline: TimelineId) 
             .and_then(|header| {
                 SubjectCiphertextV1::encrypt(&subkey, 1, &context, &header, "purpose", purpose).ok()
             })
-            .and_then(|ciphertext| ConsentGrantedV2::new(policy, ciphertext).ok())
+            .and_then(|ciphertext| ConsentGrantPayloadV1::new(policy, ciphertext).ok())
             .map(|grant| grant.as_bytes().to_vec())
     })
 }

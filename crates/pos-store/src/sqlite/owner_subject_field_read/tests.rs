@@ -922,6 +922,10 @@ fn a_registry_that_denies_decryption_wins_over_an_unlocked_keyring() -> TestResu
         world.read(&mut store, world.timeline),
         field(Ok(FieldStateV1::RedactedDestroyed))
     );
+    assert_eq!(
+        read_as(&mut store, &world.locked_keys()?, world.timeline, SUBJECT),
+        field(Ok(FieldStateV1::RedactedDestroyed))
+    );
     closed(store)?;
 
     // No registry at all: nothing verifies, so the outcome is `Integrity`.

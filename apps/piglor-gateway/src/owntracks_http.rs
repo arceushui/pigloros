@@ -254,7 +254,7 @@ mod tests {
         http::{header, HeaderMap, HeaderValue, StatusCode},
     };
     use pos_core::{
-        ConsentPolicyV2, CoreError, EntityId, EventStore, GeoLocationAdmissionFenceV1,
+        ConsentGrantPolicyV1, CoreError, EntityId, EventStore, GeoLocationAdmissionFenceV1,
         OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, TimelineId,
     };
     use pos_store::{memory::MemoryStore, open_store, StoreConfig};
@@ -379,8 +379,8 @@ mod tests {
         Ok((store, timeline.id(), entity))
     }
 
-    fn consent_grant(subject_id: EntityId) -> ConsentPolicyV2 {
-        ConsentPolicyV2 {
+    fn consent_grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],

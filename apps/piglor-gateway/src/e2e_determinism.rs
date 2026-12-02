@@ -8,8 +8,8 @@ use pos_core::{
     AuthorityGranteeV1, AuthorityPersistenceHostV1, AuthorityPersistenceStateV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes, Capability,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1, CapabilityScopeV1,
-    ConsentAuthority, ConsentPolicyV2, EntityId, ErasureContainmentGateV1, Event, EventDraft, Hash,
-    Kind, Plugin, PluginId, PrincipalRefV1, Seq, TimelineId, WallTime,
+    ConsentAuthority, ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, Event, EventDraft,
+    Hash, Kind, Plugin, PluginId, PrincipalRefV1, Seq, TimelineId, WallTime,
 };
 use pos_experiment::{Experiment, ExperimentConfig, StopCondition, TickOutcome};
 use pos_plugin_agent::{
@@ -753,7 +753,7 @@ fn register_experiment(
         .test_ok()?;
     register_probe(&mut experiment, scenario, &probe)?;
     let authority = ConsentAuthority::new();
-    let grant = ConsentPolicyV2 {
+    let grant = ConsentGrantPolicyV1 {
         subject_id: scenario.human_entity,
         grantee_id: EntityId::new(),
         purpose_digest: [0; 32],
@@ -923,7 +923,7 @@ fn assert_projection_state(
     let read_state = |reducer: &str, subject: EntityId| {
         let token = authority.record_grant_on_timeline_policy(
             scenario.timeline,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],

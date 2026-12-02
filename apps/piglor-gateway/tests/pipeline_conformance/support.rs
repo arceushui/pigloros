@@ -11,7 +11,7 @@ use std::{
 use pos_core::{
     ActionApprover, ActionRejected, AppendDedupKey, ArtifactClaimInputV1, ArtifactDataClassV1,
     ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, CanonicalBytes, Capability,
-    ConsentAuthority, ConsentCapabilityToken, ConsentPolicyV2, CoreError, EntityId,
+    ConsentAuthority, ConsentCapabilityToken, ConsentGrantPolicyV1, CoreError, EntityId,
     ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
     Event, EventDraft, Kind, PipelineAdmissionBasisV1, PipelineAdmissionPortV1,
     PipelineAttemptIdV1, PipelineOutcomeV1, PipelineReceiptLookupV1, Plugin, PluginId,
@@ -164,7 +164,7 @@ pub fn persona_token(
 ) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline_policy(
         timeline,
-        &ConsentPolicyV2 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],

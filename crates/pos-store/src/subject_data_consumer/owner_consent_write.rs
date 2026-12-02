@@ -21,13 +21,13 @@
 //! request. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    CanonicalBytes, ConsentPolicyV2, EntityId, KeyIdentityV1, KeyRegistryStateV1,
+    CanonicalBytes, ConsentGrantPolicyV1, EntityId, KeyIdentityV1, KeyRegistryStateV1,
     OwnerConsentV2PermitV1, PreparedSubjectAppendAuthorizationV1, Signature,
     TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, TimelineId,
 };
-use pos_crypto::consent_v2::{
+use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
-    ConsentGrantedV2, CONSENT_GRANTED_V2_EVENT_TYPE,
+    ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
@@ -112,7 +112,8 @@ struct SealingV1<'a> {
 ///
 /// # Errors
 /// Returns `InvalidConsentPolicy` for a purpose or clear field the codec
-/// refuses, `KeyLocked`, `RegistryUnavailable` or `KeyNotActive` before any
+/// refuses, `AppendRefused` for signing material that is not the keyring's
+/// pinned key, `KeyLocked`, `RegistryUnavailable` or `KeyNotActive` before any
 /// reservation, `NonceReservationRefused` from the reservation, and after it
 /// `OperationConflict`, `AppendRefused` for every other refusal, or
 /// `AppendIndeterminate` when the commit result is unknown.
@@ -123,32 +124,56 @@ pub fn append_owner_consent_grant(
     mac_key: &SubjectAppendMacKeyV1,
     request: &OwnerConsentGrantAppendV1<'_>,
 ) -> Result<SubjectDataAppendOutcomeV1, SubjectDataConsumerErrorV1> {
+    prepare(mac_key, keys.subject, request)
+        .and_then(|prepared| require_anchor(keys, request).map(|()| prepared))
+        .and_then(|prepared| reserve_and_commit(store, (keys, nonces), (request, &prepared)))
+}
+
+/// Reserve one counter for the unlocked epoch and run the owner consent transaction.
+fn reserve_and_commit(
+    store: &mut QualifiedSqliteStoreV1,
+    (keys, nonces): (
+        &mut SubjectKeyringV1,
+        &mut dyn SubjectNonceReservationPortV1,
+    ),
+    (request, prepared): (&OwnerConsentGrantAppendV1<'_>, &PreparedGrantV1),
+) -> Result<SubjectDataAppendOutcomeV1, SubjectDataConsumerErrorV1> {
     let subject = keys.subject;
     let identity = keys.key_identity(request.epoch);
-    let signing_identity = keys.timeline_signing_anchor.0;
-    prepare(mac_key, subject, request).and_then(|prepared| {
-        keys.epochs
-            .get_mut(&request.epoch)
-            .ok_or(SubjectDataConsumerErrorV1::KeyLocked)
-            .and_then(|unlocked| {
-                active_registry(store, identity, unlocked)
-                    .and_then(|registry| {
-                        reserve(nonces, unlocked, identity).map(|counter| (registry, counter))
-                    })
-                    .and_then(|(registry, counter)| {
-                        let authority =
-                            authority(registry, unlocked, (identity, signing_identity), request);
-                        let sealing = SealingV1 {
-                            unlocked,
-                            counter,
-                            subject,
-                            terms: request.terms,
-                            prepared: &prepared,
-                        };
-                        commit(store, request, &authority, &sealing)
-                    })
-            })
-    })
+    let signing_identity = keys.timeline_signing_anchor().0;
+    keys.epochs
+        .get_mut(&request.epoch)
+        .ok_or(SubjectDataConsumerErrorV1::KeyLocked)
+        .and_then(|unlocked| {
+            active_registry(store, identity, unlocked)
+                .and_then(|registry| {
+                    reserve(nonces, unlocked, identity).map(|counter| (registry, counter))
+                })
+                .and_then(|(registry, counter)| {
+                    let authority =
+                        authority(registry, unlocked, (identity, signing_identity), request);
+                    let sealing = SealingV1 {
+                        unlocked,
+                        counter,
+                        subject,
+                        terms: request.terms,
+                        prepared,
+                    };
+                    commit(store, request, &authority, &sealing)
+                })
+        })
+}
+
+/// The signing material must be the keyring's pinned owner-process key.
+fn require_anchor(
+    keys: &SubjectKeyringV1,
+    request: &OwnerConsentGrantAppendV1<'_>,
+) -> Result<(), SubjectDataConsumerErrorV1> {
+    if request.signing.public_verification_key() == keys.timeline_signing_anchor().1 {
+        Ok(())
+    } else {
+        Err(SubjectDataConsumerErrorV1::AppendRefused)
+    }
 }
 
 /// The registry the write API read and the identities the transaction authorizes.
@@ -185,7 +210,7 @@ fn retry_identity(subject: EntityId, request: &OwnerConsentGrantAppendV1<'_>) ->
 ///
 /// The sequence is not an input, because the transaction assigns it.
 fn request_plaintext(subject: EntityId, terms: &ConsentGrantTermsV1, purpose: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(42 + purpose.len());
+    let mut bytes = Vec::new();
     bytes.extend_from_slice(&subject.inner().to_bytes());
     bytes.extend_from_slice(&terms.grantee_id.inner().to_bytes());
     bytes.push(terms.modalities);
@@ -204,8 +229,8 @@ const fn policy(
     terms: &ConsentGrantTermsV1,
     purpose_digest: [u8; 32],
     grant_seq: u64,
-) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: subject,
         grantee_id: terms.grantee_id,
         purpose_digest,
@@ -231,27 +256,29 @@ fn prepare(
     let digest = consent_purpose_digest(subject, terms.grantee_id, &purpose);
     consent_policy_public_header(&policy(subject, terms, digest, 1))
         .map_err(|_| SubjectDataConsumerErrorV1::InvalidConsentPolicy)?;
-    let request_mac = mac_key
+    mac_key
         .request_mac(
-            CONSENT_GRANTED_V2_EVENT_TYPE,
+            CONSENT_GRANTED_V1_EVENT_TYPE,
             &request_plaintext(subject, terms, &purpose),
         )
-        .map_err(bind_refusal)?;
-    OwnerSubjectAppendRequestV1::bind(
-        (request.timeline_id, subject),
-        CONSENT_GRANTED_V2_EVENT_TYPE,
-        None,
-        SubjectDataOperationIdV1 {
-            operation_key: operation_key(subject, &retry_identity(subject, request)),
-            request_mac,
-        },
-    )
-    .map_err(bind_refusal)
-    .map(|bound| PreparedGrantV1 {
-        bound,
-        purpose,
-        digest,
-    })
+        .map_err(bind_refusal)
+        .and_then(|request_mac| {
+            OwnerSubjectAppendRequestV1::bind(
+                (request.timeline_id, subject),
+                CONSENT_GRANTED_V1_EVENT_TYPE,
+                None,
+                SubjectDataOperationIdV1 {
+                    operation_key: operation_key(subject, &retry_identity(subject, request)),
+                    request_mac,
+                },
+            )
+            .map_err(bind_refusal)
+        })
+        .map(|bound| PreparedGrantV1 {
+            bound,
+            purpose,
+            digest,
+        })
 }
 
 /// Reserve one bootstrap counter above every one this keyring used for the epoch.
@@ -329,7 +356,7 @@ fn seal(sealing: &SealingV1<'_>, input: &TimelineEventEnvelopeInputV1) -> Option
             )
             .ok()
         })
-        .and_then(|ciphertext| ConsentGrantedV2::new(clear, ciphertext).ok())
+        .and_then(|ciphertext| ConsentGrantPayloadV1::new(clear, ciphertext).ok())
         .map(|grant| CanonicalBytes::from_vec(grant.as_bytes().to_vec()))
 }
 

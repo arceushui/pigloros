@@ -22,7 +22,7 @@ use pos_core::{
     event::{CanonicalBytes, Event, EventDraft, Kind, SchemaVersion},
     ids::{EntityId, EventId, PluginId, TimelineId},
     is_subject_controlled_event_type, Capability, ConsentAuthority, ConsentCapabilityToken,
-    ConsentPolicyV2, ErasureContainmentGateV1, Plugin, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentGrantPolicyV1, ErasureContainmentGateV1, Plugin, EVENT_TYPE_CONSENT_GRANTED_V1,
     HOST_CONSENT_CLOSED_EVENT_TYPE, MODALITY_EXPORT, MODALITY_LOCATION, MODALITY_MODEL_FIT,
     MODALITY_PERSONA,
 };
@@ -167,8 +167,8 @@ fn event(seq: u64, event_type: &str, entity: EntityId) -> Event {
     }
 }
 
-fn grant(subject: EntityId, modalities: u8) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+fn grant(subject: EntityId, modalities: u8) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: subject,
         grantee_id: EntityId::new(),
         purpose_digest: [0; 32],

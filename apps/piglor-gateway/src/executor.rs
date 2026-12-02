@@ -4189,7 +4189,7 @@ mod tests {
             EventStore, SeqRange,
         },
         timeline::Timeline,
-        CanonicalBytes, ConsentAuthority, ConsentGate, ConsentPolicyV2, ConsentRevokedV1,
+        CanonicalBytes, ConsentAuthority, ConsentGate, ConsentGrantPolicyV1, ConsentRevokedV1,
         CoreError, EntityId, Kind, OwnTracksIngressRateKeyV1, ProposedAction, TimelineId,
     };
     use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
@@ -4508,7 +4508,7 @@ mod tests {
             .test_ok()?
             .id();
         let authority = ConsentAuthority::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -5351,7 +5351,7 @@ mod tests {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         let authority = pos_core::ConsentAuthority::new();
         let timeline = TimelineId::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -5409,7 +5409,7 @@ mod tests {
             super::ExecutorStore::Generic(Box::new(store)),
             Arc::clone(&observer),
         );
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],

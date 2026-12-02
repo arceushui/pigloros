@@ -3426,7 +3426,7 @@ pub mod tests {
 
     fn protect_session(session: ExperimentSession, subject_id: EntityId) -> ExperimentSession {
         let authority = ConsentAuthority::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -3459,8 +3459,8 @@ pub mod tests {
     use pos_core::{
         event::{CanonicalBytes, EventDraft, Kind},
         ids::{EntityId, PluginId, TimelineId},
-        ActionApprover, ActionRejected, Capability, ConsentPolicyV2, CoreError, Event, EventStore,
-        Plugin, ProposedAction, Reducer, State,
+        ActionApprover, ActionRejected, Capability, ConsentGrantPolicyV1, CoreError, Event,
+        EventStore, Plugin, ProposedAction, Reducer, State,
     };
     use pos_runtime::{Driver, ObservationView, ProjectionKey, RuntimeError, StepOutput};
     use pos_store::StoreConfig;
@@ -3588,7 +3588,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline_id,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -3683,7 +3683,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline_id,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -3720,7 +3720,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline_id,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -3771,7 +3771,7 @@ pub mod tests {
         .start()
         .test_ok();
         let timeline_id = session.timeline().id();
-        let grant = |subject_id| ConsentPolicyV2 {
+        let grant = |subject_id| ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -6988,7 +6988,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -7014,7 +7014,7 @@ pub mod tests {
         let denied_authority = ConsentAuthority::new();
         let denied_token = denied_authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -7508,7 +7508,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -7563,7 +7563,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -7593,7 +7593,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             session.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -7641,7 +7641,7 @@ pub mod tests {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline_id,
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -7722,7 +7722,7 @@ pub mod tests {
         let session = experiment.start().test_ok();
         let token = authority.record_grant_on_timeline_policy(
             session.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -7783,7 +7783,7 @@ mod coverage_entrypoints {
     };
     use super::*;
     use pos_core::store::EventStore;
-    use pos_core::{Capability, ConsentPolicyV2, Plugin, PluginId};
+    use pos_core::{Capability, ConsentGrantPolicyV1, Plugin, PluginId};
     use pos_runtime::{Driver, ObservationView, RuntimeError, StepOutput};
 
     struct CoveragePlugin {
@@ -8066,7 +8066,7 @@ mod coverage_entrypoints {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             faulted.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -8357,7 +8357,7 @@ mod coverage_entrypoints {
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
         let timeline = pos_core::ids::TimelineId::new();
-        let grant = ConsentPolicyV2 {
+        let grant = ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -8731,7 +8731,7 @@ mod coverage_entrypoints {
         let session = ok(experiment.start());
         let token = authority.record_grant_on_timeline_policy(
             session.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -8857,7 +8857,7 @@ mod coverage_entrypoints {
         let authority = ConsentAuthority::new();
         let protected_token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -8902,7 +8902,7 @@ mod coverage_entrypoints {
         let timeline = ok(memory.create_timeline("coverage-token-branch"));
         let token = ConsentAuthority::new().record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -8935,7 +8935,7 @@ mod coverage_entrypoints {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -9032,7 +9032,7 @@ mod coverage_entrypoints {
         let authority = ConsentAuthority::new();
         let token = authority.record_grant_on_timeline_policy(
             timeline.id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -9084,7 +9084,7 @@ mod coverage_entrypoints {
         let session = ok(experiment.start());
         let token = authority.record_grant_on_timeline_policy(
             session.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -9117,7 +9117,7 @@ mod coverage_entrypoints {
         let session = ok(experiment.start());
         let token = authority.record_grant_on_timeline_policy(
             session.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -9145,7 +9145,7 @@ mod coverage_entrypoints {
         let subject = EntityId::new();
         let token = authority.record_grant_on_timeline_policy(
             pos_core::ids::TimelineId::new(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -9198,7 +9198,7 @@ mod coverage_entrypoints {
         let untrusted_authority = ConsentAuthority::new();
         let token = untrusted_authority.record_grant_on_timeline_policy(
             session.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -9213,7 +9213,7 @@ mod coverage_entrypoints {
         );
         let _revoked_token = authority.record_grant_on_timeline_policy(
             session.timeline().id(),
-            &ConsentPolicyV2 {
+            &ConsentGrantPolicyV1 {
                 subject_id: revoked_subject,
                 grantee_id: EntityId::new(),
                 purpose_digest: [0; 32],
@@ -10023,7 +10023,7 @@ mod fault_injection_tests {
         event::{CanonicalBytes, EventDraft, Kind},
         ids::{EntityId, PluginId},
         store::EventStore,
-        Capability, ConsentPolicyV2, CoreError, Plugin,
+        Capability, ConsentGrantPolicyV1, CoreError, Plugin,
     };
     use pos_runtime::{Driver, ObservationView, RuntimeError, StepOutput};
     use pos_store::StoreConfig;
@@ -10530,8 +10530,8 @@ mod fault_injection_tests {
         }
     }
 
-    fn export_grant(expiry_secs: u32) -> ConsentPolicyV2 {
-        ConsentPolicyV2 {
+    fn export_grant(expiry_secs: u32) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -10545,8 +10545,8 @@ mod fault_injection_tests {
         }
     }
 
-    fn branch_grant(fork_permitted: bool, expiry_secs: u32) -> ConsentPolicyV2 {
-        ConsentPolicyV2 {
+    fn branch_grant(fork_permitted: bool, expiry_secs: u32) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             fork_permitted,
             expiry_secs,
             ..export_grant(expiry_secs)

@@ -214,7 +214,7 @@ mod coverage_tests {
         geo_admission::{
             GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
         },
-        CanonicalBytes, Capability, ConsentError, ConsentPolicyV2, ConsentRevokedV1, EntityId,
+        CanonicalBytes, Capability, ConsentError, ConsentGrantPolicyV1, ConsentRevokedV1, EntityId,
         EventDraft, EventStore, Kind, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
         Plugin, PluginId, Seq,
     };
@@ -247,8 +247,8 @@ mod coverage_tests {
         }
     }
 
-    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentPolicyV2 {
-        ConsentPolicyV2 {
+    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -2263,7 +2263,7 @@ impl Gateway {
     pub(crate) fn record_grant_for_test(
         &self,
         timeline: TimelineId,
-        policy: &pos_core::ConsentPolicyV2,
+        policy: &pos_core::ConsentGrantPolicyV1,
     ) -> ConsentCapabilityToken {
         self.consent_authority
             .record_grant_on_timeline_policy(timeline, policy)
@@ -4612,7 +4612,7 @@ mod tests {
         ids::EventId,
         store::{export_timeline_own, import_timeline_with_id},
         timeline::TimelineMeta,
-        ConsentPolicyV2, ErasureContainmentGateV1, EVENT_TYPE_CONSENT_GRANTED_V1,
+        ConsentGrantPolicyV1, ErasureContainmentGateV1, EVENT_TYPE_CONSENT_GRANTED_V1,
         EVENT_TYPE_CONSENT_REVOKED_V1,
     };
     use pos_store::{open_store, StoreConfig};
@@ -4651,8 +4651,8 @@ mod tests {
         drop(gateway);
     }
 
-    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentPolicyV2 {
-        ConsentPolicyV2 {
+    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],
@@ -8264,7 +8264,7 @@ mod coverage_entrypoints {
                 .len(),
             2
         );
-        let grant = pos_core::ConsentPolicyV2 {
+        let grant = pos_core::ConsentGrantPolicyV1 {
             subject_id: entity,
             grantee_id: EntityId::new(),
             purpose_digest: [0; 32],

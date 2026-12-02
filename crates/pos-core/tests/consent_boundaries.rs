@@ -2,7 +2,7 @@ use pos_core::{
     clock::WallTime,
     consent::{ConsentGate, EVENT_TYPE_CONSENT_REVOKED_V1},
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
-    ConsentAuthority, ConsentError, ConsentHistoryEntry, ConsentPolicyV2, ConsentRevokedV1,
+    ConsentAuthority, ConsentError, ConsentGrantPolicyV1, ConsentHistoryEntry, ConsentRevokedV1,
     EntityId, EventId, Hash, TimelineId,
 };
 
@@ -30,8 +30,8 @@ fn event(event_type: &str, entity: EntityId, payload: CanonicalBytes, seq: u64) 
     }
 }
 
-fn grant(subject_id: EntityId, grant_seq: u64) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+fn grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id: EntityId::new(),
         purpose_digest: [3; 32],

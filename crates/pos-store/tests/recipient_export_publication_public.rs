@@ -6,7 +6,7 @@ use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentGate, ConsentPolicyV2,
+    ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentGate, ConsentGrantPolicyV1,
     CoreError, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureErrorV1,
     ErasureInventoryPersistencePortV1, ErasureReferenceV1, ErasureReplayClaimV1, EventDraft,
     EventStore, Hash, KeyDestructionRequestV1, KeyRegistryErrorV1, Kind, OwnerIdV1,
@@ -58,8 +58,8 @@ const fn grant(
     subject_id: EntityId,
     grantee_id: EntityId,
     export_permitted: bool,
-) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id,
         purpose_digest: [0; 32],

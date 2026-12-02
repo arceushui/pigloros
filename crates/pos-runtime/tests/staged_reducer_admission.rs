@@ -7,7 +7,7 @@ use pos_core::{
     crypto::Hash,
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
     ids::{EntityId, EventId, TimelineId},
-    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentPolicyV2,
+    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentGrantPolicyV1,
     ConsentRevokedV1, ErasureContainmentGateV1, Plugin, PluginId, ProposedAction, Reducer, State,
     EVENT_TYPE_CONSENT_REVOKED_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
 };
@@ -427,8 +427,8 @@ fn entity_state_projection_is_not_admitted() {
     );
 }
 
-fn grant(subject_id: EntityId) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+fn grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id: EntityId::new(),
         purpose_digest: [0; 32],

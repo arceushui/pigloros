@@ -272,6 +272,9 @@ impl VolatileSubjectNonceLedgerV1 {
         root_material_digest: Hash,
         key_use: SubjectKeyUseV1,
     ) -> Result<u64, SubjectDataConsumerErrorV1> {
+        if identity.role != KeyRoleV1::SubjectDataEncryption {
+            return Err(SubjectDataConsumerErrorV1::NonceReservationRefused);
+        }
         let reserved = self
             .ledger
             .rows()

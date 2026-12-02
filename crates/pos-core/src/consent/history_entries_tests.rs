@@ -8,8 +8,8 @@ use crate::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn policy() -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+fn policy() -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: EntityId::new(),
         grantee_id: EntityId::new(),
         purpose_digest: [9; 32],
@@ -41,7 +41,10 @@ fn event(event_type: &str, entity: EntityId, payload: CanonicalBytes, seq: u64) 
     }
 }
 
-fn revocation_event(policy: &ConsentPolicyV2, fence_seq: u64) -> Result<Event, ConsentCodecError> {
+fn revocation_event(
+    policy: &ConsentGrantPolicyV1,
+    fence_seq: u64,
+) -> Result<Event, ConsentCodecError> {
     let revocation = ConsentRevokedV1 {
         subject_id: policy.subject_id,
         grantee_id: policy.grantee_id,
@@ -59,7 +62,7 @@ fn revocation_event(policy: &ConsentPolicyV2, fence_seq: u64) -> Result<Event, C
 fn restore_grant(
     authority: &ConsentAuthority,
     timeline: TimelineId,
-    policy: ConsentPolicyV2,
+    policy: ConsentGrantPolicyV1,
 ) -> Result<(), ConsentCodecError> {
     let entries = [ConsentHistoryEntry::Grant(policy)];
     authority.restore_from_history_entries(timeline, &entries)
@@ -84,7 +87,7 @@ fn the_policy_form_records_a_session_for_its_clear_fields() {
     assert_eq!(valid, Ok(()));
     assert_eq!(token.grant_seq(), policy.grant_seq);
 
-    let narrower = ConsentPolicyV2 {
+    let narrower = ConsentGrantPolicyV1 {
         modalities: MODALITY_LOCATION,
         ..policy
     };
@@ -123,7 +126,7 @@ fn an_unmatched_revocation_leaves_the_restored_sessions_unchanged() -> TestResul
     restore_grant(&authority, timeline, policy)?;
     let token = session_token(&authority, timeline, policy.subject_id)?;
 
-    let stranger = ConsentPolicyV2 {
+    let stranger = ConsentGrantPolicyV1 {
         grant_seq: 8,
         ..policy
     };

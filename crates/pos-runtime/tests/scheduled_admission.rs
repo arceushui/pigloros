@@ -16,21 +16,21 @@ use pos_core::{
     AuthorityPersistenceErrorV1, AuthorityPersistenceHostV1, AuthorityPersistencePortV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes, Capability,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentPolicyV2, ConsentRevokedV1,
-    CoreError, CounterfactualDependencyErrorV1, DelegateClassV1, DependencyNodeCoordinateV1,
-    DependencyNodeRecordV1, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventStore,
-    FactualDependencyErrorV1, FactualEventRefV1, FactualFoldCursorV1, FactualFoldWindowV1,
-    FactualHostOwnerV1, FactualNodeKeyV1, FactualPrefixReadPortV1, FactualTickDependenciesV1, Hash,
-    Kind, PersistedAuthorityV1, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
-    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
-    PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1, PipelineEvidenceRefV1,
-    PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, Plugin,
-    PluginId, PrincipalRefV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
-    Reducer, Seq, SeqRange, State, TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
-    FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1,
-    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
-    GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentGrantPolicyV1,
+    ConsentRevokedV1, CoreError, CounterfactualDependencyErrorV1, DelegateClassV1,
+    DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId, ErasureContainmentGateV1, Event,
+    EventDraft, EventStore, FactualDependencyErrorV1, FactualEventRefV1, FactualFoldCursorV1,
+    FactualFoldWindowV1, FactualHostOwnerV1, FactualNodeKeyV1, FactualPrefixReadPortV1,
+    FactualTickDependenciesV1, Hash, Kind, PersistedAuthorityV1, PipelineAdmissionBasisDraftV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
+    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1,
+    PipelineEvidenceRefV1, PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1,
+    PipelineSecurityRevisionsV1, Plugin, PluginId, PrincipalRefV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, Reducer, Seq, SeqRange, State,
+    TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1,
+    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
+    FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
     MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
     MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
     PIPELINE_CONTRACT_VERSION_V1,
@@ -1054,8 +1054,8 @@ fn nested_fork_pass_commits_in_stitched_timeline_order() {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn consent_grant(subject_id: EntityId) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+fn consent_grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id: entity(77),
         purpose_digest: [0; 32],

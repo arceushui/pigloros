@@ -8,6 +8,7 @@ use pos_core::{
 use pos_store::{verify_signed_timeline_range_v1, TimelineSignedRangeReportV1};
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
 impl ErasureReadSenderV1<'_> {

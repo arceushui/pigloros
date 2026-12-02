@@ -75,12 +75,12 @@ use pos_core::{
     AuthorityPersistenceHostV1, AuthorityPersistencePortV1, AuthorityPersistenceStateV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, AuthorityTrustRootSealV1, AuthorityViewV1,
     CanonicalBytes, CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1,
-    CapabilityScopeV1, ConsentGrantRefDraftV1, ConsentGrantRefV1, ConsentGrantStatusV1,
-    ConsentPolicyV2, ConsentRevokedV1, EntityId, EventReadBounds, Hash, PersistedAuthorityV1,
+    CapabilityScopeV1, ConsentGrantPolicyV1, ConsentGrantRefDraftV1, ConsentGrantRefV1,
+    ConsentGrantStatusV1, ConsentRevokedV1, EntityId, EventReadBounds, Hash, PersistedAuthorityV1,
     PrincipalRefV1, Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_REVOKED_V1,
     MAX_CAPABILITY_CONSENT_REFERENCES, MAX_CONSENT_HISTORY_EVENTS,
 };
-use pos_crypto::consent_v2::{consent_purpose_digest, consent_purpose_plaintext};
+use pos_crypto::consent_grant::{consent_purpose_digest, consent_purpose_plaintext};
 use pos_local_erasure_loader::local_principal::{
     derived_hash, derived_timeline, local_principal_authority_timeline, local_principal_grant_id,
 };
@@ -209,7 +209,7 @@ struct ExpectedConsentV1 {
 }
 
 impl ExpectedConsentV1 {
-    fn matches(&self, policy: &ConsentPolicyV2) -> bool {
+    fn matches(&self, policy: &ConsentGrantPolicyV1) -> bool {
         policy.subject_id == self.subject
             && policy.grantee_id == self.grantee
             && policy.export_permitted == self.export_permitted
@@ -241,7 +241,7 @@ struct ConsentedV1 {
 }
 
 /// One grant of the consent Timeline as stored: its payload and clear policy.
-type StoredGrantV1 = (CanonicalBytes, ConsentPolicyV2);
+type StoredGrantV1 = (CanonicalBytes, ConsentGrantPolicyV1);
 
 /// One validated Local Principal provisioning.
 ///
@@ -3398,8 +3398,11 @@ mod tests {
     }
 
     /// The owner's grant of the consent `expected` at position `index`.
-    fn owner_policy(expected: &ExpectedConsentV1, index: usize) -> TestResult<ConsentPolicyV2> {
-        Ok(ConsentPolicyV2 {
+    fn owner_policy(
+        expected: &ExpectedConsentV1,
+        index: usize,
+    ) -> TestResult<ConsentGrantPolicyV1> {
+        Ok(ConsentGrantPolicyV1 {
             subject_id: expected.subject,
             grantee_id: expected.grantee,
             purpose_digest: expected.purpose_digest,
@@ -3416,7 +3419,7 @@ mod tests {
     /// The owner's grants of the document of `provision`, in document order.
     fn documented_grants(
         provision: &LocalPrincipalProvisionV1,
-    ) -> TestResult<Vec<ConsentPolicyV2>> {
+    ) -> TestResult<Vec<ConsentGrantPolicyV1>> {
         provision
             .consent
             .as_ref()
@@ -3431,7 +3434,7 @@ mod tests {
     /// Record `policies` as owner-signed grants on the consent Timeline of
     /// the store at `path`, once: a store whose Timeline holds grants is left
     /// alone.
-    fn seed_grants(path: &str, owner: &Signer, policies: &[ConsentPolicyV2]) -> TestResult {
+    fn seed_grants(path: &str, owner: &Signer, policies: &[ConsentGrantPolicyV1]) -> TestResult {
         let timeline = local_principal_consent_timeline();
         let mut store = SqliteStore::open(path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
@@ -4391,7 +4394,7 @@ mod tests {
     /// and otherwise refuses with `expected` and writes nothing.
     fn assert_second_phase(
         provision: &LocalPrincipalProvisionV1,
-        (label, author, policies): (&str, Signer, Vec<ConsentPolicyV2>),
+        (label, author, policies): (&str, Signer, Vec<ConsentGrantPolicyV1>),
         expected: Option<LocalPrincipalErrorV1>,
     ) -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -4417,12 +4420,12 @@ mod tests {
         let provision = consented_provision()?;
         let documented = documented_grants(&provision)?;
         let owner = || signer(OWNER, 1);
-        let with = |change: &dyn Fn(&mut Vec<ConsentPolicyV2>)| {
+        let with = |change: &dyn Fn(&mut Vec<ConsentGrantPolicyV1>)| {
             let mut policies = documented.clone();
             change(&mut policies);
             policies
         };
-        let swapped = |policies: &mut Vec<ConsentPolicyV2>| {
+        let swapped = |policies: &mut Vec<ConsentGrantPolicyV1>| {
             policies.swap(0, 1);
             policies[0].grant_seq = 1;
             policies[1].grant_seq = 2;
@@ -4440,7 +4443,7 @@ mod tests {
                 "an extra grant",
                 owner(),
                 with(&|p| {
-                    p.push(ConsentPolicyV2 {
+                    p.push(ConsentGrantPolicyV1 {
                         grant_seq: 4,
                         ..p[0]
                     });
@@ -4491,7 +4494,7 @@ mod tests {
     fn the_second_phase_refuses_grants_with_other_terms() -> TestResult {
         let provision = consented_provision()?;
         let documented = documented_grants(&provision)?;
-        let with = |change: &dyn Fn(&mut Vec<ConsentPolicyV2>)| {
+        let with = |change: &dyn Fn(&mut Vec<ConsentGrantPolicyV1>)| {
             let mut policies = documented.clone();
             change(&mut policies);
             policies

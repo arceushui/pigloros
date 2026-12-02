@@ -17,7 +17,7 @@ use ciborium::Value;
 
 use crate::{
     consent_authority::{ConsentAuthorityOriginV1, QuarantineLatch},
-    consent_policy::ConsentPolicyV2,
+    consent_policy::ConsentGrantPolicyV1,
     erasure::ErasureReplayClaimV1,
     event::{CanonicalBytes, Kind},
     ids::{EntityId, TimelineId},
@@ -485,8 +485,8 @@ struct GrantFacts {
     grant_seq: u64,
 }
 
-impl From<&ConsentPolicyV2> for GrantFacts {
-    fn from(policy: &ConsentPolicyV2) -> Self {
+impl From<&ConsentGrantPolicyV1> for GrantFacts {
+    fn from(policy: &ConsentGrantPolicyV1) -> Self {
         Self {
             subject_id: policy.subject_id,
             grantee_id: policy.grantee_id,
@@ -504,8 +504,9 @@ impl From<&ConsentPolicyV2> for GrantFacts {
 /// One entry of a consent history handed to the authority in Timeline Order.
 #[derive(Clone, Copy, Debug)]
 pub enum ConsentHistoryEntry<'event> {
-    /// A grant the host has already authenticated and structurally decoded.
-    Grant(ConsentPolicyV2),
+    /// A grant the host has already authenticated and structurally decoded;
+    /// the authority still checks its bounds.
+    Grant(ConsentGrantPolicyV1),
     /// Any other committed Event of the Timeline, decoded by the authority.
     Event(&'event crate::event::Event),
 }
@@ -729,7 +730,7 @@ impl ConsentAuthority {
     pub fn record_grant_on_timeline_policy(
         &self,
         timeline_id: TimelineId,
-        policy: &ConsentPolicyV2,
+        policy: &ConsentGrantPolicyV1,
     ) -> ConsentCapabilityToken {
         self.record_facts(timeline_id, GrantFacts::from(policy))
     }
@@ -1095,9 +1096,9 @@ fn decode_history_entry(
     entry: &ConsentHistoryEntry<'_>,
 ) -> Result<Option<RestoredConsentEvent>, ConsentCodecError> {
     match entry {
-        ConsentHistoryEntry::Grant(policy) => {
-            Ok(Some(RestoredConsentEvent::Granted(policy.into())))
-        }
+        ConsentHistoryEntry::Grant(policy) => policy
+            .validate()
+            .map(|()| Some(RestoredConsentEvent::Granted(policy.into()))),
         ConsentHistoryEntry::Event(event) => decode_history_event(event),
     }
 }
@@ -1550,8 +1551,8 @@ mod tests {
         }
     }
 
-    fn sample_granted() -> ConsentPolicyV2 {
-        ConsentPolicyV2 {
+    fn sample_granted() -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
             purpose_digest: [7; 32],
@@ -1565,7 +1566,7 @@ mod tests {
         }
     }
 
-    fn sample_revoked(grant: &ConsentPolicyV2) -> ConsentRevokedV1 {
+    fn sample_revoked(grant: &ConsentGrantPolicyV1) -> ConsentRevokedV1 {
         ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -1576,7 +1577,7 @@ mod tests {
 
     fn record_test_grant(
         authority: &ConsentAuthority,
-        grant: &ConsentPolicyV2,
+        grant: &ConsentGrantPolicyV1,
     ) -> (TimelineId, ConsentCapabilityToken) {
         let timeline = TimelineId::new();
         let token = authority.record_grant_on_timeline_policy(timeline, grant);
