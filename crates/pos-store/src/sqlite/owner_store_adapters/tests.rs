@@ -439,6 +439,24 @@ fn the_store_file_encoding_is_the_one_the_ledger_rows_carry() -> TestResult {
         .as_bytes()
         .windows(encoding.len())
         .any(|window| window == encoding.as_slice()));
+    for other in [
+        SubjectStoreFileIdV1::Linux {
+            device: 6,
+            inode: 300,
+        },
+        SubjectStoreFileIdV1::Linux {
+            device: 5,
+            inode: 301,
+        },
+    ] {
+        let other_encoding = other.snl1_encoding();
+        assert_eq!(other_encoding.len(), encoding.len());
+        assert_ne!(other_encoding, encoding);
+        assert!(!ledger
+            .as_bytes()
+            .windows(other_encoding.len())
+            .any(|window| window == other_encoding.as_slice()));
+    }
     Ok(())
 }
 
