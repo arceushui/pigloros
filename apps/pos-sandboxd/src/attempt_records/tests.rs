@@ -310,6 +310,9 @@ struct Released {
     /// The ledger the output is charged to, one byte per captured byte;
     /// `None` for an uncharged output.
     output_ledger: Option<crate::StagingLedger>,
+    /// The terminal cgroup counters could not be read: systemd had removed the cgroup (the
+    /// `RuntimeMaxUSec` stop, a payload exit status of 200..=255), or a source was unreadable.
+    terminal_unreadable: bool,
 }
 
 impl Default for Released {
@@ -333,6 +336,7 @@ impl Default for Released {
             cleaned_at: Some(CLEANED_AT),
             grant: None,
             output_ledger: None,
+            terminal_unreadable: false,
         }
     }
 }
@@ -423,11 +427,15 @@ fn terminal(run: &Released) -> TestResult<TerminalResources> {
         None => Err(TerminalServiceError::Unstarted),
     };
     Ok(TerminalResources::new(
-        Ok(AttemptLimitEventSnapshot::for_test(
-            run.terminal_cgroup,
-            run.terminal.clone(),
-            run.terminal_at,
-        )?),
+        if run.terminal_unreadable {
+            Err(crate::AttemptCgroupError::InvalidPath)
+        } else {
+            Ok(AttemptLimitEventSnapshot::for_test(
+                run.terminal_cgroup,
+                run.terminal.clone(),
+                run.terminal_at,
+            )?)
+        },
         run.work_after
             .map(|(mount_id, capacity)| Ok(WorkUsage::for_test(mount_id, capacity, 7))),
         service,
@@ -873,6 +881,29 @@ fn a_reversed_snapshot_is_code_2() -> TestResult {
         records.classification().code(),
         Some(TerminalCode::CleanupFailed)
     );
+    Ok(())
+}
+
+/// A released attempt whose counters could not be read has no representable TME1 (R9 §4.6.3).
+#[test]
+fn a_released_attempt_without_its_terminal_snapshot_emits_no_record() -> TestResult {
+    for service in [
+        Some(("success", 1, 0)),
+        Some(("timeout", 2, 15)),
+        Some(("exit-code", 1, 203)),
+    ] {
+        let result = Released {
+            terminal_unreadable: true,
+            service,
+            ..Released::default()
+        }
+        .ended()?
+        .records();
+        assert!(
+            matches!(result, Err(EvidenceFault::Unrepresentable)),
+            "{service:?}"
+        );
+    }
     Ok(())
 }
 

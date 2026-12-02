@@ -62,10 +62,13 @@ pub use requested::{
 };
 pub use terminated::{
     AdmissionLedger, CgroupEmptyBasis, CgroupSources, CleanupRecord, LocalNetworkRecord,
-    OutputCaptureRecord, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
+    OutputCaptureRecord, RuntimeTimeoutProof, TerminationEvidence, TerminationEvidenceFields,
+    TransferRecord,
 };
 
 type Result<T> = std::result::Result<T, SandboxProviderProtocolError>;
+
+const TERMINAL_HOLD_SERVICE_TYPE: &str = "exec";
 
 /// ELM1 limit IDs the verifier reads (ADR-069 §8).
 const OUTPUT_BYTES_LIMIT: u8 = 8;
@@ -244,9 +247,20 @@ const fn consistent(holds: bool) -> Result<()> {
     }
 }
 
+/// The evidence profile selected for an attempt by trusted provider configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttemptEvidenceProfile {
+    /// Historical RQE1 and TME1 records.
+    Historical,
+    /// The qualified systemd terminal-hold RQE1 and TME2 records.
+    SystemdTerminalHold,
+}
+
 /// What a verifier holds besides the three records of one attempt.
 #[derive(Clone, Copy, Debug)]
 pub struct AttemptEvidenceContext<'a> {
+    /// The installed provider profile under which the attempt was admitted.
+    pub provider_profile: AttemptEvidenceProfile,
     /// AGR1 `attempt-id`.
     pub attempt_id: [u8; 16],
     /// The AGR1 self-digest.
@@ -320,7 +334,8 @@ impl AttemptEvidence {
 
 impl AttemptEvidence {
     /// Verify the three records of one attempt against what the verifier
-    /// holds. `previous` is the verified evidence whose TME1 `termination`
+    /// holds. The installed provider profile selects the evidence format.
+    /// `previous` is the verified evidence whose termination the new record
     /// succeeds, if it is a successor (R9 §4.7).
     ///
     /// The rules are R9 §6 rules 4, 5 and 9 and the parts of rules 2, 6 and
@@ -344,16 +359,42 @@ impl AttemptEvidence {
             observed,
             termination,
         };
+        evidence
+            .verify_profile(context.provider_profile)
+            .and_then(|()| evidence.verify_attempt(context, previous))
+            .map(|()| evidence)
+    }
+
+    fn verify_profile(&self, profile: AttemptEvidenceProfile) -> Result<()> {
+        let systemd = profile == AttemptEvidenceProfile::SystemdTerminalHold;
+        consistent(
+            self.requested.is_systemd() == systemd && self.termination.is_systemd() == systemd,
+        )?;
+        consistent(
+            !systemd
+                || self.termination.fields().progress != AttemptProgressCode::Released
+                || self.requested.fields().status == RequestedConfigurationStatus::Verified,
+        )?;
+        consistent(
+            self.termination.runtime_timeout().is_none()
+                || self.requested.matches_terminal_hold_service(),
+        )
+    }
+
+    fn verify_attempt(
+        &self,
+        context: &AttemptEvidenceContext<'_>,
+        previous: Option<&Self>,
+    ) -> Result<()> {
         let limits = Limits::of(&context.limits, context.elm1_digest)?;
         consistent(
-            evidence.bound(context)
-                && evidence.observation_bound(context, limits.work)
-                && evidence.termination_shaped(context.mode, limits.work)
-                && evidence.ledger_within(limits)
-                && evidence.classified()
-                && evidence.chained(previous),
+            self.bound(context)
+                && self.observation_bound(context, limits.work)
+                && self.termination_shaped(context.mode, limits.work)
+                && self.ledger_within(limits)
+                && self.classified()
+                && self.chained(previous),
         )
-        .map(|()| evidence)
     }
 
     /// Verify that SPR1 binds these records (R9 §6 rules 5 and 6): the
@@ -619,10 +660,13 @@ impl AttemptEvidence {
             && classification.code() == termination.terminal_code
     }
 
-    /// Rule 7's chain: a first TME1 names no predecessor, and a successor
-    /// names the one verified first TME1 it copies (R9 §4.7).
+    /// Rule 7's chain: a first record names no predecessor, and a successor
+    /// names the verified first termination record it copies (R9 §4.7).
     fn chained(&self, previous: Option<&Self>) -> bool {
-        match (self.termination.fields().previous_tme1_digest, previous) {
+        match (
+            self.termination.fields().previous_termination_digest,
+            previous,
+        ) {
             (None, None) => true,
             (Some(digest), Some(previous)) => {
                 digest == previous.termination.digest()
