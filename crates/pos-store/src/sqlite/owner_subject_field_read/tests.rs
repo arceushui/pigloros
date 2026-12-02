@@ -1379,14 +1379,9 @@ fn a_keyring_whose_subkey_cannot_open_the_value_meets_integrity() -> TestResult 
 }
 
 #[test]
-fn a_signed_weight_set_sealed_by_the_signing_path_reads_back() -> TestResult {
+fn a_signed_value_reads_back_only_when_its_plaintext_is_a_weight_set() -> TestResult {
     let (world, mut store) = world_with_signed(&weight_set("signed"))?;
     assert_eq!(world.read(&mut store, world.timeline), present("signed"));
-    Ok(())
-}
-
-#[test]
-fn a_signed_value_whose_plaintext_is_not_a_weight_set_meets_integrity() -> TestResult {
     let (world, mut store) = world_with_signed(b"not a weight set")?;
     assert_eq!(world.read(&mut store, world.timeline), integrity());
     Ok(())
