@@ -2369,7 +2369,7 @@ fn a_namespace_reaches_each_distinct_admitted_endpoint_once() -> TestResult {
         ],
     );
     assert_eq!(
-        admitted_endpoints(&admission),
+        admission.planned_endpoints(),
         [
             SocketAddr::from(([192, 0, 2, 10], 443)),
             SocketAddr::from((ipv6, 8443)),

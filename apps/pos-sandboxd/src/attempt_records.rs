@@ -39,6 +39,9 @@ use crate::{
     ResourceEvidence, UnitState, UnverifiedStart,
 };
 
+mod qualified;
+use qualified::VerifiedQualification;
+
 /// ELM1 limit IDs the records read (ADR-069 §8).
 const WATCHDOG_LIMIT: u8 = 4;
 
@@ -101,6 +104,7 @@ pub struct AttemptRecords {
     termination: TerminationEvidence,
     classification: TerminalClassification,
     profile: AttemptEvidenceProfile,
+    qualification: Option<Box<VerifiedQualification>>,
 }
 
 impl AttemptRecords {
@@ -135,7 +139,11 @@ impl AttemptRecords {
     /// digest and the recomputed terminal code. `transfer` is `None` when a
     /// time of the output transfer could not be read: a provider fault
     /// ([`EvidenceFault::Clock`], R9 Amendment 1 change F).
-    fn successor(&self, transfer: Option<TransferRecord>) -> Result<Self, EvidenceFault> {
+    fn successor(
+        &self,
+        transfer: Option<TransferRecord>,
+        grant: &IssuedGrant,
+    ) -> Result<Self, EvidenceFault> {
         let transfer = self.reissued_transfer(transfer)?;
         let stored = self.termination.fields();
         // The transfer carries the retained output and starts after the
@@ -159,6 +167,20 @@ impl AttemptRecords {
                 timeout: self.termination.runtime_timeout(),
             },
         )
+        .and_then(|records| self.verify_successor(records, grant))
+    }
+
+    fn verify_successor(
+        &self,
+        mut records: Self,
+        grant: &IssuedGrant,
+    ) -> Result<Self, EvidenceFault> {
+        records.qualification = self
+            .qualification
+            .as_deref()
+            .map(|previous| previous.successor(&records, grant).map(Box::new))
+            .transpose()?;
+        Ok(records)
     }
 
     /// The output transfer a re-issue records: refused
@@ -206,6 +228,7 @@ fn classified(
                 termination,
                 classification,
                 profile: format.profile,
+                qualification: None,
             })
         })
         .map_err(EvidenceFault::from)

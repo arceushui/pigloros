@@ -91,6 +91,7 @@ pub struct ReleaseOutcome {
     observed: Option<(ObservedUnit, KernelObservationEvidence)>,
     release: Option<ExecutionRelease>,
     failure: Option<BarrierFailure>,
+    ready: Option<pos_reference::sandbox_provider_protocol::LauncherReady>,
 }
 
 impl ReleaseOutcome {
@@ -111,7 +112,22 @@ impl ReleaseOutcome {
             observed,
             release,
             failure: None,
+            ready: None,
         }
+    }
+
+    pub(crate) const fn with_ready(
+        mut self,
+        ready: Option<pos_reference::sandbox_provider_protocol::LauncherReady>,
+    ) -> Self {
+        self.ready = ready;
+        self
+    }
+
+    pub(crate) const fn ready(
+        &self,
+    ) -> Option<&pos_reference::sandbox_provider_protocol::LauncherReady> {
+        self.ready.as_ref()
     }
 
     /// This outcome, refused for `failure`.

@@ -34,7 +34,7 @@
 //! runtime-attestation signer, verified under the admitted key first.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     error::Error,
     fs::File,
     future::Future,
@@ -288,8 +288,8 @@ struct Bounded<'a, R, O, I> {
     refusal: RefCell<Option<RecheckRefusal>>,
     /// What the kernel observation reads beyond the rechecked root.
     observing: Observing<'a>,
-    /// The accepted `ReadyV1`'s digest.
-    ready: Cell<Option<[u8; 32]>>,
+    /// The exact accepted `ReadyV1`.
+    ready: RefCell<Option<pos_reference::sandbox_provider_protocol::LauncherReady>>,
     /// The attempt's RQE1 self-digest, which its KOE1 binds.
     requested_configuration_evidence: [u8; 32],
     /// The kernel observation frozen once `ReadyV1` was accepted, and its
@@ -384,8 +384,6 @@ where
     /// Verify the held launcher, then observe the unit's kernel state and
     /// freeze it: the KOE1 observation, made once `ReadyV1` was accepted.
     fn launcher_then_frozen(&self, ready1_digest: [u8; 32]) -> Result<(), RecheckRefusal> {
-        // The ReadyV1 was accepted whatever follows: KOE1 status 2 needs it.
-        self.ready.set(Some(ready1_digest));
         verify_launcher(&self.launcher.file, &self.launcher.facts)
             .map_err(|_| RecheckRefusal::UnitChanged)?;
         let root = (self.check.root)().map_err(RecheckRefusal::Root)?;
@@ -457,8 +455,13 @@ where
     O: ObservedReadback,
     I: UnitIdentitySource,
 {
-    fn recheck(&self, ready1_digest: [u8; 32]) -> Result<ReleaseBinding, ReleaseBarrierError> {
-        self.rechecked(ready1_digest).map_err(|refusal| {
+    fn recheck(
+        &self,
+        ready: &pos_reference::sandbox_provider_protocol::LauncherReady,
+    ) -> Result<ReleaseBinding, ReleaseBarrierError> {
+        // KOE1 status 2 also binds an accepted ReadyV1 when a recheck fails.
+        *self.ready.borrow_mut() = Some(ready.clone());
+        self.rechecked(ready.digest).map_err(|refusal| {
             *self.refusal.borrow_mut() = Some(self.check.cancelled_or(refusal));
             ReleaseBarrierError::Recheck
         })
@@ -612,7 +615,7 @@ pub struct ProviderReleaseBarrier<S, I, R, O> {
     identity: I,
     check: AuthorityCheck<R, O>,
     sent: Option<ExecutionRelease>,
-    ready: Option<[u8; 32]>,
+    ready: Option<pos_reference::sandbox_provider_protocol::LauncherReady>,
     frozen: Option<Frozen>,
     failure: Option<BarrierFailure>,
     attempted: bool,
@@ -967,7 +970,7 @@ where
                     .is_ok_and(|limits| limits.work_bytes() != 0),
                 network,
             },
-            ready: Cell::new(None),
+            ready: RefCell::new(None),
             requested_configuration_evidence: attempt.requested_configuration_evidence(),
             frozen: RefCell::new(None),
         };
@@ -988,7 +991,7 @@ where
             )
             .map_err(BarrierError::Release)
         });
-        self.ready = bounded.ready.get();
+        self.ready = bounded.ready.take();
         self.frozen = bounded.frozen.take();
         let release = released
             .map_err(|error| bounded.refusal.take().map_or(error, BarrierError::Refused))?;
@@ -1092,7 +1095,10 @@ where
     }
 
     fn evidence(&mut self) -> ReleaseOutcome {
-        ReleaseOutcome::new(self.ready.take(), self.frozen.take(), self.sent.take())
+        let ready = self.ready.take();
+        let digest = ready.as_ref().map(|record| record.digest);
+        ReleaseOutcome::new(digest, self.frozen.take(), self.sent.take())
+            .with_ready(ready)
             .refused(self.failure.take())
     }
 }

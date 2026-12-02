@@ -31,11 +31,12 @@ use pos_reference::sandbox_provider_protocol::{
     SandboxProviderResultFields, SandboxTerminalOutcome, SelfDigested, TransferRecord, Verified,
 };
 
-use super::{AttemptRecords, EvidenceFault};
+use super::{AttemptRecords, EvidenceFault, Reached, VerifiedQualification};
 use crate::adapter_stdio::RetainedOutput;
 use crate::{
-    sign_verified, AdmittedRuntimeKey, AttemptProgress, EndedAttempt, IssuedGrant, ReleasedOutput,
-    RequestedConfiguration, RuntimeAttestationSigner, RuntimeSignerError,
+    sign_verified, AdmittedRuntimeKey, AttemptProgress, EndedAttempt, IssuedGrant,
+    ProviderNamespaces, ReleasedOutput, RequestedConfiguration, RuntimeAttestationSigner,
+    RuntimeSignerError,
 };
 
 /// SAU1 lifecycle event codes (ADR-069 §10).
@@ -167,7 +168,7 @@ impl RetainedResponse {
         signer: &R,
         admitted: AdmittedRuntimeKey<'_>,
     ) -> Result<Self, ResponseFault> {
-        let records = self.records.successor(transfer)?;
+        let records = self.records.successor(transfer, &self.grant)?;
         Ok(assemble(
             signer,
             admitted,
@@ -629,7 +630,18 @@ fn assemble<R: RuntimeAttestationSigner>(
             terminal: (result.result_digest(), receipt.sau1_digest),
             delivered: std::sync::atomic::AtomicBool::new(false),
         })
+        .and_then(|response| authenticate_qualification(response, admitted))
         .map_err(Into::into)
+}
+
+fn authenticate_qualification(
+    response: RetainedResponse,
+    admitted: AdmittedRuntimeKey<'_>,
+) -> Result<RetainedResponse, SandboxProviderProtocolError> {
+    if let Some(records) = &response.records.qualification {
+        records.verify_response(&response.response(), &response.grant, admitted)?;
+    }
+    Ok(response)
 }
 
 impl<S: RequestedConfiguration> EndedAttempt<S> {
@@ -647,8 +659,11 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         self,
         signer: &R,
         admitted: AdmittedRuntimeKey<'_>,
+        namespaces: Option<ProviderNamespaces>,
     ) -> Result<RetainedResponse, ResponseFault> {
-        let records = self.records()?;
+        let records = self
+            .records()
+            .and_then(|records| self.verify_qualified(records, namespaces))?;
         let sent = Sent::of(self.progress());
         let grant = self.admission().grant().clone();
         Ok(assemble(
@@ -659,6 +674,29 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
             Vec::new(),
             released(self.into_parts().0),
         )?)
+    }
+
+    fn verify_qualified(
+        &self,
+        mut records: AttemptRecords,
+        namespaces: Option<ProviderNamespaces>,
+    ) -> Result<AttemptRecords, EvidenceFault> {
+        if records.profile
+            == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold
+        {
+            let namespaces = namespaces.ok_or(EvidenceFault::Unrepresentable)?;
+            let ready = Reached::of(self.progress())
+                .evidence
+                .and_then(|evidence| evidence.release().ready())
+                .cloned();
+            records.qualification = Some(Box::new(VerifiedQualification::first(
+                &records,
+                self.admission().grant(),
+                ready,
+                namespaces,
+            )?));
+        }
+        Ok(records)
     }
 }
 

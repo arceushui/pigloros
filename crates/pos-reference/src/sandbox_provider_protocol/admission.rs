@@ -23,6 +23,8 @@ use super::codec::{
     require_canonical_order, require_signature, signed, text, text_value, uint, uint_value,
     valid_identifier, valid_key_id, verify_digest, verify_signature,
 };
+#[cfg(unix)]
+use super::EffectiveLimitRecord;
 use super::{
     fdl1_digest, AdmissionAuthority, AdmissionGrant, ExecuteAuthority, FdLayoutEntry, FdRole,
     LaunchPolicy, ProviderCapability, ReceiptAuthority, SandboxAdministratorPolicy,
@@ -1436,6 +1438,23 @@ impl SelectorGrantCommitment {
     #[must_use]
     pub fn effective_limits(&self) -> &[SandboxLimit] {
         &self.effective_limits
+    }
+
+    /// The original inputs that reproduced ELM1 when the grant was admitted.
+    #[cfg(unix)]
+    pub(crate) fn effective_limit_record<'a>(
+        &'a self,
+        provider: &'a AdmittedSandboxProvider,
+    ) -> EffectiveLimitRecord<'a> {
+        EffectiveLimitRecord {
+            limits: &self.effective_limits,
+            broker_caps_digest: provider.broker_hard_caps_digest,
+            apt1_digest: self.authority.administrator_policy,
+            lps1_digest: self.authority.launch_policy,
+            execution_profile_digest: self.execution_profile_digest,
+            fixture_digest: self.fixture_digest,
+            runtime_attestation_key_id: &provider.manifest.runtime_attestation_key_id,
+        }
     }
 
     /// Selector-derived ELM1 digest that AGR1 must reproduce.

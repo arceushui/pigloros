@@ -623,6 +623,28 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
             profile,
         }
     }
+
+    async fn execute_barrier<B>(
+        &self,
+        mut barrier: B,
+        job: ExecuteJob,
+        recheck: RootRecheck<'_>,
+        budget: CleanupBudget,
+    ) -> Executed<SystemdVerifiedStart, BoundAttemptCgroup>
+    where
+        B: LaunchBarrier<Evidence = ReleaseOutcome> + Send,
+        N: LocalNetworkPort + Sync,
+    {
+        match self.profile {
+            pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold => {
+                self.transport.execute_terminal_hold(&mut barrier, self.network, job, recheck, budget).await
+            }
+            pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical => {
+                let executed = crate::execute(self.transport, &mut barrier, self.network, job, recheck).await;
+                with_release(executed, barrier.evidence())
+            }
+        }
+    }
 }
 
 impl<I, N, F> AttemptSteps<I> for SystemdAttemptSteps<'_, N, F>
@@ -653,17 +675,7 @@ where
         };
         async move {
             match barrier {
-                Ok(mut barrier) => {
-                    if self.profile == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold {
-                        return self.transport.execute_terminal_hold(
-                            &mut barrier, self.network, job, recheck, budget
-                        ).await;
-                    }
-                    let executed =
-                        crate::execute(self.transport, &mut barrier, self.network, job, recheck)
-                            .await;
-                    with_release(executed, barrier.evidence())
-                }
+                Ok(barrier) => self.execute_barrier(barrier, job, recheck, budget).await,
                 Err(error) => Err(ExecuteFailure {
                     network_removal: None,
                     error: ExecuteError::Barrier(Box::new(error)),
@@ -1159,6 +1171,7 @@ fn revoke<I>(
 pub struct AttemptLifecycle<I = VerifiedStagedInput> {
     registry: SystemdAttemptRegistry,
     ledger: StagingLedger,
+    provider_namespaces: Option<crate::ProviderNamespaces>,
     // Set by the first recovery fence; no attempt is admitted afterwards.
     fenced: AtomicBool,
     // Set once a recovery snapshot was handed out.
@@ -1222,6 +1235,7 @@ impl<I> AttemptLifecycle<I> {
         Self {
             registry,
             ledger,
+            provider_namespaces: None,
             fenced: AtomicBool::new(false),
             snapshot_taken: AtomicBool::new(false),
             attempts: Mutex::new(Table::new()),
@@ -1230,6 +1244,14 @@ impl<I> AttemptLifecycle<I> {
             #[cfg(test)]
             evidence_built: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) const fn with_provider_namespaces(
+        mut self,
+        namespaces: crate::ProviderNamespaces,
+    ) -> Self {
+        self.provider_namespaces = Some(namespaces);
+        self
     }
 
     /// Close admission until restart reconciliation: no new intent can be

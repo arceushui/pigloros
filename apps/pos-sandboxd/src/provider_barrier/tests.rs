@@ -1294,7 +1294,7 @@ async fn a_recheck_resumed_after_the_original_deadline_cannot_release() -> TestR
             work: false,
             network: None,
         },
-        ready: Cell::new(None),
+        ready: RefCell::new(None),
         requested_configuration_evidence: RQE1_DIGEST,
         frozen: RefCell::new(None),
     };
@@ -1699,7 +1699,7 @@ mod kernel_observation {
                 work: false,
                 network: None,
             },
-            ready: Cell::new(None),
+            ready: RefCell::new(None),
             requested_configuration_evidence: RQE1_DIGEST,
             frozen: RefCell::new(None),
         };

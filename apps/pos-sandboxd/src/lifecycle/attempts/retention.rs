@@ -84,7 +84,9 @@ impl<I> AttemptLifecycle<I> {
     {
         let attempt = (ended.attempt_id(), ended.admission().grant().digest());
         self.settled(attempt).unwrap_or_else(|| {
-            let response = ended.signed_response(signer, admitted).map(Arc::new);
+            let response = ended
+                .signed_response(signer, admitted, self.provider_namespaces)
+                .map(Arc::new);
             self.store(attempt, None, response)
         })
     }

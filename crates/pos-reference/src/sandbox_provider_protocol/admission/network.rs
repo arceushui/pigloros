@@ -102,6 +102,30 @@ impl AuthenticatedAdmissionGrant {
 }
 
 impl LocalNetworkAdmission {
+    /// Distinct exact endpoints of the authenticated exchange plan, in canonical form.
+    #[must_use]
+    pub fn planned_endpoints(&self) -> Vec<std::net::SocketAddr> {
+        self.exchanges()
+            .filter_map(|(_, capability)| {
+                <[u8; 4]>::try_from(capability.address.as_slice())
+                    .map(std::net::IpAddr::from)
+                    .or_else(|_| {
+                        <[u8; 16]>::try_from(capability.address.as_slice())
+                            .map(std::net::IpAddr::from)
+                    })
+                    .ok()
+                    .map(|address| {
+                        std::net::SocketAddr::new(
+                            address.to_canonical(),
+                            capability.destination_port,
+                        )
+                    })
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Original authenticated grant retained for the active-attempt binding.
     #[must_use]
     pub const fn grant(&self) -> &AuthenticatedAdmissionGrant {
