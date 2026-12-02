@@ -87,8 +87,6 @@ struct Setup {
     metadata_leaf: Option<Hash>,
     /// The stable entry the call names.
     entry: &'static str,
-    /// The metadata horizon the policy names, if not the installed one.
-    metadata_not_after: Option<u64>,
 }
 
 impl Setup {
@@ -100,7 +98,6 @@ impl Setup {
             histories: true,
             metadata_leaf: None,
             entry: ENTRIES[0],
-            metadata_not_after: None,
         }
     }
 
@@ -215,9 +212,6 @@ fn metadata_policy(case: &QuarantineCase, setup: &Setup) -> Fallible<CommunityMe
     let mut input = *case.domain.policy.as_input();
     if let Some(leaf) = setup.metadata_leaf {
         input.metadata_authority_leaf_grant = leaf;
-    }
-    if let Some(horizon) = setup.metadata_not_after {
-        input.metadata_not_after_micros = horizon;
     }
     Ok(CommunityMetadataPolicyV1::new(input)?)
 }
@@ -1826,7 +1820,7 @@ fn a_retry_at_the_outcome_horizon_gives_13() -> TestResult {
 #[test]
 fn a_retry_whose_sealed_outcome_differs_gives_12() -> TestResult {
     let (mut case, _) = after_reset()?;
-    retained_outcome_at(&mut case, HORIZON)?;
+    retained_outcome_at(&mut case, HORIZON + 1)?;
     assert_eq!(retry(&mut case)?, GONE);
     Ok(())
 }
@@ -1844,7 +1838,7 @@ fn a_retry_with_everything_present_returns_the_receipt() -> TestResult {
 fn a_deadline_after_the_metadata_horizon_gives_13() -> TestResult {
     let mut case = seeded(Revocation::None)?;
     let before = untouched(&case)?;
-    let late = Setup::standard().with(|s| s.metadata_not_after = Some(EXPIRES - 1));
+    let late = Setup::standard().with(|s| s.expires = HORIZON + 1);
     let refused = reset_with(&mut case, &Claim::of_seeded(), &late)?.err();
     assert_eq!(refused, Some(Error::EvidenceExpired));
     assert_eq!(untouched(&case)?, before);
@@ -1855,7 +1849,7 @@ fn a_deadline_after_the_metadata_horizon_gives_13() -> TestResult {
 #[test]
 fn a_deadline_at_the_metadata_horizon_applies() -> TestResult {
     let mut case = seeded(Revocation::None)?;
-    let exact = Setup::standard().with(|s| s.metadata_not_after = Some(EXPIRES));
+    let exact = Setup::standard().with(|s| s.expires = HORIZON);
     reset_with(&mut case, &Claim::of_seeded(), &exact)??;
     Ok(())
 }
@@ -1900,7 +1894,7 @@ fn a_full_key_vault_refuses_the_reset() -> TestResult {
 #[test]
 fn the_key_bound_is_judged_before_the_horizon() -> TestResult {
     let mut case = with_keys(COMMUNITY_MAXIMUM_STORE_KEYS_V1)?;
-    let late = Setup::standard().with(|s| s.metadata_not_after = Some(EXPIRES - 1));
+    let late = Setup::standard().with(|s| s.expires = HORIZON + 1);
     let refused = reset_with(&mut case, &Claim::of_seeded(), &late)?.err();
     assert_eq!(refused, Some(Error::CapacityExhausted));
     Ok(())
