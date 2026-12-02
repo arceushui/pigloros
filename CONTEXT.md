@@ -15,6 +15,8 @@ code currently does.
 | **EntityId** | `pos-core` | A ULID that identifies a simulation entity. |
 | **EventStore** | `pos-store` | The storage interface used by the memory and SQLite adapters. |
 | **Projection** | `pos-state` | State derived by folding Events in Timeline Order. |
+| **Projection Cut** | `piglor-gateway` | The committed sequence `at_seq` that a `getProjection` read folds up to; at or below the root Timeline's Logical Head. |
+| **Fold Cursor** | `piglor-gateway` | The last committed sequence a Projection page has folded; it equals the Projection Cut. |
 | **Fork** | `pos-time`, `pos-experiment` | A copy-on-write Timeline derived from a parent Timeline to evaluate a counterfactual history. |
 | **Tick Boundary** | `pos-experiment` | A host-owned boundary around folding and an atomic Driver step. |
 | **ObservationSnapshot** | `pos-runtime` | The projection state shared by Drivers during one scheduled step. |

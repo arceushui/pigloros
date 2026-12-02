@@ -116,6 +116,13 @@ impl OperationSpecV1 for ReadDecisionPreviewOperation {
     const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_DECISION_PREVIEW;
 }
 
+/// `GET /v1/timelines/{timeline_id}/projection`.
+pub struct ReadProjectionOperation;
+
+impl OperationSpecV1 for ReadProjectionOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_PROJECTION;
+}
+
 /// `POST /v1/me/erasures`.
 pub struct RequestErasureOperation;
 
@@ -386,6 +393,30 @@ impl GatewayOperationPermitV1 {
     #[must_use]
     pub const fn decision(&self) -> Option<&GatewayAuthorizationDecision> {
         self.decision.as_ref()
+    }
+
+    /// Whether the permit's actor may also submit World actions on
+    /// `timeline`, decided under the fence the permit holds. No denial
+    /// evidence is recorded. A permit without a decision or an authorizer,
+    /// issued by a composition that protects nothing, covers everything.
+    pub(crate) fn covers_world_actions(
+        &self,
+        authorization: Option<&GatewayAuthorization>,
+        timeline: TimelineId,
+    ) -> bool {
+        authorization
+            .zip(self.fence.as_ref())
+            .zip(self.decision.as_ref())
+            .is_none_or(|((authorization, fence), decision)| {
+                let request = GatewayAuthorizationRequest::action(
+                    decision.actor_entity_id(),
+                    timeline,
+                    crate::EVENT_TYPE_ACTION,
+                    GatewayOperationV1::SUBMIT_WORLD_ACTION.name(),
+                    decision.request().at_time,
+                );
+                fence.authorize(authorization, request).is_ok()
+            })
     }
 
     /// The permit of an action `decision` taken under `fence` (ADR-141 P37).

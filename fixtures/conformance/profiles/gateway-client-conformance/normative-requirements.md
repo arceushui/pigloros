@@ -38,6 +38,7 @@ The path without its query names one route; any other path is outside the gramma
 | ledger | `GET /v1/ledger` | `gateway.ledger.read` |
 | create | `POST /v1/timelines` | `timeline.create` |
 | events | `GET /v1/timelines/:id/events` | `timeline.events.read` |
+| projection | `GET /v1/timelines/:id/projection` | `timeline.projection.read` |
 | signals | `POST /v1/timelines/:id/signals` | `timeline.signals.append` |
 | actions | `POST /v1/timelines/:id/actions` | `world.action.v1.submit` |
 | session | `GET /v1/session` | `session.read` |

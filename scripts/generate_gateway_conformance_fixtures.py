@@ -122,6 +122,7 @@ ROUTE_CAPABILITY = {
     "ledger": "gateway.ledger.read",
     "create": "timeline.create",
     "events": "timeline.events.read",
+    "projection": "timeline.projection.read",
     "signals": "timeline.signals.append",
     "actions": "world.action.v1.submit",
     "session": "session.read",
@@ -169,7 +170,7 @@ def route_of(path: str) -> str | None:
     }
     if base in fixed:
         return fixed[base]
-    match = re.fullmatch(r"/v1/timelines/([^/]+)/(events|signals|actions)", base)
+    match = re.fullmatch(r"/v1/timelines/([^/]+)/(events|projection|signals|actions)", base)
     if match:
         return match.group(2)
     if re.fullmatch(r"/v1/me/erasures/[^/]+", base):
@@ -626,6 +627,11 @@ TIMELINE_PATH = "/v1/timelines/{timeline}"
 EVENTS_PATH = f"{TIMELINE_PATH}/events"
 ACTIONS_PATH = f"{TIMELINE_PATH}/actions"
 SIGNALS_PATH = f"{TIMELINE_PATH}/signals"
+PROJECTION_PATH = f"{TIMELINE_PATH}/projection"
+
+
+def read_projection(expect: dict, query: str = "") -> Exchange:
+    return Exchange("loopback", "GET", f"{PROJECTION_PATH}{query}", expect, actor=True)
 
 
 def health(router: str = "loopback") -> Exchange:
@@ -1121,6 +1127,15 @@ def denied_subcases() -> list[SubCase]:
             "authorized",
             [preview_action(problem(403, "unauthorized", PREVIEW_ACTIONS_INSTANCE))],
         ),
+        SubCase(
+            "den.18",
+            "without the Projection grant a read is unauthorized",
+            "authorized",
+            [
+                create("den-18", actor=True),
+                read_projection(routed_problem(403, "unauthorized", PROJECTION_PATH)),
+            ],
+        ),
     ]
 
 
@@ -1211,6 +1226,17 @@ def malformed_subcases() -> list[SubCase]:
                     problem(400, "invalid-request", PREVIEW_ACTIONS_INSTANCE),
                     capability="device.actuate",
                 )
+            ],
+        ),
+        SubCase(
+            "mal.9",
+            "a negative Projection cut is a bad query before the authority decision",
+            "authorized",
+            [
+                create("mal-9", actor=True),
+                read_projection(
+                    routed_problem(400, "invalid-request", PROJECTION_PATH), "?at_seq=-1"
+                ),
             ],
         ),
     ]
