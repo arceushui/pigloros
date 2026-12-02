@@ -86,6 +86,10 @@ async fn the_erasure_host_verifies_a_grant_of_the_registered_owner() -> TestResu
         return Err("the history read failed".into());
     };
     assert_eq!(grant_count(&items), 1);
+    let unknown = executor
+        .read_consent_history(TimelineId::new(), bounds())
+        .await;
+    assert!(matches!(unknown, Err(StoreExecutorError::Store(_))));
     assert!(executor.shutdown().await.is_ok());
     drop(executor);
     Ok(())

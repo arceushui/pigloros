@@ -414,7 +414,7 @@ pub use consent_authority::{
     ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1,
 };
-pub use consent_policy::ConsentPolicyV2;
+pub use consent_policy::ConsentGrantPolicyV1;
 pub use counterfactual_dependency::{
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
     CounterfactualDependencyRecordingPortV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,

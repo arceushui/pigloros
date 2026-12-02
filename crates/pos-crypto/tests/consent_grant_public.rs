@@ -1,10 +1,11 @@
 //! CGV1 tests use literal vectors and independent ciborium encoding.
 
 use ciborium::Value;
-use pos_core::{ConsentPolicyV2, EntityId};
-use pos_crypto::consent_v2::{
+use pos_core::{ConsentGrantPolicyV1, EntityId};
+use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
-    ConsentGrantedV2, ConsentV2Error, CONSENT_GRANTED_V2_EVENT_TYPE, MAX_CONSENT_V2_BYTES,
+    ConsentGrantErrorV1, ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE,
+    MAX_CONSENT_GRANT_BYTES,
 };
 use pos_crypto::subject_ciphertext::{SubjectCiphertextErrorV1, SubjectCiphertextV1};
 use ulid::Ulid;
@@ -57,8 +58,8 @@ fn inner() -> TestResult<Vec<Value>> {
     Ok(ciborium::de::from_reader(hex(CIPHERTEXT)?.as_slice())?)
 }
 
-const fn policy() -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+const fn policy() -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: EntityId::from_ulid(Ulid::from_bytes([
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
         ])),
@@ -80,14 +81,17 @@ const fn policy() -> ConsentPolicyV2 {
 fn accepted_vector_preserves_all_clear_policy_without_keys() -> TestResult {
     let policy = policy();
     let ciphertext = SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?;
-    let payload = ConsentGrantedV2::new(policy, ciphertext.clone())?;
+    let payload = ConsentGrantPayloadV1::new(policy, ciphertext.clone())?;
     assert_eq!(payload.as_bytes(), encode(&outer()?)?);
     assert_eq!(payload.public_header(), hex(HEADER)?);
     assert_eq!(consent_policy_public_header(&policy)?, hex(HEADER)?);
     assert_eq!(payload.policy(), &policy);
     assert_eq!(payload.encrypted_purpose(), &ciphertext);
-    assert_eq!(ciphertext.event_type(), CONSENT_GRANTED_V2_EVENT_TYPE);
-    assert_eq!(ConsentGrantedV2::from_bytes(payload.as_bytes())?, payload);
+    assert_eq!(ciphertext.event_type(), CONSENT_GRANTED_V1_EVENT_TYPE);
+    assert_eq!(
+        ConsentGrantPayloadV1::from_bytes(payload.as_bytes())?,
+        payload
+    );
     assert_eq!(payload.clone(), payload);
     assert!(!format!("{payload:?}").is_empty());
     Ok(())
@@ -102,8 +106,8 @@ fn permits_v1_policy_extremes_without_changing_session_or_expiry_semantics() -> 
     values[9] = Value::Bool(true);
     values[10] = Value::Integer(u16::MAX.into());
     values[11] = Value::Integer(u32::MAX.into());
-    let payload = ConsentGrantedV2::from_bytes(&encode(&values)?)?;
-    let expected = ConsentPolicyV2 {
+    let payload = ConsentGrantPayloadV1::from_bytes(&encode(&values)?)?;
+    let expected = ConsentGrantPolicyV1 {
         modalities: 15,
         min_geo_resolution: 0,
         fork_permitted: true,
@@ -119,7 +123,7 @@ fn permits_v1_policy_extremes_without_changing_session_or_expiry_semantics() -> 
     let mut no_modalities = outer()?;
     no_modalities[6] = Value::Integer(0.into());
     assert_eq!(
-        ConsentGrantedV2::from_bytes(&encode(&no_modalities)?)?
+        ConsentGrantPayloadV1::from_bytes(&encode(&no_modalities)?)?
             .policy()
             .modalities,
         0
@@ -150,40 +154,40 @@ fn rejects_every_invalid_clear_policy_and_numeric_overflow() -> TestResult {
         let mut values = original.clone();
         values[index] = value;
         assert!(
-            ConsentGrantedV2::from_bytes(&encode(&values)?).is_err(),
+            ConsentGrantPayloadV1::from_bytes(&encode(&values)?).is_err(),
             "field {index}"
         );
     }
     let nil = EntityId::from_ulid(Ulid::nil());
     for bad in [
-        ConsentPolicyV2 {
+        ConsentGrantPolicyV1 {
             subject_id: nil,
             ..policy()
         },
-        ConsentPolicyV2 {
+        ConsentGrantPolicyV1 {
             grantee_id: nil,
             ..policy()
         },
-        ConsentPolicyV2 {
+        ConsentGrantPolicyV1 {
             modalities: 16,
             ..policy()
         },
-        ConsentPolicyV2 {
+        ConsentGrantPolicyV1 {
             min_geo_resolution: 2,
             ..policy()
         },
-        ConsentPolicyV2 {
+        ConsentGrantPolicyV1 {
             grant_seq: 0,
             ..policy()
         },
     ] {
         assert_eq!(
             consent_policy_public_header(&bad),
-            Err(ConsentV2Error::InvalidPolicy)
+            Err(ConsentGrantErrorV1::InvalidPolicy)
         );
         assert_eq!(
-            ConsentGrantedV2::new(bad, SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?),
-            Err(ConsentV2Error::InvalidPolicy)
+            ConsentGrantPayloadV1::new(bad, SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?),
+            Err(ConsentGrantErrorV1::InvalidPolicy)
         );
     }
     Ok(())
@@ -202,24 +206,24 @@ fn rejects_nested_subject_sequence_use_type_schema_and_tag_substitution() -> Tes
         values[index] = value;
         let nested = SubjectCiphertextV1::from_bytes(&encode(&values)?)?;
         assert_eq!(
-            ConsentGrantedV2::new(policy(), nested),
-            Err(ConsentV2Error::InvalidPolicy)
+            ConsentGrantPayloadV1::new(policy(), nested),
+            Err(ConsentGrantErrorV1::InvalidPolicy)
         );
     }
-    let bad_subject = ConsentPolicyV2 {
+    let bad_subject = ConsentGrantPolicyV1 {
         subject_id: policy().grantee_id,
         ..policy()
     };
     assert_eq!(
-        ConsentGrantedV2::new(
+        ConsentGrantPayloadV1::new(
             bad_subject,
             SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?
         ),
-        Err(ConsentV2Error::InvalidPolicy)
+        Err(ConsentGrantErrorV1::InvalidPolicy)
     );
     let mut values = outer()?;
     values[5] = Value::Bytes(vec![0]);
-    assert!(ConsentGrantedV2::from_bytes(&encode(&values)?).is_err());
+    assert!(ConsentGrantPayloadV1::from_bytes(&encode(&values)?).is_err());
     Ok(())
 }
 
@@ -229,7 +233,7 @@ fn rejects_wrong_types_truncation_trailing_and_noncanonical_encodings() -> TestR
     let bytes = encode(&original)?;
     for end in 0..bytes.len() {
         assert!(
-            ConsentGrantedV2::from_bytes(&bytes[..end]).is_err(),
+            ConsentGrantPayloadV1::from_bytes(&bytes[..end]).is_err(),
             "prefix {end}"
         );
     }
@@ -237,26 +241,26 @@ fn rejects_wrong_types_truncation_trailing_and_noncanonical_encodings() -> TestR
         let mut values = original.clone();
         values[index] = Value::Null;
         assert!(
-            ConsentGrantedV2::from_bytes(&encode(&values)?).is_err(),
+            ConsentGrantPayloadV1::from_bytes(&encode(&values)?).is_err(),
             "null field {index}"
         );
     }
     for head in [0x8c, 0x8e, 0x9f, 0xac, 0xc0] {
         let mut altered = bytes.clone();
         altered[0] = head;
-        assert!(ConsentGrantedV2::from_bytes(&altered).is_err());
+        assert!(ConsentGrantPayloadV1::from_bytes(&altered).is_err());
     }
     let mut overlong = vec![0x98, 13];
     overlong.extend_from_slice(&bytes[1..]);
     assert_eq!(
-        ConsentGrantedV2::from_bytes(&overlong),
-        Err(ConsentV2Error::InvalidEncoding)
+        ConsentGrantPayloadV1::from_bytes(&overlong),
+        Err(ConsentGrantErrorV1::InvalidEncoding)
     );
     let mut trailing = bytes;
     trailing.push(0);
     assert_eq!(
-        ConsentGrantedV2::from_bytes(&trailing),
-        Err(ConsentV2Error::InvalidEncoding)
+        ConsentGrantPayloadV1::from_bytes(&trailing),
+        Err(ConsentGrantErrorV1::InvalidEncoding)
     );
     Ok(())
 }
@@ -267,52 +271,58 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
     // Even empty CBOR text (0x60) needs one plaintext byte before the tag.
     values[15] = Value::Bytes(vec![0; 16]);
     assert_eq!(
-        ConsentGrantedV2::new(
+        ConsentGrantPayloadV1::new(
             policy(),
             SubjectCiphertextV1::from_bytes(&encode(&values)?)?
         ),
-        Err(ConsentV2Error::InvalidPolicy)
+        Err(ConsentGrantErrorV1::InvalidPolicy)
     );
     let mut tag_only_grant = outer()?;
     tag_only_grant[5] = Value::Bytes(encode(&values)?);
     assert_eq!(
-        ConsentGrantedV2::from_bytes(&encode(&tag_only_grant)?),
-        Err(ConsentV2Error::InvalidPolicy)
+        ConsentGrantPayloadV1::from_bytes(&encode(&tag_only_grant)?),
+        Err(ConsentGrantErrorV1::InvalidPolicy)
     );
     values[15] = Value::Bytes(vec![0; 1 + 16]);
-    let minimum = ConsentGrantedV2::new(
+    let minimum = ConsentGrantPayloadV1::new(
         policy(),
         SubjectCiphertextV1::from_bytes(&encode(&values)?)?,
     )?;
-    assert_eq!(ConsentGrantedV2::from_bytes(minimum.as_bytes())?, minimum);
+    assert_eq!(
+        ConsentGrantPayloadV1::from_bytes(minimum.as_bytes())?,
+        minimum
+    );
     values[15] = Value::Bytes(vec![0; 128 + 2 + 16]);
-    let maximum = ConsentGrantedV2::new(
+    let maximum = ConsentGrantPayloadV1::new(
         policy(),
         SubjectCiphertextV1::from_bytes(&encode(&values)?)?,
     )?;
-    assert_eq!(ConsentGrantedV2::from_bytes(maximum.as_bytes())?, maximum);
+    assert_eq!(
+        ConsentGrantPayloadV1::from_bytes(maximum.as_bytes())?,
+        maximum
+    );
     values[15] = Value::Bytes(vec![0; 128 + 2 + 16 + 1]);
     assert_eq!(
-        ConsentGrantedV2::new(
+        ConsentGrantPayloadV1::new(
             policy(),
             SubjectCiphertextV1::from_bytes(&encode(&values)?)?
         ),
-        Err(ConsentV2Error::BoundsExceeded)
+        Err(ConsentGrantErrorV1::BoundsExceeded)
     );
     // Trailing data is malformed within the transport budget. Only a
     // buffer above that budget is oversized, before its contents are read.
     let mut padded_grant = encode(&outer()?)?;
-    padded_grant.resize(MAX_CONSENT_V2_BYTES, 0);
-    assert_eq!(padded_grant.len(), MAX_CONSENT_V2_BYTES);
+    padded_grant.resize(MAX_CONSENT_GRANT_BYTES, 0);
+    assert_eq!(padded_grant.len(), MAX_CONSENT_GRANT_BYTES);
     assert_eq!(
-        ConsentGrantedV2::from_bytes(&padded_grant),
-        Err(ConsentV2Error::InvalidEncoding)
+        ConsentGrantPayloadV1::from_bytes(&padded_grant),
+        Err(ConsentGrantErrorV1::InvalidEncoding)
     );
     padded_grant.push(0);
-    assert_eq!(padded_grant.len(), MAX_CONSENT_V2_BYTES + 1);
+    assert_eq!(padded_grant.len(), MAX_CONSENT_GRANT_BYTES + 1);
     assert_eq!(
-        ConsentGrantedV2::from_bytes(&padded_grant),
-        Err(ConsentV2Error::BoundsExceeded)
+        ConsentGrantPayloadV1::from_bytes(&padded_grant),
+        Err(ConsentGrantErrorV1::BoundsExceeded)
     );
     // An oversized declared byte-string length is refused before allocation.
     let mut bytes = encode(&outer()?)?;
@@ -320,8 +330,8 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
     bytes.truncate(purpose_offset);
     bytes.extend_from_slice(&[0x5a, 0, 4, 0, 1]);
     assert_eq!(
-        ConsentGrantedV2::from_bytes(&bytes),
-        Err(ConsentV2Error::BoundsExceeded)
+        ConsentGrantPayloadV1::from_bytes(&bytes),
+        Err(ConsentGrantErrorV1::BoundsExceeded)
     );
     Ok(())
 }
@@ -329,10 +339,10 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
 #[test]
 fn errors_are_closed_and_disclose_no_purpose() {
     for error in [
-        ConsentV2Error::InvalidEncoding,
-        ConsentV2Error::InvalidPolicy,
-        ConsentV2Error::BoundsExceeded,
-        ConsentV2Error::Ciphertext(SubjectCiphertextErrorV1::InvalidEncoding { ordinal: 0 }),
+        ConsentGrantErrorV1::InvalidEncoding,
+        ConsentGrantErrorV1::InvalidPolicy,
+        ConsentGrantErrorV1::BoundsExceeded,
+        ConsentGrantErrorV1::Ciphertext(SubjectCiphertextErrorV1::InvalidEncoding { ordinal: 0 }),
     ] {
         assert!(!error.to_string().is_empty());
         assert!(!error.to_string().contains("demo"));
@@ -368,7 +378,7 @@ fn purpose_plaintext_is_a_canonical_text_string_bounded_at_128_bytes() -> TestRe
     assert_eq!(encoded.len(), 130);
     assert_eq!(
         consent_purpose_plaintext(&"p".repeat(129)),
-        Err(ConsentV2Error::BoundsExceeded)
+        Err(ConsentGrantErrorV1::BoundsExceeded)
     );
     Ok(())
 }

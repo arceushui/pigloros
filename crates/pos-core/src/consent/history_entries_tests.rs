@@ -8,8 +8,8 @@ use crate::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn policy() -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+fn policy() -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: EntityId::new(),
         grantee_id: EntityId::new(),
         purpose_digest: [9; 32],
@@ -23,7 +23,7 @@ fn policy() -> ConsentPolicyV2 {
     }
 }
 
-fn plaintext_twin(policy: &ConsentPolicyV2) -> ConsentGrantedV1 {
+fn plaintext_twin(policy: &ConsentGrantPolicyV1) -> ConsentGrantedV1 {
     ConsentGrantedV1 {
         subject_id: policy.subject_id,
         grantee_id: policy.grantee_id,
@@ -38,7 +38,10 @@ fn plaintext_twin(policy: &ConsentPolicyV2) -> ConsentGrantedV1 {
     }
 }
 
-fn revocation_event(policy: &ConsentPolicyV2, fence_seq: u64) -> Result<Event, ConsentCodecError> {
+fn revocation_event(
+    policy: &ConsentGrantPolicyV1,
+    fence_seq: u64,
+) -> Result<Event, ConsentCodecError> {
     let revocation = ConsentRevokedV1 {
         subject_id: policy.subject_id,
         grantee_id: policy.grantee_id,
@@ -65,7 +68,7 @@ fn revocation_event(policy: &ConsentPolicyV2, fence_seq: u64) -> Result<Event, C
 fn restore_grant(
     authority: &ConsentAuthority,
     timeline: TimelineId,
-    policy: ConsentPolicyV2,
+    policy: ConsentGrantPolicyV1,
 ) -> Result<(), ConsentCodecError> {
     let entries = [ConsentHistoryEntry::Grant(policy)];
     authority.restore_from_history_entries(timeline, &entries)
@@ -81,23 +84,65 @@ fn session_token(
 }
 
 #[test]
-fn the_policy_form_records_the_session_of_the_plaintext_form() {
+fn the_policy_form_restores_the_session_of_the_plaintext_form() -> TestResult {
     let authority = ConsentAuthority::new();
     let timeline = TimelineId::new();
     let policy = policy();
     let twin = plaintext_twin(&policy);
     let from_plaintext = authority.record_grant_on_timeline(timeline, &twin);
-    let from_policy = authority.record_grant_on_timeline_policy(timeline, &policy);
+    restore_grant(&authority, timeline, policy)?;
+    let from_policy = session_token(&authority, timeline, policy.subject_id)?;
     assert_eq!(from_policy, from_plaintext);
     let valid = authority.validate_on_timeline(timeline, &from_policy, 0, 0);
     assert_eq!(valid, Ok(()));
 
-    let narrower = ConsentPolicyV2 {
+    let narrower = ConsentGrantPolicyV1 {
         modalities: MODALITY_LOCATION,
         ..policy
     };
-    let other = authority.record_grant_on_timeline_policy(timeline, &narrower);
+    restore_grant(&authority, timeline, narrower)?;
+    let other = session_token(&authority, timeline, policy.subject_id)?;
     assert_ne!(other, from_plaintext);
+    Ok(())
+}
+
+#[test]
+fn a_policy_outside_the_grant_bounds_is_refused_and_restores_nothing() -> TestResult {
+    let authority = ConsentAuthority::new();
+    let timeline = TimelineId::new();
+    let valid = policy();
+    let nil = EntityId::from_ulid(ulid::Ulid::nil());
+    let invalid = [
+        ConsentGrantPolicyV1 {
+            subject_id: nil,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            grantee_id: nil,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            modalities: 0x10,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            min_geo_resolution: 2,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            grant_seq: 0,
+            ..valid
+        },
+    ];
+    for bad in invalid {
+        let refused = restore_grant(&authority, timeline, bad);
+        assert_eq!(refused, Err(ConsentCodecError::FieldOutOfBounds));
+        let none = session_token(&authority, timeline, bad.subject_id);
+        assert_eq!(none, Err(ConsentError::NoConsent));
+    }
+    restore_grant(&authority, timeline, valid)?;
+    assert!(session_token(&authority, timeline, valid.subject_id).is_ok());
+    Ok(())
 }
 
 #[test]
@@ -131,7 +176,7 @@ fn an_unmatched_revocation_leaves_the_restored_sessions_unchanged() -> TestResul
     restore_grant(&authority, timeline, policy)?;
     let token = session_token(&authority, timeline, policy.subject_id)?;
 
-    let stranger = ConsentPolicyV2 {
+    let stranger = ConsentGrantPolicyV1 {
         grant_seq: 8,
         ..policy
     };

@@ -1,10 +1,11 @@
 //! The clear policy of an encrypted consent grant.
 
+use crate::consent::ConsentCodecError;
 use crate::ids::EntityId;
 
 /// The clear fields of a grant. These values alone confer no authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConsentPolicyV2 {
+pub struct ConsentGrantPolicyV1 {
     /// The non-nil subject and committed Event entity.
     pub subject_id: EntityId,
     /// The non-nil grantee.
@@ -25,4 +26,25 @@ pub struct ConsentPolicyV2 {
     pub expiry_secs: u32,
     /// The positive committed logical sequence and first-commit origin sequence.
     pub grant_seq: u64,
+}
+
+impl ConsentGrantPolicyV1 {
+    /// Check the clear fields against the grant contract.
+    ///
+    /// # Errors
+    /// Returns [`ConsentCodecError::FieldOutOfBounds`] for a nil subject or
+    /// grantee, an unknown modality bit, a geographic floor above 1, or a
+    /// zero grant sequence.
+    pub fn validate(&self) -> Result<(), ConsentCodecError> {
+        if self.subject_id.inner().to_bytes() == [0; 16]
+            || self.grantee_id.inner().to_bytes() == [0; 16]
+            || self.modalities & !0x0f != 0
+            || self.min_geo_resolution > 1
+            || self.grant_seq == 0
+        {
+            Err(ConsentCodecError::FieldOutOfBounds)
+        } else {
+            Ok(())
+        }
+    }
 }

@@ -5,11 +5,11 @@
 //! authority then receives the clear policy alone; the purpose is never read.
 
 use pos_core::{
-    store::SeqRange, ConsentCodecError, ConsentHistoryEntry, ConsentPolicyV2, CoreError, Event,
-    KeyIdentityV1, KeyRecordV1, KeyRegistryStateV1, KeyRoleV1, PublicKey,
+    store::SeqRange, ConsentCodecError, ConsentGrantPolicyV1, ConsentHistoryEntry, CoreError,
+    Event, KeyIdentityV1, KeyRecordV1, KeyRegistryStateV1, KeyRoleV1, PublicKey,
     EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_crypto::consent_v2::ConsentGrantedV2;
+use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use pos_store::{TimelineSignedRangeClaimV1, TimelineSignedRangeReportV1};
 
 #[cfg(test)]
@@ -29,7 +29,7 @@ type RangeVerifier<'a> = dyn FnMut(SeqRange, &[Event], &Anchors) -> RangeResult 
 /// One committed Event of a consent Timeline after the verified read.
 pub(crate) enum ConsentHistoryItem {
     /// A grant whose Event verified, with its structurally decoded policy.
-    Grant(Event, ConsentPolicyV2),
+    Grant(Event, ConsentGrantPolicyV1),
     /// Any other Event, which the authority decodes itself.
     Other(Event),
 }
@@ -79,12 +79,12 @@ fn classify(
     Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
 }
 
-fn grant_of(event: &Event) -> Option<ConsentGrantedV2> {
+fn grant_of(event: &Event) -> Option<ConsentGrantPayloadV1> {
     if event.event_type.as_str() != EVENT_TYPE_CONSENT_GRANTED_V1 {
         return None;
     }
     let payload = event.payload.as_slice();
-    ConsentGrantedV2::from_bytes(payload).ok()
+    ConsentGrantPayloadV1::from_bytes(payload).ok()
 }
 
 fn require_verified(
@@ -128,7 +128,7 @@ fn entry_of(item: &ConsentHistoryItem) -> Result<ConsentHistoryEntry<'_>, Consen
     }
 }
 
-fn grant_matches(event: &Event, policy: &ConsentPolicyV2) -> bool {
+fn grant_matches(event: &Event, policy: &ConsentGrantPolicyV1) -> bool {
     let origin = event.origin.map(|o| o.origin_logical_seq.as_u64());
     event.entity == policy.subject_id
         && event.seq.as_u64() == policy.grant_seq

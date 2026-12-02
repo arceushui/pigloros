@@ -7,7 +7,8 @@ use super::*;
 use crate::{Gateway, GatewayError};
 use pos_core::{
     store::EventStore, CanonicalBytes, ConsentError, ConsentGate, ConsentRevokedV1, EntityId,
-    EventOriginV1, KeyRoleV1, Kind, Seq, TimelineId, EVENT_TYPE_CONSENT_REVOKED_V1,
+    EventOriginV1, KeyRegistrationV1, KeyRoleV1, Kind, Seq, TimelineId,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_store::{memory::MemoryStore, verify_signed_timeline_range_v1};
 
@@ -169,6 +170,23 @@ fn only_events_that_decode_as_a_grant_are_verified() -> TestResult {
 }
 
 #[test]
+fn a_verifier_failure_is_returned_for_a_grant() -> TestResult {
+    let owner = signer(OWNER, 1);
+    let mut ledger = memory_ledger(&[&owner])?;
+    let event = append_grant(&mut ledger, &owner, EntityId::new(), 1)?;
+    assert!(verified(&ledger, vec![event.clone()]).is_ok());
+    let unavailable = |_: SeqRange, _: &[Event], _: &Anchors| -> RangeResult {
+        Err(CoreError::Storage("verifier unavailable".to_owned()))
+    };
+    let failed = verified_history(vec![event], Some(&ledger.registry), unavailable);
+    assert!(matches!(
+        failed,
+        Err(CoreError::Storage(message)) if message == "verifier unavailable"
+    ));
+    Ok(())
+}
+
+#[test]
 fn a_grant_must_name_the_coordinates_of_its_event() -> TestResult {
     let owner = signer(OWNER, 1);
     let mut ledger = memory_ledger(&[&owner])?;
@@ -178,11 +196,11 @@ fn a_grant_must_name_the_coordinates_of_its_event() -> TestResult {
     let accepted = [ConsentHistoryItem::Grant(event.clone(), matching)];
     assert!(history_entries(&accepted).is_ok());
 
-    let other_subject = ConsentPolicyV2 {
+    let other_subject = ConsentGrantPolicyV1 {
         subject_id: EntityId::new(),
         ..matching
     };
-    let other_sequence = ConsentPolicyV2 {
+    let other_sequence = ConsentGrantPolicyV1 {
         grant_seq: 2,
         ..matching
     };
@@ -215,10 +233,22 @@ fn only_owner_signing_identities_of_the_registry_are_anchors() -> TestResult {
     let second = signer(OWNER, 2);
     let stranger = signer("someone-else", 1);
     let attribution = signer_with_role(OWNER, KeyRoleV1::SubjectAttributionSigning, 1);
+    let encryption = signer_with_role(OWNER, KeyRoleV1::SubjectDataEncryption, 1);
+    let keyless = KeyRegistrationV1::new(
+        encryption.identity,
+        encryption.registration().private_material_digest,
+        None,
+    );
     let mut registry = KeyRegistryStateV1::new();
     for registered in [&first, &second, &stranger, &attribution] {
         registry.register_key(registered.registration())?;
     }
+    registry.register_key(keyless)?;
+    let keyless_records = registry
+        .key_records()
+        .filter(|record| record.public_verification_key.is_none())
+        .count();
+    assert_eq!(keyless_records, 1);
     let anchors = owner_anchors(&registry);
     assert_eq!(anchors.len(), 2);
     assert!(anchors.contains(&(first.identity, first.public_key())));
@@ -278,6 +308,13 @@ async fn the_gateway_restores_nothing_from_an_unregistered_signer() -> TestResul
     let (gateway, timeline, restored) = restore(ledger).await;
     assert!(is_store_rejection(&restored));
     assert!(!grant_is_active(&gateway, timeline, subject));
+
+    let owner = signer(OWNER, 1);
+    let mut registered = memory_ledger(&[&owner])?;
+    append_grant(&mut registered, &owner, subject, 1)?;
+    let (gateway, timeline, restored) = restore(registered).await;
+    assert!(restored.is_ok());
+    assert!(grant_is_active(&gateway, timeline, subject));
     Ok(())
 }
 
@@ -291,6 +328,14 @@ async fn the_gateway_refuses_a_grant_for_another_subject_than_its_event() -> Tes
     let (gateway, timeline, restored) = restore(ledger).await;
     assert!(is_coordinate_mismatch(&restored));
     assert!(!grant_is_active(&gateway, timeline, named));
+    assert!(!grant_is_active(&gateway, timeline, subject));
+
+    let mut matching = memory_ledger(&[&owner])?;
+    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
+    matching.append(&owner, subject, GRANT, payload)?;
+    let (gateway, timeline, restored) = restore(matching).await;
+    assert!(restored.is_ok());
+    assert!(grant_is_active(&gateway, timeline, subject));
     Ok(())
 }
 
@@ -305,6 +350,14 @@ async fn the_gateway_refuses_a_grant_for_another_sequence_than_its_event() -> Te
     let (gateway, timeline, restored) = restore(ledger).await;
     assert!(is_coordinate_mismatch(&restored));
     assert!(!grant_is_active(&gateway, timeline, subject));
+
+    let mut aligned = memory_ledger(&[&owner])?;
+    aligned.append(&owner, subject, "world.note.v1", b"first".to_vec())?;
+    let payload = grant_payload(policy(subject, EntityId::new(), 2))?;
+    aligned.append(&owner, subject, GRANT, payload)?;
+    let (gateway, timeline, restored) = restore(aligned).await;
+    assert!(restored.is_ok());
+    assert!(grant_is_active(&gateway, timeline, subject));
     Ok(())
 }
 

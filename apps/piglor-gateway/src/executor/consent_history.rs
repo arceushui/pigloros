@@ -8,7 +8,7 @@ use pos_core::{
     store::{EventReadBounds, SeqRange},
     CoreError, Seq, TimelineId,
 };
-use pos_runtime::ErasureExecutionHostV1;
+use pos_runtime::{ErasureExecutionHostV1, ErasureReadSenderV1};
 use tokio::sync::oneshot;
 
 #[cfg(test)]
@@ -43,16 +43,30 @@ fn host_history(
     timeline: TimelineId,
     bounds: EventReadBounds,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
-    let mut sender = host.read_sender().map_err(host_error_to_core)?;
-    let events = sender
+    host.read_sender()
+        .map_err(host_error_to_core)
+        .and_then(|mut sender| sender_history(&mut sender, timeline, bounds))
+}
+
+fn sender_history(
+    sender: &mut ErasureReadSenderV1<'_>,
+    timeline: TimelineId,
+    bounds: EventReadBounds,
+) -> Result<Vec<ConsentHistoryItem>, CoreError> {
+    sender
         .read_bounded(timeline, HISTORY_RANGE, bounds)
-        .map_err(host_error_to_core)?;
-    let registry = sender.key_registry().map_err(host_error_to_core)?;
-    verified_history(events, registry.as_ref(), |range, events, anchors| {
-        sender
-            .verify_signed_timeline_range(timeline, range, events, anchors, None)
-            .map_err(host_error_to_core)
-    })
+        .map_err(host_error_to_core)
+        .and_then(|events| {
+            let registry = sender.key_registry().map_err(host_error_to_core);
+            registry.map(|registry| (events, registry))
+        })
+        .and_then(|(events, registry)| {
+            verified_history(events, registry.as_ref(), |range, events, anchors| {
+                sender
+                    .verify_signed_timeline_range(timeline, range, events, anchors, None)
+                    .map_err(host_error_to_core)
+            })
+        })
 }
 
 #[cfg(test)]

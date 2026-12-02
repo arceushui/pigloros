@@ -17,7 +17,7 @@ use ciborium::Value;
 
 use crate::{
     consent_authority::{ConsentAuthorityOriginV1, QuarantineLatch},
-    consent_policy::ConsentPolicyV2,
+    consent_policy::ConsentGrantPolicyV1,
     erasure::ErasureReplayClaimV1,
     event::{CanonicalBytes, Kind},
     ids::{EntityId, TimelineId},
@@ -718,8 +718,8 @@ impl From<&ConsentGrantedV1> for GrantFacts {
     }
 }
 
-impl From<&ConsentPolicyV2> for GrantFacts {
-    fn from(policy: &ConsentPolicyV2) -> Self {
+impl From<&ConsentGrantPolicyV1> for GrantFacts {
+    fn from(policy: &ConsentGrantPolicyV1) -> Self {
         Self {
             subject_id: policy.subject_id,
             grantee_id: policy.grantee_id,
@@ -737,8 +737,9 @@ impl From<&ConsentPolicyV2> for GrantFacts {
 /// One entry of a consent history handed to the authority in Timeline Order.
 #[derive(Clone, Copy, Debug)]
 pub enum ConsentHistoryEntry<'event> {
-    /// A grant the host has already authenticated and structurally decoded.
-    Grant(ConsentPolicyV2),
+    /// A grant the host has already authenticated and structurally decoded;
+    /// the authority still checks its bounds.
+    Grant(ConsentGrantPolicyV1),
     /// Any other committed Event of the Timeline, decoded by the authority.
     Event(&'event crate::event::Event),
 }
@@ -964,17 +965,6 @@ impl ConsentAuthority {
         grant: &ConsentGrantedV1,
     ) -> ConsentCapabilityToken {
         self.record_facts(timeline_id, GrantFacts::from(grant))
-    }
-
-    /// Record a grant whose Event the host has authenticated and whose clear
-    /// policy it has decoded, bound to one Timeline.
-    #[must_use]
-    pub fn record_grant_on_timeline_policy(
-        &self,
-        timeline_id: TimelineId,
-        policy: &ConsentPolicyV2,
-    ) -> ConsentCapabilityToken {
-        self.record_facts(timeline_id, GrantFacts::from(policy))
     }
 
     fn record_facts(&self, timeline_id: TimelineId, facts: GrantFacts) -> ConsentCapabilityToken {
@@ -1354,9 +1344,9 @@ fn decode_history_entry(
     entry: &ConsentHistoryEntry<'_>,
 ) -> Result<Option<RestoredConsentEvent>, ConsentCodecError> {
     match entry {
-        ConsentHistoryEntry::Grant(policy) => {
-            Ok(Some(RestoredConsentEvent::Granted(policy.into())))
-        }
+        ConsentHistoryEntry::Grant(policy) => policy
+            .validate()
+            .map(|()| Some(RestoredConsentEvent::Granted(policy.into()))),
         ConsentHistoryEntry::Event(event) => decode_history_event(event),
     }
 }

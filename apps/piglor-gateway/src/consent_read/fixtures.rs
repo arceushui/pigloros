@@ -3,13 +3,15 @@
 use std::sync::Arc;
 
 use pos_core::{
-    clock::WallTime, store::EventStore, CanonicalBytes, ConsentPolicyV2, CoreError, EntityId,
+    clock::WallTime, store::EventStore, CanonicalBytes, ConsentGrantPolicyV1, CoreError, EntityId,
     ErasureContainmentGateV1, Event, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
     KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, Seq, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId,
 };
 use pos_crypto::{
-    consent_v2::{consent_policy_public_header, consent_purpose_plaintext, ConsentGrantedV2},
+    consent_grant::{
+        consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
+    },
     key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
     signing::generate_keypair,
     subject_ciphertext::SubjectCiphertextV1,
@@ -119,8 +121,8 @@ pub(crate) const fn policy(
     subject: EntityId,
     grantee: EntityId,
     grant_seq: u64,
-) -> ConsentPolicyV2 {
-    ConsentPolicyV2 {
+) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: subject,
         grantee_id: grantee,
         purpose_digest: [5; 32],
@@ -135,7 +137,7 @@ pub(crate) const fn policy(
 }
 
 /// The exact payload of an encrypted grant naming `policy`.
-pub(crate) fn grant_payload(policy: ConsentPolicyV2) -> TestResult<Vec<u8>> {
+pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>> {
     let purpose = consent_purpose_plaintext("demo")?;
     let root = SubjectRootKeyV1::from_bytes([7; 32]);
     let wrap = SubjectKeyWrapV1::seal(
@@ -168,6 +170,6 @@ pub(crate) fn grant_payload(policy: ConsentPolicyV2) -> TestResult<Vec<u8>> {
     let header = consent_policy_public_header(&policy)?;
     let ciphertext =
         SubjectCiphertextV1::encrypt(&subkey, 1, &context, &header, "purpose", &purpose)?;
-    let grant = ConsentGrantedV2::new(policy, ciphertext)?;
+    let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
     Ok(grant.as_bytes().to_vec())
 }

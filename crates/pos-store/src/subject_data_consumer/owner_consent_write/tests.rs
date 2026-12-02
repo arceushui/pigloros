@@ -119,7 +119,7 @@ fn the_golden_request_mac_is_the_keyed_hash_of_the_grant_request() -> TestResult
     let key = fixed_mac_key(directory.path())?;
     let mac = |terms: &ConsentGrantTermsV1, purpose: &[u8]| {
         key.request_mac(
-            CONSENT_GRANTED_V2_EVENT_TYPE,
+            CONSENT_GRANTED_V1_EVENT_TYPE,
             &request_plaintext(SUBJECT, terms, purpose),
         )
     };
