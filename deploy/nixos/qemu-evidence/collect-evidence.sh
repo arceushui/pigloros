@@ -475,6 +475,11 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   journalctl --sync || true
   { journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
     --unit='pigloros-attempt-*' || true; } | tail -n 300 >>"${dir}/execute-stderr"
+  # The runtime process's own stdout and stderr, which the unit journals through the stdout
+  # transport; the journal tail above is cut to 300 lines of the units' mixed output.
+  { journalctl --boot --no-pager --output=cat _SYSTEMD_UNIT="${RUNTIME_UNIT}.service" \
+    _TRANSPORT=stdout || true; } | tail -n 2000 >"${dir}/runtime-output"
+  cap_evidence "${dir}/runtime-output"
   # Cut first, so that a noisy stderr cannot lose the stager's status line.
   cap_evidence "${dir}/execute-stderr"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"

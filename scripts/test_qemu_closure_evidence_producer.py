@@ -627,7 +627,8 @@ class ProducerShellTests(unittest.TestCase):
         out = self.base / "out"
         self.shell.out(self.provider_case_script(out, stager="refuses"), COLLECTOR)
         case = out / "provider-cases" / "work-area-exhaustion"
-        self.assertEqual({path.name for path in case.iterdir()}, {"execute-stderr", "leftovers"})
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"execute-stderr", "leftovers", "runtime-output"})
         calls = (self.base / "calls").read_text()
         self.assertNotIn("systemd-run", calls)
         self.assertNotIn("conformance execute", calls)
@@ -639,7 +640,8 @@ class ProducerShellTests(unittest.TestCase):
         self.shell.out(self.provider_case_script(out, stager="wedged", polls=2), COLLECTOR)
         self.assertLess(time.monotonic() - started, 30)
         case = out / "provider-cases" / "work-area-exhaustion"
-        self.assertEqual({path.name for path in case.iterdir()}, {"execute-stderr", "leftovers"})
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"execute-stderr", "leftovers", "runtime-output"})
         # SIGKILL, as the shell reports it.
         self.assertIn("stager exit status 137\n", (case / "execute-stderr").read_text())
         self.assertNotIn("systemd-run", (self.base / "calls").read_text())
@@ -649,7 +651,8 @@ class ProducerShellTests(unittest.TestCase):
         out = self.base / "out"
         self.shell.out(self.provider_case_script(out, start_fails=True), COLLECTOR)
         case = out / "provider-cases" / "work-area-exhaustion"
-        self.assertEqual({path.name for path in case.iterdir()}, {"execute-stderr", "leftovers"})
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"execute-stderr", "leftovers", "runtime-output"})
         calls = (self.base / "calls").read_text()
         self.assertNotIn("conformance execute", calls)
         self.assertIn("systemctl stop", calls)
