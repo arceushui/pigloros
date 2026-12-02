@@ -43,6 +43,9 @@ use crate::{
     problem::{ProblemCodeV1, ProblemV1},
     revision::{canonical_ulid, revision_number},
     scenario_room::digest_bytes,
+    simulated_action::{
+        route::committed_receipt_json, DecisionPreviewActionsV1, LastSimulatedActionV1,
+    },
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
 
@@ -51,7 +54,8 @@ const ADMISSION_RECEIPT_SCHEMA_ID: &str = "urn:pigloros:gateway:v1:schema:admiss
 /// The `$id` of the `DecisionPreview` resource.
 const DECISION_PREVIEW_SCHEMA_ID: &str = "urn:pigloros:gateway:v1:schema:decision-preview";
 /// The `$id` of the committed Event receipt.
-const COMMITTED_RECEIPT_SCHEMA_ID: &str = "urn:pigloros:gateway:v1:schema:committed-event-receipt";
+pub(crate) const COMMITTED_RECEIPT_SCHEMA_ID: &str =
+    "urn:pigloros:gateway:v1:schema:committed-event-receipt";
 /// The route of one preview, followed by its `preview_id`.
 const PREVIEW_ROUTE_PREFIX: &str = "/v1/decision-previews/";
 /// The longest `ExecutionProfileId`.
@@ -282,14 +286,13 @@ struct StateMembersV1 {
     recommendation: Value,
     committed: Value,
     failure: Value,
-    availability: Value,
+    withheld: Vec<Value>,
 }
 
 impl StateMembersV1 {
     /// The members of `state`. Only a `degraded` preview withholds anything:
     /// its Recommendation, erased with an input.
     fn for_state(state: &DecisionPreviewStateV1) -> Self {
-        let available = || json!({"state": "available", "withheld": []});
         let pending = || json!({"status": "pending"});
         match state {
             DecisionPreviewStateV1::Admitted => Self {
@@ -297,7 +300,7 @@ impl StateMembersV1 {
                 recommendation: pending(),
                 committed: Value::Null,
                 failure: Value::Null,
-                availability: available(),
+                withheld: Vec::new(),
             },
             DecisionPreviewStateV1::Committed {
                 result,
@@ -307,34 +310,59 @@ impl StateMembersV1 {
                 recommendation: recommendation_json(recommendation),
                 committed: result_json(*result),
                 failure: Value::Null,
-                availability: available(),
+                withheld: Vec::new(),
             },
             DecisionPreviewStateV1::Failed { code } => Self {
                 state: "failed",
                 recommendation: pending(),
                 committed: Value::Null,
                 failure: json!({"code": code.as_str()}),
-                availability: available(),
+                withheld: Vec::new(),
             },
             DecisionPreviewStateV1::Degraded { result } => Self {
                 state: "degraded",
                 recommendation: json!({"status": "withheld"}),
                 committed: result_json(*result),
                 failure: Value::Null,
-                availability: json!({
-                    "state": "partial",
-                    "withheld": [{"member": "/recommendation", "reason": "deleted"}],
-                }),
+                withheld: vec![withheld_member("/recommendation", "deleted")],
             },
         }
+    }
+}
+
+/// One withheld member of an `availability` report.
+fn withheld_member(member: &str, reason: &str) -> Value {
+    json!({"member": member, "reason": reason})
+}
+
+/// The `availability` report of the withheld members `withheld`.
+pub(crate) fn availability_json(withheld: &[Value]) -> Value {
+    let state = if withheld.is_empty() {
+        "available"
+    } else {
+        "partial"
+    };
+    json!({"state": state, "withheld": withheld})
+}
+
+/// The withheld `/last_action` of a last action the read cannot show.
+pub(crate) fn withheld_last_action(last_action: &LastSimulatedActionV1) -> Option<Value> {
+    match last_action {
+        LastSimulatedActionV1::Absent | LastSimulatedActionV1::Receipt(_) => None,
+        LastSimulatedActionV1::Unavailable => Some(withheld_member("/last_action", "unavailable")),
+        LastSimulatedActionV1::Deleted => Some(withheld_member("/last_action", "deleted")),
     }
 }
 
 /// The `DecisionPreview` resource of `preview` (ADR-140 section 7).
 fn preview_json(preview: &DecisionPreviewV1) -> Value {
     let claim = &preview.claim;
-    let members = StateMembersV1::for_state(&preview.state);
-    json!({
+    let actions = &preview.actions;
+    let mut members = StateMembersV1::for_state(&preview.state);
+    members
+        .withheld
+        .extend(withheld_last_action(&actions.last_action));
+    let resource = json!({
         "schema_id": DECISION_PREVIEW_SCHEMA_ID,
         "id": preview.preview_id.to_string(),
         "generation": preview.state.generation(),
@@ -349,14 +377,14 @@ fn preview_json(preview: &DecisionPreviewV1) -> Value {
             "profile_id": claim.request.profile_id,
             "profile_digest": digest_hex(claim.profile_digest),
         },
-        "availability": members.availability,
+        "availability": availability_json(&members.withheld),
         "state": members.state,
         "inputs": {
             "scenario_room": revision_ref_json(&claim.request.scenario_room),
             "preference": revision_ref_json(&claim.request.preference),
             "option_spec": revision_ref_json(&claim.request.option_spec),
         },
-        "factual_timeline_id": null,
+        "factual_timeline_id": factual_timeline_json(actions),
         "recommendation": members.recommendation,
         "committed": members.committed,
         "failure": members.failure,
@@ -364,7 +392,23 @@ fn preview_json(preview: &DecisionPreviewV1) -> Value {
         "calibration": {"status": "unavailable", "reason": "no-resolved-predictions"},
         "proposals": "inert",
         "actuation": "none",
-    })
+    });
+    with_last_action(resource, &actions.last_action)
+}
+
+/// The `factual_timeline_id` member: the Timeline's ID once opened, else null.
+fn factual_timeline_json(actions: &DecisionPreviewActionsV1) -> Value {
+    actions
+        .factual_timeline_id
+        .map_or(Value::Null, |timeline| json!(timeline.to_string()))
+}
+
+/// `resource` with the `last_action` receipt when the read shows one.
+fn with_last_action(mut resource: Value, last_action: &LastSimulatedActionV1) -> Value {
+    if let LastSimulatedActionV1::Receipt(receipt) = last_action {
+        resource["last_action"] = committed_receipt_json(receipt);
+    }
+    resource
 }
 
 /// The one answer to a preview or input the caller may not use.
@@ -385,19 +429,27 @@ fn quota_retry_after_seconds(left: Duration) -> u64 {
         .max(1)
 }
 
-/// The retryable `429` of a Principal's used per-minute admissions, with
+/// The retryable `429` of a Principal's used per-minute attempts, with
 /// `Retry-After` until its window closes.
-fn quota_exceeded(left: Duration) -> Response {
+pub(crate) fn quota_exceeded_for(detail: &'static str, left: Duration) -> Response {
     let mut response = ProblemV1::new(
         ProblemCodeV1::ResourceLimitExceeded,
         StatusCode::TOO_MANY_REQUESTS,
-        "the Principal used its Decision Preview admissions for this minute",
+        detail,
     )
     .retryable()
     .into_response();
     let value = HeaderValue::from(quota_retry_after_seconds(left));
     response.headers_mut().insert(header::RETRY_AFTER, value);
     response
+}
+
+/// The retryable `429` of a Principal's used per-minute admissions.
+fn quota_exceeded(left: Duration) -> Response {
+    quota_exceeded_for(
+        "the Principal used its Decision Preview admissions for this minute",
+        left,
+    )
 }
 
 /// A store failure (ADR-140 P34): a host or store that cannot answer now is
@@ -415,7 +467,7 @@ fn preview_store_failure(error: CoreError) -> Response {
 }
 
 /// The problem of one refused Decision Preview operation (ADR-140 section 9).
-fn preview_problem(error: DecisionPreviewErrorV1) -> Response {
+pub(crate) fn preview_problem(error: DecisionPreviewErrorV1) -> Response {
     use ProblemCodeV1 as Code;
     let (code, status, detail, retryable) = match error {
         DecisionPreviewErrorV1::Gateway(error) => return error.into_response(),

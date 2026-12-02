@@ -51,7 +51,6 @@ def problem_code(baseline: dict) -> dict:
 UNROUTED_PATHS = Path(__file__).resolve().parent / "data/gateway_unrouted_paths.json"
 TIMELINES = "/v1/timelines"
 EVENTS = "/v1/timelines/{timeline_id}/events"
-PREVIEW_ACTIONS = "/v1/decision-previews/{preview_id}/actions"
 ENSEMBLES = "/v1/decision-previews/{preview_id}/ensembles"
 PREVIEW_EVIDENCE = "/v1/decision-previews/{preview_id}/evidence"
 
@@ -264,15 +263,15 @@ class CheckGatewayContractTest(unittest.TestCase):
         examples = [
             (name, item)
             for name, item in checker.load_examples()
-            if item["operation_id"] != "submitSimulatedAction"
+            if item["operation_id"] not in ("createEnsemble", "getEnsemble")
             or item["response"]["status"] < 400
         ]
-        with self.assertRaisesRegex(checker.ContractError, "family simulated-action"):
+        with self.assertRaisesRegex(checker.ContractError, "family ensemble"):
             checker.check_examples(contract(), examples)
 
     def test_a_draft_mutation_without_an_idempotency_key_is_rejected(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][PREVIEW_ACTIONS]["post"]["parameters"] = [
+        document["paths"][ENSEMBLES]["post"]["parameters"] = [
             {"$ref": "#/components/parameters/PreviewId"}
         ]
         with self.assertRaisesRegex(checker.ContractError, "requires Idempotency-Key"):
@@ -287,15 +286,15 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_draft_operation_must_be_structurally_draft(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][PREVIEW_ACTIONS]["post"]["x-pigloros-owner"] = "internal-ticket"
+        document["paths"][ENSEMBLES]["post"]["x-pigloros-owner"] = "internal-ticket"
         with self.assertRaisesRegex(checker.ContractError, "exposes internal ticket ownership"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][PREVIEW_ACTIONS]["post"]["description"] = "Submit an action."
+        document["paths"][ENSEMBLES]["post"]["description"] = "Admit an ensemble."
         with self.assertRaisesRegex(checker.ContractError, "does not start with Draft"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][PREVIEW_ACTIONS]["post"]["tags"] = []
+        document["paths"][ENSEMBLES]["post"]["tags"] = []
         with self.assertRaisesRegex(checker.ContractError, "one family tag"):
             checker.check_description(contract(document=document))
 
@@ -325,7 +324,7 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_draft_operation_reaching_an_unmarked_schema_is_rejected(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        del document["components"]["schemas"]["SimulatedActionRequest"]["x-pigloros-maturity"]
+        del document["components"]["schemas"]["CreateEnsembleRequest"]["x-pigloros-maturity"]
         with self.assertRaisesRegex(checker.ContractError, "neither Draft nor served"):
             checker.check_description(contract(document=document))
 
@@ -813,8 +812,8 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        request = document["components"]["schemas"]["SimulatedActionRequest"]["properties"]
-        request["observed_seq"]["type"] = "number"
+        request = document["components"]["schemas"]["CreateEnsembleRequest"]["properties"]
+        request["horizon_ticks"]["type"] = "number"
         with self.assertRaisesRegex(checker.ContractError, "JSON number"):
             checker.check_description(contract(document=document))
         subject = contract()
@@ -837,8 +836,14 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_draft_creation_answers_a_closed_or_enveloped_body(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        answer = document["paths"][PREVIEW_ACTIONS]["post"]["responses"]["201"]["content"]
-        answer["application/json"]["schema"] = {"$ref": "#/components/schemas/ActionRequest"}
+        document["paths"][ENSEMBLES]["post"]["responses"]["201"] = {
+            "description": "A synthetic creation answer: no Draft operation answers 201.",
+            "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/ActionRequest"}
+                }
+            },
+        }
         with self.assertRaisesRegex(checker.ContractError, "closed or enveloped"):
             checker.check_description(contract(document=document))
 
