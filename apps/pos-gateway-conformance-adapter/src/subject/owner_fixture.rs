@@ -1,4 +1,3 @@
-#![cfg(feature = "test-support")]
 //! The fixture owner of the `authorized-consented` and `authorized-rooms` compositions.
 //!
 //! A Local Principal document with consents provisions in two phases, and the owner process

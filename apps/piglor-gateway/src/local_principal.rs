@@ -328,7 +328,7 @@ impl LocalPrincipalProvisionV1 {
         .map_err(|_| LocalPrincipalErrorV1::Invalid)?;
         let expected = consent.map_or(Ok(Vec::new()), expected_consents)?;
         let (_, registry) = authority_for((&grant, &grant), &[], Vec::new())
-            .map_err(|_| LocalPrincipalErrorV1::Invalid)?;
+            .or(Err(LocalPrincipalErrorV1::Invalid))?;
         Ok(Self {
             grant,
             registry,
@@ -5160,7 +5160,11 @@ mod tests {
         let timeline = local_principal_consent_timeline();
         assert!(host.command_sender()?.records_timeline(timeline)?);
         host.freeze_timeline_for_test(timeline);
-        assert!(provision_next_phase(&mut host, &consented_provision()?).is_err());
+        let refused = refusal(provision_next_phase(&mut host, &consented_provision()?));
+        assert_eq!(
+            refused,
+            refusal_of(Some(LocalPrincipalErrorV1::Unavailable))
+        );
         assert!(host.command_sender()?.records_timeline(timeline)?);
         Ok(())
     }

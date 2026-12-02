@@ -14,7 +14,6 @@ use pos_reference::profile::{NamespacedFailure, ProviderKey};
 
 mod erasure_fixture;
 mod execute;
-#[cfg(feature = "test-support")]
 mod owner_fixture;
 mod payload;
 mod schema_digests;

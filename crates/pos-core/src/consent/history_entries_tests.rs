@@ -96,6 +96,45 @@ fn the_policy_form_records_a_session_for_its_clear_fields() {
 }
 
 #[test]
+fn a_policy_outside_the_grant_bounds_is_refused_and_restores_nothing() -> TestResult {
+    let authority = ConsentAuthority::new();
+    let timeline = TimelineId::new();
+    let valid = policy();
+    let nil = EntityId::from_ulid(ulid::Ulid::nil());
+    let invalid = [
+        ConsentGrantPolicyV1 {
+            subject_id: nil,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            grantee_id: nil,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            modalities: 0x10,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            min_geo_resolution: 2,
+            ..valid
+        },
+        ConsentGrantPolicyV1 {
+            grant_seq: 0,
+            ..valid
+        },
+    ];
+    for bad in invalid {
+        let refused = restore_grant(&authority, timeline, bad);
+        assert_eq!(refused, Err(ConsentCodecError::FieldOutOfBounds));
+        let none = session_token(&authority, timeline, bad.subject_id);
+        assert_eq!(none, Err(ConsentError::NoConsent));
+    }
+    restore_grant(&authority, timeline, valid)?;
+    assert!(session_token(&authority, timeline, valid.subject_id).is_ok());
+    Ok(())
+}
+
+#[test]
 fn entries_restore_a_verified_grant_and_apply_a_revocation_event() -> TestResult {
     let authority = ConsentAuthority::new();
     let timeline = TimelineId::new();
@@ -262,5 +301,15 @@ fn events_outside_the_consent_namespace_are_ignored() -> TestResult {
     ];
     authority.restore_from_history_entries(timeline, &entries)?;
     session_token(&authority, timeline, policy.subject_id)?;
+
+    let consent_kind = event(
+        "consent.unknown.v1",
+        policy.subject_id,
+        CanonicalBytes::from_static(b"refused"),
+        1,
+    );
+    let entries = [ConsentHistoryEntry::Event(&consent_kind)];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::WrongVersion));
     Ok(())
 }
