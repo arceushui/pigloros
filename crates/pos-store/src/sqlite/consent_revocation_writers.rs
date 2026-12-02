@@ -17,6 +17,7 @@
 //!
 //! Everything here stays test-support gated until owner activation.
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use pos_core::{
@@ -161,9 +162,26 @@ fn exact<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Refusal> {
     <[u8; N]>::try_from(bytes).map_err(|_| Refusal::Corrupt)
 }
 
-/// A stored integer that must not be negative.
-fn unsigned(value: i64) -> Result<u64, Refusal> {
-    u64::try_from(value).map_err(|_| Refusal::Corrupt)
+/// A stored integer that must be at least one.
+fn positive(value: i64) -> Result<u64, Refusal> {
+    u64::try_from(value)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .map(NonZeroU64::get)
+        .ok_or(Refusal::Corrupt)
+}
+
+/// The generation, grant sequence and requested fence a row stores.
+fn decode_counters(
+    generation: i64,
+    grant_seq: i64,
+    requested_fence: i64,
+) -> Result<(u64, u64, u64), Refusal> {
+    Ok((
+        positive(generation)?,
+        positive(grant_seq)?,
+        positive(requested_fence)?,
+    ))
 }
 
 /// `Ok` when `condition` holds, else `refusal`.
@@ -285,8 +303,9 @@ impl JournalRow {
             abort_reason,
             event_id,
         ) = raw;
+        let (generation, grant_seq, requested_fence) =
+            decode_counters(generation, grant_seq, requested_fence)?;
         let request = decode_request(&timeline, &subject, &grantee, grant_seq)?;
-        let (generation, requested_fence) = (unsigned(generation)?, unsigned(requested_fence)?);
         Ok(Self {
             operation_id: ConsentRevocationOperationIdV1::from_bytes(exact(&operation_id)?),
             generation,
@@ -321,13 +340,13 @@ fn decode_request(
     timeline: &str,
     subject: &str,
     grantee: &str,
-    grant_seq: i64,
+    grant_seq: u64,
 ) -> Result<ConsentRevocationRequestV1, Refusal> {
     Ok(ConsentRevocationRequestV1 {
         timeline: parse_timeline_id(timeline).map_err(|_| Refusal::Corrupt)?,
         subject_id: parse_entity_id(subject).map_err(|_| Refusal::Corrupt)?,
         grantee_id: parse_entity_id(grantee).map_err(|_| Refusal::Corrupt)?,
-        grant_seq: unsigned(grant_seq)?,
+        grant_seq,
     })
 }
 
@@ -530,7 +549,13 @@ fn restamp_pending(
     generation: ConsentLeaseGenerationV1,
 ) -> Result<Option<ConsentRevocationOperationIdV1>, Refusal> {
     fence(conn, generation)
-        .and_then(|()| journal_rows(conn, "generation > ?1", &[sql_integer(generation.get())]))
+        .and_then(|()| {
+            journal_rows(
+                conn,
+                "generation > ?1 OR generation < 1",
+                &[sql_integer(generation.get())],
+            )
+        })
         .and_then(|later| require(later == 0, Refusal::Corrupt))
         .and_then(|()| journal_rows(conn, "1", &[]))
         .and_then(|rows| require(rows <= 2, Refusal::Corrupt))
