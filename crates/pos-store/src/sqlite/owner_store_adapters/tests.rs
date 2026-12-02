@@ -75,7 +75,7 @@ fn bound_store(directory: &Path) -> TestResult<SqliteStore> {
     Ok(store)
 }
 
-fn register_pending_destruction(store: &mut SqliteStore, identity: KeyIdentityV1) -> TestResult {
+fn pending_registry(identity: KeyIdentityV1) -> TestResult<KeyRegistryStateV1> {
     let mut registry = KeyRegistryStateV1::new();
     registry.register_key(KeyRegistrationV1::new(identity, digest(9), None))?;
     registry.register_key(KeyRegistrationV1::new(
@@ -83,7 +83,11 @@ fn register_pending_destruction(store: &mut SqliteStore, identity: KeyIdentityV1
         digest(8),
         None,
     ))?;
-    store.save_key_registry(&registry)?;
+    Ok(registry)
+}
+
+fn register_pending_destruction(store: &mut SqliteStore, identity: KeyIdentityV1) -> TestResult {
+    store.save_key_registry(&pending_registry(identity)?)?;
     store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
         identity,
         digest(9),
