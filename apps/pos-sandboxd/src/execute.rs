@@ -55,10 +55,11 @@ use std::time::{Duration, Instant};
 use futures_util::future::{join, select, Either};
 use futures_util::TryFutureExt as _;
 use pos_reference::sandbox_provider_protocol::{
-    CancelSource, LaunchFailure, LocalNetworkAdmission, LocalNetworkTermination,
-    NetworkCaptureStore, NetworkCaptureStoreError, NetworkEndpointConnector, NetworkExchangePlan,
-    NetworkExchangeTranscript, ReplayedNetworkExchange, SandboxExecutionMode,
-    SandboxProviderProtocolError, StartJobResult, WATCHDOG_GRACE_NS,
+    AttemptEvidenceProfile, CancelSource, LaunchFailure, LocalNetworkAdmission,
+    LocalNetworkTermination, NetworkCaptureStore, NetworkCaptureStoreError,
+    NetworkEndpointConnector, NetworkExchangePlan, NetworkExchangeTranscript,
+    ReplayedNetworkExchange, SandboxExecutionMode, SandboxProviderProtocolError, StartJobResult,
+    WATCHDOG_GRACE_NS,
 };
 use rustix::time::{clock_gettime, ClockId};
 use tokio::sync::watch;
@@ -1345,6 +1346,7 @@ where
             inputs,
             attempt.system_call_filter(),
             &service_limits,
+            AttemptEvidenceProfile::Historical,
         ),
         watchdog: service_limits.watchdog(),
         attempt,

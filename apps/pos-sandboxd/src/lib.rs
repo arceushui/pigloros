@@ -524,6 +524,8 @@ enum SystemdDynamicPropertyKind {
     ExtraFileDescriptors,
     TemporaryFileSystem,
     ExecStart,
+    ExecStopPost,
+    TimeoutStop,
     StandardInputFileDescriptor,
     StandardOutputFileDescriptor,
     StandardErrorFileDescriptor,
@@ -564,6 +566,8 @@ impl SystemdDynamicPropertyKind {
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",
+            Self::ExecStopPost => "ExecStopPost",
+            Self::TimeoutStop => "TimeoutStopUSec",
             Self::StandardInputFileDescriptor => "StandardInputFileDescriptor",
             Self::StandardOutputFileDescriptor => "StandardOutputFileDescriptor",
             _ => "StandardErrorFileDescriptor",

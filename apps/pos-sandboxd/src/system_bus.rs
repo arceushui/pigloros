@@ -23,7 +23,9 @@ use crate::{
     TransientUnitRequest, TransientUnitRequestError,
 };
 use crate::{SystemdDynamicPropertyKind, SystemdOperatingLimitProperty};
-use pos_reference::sandbox_provider_protocol::{LaunchFailure, StartJobResult};
+use pos_reference::sandbox_provider_protocol::{
+    AttemptEvidenceProfile, LaunchFailure, StartJobResult,
+};
 
 const START_JOB_MODE: &str = "fail";
 // A stop must displace a conflicting queued start job for the same attempt unit.
@@ -256,6 +258,7 @@ pub struct SystemdVerifiedStart {
     requested_readback: Vec<SystemdTransientUnitReadback>,
     manager_readback: SystemdManagerReadback,
     requested: Vec<crate::RequestedConfigurationProperty>,
+    profile: AttemptEvidenceProfile,
 }
 
 impl SystemdVerifiedStart {
@@ -316,6 +319,7 @@ impl SystemdVerifiedStart {
                 "",
             ),
             requested: Vec::new(),
+            profile: AttemptEvidenceProfile::Historical,
         })
     }
 }
@@ -335,6 +339,7 @@ impl crate::RequestedConfiguration for SystemdVerifiedStart {
             &self.requested,
             &self.requested_readback,
             &self.manager_readback,
+            self.profile,
         )
     }
 }
@@ -1030,6 +1035,7 @@ async fn verify_service(
             root_image_policy,
         ),
         requested: request.requested_configuration(),
+        profile: request.profile(),
     })
 }
 
@@ -1140,6 +1146,15 @@ async fn read_last_property(
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
             SystemdTransientUnitReadbackValue::ExecCommands(requested_commands(commands))
         }),
+        SystemdDynamicPropertyKind::ExecStopPost => {
+            service.exec_stop_post().await.map(|commands| {
+                SystemdTransientUnitReadbackValue::ExecCommands(requested_commands(commands))
+            })
+        }
+        SystemdDynamicPropertyKind::TimeoutStop => service
+            .timeout_stop_u_sec()
+            .await
+            .map(SystemdTransientUnitReadbackValue::U64),
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await

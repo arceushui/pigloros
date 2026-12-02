@@ -901,6 +901,7 @@ mod tests {
                 "",
             ),
             requested: Vec::new(),
+            profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
         })
     }
 

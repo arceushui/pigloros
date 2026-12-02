@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    LaunchParameters, SandboxLimit, SandboxProviderProtocolError,
+    AttemptEvidenceProfile, LaunchParameters, SandboxLimit, SandboxProviderProtocolError,
 };
 use zbus::{Fd, OwnedFd};
 
@@ -994,6 +994,7 @@ pub enum TransientUnitRequestError {
 pub struct TransientUnitRequest {
     properties: Vec<SystemdTransientUnitProperty>,
     system_call_filter: SystemCallFilter,
+    profile: AttemptEvidenceProfile,
 }
 
 impl TransientUnitRequest {
@@ -1018,6 +1019,7 @@ impl TransientUnitRequest {
         inputs: TransientUnitLaunchInputs,
         system_call_filter: SystemCallFilter,
         service_limits: &SystemdServiceLimits,
+        profile: AttemptEvidenceProfile,
     ) -> Self {
         let TransientUnitLaunchInputs {
             root_directory,
@@ -1107,10 +1109,33 @@ impl TransientUnitRequest {
             &invocation,
             stdio,
         ));
+        if profile == AttemptEvidenceProfile::SystemdTerminalHold {
+            properties.extend(Self::terminal_hold_properties());
+        }
         Self {
             properties,
             system_call_filter,
+            profile,
         }
+    }
+
+    fn terminal_hold_properties() -> [SystemdTransientUnitProperty; 2] {
+        [
+            SystemdTransientUnitProperty::new(
+                SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
+                SystemdTransientUnitValue::ExecCommands(vec![Self::terminal_hold_command()]),
+            ),
+            SystemdTransientUnitProperty::new(
+                SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::TimeoutStop),
+                SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                    Self::TERMINAL_STOP_TIMEOUT_USEC,
+                )),
+            ),
+        ]
+    }
+
+    pub(crate) const fn profile(&self) -> AttemptEvidenceProfile {
+        self.profile
     }
 
     /// Return the complete ordered requested-state property sequence.
