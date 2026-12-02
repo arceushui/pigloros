@@ -6,9 +6,10 @@
 //!
 //! 1. the owner consent permit presented by the caller must be the one bound
 //!    to the store; a store that binds the Gateway permit instead, or none,
-//!    refuses;
+//!    refuses; so does a request that is not a first grant;
 //! 2. the erasure fence rows and the generic visibility check of the Timeline;
-//! 3. the signing identity must be the owner-process identity;
+//! 3. the signing identity must be the owner-process identity, and the
+//!    encryption identity must be the request subject's own;
 //! 4. the key registry re-read in the transaction must equal the one the
 //!    write API read before its reservation;
 //! 5. the receipt lookup: an equal request digest answers `Duplicate`, a
@@ -17,7 +18,8 @@
 //!    finalized context, signed and verified, and the Event and its receipt
 //!    are written.
 //!
-//! A grant has no predecessor, so there is no predecessor check. The payload
+//! A grant has no predecessor: the request must carry the grant Event type as
+//! its field tag and no expected predecessor. The payload
 //! is prepared inside the transaction because the grant sequence it carries
 //! must equal the logical sequence the committed Event receives. The gates
 //! and the writers are the ones of the subject-data append; only the permit
@@ -27,7 +29,11 @@ use pos_core::{
     CanonicalBytes, EntityId, Event, EventDraft, EventStore, KeyRegistryStateV1, Kind,
     OwnerConsentV2PermitV1, TimelineEventEnvelopeInputV1,
 };
-use pos_crypto::consent_v2::{ConsentGrantedV2, CONSENT_GRANTED_V2_EVENT_TYPE};
+use pos_crypto::consent_grant::{
+    ConsentGrantPayloadV1, ConsentGrantPolicyV1, CONSENT_GRANTED_V1_EVENT_TYPE,
+};
+use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
+use pos_crypto::subject_key::subject_owner_id;
 
 use super::erasure_fence_rows::require_no_erasure_fence_rows;
 use super::owner_subject_append::{
@@ -88,6 +94,7 @@ fn run_gates(
     callbacks: OwnerAppendCallbacksV1<'_>,
 ) -> Result<SubjectDataAppendOutcomeV1, SubjectDataConsumerErrorV1> {
     require_owner_permit(store, gate.permit)
+        .and_then(|()| require_first_grant(request))
         .and_then(|()| {
             require_no_erasure_fence_rows(&store.conn, request.timeline)
                 .map_err(|_| SubjectDataConsumerErrorV1::AppendRefused)
@@ -98,6 +105,7 @@ fn run_gates(
                 .map_err(|_| SubjectDataConsumerErrorV1::AppendRefused)
         })
         .and_then(|()| require_owner_signing_identity(authority.authorization.signing_identity))
+        .and_then(|()| require_subject_encryption(request.subject, authority))
         .and_then(|()| reread_registry(&store.conn, &authority.registry))
         .and_then(|registry| {
             receipt_gate(&store.conn, request).and_then(|duplicate| match duplicate {
@@ -127,6 +135,31 @@ fn require_owner_permit(
     }
 }
 
+/// Gate 1: a grant is the first Event of its own type, with no predecessor.
+fn require_first_grant(
+    request: &OwnerSubjectAppendRequestV1<'_>,
+) -> Result<(), SubjectDataConsumerErrorV1> {
+    let first = request.expected_predecessor.is_none();
+    if first && request.field_tag == CONSENT_GRANTED_V1_EVENT_TYPE {
+        Ok(())
+    } else {
+        Err(SubjectDataConsumerErrorV1::AppendRefused)
+    }
+}
+
+/// Gate 3: the encryption identity must be the request subject's own.
+fn require_subject_encryption(
+    subject: EntityId,
+    authority: &OwnerAppendAuthorityV1,
+) -> Result<(), SubjectDataConsumerErrorV1> {
+    let owner = authority.authorization.encryption_identity.owner_id;
+    if subject_owner_id(subject).is_ok_and(|expected| expected == owner.as_str()) {
+        Ok(())
+    } else {
+        Err(SubjectDataConsumerErrorV1::AppendRefused)
+    }
+}
+
 /// Gate 6: authorize, finalize, prepare the payload, sign, verify, append and insert the receipt.
 fn commit_grant(
     store: &mut SqliteStore,
@@ -142,7 +175,7 @@ fn commit_grant(
     let authorization = &authority.authorization;
     let draft = EventDraft::new(
         request.subject,
-        Kind::new(CONSENT_GRANTED_V2_EVENT_TYPE),
+        Kind::new(CONSENT_GRANTED_V1_EVENT_TYPE),
         CanonicalBytes::from_static(&[]),
     );
     crate::authorize_prepared_subject_append(&mut registry, authorization)
@@ -159,7 +192,15 @@ fn commit_grant(
             .ok()
             .and_then(|context| prepare_payload(&context.input).map(|payload| (context, payload)))
             .filter(|(context, payload)| {
-                payload_matches_grant(payload, &context.input, (request.subject, grantee))
+                payload_matches_grant(
+                    payload,
+                    &context.input,
+                    (
+                        request.subject,
+                        grantee,
+                        authorization.encryption_identity.epoch,
+                    ),
+                )
             })
             .and_then(|(context, payload)| {
                 crate::finalize_timeline_signing_event(context, payload, store.hasher.as_ref()).ok()
@@ -190,18 +231,37 @@ fn commit_grant(
         .ok_or(SubjectDataConsumerErrorV1::AppendRefused)
 }
 
-/// The prepared payload must be a grant of the subject to the grantee at the Event's own sequence.
+/// The prepared payload must be a grant of the subject to the grantee, sealed
+/// under the authorized epoch in the Event's own context.
 fn payload_matches_grant(
     payload: &CanonicalBytes,
     input: &TimelineEventEnvelopeInputV1,
+    (subject, grantee, epoch): (EntityId, EntityId, u64),
+) -> bool {
+    ConsentGrantPayloadV1::from_bytes(payload.as_slice()).is_ok_and(|grant| {
+        policy_matches(grant.policy(), input, (subject, grantee))
+            && purpose_matches(grant.encrypted_purpose(), input, epoch)
+    })
+}
+
+fn policy_matches(
+    policy: &ConsentGrantPolicyV1,
+    input: &TimelineEventEnvelopeInputV1,
     (subject, grantee): (EntityId, EntityId),
 ) -> bool {
-    ConsentGrantedV2::from_bytes(payload.as_slice()).is_ok_and(|grant| {
-        let policy = grant.policy();
-        policy.subject_id == subject
-            && policy.grantee_id == grantee
-            && policy.grant_seq == input.origin_logical_seq.as_u64()
-    })
+    policy.subject_id == subject
+        && policy.grantee_id == grantee
+        && policy.grant_seq == input.origin_logical_seq.as_u64()
+}
+
+fn purpose_matches(
+    purpose: &SubjectCiphertextV1,
+    input: &TimelineEventEnvelopeInputV1,
+    epoch: u64,
+) -> bool {
+    purpose.origin_timeline_id() == input.origin_timeline_id
+        && purpose.event_id() == input.event_id
+        && purpose.epoch() == epoch
 }
 
 #[cfg(test)]

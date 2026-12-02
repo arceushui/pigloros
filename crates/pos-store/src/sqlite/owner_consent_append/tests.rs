@@ -9,14 +9,17 @@ use std::sync::Arc;
 
 use pos_core::owner_consent_v2_permit::mint_owner_consent_v2_permit;
 use pos_core::{
-    ConsentAuthority, ErasureContainmentGateV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1,
-    PreparedSubjectAppendAuthorizationV1, Seq, TimelineEventEnvelopeV1, TimelineId,
+    ConsentAuthority, ErasureContainmentGateV1, EventId, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1,
+    OwnerIdV1, PreparedSubjectAppendAuthorizationV1, Seq, Signature, TimelineEventEnvelopeV1,
+    TimelineId,
 };
-use pos_crypto::consent_v2::{consent_purpose_digest, consent_purpose_plaintext, ConsentPolicyV2};
+use pos_crypto::consent_grant::{
+    consent_purpose_digest, consent_purpose_plaintext, ConsentGrantPolicyV1,
+};
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
-use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
+use pos_crypto::subject_ciphertext::{SubjectCiphertextV1, MAX_SUBJECT_NONCE_COUNTER};
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
     SubjectPrfOutputV1, SubjectRootKeyV1,
@@ -81,10 +84,14 @@ fn private_directory() -> TestResult<tempfile::TempDir> {
 }
 
 fn subject_wrap(subject: EntityId) -> TestResult<SubjectKeyWrapV1> {
+    subject_wrap_at(subject, 1)
+}
+
+fn subject_wrap_at(subject: EntityId, epoch: u64) -> TestResult<SubjectKeyWrapV1> {
     Ok(SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
             subject_id: subject,
-            epoch: 1,
+            epoch,
             rp_id: "localhost".to_owned(),
             credential_id: pattern::<16>(0x12).to_vec(),
             prf_input: pattern(0x13),
@@ -101,12 +108,20 @@ fn root_digest() -> pos_core::Hash {
     SubjectRootKeyV1::from_bytes(pattern(0x10)).material_digest()
 }
 
-fn encryption_identity() -> TestResult<KeyIdentityV1> {
+fn other_root_digest() -> pos_core::Hash {
+    SubjectRootKeyV1::from_bytes(pattern(0x50)).material_digest()
+}
+
+fn encryption_identity_of(subject: EntityId) -> TestResult<KeyIdentityV1> {
     Ok(KeyIdentityV1::new(
-        OwnerIdV1::new(subject_owner_id(SUBJECT)?)?,
+        OwnerIdV1::new(subject_owner_id(subject)?)?,
         KeyRoleV1::SubjectDataEncryption,
         1,
     ))
+}
+
+fn encryption_identity() -> TestResult<KeyIdentityV1> {
+    encryption_identity_of(SUBJECT)
 }
 
 fn signing(owner: &'static str) -> Identity {
@@ -118,7 +133,12 @@ fn signing(owner: &'static str) -> Identity {
 }
 
 /// An ordinary store holding the registry and one Timeline, closed and installed as an owner store.
-fn installed_directory(owner: &Identity) -> TestResult<(tempfile::TempDir, TimelineId)> {
+///
+/// The registry always holds the other subject's encryption key; the subject's own only on request.
+fn installed_directory(
+    owner: &Identity,
+    with_subject_key: bool,
+) -> TestResult<(tempfile::TempDir, TimelineId)> {
     let directory = private_directory()?;
     let path = directory.path().join(MAIN);
     let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
@@ -132,10 +152,17 @@ fn installed_directory(owner: &Identity) -> TestResult<(tempfile::TempDir, Timel
         Some(owner.0.public_verification_key()),
     ))?;
     registry.register_key(KeyRegistrationV1::new(
-        encryption_identity()?,
-        root_digest(),
+        encryption_identity_of(OTHER)?,
+        other_root_digest(),
         None,
     ))?;
+    if with_subject_key {
+        registry.register_key(KeyRegistrationV1::new(
+            encryption_identity()?,
+            root_digest(),
+            None,
+        ))?;
+    }
     store.save_key_registry(&registry)?;
     let timeline = store.create_timeline("consent")?.id();
     drop(store);
@@ -163,8 +190,12 @@ struct World {
 }
 
 fn world_as(owner_name: &'static str) -> TestResult<World> {
+    world_with(owner_name, true)
+}
+
+fn world_with(owner_name: &'static str, with_subject_key: bool) -> TestResult<World> {
     let owner = signing(owner_name);
-    let (directory, timeline) = installed_directory(&owner)?;
+    let (directory, timeline) = installed_directory(&owner, with_subject_key)?;
     let state = private_directory()?;
     let key_path = state.path().join(APPEND_MAC_KEY_FILE_NAME);
     std::fs::write(&key_path, [7; 32])?;
@@ -410,7 +441,7 @@ fn a_grant_commits_at_its_own_sequence_and_seals_the_purpose() -> TestResult {
         assert_eq!(origin.origin_logical_seq, Seq::from_u64(sequence));
         assert_eq!(origin.origin_timeline_id, world.timeline);
         assert_eq!(event.signature_identity, Some(world.owner.1));
-        let payload = ConsentGrantedV2::from_bytes(event.payload.as_slice())?;
+        let payload = ConsentGrantPayloadV1::from_bytes(event.payload.as_slice())?;
         let policy = payload.policy();
         assert_eq!(policy.grant_seq, sequence);
         assert_eq!((policy.subject_id, policy.grantee_id), (SUBJECT, GRANTEE));
@@ -439,13 +470,13 @@ fn a_grant_commits_at_its_own_sequence_and_seals_the_purpose() -> TestResult {
         assert_eq!(*plaintext, purpose);
     }
     assert_eq!(
-        ConsentGrantedV2::from_bytes(first.payload.as_slice())?
+        ConsentGrantPayloadV1::from_bytes(first.payload.as_slice())?
             .encrypted_purpose()
             .counter(),
         BOOTSTRAP_START
     );
     assert_eq!(
-        ConsentGrantedV2::from_bytes(second.payload.as_slice())?
+        ConsentGrantPayloadV1::from_bytes(second.payload.as_slice())?
             .encrypted_purpose()
             .counter(),
         BOOTSTRAP_START + 1
@@ -730,50 +761,214 @@ impl SubjectNonceReservationPortV1 for FixedCounter {
 fn a_counter_not_above_the_last_one_used_is_refused() -> TestResult {
     let mut world = world()?;
     let mut store = world.open()?;
-    let mut port = FixedCounter(7);
-    let first = append_with(parts_with(&mut world, &mut port), &mut store, &grant(0));
-    committed(first)?;
-    let again = append_with(parts_with(&mut world, &mut port), &mut store, &grant(1));
-    assert_eq!(again, Err(Refusal::NonceReservationRefused));
-    port.0 = 8;
-    let next = append_with(parts_with(&mut world, &mut port), &mut store, &grant(1));
-    committed(next)?;
+    let mut port = FixedCounter(0);
+    for (counter, commits) in [(0, false), (7, true), (6, false), (7, false), (8, true)] {
+        port.0 = counter;
+        let outcome = append_with(parts_with(&mut world, &mut port), &mut store, &grant(1));
+        if commits {
+            committed(outcome)?;
+        } else {
+            assert_eq!(outcome, Err(Refusal::NonceReservationRefused));
+        }
+    }
     assert_eq!(count(&mut store, GRANT_EVENTS)?, 2);
     closed(store)
 }
 
-/// How a callback's payload differs from the grant the request names.
+#[test]
+fn a_counter_above_the_sealing_bound_is_refused_after_the_reservation() -> TestResult {
+    let mut world = world()?;
+    let mut store = world.open()?;
+    let mut port = FixedCounter(MAX_SUBJECT_NONCE_COUNTER);
+    let first = append_with(parts_with(&mut world, &mut port), &mut store, &grant(0));
+    committed(first)?;
+    port.0 = MAX_SUBJECT_NONCE_COUNTER + 1;
+    assert_eq!(
+        append_with(parts_with(&mut world, &mut port), &mut store, &grant(1)),
+        Err(Refusal::AppendRefused)
+    );
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 1);
+    closed(store)
+}
+
+/// A reservation port that refuses every counter.
+struct Refusing;
+
+impl SubjectNonceReservationPortV1 for Refusing {
+    fn reserve_data_counter(
+        &mut self,
+        _identity: KeyIdentityV1,
+        _root_material_digest: pos_core::Hash,
+    ) -> Result<u64, Refusal> {
+        Err(Refusal::NonceReservationRefused)
+    }
+
+    fn reserve_bootstrap_counter(
+        &mut self,
+        _identity: KeyIdentityV1,
+        _root_material_digest: pos_core::Hash,
+    ) -> Result<u64, Refusal> {
+        Err(Refusal::NonceReservationRefused)
+    }
+}
+
+#[test]
+fn a_refused_reservation_commits_nothing() -> TestResult {
+    let mut world = world()?;
+    let mut store = world.open()?;
+    let outcome = append_with(parts_with(&mut world, &mut Refusing), &mut store, &grant(0));
+    assert_eq!(outcome, Err(Refusal::NonceReservationRefused));
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 0);
+    committed(append(&mut world, &mut store, &grant(0)))?;
+    closed(store)
+}
+
+#[test]
+fn the_volatile_ledger_reserves_only_for_the_encryption_role() -> TestResult {
+    let mut world = world()?;
+    let signing_role = KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(SUBJECT)?)?,
+        KeyRoleV1::TimelineIntegritySigning,
+        1,
+    );
+    assert_eq!(
+        world
+            .writer
+            .nonces
+            .reserve_bootstrap_counter(signing_role, root_digest()),
+        Err(Refusal::NonceReservationRefused)
+    );
+    assert_eq!(world.bootstrap_next(), BOOTSTRAP_START);
+    assert_eq!(
+        world
+            .writer
+            .nonces
+            .reserve_bootstrap_counter(encryption_identity()?, root_digest()),
+        Ok(BOOTSTRAP_START)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_key_that_is_not_the_active_epoch_refuses_before_any_reservation() -> TestResult {
+    let mut world = world_with("piglor-owner", false)?;
+    let mut store = world.open()?;
+    assert_eq!(
+        append(&mut world, &mut store, &grant(0)),
+        Err(Refusal::KeyNotActive)
+    );
+    assert_eq!(world.bootstrap_next(), BOOTSTRAP_START);
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 0);
+    closed(store)
+}
+
+#[test]
+fn an_unreadable_registry_refuses_before_any_reservation() -> TestResult {
+    let mut world = world()?;
+    let mut store = world.open()?;
+    exec(
+        &mut store,
+        "UPDATE key_registry SET state_cbor = x'ff' WHERE singleton = 1",
+    )?;
+    assert_eq!(
+        append(&mut world, &mut store, &grant(0)),
+        Err(Refusal::RegistryUnavailable)
+    );
+    assert_eq!(world.bootstrap_next(), BOOTSTRAP_START);
+    closed(store)
+}
+
+#[test]
+fn signing_material_that_is_not_the_pinned_anchor_refuses_before_any_reservation() -> TestResult {
+    let mut world = world()?;
+    let mut store = world.open()?;
+    let stranger = signing("piglor-owner");
+    let parts = Parts {
+        owner: &stranger,
+        ..world_parts(&mut world)
+    };
+    assert_eq!(
+        append_with(parts, &mut store, &grant(0)),
+        Err(Refusal::AppendRefused)
+    );
+    assert_eq!(world.bootstrap_next(), BOOTSTRAP_START);
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 0);
+    committed(append(&mut world, &mut store, &grant(0)))?;
+    closed(store)
+}
+
+#[test]
+fn a_grant_to_a_timeline_that_does_not_exist_refuses_and_spends_its_counter() -> TestResult {
+    let mut world = world()?;
+    let mut store = world.open()?;
+    let parts = Parts {
+        timeline: TimelineId::new(),
+        ..world_parts(&mut world)
+    };
+    assert_eq!(
+        append_with(parts, &mut store, &grant(0)),
+        Err(Refusal::AppendRefused)
+    );
+    assert_eq!(world.bootstrap_next(), BOOTSTRAP_START + 1);
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 0);
+    closed(store)
+}
+
+/// The clear fields and sealing context a callback forges.
 #[derive(Clone, Copy)]
-enum Forgery {
-    Faithful,
-    OtherGrantee,
-    OtherSequence,
-    OtherSubject,
-    NotAGrant,
+struct Forged {
+    subject: EntityId,
+    grantee: EntityId,
+    epoch: u64,
+    edit: fn(&mut TimelineEventEnvelopeInputV1),
+}
+
+const FAITHFUL: Forged = Forged {
+    subject: SUBJECT,
+    grantee: GRANTEE,
+    epoch: 1,
+    edit: |_| {},
+};
+
+/// What the payload callback answers.
+#[derive(Clone, Copy)]
+enum Payload {
+    Grant(Forged),
+    Garbage,
     Nothing,
+}
+
+/// What the signing callback answers.
+#[derive(Clone, Copy)]
+enum Signer {
+    Owner,
+    Nothing,
+    Garbage,
 }
 
 fn forged(
     input: &TimelineEventEnvelopeInputV1,
-    forgery: Forgery,
+    payload: Payload,
 ) -> TestResult<Option<CanonicalBytes>> {
-    let (mut context, mut subject, mut grantee) = (input.clone(), SUBJECT, GRANTEE);
-    match forgery {
-        Forgery::Faithful => {}
-        Forgery::OtherGrantee => grantee = OTHER,
-        Forgery::OtherSequence => context.origin_logical_seq = Seq::from_u64(99),
-        Forgery::OtherSubject => {
-            subject = OTHER;
-            context.entity_id = OTHER;
-        }
-        Forgery::NotAGrant => return Ok(Some(CanonicalBytes::from_vec(vec![1, 2, 3]))),
-        Forgery::Nothing => return Ok(None),
+    match payload {
+        Payload::Grant(grant) => grant_payload(input, grant).map(Some),
+        Payload::Garbage => Ok(Some(CanonicalBytes::from_vec(vec![1, 2, 3]))),
+        Payload::Nothing => Ok(None),
     }
+}
+
+fn grant_payload(
+    input: &TimelineEventEnvelopeInputV1,
+    forged: Forged,
+) -> TestResult<CanonicalBytes> {
+    let mut context = input.clone();
+    context.entity_id = forged.subject;
+    (forged.edit)(&mut context);
     let purpose = consent_purpose_plaintext("demo")?;
-    let policy = ConsentPolicyV2 {
-        subject_id: subject,
-        grantee_id: grantee,
-        purpose_digest: consent_purpose_digest(subject, grantee, &purpose),
+    let policy = ConsentGrantPolicyV1 {
+        subject_id: forged.subject,
+        grantee_id: forged.grantee,
+        purpose_digest: consent_purpose_digest(forged.subject, forged.grantee, &purpose),
         modalities: 3,
         min_geo_resolution: 1,
         fork_permitted: false,
@@ -782,7 +977,7 @@ fn forged(
         expiry_secs: 3600,
         grant_seq: context.origin_logical_seq.as_u64(),
     };
-    let subkey = subject_wrap(subject)?.derive_subkey(
+    let subkey = subject_wrap_at(forged.subject, forged.epoch)?.derive_subkey(
         &SubjectRootKeyV1::from_bytes(pattern(0x10)),
         SubjectKeyUseV1::Bootstrap,
     )?;
@@ -794,8 +989,8 @@ fn forged(
         "purpose",
         &purpose,
     )?;
-    let grant = ConsentGrantedV2::new(policy, ciphertext)?;
-    Ok(Some(CanonicalBytes::from_vec(grant.as_bytes().to_vec())))
+    let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
+    Ok(CanonicalBytes::from_vec(grant.as_bytes().to_vec()))
 }
 
 fn authority(
@@ -814,39 +1009,71 @@ fn authority(
     })
 }
 
-/// Run the transaction with a callback that prepares a `forgery` and the real signer.
-fn append_forged(
+/// One direct call of the transaction: the request, the authority and the two callbacks' answers.
+struct Attempt {
+    request: OwnerSubjectAppendRequestV1<'static>,
+    authority: OwnerAppendAuthorityV1,
+    payload: Payload,
+    signer: Signer,
+}
+
+fn request_of(
     world: &World,
-    store: &mut QualifiedSqliteStoreV1,
-    (forgery, retry): (Forgery, u8),
-) -> Outcome {
-    let request = OwnerSubjectAppendRequestV1::bind(
+    (field_tag, predecessor): (&'static str, Option<EventId>),
+    retry: u8,
+) -> TestResult<OwnerSubjectAppendRequestV1<'static>> {
+    OwnerSubjectAppendRequestV1::bind(
         (world.timeline, SUBJECT),
-        "consent.granted.v1",
-        None,
+        field_tag,
+        predecessor,
         SubjectDataOperationIdV1 {
             operation_key: operation_key(SUBJECT, &[retry; 32]),
             request_mac: [retry; 32],
         },
     )
-    .map_err(|_| Refusal::InvalidSubject)?;
-    let authority = authority(store, &world.owner).map_err(|_| Refusal::RegistryUnavailable)?;
+    .map_err(|_| "bind".into())
+}
+
+/// A faithful attempt with its own retry identity.
+fn attempt(world: &World, store: &mut QualifiedSqliteStoreV1, retry: u8) -> TestResult<Attempt> {
+    Ok(Attempt {
+        request: request_of(world, ("consent.granted.v1", None), retry)?,
+        authority: authority(store, &world.owner)?,
+        payload: Payload::Grant(FAITHFUL),
+        signer: Signer::Owner,
+    })
+}
+
+fn owner_signature(
+    world: &World,
+    authorized: &mut KeyRegistryStateV1,
+    envelope: &TimelineEventEnvelopeV1,
+    payload: &CanonicalBytes,
+) -> Option<Signature> {
+    sign_timeline_event_for_registered_role(authorized, &world.owner.0, envelope, payload).ok()
+}
+
+fn run(world: &World, store: &mut QualifiedSqliteStoreV1, attempt: &Attempt) -> Outcome {
     let mut prepare_payload =
-        |input: &TimelineEventEnvelopeInputV1| forged(input, forgery).ok().flatten();
+        |input: &TimelineEventEnvelopeInputV1| forged(input, attempt.payload).ok().flatten();
     let mut sign = |authorized: &mut KeyRegistryStateV1,
                     envelope: &TimelineEventEnvelopeV1,
                     payload: &CanonicalBytes|
-     -> Option<pos_core::Signature> {
-        sign_timeline_event_for_registered_role(authorized, &world.owner.0, envelope, payload).ok()
+     -> Option<Signature> {
+        match attempt.signer {
+            Signer::Owner => owner_signature(world, authorized, envelope, payload),
+            Signer::Nothing => None,
+            Signer::Garbage => Some(Signature::from_bytes([0; 64])),
+        }
     };
     append_owner_consent_data(
         store,
-        &request,
+        &attempt.request,
         &OwnerConsentGateV1 {
             grantee: GRANTEE,
             permit: world.permit,
         },
-        &authority,
+        &attempt.authority,
         OwnerAppendCallbacksV1 {
             prepare_payload: &mut prepare_payload,
             sign: &mut sign,
@@ -854,25 +1081,136 @@ fn append_forged(
     )
 }
 
-#[test]
-fn only_a_payload_of_this_subject_and_grantee_at_the_events_sequence_commits() -> TestResult {
-    let world = world()?;
-    let mut store = world.open()?;
-    for (retry, forgery) in [
-        (1, Forgery::OtherGrantee),
-        (2, Forgery::OtherSequence),
-        (3, Forgery::OtherSubject),
-        (4, Forgery::NotAGrant),
-        (5, Forgery::Nothing),
-    ] {
+/// Refuse every changed attempt, then commit the faithful one.
+fn refuses_then_commits(
+    world: &World,
+    store: &mut QualifiedSqliteStoreV1,
+    changed: &[Attempt],
+) -> TestResult {
+    for (index, bad) in changed.iter().enumerate() {
         assert_eq!(
-            append_forged(&world, &mut store, (forgery, retry)),
+            run(world, store, bad),
             Err(Refusal::AppendRefused),
-            "forgery {retry}"
+            "attempt {index}"
         );
     }
-    assert_eq!(count(&mut store, GRANT_EVENTS)?, 0);
-    committed(append_forged(&world, &mut store, (Forgery::Faithful, 6)))?;
-    assert_eq!(count(&mut store, GRANT_EVENTS)?, 1);
+    assert_eq!(count(store, GRANT_EVENTS)?, 0);
+    let faithful = attempt(world, store, 99)?;
+    committed(run(world, store, &faithful))?;
+    assert_eq!(count(store, GRANT_EVENTS)?, 1);
+    Ok(())
+}
+
+fn with_payload(
+    world: &World,
+    store: &mut QualifiedSqliteStoreV1,
+    (retry, payload): (u8, Payload),
+) -> TestResult<Attempt> {
+    Ok(Attempt {
+        payload,
+        ..attempt(world, store, retry)?
+    })
+}
+
+#[test]
+fn only_a_payload_of_this_subject_and_grantee_in_the_events_context_commits() -> TestResult {
+    let world = world()?;
+    let mut store = world.open()?;
+    let forgeries = [
+        Payload::Grant(Forged {
+            grantee: OTHER,
+            ..FAITHFUL
+        }),
+        Payload::Grant(Forged {
+            edit: |context| context.origin_logical_seq = Seq::from_u64(99),
+            ..FAITHFUL
+        }),
+        Payload::Grant(Forged {
+            subject: OTHER,
+            ..FAITHFUL
+        }),
+        Payload::Grant(Forged {
+            edit: |context| context.origin_timeline_id = TimelineId::new(),
+            ..FAITHFUL
+        }),
+        Payload::Grant(Forged {
+            edit: |context| context.event_id = EventId::new(),
+            ..FAITHFUL
+        }),
+        Payload::Grant(Forged {
+            epoch: 2,
+            ..FAITHFUL
+        }),
+        Payload::Garbage,
+        Payload::Nothing,
+    ];
+    let mut changed = Vec::new();
+    for (retry, payload) in (1..).zip(forgeries) {
+        changed.push(with_payload(&world, &mut store, (retry, payload))?);
+    }
+    refuses_then_commits(&world, &mut store, &changed)?;
+    closed(store)
+}
+
+#[test]
+fn a_signature_that_is_missing_or_invalid_refuses() -> TestResult {
+    let world = world()?;
+    let mut store = world.open()?;
+    let mut changed = Vec::new();
+    for (retry, signer) in [(1, Signer::Nothing), (2, Signer::Garbage)] {
+        changed.push(Attempt {
+            signer,
+            ..attempt(&world, &mut store, retry)?
+        });
+    }
+    refuses_then_commits(&world, &mut store, &changed)?;
+    closed(store)
+}
+
+#[test]
+fn a_registry_that_differs_from_the_one_read_before_the_reservation_refuses() -> TestResult {
+    let world = world()?;
+    let mut store = world.open()?;
+    let stale = Attempt {
+        authority: OwnerAppendAuthorityV1 {
+            registry: KeyRegistryStateV1::new(),
+            ..authority(&mut store, &world.owner)?
+        },
+        ..attempt(&world, &mut store, 1)?
+    };
+    refuses_then_commits(&world, &mut store, &[stale])?;
+    closed(store)
+}
+
+#[test]
+fn an_encryption_identity_of_another_subject_refuses() -> TestResult {
+    let world = world()?;
+    let mut store = world.open()?;
+    let mut foreign = authority(&mut store, &world.owner)?;
+    foreign.authorization.encryption_identity = encryption_identity_of(OTHER)?;
+    foreign.authorization.encryption_material_digest = other_root_digest();
+    let changed = Attempt {
+        authority: foreign,
+        ..attempt(&world, &mut store, 1)?
+    };
+    refuses_then_commits(&world, &mut store, &[changed])?;
+    closed(store)
+}
+
+#[test]
+fn only_a_first_grant_request_is_accepted() -> TestResult {
+    let world = world()?;
+    let mut store = world.open()?;
+    let mut changed = Vec::new();
+    for (retry, shape) in [
+        (1, ("persona.preference_weights", None)),
+        (2, ("consent.granted.v1", Some(EventId::new()))),
+    ] {
+        changed.push(Attempt {
+            request: request_of(&world, shape, retry)?,
+            ..attempt(&world, &mut store, retry)?
+        });
+    }
+    refuses_then_commits(&world, &mut store, &changed)?;
     closed(store)
 }
