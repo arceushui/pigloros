@@ -19,11 +19,15 @@
 //! missing record and an unlisted child are all refused. A family the pass
 //! does not mint, such as a GCA1, is refused.
 //!
+//! The CED1 is a fourth root beside the CGR1 roots, the CRR1 and the trace root. The CGR1
+//! `graph_counts` are cumulative over the selected closure, so Seal and Commit verify them,
+//! not the extractor. A retained CGR1 root is matched by node digest only; which member it
+//! belongs to is the caller's concern, since the roster head is not a record of the batch.
+//!
 //! The node ordinals follow the member's block: `32 * r + k`, with `k` the
 //! group position below 16, then 16 for the step, 17 for the revision, 18 for
-//! the measurement and 19 for the annotation. The extractor has no roster, so
-//! it checks that the nodes of one member share a block and each sits at its
-//! slot.
+//! the measurement and 19 for the annotation. The block of a member is its position
+//! in the CSH1 roster order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,7 +69,8 @@ const ANNOTATION_SLOT: u32 = 19;
 pub struct CommunityRetainedRecordV1 {
     /// The record magic.
     pub magic: [u8; 4],
-    /// The logical digest: `H(CES1)` for a CES1, the node digest for a CPN1.
+    /// The logical digest: `H(CES1)` for a CES1, the node digest for a CPN1 and
+    /// the `CSR1` private digest of the record for a CSR1.
     pub digest: Hash,
     /// Its ARD1 edge, which must be required.
     pub edge: ArtifactChildEdgeV1,
@@ -142,6 +147,10 @@ struct Facts {
     root: Hash,
     /// A CSR1's CSC1.
     state: Hash,
+    /// A CIN1's, CPI1's and CIV1's invocation identity.
+    invocation: [u8; 16],
+    /// A CPI1's and CIV1's negotiated tuple.
+    tuple: Hash,
     /// A CIV1's prepared invocation.
     prepared: Hash,
     /// A CIV1's next State.
@@ -163,6 +172,8 @@ impl Facts {
             member: Hash::zero(),
             root: Hash::zero(),
             state: Hash::zero(),
+            invocation: [0; 16],
+            tuple: Hash::zero(),
             prepared: Hash::zero(),
             next_state: Hash::zero(),
             step: Hash::zero(),
@@ -296,7 +307,13 @@ impl Target {
 struct Verified {
     reads: Vec<Read>,
     root_digest: Hash,
-    graph: BTreeSet<usize>,
+    graph: Reached,
+}
+
+/// The records the CGR1 roots reach: batch records and retained ones.
+struct Reached {
+    batch: BTreeSet<usize>,
+    kept: BTreeSet<usize>,
 }
 
 /// Verify one pass's batch and prepare it.
@@ -310,10 +327,10 @@ pub(super) fn prepare_pass(
     let verified = verify(input, keys)?;
     let mut index: BTreeSet<Hash> = input.closure_index.iter().copied().collect();
     index.extend(
-        verified
-            .graph
-            .iter()
-            .map(|at| verified.reads[*at].record.registration().address()),
+        (verified.graph.batch.iter()).map(|at| verified.reads[*at].record.registration().address()),
+    );
+    index.extend(
+        (verified.graph.kept.iter()).map(|at| input.retained[*at].edge.registration_address),
     );
     Ok(CommunityArtifactBatchV1 {
         #[cfg(target_os = "linux")]
@@ -326,18 +343,29 @@ pub(super) fn prepare_pass(
     })
 }
 
-fn verify(input: &Input<'_>, keys: &[&CommunityArtifactProtectorV1]) -> Result<Verified, Error> {
+/// The authenticated records and the targets of their children.
+fn read_linked(
+    input: &Input<'_>,
+    keys: &[&CommunityArtifactProtectorV1],
+) -> Result<(Vec<Read>, Vec<Vec<Target>>), Error> {
     let reads = read_all(input, keys)?;
     let targets = link(&reads, input)?;
+    Ok((reads, targets))
+}
+
+fn verify(input: &Input<'_>, keys: &[&CommunityArtifactProtectorV1]) -> Result<Verified, Error> {
+    let (reads, targets) = read_linked(input, keys)?;
+    let heads = read_heads(input)?;
     let graph = Graph {
         reads: &reads,
         targets: &targets,
+        roster: &heads.members,
     };
     check_members(&graph)?;
-    let (root_digest, reached) = check_closure(&graph, input)?;
+    let reached = check_closure(&graph, input, &heads)?;
     Ok(Verified {
         reads,
-        root_digest,
+        root_digest: heads.digest,
         graph: reached,
     })
 }
@@ -410,8 +438,13 @@ fn read_record(authenticated: Authenticated, input: &Input<'_>) -> Result<Read, 
         header.purpose,
         header.record_kind,
         header.scope_cover_digest,
-    ) != (*purpose, *kind, input.scope_cover_digest)
-    {
+        authenticated.provenance,
+    ) != (
+        *purpose,
+        *kind,
+        input.scope_cover_digest,
+        input.provenance_digest,
+    ) {
         return Err(Error::InvalidBinding);
     }
     reader(&authenticated, input).map(|facts| Read {
@@ -451,6 +484,7 @@ fn read_prepared(authenticated: &Authenticated, input: &Input<'_>) -> Result<Fac
     let root = Hash::from_bytes(fields.provenance_root);
     Ok(Facts {
         member: fields.member_binding_digest,
+        invocation: fields.invocation_id,
         root,
         wants: vec![Want::record(*b"CIR1", root)],
         ..Facts::new(prepared.digest())
@@ -466,6 +500,8 @@ fn read_step_record(authenticated: &Authenticated, input: &Input<'_>) -> Result<
     }
     Ok(Facts {
         member: fields.member_binding_digest,
+        invocation: fields.invocation_id,
+        tuple: fields.negotiated_tuple_digest,
         root: fields.source_closure_root,
         wants: vec![Want::record(*b"CIN1", fields.prepared_invocation_digest)],
         ..Facts::new(step.digest())
@@ -565,6 +601,8 @@ fn read_evidence(authenticated: &Authenticated, input: &Input<'_>) -> Result<Fac
     }
     Ok(Facts {
         member: fields.member_binding_digest,
+        invocation: fields.invocation_id,
+        tuple: fields.negotiated_tuple_digest,
         prepared: fields.prepared_invocation_digest,
         next_state: fields.next_state_content_digest,
         ..Facts::new(evidence.digest())
@@ -636,7 +674,6 @@ fn node_admitted(
     plain
         && NODE_CONTENT.contains(&(fields.kind, fields.content.record_magic))
         && node_binding(fields) == required_binding(authenticated, input)
-        && authenticated.provenance == input.provenance_digest
 }
 
 /// The node's own content, which for a revision also lists its CSC1.
@@ -672,6 +709,7 @@ fn read_node(authenticated: &Authenticated, input: &Input<'_>) -> Result<Facts, 
 /// The direct native node inputs of an index.
 fn native_inputs(index: CommunityInputIndexV1<'_>) -> Vec<Reference> {
     match index {
+        // Decoded rows are re-read from validated bytes, so no row is an error.
         CommunityInputIndexV1::Direct(inputs) => inputs
             .iter()
             .flatten()
@@ -688,6 +726,7 @@ fn native_inputs(index: CommunityInputIndexV1<'_>) -> Vec<Reference> {
 /// direct input, each group of a grouped one.
 fn input_wants(index: CommunityInputIndexV1<'_>) -> Result<Vec<Want>, Error> {
     match index {
+        // Decoded rows are re-read from validated bytes, so no row is an error.
         CommunityInputIndexV1::Direct(inputs) => inputs
             .iter()
             .flatten()
@@ -831,6 +870,8 @@ impl Resolver<'_> {
 struct Graph<'a> {
     reads: &'a [Read],
     targets: &'a [Vec<Target>],
+    /// The roster in CSH1 order: its position is a member's block.
+    roster: &'a [Hash],
 }
 
 impl Graph<'_> {
@@ -893,16 +934,20 @@ fn chain(graph: &Graph<'_>, step: usize) -> Result<Chain, Error> {
     let cin1 = graph.child(cpi1, 0)?;
     graph.child(cin1, 0)?;
     let (record, prepared) = (graph.facts(cpi1), graph.facts(cin1));
-    if (record.member, record.root) == (prepared.member, prepared.root) {
+    if (record.member, record.root, record.invocation)
+        == (prepared.member, prepared.root, prepared.invocation)
+    {
         Ok(Chain { cpi1, cin1 })
     } else {
         Err(Error::InvalidBinding)
     }
 }
 
-/// Whether `ordinal` is the step slot of a member block of the roster.
-const fn is_step_slot(ordinal: u32) -> bool {
-    ordinal % STRIDE == STEP_SLOT && ((ordinal / STRIDE) as usize) < COMMUNITY_MAXIMUM_ROSTER_V1
+/// The step ordinal of a member: its roster position's block, slot 16.
+fn step_ordinal(graph: &Graph<'_>, member: Hash) -> Option<u32> {
+    let rank = graph.roster.iter().position(|head| *head == member)?;
+    let block = u32::try_from(rank).ok()?;
+    (rank < COMMUNITY_MAXIMUM_ROSTER_V1).then_some(block * STRIDE + STEP_SLOT)
 }
 
 /// The ordinal of `slot` in the block of the step ordinal.
@@ -982,7 +1027,7 @@ fn check_pair(
 ) -> Result<(), Error> {
     let state = check_revision(graph, (revision, step), chain)?;
     check_measurement(graph, (measurement, step), chain, state)?;
-    check_slots(graph, step, (revision, measurement))
+    check_slots(graph, (step, chain.cpi1), (revision, measurement))
 }
 
 /// The revision node's input is the step; its CSR1 is of the step's member
@@ -1019,6 +1064,11 @@ fn check_measurement(
     let linked = [
         graph.facts(measurement).natives == [graph.facts(step).reference],
         evidence.member == graph.facts(chain.cpi1).member,
+        (evidence.invocation, evidence.tuple)
+            == (
+                graph.facts(chain.cpi1).invocation,
+                graph.facts(chain.cpi1).tuple,
+            ),
         evidence.prepared == graph.facts(chain.cin1).digest,
         evidence.next_state == state,
     ];
@@ -1029,16 +1079,16 @@ fn check_measurement(
     }
 }
 
-/// The step, the revision and the measurement sit at their slots of one
-/// member block.
+/// The step is at its member's block and the revision and the measurement
+/// sit at their slots of it.
 fn check_slots(
     graph: &Graph<'_>,
-    step: usize,
+    (step, cpi1): (usize, usize),
     (revision, measurement): (usize, usize),
 ) -> Result<(), Error> {
     let at = graph.ordinal(step);
     let slots = [
-        is_step_slot(at),
+        step_ordinal(graph, graph.facts(cpi1).member) == Some(at),
         graph.ordinal(revision) == slot_of(at, REVISION_SLOT),
         graph.ordinal(measurement) == slot_of(at, MEASUREMENT_SLOT),
     ];
@@ -1138,17 +1188,15 @@ fn annotated_step(
         .skip(1)
         .filter_map(|target| target.batch())
         .filter(|at| steps.contains(at))
-        .find_map(|at| {
-            let cpi1 = graph.child(at, 0).ok()?;
-            (graph.facts(cpi1).digest == wanted).then_some((at, cpi1))
-        })
+        .filter_map(|at| graph.child(at, 0).ok().map(|cpi1| (at, cpi1)))
+        .find(|(_, cpi1)| graph.facts(*cpi1).digest == wanted)
         .ok_or(Error::InvalidBinding)
 }
 
 /// The decoded CGR1 and CSH1 facts.
 struct Heads {
     roots: Vec<Reference>,
-    members: BTreeSet<Hash>,
+    members: Vec<Hash>,
     digest: Hash,
 }
 
@@ -1194,6 +1242,7 @@ fn read_heads(input: &Input<'_>) -> Result<Heads, Error> {
         return Err(Error::InvalidBinding);
     }
     Ok(Heads {
+        // Decoded roots are re-read from validated bytes, so none is an error.
         roots: root.as_input().roots.iter().flatten().collect(),
         members: (head.as_input().member_heads.iter())
             .map(|member| member.member_binding_digest)
@@ -1240,25 +1289,24 @@ fn check_roots(
     let counted = [
         heads.roots.len() == heads.members.len(),
         new.len() == revisions.len(),
-        members.len() == revisions.len() && members.is_subset(&heads.members),
+        members.len() == revisions.len() && members.iter().all(|m| heads.members.contains(m)),
     ];
     if counted.iter().all(|fact| *fact) {
-        Ok(reach(graph, new))
+        Ok(new)
     } else {
         Err(Error::InvalidBinding)
     }
 }
 
 /// The closure of the CGR1 roots, the CRR1, the CED1 and the Annotation CPN1
-/// is exactly the batch. Returns the CGR1 digest and the records the CGR1
-/// roots reach.
-fn check_closure(graph: &Graph<'_>, input: &Input<'_>) -> Result<(Hash, BTreeSet<usize>), Error> {
-    let heads = read_heads(input)?;
-    let reached = check_roots(graph, input, &heads)?;
+/// is exactly the batch. Returns what the CGR1 roots reach.
+fn check_closure(graph: &Graph<'_>, input: &Input<'_>, heads: &Heads) -> Result<Reached, Error> {
+    let roots = check_roots(graph, input, heads)?;
+    let reached = reach(graph, roots);
     let extra = extra_roots(graph)?;
-    let all = reach(graph, reached.iter().copied().chain(extra).collect());
-    if all.len() == graph.reads.len() {
-        Ok((heads.digest, reached))
+    let all = reach(graph, reached.batch.iter().copied().chain(extra).collect());
+    if all.batch.len() == graph.reads.len() {
+        Ok(reached)
     } else {
         Err(Error::InvalidBinding)
     }
@@ -1282,16 +1330,24 @@ fn extra_roots(graph: &Graph<'_>) -> Result<Vec<usize>, Error> {
         .collect())
 }
 
-/// Every batch record reachable from `roots`.
-fn reach(graph: &Graph<'_>, roots: BTreeSet<usize>) -> BTreeSet<usize> {
+/// Every record, batch or retained, reachable from the batch `roots`.
+fn reach(graph: &Graph<'_>, roots: BTreeSet<usize>) -> Reached {
     let mut seen = BTreeSet::new();
+    let mut kept = BTreeSet::new();
     let mut stack: Vec<usize> = roots.into_iter().collect();
     while let Some(at) = stack.pop() {
         if seen.insert(at) {
-            stack.extend(graph.targets[at].iter().filter_map(|target| target.batch()));
+            for target in &graph.targets[at] {
+                match *target {
+                    Target::Batch(child) => stack.push(child),
+                    Target::Retained(child) => {
+                        kept.insert(child);
+                    }
+                }
+            }
         }
     }
-    seen
+    Reached { batch: seen, kept }
 }
 
 #[cfg(test)]

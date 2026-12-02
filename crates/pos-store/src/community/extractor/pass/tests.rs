@@ -325,12 +325,13 @@ fn parts(owned: &Owned) -> Result<Parts<'_>, Error> {
 fn member_inputs<'a>(
     shapes: &[Shape],
     parts: &'a Parts<'a>,
+    ranks: &[usize],
 ) -> Vec<CommunityPassMemberInputV1<'a>> {
-    shapes
+    let mut members: Vec<CommunityPassMemberInputV1<'a>> = shapes
         .iter()
         .enumerate()
-        .map(|(at, shape)| CommunityPassMemberInputV1 {
-            roster_index: shape.roster_index,
+        .map(|(at, _)| CommunityPassMemberInputV1 {
+            roster_index: ranks[at],
             binding: &parts.bindings[at],
             prepared: &parts.prepared[at],
             closure: &parts.closures[at],
@@ -351,13 +352,34 @@ fn member_inputs<'a>(
             },
             trace_horizon_micros: TRACE_HORIZON,
         })
-        .collect()
+        .collect();
+    members.sort_by_key(|member| member.roster_index);
+    members
 }
 
-fn kept_members(kept: &[u8]) -> Vec<CommunityRetainedMemberV1> {
+/// The roster rank of each invoked member and each retained one: the
+/// roster is in member digest order.
+fn ranks_of(parts: &Parts<'_>, kept: &[u8]) -> (Vec<usize>, Vec<usize>) {
+    let invoked: Vec<Hash> = parts
+        .bindings
+        .iter()
+        .map(CommunityMemberBindingV1::digest)
+        .collect();
+    let retained: Vec<Hash> = kept.iter().map(|index| hash(0x80 + *index)).collect();
+    let mut all: Vec<Hash> = invoked.iter().chain(&retained).copied().collect();
+    all.sort_unstable();
+    let rank = |digest: &Hash| all.iter().position(|known| known == digest).unwrap_or(0);
+    (
+        invoked.iter().map(rank).collect(),
+        retained.iter().map(rank).collect(),
+    )
+}
+
+fn kept_members(kept: &[u8], ranks: &[usize]) -> Vec<CommunityRetainedMemberV1> {
     kept.iter()
-        .map(|index| CommunityRetainedMemberV1 {
-            roster_index: usize::from(*index),
+        .zip(ranks)
+        .map(|(index, rank)| CommunityRetainedMemberV1 {
+            roster_index: *rank,
             head: CommunityMemberHeadV1 {
                 member_binding_digest: hash(0x80 + *index),
                 member_progress_digest: hash(0x90 + *index),
@@ -401,6 +423,8 @@ struct Item {
     node: Option<(NodeKind, Reference)>,
     /// Edges the ARD1 lists beyond its children.
     extra: Vec<ArtifactChildEdgeV1>,
+    /// The CAR1 provenance, when it is not the pass's.
+    provenance: Option<Hash>,
 }
 
 /// A record the batch lists as a child without republishing it.
@@ -468,6 +492,7 @@ fn item_of(record: &CommunityCandidateRecordV1) -> Fallible<Item> {
         omit: false,
         node,
         extra: Vec::new(),
+        provenance: None,
     })
 }
 
@@ -482,6 +507,7 @@ fn plain_item(magic: [u8; 4], kind: Kind, bytes: &[u8], digest: Hash, children: 
         omit: false,
         node: None,
         extra: Vec::new(),
+        provenance: None,
     }
 }
 
@@ -527,8 +553,9 @@ fn kept_for(items: &[Item], kept: &[u8]) -> Vec<Kept> {
 fn base_of(shapes: &[Shape], kept: &[u8]) -> Fallible<Plan> {
     let owned = owned(shapes)?;
     let parts = parts(&owned)?;
-    let members = member_inputs(shapes, &parts);
-    let retained = kept_members(kept);
+    let (invoked_ranks, kept_ranks) = ranks_of(&parts, kept);
+    let members = member_inputs(shapes, &parts, &invoked_ranks);
+    let retained = kept_members(kept, &kept_ranks);
     let input = CommunityPassCandidateInputV1 {
         store_incarnation: INCARNATION,
         reservation: reservation()?,
@@ -768,7 +795,7 @@ fn protect_all(plan: &Plan) -> Fallible<Built> {
             &item.bytes,
             CommunityRecordEvidenceV1 {
                 owner_binding_digest: plan.facts.owner,
-                host_provenance_digest: plan.facts.provenance,
+                host_provenance_digest: item.provenance.unwrap_or(plan.facts.provenance),
                 children: &edges,
             },
         )?;
@@ -1269,7 +1296,6 @@ fn the_closure_index_is_the_selected_closure_and_the_records_the_roots_reach() -
         )
     };
     let mut expected: Vec<Hash> = (plan.kept.iter())
-        .filter(|kept| kept.in_closure)
         .map(|kept| kept.edge.registration_address)
         .collect();
     expected.extend(
@@ -1281,6 +1307,14 @@ fn the_closure_index_is_the_selected_closure_and_the_records_the_roots_reach() -
     expected.dedup();
     assert_eq!(batch.closure_index(), expected.as_slice());
     assert!(expected.len() > plan.kept.len());
+    let reserved = plan
+        .kept
+        .iter()
+        .find(|kept| kept.key.0 == *b"CES1")
+        .ok_or("a retained CES1")?;
+    assert!(batch
+        .closure_index()
+        .contains(&reserved.edge.registration_address));
     Ok(())
 }
 
@@ -1665,7 +1699,23 @@ fn a_step_that_is_not_at_its_slot_is_refused() -> TestResult {
     refused(|plan| {
         let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Ordinal(21))?;
         restep(plan, step)
+    })?;
+    refused(|plan| {
+        let step = plan.edit_node(NodeKind::InvocationStep, &Edit::Ordinal(48))?;
+        restep(plan, step)
     })
+}
+
+#[test]
+fn a_record_with_another_car1_provenance_is_refused() -> TestResult {
+    for magic in [*b"CIR1", *b"CSC1", *b"CED1"] {
+        refused(|plan| {
+            let at = plan.at(magic)?;
+            plan.items[at].provenance = Some(hash(0x75));
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -1713,7 +1763,8 @@ fn a_step_whose_cpi1_names_another_member_is_refused() -> TestResult {
     refused(|plan| {
         let member = plan.members[0];
         forge_step(plan, member.as_bytes(), hash(0xaa).as_bytes())
-    })
+    })?;
+    refused(|plan| forge_step(plan, &[8; 16], &[0xaa; 16]))
 }
 
 #[test]
@@ -1726,14 +1777,22 @@ fn a_revision_of_another_member_is_refused() -> TestResult {
 
 #[test]
 fn an_evidence_record_of_another_member_invocation_or_state_is_refused() -> TestResult {
-    for fact in 0..3 {
+    for fact in 0..5 {
         refused(|plan| {
-            let from = match fact {
-                0 => plan.members[0],
-                1 => plan.items[plan.at(*b"CIN1")?].digest,
-                _ => plan.items[plan.at(*b"CSC1")?].digest,
+            let (from, to) = match fact {
+                0 => (plan.members[0].as_bytes().to_vec(), vec![0xaa; 32]),
+                1 => (
+                    plan.items[plan.at(*b"CIN1")?].digest.as_bytes().to_vec(),
+                    vec![0xaa; 32],
+                ),
+                2 => (
+                    plan.items[plan.at(*b"CSC1")?].digest.as_bytes().to_vec(),
+                    vec![0xaa; 32],
+                ),
+                3 => (vec![8; 16], vec![0xaa; 16]),
+                _ => (vec![21; 32], vec![0xaa; 32]),
             };
-            forge_evidence(plan, from.as_bytes(), hash(0xaa).as_bytes())
+            forge_evidence(plan, &from, &to)
         })?;
     }
     Ok(())

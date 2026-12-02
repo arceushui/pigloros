@@ -191,7 +191,10 @@ impl CommunityArtifactBatchV1 {
     }
 
     /// The registration addresses of the closure a pass batch leaves
-    /// selected, sorted; empty for any other batch.
+    /// selected, sorted; empty for any other batch. It is the input index
+    /// plus every record the CGR1 roots reach, batch or retained, so a reused
+    /// Observation CPN1 and its CES1s join it. These are registration
+    /// addresses, not the CES1 logical digests the planner state keys by.
     #[must_use]
     pub fn closure_index(&self) -> &[Hash] {
         &self.closure_index
