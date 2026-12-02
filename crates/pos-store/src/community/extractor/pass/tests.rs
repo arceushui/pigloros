@@ -2510,14 +2510,14 @@ fn a_revision_over_a_node_that_is_no_step_is_refused() -> TestResult {
 }
 
 /// Two invoked members whose order in `shapes` is not their digest order.
-fn reversed_pair() -> Fallible<Plan> {
+fn reversed_pair() -> Result<Plan, &'static str> {
     (1..8)
         .find_map(|second| {
             base_of(&[shape(0, 1, 0), shape(second, 1, 0)], &[])
                 .ok()
                 .filter(|plan| plan.members[0] > plan.members[1])
         })
-        .ok_or_else(|| "a pair in reversed digest order".into())
+        .ok_or("a pair in reversed digest order")
 }
 
 #[test]
@@ -2536,14 +2536,15 @@ fn the_roster_is_in_digest_order_when_the_stable_entry_order_differs() -> TestRe
 }
 
 #[test]
-fn a_roster_in_the_stable_entry_order_moves_every_block_and_is_refused() -> TestResult {
+fn a_roster_out_of_digest_order_cannot_be_built() -> TestResult {
     let mut plan = reversed_pair()?;
     let stable = plan.members.clone();
-    reroster(&mut plan, &stable)?;
-    refuses_plan(&plan)
+    assert!(reroster(&mut plan, &stable).is_err());
+    Ok(())
 }
 
-/// The CSH1 with one coordinate changed, and the CGR1 naming it.
+/// The CSH1 with one fact changed, and the CGR1 naming it. A committed
+/// frontier names the head's coordinates, so a coordinate edit also resets it.
 fn recoordinate(
     plan: &mut Plan,
     edit: impl FnOnce(&mut CommunitySelectedHeadInputV1<'_>),
@@ -2574,8 +2575,14 @@ fn recoordinate(
 #[test]
 fn every_head_binding_fact_is_checked() -> TestResult {
     let edits: [fn(&mut CommunitySelectedHeadInputV1<'_>); 3] = [
-        |fields| fields.timeline = TimelineId::from_ulid(Ulid::from_bytes([8; 16])),
-        |fields| fields.generation = [9; 16],
+        |fields| {
+            fields.timeline = TimelineId::from_ulid(Ulid::from_bytes([8; 16]));
+            fields.frontier = CommunityPassFrontierV1::Initial;
+        },
+        |fields| {
+            fields.generation = [9; 16];
+            fields.frontier = CommunityPassFrontierV1::Initial;
+        },
         |fields| fields.profile_digest = hash(0x65),
     ];
     for edit in edits {
