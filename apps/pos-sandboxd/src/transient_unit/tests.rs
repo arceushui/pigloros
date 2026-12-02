@@ -213,7 +213,7 @@ fn exec_start(request: &TransientUnitRequest) -> Vec<(String, Vec<String>, bool)
         .requested_properties()
         .iter()
         .find_map(|property| match property.value() {
-            SystemdTransientUnitValue::ExecStart(commands) => Some(commands.clone()),
+            SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
         .unwrap_or_default()
@@ -227,7 +227,8 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
 }
 
 #[test]
-fn exec_start_is_the_last_property_with_its_dbus_signature() -> Result<(), Box<dyn Error>> {
+fn exec_start_has_its_dbus_signature_and_the_exact_launcher_command() -> Result<(), Box<dyn Error>>
+{
     let request = request(LaunchMode::AirGapped)?;
     let property = &request.requested_properties()[46];
     assert_eq!(property.name(), "ExecStart");
@@ -293,7 +294,7 @@ fn verifier_rejects_a_substituted_exec_start() -> Result<(), Box<dyn Error>> {
         let mut readback = exact.clone();
         readback[46] = SystemdTransientUnitReadback::new(
             "ExecStart",
-            SystemdTransientUnitReadbackValue::ExecStart(substituted),
+            SystemdTransientUnitReadbackValue::ExecCommands(substituted),
         );
         assert_eq!(
             request.verify_readback(&readback),
@@ -308,7 +309,7 @@ fn only_list_kinds_clone_without_descriptors() {
     assert!(SystemdTransientUnitValue::RootDirectory(String::new())
         .clone_lists()
         .is_err());
-    assert!(SystemdTransientUnitValue::ExecStart(Vec::new())
+    assert!(SystemdTransientUnitValue::ExecCommands(Vec::new())
         .clone_lists()
         .is_ok());
 }
@@ -393,9 +394,7 @@ fn elm1_service_limit_values_have_exact_dbus_encoding() -> Result<(), Box<dyn Er
             .zip([134_217_728, 0, 16, 500_000, 5_000_000, 64, 4_096])
     {
         match property.value() {
-            SystemdTransientUnitValue::Numeric(
-                SystemdTransientUnitNumericValue::OperatingLimit(value),
-            ) => {
+            SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(value)) => {
                 let encoded = to_bytes(Context::new(LE, 0), value)?;
                 let (decoded, consumed): (u64, usize) = encoded.deserialize()?;
                 assert_eq!(decoded, expected);
@@ -866,9 +865,9 @@ fn exact_readback(
                 SystemdTransientUnitValue::RestrictAddressFamilies(value) => {
                     SystemdTransientUnitReadbackValue::BoolStringArray(value.clone())
                 }
-                SystemdTransientUnitValue::Numeric(
-                    SystemdTransientUnitNumericValue::OperatingLimit(value),
-                ) => SystemdTransientUnitReadbackValue::U64(*value),
+                SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                    value,
+                )) => SystemdTransientUnitReadbackValue::U64(*value),
                 SystemdTransientUnitValue::ExtraFileDescriptors(value) => {
                     SystemdTransientUnitReadbackValue::StringArray(
                         value.iter().map(|(_, name)| name.clone()).collect(),
@@ -880,8 +879,8 @@ fn exact_readback(
                 SystemdTransientUnitValue::TemporaryFileSystem(value) => {
                     SystemdTransientUnitReadbackValue::TemporaryFileSystem(value.clone())
                 }
-                SystemdTransientUnitValue::ExecStart(value) => {
-                    SystemdTransientUnitReadbackValue::ExecStart(value.clone())
+                SystemdTransientUnitValue::ExecCommands(value) => {
+                    SystemdTransientUnitReadbackValue::ExecCommands(value.clone())
                 }
                 // `…FileDescriptorName` reads back empty (ADR-069 R10 §4.3).
                 SystemdTransientUnitValue::StandardDescriptor(_) => {
@@ -1015,7 +1014,10 @@ fn pinned_signatures() -> Vec<(SystemdTransientUnitValue, &'static str)> {
             SystemdTransientUnitValue::TemporaryFileSystem(Vec::new()),
             "a(ss)",
         ),
-        (SystemdTransientUnitValue::ExecStart(Vec::new()), "a(sasb)"),
+        (
+            SystemdTransientUnitValue::ExecCommands(Vec::new()),
+            "a(sasb)",
+        ),
         (SystemdTransientUnitValue::StandardDescriptor(None), "h"),
     ]
 }
@@ -1031,7 +1033,7 @@ const fn is_value_kind(value: &SystemdTransientUnitValue) -> bool {
         | SystemdTransientUnitValue::Numeric(_)
         | SystemdTransientUnitValue::ExtraFileDescriptors(_)
         | SystemdTransientUnitValue::TemporaryFileSystem(_)
-        | SystemdTransientUnitValue::ExecStart(_)
+        | SystemdTransientUnitValue::ExecCommands(_)
         | SystemdTransientUnitValue::StandardDescriptor(_) => true,
     }
 }
@@ -1307,8 +1309,7 @@ fn the_verifier_rejects_any_other_stdio_readback() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-/// No TTY property and no `Exec*` property other than `ExecStart` is ever
-/// requested: each would reach the stdio channels (ADR-069 R10 §4.2, I13).
+/// No TTY property or `Exec*` property other than `ExecStart` is requested (ADR-069 R10 §4.2, I13).
 #[test]
 fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Error>> {
     for mode in [
