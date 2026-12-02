@@ -898,7 +898,8 @@ fn sealed_bytes(observation: &CommunityObservationPublicationV1) -> Vec<Vec<u8>>
 
 /// The Reserve's eleven sealed records carry their schema label and open under
 /// the metadata key in the order the pass seals them: the CRI1, the CPR1, the two
-/// keys' CCI1s, the materialization's `expected` records, and its cohort key's CCI1.
+/// keys' CCI1s, the materialization's `expected` records, and its cohort key's CCI1, whose
+/// content is checked by its schema label alone.
 fn check_sealed(
     vault: &VaultKeyV1,
     records: &[SealedMetadataV1],
