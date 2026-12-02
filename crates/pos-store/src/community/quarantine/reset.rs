@@ -39,9 +39,9 @@
 //! It re-arms only the `F_q` shares a pre-execution `SetReason` spent
 //! (R15.3(6)).
 //!
-//! This domain has no context-wide operation guard (17, or 15): neither the
-//! `SetReason` nor the authenticated Abort has one, and the pass's own live
-//! call is judged by the pass planner. A reset's guard lands with A5.
+//! The reset, the `SetReason` and both Aborts run under the context-wide
+//! operation guard: a call on a latched context gives 17, and one that finds
+//! another call active gives 15, both before any other check.
 //!
 //! The commit advances the inventory generation once, as every committed
 //! control does. The reset's CAV1, CAU1, metadata key and sealed records are
