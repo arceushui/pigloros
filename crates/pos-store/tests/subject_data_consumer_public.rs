@@ -154,6 +154,7 @@ fn destruction_request(fx: &Fixture, authorization: u8) -> KeyDestructionRequest
 
 /// The keyring still holds the epoch's root: unlocking it again is refused.
 fn assert_holds_root(fx: &mut Fixture) {
+    assert_eq!(fx.keys.root_material_digest(1), Some(fx.key.digest()));
     assert_eq!(
         fx.keys.unlock(fx.key.wrap.clone(), &fx.key.prf()),
         Err(Refusal::AlreadyUnlocked)
@@ -163,6 +164,7 @@ fn assert_holds_root(fx: &mut Fixture) {
 /// The keyring dropped the epoch's root: unlocking it again succeeds, which
 /// holds the root again.
 fn assert_root_dropped(fx: &mut Fixture) {
+    assert_eq!(fx.keys.root_material_digest(1), None);
     let identity = fx.keys.key_identity(1);
     assert_eq!(
         fx.keys.unlock(fx.key.wrap.clone(), &fx.key.prf()),

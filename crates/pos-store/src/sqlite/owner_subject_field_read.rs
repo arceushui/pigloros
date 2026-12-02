@@ -59,7 +59,7 @@ use super::owner_subject_field_lookup::latest_subject_field_event;
 use super::{sqlite_load_key_registry, SqliteStore};
 use crate::owner_store_binding::{OwnerStoreBindingErrorV1, QualifiedSqliteStoreV1};
 use crate::subject_data_consumer::{
-    deliver_latest, SubjectKeyringV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
+    owner_read::deliver_latest, SubjectKeyringV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
 };
 
 /// A caught callback unwind payload, resumed after the transaction finished.
