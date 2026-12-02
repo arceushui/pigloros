@@ -140,7 +140,8 @@ pub struct CommunityPassProgressV1<'a> {
 /// One invoked member.
 #[derive(Clone, Copy)]
 pub struct CommunityPassMemberInputV1<'a> {
-    /// The member's index in the roster.
+    /// The member's rank among the roster's binding digests in ascending
+    /// order: its position in the selected head, which fixes its node block.
     pub roster_index: usize,
     /// The member's binding.
     pub binding: &'a CommunityMemberBindingV1<'a>,
@@ -166,7 +167,8 @@ pub struct CommunityPassMemberInputV1<'a> {
 /// A member the pass did not invoke.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct CommunityRetainedMemberV1 {
-    /// The member's index in the roster.
+    /// The member's rank among the roster's binding digests in ascending
+    /// order: its position in the selected head, which fixes its node block.
     pub roster_index: usize,
     /// Its selected binding and progress digests.
     pub head: CommunityMemberHeadV1,
@@ -1251,31 +1253,48 @@ fn check_retained(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error
     }
 }
 
-/// The roster the pass covers: the invoked members in strict roster order
-/// and the retained ones, together exactly the roster.
+/// The roster the pass covers: the invoked members in strict index order
+/// and the retained ones, together exactly the roster, each indexed by the
+/// rank of its binding digest.
 fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> {
     let invoked: Vec<usize> = input
         .members
         .iter()
         .map(|member| member.roster_index)
         .collect();
-    let ascending = invoked.is_sorted();
     let mut covered: Vec<usize> = invoked
         .iter()
         .copied()
         .chain(input.retained.iter().map(|member| member.roster_index))
         .collect();
     covered.sort_unstable();
-    let whole = covered.iter().copied().eq(0..input.roster_size);
-    if !input.members.is_empty()
-        && input.roster_size <= COMMUNITY_MAXIMUM_ROSTER_V1
-        && ascending
-        && whole
-    {
+    let facts = [
+        !input.members.is_empty(),
+        input.roster_size <= COMMUNITY_MAXIMUM_ROSTER_V1,
+        invoked.is_sorted(),
+        covered.iter().copied().eq(0..input.roster_size),
+        ranked_by_digest(input),
+    ];
+    if facts.iter().all(|fact| *fact) {
         Ok(())
     } else {
         Err(Error::InvalidBinding)
     }
+}
+
+/// Every member's index is the number of roster binding digests below its
+/// own.
+fn ranked_by_digest(input: &CommunityPassCandidateInputV1<'_>) -> bool {
+    let heads: Vec<(usize, Hash)> = (input.members.iter())
+        .map(|member| (member.roster_index, member.binding.digest()))
+        .chain(
+            (input.retained.iter())
+                .map(|member| (member.roster_index, member.head.member_binding_digest)),
+        )
+        .collect();
+    heads
+        .iter()
+        .all(|(index, digest)| heads.iter().filter(|(_, other)| other < digest).count() == *index)
 }
 
 /// The recording horizon is within the outcome horizon, which is within the

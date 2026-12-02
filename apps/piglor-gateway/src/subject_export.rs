@@ -1,0 +1,523 @@
+//! The Subject Export admission and reads (ADR-142, Redmine #1402, slice S2).
+//!
+//! A Subject Export is the acting subject's pinned export of its Timelines,
+//! with their Fork descendants, and its revisions. This module is the
+//! Gateway side of the ADR-142 section 7 admission and the section 8 and 9
+//! reads: the acting Principal and entity of the operation permit, the
+//! consent the `export.create` decision was taken under (P3) and the stored
+//! consent re-check of a member read (P4), both with ADN1 denial evidence,
+//! the store-wide single-flight build slot (`export_builds_in_flight`) and
+//! the typed outcomes. Each store step runs as one command on the store
+//! worker ([`crate::executor::subject_export`]), and the per-minute quota is
+//! checked and counted inside the commit command.
+//!
+//! Nothing here names an HTTP type: the routes, the problem mapping and the
+//! rendering are slice S3.
+
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use pos_core::{
+    ArtifactRedactionStateV1, AuthorityErrorV1, AuthorizationOutcomeV1, ConsentEvidenceV1,
+    ConsentGrantRefV1, CoreError, EntityId, ErasureReplayClaimV1, EventId,
+    GatewayModeBindingRecordV1, TimelineId,
+};
+use pos_local_erasure_loader::local_principal::derived_timeline;
+use pos_runtime::{
+    export_cut_digest_v1, export_idempotency_key_digest_v1, subject_export_claim_key_v1,
+    ErasureExecutionHostV1, ExportClaimV1, ExportIncludeV1, ExportMemberContentV1,
+    SubjectExportClassV1, SubjectExportLifecycleV1,
+};
+
+use crate::{
+    authorization::{GatewayConsentV1, PendingAuthorityDenial},
+    executor::subject_export::{
+        build_subject_export_member, commit_subject_export, lookup_subject_export,
+        lookup_subject_export_member, read_subject_export_page, AdmittedExportV1,
+        ExportAdmissionV1, ExportCommitV1, ExportLimitsV1, ExportMemberReadV1, ExportPageReadV1,
+        ExportQuotaV1,
+    },
+    Gateway, GatewayAuthorization, GatewayAuthorizationRequest, GatewayError,
+    GatewayOperationPermitV1,
+};
+
+/// The derivation context of the `exports` Timeline identity (P21).
+const TIMELINE_CONTEXT: &str = "pigloros gateway subject exports timeline v1";
+/// The name the `exports` Timeline is opened with; it is never looked up by
+/// this name (P21).
+pub(crate) const SUBJECT_EXPORTS_TIMELINE_NAME: &str = "exports";
+
+/// The identity of the host-owned `exports` Timeline (ADR-142 P21).
+pub(crate) fn subject_exports_timeline() -> TimelineId {
+    derived_timeline(TIMELINE_CONTEXT)
+}
+
+/// Why a Subject Export operation was not answered with its resource.
+#[derive(Debug)]
+pub enum SubjectExportFailureV1 {
+    /// A failure every protected operation shares.
+    ///
+    /// An authority or consent denial (recorded as ADN1 evidence first), a
+    /// permit without a decision, a store command that never ran, a size
+    /// refusal at admission ([`GatewayError::ExportBuildTooLarge`]) or a
+    /// passed build deadline ([`GatewayError::EventReadTimeExceeded`]).
+    Gateway(GatewayError),
+    /// Another export build holds the store-wide build slot (P33).
+    BuildBusy,
+    /// No such export or member, or one the caller may not read (`404`).
+    NotFound,
+    /// The `Idempotency-Key` was used for a different request.
+    IdempotencyConflict,
+    /// The Principal used its per-minute export claims until the window closes.
+    QuotaExceeded {
+        /// The time left in the current window.
+        retry_after: Duration,
+    },
+    /// The `exports` Timeline holds `exports_per_store` claims (P23).
+    StoreFull,
+    /// The cursor names an older redaction generation (D8).
+    StaleCursor,
+    /// The cursor's index is at or beyond the export's member count (P36).
+    CursorOutOfRange,
+    /// The member's evidence is missing, so it has no bytes (P39 step 7).
+    MemberDeleted,
+    /// The request includes `revisions`, which the store cannot enumerate yet.
+    ///
+    /// ADR-142 P6 assigns `gateway_revisions_of_subject` to #1574, which has
+    /// not landed; until it does, no revision can be pinned.
+    RevisionsUnavailable,
+    /// The store is inconsistent: the closed internal-failure arm (P32).
+    Internal,
+    /// The store refused or failed the operation.
+    Store(CoreError),
+}
+
+impl From<GatewayError> for SubjectExportFailureV1 {
+    fn from(error: GatewayError) -> Self {
+        Self::Gateway(error)
+    }
+}
+
+/// The `202` admission of one Subject Export (ADR-142 P31).
+///
+/// Every member is a function of the stored `EXQ1` and the presented key,
+/// so an exact retry answers exactly these values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubjectExportReceiptV1 {
+    /// The export ID: the claim Event's ID, the receipt's `request_id` and
+    /// its `operation_id`.
+    pub export_id: EventId,
+    /// BLAKE3 of the presented `Idempotency-Key` bytes.
+    pub idempotency_key_digest: [u8; 32],
+    /// `bound_inputs.cut`: the digest of `EXQ1` fields 9 and 10.
+    pub cut: [u8; 32],
+    /// `bound_inputs.consent`: `EXQ1` field 6.
+    pub consent: [u8; 32],
+    /// `bound_inputs.mode_profile`: `EXQ1` field 7.
+    pub mode_profile: [u8; 32],
+}
+
+/// The position a `getExport` page continues from (ADR-142 D8, P36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubjectExportCursorV1 {
+    /// The redaction generation the cursor is bound to.
+    pub generation: u64,
+    /// The index of the next member.
+    pub next_index: u64,
+}
+
+/// One member item of an export page (ADR-142 P35).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubjectExportMemberItemV1 {
+    /// The member's index in the pinned cut.
+    pub index: u64,
+    /// The member's class.
+    pub class: SubjectExportClassV1,
+    /// The member's stable `ref`.
+    pub member_ref: [u8; 32],
+    /// The digest and size of its bytes, `None` exactly when evidence is missing.
+    pub content: Option<ExportMemberContentV1>,
+    /// The member's state.
+    pub state: ArtifactRedactionStateV1,
+    /// The member's claim; the export's claim for the manifest.
+    pub replay_claim: ErasureReplayClaimV1,
+}
+
+/// One page of one Subject Export as `getExport` reads it (ADR-142 P35).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubjectExportPageV1 {
+    /// The export ID.
+    pub export_id: EventId,
+    /// The stored `EXQ1`.
+    pub claim: ExportClaimV1,
+    /// The store's redaction generation (P37).
+    pub generation: u64,
+    /// The binding the claim's commit evidence records.
+    pub mode_profile: GatewayModeBindingRecordV1,
+    /// The `provenance.digest` of P38.
+    pub provenance_digest: [u8; 32],
+    /// The digest and size of this read's `EXM1`.
+    pub manifest: ExportMemberContentV1,
+    /// The export's claim.
+    pub replay_claim: ErasureReplayClaimV1,
+    /// `exported` or `degraded` (P19).
+    pub lifecycle: SubjectExportLifecycleV1,
+    /// The bindings of the exported commits, ascending by epoch (section 6).
+    pub produced_under: Vec<GatewayModeBindingRecordV1>,
+    /// The manifest and the data members of the cut.
+    pub member_count: u64,
+    /// This page's members, in member order.
+    pub members: Vec<SubjectExportMemberItemV1>,
+    /// The continuation, or `None` after the last member.
+    pub next: Option<SubjectExportCursorV1>,
+}
+
+/// The Subject Export state one Gateway holds in memory.
+#[derive(Clone)]
+pub(crate) struct SubjectExportsV1 {
+    limits: ExportLimitsV1,
+    quota: Arc<Mutex<ExportQuotaV1>>,
+    building: Arc<AtomicBool>,
+}
+
+impl Default for SubjectExportsV1 {
+    fn default() -> Self {
+        Self {
+            limits: ExportLimitsV1::SERVED,
+            quota: Arc::default(),
+            building: Arc::default(),
+        }
+    }
+}
+
+/// The taken store-wide build slot, released when it is dropped (P33).
+struct ExportBuildSlotV1 {
+    building: Arc<AtomicBool>,
+}
+
+impl ExportBuildSlotV1 {
+    /// Take the slot, unless another build holds it.
+    fn take_export_build_slot(building: &Arc<AtomicBool>) -> Option<Self> {
+        building
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                building: Arc::clone(building),
+            })
+    }
+}
+
+impl Drop for ExportBuildSlotV1 {
+    fn drop(&mut self) {
+        self.building.store(false, Ordering::Release);
+    }
+}
+
+/// The consent refusal the `export.create` decision of `permit` meets.
+type ExportConsentRefusalV1 = (AuthorizationOutcomeV1, AuthorityErrorV1);
+
+/// The refusal of a decision with no consent that may govern `export.create`.
+const EXPORT_CONSENT_MISSING: ExportConsentRefusalV1 = (
+    AuthorizationOutcomeV1::ConsentMissing,
+    AuthorityErrorV1::ConsentMissing,
+);
+
+/// The Principal and acting entity of the decision `permit` carries.
+fn export_acting(
+    permit: &GatewayOperationPermitV1,
+) -> Result<([u8; 16], EntityId), SubjectExportFailureV1> {
+    permit
+        .decision()
+        .map(|decision| {
+            (
+                *decision.principal().principal_id(),
+                decision.actor_entity_id(),
+            )
+        })
+        .ok_or(SubjectExportFailureV1::Gateway(
+            GatewayError::AuthorizationUnavailable,
+        ))
+}
+
+/// The consent grant a decided `request` was bound to whose subject is
+/// `actor`: none on the root chain, where no consent governs the request.
+fn export_covering_grant(
+    request: &GatewayAuthorizationRequest,
+    actor: EntityId,
+) -> Option<&ConsentGrantRefV1> {
+    match &request.consent {
+        ConsentEvidenceV1::Resolved { grants } => {
+            grants.iter().find(|grant| grant.subject_id() == actor)
+        }
+        _ => None,
+    }
+}
+
+impl Gateway {
+    /// Admit one `createExport` request under its decision's `permit`.
+    ///
+    /// This is ADR-142 section 7 from step 4 on; the route answers steps 1
+    /// to 3. The consent check comes first, then a read-only claim lookup:
+    /// an exact retry is answered from its stored `EXQ1` without a build
+    /// slot. A fresh request takes the store-wide build slot and runs the
+    /// commit command. The permit is held until the last store command
+    /// settles and released before any denial is recorded.
+    ///
+    /// # Errors
+    /// A recorded consent denial (`403`); [`SubjectExportFailureV1::BuildBusy`]
+    /// while another build runs; the refusals of section 7 as their
+    /// [`SubjectExportFailureV1`] variants; and
+    /// [`GatewayError::AuthorizationUnavailable`] for a permit without a
+    /// decision.
+    pub async fn admit_subject_export(
+        &self,
+        permit: GatewayOperationPermitV1,
+        idempotency_key: &str,
+        include: ExportIncludeV1,
+    ) -> Result<SubjectExportReceiptV1, SubjectExportFailureV1> {
+        let (principal_id, actor) = export_acting(&permit)?;
+        let consent = self.export_create_consent(&permit, actor);
+        let (consent_ref, consent_digest) = match consent {
+            Ok(consent) => consent,
+            Err(refusal) => return Err(self.subject_export_denial(permit, refusal).await),
+        };
+        let commit = ExportCommitV1 {
+            principal_id,
+            actor,
+            include,
+            claim_key: subject_export_claim_key_v1(principal_id, actor, idempotency_key),
+            consent_ref,
+            consent_digest,
+        };
+        let admitted = self.admit_export_commit(commit).await;
+        drop(permit);
+        admitted.map(|admitted| export_receipt(&admitted, idempotency_key))
+    }
+
+    /// Read one page of the export `export_id` under its decision's `permit`.
+    ///
+    /// This is ADR-142 section 8 from step 4 on: the build slot, then one
+    /// store command that finds the claim, checks the cursor and rebuilds
+    /// every member. The operation is consent-exempt (D7).
+    ///
+    /// # Errors
+    /// [`SubjectExportFailureV1::BuildBusy`] while another build runs; the
+    /// read refusals of [`SubjectExportFailureV1`]; and
+    /// [`GatewayError::AuthorizationUnavailable`] for a permit without a
+    /// decision.
+    pub async fn read_subject_export(
+        &self,
+        permit: GatewayOperationPermitV1,
+        export_id: EventId,
+        cursor: Option<SubjectExportCursorV1>,
+    ) -> Result<SubjectExportPageV1, SubjectExportFailureV1> {
+        let (principal_id, actor) = export_acting(&permit)?;
+        let slot = self.export_build_slot()?;
+        let read = ExportPageReadV1 {
+            export_id,
+            principal_id,
+            actor,
+            cursor,
+        };
+        let limits = self.subject_exports.limits;
+        let page = self
+            .export_command(move |host| {
+                read_subject_export_page(host, &read, &limits, Instant::now())
+            })
+            .await;
+        drop(slot);
+        drop(permit);
+        page
+    }
+
+    /// Read the bytes of member `index` of the export `export_id`.
+    ///
+    /// This is ADR-142 section 9 from step 3 on: a read-only lookup, the
+    /// stored consent re-check (before any build slot is held), the build
+    /// slot, then one store command that builds that member only.
+    ///
+    /// # Errors
+    /// [`SubjectExportFailureV1::NotFound`] for no claim, another caller's or
+    /// an index past the export; a recorded consent denial (`403`);
+    /// [`SubjectExportFailureV1::BuildBusy`];
+    /// [`SubjectExportFailureV1::MemberDeleted`] for a member without
+    /// evidence; the internal-failure arm and the store failures.
+    pub async fn read_subject_export_member(
+        &self,
+        permit: GatewayOperationPermitV1,
+        export_id: EventId,
+        index: u64,
+    ) -> Result<Vec<u8>, SubjectExportFailureV1> {
+        let (principal_id, actor) = export_acting(&permit)?;
+        let read = ExportMemberReadV1 {
+            export_id,
+            principal_id,
+            actor,
+            index,
+        };
+        let consent_ref = self
+            .export_command(move |host| lookup_subject_export_member(host, &read))
+            .await?;
+        let permit = self.export_member_consent(permit, consent_ref).await?;
+        let slot = self.export_build_slot()?;
+        let limits = self.subject_exports.limits;
+        let bytes = self
+            .export_command(move |host| {
+                build_subject_export_member(host, &read, &limits, Instant::now())
+            })
+            .await;
+        drop(slot);
+        drop(permit);
+        bytes
+    }
+
+    /// The exact retry of step 5, or steps 6 and 7 of a fresh request.
+    async fn admit_export_commit(
+        &self,
+        commit: ExportCommitV1,
+    ) -> Result<AdmittedExportV1, SubjectExportFailureV1> {
+        let found = self
+            .export_command(move |host| lookup_subject_export(host, &commit))
+            .await?;
+        if let Some(admitted) = found {
+            return Ok(admitted);
+        }
+        let slot = self.export_build_slot()?;
+        let admission = ExportAdmissionV1 {
+            limits: self.subject_exports.limits,
+            quota: Arc::clone(&self.subject_exports.quota),
+            host_roots: self.host_timelines().roots(),
+        };
+        let admitted = self
+            .export_command(move |host| {
+                commit_subject_export(host, &commit, &admission, Instant::now())
+            })
+            .await;
+        drop(slot);
+        admitted
+    }
+
+    /// The store-wide build slot, or [`SubjectExportFailureV1::BuildBusy`].
+    fn export_build_slot(&self) -> Result<ExportBuildSlotV1, SubjectExportFailureV1> {
+        ExportBuildSlotV1::take_export_build_slot(&self.subject_exports.building)
+            .ok_or(SubjectExportFailureV1::BuildBusy)
+    }
+
+    /// The consent the `export.create` decision of `permit` was taken
+    /// under, with its ADR-039 consent ID (ADR-142 P3).
+    ///
+    /// The decision must be bound to a consent grant whose subject is the
+    /// acting entity, which the pinned consents still hold with
+    /// `export_permitted`; anything else is `ConsentMissing`. A revoked
+    /// consent never reaches this check: the decision itself answers it
+    /// `403 revoked`, and the permit's commit fence keeps any revocation from
+    /// committing until the permit is released.
+    fn export_create_consent(
+        &self,
+        permit: &GatewayOperationPermitV1,
+        actor: EntityId,
+    ) -> Result<(EventId, [u8; 32]), ExportConsentRefusalV1> {
+        let grant = permit
+            .decision()
+            .and_then(|decision| export_covering_grant(decision.request(), actor))
+            .ok_or(EXPORT_CONSENT_MISSING)?;
+        self.consent_granted_at(permit, grant.grant_position())
+            .filter(GatewayConsentV1::export_permitted)
+            .map(|consent| (consent.consent_ref(), *grant.consent_id().as_bytes()))
+            .ok_or(EXPORT_CONSENT_MISSING)
+    }
+
+    /// Release `permit`, then record and answer the consent `refusal` as an
+    /// ADN1 denial through the commit-fence path.
+    async fn subject_export_denial(
+        &self,
+        permit: GatewayOperationPermitV1,
+        (outcome, error): ExportConsentRefusalV1,
+    ) -> SubjectExportFailureV1 {
+        let pending = self
+            .authorization
+            .clone()
+            .zip(permit.decision().and_then(|decision| {
+                GatewayAuthorization::deny_at_commit_fence(decision, outcome, Some(error))
+            }))
+            .ok_or(GatewayError::AuthorizationEvidenceUnavailable);
+        drop(permit);
+        SubjectExportFailureV1::Gateway(self.record_export_denial(pending).await)
+    }
+
+    /// Record `pending` as denial evidence and answer it; a denial that could
+    /// not be built fails closed as it was given.
+    async fn record_export_denial(
+        &self,
+        pending: Result<(Arc<GatewayAuthorization>, PendingAuthorityDenial), GatewayError>,
+    ) -> GatewayError {
+        match pending {
+            Ok((authorization, pending)) => self.recorded_denial(&authorization, pending).await,
+            Err(error) => error,
+        }
+    }
+
+    /// `permit` again when the stored consent `consent_ref` is held and
+    /// unrevoked (P4); otherwise the permit is released and the denial
+    /// recorded and returned.
+    async fn export_member_consent(
+        &self,
+        permit: GatewayOperationPermitV1,
+        consent_ref: EventId,
+    ) -> Result<GatewayOperationPermitV1, SubjectExportFailureV1> {
+        let denial = self
+            .consent_denial(&permit, EntityId::from_ulid(consent_ref.inner()))
+            .transpose();
+        let Some(pending) = denial else {
+            return Ok(permit);
+        };
+        drop(permit);
+        let recorded = self.record_export_denial(pending).await;
+        Err(recorded.into())
+    }
+
+    /// Run one Subject Export store operation on the store worker.
+    async fn export_command<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, SubjectExportFailureV1>
+            + Send
+            + 'static,
+    ) -> Result<T, SubjectExportFailureV1> {
+        self.store
+            .subject_export_command(operation)
+            .await
+            .unwrap_or_else(|error| Err(GatewayError::from(error).into()))
+    }
+
+    /// This Gateway with `limits` as its Subject Export limits.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) const fn with_subject_export_limits_for_test(
+        mut self,
+        limits: ExportLimitsV1,
+    ) -> Self {
+        self.subject_exports.limits = limits;
+        self
+    }
+}
+
+/// The receipt of `admitted` under the presented key (P31).
+fn export_receipt(admitted: &AdmittedExportV1, idempotency_key: &str) -> SubjectExportReceiptV1 {
+    SubjectExportReceiptV1 {
+        export_id: admitted.export_id,
+        idempotency_key_digest: export_idempotency_key_digest_v1(idempotency_key),
+        cut: export_cut_digest_v1(&admitted.claim),
+        consent: admitted.claim.consent_digest,
+        mode_profile: admitted.claim.mode_profile_digest,
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

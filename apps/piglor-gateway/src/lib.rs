@@ -65,6 +65,9 @@ pub mod simulated_action;
 pub mod startup;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod store_installation;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+pub mod subject_export;
 
 pub use authorization::{
     AirGappedAuthenticationAdapter, DenialEvidenceBatch, DenialEvidenceReceipt,
@@ -1212,6 +1215,8 @@ pub struct Gateway {
     authorization_required: bool,
     local_erasure_wake: Arc<std::sync::OnceLock<local_erasure_composition::LocalErasureTriggerV1>>,
     decision_previews: decision_preview::DecisionPreviewsV1,
+    /// The Subject Export limits, quota and build slot (ADR-142).
+    subject_exports: subject_export::SubjectExportsV1,
     /// The installed World action registry, quota and in-flight slots of
     /// simulated actions (ADR-141).
     simulated_actions: simulated_action::SimulatedActionsV1,
@@ -1690,6 +1695,13 @@ pub enum GatewayError {
     /// A bounded Event read exceeded its synchronous store time budget.
     #[error("event read exceeded maximum elapsed time of {maximum_micros} microseconds")]
     EventReadTimeExceeded { maximum_micros: u64 },
+    /// A Subject Export build passed one of its size bounds (ADR-142 P30).
+    ///
+    /// The build's own running totals, its member count or its epoch count
+    /// passed `maximum`; the refusal is permanent, because a pinned cut only
+    /// grows.
+    #[error("subject export exceeds its bound of {maximum}")]
+    ExportBuildTooLarge { maximum: u64 },
     /// The deprecated aggregate-style read would silently truncate Events.
     #[error("compatibility read exceeds its bounded page of {maximum} events")]
     CompatibilityReadTruncated { maximum: usize },
@@ -2238,6 +2250,7 @@ impl Gateway {
             authorization_required,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -2271,6 +2284,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -2486,6 +2500,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -2532,6 +2547,7 @@ impl Gateway {
             authorization_required: true,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -2568,6 +2584,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -2605,6 +2622,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -2641,6 +2659,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -2677,6 +2696,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -3741,6 +3761,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -3761,6 +3782,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -3790,6 +3812,7 @@ impl Gateway {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
@@ -7807,6 +7830,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         };
@@ -7830,6 +7854,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         };
@@ -7879,6 +7904,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         };
@@ -7925,6 +7951,7 @@ mod tests {
             authorization_required: false,
             local_erasure_wake: Arc::default(),
             decision_previews: crate::decision_preview::DecisionPreviewsV1::default(),
+            subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
         }
