@@ -879,20 +879,27 @@ fn other_root_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
     Ok(registry)
 }
 
-fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
-    let mut seed = seed()?;
-    let registry = registry_of(&seed)?;
+fn replace_registry(seed: &mut Seed, registry_of: RegistryOf) -> TestResult {
+    let registry = registry_of(seed)?;
     seed.store.conn.execute_batch("DELETE FROM key_registry")?;
     seed.store.save_key_registry(&registry)?;
-    let mut world = seed.install()?;
-    let mut store = world.open()?;
+    Ok(())
+}
+
+fn assert_not_active(world: &mut World, store: &mut QualifiedSqliteStoreV1) -> TestResult {
     let first = weight_set("first");
     let request = write(world.timeline, &first, 1, None);
-    assert_eq!(
-        world.append(&mut store, &request),
-        Err(Refusal::KeyNotActive)
-    );
-    assert_eq!((world.data_next(), count(&mut store, DATA_EVENTS)?), (1, 0));
+    assert_eq!(world.append(store, &request), Err(Refusal::KeyNotActive));
+    assert_eq!((world.data_next(), count(store, DATA_EVENTS)?), (1, 0));
+    Ok(())
+}
+
+fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
+    let mut seed = seed()?;
+    replace_registry(&mut seed, registry_of)?;
+    let mut world = seed.install()?;
+    let mut store = world.open()?;
+    assert_not_active(&mut world, &mut store)?;
     closed(store)
 }
 
