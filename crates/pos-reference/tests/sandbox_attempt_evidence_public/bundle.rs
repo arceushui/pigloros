@@ -6,10 +6,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ciborium::value::Value;
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidence, AttemptEvidenceContext, Contradiction, EffectiveLimitRecord, FdIdentity,
-    KernelObservationEvidence, LauncherReady, LauncherReadyFields, NamespaceIdentity,
-    ReceiptAuthority, RequestedConfigurationEvidence, SandboxArchitecture, SandboxExecutionMode,
-    SandboxLimit, SandboxProviderProtocolError as ProtocolError, SandboxProviderReceipt,
+    AttemptEvidence, AttemptEvidenceContext, AttemptEvidenceProfile, Contradiction,
+    EffectiveLimitRecord, FdIdentity, KernelObservationEvidence, LauncherReady,
+    LauncherReadyFields, NamespaceIdentity, ReceiptAuthority, RequestedConfigurationEvidence,
+    RequestedConfigurationStatus, SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
+    SandboxProviderProtocolError as ProtocolError, SandboxProviderReceipt,
     SandboxProviderReceiptFields, TerminalCode, TerminationEvidence,
 };
 
@@ -18,8 +19,9 @@ use super::observed::provider_namespaces;
 use super::oracle::{
     edit, filled, integer, self_digest, set, text, unhex, with, wrapped_digest, TestResult,
 };
+use super::requested::{shorten_stop_timeout_readback, with_terminal_hold};
 use super::response::{runtime_key, sign};
-use super::terminated::at_progress;
+use super::terminated::{at_progress, timed_out_fields};
 use super::vectors::{
     KOE1_A, KOE1_B, KOE1_C, KOE1_D, RQE1_A, RQE1_B, TME1_A, TME1_B, TME1_C, TME1_D, TME1_E, TME1_F,
     TME1_G, TME1_H,
@@ -28,6 +30,161 @@ use super::vectors::{
 const WORK_LIMIT: u64 = 1_048_576;
 /// ELM1\[8\]: exactly the 70 bytes of `S` that TME1-A captures (R10 §8.3).
 const OUTPUT_LIMIT: u64 = 70;
+
+#[test]
+fn attempt_evidence_uses_the_trusted_termination_profile() -> TestResult {
+    let historical = Fixture::released(TME1_A)?;
+    let (historical_requested, historical_observed, historical_termination, _) =
+        historical.records()?;
+    historical.accepts()?;
+    let installed = AttemptEvidenceContext {
+        provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+        ..historical.context()?
+    };
+    assert_eq!(
+        AttemptEvidence::verify(
+            historical_requested.clone(),
+            historical_observed,
+            historical_termination.clone(),
+            None,
+            &installed
+        ),
+        Err(ProtocolError::InconsistentFields)
+    );
+
+    for (status, service_type, accepted) in [
+        (RequestedConfigurationStatus::Verified, "exec", true),
+        (RequestedConfigurationStatus::Verified, "simple", false),
+        (RequestedConfigurationStatus::Mismatch, "exec", false),
+    ] {
+        let mut fixture = Fixture::released(TME1_A)?;
+        let mut requested_fields = with_terminal_hold(historical_requested.fields(), service_type);
+        requested_fields.status = status;
+        if status == RequestedConfigurationStatus::Mismatch {
+            shorten_stop_timeout_readback(&mut requested_fields)?;
+        }
+        let requested = RequestedConfigurationEvidence::new_systemd(&requested_fields)?;
+        fixture.rqe1 = requested.canonical_bytes().to_vec();
+        fixture.rebind()?;
+        let observed = KernelObservationEvidence::from_canonical_cbor(&fixture.koe1)?;
+        let (mut fields, proof) = timed_out_fields()?;
+        fields.koe1_digest = observed.digest();
+        fields.elm1_digest = elm1_digest(&fixture.limits)?;
+        let termination = TerminationEvidence::new_systemd(&fields, Some(proof))?;
+        let historical_context = fixture.context()?;
+        let installed = AttemptEvidenceContext {
+            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+            ..historical_context
+        };
+        let checked = AttemptEvidence::verify(
+            requested.clone(),
+            observed.clone(),
+            termination.clone(),
+            None,
+            &installed,
+        );
+        if accepted {
+            checked?;
+            assert_eq!(
+                AttemptEvidence::verify(
+                    requested.clone(),
+                    observed.clone(),
+                    termination.clone(),
+                    None,
+                    &historical_context
+                ),
+                Err(ProtocolError::InconsistentFields)
+            );
+            assert_eq!(
+                AttemptEvidence::verify(
+                    historical_requested.clone(),
+                    observed.clone(),
+                    termination.clone(),
+                    None,
+                    &installed
+                ),
+                Err(ProtocolError::InconsistentFields)
+            );
+            assert_eq!(
+                AttemptEvidence::verify(
+                    requested,
+                    observed,
+                    historical_termination.clone(),
+                    None,
+                    &installed
+                ),
+                Err(ProtocolError::InconsistentFields)
+            );
+        } else {
+            assert_eq!(checked, Err(ProtocolError::InconsistentFields));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn systemd_evidence_requires_verified_configuration_at_release() -> TestResult {
+    use RequestedConfigurationStatus as Status;
+    for progress in [1, 2] {
+        for status in [
+            Status::Verified,
+            Status::Mismatch,
+            Status::ReadbackUnavailable,
+        ] {
+            let mut fixture = Fixture::observed(at_progress(progress)?)?;
+            let (historical_request, ..) = fixture.records()?;
+            let mut fields = with_terminal_hold(historical_request.fields(), "exec");
+            fields.status = status;
+            match status {
+                Status::Mismatch => shorten_stop_timeout_readback(&mut fields)?,
+                Status::ReadbackUnavailable => fields.readback = None,
+                _ => {}
+            }
+            if progress == 2 && status != Status::Verified {
+                fixture.tme1 = with(&fixture.tme1, &[26], integer(10))?;
+            }
+            let requested = RequestedConfigurationEvidence::new_systemd(&fields)?;
+            fixture.rqe1 = requested.canonical_bytes().to_vec();
+            fixture.rebind()?;
+            fixture.accepts()?;
+            let (historical_request, observed, historical, _) = fixture.records()?;
+            let termination = TerminationEvidence::new_systemd(historical.fields(), None)?;
+            let installed = AttemptEvidenceContext {
+                provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+                ..fixture.context()?
+            };
+            if progress == 2 && status == Status::Verified {
+                for (mixed_request, mixed_termination) in [
+                    (historical_request, termination.clone()),
+                    (requested.clone(), historical),
+                ] {
+                    assert_eq!(
+                        AttemptEvidence::verify(
+                            mixed_request,
+                            observed.clone(),
+                            mixed_termination,
+                            None,
+                            &installed,
+                        ),
+                        Err(ProtocolError::InconsistentFields)
+                    );
+                }
+            }
+            let checked =
+                AttemptEvidence::verify(requested, observed, termination, None, &installed);
+            if progress == 1 || status == Status::Verified {
+                checked?;
+            } else {
+                assert_eq!(
+                    checked,
+                    Err(ProtocolError::InconsistentFields),
+                    "{status:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 const fn ready_fields() -> LauncherReadyFields {
     LauncherReadyFields {
@@ -222,26 +379,7 @@ impl Fixture {
 
     fn verify(&self) -> TestResult<Result<AttemptEvidence, ProtocolError>> {
         let (requested, observed, termination, previous) = self.records()?;
-        let (attempt_id, agr1_digest) = self.grant;
-        let context = AttemptEvidenceContext {
-            attempt_id,
-            agr1_digest,
-            elm1_digest: self.elm1.map_or_else(|| elm1_digest(&self.limits), Ok)?,
-            limits: EffectiveLimitRecord {
-                limits: &self.limits,
-                broker_caps_digest: self.broker_caps,
-                apt1_digest: APT1,
-                lps1_digest: LPS1,
-                execution_profile_digest: PROFILE,
-                fixture_digest: FIXTURE,
-                runtime_attestation_key_id: RUNTIME_KEY,
-            },
-            mode: self.mode,
-            architecture: self.architecture,
-            ready: self.ready.as_ref(),
-            provider_namespaces: &self.provider,
-            planned_endpoints: &self.endpoints,
-        };
+        let context = self.context()?;
         // A predecessor is presented only as verified evidence.
         let previous = match previous {
             Some(termination) => match AttemptEvidence::verify(
@@ -263,6 +401,30 @@ impl Fixture {
             previous.as_ref(),
             &context,
         ))
+    }
+
+    fn context(&self) -> TestResult<AttemptEvidenceContext<'_>> {
+        let (attempt_id, agr1_digest) = self.grant;
+        Ok(AttemptEvidenceContext {
+            provider_profile: AttemptEvidenceProfile::Historical,
+            attempt_id,
+            agr1_digest,
+            elm1_digest: self.elm1.map_or_else(|| elm1_digest(&self.limits), Ok)?,
+            limits: EffectiveLimitRecord {
+                limits: &self.limits,
+                broker_caps_digest: self.broker_caps,
+                apt1_digest: APT1,
+                lps1_digest: LPS1,
+                execution_profile_digest: PROFILE,
+                fixture_digest: FIXTURE,
+                runtime_attestation_key_id: RUNTIME_KEY,
+            },
+            mode: self.mode,
+            architecture: self.architecture,
+            ready: self.ready.as_ref(),
+            provider_namespaces: &self.provider,
+            planned_endpoints: &self.endpoints,
+        })
     }
 
     pub(super) fn accepts(&self) -> TestResult<AttemptEvidence> {

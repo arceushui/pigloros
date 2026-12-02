@@ -784,6 +784,37 @@ fn the_quote_names_the_due_rows_limits_and_guarded_counts() -> TestResult {
 }
 
 #[test]
+fn the_commit_set_adds_only_the_pass_keys_to_the_live_key_demand() -> TestResult {
+    let key = key()?;
+    // The Commit's sealed set uses the pass metadata key, one of the four
+    // pass keys, so 5g checks only the live keys against the store bound.
+    let fixture = Fixture::new()?;
+    let roster = Fixture::roster(&key)?;
+    let profile = fixture.profile(&roster)?;
+    let payload = [7; 16];
+    let refs = refs();
+    let steps = steps(&payload, &refs, false);
+    let reused = CommunityPassObservationUseV1::Reused(REUSED);
+    let mut port = scoped_port();
+    let due = plan_due(&port, installation(&profile), fixture.view())?;
+    let run = |port: &Port| due.quote(port, &steps, reused);
+    port.live_keys = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - 5;
+    let keys = run(&port)?.demand().keys();
+    assert_eq!(
+        keys,
+        [
+            COMMUNITY_MAXIMUM_STORE_KEYS_V1 - 1,
+            COMMUNITY_MAXIMUM_STORE_KEYS_V1
+        ]
+    );
+    port.live_keys += 1;
+    assert_eq!(run(&port).err(), Some(Error::RecordingUnavailable));
+    port.live_keys += 1;
+    assert_eq!(run(&port).err(), Some(Error::CapacityExhausted));
+    Ok(())
+}
+
+#[test]
 fn every_5g_demand_refuses_state_with_14_and_recording_with_19() -> TestResult {
     let key = key()?;
     // R10.4(2), R11.5(1), I91, I107 and I112, in the R11.5(1) order: the
