@@ -270,7 +270,7 @@ fn a_timed_out_output_transfer_is_reissued_once() -> TestResult {
         successor.records().termination(),
     );
     assert_eq!(
-        reissued.fields().previous_tme1_digest,
+        reissued.fields().previous_termination_digest,
         Some(stored.digest())
     );
     assert_eq!(

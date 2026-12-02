@@ -32,7 +32,7 @@ use crate::sandbox_provider_protocol::{
 use crate::selector::installation::authority::AdmittedSelectorProvider;
 use crate::selector::SelectorBoundaryError;
 
-/// How long a guest execute waits, after one `Starting` or `ReconcileFailed` refusal, before it
+/// How long a guest execute waits, after one `SandboxUnavailable` refusal (SPE1 `11`), before it
 /// asks again.
 const OPEN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -157,8 +157,9 @@ impl GuestProviderClient {
         })
     }
 
-    /// Run one SPX1 exchange, asking again while the provider answers `Starting` or
-    /// `ReconcileFailed` (SPE1 `11`), until `window` has elapsed on `clock`.
+    /// Run one SPX1 exchange. A `SandboxUnavailable` (SPE1 `11`) refusal
+    /// checked before `window` expires on `clock` can trigger a retry after
+    /// a pause. That retry can begin after the window ends.
     ///
     /// # Errors
     /// [`GuestWaitError`]: a transport failure, or the last refusal once the window is over or
@@ -340,8 +341,9 @@ fn classify(terminal: GuestTerminal) -> Exchange<GuestExecution> {
 
 /// Ask again after an SPE1 `11` answer while `clock` is inside `window` when it arrives.
 ///
-/// The window bounds when a refused exchange is asked again. It does not bound one exchange,
-/// which the case's own deadline bounds, so one slow exchange may spend the whole window.
+/// The retry decision uses the time when the refusal is checked. A retry
+/// after the pause can start after the window. The case's own deadline
+/// bounds each exchange.
 ///
 /// The number of pauses is bounded by the window too, whatever the clock says: one pause per
 /// [`OPEN_RETRY_INTERVAL`] of it, rounded up, then one last exchange. A clock that never advances
@@ -375,8 +377,8 @@ pub enum GuestWaitError {
     /// The exchange failed.
     #[error("provider execute failed: {0}")]
     Execute(GuestExecuteError),
-    /// The provider refused, with this closed code if its SPE1 decodes. `Starting` and
-    /// `ReconcileFailed` (`11`) are the last answer when the window ended.
+    /// The final provider refusal, with this closed code if its SPE1 decodes. It may differ from
+    /// an earlier `SandboxUnavailable` (`11`) answer when the retry window ends.
     #[error("provider refused the execute: {0:?}")]
     Refused(Option<SandboxProviderErrorCode>),
 }
