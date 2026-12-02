@@ -403,6 +403,54 @@ fn a_page_always_shows_its_first_entry() {
 }
 
 #[test]
+fn a_sequence_is_an_unsigned_integer_up_to_two_to_the_fifty_third_minus_one() {
+    assert_eq!(parse_sequence("0"), Some(0));
+    assert_eq!(
+        parse_sequence("9007199254740991"),
+        Some(9_007_199_254_740_991)
+    );
+    for refused in ["9007199254740992", "-1", "abc", ""] {
+        assert_eq!(parse_sequence(refused), None, "{refused}");
+    }
+}
+
+/// The page size a request for `query` asks for.
+fn limit_of(timeline: TimelineId, query: &str) -> Option<usize> {
+    parse_projection_request(&timeline.to_string(), Some(query))
+        .ok()
+        .map(|request| request.limit.projection_page_entries_v1())
+}
+
+#[test]
+fn the_page_size_defaults_to_a_hundred_and_is_bounded_from_one_to_a_hundred() {
+    let timeline = TimelineId::new();
+    assert_eq!(limit_of(timeline, ""), Some(100));
+    assert_eq!(limit_of(timeline, "limit=1"), Some(1));
+    assert_eq!(limit_of(timeline, "limit=100"), Some(100));
+    assert_eq!(limit_of(timeline, "limit=0"), None);
+    assert_eq!(limit_of(timeline, "limit=101"), None);
+}
+
+#[test]
+fn a_cursor_names_its_cut_up_to_the_largest_sequence() {
+    let (timeline, entity) = (TimelineId::new(), pos_core::EntityId::new());
+    let text = timeline.to_string();
+    let largest = next_cursor(timeline, Seq::from_u64(MAX_AT_SEQ), entity);
+    let parsed = parse_cursor(&largest, &text);
+    assert_eq!(parsed.map(|named| named.at_seq), Some(MAX_AT_SEQ));
+    let above = format!("p1.{timeline}.{}.{entity}", MAX_AT_SEQ + 1);
+    assert!(parse_cursor(&above, &text).is_none());
+    let request = parse_projection_request(
+        &text,
+        Some(&format!("cursor={largest}&at_seq={MAX_AT_SEQ}")),
+    );
+    assert_eq!(
+        request.ok().and_then(|r| r.at_seq),
+        Some(Seq::from_u64(MAX_AT_SEQ))
+    );
+}
+
+#[test]
 fn the_page_constants_are_the_documented_sizes() {
     assert_eq!(ENVELOPE_RESERVE_BYTES, 16_384);
     assert_eq!(MAX_ENTRY_BYTES, 1_048_576 - 16_384);
