@@ -19,7 +19,9 @@ use pos_crypto::consent_grant::{
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
-use pos_crypto::subject_ciphertext::{SubjectCiphertextV1, MAX_SUBJECT_NONCE_COUNTER};
+use pos_crypto::subject_ciphertext::{
+    SubjectCiphertextErrorV1, SubjectCiphertextV1, MAX_SUBJECT_NONCE_COUNTER,
+};
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1,
     SubjectPrfOutputV1, SubjectRootKeyV1,
@@ -468,6 +470,20 @@ fn a_grant_commits_at_its_own_sequence_and_seals_the_purpose() -> TestResult {
             "purpose",
         )?;
         assert_eq!(*plaintext, purpose);
+        let data_subkey = subject_wrap(SUBJECT)?.derive_subkey(
+            &SubjectRootKeyV1::from_bytes(pattern(0x10)),
+            SubjectKeyUseV1::Data,
+        )?;
+        let refused = payload.encrypted_purpose().decrypt(
+            &data_subkey,
+            &context_of(event)?,
+            &payload.public_header(),
+            "purpose",
+        );
+        assert_eq!(
+            refused.err(),
+            Some(SubjectCiphertextErrorV1::ContextMismatch { ordinal: 6 })
+        );
     }
     assert_eq!(
         ConsentGrantPayloadV1::from_bytes(first.payload.as_slice())?
