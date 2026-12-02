@@ -420,10 +420,7 @@ impl MemoryCommunityDomainV1 {
             .filter(|((owner, _), _)| *owner == timeline)
             .flat_map(|(_, committed)| committed.admissions.iter())
             .map(CommunityArtifactAdmissionV1::as_input)
-            .find(|admitted| {
-                admitted.registration_address == retained.edge.registration_address
-                    && admitted.artifact_digest == retained.edge.artifact_digest
-            })
+            .find(|admitted| admitted.registration_address == retained.edge.registration_address)
             .map(|admitted| admitted.evidence_not_after_micros)
     }
 
