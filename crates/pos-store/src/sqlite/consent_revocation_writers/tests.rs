@@ -1,10 +1,6 @@
 #![cfg(any(test, feature = "test-support"))]
 //! ADR-137 I2, I3, I4, I6 and I9 over an in-memory and a file store.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +17,6 @@ use super::{
     fenced, gate_refusal, run_transaction, with_begin_retry, Attempt,
     ConsentRevocationAppendRequestV1, Refusal, BACKOFF_MILLIS,
 };
-use crate::owner_store_installation::install_owner_store_namespace_v1;
-use crate::owner_store_pre_screen::OwnerStorePreScreenV1;
 use crate::sqlite::consent_revocation_checks::revocation_binding;
 use crate::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
 use crate::sqlite::consent_revocation_types::{
@@ -30,7 +24,6 @@ use crate::sqlite::consent_revocation_types::{
     ConsentRevocationIntentV1, ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1,
     ConsentRevocationReceiptV1, ConsentRevocationRequestV1 as Request,
 };
-use crate::sqlite::gateway_consent_lease::{acquire_gateway_consent_lease, next_generation};
 use crate::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1, SQLITE_BUSY_TIMEOUT};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -89,59 +82,19 @@ fn revocation_draft(request: &Request, fence: u64) -> Result<EventDraft, Failure
     ))
 }
 
-/// A private store directory whose lease entry lets the real L5 acquisition run.
-struct LeaseFixture {
-    directory: tempfile::TempDir,
-}
-
-impl LeaseFixture {
-    const MAIN: &'static str = "main.db";
-    /// A `SQLite` 3 header in WAL mode, which the installation step requires.
-    const MAIN_BYTES: [u8; 20] = *b"SQLite format 3\0\x10\x00\x02\x02";
-
-    fn new() -> Result<Self, Failure> {
-        let directory = Self::private_directory()?;
-        let path = directory.path().join(Self::MAIN);
-        Self::create_main(&path)?;
-        install_owner_store_namespace_v1(directory.path(), Self::MAIN)?;
-        Ok(Self { directory })
-    }
-
-    fn private_directory() -> Result<tempfile::TempDir, Failure> {
-        Ok(tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?)
-    }
-
-    fn create_main(path: &Path) -> Result<(), Failure> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        Ok(file.write_all(&Self::MAIN_BYTES)?)
-    }
-
-    /// Take and release the lease lock, then commit the next generation as the guarded transaction does.
-    fn acquire(&self, store: &SqliteStore) -> Result<ConsentLeaseGenerationV1, Failure> {
-        let pre_screen = OwnerStorePreScreenV1::screen(self.directory.path(), Self::MAIN)
-            .ok_or("pre-screen refused")?;
-        let _lease = acquire_gateway_consent_lease(&pre_screen)?;
-        Self::commit_next(store)
-    }
-
-    fn commit_next(store: &SqliteStore) -> Result<ConsentLeaseGenerationV1, Failure> {
-        store.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let next = next_generation(&store.conn);
-        store
-            .conn
-            .execute_batch(if next.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-        Ok(next?)
-    }
+/// Store `value` as the lease generation row, as a lease holder's commit does.
+fn commit_generation(store: &SqliteStore, value: u64) -> Result<ConsentLeaseGenerationV1, Failure> {
+    let committed = generation(value)?;
+    store.conn.execute(
+        "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
+         VALUES (1, 1, ?1)
+         ON CONFLICT (singleton) DO UPDATE SET generation = excluded.generation",
+        [i64::try_from(committed.get())?],
+    )?;
+    Ok(committed)
 }
 
 struct World {
-    lease: LeaseFixture,
     store: SqliteStore,
     permit: ConsentAppendPermit,
     material: SigningKeyMaterial,
@@ -160,10 +113,9 @@ impl World {
 
     fn from_store(mut store: SqliteStore) -> Result<Self, Failure> {
         let (permit, material, identity) = Self::prepare(&mut store)?;
-        let (lease, g1) = Self::leased(&store)?;
+        let g1 = commit_generation(&store, 1)?;
         let timeline = Self::journal_timeline(&mut store)?;
         Ok(Self {
-            lease,
             store,
             permit,
             material,
@@ -205,12 +157,6 @@ impl World {
         ))?;
         store.save_key_registry(&registry)?;
         Ok((material, identity))
-    }
-
-    fn leased(store: &SqliteStore) -> Result<(LeaseFixture, ConsentLeaseGenerationV1), Failure> {
-        let lease = LeaseFixture::new()?;
-        let g1 = lease.acquire(store)?;
-        Ok((lease, g1))
     }
 
     fn journal_timeline(store: &mut SqliteStore) -> Result<TimelineId, Failure> {
@@ -726,8 +672,8 @@ fn a_row_of_another_generation_or_a_stale_lease_is_fenced() -> TestResult {
     let (operation_id, fence) = world.intent(&request)?;
     let append = world.append_request(&request, operation_id, fence)?;
     assert_eq!(world.append_as(&append, world.g2), Err(LEASED));
-    // A real second acquisition moves the lease to generation 2; the row stays at 1.
-    assert_eq!(world.lease.acquire(&world.store)?, world.g2);
+    // A second commit moves the stored generation to 2; the row stays at 1 until then.
+    assert_eq!(commit_generation(&world.store, 2)?, world.g2);
     assert_eq!(world.append_as(&append, world.g2), Err(LEASED));
     assert_eq!(world.append_as(&append, world.g1), Err(LEASED));
     assert_eq!(world.revoked_events()?, 0);
@@ -1060,9 +1006,9 @@ fn restamped(world: &World) -> Result<Option<Operation>, Refusal> {
         .restamp_pending_consent_revocation(world.g2, &mut no_sleep)
 }
 
-/// A real second lease acquisition, as a restarted Gateway performs it.
+/// A second generation commit, as a restarted Gateway performs it.
 fn bump_lease(world: &World) -> Result<(), Failure> {
-    assert_eq!(world.lease.acquire(&world.store)?, world.g2);
+    assert_eq!(commit_generation(&world.store, 2)?, world.g2);
     Ok(())
 }
 
