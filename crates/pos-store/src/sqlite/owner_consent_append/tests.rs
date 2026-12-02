@@ -762,9 +762,20 @@ fn a_counter_not_above_the_last_one_used_is_refused() -> TestResult {
     let mut world = world()?;
     let mut store = world.open()?;
     let mut port = FixedCounter(0);
-    for (counter, commits) in [(0, false), (7, true), (6, false), (7, false), (8, true)] {
+    let steps = [
+        (0, false, 1),
+        (7, true, 1),
+        (6, false, 2),
+        (7, false, 2),
+        (8, true, 2),
+    ];
+    for (counter, commits, ordinal) in steps {
         port.0 = counter;
-        let outcome = append_with(parts_with(&mut world, &mut port), &mut store, &grant(1));
+        let outcome = append_with(
+            parts_with(&mut world, &mut port),
+            &mut store,
+            &grant(ordinal),
+        );
         if commits {
             committed(outcome)?;
         } else {
