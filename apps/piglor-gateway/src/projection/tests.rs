@@ -22,6 +22,11 @@ use crate::{
 /// The time budget the direct store steps run under.
 const FIVE: Duration = Duration::from_secs(5);
 
+/// The next chunk of `run`, which must not fail.
+fn next<E: Fn() -> Duration>(run: &mut ProjectionRunV1<E>) -> Option<(SeqRange, EventReadBounds)> {
+    must(run.next_chunk())
+}
+
 /// A clock that always reads `time`.
 fn clock_at(time: Duration) -> impl Fn() -> Duration {
     move || time
@@ -581,7 +586,7 @@ fn the_chunks_cover_the_prefix_once() {
         ..ProjectionBudgetsV1::default()
     };
     let mut run = ProjectionRunV1::start(Seq::from_u64(5), budgets, clock_at(Duration::ZERO));
-    let ranges = std::iter::from_fn(|| run.next_chunk())
+    let ranges = std::iter::from_fn(|| next(&mut run))
         .map(|(range, bounds)| {
             (
                 range.from.as_u64(),
@@ -602,7 +607,7 @@ fn a_chunk_is_read_under_bounds_it_cannot_exceed() {
     };
     let clock = clock_at(Duration::from_secs(1));
     let mut run = ProjectionRunV1::start(Seq::from_u64(5), budgets, clock);
-    let bounds = run.next_chunk().map(|(_, bounds)| bounds);
+    let bounds = next(&mut run).map(|(_, bounds)| bounds);
     let expected = EventReadBounds::new_with_total_bytes_and_elapsed(
         MAX_EVENT_PAYLOAD_BYTES,
         MAX_EVENT_TYPE_BYTES,
@@ -769,7 +774,7 @@ fn a_chunk_always_holds_an_event() {
     };
     assert_eq!(chunk_events_for(&budgets, 0), 1);
     let mut run = ProjectionRunV1::start(Seq::from_u64(2), budgets, clock_at(Duration::ZERO));
-    let chunk = run.next_chunk().map(|(range, bounds)| {
+    let chunk = next(&mut run).map(|(range, bounds)| {
         (
             range.from.as_u64(),
             range.to.map(Seq::as_u64),
@@ -847,11 +852,9 @@ fn the_last_possible_sequence_ends_the_chunks() {
         clock_at(Duration::ZERO),
     );
     run.next_from = Some(u64::MAX);
-    let chunk = run
-        .next_chunk()
-        .map(|(range, _)| (range.from.as_u64(), range.to.map(Seq::as_u64)));
+    let chunk = next(&mut run).map(|(range, _)| (range.from.as_u64(), range.to.map(Seq::as_u64)));
     assert_eq!(chunk, Some((u64::MAX, Some(u64::MAX))));
-    assert!(run.next_chunk().is_none());
+    assert!(next(&mut run).is_none());
 }
 
 #[test]
@@ -864,7 +867,7 @@ fn the_byte_bound_of_a_chunk_saturates() {
     let events = chunk_events_for(&budgets, 0);
     let mut run =
         ProjectionRunV1::start(Seq::from_u64(u64::MAX), budgets, clock_at(Duration::ZERO));
-    let bounds = run.next_chunk().map(|(_, bounds)| bounds);
+    let bounds = next(&mut run).map(|(_, bounds)| bounds);
     let expected = EventReadBounds::new_with_total_bytes_and_elapsed(
         MAX_EVENT_PAYLOAD_BYTES,
         MAX_EVENT_TYPE_BYTES,
@@ -874,4 +877,57 @@ fn the_byte_bound_of_a_chunk_saturates() {
         1_000_000,
     );
     assert_eq!(bounds, Some(expected));
+}
+
+#[test]
+fn a_chunk_is_bounded_by_the_one_clock_sample_it_was_checked_under() {
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::from_secs(1),
+        ..ProjectionBudgetsV1::default()
+    };
+    let calls = std::cell::Cell::new(0_u32);
+    let clock = || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            Duration::from_secs(1) - Duration::from_micros(1)
+        } else {
+            Duration::from_secs(1)
+        }
+    };
+    let mut run = ProjectionRunV1::start(Seq::from_u64(1), budgets, clock);
+    let bounds = next(&mut run).map(|(_, bounds)| bounds);
+    let expected = EventReadBounds::new_with_total_bytes_and_elapsed(
+        MAX_EVENT_PAYLOAD_BYTES,
+        MAX_EVENT_TYPE_BYTES,
+        MAX_FORK_DEPTH,
+        1,
+        MAX_EVENT_BYTES,
+        1,
+    );
+    assert_eq!(bounds, Some(expected));
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn no_chunk_is_started_with_no_time_left() {
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::from_secs(1),
+        ..ProjectionBudgetsV1::default()
+    };
+    let nearly = Duration::from_secs(1) - Duration::from_nanos(500);
+    let mut run = ProjectionRunV1::start(Seq::from_u64(3), budgets, clock_at(nearly));
+    assert!(matches!(
+        run.next_chunk(),
+        Err(GatewayError::EventReadTimeExceeded {
+            maximum_micros: 1_000_000
+        })
+    ));
+    assert_eq!(run.next_from, Some(1));
+}
+
+#[test]
+fn the_time_left_is_the_budget_less_the_time_spent() {
+    let (time, spent) = (Duration::from_secs(2), Duration::from_millis(500));
+    assert_eq!(time_left_micros(time, spent), 1_500_000);
+    assert_eq!(time_left_micros(spent, time), 0);
 }

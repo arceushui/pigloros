@@ -134,8 +134,15 @@ fn event_bytes(events: &[Event]) -> usize {
 
 /// The whole microseconds of `time` left after `elapsed`: a read is never
 /// started under a zero bound.
-fn time_left_micros(elapsed: Duration, time: Duration) -> u64 {
+fn time_left_micros(time: Duration, elapsed: Duration) -> u64 {
     micros_of(time.saturating_sub(elapsed))
+}
+
+/// The fold's time failure under the budget `time`.
+fn time_failure(time: Duration) -> GatewayError {
+    GatewayError::EventReadTimeExceeded {
+        maximum_micros: micros_of(time),
+    }
 }
 
 /// The refusal of a fold that read `bytes` in `elapsed`, if it overran its
@@ -149,10 +156,8 @@ fn fold_overrun(
         Some(GatewayError::ProjectionFoldTooLarge {
             maximum: budgets.bytes,
         })
-    } else if time_left_micros(elapsed, budgets.time) == 0 {
-        Some(GatewayError::EventReadTimeExceeded {
-            maximum_micros: micros_of(budgets.time),
-        })
+    } else if time_left_micros(budgets.time, elapsed) == 0 {
+        Some(time_failure(budgets.time))
     } else {
         None
     }
@@ -195,41 +200,46 @@ impl<E: Fn() -> Duration> ProjectionRunV1<E> {
     }
 
     /// The range and read bounds of the next chunk; `None` once the whole
-    /// prefix is read.
-    fn next_chunk(&mut self) -> Option<(SeqRange, EventReadBounds)> {
-        let from = self.next_from?;
-        (from <= self.at_seq).then(|| {
-            let events = chunk_events_for(&self.budgets, self.read);
-            let span = u64::try_from(events.saturating_sub(1)).unwrap_or(u64::MAX);
-            let to = from.saturating_add(span).min(self.at_seq);
-            self.next_from = to.checked_add(1);
-            let range = SeqRange {
-                from: Seq::from_u64(from),
-                to: Some(Seq::from_u64(to)),
-            };
-            let left = time_left_micros((self.elapsed)(), self.budgets.time);
-            let bounds = EventReadBounds::new_with_total_bytes_and_elapsed(
-                MAX_EVENT_PAYLOAD_BYTES,
-                MAX_EVENT_TYPE_BYTES,
-                MAX_FORK_DEPTH,
-                events,
-                events.saturating_mul(MAX_EVENT_BYTES),
-                left,
-            );
-            (range, bounds)
-        })
+    /// prefix is read. The clock is sampled once: the bound is the time that
+    /// sample leaves.
+    ///
+    /// # Errors
+    /// The time failure when less than a microsecond is left.
+    fn next_chunk(&mut self) -> Result<Option<(SeqRange, EventReadBounds)>, GatewayError> {
+        let Some(from) = self.next_from.filter(|from| *from <= self.at_seq) else {
+            return Ok(None);
+        };
+        let left = time_left_micros(self.budgets.time, (self.elapsed)());
+        if left == 0 {
+            return Err(time_failure(self.budgets.time));
+        }
+        let events = chunk_events_for(&self.budgets, self.read);
+        let span = u64::try_from(events.saturating_sub(1)).unwrap_or(u64::MAX);
+        let to = from.saturating_add(span).min(self.at_seq);
+        self.next_from = to.checked_add(1);
+        let range = SeqRange {
+            from: Seq::from_u64(from),
+            to: Some(Seq::from_u64(to)),
+        };
+        let bounds = EventReadBounds::new_with_total_bytes_and_elapsed(
+            MAX_EVENT_PAYLOAD_BYTES,
+            MAX_EVENT_TYPE_BYTES,
+            MAX_FORK_DEPTH,
+            events,
+            events.saturating_mul(MAX_EVENT_BYTES),
+            left,
+        );
+        Ok(Some((range, bounds)))
     }
 
     /// The failure of a chunk read: past the time budget a read that failed
     /// is the fold's time failure, except a frozen Timeline.
     fn read_failure(&self, error: GatewayError) -> GatewayError {
         let frozen = matches!(error, GatewayError::Store(CoreError::ErasureAccessFrozen));
-        if frozen || time_left_micros((self.elapsed)(), self.budgets.time) > 0 {
+        if frozen || time_left_micros(self.budgets.time, (self.elapsed)()) > 0 {
             error
         } else {
-            GatewayError::EventReadTimeExceeded {
-                maximum_micros: micros_of(self.budgets.time),
-            }
+            time_failure(self.budgets.time)
         }
     }
 
@@ -265,8 +275,7 @@ where
     F: Future<Output = Result<Vec<Event>, GatewayError>>,
 {
     let mut run = ProjectionRunV1::start(at_seq, budgets, move || started.elapsed());
-    run.check()?;
-    while let Some((range, bounds)) = run.next_chunk() {
+    while let Some((range, bounds)) = run.next_chunk()? {
         let events = read(range, bounds)
             .await
             .map_err(|error| run.read_failure(error))?;
