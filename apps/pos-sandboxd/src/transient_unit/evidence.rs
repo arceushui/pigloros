@@ -66,10 +66,17 @@ pub fn verified_requested_configuration(
         requested: Some(requested),
         readback: Some(readback),
     };
+    encode_requested_configuration(&fields, profile)
+}
+
+fn encode_requested_configuration(
+    fields: &RequestedConfigurationEvidenceFields,
+    profile: AttemptEvidenceProfile,
+) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
     match profile {
-        AttemptEvidenceProfile::Historical => RequestedConfigurationEvidence::new(&fields),
+        AttemptEvidenceProfile::Historical => RequestedConfigurationEvidence::new(fields),
         AttemptEvidenceProfile::SystemdTerminalHold => {
-            RequestedConfigurationEvidence::new_systemd(&fields)
+            RequestedConfigurationEvidence::new_systemd(fields)
         }
     }
 }

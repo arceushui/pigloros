@@ -1155,6 +1155,15 @@ async fn read_last_property(
             .timeout_stop_u_sec()
             .await
             .map(SystemdTransientUnitReadbackValue::U64),
+        descriptor => read_standard_descriptor(service, descriptor).await,
+    }
+}
+
+async fn read_standard_descriptor(
+    service: &ServiceProxy<'_>,
+    kind: SystemdDynamicPropertyKind,
+) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
+    match kind {
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await

@@ -1109,9 +1109,11 @@ impl TransientUnitRequest {
             &invocation,
             stdio,
         ));
-        if profile == AttemptEvidenceProfile::SystemdTerminalHold {
-            properties.extend(Self::terminal_hold_properties());
-        }
+        properties.extend(
+            Self::terminal_hold_properties(profile)
+                .into_iter()
+                .flatten(),
+        );
         Self {
             properties,
             system_call_filter,
@@ -1119,19 +1121,27 @@ impl TransientUnitRequest {
         }
     }
 
-    fn terminal_hold_properties() -> [SystemdTransientUnitProperty; 2] {
-        [
-            SystemdTransientUnitProperty::new(
-                SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
-                SystemdTransientUnitValue::ExecCommands(vec![Self::terminal_hold_command()]),
-            ),
-            SystemdTransientUnitProperty::new(
-                SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::TimeoutStop),
-                SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
-                    Self::TERMINAL_STOP_TIMEOUT_USEC,
-                )),
-            ),
-        ]
+    fn terminal_hold_properties(
+        profile: AttemptEvidenceProfile,
+    ) -> Option<[SystemdTransientUnitProperty; 2]> {
+        (profile == AttemptEvidenceProfile::SystemdTerminalHold).then(|| {
+            [
+                SystemdTransientUnitProperty::new(
+                    SystemdTransientUnitPropertyKind::Dynamic(
+                        SystemdDynamicPropertyKind::ExecStopPost,
+                    ),
+                    SystemdTransientUnitValue::ExecCommands(vec![Self::terminal_hold_command()]),
+                ),
+                SystemdTransientUnitProperty::new(
+                    SystemdTransientUnitPropertyKind::Dynamic(
+                        SystemdDynamicPropertyKind::TimeoutStop,
+                    ),
+                    SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                        Self::TERMINAL_STOP_TIMEOUT_USEC,
+                    )),
+                ),
+            ]
+        })
     }
 
     pub(crate) const fn profile(&self) -> AttemptEvidenceProfile {
