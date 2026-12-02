@@ -163,8 +163,11 @@ fn entries_restore_a_verified_grant_and_apply_a_revocation_event() -> TestResult
     authority.restore_from_history_entries(timeline, &entries)?;
     let revoked = authority.validate_on_timeline(timeline, &token, 100, 0);
     assert_eq!(revoked, Err(ConsentError::Revoked));
-    let before_fence = authority.validate_on_timeline(timeline, &token, 8, 0);
+    let fenced = session_token(&authority, timeline, policy.subject_id)?;
+    let before_fence = authority.validate_on_timeline(timeline, &fenced, 8, 0);
     assert_eq!(before_fence, Ok(()));
+    let at_fence = authority.validate_on_timeline(timeline, &fenced, 9, 0);
+    assert_eq!(at_fence, Err(ConsentError::Revoked));
     Ok(())
 }
 
