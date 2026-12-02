@@ -1,3 +1,4 @@
+#![cfg(any(test, feature = "test-support"))]
 #![cfg(target_os = "linux")]
 //! Seeds an owner store's subject data through the owner write API.
 //!
