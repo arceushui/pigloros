@@ -435,7 +435,12 @@ fn the_cursor_names_the_cut_and_the_last_entity() {
 async fn the_provenance_digest_does_not_depend_on_the_filter() {
     let directory = must(tempfile::tempdir());
     let served = seeing(&directory).await;
-    let mode = must(served.gateway.projection_mode().await);
+    let mode = must(
+        served
+            .gateway
+            .projection_mode(std::time::Duration::from_secs(5))
+            .await,
+    );
     let page = pos_state::ProjectionPageV1 {
         entries: entries_of(1),
         more_remain: false,

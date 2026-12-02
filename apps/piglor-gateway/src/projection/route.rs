@@ -235,18 +235,17 @@ struct ShownPageV1 {
 }
 
 impl ShownPageV1 {
-    /// Whether the entry `member` still fits the page: a withheld value
+    /// Whether an entry of `size` serialized bytes still fits the page: a withheld value
     /// needs room in the report, and every entry but the first needs room
     /// in the entry bytes.
-    fn has_room(&self, member: &Value, show_value: bool, budget: usize) -> bool {
+    const fn has_room(&self, size: usize, show_value: bool, budget: usize) -> bool {
         let withheld_room = show_value || self.withheld.len() < MAX_WITHHELD_MEMBERS;
-        withheld_room
-            && (self.entries.is_empty() || self.bytes + member.to_string().len() <= budget)
+        withheld_room && (self.entries.is_empty() || self.bytes + size <= budget)
     }
 
     /// Show `member`, the entry of `entity`; its value is withheld unless
     /// `show_value`.
-    fn push(&mut self, entity: EntityId, member: Value, show_value: bool) {
+    fn push(&mut self, entity: EntityId, member: Value, size: usize, show_value: bool) {
         if !show_value {
             let position = self.entries.len();
             self.withheld.push(json!({
@@ -254,7 +253,7 @@ impl ShownPageV1 {
                 "reason": "unauthorized",
             }));
         }
-        self.bytes += member.to_string().len();
+        self.bytes += size;
         self.entries.push(member);
         self.last = Some(entity);
     }
@@ -265,11 +264,12 @@ fn shown_page(entries: &[ProjectionEntryV1], show_value: bool, budget: usize) ->
     let mut shown = ShownPageV1::default();
     for entry in entries {
         let member = entry_json(entry, show_value);
-        if !shown.has_room(&member, show_value, budget) {
+        let size = member.to_string().len();
+        if !shown.has_room(size, show_value, budget) {
             shown.stopped = true;
             break;
         }
-        shown.push(entry.entity_id, member, show_value);
+        shown.push(entry.entity_id, member, size, show_value);
     }
     shown
 }

@@ -108,6 +108,7 @@ ROOM_GRANTS = [
     "scenario-room.read",
     "session.read",
     "timeline.create",
+    "timeline.projection.read",
     "world.action.v1.submit",
 ]
 # The single-participant governance record the `authorized-rooms` Principal document records.
@@ -630,6 +631,35 @@ SIGNALS_PATH = f"{TIMELINE_PATH}/signals"
 PROJECTION_PATH = f"{TIMELINE_PATH}/projection"
 
 
+def empty_projection_body() -> dict:
+    """The `ProjectionView` of an empty root Timeline under the Local binding at epoch 1; the
+    Timeline ID and the provenance digest (which covers it) are run-local and normalized."""
+    return {
+        "at_seq": 0,
+        "availability": {"state": "available", "withheld": []},
+        "entries": [],
+        "execution_profile": {
+            "profile_kind": "epf1",
+            "reason": "not-installed",
+            "state": "unavailable",
+        },
+        "fold_cursor": 0,
+        "generation": 0,
+        "id": "<ulid>",
+        "mode_profile": {
+            "binding_epoch": 1,
+            "mode": "local",
+            "mode_profile_digest": MODE_PROFILE_DIGESTS["gateway-mode-local-v1"],
+            "mode_profile_id": "gateway-mode-local-v1",
+            "profile_kind": "gateway-mode-v1",
+        },
+        "next_cursor": None,
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "schema_id": "urn:pigloros:gateway:v1:schema:projection",
+        "timeline_id": "<ulid>",
+    }
+
+
 def read_projection(expect: dict, query: str = "") -> Exchange:
     return Exchange("loopback", "GET", f"{PROJECTION_PATH}{query}", expect, actor=True)
 
@@ -964,6 +994,15 @@ def positive_subcases() -> list[SubCase]:
             "an erasure is admitted, replayed, refused for another scope and read as submitted",
             "authorized-erasure",
             erasure_exchanges(),
+        ),
+        SubCase(
+            "pos.11",
+            "a created Timeline folds to an empty Projection at its Logical Head",
+            "authorized-rooms",
+            [
+                create("pos-11", actor=True),
+                read_projection(observed(200, json_body(empty_projection_body()))),
+            ],
         ),
     ]
 
@@ -1731,10 +1770,11 @@ ULID_KEYS = (
 # The `(schema_id, member, field)` digests a placeholder replaces in an object of that schema:
 # a room revision's provenance covers its run-local descriptor hash and Event ID, and an
 # erasure's ERS1 state digest and an admission receipt's bundle digest cover the store's own
-# erasure identity (#1449).
+# erasure identity (#1449), and a Projection's provenance covers its run-local Timeline ID.
 MASKED_DIGESTS = (
     (ROOM_REVISION_SCHEMA, "provenance", "digest"),
     ("urn:pigloros:gateway:v1:schema:erasure", "provenance", "digest"),
+    ("urn:pigloros:gateway:v1:schema:projection", "provenance", "digest"),
     ("urn:pigloros:gateway:v1:schema:admission-receipt", "bound_inputs", "trust"),
 )
 # `n` lowercase hex digits, not all zero (the contract's hash and correlation ID patterns).

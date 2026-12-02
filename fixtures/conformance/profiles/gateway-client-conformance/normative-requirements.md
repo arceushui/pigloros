@@ -161,7 +161,8 @@ fix are permitted nondeterministic operational fields:
 - in an object whose `schema_id` is `urn:pigloros:gateway:v1:schema:scenario-room-revision`,
   the `digest` of its member `provenance`, when it is 64 lowercase hex digits not all zero,
   becomes `"<hash>"` (a room revision's provenance covers its descriptor hash and Event ID);
-  so does the `provenance` `digest` of an `urn:pigloros:gateway:v1:schema:erasure` object and
+  so does the `provenance` `digest` of an `urn:pigloros:gateway:v1:schema:projection` object
+  (it covers the run-local Timeline ID), that of an `urn:pigloros:gateway:v1:schema:erasure` object and
   the `bound_inputs` `trust` of an `urn:pigloros:gateway:v1:schema:admission-receipt` object
   (the ERS1 state digest and the bundle digest cover the store's own erasure identity, drawn
   per store); every other provenance digest, such as a Session's, stays as it is;

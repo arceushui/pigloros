@@ -107,12 +107,18 @@ fn cut_of(head: Seq, requested: Option<Seq>) -> Result<Seq, GatewayError> {
     }
 }
 
-/// The failure of a store command of a fold: a command that outlived the
-/// executor deadline is the read's own time failure.
-fn projection_read_error(error: StoreExecutorError) -> GatewayError {
+/// The microseconds of `time`, saturating.
+fn micros_of(time: Duration) -> u64 {
+    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// The failure of a store command of a fold with the time budget `time`: a
+/// command that outlived the executor deadline is the read's own time
+/// failure.
+fn projection_read_error(error: StoreExecutorError, time: Duration) -> GatewayError {
     match error {
         StoreExecutorError::DeadlineExceeded => GatewayError::EventReadTimeExceeded {
-            maximum_micros: MAX_EVENTS_READ_TIME_MICROS,
+            maximum_micros: micros_of(time),
         },
         other => other.into(),
     }
@@ -139,7 +145,7 @@ fn fold_overrun(
         })
     } else if elapsed > budgets.time {
         Some(GatewayError::EventReadTimeExceeded {
-            maximum_micros: u64::try_from(budgets.time.as_micros()).unwrap_or(u64::MAX),
+            maximum_micros: micros_of(budgets.time),
         })
     } else {
         None
@@ -150,30 +156,36 @@ fn fold_overrun(
 /// worst case plus one, so no chunk can exceed the bounds it is read under.
 fn chunk_events_for(budgets: &ProjectionBudgetsV1, read: usize) -> usize {
     let left = budgets.bytes.saturating_sub(read);
-    budgets.chunk_events.min(left / MAX_EVENT_BYTES + 1)
+    budgets.chunk_events.max(1).min(left / MAX_EVENT_BYTES + 1)
 }
 
-/// One fold in progress: the prefix read so far and what it cost.
-struct ProjectionRunV1 {
+/// One fold in progress: the prefix read so far and what it cost. `elapsed`
+/// is the time the whole read has taken.
+struct ProjectionRunV1<E> {
     fold: ProjectionFoldV1,
     at_seq: u64,
     next_from: u64,
     read: usize,
-    started: Instant,
+    elapsed: E,
     budgets: ProjectionBudgetsV1,
 }
 
-impl ProjectionRunV1 {
-    /// A fold of the cut `at_seq` that starts now.
-    fn start(at_seq: Seq, budgets: ProjectionBudgetsV1) -> Self {
+impl<E: Fn() -> Duration> ProjectionRunV1<E> {
+    /// A fold of the cut `at_seq` whose time is measured by `elapsed`.
+    fn start(at_seq: Seq, budgets: ProjectionBudgetsV1, elapsed: E) -> Self {
         Self {
             fold: ProjectionFoldV1::for_projection_cut_v1(Box::new(WorldReducer), at_seq),
             at_seq: at_seq.as_u64(),
             next_from: 1,
             read: 0,
-            started: Instant::now(),
+            elapsed,
             budgets,
         }
+    }
+
+    /// The refusal of a fold that has overrun a budget so far.
+    fn check(&self) -> Result<(), GatewayError> {
+        fold_overrun(self.read, (self.elapsed)(), &self.budgets).map_or(Ok(()), Err)
     }
 
     /// The range and read bounds of the next chunk; `None` once the whole
@@ -189,13 +201,14 @@ impl ProjectionRunV1 {
                 from: Seq::from_u64(from),
                 to: Some(Seq::from_u64(to)),
             };
+            let left = self.budgets.time.saturating_sub((self.elapsed)());
             let bounds = EventReadBounds::new_with_total_bytes_and_elapsed(
                 MAX_EVENT_PAYLOAD_BYTES,
                 MAX_EVENT_TYPE_BYTES,
                 MAX_FORK_DEPTH,
                 events,
                 events * MAX_EVENT_BYTES,
-                MAX_EVENTS_READ_TIME_MICROS,
+                micros_of(left),
             );
             (range, bounds)
         })
@@ -208,16 +221,16 @@ impl ProjectionRunV1 {
     /// an internal failure for a chunk out of Timeline Order.
     fn absorb(&mut self, events: &[Event]) -> Result<(), GatewayError> {
         self.read = self.read.saturating_add(event_bytes(events));
-        if let Some(overrun) = fold_overrun(self.read, self.started.elapsed(), &self.budgets) {
-            return Err(overrun);
-        }
+        self.check()?;
         self.fold
             .fold_projection_chunk_v1(events)
-            .map_err(|_| GatewayError::StoreExecutorUnhealthy)
+            .map_err(|_| GatewayError::StoreExecutorUnhealthy)?;
+        self.check()
     }
 }
 
-/// Fold the committed prefix up to `at_seq`, reading each chunk with `read`.
+/// Fold the committed prefix up to `at_seq`, reading each chunk with `read`;
+/// the time budget runs from `started`.
 ///
 /// # Errors
 /// The failure of a read, and the refusal of a chunk that overran a budget
@@ -225,13 +238,15 @@ impl ProjectionRunV1 {
 async fn fold_chunks<R, F>(
     at_seq: Seq,
     budgets: ProjectionBudgetsV1,
+    started: Instant,
     mut read: R,
 ) -> Result<ProjectionFoldV1, GatewayError>
 where
     R: FnMut(SeqRange, EventReadBounds) -> F,
     F: Future<Output = Result<Vec<Event>, GatewayError>>,
 {
-    let mut run = ProjectionRunV1::start(at_seq, budgets);
+    let mut run = ProjectionRunV1::start(at_seq, budgets, move || started.elapsed());
+    run.check()?;
     while let Some((range, bounds)) = run.next_chunk() {
         let events = read(range, bounds).await?;
         run.absorb(&events)?;
@@ -264,11 +279,14 @@ impl Gateway {
         request: ProjectionRequestV1,
         budgets: ProjectionBudgetsV1,
     ) -> Result<ProjectionV1, GatewayError> {
+        let started = Instant::now();
         let timeline = self.client_timeline(request.timeline_id)?;
-        let mode = self.projection_mode().await?;
-        let at_seq = self.projection_cut(timeline, request.at_seq).await?;
-        let fold = fold_chunks(at_seq, budgets, |range, bounds| {
-            self.projection_chunk(timeline, range, bounds)
+        let mode = self.projection_mode(budgets.time).await?;
+        let at_seq = self
+            .projection_cut(timeline, request.at_seq, budgets.time)
+            .await?;
+        let fold = fold_chunks(at_seq, budgets, started, |range, bounds| {
+            self.projection_chunk(timeline, range, bounds, budgets.time)
         })
         .await?;
         let values_shown = permit.covers_world_actions(self.authorization.as_deref(), timeline);
@@ -288,12 +306,13 @@ impl Gateway {
         &self,
         timeline: TimelineId,
         requested: Option<Seq>,
+        time: Duration,
     ) -> Result<Seq, GatewayError> {
         let head = self
             .store
             .projection_head(timeline)
             .await
-            .map_err(projection_read_error)?
+            .map_err(|error| projection_read_error(error, time))?
             .ok_or(GatewayError::ResourceUnavailable)?;
         cut_of(head, requested)
     }
@@ -304,20 +323,24 @@ impl Gateway {
         timeline: TimelineId,
         range: SeqRange,
         bounds: EventReadBounds,
+        time: Duration,
     ) -> Result<Vec<Event>, GatewayError> {
         self.store
             .read_page(timeline, range, bounds, None)
             .await
             .map(|page| page.events)
-            .map_err(projection_read_error)
+            .map_err(|error| projection_read_error(error, time))
     }
 
     /// The execution-mode binding current now.
-    async fn projection_mode(&self) -> Result<GatewayProducedUnderV1, GatewayError> {
+    async fn projection_mode(
+        &self,
+        time: Duration,
+    ) -> Result<GatewayProducedUnderV1, GatewayError> {
         self.store
             .produced_under(None)
             .await
-            .map_err(projection_read_error)?
+            .map_err(|error| projection_read_error(error, time))?
             .ok_or(GatewayError::StoreExecutorUnhealthy)
     }
 }

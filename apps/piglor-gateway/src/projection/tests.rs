@@ -19,6 +19,14 @@ use crate::{
     GatewayOperationV1,
 };
 
+/// The time budget the direct store steps run under.
+const FIVE: Duration = Duration::from_secs(5);
+
+/// A clock that always reads `time`.
+fn clock_at(time: Duration) -> impl Fn() -> Duration {
+    move || time
+}
+
 /// The operations of a Principal that reads Projections and may not act.
 const READING: [GatewayOperationV1; 1] = [GatewayOperationV1::READ_PROJECTION];
 /// The operations of a Principal that reads Projections and may act.
@@ -442,18 +450,18 @@ async fn a_stopped_store_answers_every_step_as_unavailable() {
     assert!(matches!(read, Err(GatewayError::StoreExecutorClosed)));
     let bounds = EventReadBounds::new(MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES, 0, 1);
     assert!(matches!(
-        served.gateway.projection_cut(timeline, None).await,
+        served.gateway.projection_cut(timeline, None, FIVE).await,
         Err(GatewayError::StoreExecutorClosed)
     ));
     assert!(matches!(
         served
             .gateway
-            .projection_chunk(timeline, SeqRange::all(), bounds)
+            .projection_chunk(timeline, SeqRange::all(), bounds, FIVE)
             .await,
         Err(GatewayError::StoreExecutorClosed)
     ));
     assert!(matches!(
-        served.gateway.projection_mode().await,
+        served.gateway.projection_mode(FIVE).await,
         Err(GatewayError::StoreExecutorClosed)
     ));
     drop(served);
@@ -477,7 +485,7 @@ async fn a_chunk_read_of_a_frozen_timeline_is_deleted() {
     let bounds = EventReadBounds::new(MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES, 0, 1);
     let chunk = served
         .gateway
-        .projection_chunk(timeline, SeqRange::all(), bounds)
+        .projection_chunk(timeline, SeqRange::all(), bounds, FIVE)
         .await;
     assert!(matches!(
         chunk,
@@ -500,13 +508,13 @@ fn the_cut_is_the_head_or_a_requested_cut_up_to_it() {
 #[test]
 fn a_command_past_the_executor_deadline_is_the_reads_time_failure() {
     assert!(matches!(
-        projection_read_error(StoreExecutorError::DeadlineExceeded),
+        projection_read_error(StoreExecutorError::DeadlineExceeded, Duration::from_secs(2)),
         GatewayError::EventReadTimeExceeded {
-            maximum_micros: 5_000_000
+            maximum_micros: 2_000_000
         }
     ));
     assert!(matches!(
-        projection_read_error(StoreExecutorError::Closed),
+        projection_read_error(StoreExecutorError::Closed, FIVE),
         GatewayError::StoreExecutorClosed
     ));
 }
@@ -570,7 +578,7 @@ fn the_chunks_cover_the_prefix_once() {
         chunk_events: 2,
         ..ProjectionBudgetsV1::default()
     };
-    let mut run = ProjectionRunV1::start(Seq::from_u64(5), budgets);
+    let mut run = ProjectionRunV1::start(Seq::from_u64(5), budgets, clock_at(Duration::ZERO));
     let ranges = std::iter::from_fn(|| run.next_chunk())
         .map(|(range, bounds)| {
             (
@@ -586,7 +594,12 @@ fn the_chunks_cover_the_prefix_once() {
 
 #[test]
 fn a_chunk_is_read_under_bounds_it_cannot_exceed() {
-    let mut run = ProjectionRunV1::start(Seq::from_u64(5), ProjectionBudgetsV1::default());
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::from_secs(3),
+        ..ProjectionBudgetsV1::default()
+    };
+    let clock = clock_at(Duration::from_secs(1));
+    let mut run = ProjectionRunV1::start(Seq::from_u64(5), budgets, clock);
     let bounds = run.next_chunk().map(|(_, bounds)| bounds);
     let expected = EventReadBounds::new_with_total_bytes_and_elapsed(
         MAX_EVENT_PAYLOAD_BYTES,
@@ -594,14 +607,15 @@ fn a_chunk_is_read_under_bounds_it_cannot_exceed() {
         MAX_FORK_DEPTH,
         52,
         52 * MAX_EVENT_BYTES,
-        MAX_EVENTS_READ_TIME_MICROS,
+        2_000_000,
     );
     assert_eq!(bounds, Some(expected));
 }
 
 #[test]
 fn a_chunk_out_of_timeline_order_is_the_internal_failure() {
-    let mut run = ProjectionRunV1::start(Seq::from_u64(2), ProjectionBudgetsV1::default());
+    let budgets = ProjectionBudgetsV1::default();
+    let mut run = ProjectionRunV1::start(Seq::from_u64(2), budgets, clock_at(Duration::ZERO));
     let body = EntityId::new();
     let events = [observation(body, 1), observation(body, 2)]
         .into_iter()
@@ -649,7 +663,7 @@ async fn a_fold_fails_with_the_first_failed_chunk_read() {
         ..ProjectionBudgetsV1::default()
     };
     let calls = std::cell::Cell::new(0_u32);
-    let folded = fold_chunks(Seq::from_u64(3), budgets, |_, _| {
+    let folded = fold_chunks(Seq::from_u64(3), budgets, Instant::now(), |_, _| {
         calls.set(calls.get() + 1);
         let answer = if calls.get() == 2 {
             Err(GatewayError::Store(CoreError::ErasureAccessFrozen))
@@ -673,7 +687,7 @@ async fn a_fold_reads_every_chunk_of_its_prefix() {
         ..ProjectionBudgetsV1::default()
     };
     let calls = std::cell::Cell::new(0_u32);
-    let folded = fold_chunks(Seq::from_u64(3), budgets, |_, _| {
+    let folded = fold_chunks(Seq::from_u64(3), budgets, Instant::now(), |_, _| {
         calls.set(calls.get() + 1);
         async { Ok(Vec::new()) }
     })
@@ -684,9 +698,81 @@ async fn a_fold_reads_every_chunk_of_its_prefix() {
 
 #[tokio::test]
 async fn a_fold_without_a_prefix_reads_nothing() {
-    let folded = fold_chunks(Seq::ZERO, ProjectionBudgetsV1::default(), |_, _| async {
-        Err(GatewayError::StoreExecutorClosed)
-    })
+    let folded = fold_chunks(
+        Seq::ZERO,
+        ProjectionBudgetsV1::default(),
+        Instant::now(),
+        |_, _| async { Err(GatewayError::StoreExecutorClosed) },
+    )
     .await;
     assert!(folded.is_ok());
+}
+
+#[tokio::test]
+async fn the_time_budget_runs_from_the_start_of_the_read() {
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::from_millis(500),
+        ..ProjectionBudgetsV1::default()
+    };
+    let started = must(
+        Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .ok_or("clock"),
+    );
+    let calls = std::cell::Cell::new(0_u32);
+    let folded = fold_chunks(Seq::from_u64(2), budgets, started, |_, _| {
+        calls.set(calls.get() + 1);
+        async { Ok(Vec::new()) }
+    })
+    .await;
+    assert!(matches!(
+        folded,
+        Err(GatewayError::EventReadTimeExceeded {
+            maximum_micros: 500_000
+        })
+    ));
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn the_time_budget_is_checked_again_after_the_reducer_step() {
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::from_secs(1),
+        ..ProjectionBudgetsV1::default()
+    };
+    let calls = std::cell::Cell::new(0_u32);
+    let clock = || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(2)
+        }
+    };
+    let mut run = ProjectionRunV1::start(Seq::from_u64(1), budgets, clock);
+    let events = [event_of(observation(EntityId::new(), 1), 1)];
+    assert!(matches!(
+        run.absorb(&events),
+        Err(GatewayError::EventReadTimeExceeded {
+            maximum_micros: 1_000_000
+        })
+    ));
+}
+
+#[test]
+fn a_chunk_always_holds_an_event() {
+    let budgets = ProjectionBudgetsV1 {
+        chunk_events: 0,
+        ..ProjectionBudgetsV1::default()
+    };
+    assert_eq!(chunk_events_for(&budgets, 0), 1);
+    let mut run = ProjectionRunV1::start(Seq::from_u64(2), budgets, clock_at(Duration::ZERO));
+    let chunk = run.next_chunk().map(|(range, bounds)| {
+        (
+            range.from.as_u64(),
+            range.to.map(Seq::as_u64),
+            bounds.max_events(),
+        )
+    });
+    assert_eq!(chunk, Some((1, Some(1), 1)));
 }
