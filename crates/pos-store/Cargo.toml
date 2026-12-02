@@ -92,6 +92,10 @@ name = "owner_store_interlock_public"
 required-features = ["test-support"]
 
 [[test]]
+name = "owner_store_two_process_public"
+required-features = ["test-support"]
+
+[[test]]
 name = "subject_data_consumer_public"
 required-features = ["test-support"]
 
