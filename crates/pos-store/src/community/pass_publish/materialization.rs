@@ -198,9 +198,13 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<(Hash, BindingV1), Error> {
         check_counted(minted, observation)?;
         check_evidence(observation, sealed)?;
-        let request = community_event_source_authority_digest_v1(&observation.authority_rows)?;
-        let expected = self.batch_binding((staged, minted), observation)?;
-        check_cohort_keys(observation, (request, sealed, &expected)).map(|()| (request, expected))
+        community_event_source_authority_digest_v1(&observation.authority_rows).and_then(
+            |request| {
+                let expected = self.batch_binding((staged, minted), observation)?;
+                check_cohort_keys(observation, (request, sealed, &expected))
+                    .map(|()| (request, expected))
+            },
+        )
     }
 
     /// The publication belongs to the Reserve's `M_id`, and the sealed CSB1, CPV1, CAU1
@@ -251,10 +255,14 @@ impl MemoryCommunityDomainV1 {
         ),
         sealed: &SealedV1<'_>,
     ) -> Result<(), Error> {
-        let expected = self.expected_rows(staged, observation)?;
-        let found = sealed.authority.as_input();
-        let pass = (profile, staged.record.reserved.cbq1_digest);
-        ensure(Self::follows_batch(found, observation) && names_pass(sealed, pass, &expected))
+        self.expected_rows(staged, observation)
+            .and_then(|expected| {
+                let found = sealed.authority.as_input();
+                let pass = (profile, staged.record.reserved.cbq1_digest);
+                ensure(
+                    Self::follows_batch(found, observation) && names_pass(sealed, pass, &expected),
+                )
+            })
     }
 
     /// The `(typed ref digest, source scope)` the coverage rows must be: one for each CES1
@@ -266,34 +274,38 @@ impl MemoryCommunityDomainV1 {
         observation: &CommunityObservationPublicationV1,
     ) -> Result<Vec<(Hash, Hash)>, Error> {
         let generation = staged.record.reserved.reservation.pass_key.generation();
-        let owner = community_catalogue_owner_reference_v1(staged.key.0, generation)?;
-        let sources = batch_sources(observation, owner);
-        if sources.is_empty() {
-            self.genesis_row(staged.key.0).map(|row| vec![row])
-        } else {
-            Ok(sources)
-        }
+        community_catalogue_owner_reference_v1(staged.key.0, generation).and_then(|owner| {
+            let sources = batch_sources(observation, owner);
+            if sources.is_empty() {
+                self.genesis_row(staged.key.0).map(|row| vec![row])
+            } else {
+                Ok(sources)
+            }
+        })
     }
 
     /// The `(typed ref digest, empty scope)` of the `SourceGenesis` an empty cut names.
     fn genesis_row(&self, timeline: TimelineId) -> Result<(Hash, Hash), Error> {
-        let (root, genesis_chain_hash) = self.genesis_of(timeline)?;
-        let genesis = CommunityTypedInputRefV1::SourceGenesis {
-            timeline: root,
-            genesis_chain_hash,
-        };
-        Ok((genesis.digest(), scope_digest(&[])?))
+        self.genesis_of(timeline)
+            .and_then(|(root, genesis_chain_hash)| {
+                let genesis = CommunityTypedInputRefV1::SourceGenesis {
+                    timeline: root,
+                    genesis_chain_hash,
+                };
+                scope_digest(&[]).map(|scope| (genesis.digest(), scope))
+            })
     }
 
     /// The root of T's Fork chain and the pinned Hasher's genesis hash: the one
     /// `SourceGenesis` an empty cut names.
     pub(super) fn genesis_of(&self, timeline: TimelineId) -> Result<(TimelineId, Hash), Error> {
         let (events, hasher) = self.event_history();
-        let segments = fork_segments(events, timeline, EVENT_READ_BOUNDS.max_fork_depth())?;
-        segments
-            .first()
-            .map(|(root, _)| (*root, hasher.genesis_hash()))
-            .ok_or(Error::EvidenceUnavailable)
+        fork_segments(events, timeline, EVENT_READ_BOUNDS.max_fork_depth()).and_then(|segments| {
+            segments
+                .first()
+                .map(|(root, _)| (*root, hasher.genesis_hash()))
+                .ok_or(Error::EvidenceUnavailable)
+        })
     }
 
     /// What the batch binds, with the `input_identity` of the batch's one CPE1.
@@ -376,24 +388,25 @@ impl MemoryCommunityDomainV1 {
         observation: &CommunityObservationPublicationV1,
     ) -> Result<(), Error> {
         let generation = staged.record.reserved.reservation.pass_key.generation();
-        let owner = community_catalogue_owner_v1(staged.key.0, generation)?;
-        let held: Option<Vec<_>> = observation
-            .retained_sources
-            .iter()
-            .map(|retained| self.catalogue_row(&owner, retained))
-            .collect();
-        let rows = held.ok_or(Error::EvidenceUnavailable)?;
-        let edges = rows
-            .iter()
-            .zip(&observation.retained_sources)
-            .filter(|(row, retained)| {
-                let edge = &retained.edge;
-                (row.artifact_class(), row.artifact_digest())
-                    == (edge.artifact_class, edge.artifact_digest)
-                    && edge.artifact_class == ErasureArtifactClassV1::TimelineReplay
-            })
-            .count();
-        ensure(edges == rows.len())
+        community_catalogue_owner_v1(staged.key.0, generation).and_then(|owner| {
+            let held: Option<Vec<_>> = observation
+                .retained_sources
+                .iter()
+                .map(|retained| self.catalogue_row(&owner, retained))
+                .collect();
+            let rows = held.ok_or(Error::EvidenceUnavailable)?;
+            let edges = rows
+                .iter()
+                .zip(&observation.retained_sources)
+                .filter(|(row, retained)| {
+                    let edge = &retained.edge;
+                    (row.artifact_class(), row.artifact_digest())
+                        == (edge.artifact_class, edge.artifact_digest)
+                        && edge.artifact_class == ErasureArtifactClassV1::TimelineReplay
+                })
+                .count();
+            ensure(edges == rows.len())
+        })
     }
 
     /// The catalogue row of one retained CES1's edge, if the owner has one.
@@ -878,8 +891,11 @@ impl<'a> SealedV1<'a> {
 
     /// The `ScopeSet` digest of the CSB1's scope members: the union key's scope set.
     fn union_scope(&self) -> Result<Hash, Error> {
-        let rows = self.scope.as_input().scope_members.to_canonical_cbor()?;
-        Ok(scope_set_digest(&rows))
+        self.scope
+            .as_input()
+            .scope_members
+            .to_canonical_cbor()
+            .map(|rows| scope_set_digest(&rows))
     }
 
     /// The digests of the CSB1, CPV1 and CAU1.
@@ -907,19 +923,21 @@ fn check_cohort_keys(
     observation: &CommunityObservationPublicationV1,
     (union_request, sealed, expected): (Hash, &SealedV1<'_>, &BindingV1),
 ) -> Result<(), Error> {
-    let bindings = KeyBindingsV1 {
-        union_request,
-        union_scope: sealed.union_scope()?,
-        union_cover: observation.evidence.scope_binding_digest,
-        expected,
-        authority_rows: &observation.authority_rows,
-        source_scopes: &observation.source_scopes,
-    };
-    let bound = observation
-        .keys
-        .iter()
-        .all(|key| key_is_bound(&bindings, key.key_intent().as_input(), key.cohort()));
-    ensure(bound && has_one_key_per_role(observation) && names_scopes(sealed, observation))
+    sealed.union_scope().and_then(|union_scope| {
+        let bindings = KeyBindingsV1 {
+            union_request,
+            union_scope,
+            union_cover: observation.evidence.scope_binding_digest,
+            expected,
+            authority_rows: &observation.authority_rows,
+            source_scopes: &observation.source_scopes,
+        };
+        let bound = observation
+            .keys
+            .iter()
+            .all(|key| key_is_bound(&bindings, key.key_intent().as_input(), key.cohort()));
+        ensure(bound && has_one_key_per_role(observation) && names_scopes(sealed, observation))
+    })
 }
 
 /// Whether the publication's source scopes are the CSB1's scope members, one
