@@ -61,15 +61,21 @@ fn subject_identity(number: u128, epoch: u64) -> TestResult<KeyIdentityV1> {
     ))
 }
 
-/// An ordinary store bound to a profile whose registry holds subject 1's
-/// epoch 1 with its destruction pending.
-fn create_store(directory: &Path) -> TestResult {
+fn profile_ref() -> TestResult<GatewayModeProfileRefV1> {
+    Ok(GatewayModeProfileRefV1::try_new(
+        "owner-store-adapters-test",
+        [7; 32],
+    )?)
+}
+
+fn bound_store(directory: &Path) -> TestResult<SqliteStore> {
     let path = directory.join(MAIN);
     let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
-    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(
-        GatewayModeProfileRefV1::try_new("owner-store-adapters-test", [7; 32])?,
-    ))?;
-    let identity = subject_identity(1, 1)?;
+    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile_ref()?))?;
+    Ok(store)
+}
+
+fn register_pending_destruction(store: &mut SqliteStore, identity: KeyIdentityV1) -> TestResult {
     let mut registry = KeyRegistryStateV1::new();
     registry.register_key(KeyRegistrationV1::new(identity, digest(9), None))?;
     store.save_key_registry(&registry)?;
@@ -79,6 +85,13 @@ fn create_store(directory: &Path) -> TestResult {
         digest(200),
     ))?;
     Ok(())
+}
+
+/// An ordinary store bound to a profile whose registry holds subject 1's
+/// epoch 1 with its destruction pending.
+fn create_store(directory: &Path) -> TestResult {
+    let mut store = bound_store(directory)?;
+    register_pending_destruction(&mut store, subject_identity(1, 1)?)
 }
 
 struct Fixture {
@@ -106,20 +119,35 @@ impl Fixture {
     }
 }
 
-/// An installed store whose `repair` statements ran on the closed file.
-fn installed(repair: &str) -> TestResult<Fixture> {
+fn apply_repair(directory: &Path, repair: &str) -> TestResult {
+    Connection::open(directory.join(MAIN))?.execute_batch(repair)?;
+    Ok(())
+}
+
+fn repaired_directory(repair: &str) -> TestResult<tempfile::TempDir> {
     let directory = private_directory()?;
     create_store(directory.path())?;
-    Connection::open(directory.path().join(MAIN))?.execute_batch(repair)?;
-    let path = directory.path().join(MAIN);
+    apply_repair(directory.path(), repair)?;
+    Ok(directory)
+}
+
+fn install_private(directory: &Path) -> TestResult<SubjectStoreFileIdV1> {
+    let path = directory.join(MAIN);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    install_owner_store_namespace_v1(directory.path(), MAIN)?;
+    install_owner_store_namespace_v1(directory, MAIN)?;
     let metadata = std::fs::metadata(&path)?;
+    Ok(SubjectStoreFileIdV1::Linux {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+/// An installed store whose `repair` statements ran on the closed file.
+fn installed(repair: &str) -> TestResult<Fixture> {
+    let directory = repaired_directory(repair)?;
+    let key = install_private(directory.path())?;
     Ok(Fixture {
-        key: SubjectStoreFileIdV1::Linux {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        },
+        key,
         guard: OwnerStoreRootGuardV1::lock_lease_free(
             directory.path(),
             MAIN,
