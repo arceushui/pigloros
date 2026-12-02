@@ -177,8 +177,7 @@ impl History {
     /// inherited prefix.
     fn visible(&self, timeline: TimelineId) -> &[Event] {
         if Some(timeline) == self.child {
-            let cut = usize::try_from(self.cut).unwrap_or(0);
-            &self.events[..cut.min(self.events.len())]
+            &self.events[..usize::try_from(self.cut).unwrap_or(0)]
         } else {
             &self.events
         }
@@ -1103,7 +1102,7 @@ fn cheap(history: &History) -> CommunityObservationMaterializationInputV1 {
     input
 }
 
-/// The counts and bytes `records` add, less the CES1 rows in `retained`.
+/// The encoded bytes `records` add, less the CES1 rows in `retained`.
 fn actual_bytes(
     sources: &CommunityObservationSourcesV1,
     records: &CommunityObservationRecordsV1,
@@ -1142,12 +1141,12 @@ fn a_minted_token_carries_the_quote_and_the_actual_additions() -> TestResult {
         let history = history(events, EVENT_TYPE, None)?;
         let input = cheap(&history);
         let (sources, records, token) = minted_token_of(&history, input, &retained)?;
-        let held: Vec<_> = retained
+        let held_digests: Vec<_> = retained
             .iter()
             .map(|index| held(&sources, *index).map(|source| source.digest))
             .collect::<Fallible<_>>()?;
         let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
-        let quote = sources.quote_terms(&sizes, |digest| held.contains(&digest))?;
+        let quote = sources.quote_terms(&sizes, |digest| held_digests.contains(&digest))?;
         assert!(token.reference == records.observation_reference);
         assert_eq!(token.graph, quote.graph);
         assert_eq!(token.rows, quote.erasure_rows);
@@ -1318,7 +1317,7 @@ fn deep_history() -> Fallible<(History, TimelineId)> {
             )?,
             root,
             child: Some(grandchild),
-            cut: 3,
+            cut: 2,
             events,
             chain,
             stitched,

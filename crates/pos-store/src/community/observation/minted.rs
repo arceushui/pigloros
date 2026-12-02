@@ -26,7 +26,8 @@ impl CommunityObservationSourcesV1 {
     /// materialization, before any key protects a record.
     ///
     /// `horizon_micros` is the pass's generation horizon, which every
-    /// retained CES1 must reach.
+    /// retained CES1 must reach. The horizons are the caller's claims, an
+    /// early refusal; publication checks them against the stored admissions.
     ///
     /// # Errors
     /// `EvidenceExpired` when a retained CES1 ends before `horizon_micros`;
@@ -53,7 +54,7 @@ impl CommunityObservationSourcesV1 {
     /// The token a Reserve that mints this materialization carries.
     ///
     /// `retained` is the set of CES1s an earlier materialization holds, the
-    /// same slice given to [`Self::protect_sources`]. The writer judges each
+    /// same slice given to [`Self::protect_sources`]. Publication judges each
     /// one's horizon against the pass's.
     /// `sizes` is the pass quote's ([`Self::quote_terms`]) and `records` are
     /// the stage-2 records minted from this same value at the allocated

@@ -47,8 +47,9 @@ use super::PreparedReserveV1;
 /// multiplicity of the cohort keys, and the catalogue rows of retained CES1s. It cannot
 /// recompute the token's `additions`, `graph`, `scope` and `scope_reference`, the fields
 /// derived from the planner and the authority decisions, or a retained CES1's digest,
-/// owner reference and scope binding; the caller must derive and check those. It judges
-/// each retained CES1's horizon against the pass's.
+/// owner reference and scope binding; the caller must derive and check those. It reads
+/// each retained CES1's horizon from the admission a committed Reserve of the Timeline
+/// stored, and judges it against the pass's.
 ///
 /// No CNT1 or counter row is sealed here.
 pub struct CommunityObservationPublicationV1 {
@@ -118,9 +119,11 @@ impl MemoryCommunityDomainV1 {
     /// scope set and cover, a role held twice or missing, source scopes that are not
     /// the CSB1's members and the batch's CES1 scopes, and a retained CES1 whose
     /// catalogue row is of another class or digest. `EvidenceUnavailable` for a CAU1 or
-    /// a COA1 of another inventory generation, a retained CES1 nobody catalogued and a
-    /// Timeline without pass state. `EvidenceExpired` for a retained CES1 whose horizon is
-    /// below the pass's. The facts, keys and scopes and the coordinates and
+    /// a COA1 of another inventory generation, a retained CES1 nobody catalogued or no
+    /// committed Reserve of the Timeline admitted, and a Timeline without pass state.
+    /// `InvalidBinding` also for a retained CES1 whose claimed horizon is not its stored
+    /// one. `EvidenceExpired` for a retained CES1 whose stored horizon is below the
+    /// pass's. The facts, keys and scopes and the coordinates and
     /// `M_id` of the sealed records are checked before the evidence that moved or is
     /// gone, which comes before the rest of their content. `StaleFrontier` (the
     /// extractor's) for a head that is not the CRI1's expected head, and the
@@ -182,7 +185,7 @@ impl MemoryCommunityDomainV1 {
         Self::check_coordinates(staged, observation, (&sealed, &expected, minted.reference))
             .and_then(|()| self.check_unavailable(staged, observation, &sealed))
             .and_then(|()| self.check_content(staged, (profile, observation), &sealed))
-            .and_then(|()| check_retained_horizon(staged, observation))
+            .and_then(|()| self.check_retained_horizon(staged, observation))
             .map(|()| request)
     }
 
@@ -376,6 +379,54 @@ impl MemoryCommunityDomainV1 {
         }
     }
 
+    /// Every retained CES1 outlives the pass: its horizon, as the admission a
+    /// committed Reserve of the Timeline stored it, is at least the pass's.
+    ///
+    /// # Errors
+    /// Returns `EvidenceUnavailable` for a CES1 no committed Reserve of the Timeline
+    /// admitted, `InvalidBinding` for a claimed horizon other than the stored one and
+    /// `EvidenceExpired` for a stored horizon below the pass's.
+    fn check_retained_horizon(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        observation: &CommunityObservationPublicationV1,
+    ) -> Result<(), Error> {
+        let horizon = staged.record.reserved.generation_horizon_micros;
+        observation
+            .retained_sources
+            .iter()
+            .try_for_each(|retained| {
+                let stored = self
+                    .stored_horizon(staged.key.0, retained)
+                    .ok_or(Error::EvidenceUnavailable)?;
+                ensure(stored == retained.evidence_not_after_micros)?;
+                if stored < horizon {
+                    Err(Error::EvidenceExpired)
+                } else {
+                    Ok(())
+                }
+            })
+    }
+
+    /// The horizon of the admission a committed Reserve of `timeline` stored for the
+    /// retained CES1's registration.
+    fn stored_horizon(
+        &self,
+        timeline: TimelineId,
+        retained: &CommunityRetainedSourceV1,
+    ) -> Option<u64> {
+        self.reserve_publications
+            .iter()
+            .filter(|((owner, _), _)| *owner == timeline)
+            .flat_map(|(_, committed)| committed.admissions.iter())
+            .map(CommunityArtifactAdmissionV1::as_input)
+            .find(|admitted| {
+                admitted.registration_address == retained.edge.registration_address
+                    && admitted.artifact_digest == retained.edge.artifact_digest
+            })
+            .map(|admitted| admitted.evidence_not_after_micros)
+    }
+
     /// Every CES1 the closure already holds is catalogued under this `(T, G)` owner
     /// with the class and digest its edge names.
     ///
@@ -507,26 +558,6 @@ pub(super) fn check_counted(
         Ok(())
     } else {
         Err(Error::InvalidBinding)
-    }
-}
-
-/// Every retained CES1 outlives the pass: its horizon is at least the pass's.
-///
-/// # Errors
-/// Returns `EvidenceExpired` for one that ends before it.
-fn check_retained_horizon(
-    staged: &CommunityStagedReserveV1,
-    observation: &CommunityObservationPublicationV1,
-) -> Result<(), Error> {
-    let horizon = staged.record.reserved.generation_horizon_micros;
-    if observation
-        .retained_sources
-        .iter()
-        .all(|retained| retained.evidence_not_after_micros >= horizon)
-    {
-        Ok(())
-    } else {
-        Err(Error::EvidenceExpired)
     }
 }
 
