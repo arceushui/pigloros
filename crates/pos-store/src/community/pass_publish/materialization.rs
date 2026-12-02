@@ -333,12 +333,14 @@ impl MemoryCommunityDomainV1 {
         found: &CommunityAuthorityEvidenceInputV1,
         observation: &CommunityObservationPublicationV1,
     ) -> Result<(), Error> {
-        let current = found.inventory_generation == self.inventory_generation
-            && observation.staged.records().iter().all(|record| {
-                record.admission().as_input().admission_inventory_generation
-                    == self.inventory_generation
-            });
-        if current {
+        let staged: BTreeSet<u64> = observation
+            .staged
+            .records()
+            .iter()
+            .map(|record| record.admission().as_input().admission_inventory_generation)
+            .collect();
+        let current = BTreeSet::from([self.inventory_generation]);
+        if found.inventory_generation == self.inventory_generation && staged == current {
             Ok(())
         } else {
             Err(Error::EvidenceUnavailable)
@@ -364,16 +366,17 @@ impl MemoryCommunityDomainV1 {
             .map(|retained| self.catalogue_row(&owner, retained))
             .collect();
         let rows = held.ok_or(Error::EvidenceUnavailable)?;
-        let rows_are_edges =
-            rows.iter()
-                .zip(&observation.retained_sources)
-                .all(|(row, retained)| {
-                    let edge = &retained.edge;
-                    (row.artifact_class(), row.artifact_digest())
-                        == (edge.artifact_class, edge.artifact_digest)
-                        && edge.artifact_class == ErasureArtifactClassV1::TimelineReplay
-                });
-        ensure(rows_are_edges)
+        let edges = rows
+            .iter()
+            .zip(&observation.retained_sources)
+            .filter(|(row, retained)| {
+                let edge = &retained.edge;
+                (row.artifact_class(), row.artifact_digest())
+                    == (edge.artifact_class, edge.artifact_digest)
+                    && edge.artifact_class == ErasureArtifactClassV1::TimelineReplay
+            })
+            .count();
+        ensure(edges == rows.len())
     }
 
     /// The catalogue row of one retained CES1's edge, if the owner has one.
@@ -559,14 +562,16 @@ fn covers_batch(
         .typed_refs()
         .zip(sealed.coverage_rows())
         .is_some_and(|(refs, rows)| {
-            let mut digests: Vec<Hash> = refs
+            let digests: BTreeSet<Hash> = refs
                 .iter()
                 .copied()
                 .map(CommunityTypedInputRefV1::digest)
                 .collect();
-            digests.sort_unstable();
-            let named: Vec<Hash> = expected.iter().map(|row| row.0).collect();
-            rows == expected && digests == named
+            let named: BTreeSet<Hash> = expected.iter().map(|row| row.0).collect();
+            rows.iter().copied().collect::<BTreeSet<_>>() == expected
+                && rows.len() == expected.len()
+                && digests == named
+                && refs.len() == named.len()
         })
 }
 
@@ -575,21 +580,21 @@ fn covers_batch(
 fn expected_rows(
     observation: &CommunityObservationPublicationV1,
     facts: &BatchFacts,
-) -> Vec<(Hash, Hash)> {
+) -> BTreeSet<(Hash, Hash)> {
     let sources = batch_sources(observation, facts.owner);
     if sources.is_empty() {
-        vec![facts.genesis]
+        BTreeSet::from([facts.genesis])
     } else {
         sources
     }
 }
 
 /// The `(typed ref digest, source scope)` of every CES1 of the batch, new and
-/// retained, sorted: the typed refs the CSB1 covers and the CPV1 lists.
+/// retained: the typed refs the CSB1 covers and the CPV1 lists.
 fn batch_sources(
     observation: &CommunityObservationPublicationV1,
     owner: Hash,
-) -> Vec<(Hash, Hash)> {
+) -> BTreeSet<(Hash, Hash)> {
     let held = observation.retained_sources.iter().map(|retained| {
         let edge = &retained.edge;
         let reference = (retained.digest, edge.registration_address);
@@ -602,9 +607,7 @@ fn batch_sources(
         );
         source_row(owner, address, input.scope_binding_digest)
     });
-    let mut rows: Vec<(Hash, Hash)> = fresh.chain(held).collect();
-    rows.sort_unstable();
-    rows
+    fresh.chain(held).collect()
 }
 
 /// The decoded CMI1 fields of every staged record.
@@ -708,10 +711,10 @@ fn names_batch(
     expected: &BindingV1,
     reference: CommunityNativeNodeReferenceV1,
 ) -> bool {
-    observation.staged.records().iter().all(|record| {
-        CommunityMaterializationV1::from_canonical_cbor(record.materialization())
-            .is_ok_and(|cmi| names_record(cmi.as_input(), expected, reference))
-    })
+    let binding = staged_inputs(observation)
+        .filter(|input| names_record(input, expected, reference))
+        .count();
+    binding == observation.staged.records().len()
 }
 
 /// Whether one CMI1 binds the batch ([`names_batch`]).
@@ -787,10 +790,13 @@ pub(super) fn check_evidence(
         evidence.provenance_digest,
         authority.evidence_digest,
     ];
-    let admitted = observation.staged.records().iter().all(|record| {
-        record.admission().as_input().authority_evidence_digest == authority.evidence_digest
-    });
-    if sealed.digests() == claimed && admitted {
+    let admitted: BTreeSet<Hash> = observation
+        .staged
+        .records()
+        .iter()
+        .map(|record| record.admission().as_input().authority_evidence_digest)
+        .collect();
+    if sealed.digests() == claimed && admitted == BTreeSet::from([authority.evidence_digest]) {
         Ok(())
     } else {
         Err(Error::InvalidBinding)
@@ -891,7 +897,7 @@ fn check_cohort_keys(
 /// `[source Timeline, one-row scope set digest]` for each and a Timeline once, and their
 /// distinct scopes are those of the batch's CES1s (none for a cut without any).
 fn names_scopes(sealed: &SealedV1<'_>, observation: &CommunityObservationPublicationV1) -> bool {
-    let members: Result<Vec<(TimelineId, Hash)>, Error> = sealed
+    let members: Result<BTreeSet<(TimelineId, Hash)>, Error> = sealed
         .scope
         .as_input()
         .scope_members
@@ -902,13 +908,14 @@ fn names_scopes(sealed: &SealedV1<'_>, observation: &CommunityObservationPublica
             })
         })
         .collect();
-    members.ok().is_some_and(|mut expected| {
-        let mut given = observation.source_scopes.clone();
-        expected.sort_unstable();
-        given.sort_unstable();
+    members.ok().is_some_and(|expected| {
+        let given: BTreeSet<(TimelineId, Hash)> =
+            observation.source_scopes.iter().copied().collect();
+        let timelines: BTreeSet<TimelineId> = given.iter().map(|row| row.0).collect();
         let scopes: BTreeSet<Hash> = given.iter().map(|row| row.1).collect();
         given == expected
-            && given.windows(2).all(|pair| pair[0].0 != pair[1].0)
+            && given.len() == observation.source_scopes.len()
+            && timelines.len() == given.len()
             && scopes == batch_scopes(observation)
     })
 }
@@ -926,12 +933,12 @@ fn has_one_key_per_role(observation: &CommunityObservationPublicationV1) -> bool
     let unions = intents()
         .filter(|intent| intent.allowed_record_kinds == union_kinds())
         .count();
-    let mut scopes: Vec<Hash> = intents()
+    let scopes: Vec<Hash> = intents()
         .filter(|intent| intent.allowed_record_kinds == source_kinds())
         .map(|intent| intent.scope_set_digest)
         .collect();
-    scopes.sort_unstable();
-    unions == 1 && scopes == fresh_scopes(observation).into_iter().collect::<Vec<_>>()
+    let distinct: BTreeSet<Hash> = scopes.iter().copied().collect();
+    unions == 1 && distinct.len() == scopes.len() && distinct == fresh_scopes(observation)
 }
 
 /// The kinds the union cohort key allows: the COV1, the provenance records and nodes
