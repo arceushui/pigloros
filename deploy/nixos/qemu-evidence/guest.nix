@@ -53,6 +53,7 @@ let
       "pos-sandboxd-conformance"
     ];
     buildFeatures = [ "test-support" ];
+    env.PIGLOROS_QEMU_TERMINAL_QUALIFICATION = "1";
     auditable = false;
     doCheck = false;
     meta.mainProgram = "pos-sandboxd-conformance";
@@ -107,6 +108,8 @@ let
       "--bin"
       "pos-sandboxd"
     ];
+    buildFeatures = [ "test-support" ];
+    env.PIGLOROS_QEMU_TERMINAL_QUALIFICATION = "1";
     # As for the adapter: not buildInputs, because the wrapper would then put
     # the static libc.a ahead of libc.so for the dynamically linked build
     # scripts (proc-macro2, quote), which crash. Only the final link gets the path.

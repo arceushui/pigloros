@@ -32,10 +32,10 @@ use super::super::{
 };
 use super::{
     budget::ControlSlot, AdmittedProviderExecution, Clock, ConnectionIdentity, ExecuteRefusal,
-    Execution, ExecutionSource, FailedInput, GrantFailure, GrantedExecution, GrantedFacts,
-    IssuedGrant, OutputReservationRefused, PreparedProviderExecution, ProviderExecutionPolicy,
-    RecheckError, RefusalCause, RetainedCase, StagingCharge, StagingError, StagingLedger,
-    TransferWindow,
+    Execution, ExecutionSource, FailedInput, GrantEvidenceAuthority, GrantFailure,
+    GrantedExecution, GrantedFacts, IssuedGrant, OutputReservationRefused,
+    PreparedProviderExecution, ProviderExecutionPolicy, RecheckError, RefusalCause, RetainedCase,
+    StagingCharge, StagingError, StagingLedger, TransferWindow,
 };
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
@@ -1058,6 +1058,10 @@ impl<C> PreparedProviderExecution<C> {
                 local,
                 provider_binary_digest: admitted.manifest().binary_digest,
                 negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
+                evidence: Some(GrantEvidenceAuthority::of(
+                    admitted.host_profile().architecture,
+                    source.policy.commitment.effective_limit_record(admitted),
+                )),
             }),
         })
     }

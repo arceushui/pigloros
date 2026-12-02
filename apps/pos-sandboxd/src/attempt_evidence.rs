@@ -35,6 +35,7 @@ pub struct ReleaseResources {
     activated_monotonic_ns: u64,
     baseline: AttemptLimitEventSnapshot,
     effective: EffectiveCgroupLimits,
+    running: Option<crate::RunningTimeoutWitness>,
 }
 
 impl ReleaseResources {
@@ -47,6 +48,7 @@ impl ReleaseResources {
             activated_monotonic_ns,
             baseline,
             effective,
+            running: None,
         }
     }
 
@@ -68,6 +70,18 @@ impl ReleaseResources {
     pub const fn effective(&self) -> &EffectiveCgroupLimits {
         &self.effective
     }
+
+    pub(crate) const fn with_running(
+        mut self,
+        running: Option<crate::RunningTimeoutWitness>,
+    ) -> Self {
+        self.running = running;
+        self
+    }
+
+    pub(crate) const fn running(&self) -> Option<crate::RunningTimeoutWitness> {
+        self.running
+    }
 }
 
 /// What the launcher barrier established, whether it released or not.
@@ -77,9 +91,17 @@ pub struct ReleaseOutcome {
     observed: Option<(ObservedUnit, KernelObservationEvidence)>,
     release: Option<ExecutionRelease>,
     failure: Option<BarrierFailure>,
+    ready: Option<pos_reference::sandbox_provider_protocol::LauncherReady>,
 }
 
 impl ReleaseOutcome {
+    pub(crate) fn released_observation(&self) -> Option<&ObservedUnit> {
+        self.release
+            .as_ref()
+            .and(self.observed.as_ref())
+            .map(|(observed, _)| observed)
+    }
+
     pub(crate) const fn new(
         ready1_digest: Option<[u8; 32]>,
         observed: Option<(ObservedUnit, KernelObservationEvidence)>,
@@ -90,7 +112,22 @@ impl ReleaseOutcome {
             observed,
             release,
             failure: None,
+            ready: None,
         }
+    }
+
+    pub(crate) const fn with_ready(
+        mut self,
+        ready: Option<pos_reference::sandbox_provider_protocol::LauncherReady>,
+    ) -> Self {
+        self.ready = ready;
+        self
+    }
+
+    pub(crate) const fn ready(
+        &self,
+    ) -> Option<&pos_reference::sandbox_provider_protocol::LauncherReady> {
+        self.ready.as_ref()
     }
 
     /// This outcome, refused for `failure`.
@@ -177,6 +214,7 @@ pub struct TerminalResources {
     work_after: Option<Result<WorkUsage, KernelObservationError>>,
     service: Result<SystemdUnitResultObservation, TerminalServiceError>,
     unpinned: Result<(), SystemdTransientUnitTransportError>,
+    runtime_timeout: Option<pos_reference::sandbox_provider_protocol::RuntimeTimeoutProof>,
 }
 
 impl TerminalResources {
@@ -191,6 +229,7 @@ impl TerminalResources {
             work_after,
             service,
             unpinned,
+            runtime_timeout: None,
         }
     }
 
@@ -220,6 +259,20 @@ impl TerminalResources {
     pub const fn unpinned(&self) -> &Result<(), SystemdTransientUnitTransportError> {
         &self.unpinned
     }
+
+    pub(crate) const fn with_timeout_proof(
+        mut self,
+        proof: Option<pos_reference::sandbox_provider_protocol::RuntimeTimeoutProof>,
+    ) -> Self {
+        self.runtime_timeout = proof;
+        self
+    }
+
+    pub(crate) const fn timeout_proof(
+        &self,
+    ) -> Option<pos_reference::sandbox_provider_protocol::RuntimeTimeoutProof> {
+        self.runtime_timeout
+    }
 }
 
 /// The resource evidence of one attempt that reached its unit start.
@@ -234,6 +287,7 @@ struct Phases {
     release: ReleaseOutcome,
     unit: Option<BoundUnit>,
     terminal: Option<TerminalResources>,
+    terminal_deadlines: Option<crate::AttemptCleanupDeadlines>,
 }
 
 /// The unit whose cgroup was bound: its `InvocationID` and the cgroup
@@ -247,7 +301,16 @@ impl ResourceEvidence {
             release,
             unit: None,
             terminal: None,
+            terminal_deadlines: None,
         }))
+    }
+
+    pub(crate) fn record_terminal_deadlines(&mut self, deadlines: crate::AttemptCleanupDeadlines) {
+        self.0.terminal_deadlines = Some(deadlines);
+    }
+
+    pub(crate) const fn terminal_deadlines(&self) -> Option<crate::AttemptCleanupDeadlines> {
+        self.0.terminal_deadlines
     }
 
     /// The unit whose cgroup the execution bound; `None` when none was

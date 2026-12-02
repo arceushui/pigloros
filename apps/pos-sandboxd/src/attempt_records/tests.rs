@@ -1332,7 +1332,11 @@ fn an_unreadable_pre_release_time_is_a_provider_fault() -> TestResult {
         assert!(matches!(ended.records(), Err(EvidenceFault::Clock)));
         let public = signing_key().verifying_key();
         assert!(matches!(
-            ended.signed_response(&signer(), crate::AdmittedRuntimeKey::new(KEY_ID, &public)),
+            ended.signed_response(
+                &signer(),
+                crate::AdmittedRuntimeKey::new(KEY_ID, &public),
+                None
+            ),
             Err(super::ResponseFault::Evidence(EvidenceFault::Clock))
         ));
     }
@@ -1348,7 +1352,11 @@ fn a_failure_after_the_release_is_a_provider_fault() -> TestResult {
     // No response is emitted either.
     let public = signing_key().verifying_key();
     assert!(matches!(
-        ended.signed_response(&signer(), crate::AdmittedRuntimeKey::new(KEY_ID, &public)),
+        ended.signed_response(
+            &signer(),
+            crate::AdmittedRuntimeKey::new(KEY_ID, &public),
+            None
+        ),
         Err(super::ResponseFault::Evidence(EvidenceFault::Record(_)))
     ));
     Ok(())

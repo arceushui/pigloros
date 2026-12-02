@@ -335,6 +335,7 @@ mod cases {
             attempt: AdmittedAttempt,
             _recheck: RootRecheck<'a>,
             cancel: CancelSignal,
+            _budget: CleanupBudget,
         ) -> impl Future<Output = Executed<(), BoundAttemptCgroup>> + Send + 'a {
             let ownership = attempt.execution_for_test();
             let attempt_id = attempt.attempt_id();
@@ -2273,7 +2274,12 @@ mod cases {
             barrier: Opening,
         ) -> TestResult<EndedAttempt<SystemdVerifiedStart>> {
             let (_store_root, store) = crate::test_fixtures::capture_store()?;
-            let steps = SystemdAttemptSteps::new(transport, &FailClosedLocalNetwork, store);
+            let steps = SystemdAttemptSteps::new(
+                transport,
+                &FailClosedLocalNetwork,
+                store,
+                pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
+            );
             let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
             let budget = budget()?;
             let ended = Box::pin(owned.run_with(&steps, launch(barrier), budget)).await;
@@ -2366,8 +2372,12 @@ mod cases {
             assert_eq!(ledger.usage().attempts, 1);
             let fixture = manager(1).await?;
             let (_store_root, store) = crate::test_fixtures::capture_store()?;
-            let steps =
-                SystemdAttemptSteps::new(&fixture.transport, &FailClosedLocalNetwork, store);
+            let steps = SystemdAttemptSteps::new(
+                &fixture.transport,
+                &FailClosedLocalNetwork,
+                store,
+                pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
+            );
             let ended = Box::pin(owned.run(&steps, launch(Opening::default()), budget()?)).await;
             assert_eq!(ended.attempt_id(), request.attempt_id);
             // No mountfsd serves the container: nothing was mounted or started.

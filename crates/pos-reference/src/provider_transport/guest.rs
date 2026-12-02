@@ -537,6 +537,7 @@ fn presence(digest: Option<&[u8; 32]>) -> &'static str {
 fn outcome_lines(result: &SandboxProviderResult, receipt: &SandboxProviderReceipt) -> Vec<String> {
     vec![
         format!("outcome\t{:?}", result.outcome),
+        format!("attempt\t{}", lower_hex(&result.attempt_id)),
         format!(
             "events\t{}",
             result
@@ -553,7 +554,7 @@ fn outcome_lines(result: &SandboxProviderResult, receipt: &SandboxProviderReceip
             lower_hex(&receipt.requested_configuration_evidence)
         ),
         format!("koe1\t{}", lower_hex(&receipt.kernel_observation_evidence)),
-        format!("tme1\t{}", lower_hex(&receipt.termination_evidence)),
+        format!("termination\t{}", lower_hex(&receipt.termination_evidence)),
     ]
 }
 

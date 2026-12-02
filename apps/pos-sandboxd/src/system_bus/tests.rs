@@ -819,6 +819,18 @@ impl RecordingService {
         exec_records(&self.exec_start)
     }
 
+    #[zbus(property, name = "ExecStopPost")]
+    fn exec_stop_post(&self) -> Vec<ExecStartRecord> {
+        self.record_read();
+        let path = "/.pigloros/release-launcher".to_owned();
+        exec_records(&[(path.clone(), vec![path, "terminal-hold".to_owned()], true)])
+    }
+
+    #[zbus(property, name = "TimeoutStopUSec")]
+    fn timeout_stop_usec(&self) -> u64 {
+        self.fixed(60_000_000)
+    }
+
     #[zbus(property, name = "MainPID")]
     fn main_pid(&self) -> fdo::Result<u32> {
         if self.failing_identity.contains(&"MainPID") {
@@ -946,6 +958,50 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
         ["piglor-host-service-v1", "piglor-release-v1"]
     );
     assert_eq!(call.auxiliary_count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn qualified_start_submits_and_records_the_exact_stop_post_properties(
+) -> Result<(), Box<dyn Error>> {
+    use crate::RequestedConfiguration;
+    use pos_reference::sandbox_provider_protocol::{DbusValue, RequestedConfigurationEvidence};
+
+    let observed = Arc::new(Mutex::new(None));
+    let service = RecordingService::exact(expected_system_call_filter()?);
+    let (transport, _server) =
+        transport(Arc::clone(&observed), ManagerBehavior::default(), service).await?;
+    let name = TransientServiceUnitName::from_attempt_id([0x42; 16])?;
+    let request = request_for_profile(
+        LaunchMode::Local {
+            host_service: descriptor()?,
+        },
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )?;
+    let started = transport.start(name, request).await?;
+    let call = observed
+        .lock()
+        .map_err(|error| error.to_string())?
+        .take()
+        .ok_or("manager did not observe StartTransientUnit")?;
+    assert_eq!(
+        &call.property_names[50..],
+        ["ExecStopPost", "TimeoutStopUSec"]
+    );
+    assert_eq!(&call.property_signatures[50..], ["a(sasb)", "t"]);
+    let rqe1 = started.requested_configuration_evidence([0x42; 16], [0x61; 32])?;
+    let decoded =
+        RequestedConfigurationEvidence::from_systemd_canonical_cbor(rqe1.canonical_bytes())?;
+    assert_eq!(decoded, rqe1);
+    for properties in [&decoded.fields().requested, &decoded.fields().readback] {
+        let properties = properties.as_ref().ok_or("missing verified properties")?;
+        assert!(properties
+            .iter()
+            .any(|property| property.name == "ExecStopPost"));
+        assert!(properties.iter().any(|property| {
+            property.name == "TimeoutStopUSec" && property.value == DbusValue::U64(60_000_000)
+        }));
+    }
     Ok(())
 }
 
@@ -1158,6 +1214,7 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
         [0x05; 32],
         &requested,
         Some(&readback),
+        AttemptEvidenceProfile::Historical,
     )?;
     assert_eq!(
         evidence.fields().status,
@@ -2016,7 +2073,7 @@ async fn transport(
 }
 
 /// The manager's `a(sasbttttuii)` record of each command, with fixed timestamps and status.
-fn exec_records(commands: &ExecCommands) -> Vec<ExecStartRecord> {
+fn exec_records(commands: &[(String, Vec<String>, bool)]) -> Vec<ExecStartRecord> {
     commands
         .iter()
         .map(|(path, arguments, ignore)| {
@@ -2056,6 +2113,13 @@ fn expected_system_call_filter() -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 fn request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
+    request_for_profile(mode, AttemptEvidenceProfile::Historical)
+}
+
+fn request_for_profile(
+    mode: LaunchMode,
+    profile: AttemptEvidenceProfile,
+) -> Result<TransientUnitRequest, Box<dyn Error>> {
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
     let filter = SystemCallFilter::from_selected_record(
         X86_64,
@@ -2073,7 +2137,9 @@ fn request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
         crate::UnitStdio::for_test()?,
     );
     let limits = SystemdServiceLimits::from_effective_limits(&complete_effective_limits())?;
-    Ok(TransientUnitRequest::compile(inputs, filter, &limits))
+    Ok(TransientUnitRequest::compile(
+        inputs, filter, &limits, profile,
+    ))
 }
 
 fn complete_effective_limits() -> Vec<SandboxLimit> {

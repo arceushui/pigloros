@@ -9,8 +9,9 @@
 //! their names.
 
 use pos_reference::sandbox_provider_protocol::{
-    DbusProperty, DbusValue, RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
-    RequestedConfigurationStatus, SandboxProviderProtocolError,
+    AttemptEvidenceProfile, DbusProperty, DbusValue, RequestedConfigurationEvidence,
+    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus,
+    SandboxProviderProtocolError,
 };
 
 use super::{
@@ -42,6 +43,7 @@ pub fn verified_requested_configuration(
     requested: &[RequestedConfigurationProperty],
     readback: &[SystemdTransientUnitReadback],
     manager: &SystemdManagerReadback,
+    profile: AttemptEvidenceProfile,
 ) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
     let requested = requested_properties(requested);
     let readback = sorted(
@@ -57,13 +59,26 @@ pub fn verified_requested_configuration(
             }])
             .collect(),
     );
-    RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
+    let fields = RequestedConfigurationEvidenceFields {
         attempt_id,
         agr1_digest,
         status: RequestedConfigurationStatus::Verified,
         requested: Some(requested),
         readback: Some(readback),
-    })
+    };
+    encode_requested_configuration(&fields, profile)
+}
+
+fn encode_requested_configuration(
+    fields: &RequestedConfigurationEvidenceFields,
+    profile: AttemptEvidenceProfile,
+) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
+    match profile {
+        AttemptEvidenceProfile::Historical => RequestedConfigurationEvidence::new(fields),
+        AttemptEvidenceProfile::SystemdTerminalHold => {
+            RequestedConfigurationEvidence::new_systemd(fields)
+        }
+    }
 }
 
 /// The status-2 or status-3 RQE1 of a start that was requested and not
@@ -77,27 +92,31 @@ pub fn unverified_requested_configuration(
     agr1_digest: [u8; 32],
     requested: &[RequestedConfigurationProperty],
     readback: Option<&[SystemdTransientUnitReadback]>,
+    profile: AttemptEvidenceProfile,
 ) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
     let status = readback.map_or(RequestedConfigurationStatus::ReadbackUnavailable, |_| {
         RequestedConfigurationStatus::Mismatch
     });
-    RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
-        attempt_id,
-        agr1_digest,
-        status,
-        requested: Some(requested_properties(requested)),
-        readback: readback.map(|readback| {
-            sorted(
-                readback
-                    .iter()
-                    .map(|property| DbusProperty {
-                        name: property.name().to_owned(),
-                        value: readback_value(property.value()),
-                    })
-                    .collect(),
-            )
-        }),
-    })
+    encode_requested_configuration(
+        &RequestedConfigurationEvidenceFields {
+            attempt_id,
+            agr1_digest,
+            status,
+            requested: Some(requested_properties(requested)),
+            readback: readback.map(|readback| {
+                sorted(
+                    readback
+                        .iter()
+                        .map(|property| DbusProperty {
+                            name: property.name().to_owned(),
+                            value: readback_value(property.value()),
+                        })
+                        .collect(),
+                )
+            }),
+        },
+        profile,
+    )
 }
 
 /// The requested properties as RQE1 records them, sorted.

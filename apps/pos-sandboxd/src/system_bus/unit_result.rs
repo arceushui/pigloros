@@ -7,7 +7,14 @@ use futures_util::TryFutureExt as _;
 use rustix::process::Signal;
 use zbus::{fdo::PropertiesProxy, names::InterfaceName, OwnedVariant};
 
-use super::{SystemdTransientUnitTransport, SystemdVerifiedStart, TransientServiceUnitName};
+use super::{
+    requested_commands, ExecCommandReadback, SystemdTransientUnitTransport, SystemdVerifiedStart,
+    TransientServiceUnitName,
+};
+use crate::TransientUnitRequest;
+
+#[cfg(target_os = "linux")]
+mod runtime_timeout;
 
 const SYSTEMD_DESTINATION: &str = "org.freedesktop.systemd1";
 const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
@@ -248,6 +255,15 @@ pub enum SystemdUnitResultError {
     /// The stop-post state reported no control process.
     #[error("systemd stop-post has no control process")]
     MissingStopPostControlPid,
+    /// The observed command or the stop timeout differs from the terminal-hold profile.
+    #[error("systemd's stop-post command or timeout differs from the terminal-hold profile")]
+    StopPostConfigurationMismatch,
+    /// The manager reports a profile with an alternative timeout path.
+    #[error("systemd's service settings do not support the runtime-timeout proof")]
+    TimeoutConfigurationMismatch,
+    /// The clock could not supply a monotonic timestamp for the observation.
+    #[error("the manager observation time could not be represented")]
+    TimeoutClock(#[source] std::io::Error),
     /// systemd reported a `Result` outside its `service_result_table`.
     #[error("systemd returned unknown service Result {0:?}")]
     UnknownResult(String),
@@ -423,6 +439,8 @@ pub struct SystemdStopPostObservation {
     pub result: SystemdServiceResult,
     /// The recorded exit of the main process.
     pub main_exit: SystemdMainExit,
+    /// The active-exit time, present for a timeout reported during stop-post.
+    pub active_exit: Option<std::num::NonZeroU64>,
 }
 
 type PropertySnapshot = HashMap<String, OwnedVariant>;
@@ -472,10 +490,12 @@ impl SystemdTransientUnitTransport {
 
     /// Read the stop-post report for the retained unit and expected invocation.
     ///
+    /// The same service snapshot must match the terminal-hold command and stop timeout.
     /// The manager's PID is a lookup key for the separate process and cgroup checks.
     ///
     /// # Errors
-    /// Rejects unreadable or changing state, a different invocation, or invalid service facts.
+    /// Rejects unreadable or changing state, a different invocation, invalid service facts,
+    /// or a changed stop-post configuration.
     pub async fn read_stop_post(
         &self,
         started: &SystemdVerifiedStart,
@@ -513,9 +533,10 @@ async fn read_stop_post_with_proxy(
         return Ok(None);
     }
     let service = snapshot(properties, SERVICE_INTERFACE).await?;
-    let after = read_unit_state(properties).await?;
-    if before.same_run(&after) {
-        stop_post_observation(service).map(Some)
+    let after = snapshot(properties, UNIT_INTERFACE).await?;
+    let (after_state, after) = split_unit_snapshot(after)?;
+    if before.same_run(&after_state) {
+        stop_post_observation(service, after).map(Some)
     } else {
         Err(SystemdUnitResultError::StateChanged)
     }
@@ -523,16 +544,51 @@ async fn read_stop_post_with_proxy(
 
 fn stop_post_observation(
     mut service: PropertySnapshot,
+    unit: PropertySnapshot,
 ) -> Result<SystemdStopPostObservation, SystemdUnitResultError> {
     let control_pid = NonZeroU32::new(take(&mut service, "ControlPID")?)
         .ok_or(SystemdUnitResultError::MissingStopPostControlPid)?;
     let (result, code, status) = service_fields(&mut service)?;
     let (result, main_exit) = service_facts(&result, code, status)?;
+    verify_stop_post_configuration(&mut service)?;
+    #[cfg(target_os = "linux")]
+    if result == SystemdServiceResult::Timeout {
+        runtime_timeout::verify_timeout_profile(&mut service)?;
+    }
     Ok(SystemdStopPostObservation {
         control_pid,
         result,
         main_exit,
+        active_exit: stop_post_active_exit(result, unit)?,
     })
+}
+
+fn verify_stop_post_configuration(
+    service: &mut PropertySnapshot,
+) -> Result<(), SystemdUnitResultError> {
+    let commands: Vec<ExecCommandReadback> = take(service, "ExecStopPost")?;
+    let timeout: u64 = take(service, "TimeoutStopUSec")?;
+    if requested_commands(commands) != [TransientUnitRequest::terminal_hold_command()]
+        || timeout != TransientUnitRequest::TERMINAL_STOP_TIMEOUT_USEC
+    {
+        return Err(SystemdUnitResultError::StopPostConfigurationMismatch);
+    }
+    Ok(())
+}
+
+fn stop_post_active_exit(
+    result: SystemdServiceResult,
+    mut unit: PropertySnapshot,
+) -> Result<Option<std::num::NonZeroU64>, SystemdUnitResultError> {
+    if result != SystemdServiceResult::Timeout {
+        return Ok(None);
+    }
+    let micros: u64 = take(&mut unit, "ActiveExitTimestampMonotonic")?;
+    micros
+        .checked_mul(1_000)
+        .and_then(std::num::NonZeroU64::new)
+        .map(Some)
+        .ok_or_else(|| SystemdUnitResultError::TimeoutClock(std::io::ErrorKind::InvalidData.into()))
 }
 
 async fn read_with_proxy(
@@ -586,15 +642,22 @@ async fn read_unit_state(
 }
 
 /// The state of one unit snapshot.
-fn unit_state_of(mut unit: PropertySnapshot) -> Result<UnitState, SystemdUnitResultError> {
+fn unit_state_of(unit: PropertySnapshot) -> Result<UnitState, SystemdUnitResultError> {
+    split_unit_snapshot(unit).map(|(state, _)| state)
+}
+
+fn split_unit_snapshot(
+    mut unit: PropertySnapshot,
+) -> Result<(UnitState, PropertySnapshot), SystemdUnitResultError> {
     let active_state = take(&mut unit, "ActiveState")?;
     let raw: Vec<u8> = take(&mut unit, "InvocationID")?;
     let invocation_id = invocation_id(&raw)?;
-    Ok(UnitState {
+    let state = UnitState {
         active_state,
         sub_state: take(&mut unit, "SubState")?,
         invocation_id,
-    })
+    };
+    Ok((state, unit))
 }
 
 async fn snapshot(
@@ -664,6 +727,7 @@ mod tests {
         sub_state_reads: AtomicUsize,
         sub_states: Vec<&'static str>,
         failing: Option<&'static str>,
+        active_exit: u64,
     }
 
     impl UnitFixture {
@@ -675,6 +739,7 @@ mod tests {
                 invocation_reads: AtomicUsize::new(0),
                 sub_state_reads: AtomicUsize::new(0),
                 failing: None,
+                active_exit: 123_456,
             }
         }
 
@@ -725,6 +790,11 @@ mod tests {
                 self.sub_states[read.min(self.sub_states.len() - 1)].to_owned()
             })
         }
+
+        #[zbus(property, name = "ActiveExitTimestampMonotonic")]
+        fn active_exit_monotonic(&self) -> u64 {
+            self.active_exit
+        }
     }
 
     struct ServiceFixture {
@@ -732,6 +802,9 @@ mod tests {
         code: i32,
         status: i32,
         control_pid: u32,
+        stop_post: Vec<ExecCommandReadback>,
+        stop_timeout: u64,
+        restart: &'static str,
         failing: Option<&'static str>,
     }
 
@@ -742,6 +815,9 @@ mod tests {
                 code,
                 status,
                 control_pid: 0,
+                stop_post: Vec::new(),
+                stop_timeout: 0,
+                restart: "no",
                 failing: None,
             }
         }
@@ -760,6 +836,51 @@ mod tests {
         #[zbus(property, name = "ControlPID")]
         fn control_pid(&self) -> fdo::Result<u32> {
             self.read("ControlPID", self.control_pid)
+        }
+
+        #[zbus(property, name = "ExecStopPost")]
+        fn exec_stop_post(&self) -> fdo::Result<Vec<ExecCommandReadback>> {
+            self.read("ExecStopPost", self.stop_post.clone())
+        }
+
+        #[zbus(property, name = "TimeoutStopUSec")]
+        fn timeout_stop_usec(&self) -> fdo::Result<u64> {
+            self.read("TimeoutStopUSec", self.stop_timeout)
+        }
+
+        #[zbus(property, name = "Type")]
+        fn unit_type(&self) -> fdo::Result<&'static str> {
+            self.read("Type", "exec")
+        }
+
+        #[zbus(property, name = "ExitType")]
+        fn exit_type(&self) -> fdo::Result<&'static str> {
+            self.read("ExitType", "main")
+        }
+
+        #[zbus(property, name = "NotifyAccess")]
+        fn notify_access(&self) -> fdo::Result<&'static str> {
+            self.read("NotifyAccess", "none")
+        }
+
+        #[zbus(property, name = "Restart")]
+        fn restart(&self) -> &'static str {
+            self.restart
+        }
+
+        #[zbus(property, name = "WatchdogUSec")]
+        fn watchdog_usec(&self) -> fdo::Result<u64> {
+            self.read("WatchdogUSec", 0)
+        }
+
+        #[zbus(property, name = "TimeoutStopFailureMode")]
+        fn stop_failure_mode(&self) -> fdo::Result<&'static str> {
+            self.read("TimeoutStopFailureMode", "terminate")
+        }
+
+        #[zbus(property, name = "ExecReload")]
+        fn exec_reload(&self) -> fdo::Result<Vec<ExecCommandReadback>> {
+            self.read("ExecReload", Vec::new())
         }
 
         #[zbus(property, name = "Result")]
@@ -871,6 +992,7 @@ mod tests {
                 "",
             ),
             requested: Vec::new(),
+            profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
         })
     }
 
@@ -921,8 +1043,22 @@ mod tests {
     }
 
     fn exited_service() -> ServiceFixture {
+        let launcher = "/.pigloros/release-launcher".to_owned();
         ServiceFixture {
             control_pid: 42,
+            stop_post: vec![(
+                launcher.clone(),
+                vec![launcher, "terminal-hold".to_owned()],
+                true,
+                1,
+                2,
+                3,
+                4,
+                42,
+                0,
+                0,
+            )],
+            stop_timeout: 60_000_000,
             ..ServiceFixture::new("success", CLD_EXITED, 0)
         }
     }
@@ -978,7 +1114,7 @@ mod tests {
             read_stop_post_from(stopping(), None).await?,
             Err(SystemdUnitResultError::PropertyRead { .. })
         ));
-        for property in ["ControlPID", "Result"] {
+        for property in ["ControlPID", "Result", "ExecStopPost", "TimeoutStopUSec"] {
             let mut service = exited_service();
             service.failing = Some(property);
             assert!(matches!(
@@ -998,6 +1134,80 @@ mod tests {
             read_stop_post_from(stopping(), Some(service)).await?,
             Err(SystemdUnitResultError::UnknownResult(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_post_rejects_a_different_command_or_stop_timeout() -> TestResult {
+        let mut wrong_command = exited_service();
+        wrong_command.stop_post[0].1.push("extra".to_owned());
+        let mut wrong_timeout = exited_service();
+        wrong_timeout.stop_timeout -= 1;
+        for service in [wrong_command, wrong_timeout] {
+            assert!(matches!(
+                read_stop_post_from(stopping(), Some(service)).await?,
+                Err(SystemdUnitResultError::StopPostConfigurationMismatch)
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_timeout_needs_the_pinned_settings_and_a_real_active_exit() -> TestResult {
+        let timed_out = || ServiceFixture {
+            result: "timeout".to_owned(),
+            ..exited_service()
+        };
+        let observation = read_stop_post_from(stopping(), Some(timed_out()))
+            .await??
+            .ok_or("missing stop-post report")?;
+        assert_eq!(
+            observation.active_exit.map(std::num::NonZeroU64::get),
+            Some(123_456_000)
+        );
+        for active_exit in [0, u64::MAX] {
+            let unit = UnitFixture {
+                active_exit,
+                ..stopping()
+            };
+            assert!(matches!(
+                read_stop_post_from(unit, Some(timed_out())).await?,
+                Err(SystemdUnitResultError::TimeoutClock(_))
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            read_stop_post_from(
+                stopping(),
+                Some(ServiceFixture {
+                    restart: "always",
+                    ..timed_out()
+                })
+            )
+            .await?,
+            Err(SystemdUnitResultError::TimeoutConfigurationMismatch)
+        ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn proof_starts_with_a_bracketed_running_success_observation() -> TestResult {
+        let unit = UnitFixture::new(vec![("active".to_owned(), INVOCATION.to_vec())])
+            .with_sub_state("running");
+        let (_server, client) = peer_connections(|server| {
+            server
+                .serve_at(UNIT_PATH, unit)
+                .serve_at(UNIT_PATH, exited_service())
+        })
+        .await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let started = started()?;
+        let proof = transport
+            .read_running_timeout_witness(&started, INVOCATION)
+            .await?
+            .ok_or("no running proof returned")?;
+        assert!(proof.started_at <= proof.checked_at);
         Ok(())
     }
 

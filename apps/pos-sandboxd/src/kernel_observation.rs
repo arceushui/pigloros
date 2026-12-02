@@ -41,6 +41,8 @@ use crate::{
     ReadbackError, WorkCapacity,
 };
 
+mod terminal_helper;
+
 /// The five namespace types KOE1 records before the network namespace, in
 /// its order.
 const OTHER_NAMESPACES: [&str; 5] = ["mnt", "pid", "ipc", "uts", "user"];
@@ -200,6 +202,15 @@ impl NamespaceSet {
 pub struct ProviderNamespaces(NamespaceSet);
 
 impl ProviderNamespaces {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn observe_process(pid: u32) -> Result<Self, KernelObservationError> {
+        let process = ProcessAnchor::open(PROC_PATHS.proc, pid)?;
+        alive(process.pidfd.as_fd())?;
+        let namespaces = NamespaceSet::read(process.procdir.as_fd())?;
+        alive(process.pidfd.as_fd())?;
+        Ok(Self(namespaces))
+    }
+
     /// Observe the provider's namespaces through `/proc/self`.
     ///
     /// # Errors
@@ -568,6 +579,24 @@ impl ObservedUnit {
         }
     }
 
+    /// Observe a real payload pidfd alongside the fixture's cgroup identity.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn terminal_fixture(
+        invocation: [u8; 16],
+        pid: u32,
+        (device, inode): (u64, u64),
+    ) -> crate::test_fixtures::TestResult<Self> {
+        let process = MainProcess::open(pid)?;
+        let mut observation = KernelObservation::fixture(invocation).with_main_pid_for_test(pid);
+        observation.cgroup = KernelIdentity::of(device, inode)?;
+        Ok(Self {
+            observation,
+            main_pidfd: Some(process.anchor.pidfd),
+            work: None,
+        })
+    }
+
     /// An observation that holds `work` as its `/work` handle.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -736,6 +765,9 @@ pub enum KernelObservationError {
     /// The target of `exe` could not be identified.
     #[error("the launcher executable could not be observed")]
     Executable,
+    /// The verified stop-post process could not be signalled through its pidfd.
+    #[error("the stop-post helper could not be retired")]
+    ControlSignal(#[source] Errno),
     /// The adapter could not be identified beneath the unit's root.
     #[error("the adapter could not be observed beneath the unit root")]
     Adapter,

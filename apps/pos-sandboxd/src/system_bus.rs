@@ -23,7 +23,9 @@ use crate::{
     TransientUnitRequest, TransientUnitRequestError,
 };
 use crate::{SystemdDynamicPropertyKind, SystemdOperatingLimitProperty};
-use pos_reference::sandbox_provider_protocol::{LaunchFailure, StartJobResult};
+use pos_reference::sandbox_provider_protocol::{
+    AttemptEvidenceProfile, LaunchFailure, StartJobResult,
+};
 
 const START_JOB_MODE: &str = "fail";
 // A stop must displace a conflicting queued start job for the same attempt unit.
@@ -256,6 +258,7 @@ pub struct SystemdVerifiedStart {
     requested_readback: Vec<SystemdTransientUnitReadback>,
     manager_readback: SystemdManagerReadback,
     requested: Vec<crate::RequestedConfigurationProperty>,
+    profile: AttemptEvidenceProfile,
 }
 
 impl SystemdVerifiedStart {
@@ -316,6 +319,7 @@ impl SystemdVerifiedStart {
                 "",
             ),
             requested: Vec::new(),
+            profile: AttemptEvidenceProfile::Historical,
         })
     }
 }
@@ -335,6 +339,7 @@ impl crate::RequestedConfiguration for SystemdVerifiedStart {
             &self.requested,
             &self.requested_readback,
             &self.manager_readback,
+            self.profile,
         )
     }
 }
@@ -422,6 +427,12 @@ pub enum SystemdTransientUnitTransportError {
     /// The unit's `ActiveEnterTimestampMonotonic` is zero or unrepresentable.
     #[error("the systemd attempt unit has no activation time")]
     ActivationUnset,
+    /// Qualified release requires the pinned invocation's fresh running timeout profile.
+    #[error("the qualified unit's running timeout settings could not be verified")]
+    RunningTimeout(#[source] SystemdUnitResultError),
+    /// The unit did not supply a running and successful timeout observation.
+    #[error("the qualified unit is not running with Result=success")]
+    NoRunningTimeoutWitness,
     /// The manager's `InvocationID` is not exactly 16 bytes.
     #[error("systemd returned a malformed InvocationID")]
     InvocationIdMalformed,
@@ -1030,6 +1041,7 @@ async fn verify_service(
             root_image_policy,
         ),
         requested: request.requested_configuration(),
+        profile: request.profile(),
     })
 }
 
@@ -1096,11 +1108,11 @@ async fn read_dynamic_property(
 }
 
 /// The manager's `a(sasbttttuii)` command record.
-type ExecStartCommand = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+type ExecCommandReadback = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 
 /// The path, argument vector and ignore-failure flag of each command; the
 /// manager's timestamps, PID and status fields are not part of the request.
-fn exec_start_commands(commands: Vec<ExecStartCommand>) -> Vec<(String, Vec<String>, bool)> {
+fn requested_commands(commands: Vec<ExecCommandReadback>) -> Vec<(String, Vec<String>, bool)> {
     commands
         .into_iter()
         .map(|(path, arguments, ignore_failure, ..)| (path, arguments, ignore_failure))
@@ -1138,8 +1150,26 @@ async fn read_last_property(
 ) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
     match kind {
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
-            SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
+            SystemdTransientUnitReadbackValue::ExecCommands(requested_commands(commands))
         }),
+        SystemdDynamicPropertyKind::ExecStopPost => {
+            service.exec_stop_post().await.map(|commands| {
+                SystemdTransientUnitReadbackValue::ExecCommands(requested_commands(commands))
+            })
+        }
+        SystemdDynamicPropertyKind::TimeoutStop => service
+            .timeout_stop_u_sec()
+            .await
+            .map(SystemdTransientUnitReadbackValue::U64),
+        descriptor => read_standard_descriptor(service, descriptor).await,
+    }
+}
+
+async fn read_standard_descriptor(
+    service: &ServiceProxy<'_>,
+    kind: SystemdDynamicPropertyKind,
+) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
+    match kind {
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await

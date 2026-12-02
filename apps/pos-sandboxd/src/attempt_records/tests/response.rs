@@ -20,7 +20,7 @@ const NEGATIVE_PROBE: [u8; 32] = [0x97; 32];
 
 pub(super) fn sign(ended: EndedAttempt<String>) -> Result<RetainedResponse, ResponseFault> {
     let public = signing_key().verifying_key();
-    ended.signed_response(&signer(), AdmittedRuntimeKey::new(KEY_ID, &public))
+    ended.signed_response(&signer(), AdmittedRuntimeKey::new(KEY_ID, &public), None)
 }
 
 /// Authenticate `retained` with the verifier every selector and auditor
@@ -214,7 +214,7 @@ fn every_fault_emits_nothing() -> TestResult {
     let public = signing_key().verifying_key();
     let other_id = KeyFileRuntimeSigner::from_signing_key(signing_key(), "other".to_owned());
     assert!(matches!(
-        ended.signed_response(&other_id, AdmittedRuntimeKey::new(KEY_ID, &public)),
+        ended.signed_response(&other_id, AdmittedRuntimeKey::new(KEY_ID, &public), None),
         Err(ResponseFault::Sign(RuntimeSignerError::KeyIdMismatch))
     ));
     let ended = Released {
@@ -227,7 +227,7 @@ fn every_fault_emits_nothing() -> TestResult {
         KEY_ID.to_owned(),
     );
     assert!(matches!(
-        ended.signed_response(&other_key, AdmittedRuntimeKey::new(KEY_ID, &public)),
+        ended.signed_response(&other_key, AdmittedRuntimeKey::new(KEY_ID, &public), None),
         Err(ResponseFault::Sign(RuntimeSignerError::Unverified))
     ));
     Ok(())

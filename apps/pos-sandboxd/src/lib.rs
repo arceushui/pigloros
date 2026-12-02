@@ -90,6 +90,10 @@ mod runtime_signer;
 #[cfg(target_os = "linux")]
 mod staging;
 mod system_bus;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[path = "system_bus/terminal_capture.rs"]
+pub mod terminal_capture;
 // Shared by the tests of several modules. Keeping it public, like the sibling
 // crates' test support modules, avoids suppressing visibility lints.
 #[cfg(all(test, unix))]
@@ -204,6 +208,39 @@ pub(crate) struct LauncherFacts {
     length: u64,
     identity: (u64, u64),
 }
+
+#[cfg(target_os = "linux")]
+impl LauncherFacts {
+    fn matches_executable(&self, file: &std::fs::File) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().is_ok_and(|metadata| {
+            (metadata.dev(), metadata.ino()) == self.identity && metadata.len() == self.length
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunningTimeoutWitness {
+    started_at: std::num::NonZeroU64,
+    checked_at: std::num::NonZeroU64,
+}
+
+#[cfg(target_os = "linux")]
+const QUALIFY_TERMINAL_EVIDENCE: bool =
+    cfg!(feature = "test-support") && option_env!("PIGLOROS_QEMU_TERMINAL_QUALIFICATION").is_some();
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+const TERMINAL_QUALIFICATION_DIRECTORY: &str = "/run/pigloros-terminal-qualification";
+
+#[cfg(target_os = "linux")]
+pub(crate) const ACTIVE_EVIDENCE_PROFILE:
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile = if QUALIFY_TERMINAL_EVIDENCE
+{
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold
+} else {
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical
+};
 
 #[cfg(target_os = "linux")]
 /// The root facts a PAI3 record retained at activation.
@@ -522,6 +559,8 @@ enum SystemdDynamicPropertyKind {
     ExtraFileDescriptors,
     TemporaryFileSystem,
     ExecStart,
+    ExecStopPost,
+    TimeoutStop,
     StandardInputFileDescriptor,
     StandardOutputFileDescriptor,
     StandardErrorFileDescriptor,
@@ -558,10 +597,19 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// The start command and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
+    /// Commands, stop timeout and standard descriptors.
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",
+            Self::ExecStopPost => "ExecStopPost",
+            Self::TimeoutStop => "TimeoutStopUSec",
+            descriptor => descriptor.standard_descriptor_name(),
+        }
+    }
+
+    /// The three standard descriptors have separate property names.
+    const fn standard_descriptor_name(self) -> &'static str {
+        match self {
             Self::StandardInputFileDescriptor => "StandardInputFileDescriptor",
             Self::StandardOutputFileDescriptor => "StandardOutputFileDescriptor",
             _ => "StandardErrorFileDescriptor",

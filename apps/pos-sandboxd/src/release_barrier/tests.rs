@@ -80,9 +80,9 @@ impl Recheck {
 }
 
 impl ReleaseRecheck for Recheck {
-    fn recheck(&self, ready1_digest: [u8; 32]) -> Result<ReleaseBinding, ReleaseBarrierError> {
+    fn recheck(&self, ready: &LauncherReady) -> Result<ReleaseBinding, ReleaseBarrierError> {
         self.calls.set(self.calls.get() + 1);
-        self.ready.set(Some(ready1_digest));
+        self.ready.set(Some(ready.digest));
         self.result
             .clone()
             .map_err(|()| ReleaseBarrierError::Recheck)
