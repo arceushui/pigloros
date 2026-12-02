@@ -78,6 +78,11 @@ fn bound_store(directory: &Path) -> TestResult<SqliteStore> {
 fn register_pending_destruction(store: &mut SqliteStore, identity: KeyIdentityV1) -> TestResult {
     let mut registry = KeyRegistryStateV1::new();
     registry.register_key(KeyRegistrationV1::new(identity, digest(9), None))?;
+    registry.register_key(KeyRegistrationV1::new(
+        subject_identity(2, 1)?,
+        digest(8),
+        None,
+    ))?;
     store.save_key_registry(&registry)?;
     store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
         identity,
@@ -347,6 +352,13 @@ fn a_receipt_rolls_back_with_a_refused_guarded_operation() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let refused = store.guarded(|binding| {
         insert_append_receipt(binding, &receipt(KEY_A, DIGEST_A), WallTime::from_micros(1))?;
+        assert!(
+            matches!(
+                lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
+                Ok(SubjectAppendReceiptLookupV1::Duplicate(_))
+            ),
+            "control: the insert took effect inside the transaction"
+        );
         Err::<(), _>(SubjectAppendReceiptRefusalV1::NotStored)
     })?;
     assert_eq!(refused, Err(SubjectAppendReceiptRefusalV1::NotStored));
