@@ -889,6 +889,54 @@ fn an_abort_during_the_live_call_gives_15() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn an_abort_during_another_call_gives_15_before_the_shape() -> TestResult {
+    let mut case = Case::new()?;
+    let held = case.domain().enter_context()?;
+    assert_eq!(
+        case.abort(Reason::ValidatedInvocationFailure)?.err(),
+        Some(Error::OperationActive)
+    );
+    drop(held);
+    Ok(())
+}
+
+#[test]
+fn an_abort_releases_the_guard_after_an_error_and_after_success() -> TestResult {
+    let mut case = Case::new()?;
+    let reason = Reason::AuthenticatedCancellation;
+    assert_eq!(
+        case.abort(Reason::ValidatedInvocationFailure)?.err(),
+        Some(Error::InvalidBinding)
+    );
+    assert!(case.domain().enter_context().is_ok());
+    assert_eq!(case.abort(reason)?.err(), Some(Error::EvidenceUnavailable));
+    assert!(case.domain().enter_context().is_ok());
+    case.reserve(false)?;
+    case.abort(reason)??;
+    assert!(case.domain().enter_context().is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_latched_context_gives_an_abort_17_before_the_shape() -> TestResult {
+    let mut case = Case::new()?;
+    let held = case.domain().enter_context()?;
+    held.latch();
+    assert_eq!(
+        case.abort(Reason::ValidatedInvocationFailure)?.err(),
+        Some(Error::ContextClosed)
+    );
+    drop(held);
+    for reason in [
+        Reason::ValidatedInvocationFailure,
+        Reason::AuthenticatedCancellation,
+    ] {
+        assert_eq!(case.abort(reason)?.err(), Some(Error::ContextClosed));
+    }
+    Ok(())
+}
+
 /// A pass nobody reserved is 12 and a Committed pass is 4 (R8.3(3)).
 #[test]
 fn an_unknown_pass_gives_12_and_a_committed_pass_gives_4() -> TestResult {
