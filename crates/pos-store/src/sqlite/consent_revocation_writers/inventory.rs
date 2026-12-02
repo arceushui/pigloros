@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use pos_core::EVENT_TYPE_CONSENT_REVOKED_V1;
+use pos_core::{ConsentLeaseGenerationV1, EVENT_TYPE_CONSENT_REVOKED_V1};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
@@ -22,7 +22,6 @@ use crate::sqlite::consent_revocation_checks::{
     revocation_binding, sql_integer, stitched_segments, Segment,
 };
 use crate::sqlite::erasure_fence_rows::row_parses_sql;
-use crate::sqlite::gateway_consent_lease::ConsentLeaseGenerationV1;
 
 /// The most rows the journal may hold (I6).
 const MAX_ROWS: usize = 2;
