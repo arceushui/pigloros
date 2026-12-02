@@ -242,6 +242,7 @@ execute_case() { # DIR EXPORT_DIRECTORY
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
     cp -a -- "${qualification}/${attempt}/." "$1/execute-bundle/"
+    rm -r -- "${qualification}/${attempt}"
   fi
   journalctl --sync
   # Diagnostics for an attempt that did not complete: everything the guest logged lately.
@@ -255,8 +256,7 @@ execute_case() { # DIR EXPORT_DIRECTORY
       --property=Id,User,DynamicUser,ExecMainStatus,ExecMainCode,Result,ActiveState || true
   } >"$1/executable-diagnostics" 2>&1
   journalctl --boot --no-pager --output=short-monotonic _PID=1 \
-    | { grep -F 'Deactivated successfully' || true; } \
-    | { grep -vF "${RUNTIME_UNIT}.service" || true; } >"$1/attempt-journal"
+    | { grep -F 'pigloros-attempt-' || true; } >"$1/attempt-journal"
 }
 
 # The directory of the stager export, removed on every way out of the script (a failing command
@@ -269,8 +269,10 @@ remove_exports() {
 }
 trap remove_exports EXIT
 
-daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
-  local dir="daemon/$1" fifo="${STAGE_FIFO}" control line binary pid status=0 start=0 stop=0
+daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
+  local dir="daemon/$1" image="$2" certificate="$3" description="$4"
+  local fifo="${STAGE_FIFO}" control line binary pid status=0 start=0 stop=0
+  shift 4
   mkdir -p "${dir}"
   # The fallback-tunnel sysctl the runtime starts under: it refuses step 7 below 1.
   cat "${FB_TUNNELS_SYSCTL}" >"${dir}/fb-tunnels-sysctl"
@@ -284,8 +286,8 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
   mkfifo -m 0600 "${fifo}"
   # The stager writes the selector's side of the staged execution (SPX1, EVR1, EAI1) here.
   exports="$(mktemp -d)"
-  pos-sandboxd-conformance stage "$2" "$3" "$4" "${images}/adapter" "${spi1}" "${RUNTIME_KEY_FILE}" \
-    "${launcher}" "${exports}" honest <"${fifo}" >"${dir}/stage-report" 2>"${dir}/stage-stderr" &
+  pos-sandboxd-conformance stage "${image}" "${certificate}" "${description}" "${images}/adapter" \
+    "${spi1}" "${RUNTIME_KEY_FILE}" "${launcher}" "${exports}" "$@" <"${fifo}" >"${dir}/stage-report" 2>"${dir}/stage-stderr" &
   pid=$!
   exec {control}>"${fifo}"
   for _ in $(seq 600); do
@@ -550,7 +552,12 @@ journalctl --boot --no-pager --output=short-monotonic --unit=systemd-mountfsd.se
 # The composed provider runtime on the positive image: started as the staged
 # provider binary, READY, then stopped.
 mkdir daemon
-daemon_case start "${images}/positive.raw" "${images}/positive.der" "$(cat "${images}/positive.description")"
+positive_description="$(cat "${images}/positive.description")"
+daemon_case start "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
+daemon_case nonzero-exit "${images}/positive.raw" "${images}/positive.der" "${positive_description}" adapter-crash
+daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" adapter-signal
+daemon_case straggler "${images}/positive.raw" "${images}/positive.der" "${positive_description}" orphaned-child
+daemon_case runtime-timeout "${images}/positive.raw" "${images}/positive.der" "${positive_description}" watchdog-expiry 180000
 
 # ADR-069 R14: the init namespace and its fallback tunnel devices, then the
 # unit namespace under each value of the fallback-tunnel sysctl. The modules

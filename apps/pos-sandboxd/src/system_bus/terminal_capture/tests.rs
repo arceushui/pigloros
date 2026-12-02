@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use zbus::{fdo, OwnedObjectPath};
@@ -21,9 +21,16 @@ pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
 
 #[derive(Default)]
 struct Manager {
+    escalation: Arc<Escalation>,
     subscribed: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     unpinned: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Escalation {
+    requested: Notify,
+    acknowledge: Notify,
 }
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
@@ -47,6 +54,16 @@ impl Manager {
         self.unpinned.store(true, Ordering::Release);
         Ok(())
     }
+
+    async fn kill_unit(&self, name: &str, whom: &str, signal: i32) -> fdo::Result<()> {
+        require_attempt(name)?;
+        if whom != "all" || signal != rustix::process::Signal::KILL.as_raw() {
+            return Err(fdo::Error::InvalidArgs(format!("{whom}: {signal}")));
+        }
+        self.escalation.requested.notify_one();
+        self.escalation.acknowledge.notified().await;
+        Ok(())
+    }
 }
 
 fn require_attempt(name: &str) -> fdo::Result<()> {
@@ -57,8 +74,31 @@ fn require_attempt(name: &str) -> fdo::Result<()> {
     }
 }
 
-struct Unit {
+#[derive(Clone)]
+struct Phase {
     settled: Arc<AtomicBool>,
+    active_exit: Option<Arc<AtomicU64>>,
+}
+
+impl Phase {
+    fn active_exit(&self) -> Option<u64> {
+        self.active_exit
+            .as_ref()
+            .map(|micros| micros.load(Ordering::Acquire))
+    }
+
+    fn state(&self) -> (&'static str, &'static str) {
+        match (self.settled.load(Ordering::Acquire), self.active_exit()) {
+            (true, Some(_)) => ("failed", "failed"),
+            (true, None) => ("inactive", "dead"),
+            (false, Some(0)) => ("active", "running"),
+            (false, _) => ("deactivating", "stop-post"),
+        }
+    }
+}
+
+struct Unit {
+    phase: Phase,
     settled_invocation: [u8; 16],
 }
 
@@ -66,7 +106,7 @@ struct Unit {
 impl Unit {
     #[zbus(property, name = "InvocationID")]
     fn invocation_id(&self) -> Vec<u8> {
-        if self.settled.load(Ordering::Acquire) {
+        if self.phase.settled.load(Ordering::Acquire) {
             self.settled_invocation.to_vec()
         } else {
             INVOCATION.to_vec()
@@ -75,50 +115,76 @@ impl Unit {
 
     #[zbus(property, name = "ActiveState")]
     fn active_state(&self) -> &str {
-        if self.settled.load(Ordering::Acquire) {
-            "inactive"
-        } else {
-            "deactivating"
-        }
+        self.phase.state().0
     }
 
     #[zbus(property, name = "SubState")]
     fn sub_state(&self) -> &str {
-        if self.settled.load(Ordering::Acquire) {
-            "dead"
-        } else {
-            "stop-post"
-        }
+        self.phase.state().1
+    }
+
+    #[zbus(property, name = "ActiveExitTimestampMonotonic")]
+    fn active_exit(&self) -> u64 {
+        self.phase.active_exit().unwrap_or_default()
     }
 }
 
-struct Service(u32);
+struct Service {
+    pid: u32,
+    phase: Phase,
+    settings: TimeoutSettings,
+}
+
+struct TimeoutSettings {
+    service_type: &'static str,
+    exit_type: &'static str,
+    notify_access: &'static str,
+    restart: &'static str,
+    stop_failure_mode: &'static str,
+    stop_usec: u64,
+    watchdog_usec: u64,
+    exec_reload: Vec<CommandReadback>,
+}
+
+impl Service {
+    fn timed_out(&self) -> bool {
+        self.phase.active_exit().is_some_and(|micros| micros != 0)
+    }
+}
 type CommandReadback = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Service")]
 impl Service {
     #[zbus(property, name = "ControlPID")]
     fn control_pid(&self) -> u32 {
-        self.0
+        self.pid
     }
 
     #[zbus(property, name = "Result")]
     fn result(&self) -> &str {
-        if self.0 > 0 {
-            "success"
+        if self.timed_out() {
+            "timeout"
         } else {
-            "resources"
+            "success"
         }
     }
 
     #[zbus(property, name = "ExecMainCode")]
     fn exec_main_code(&self) -> i32 {
-        i32::from(self.0 > 0)
+        if self.timed_out() {
+            2
+        } else {
+            1
+        }
     }
 
     #[zbus(property, name = "ExecMainStatus")]
     fn exec_main_status(&self) -> i32 {
-        i32::from(self.0 == 0)
+        if self.timed_out() {
+            15
+        } else {
+            0
+        }
     }
 
     #[zbus(property, name = "ExecStopPost")]
@@ -132,7 +198,7 @@ impl Service {
             0,
             0,
             0,
-            self.0,
+            self.pid,
             0,
             0,
         )]
@@ -140,11 +206,42 @@ impl Service {
 
     #[zbus(property, name = "TimeoutStopUSec")]
     fn timeout_stop_usec(&self) -> u64 {
-        if self.0 > 0 {
-            60_000_000
-        } else {
-            0
-        }
+        self.settings.stop_usec
+    }
+
+    #[zbus(property, name = "Type")]
+    fn service_type(&self) -> &str {
+        self.settings.service_type
+    }
+
+    #[zbus(property, name = "ExitType")]
+    fn exit_type(&self) -> &str {
+        self.settings.exit_type
+    }
+
+    #[zbus(property, name = "NotifyAccess")]
+    fn notify_access(&self) -> &str {
+        self.settings.notify_access
+    }
+
+    #[zbus(property, name = "Restart")]
+    fn restart(&self) -> &str {
+        self.settings.restart
+    }
+
+    #[zbus(property, name = "TimeoutStopFailureMode")]
+    fn timeout_stop_failure_mode(&self) -> &str {
+        self.settings.stop_failure_mode
+    }
+
+    #[zbus(property, name = "WatchdogUSec")]
+    fn watchdog_usec(&self) -> u64 {
+        self.settings.watchdog_usec
+    }
+
+    #[zbus(property, name = "ExecReload")]
+    fn exec_reload(&self) -> Vec<CommandReadback> {
+        self.settings.exec_reload.clone()
     }
 }
 
@@ -166,6 +263,7 @@ fn cgroup_fixture(
     std::fs::create_dir(&path)?;
     for (name, bytes) in [
         ("cgroup.events", "populated 1\n"),
+        ("cgroup.kill", "0"),
         ("cgroup.stat", "nr_descendants 0\n"),
         ("memory.events.local", "max 0\noom_kill 0\n"),
         ("memory.swap.events", "max 0\n"),
@@ -236,7 +334,8 @@ pub(crate) struct FixtureProcesses {
     root: tempfile::TempDir,
     helper: Sleeper,
     payload: Sleeper,
-    settled: Arc<AtomicBool>,
+    escalation: Arc<Escalation>,
+    phase: Phase,
     stopped: Arc<Notify>,
     unpinned: Arc<AtomicBool>,
 }
@@ -244,7 +343,12 @@ pub(crate) struct FixtureProcesses {
 impl FixtureProcesses {
     fn exit_payload(&mut self) -> std::io::Result<()> {
         self.payload.0.kill()?;
-        self.payload.0.wait().map(drop)
+        self.payload.0.wait()?;
+        if let Some(exit) = &self.phase.active_exit {
+            let elapsed = crate::launcher::clock::monotonic_ns()?;
+            exit.store(elapsed / 1_000, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn cgroup_file(&self, file: &str) -> std::path::PathBuf {
@@ -278,7 +382,7 @@ impl FixtureProcesses {
                 .write(true)
                 .open(self.cgroup_file("cgroup.events"))?
                 .write_all(b"populated 0\n")?;
-            self.settled.store(true, Ordering::Release);
+            self.phase.settled.store(true, Ordering::Release);
             Ok::<_, std::io::Error>(())
         })
         .await
@@ -288,25 +392,69 @@ impl FixtureProcesses {
     pub(crate) fn unpinned(&self) -> bool {
         self.unpinned.load(Ordering::Acquire)
     }
+
+    pub(crate) async fn observe_fallback(&mut self, limit: Duration) -> std::io::Result<Instant> {
+        tokio::time::timeout(limit, async {
+            self.stopped.notified().await;
+            let stop_seen = Instant::now();
+            let membership = format!("{}\n{}\n", self.helper.0.id(), std::process::id());
+            std::fs::write(self.cgroup_file("cgroup.procs"), membership)?;
+            self.exit_payload()?;
+
+            self.escalation.requested.notified().await;
+            assert!(self.helper.0.try_wait()?.is_none());
+            assert_eq!(std::fs::read(self.cgroup_file("cgroup.kill"))?, b"0");
+            self.escalation.acknowledge.notify_one();
+
+            while std::fs::read(self.cgroup_file("cgroup.kill"))? != b"1" {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(self.helper.0.try_wait()?.is_none());
+            Ok(stop_seen)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
 }
 
-pub(crate) async fn terminal_fixture(settled_invocation: [u8; 16]) -> TestResult<TerminalFixture> {
+pub(crate) async fn terminal_fixture(
+    settled_invocation: [u8; 16],
+    runtime_timeout: bool,
+) -> TestResult<TerminalFixture> {
     let helper = Sleeper(Command::new("sleep").arg("90").spawn()?);
     let pid = helper.0.id();
     let peer = Manager::default();
+    let escalation = Arc::clone(&peer.escalation);
     let subscribed = Arc::clone(&peer.subscribed);
     let stopped = Arc::clone(&peer.stopped);
     let unpinned = Arc::clone(&peer.unpinned);
-    let settled = Arc::new(AtomicBool::new(false));
+    let phase = Phase {
+        settled: Arc::new(AtomicBool::new(false)),
+        active_exit: runtime_timeout.then(|| Arc::new(AtomicU64::new(0))),
+    };
     let unit = Unit {
-        settled: Arc::clone(&settled),
+        phase: phase.clone(),
         settled_invocation,
+    };
+    let service = Service {
+        pid,
+        phase: phase.clone(),
+        settings: TimeoutSettings {
+            service_type: "exec",
+            exit_type: "main",
+            notify_access: "none",
+            restart: "no",
+            stop_failure_mode: "terminate",
+            stop_usec: 60_000_000,
+            watchdog_usec: 0,
+            exec_reload: Vec::new(),
+        },
     };
     let (server, connection) = peer_connections(|server| {
         server
             .serve_at("/org/freedesktop/systemd1", peer)
             .serve_at(UNIT, unit)
-            .serve_at(UNIT, Service(pid))
+            .serve_at(UNIT, service)
     })
     .await?;
     let manager = SystemdTransientUnitTransport::from_connection(connection).await?;
@@ -341,7 +489,8 @@ pub(crate) async fn terminal_fixture(settled_invocation: [u8; 16]) -> TestResult
             root,
             helper,
             payload,
-            settled,
+            escalation,
+            phase,
             stopped,
             unpinned,
         },
@@ -357,7 +506,7 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
         attempt,
         release,
         mut processes,
-    } = terminal_fixture(INVOCATION).await?;
+    } = terminal_fixture(INVOCATION, false).await?;
     let cutoff = Instant::now() + Duration::from_secs(10);
     let lease = || manager.terminal_helper(&started, &cgroup, &attempt, &release, cutoff);
     assert!(

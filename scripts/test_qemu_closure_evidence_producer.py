@@ -412,7 +412,7 @@ class ProducerShellTests(unittest.TestCase):
                 f'FB_TUNNELS_SYSCTL="{sysctl}"',
                 f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
                 f'cd "{out}"; rm -rf daemon; mkdir daemon',
-                'daemon_case start image.raw signer.der "CN: 01"',
+                'daemon_case start image.raw signer.der "CN: 01" honest',
                 'echo reached-the-end',
             ]), COLLECTOR)
 
@@ -497,7 +497,7 @@ class ProducerShellTests(unittest.TestCase):
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
             f'FB_TUNNELS_SYSCTL="{self.base}/fb_tunnels"',
             f'cd "{out}"; mkdir daemon',
-            'daemon_case start image.raw signer.der "CN: 01"',
+            'daemon_case start image.raw signer.der "CN: 01" honest',
         ])
         self.shell.out(script, COLLECTOR)
         case = out / "daemon" / "start"
@@ -575,7 +575,7 @@ class ProducerShellTests(unittest.TestCase):
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
             f'FB_TUNNELS_SYSCTL="{self.base}/fb_tunnels"',
             f'cd "{out}"; mkdir daemon',
-            'daemon_case start image.raw signer.der "CN: 01"',
+            'daemon_case start image.raw signer.der "CN: 01" honest',
         ])
         self.shell.out(script, COLLECTOR)
         case = out / "daemon" / "start"
