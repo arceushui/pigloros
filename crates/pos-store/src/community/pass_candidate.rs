@@ -188,7 +188,9 @@ pub struct CommunityPassEvidenceV1 {
     /// The generation horizon: the horizon of the records a selected State
     /// needs and of the graph root. The protected sizes are computed for it.
     pub execution_horizon_micros: u64,
-    /// The horizon of the recording records.
+    /// The horizon of the recording records: the minimum of the outcome
+    /// horizon and the installed recording deadline, not the raw deadline.
+    /// A value above the outcome horizon is refused.
     pub recording_horizon_micros: u64,
 }
 
@@ -1158,20 +1160,34 @@ fn annotation_context(
     )
 }
 
+/// The facts one retained member must hold on its own.
+fn retained_facts(
+    input: &CommunityPassCandidateInputV1<'_>,
+    member: &CommunityRetainedMemberV1,
+) -> bool {
+    let facts = [
+        member.head.member_binding_digest != Hash::zero(),
+        member.head.member_progress_digest != Hash::zero(),
+        member.root.store_incarnation == input.store_incarnation,
+        input.prior.required_nodes.contains(&member.root),
+    ];
+    facts.iter().all(|fact| *fact)
+}
+
 /// The retained members are distinct from the invoked ones and from each
-/// other, and each root is a node of this store in the selected closure.
+/// other in binding and root, and each root is a node of this store in the
+/// selected closure.
 fn check_retained(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> {
-    let mut seen: BTreeSet<Hash> = (input.members.iter())
+    let mut bindings: BTreeSet<Hash> = (input.members.iter())
         .map(|member| member.binding.digest())
         .collect();
-    let sound = input.retained.iter().all(|member| {
-        let root = member.root;
-        seen.insert(member.head.member_binding_digest)
-            && member.head.member_binding_digest != Hash::zero()
-            && member.head.member_progress_digest != Hash::zero()
-            && root.store_incarnation == input.store_incarnation
-            && input.prior.required_nodes.contains(&root)
-    });
+    let mut roots = BTreeSet::new();
+    let mut sound = true;
+    for member in input.retained {
+        let new_binding = bindings.insert(member.head.member_binding_digest);
+        let new_root = roots.insert(member.root);
+        sound &= new_binding && new_root && retained_facts(input, member);
+    }
     if sound {
         Ok(())
     } else {
@@ -1532,8 +1548,8 @@ impl CommunityPassCandidateV1 {
     ///   horizon, or the outcome horizon above the generation horizon;
     /// - a closure of another Timeline or generation, a prepared invocation
     ///   whose source closure, Simulation Time or State schema differs from
-    ///   the member's, or a trace horizon outside `1..=i64::MAX` or above the
-    ///   outcome horizon;
+    ///   the member's, or a trace horizon of zero or above the outcome
+    ///   horizon;
     /// - a height that is not nonzero exactly for a registration, a zero
     ///   predecessor height, or a height list of another length than the
     ///   step's inputs;

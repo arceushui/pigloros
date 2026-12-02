@@ -2151,3 +2151,26 @@ fn a_retained_binding_that_repeats_another_member_is_refused() -> TestResult {
     assert_eq!(invoked, refused);
     Ok(())
 }
+
+#[test]
+fn a_raw_recording_deadline_above_the_outcome_horizon_is_refused() -> TestResult {
+    let refused = horizon_error(OUTCOME_HORIZON + 1, OUTCOME_HORIZON, GENERATION_HORIZON)?;
+    assert_eq!(refused, Some(Error::InvalidBinding));
+    Ok(())
+}
+
+#[test]
+fn two_retained_members_sharing_a_root_are_refused() -> TestResult {
+    let first = kept_member(1);
+    let head = CommunityMemberHeadV1 {
+        member_binding_digest: hash(0x99),
+        member_progress_digest: hash(0x98),
+    };
+    let twin = CommunityRetainedMemberV1 {
+        roster_index: 2,
+        head,
+        ..first
+    };
+    assert_eq!(retained_error(&[first, twin])?, Some(Error::InvalidBinding));
+    Ok(())
+}
