@@ -22,8 +22,9 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
-    ArtifactChildEdgeV1, ArtifactRegistrationCatalogRowV1, CanonicalBytes, EntityId,
-    ErasureArtifactClassV1, EventDraft, Hash, Kind, Seq, TimelineId,
+    ArtifactChildEdgeV1, ArtifactOptionalityV1, ArtifactRegistrationCatalogRowV1,
+    ArtifactRegistrationV1, CanonicalBytes, EntityId, ErasureArtifactClassV1, EventDraft, Hash,
+    Kind, Seq, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -2769,7 +2770,9 @@ fn retained_in_class(
         b"bundle",
         evidence,
     )?;
-    let registration = record.registration();
+    let mut fields = record.registration().fields().clone();
+    fields.optionality = ArtifactOptionalityV1::Required;
+    let registration = ArtifactRegistrationV1::new(fields).map_err(|_| "the registration")?;
     let mut retained = template;
     retained.edge = ArtifactChildEdgeV1 {
         artifact_class: registration.fields().artifact_class,
@@ -2777,7 +2780,16 @@ fn retained_in_class(
         registration_address: registration.address(),
         required: true,
     };
-    Ok((retained, catalogue_row_of(&record)?))
+    let row = ArtifactRegistrationCatalogRowV1::from_persisted(
+        community_catalogue_owner_v1(target(), GENERATION)?,
+        registration.fields().artifact_class,
+        registration.fields().artifact_digest,
+        registration.address(),
+        record.object().to_vec(),
+        registration.canonical_cbor(),
+    )
+    .map_err(|_| "the catalogue row")?;
+    Ok((retained, row))
 }
 
 /// A retained CES1 catalogued in another class than `TimelineReplay` refuses though its
