@@ -1278,8 +1278,8 @@ fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> 
     }
 }
 
-/// The recording and trace horizons are within the outcome horizon, which is
-/// within the generation horizon.
+/// The recording horizon is within the outcome horizon, which is within the
+/// generation horizon.
 const fn horizons_are_ordered(input: &CommunityPassCandidateInputV1<'_>) -> bool {
     let outcome = input.reservation.evidence_not_after_micros;
     input.evidence.recording_horizon_micros <= outcome
