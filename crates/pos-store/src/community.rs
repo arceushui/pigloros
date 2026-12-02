@@ -80,9 +80,13 @@ pub use observation::{
     CommunityObservationAuthorityV1, CommunityObservationBindingsV1,
     CommunityObservationConsumerV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
-    CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
-    CommunityObservationMaterializationV1, CommunityObservationPassV1, CommunityObservationQuoteV1,
-    CommunityObservationRecordsV1, CommunityObservationSourcesV1,
+    CommunityObservationGroupV1, CommunityObservationInstallationV1,
+    CommunityObservationMaterializationInputV1, CommunityObservationMaterializationV1,
+    CommunityObservationPassV1, CommunityObservationProtectedSourcesV1,
+    CommunityObservationProtectedV1, CommunityObservationQuoteV1, CommunityObservationRecordsV1,
+    CommunityObservationSourceKeyV1, CommunityObservationSourcesV1,
+    CommunityObservationStageInputV1, CommunityObservationUnionKeyV1, CommunityStagedObservationV1,
+    CommunityStagedRecordV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_abort::{
