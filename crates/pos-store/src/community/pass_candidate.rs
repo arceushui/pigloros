@@ -528,11 +528,17 @@ const fn input_child(input: &CommunityTypedInputRefV1<'_>) -> Option<CommunityRe
 fn step_inputs<'a>(
     closure: &CommunitySourceClosureV1<'a>,
 ) -> Result<Vec<CommunityTypedInputRefV1<'a>>, Error> {
-    let inputs: Vec<CommunityTypedInputRefV1<'a>> = closure
+    closure
         .as_input()
         .inputs
         .iter()
-        .collect::<Result<_, Error>>()?;
+        .collect::<Result<Vec<_>, Error>>()
+        .and_then(refuse_foreign)
+}
+
+fn refuse_foreign(
+    inputs: Vec<CommunityTypedInputRefV1<'_>>,
+) -> Result<Vec<CommunityTypedInputRefV1<'_>>, Error> {
     let foreign = inputs.iter().any(|input| {
         matches!(
             input,
@@ -588,25 +594,38 @@ fn build_group(
     chunk: (&[CommunityTypedInputRefV1<'_>], &[u64]),
 ) -> Result<GroupBuild, Error> {
     let refs = CommunityTypedInputRefsV1::from_references(chunk.0);
-    let group = CommunityInputGroupV1::new(CommunityInputGroupInputV1 {
+    CommunityInputGroupV1::new(CommunityInputGroupInputV1 {
         timeline: frame.timeline,
         generation: frame.generation,
         consumer_content: content(*b"CPI1", step),
         leaves: refs,
-    })?;
+    })
+    .and_then(|group| mint_group(frame, member, position, (group, refs), chunk))
+}
+
+fn mint_group(
+    frame: &Frame,
+    member: &CommunityPassMemberInputV1<'_>,
+    position: usize,
+    built: (CommunityInputGroupV1<'_>, CommunityTypedInputRefsV1<'_>),
+    chunk: (&[CommunityTypedInputRefV1<'_>], &[u64]),
+) -> Result<GroupBuild, Error> {
+    let (group, refs) = built;
     let group_digest = group.digest();
-    let node = frame.mint(NodeSpec {
-        ordinal: community_pass_node_ordinal_v1(
-            member.roster_index,
-            CommunityPassNodeSlotV1::InputIndex(position),
-        )?,
-        kind: CommunityNativeNodeKindV1::InputIndex,
-        content: content(*b"CIB1", group_digest),
-        index: CommunityInputIndexV1::Direct(refs),
-        horizon: frame.evidence.execution_horizon_micros,
-    })?;
-    let bytes = group.to_canonical_cbor();
-    Ok(group_build((bytes, group_digest), node, chunk))
+    community_pass_node_ordinal_v1(
+        member.roster_index,
+        CommunityPassNodeSlotV1::InputIndex(position),
+    )
+    .and_then(|ordinal| {
+        frame.mint(NodeSpec {
+            ordinal,
+            kind: CommunityNativeNodeKindV1::InputIndex,
+            content: content(*b"CIB1", group_digest),
+            index: CommunityInputIndexV1::Direct(refs),
+            horizon: frame.evidence.execution_horizon_micros,
+        })
+    })
+    .map(|node| group_build((group.to_canonical_cbor(), group_digest), node, chunk))
 }
 
 /// The groups of a step with more than 256 inputs, none otherwise.
@@ -813,28 +832,37 @@ fn mint_state_parts(
     frame: &Frame,
     member: &CommunityPassMemberInputV1<'_>,
 ) -> Result<StateParts, Error> {
-    let cpi1 = CommunityInvocationStepV1::new(
+    CommunityInvocationStepV1::new(
         frame.pass_key,
         member.binding,
         member.prepared,
         frame.evidence.rule_bundle_digest,
         frame.evidence.execution_horizon_micros,
-    )?;
+    )
+    .and_then(|cpi1| state_parts(frame, member, &cpi1))
+}
+
+fn state_parts(
+    frame: &Frame,
+    member: &CommunityPassMemberInputV1<'_>,
+    cpi1: &CommunityInvocationStepV1,
+) -> Result<StateParts, Error> {
     let step = cpi1.digest();
-    let state = CommunityStateContentV1::new(
+    CommunityStateContentV1::new(
         member.output.state_schema_digest,
         member.output.state.as_slice(),
-    )?
-    .to_canonical_cbor();
-    let state_digest = record_digest(b"PiglorOS.Community.CSC1.v1", &state);
-    let revision = new_revision(frame, member, state_digest, step)?;
-    Ok(StateParts {
-        step,
-        cpi1: cpi1.to_canonical_cbor(),
-        state,
-        state_digest,
-        revision_digest: record_digest(b"PiglorOS.Community.CSR1.v1", &revision),
-        revision,
+    )
+    .map(|content| content.to_canonical_cbor())
+    .and_then(|state| {
+        let state_digest = record_digest(b"PiglorOS.Community.CSC1.v1", &state);
+        new_revision(frame, member, state_digest, step).map(|revision| StateParts {
+            step,
+            cpi1: cpi1.to_canonical_cbor(),
+            state,
+            state_digest,
+            revision_digest: record_digest(b"PiglorOS.Community.CSR1.v1", &revision),
+            revision,
+        })
     })
 }
 
@@ -851,7 +879,17 @@ fn mint_recorded(
     step: CommunityNativeNodeReferenceV1,
     parts: &StateParts,
 ) -> Result<Recorded, Error> {
-    let evidence = invocation_evidence(frame, member, parts.state_digest)?;
+    invocation_evidence(frame, member, parts.state_digest)
+        .and_then(|evidence| mint_recording(frame, member, step, (parts, evidence)))
+}
+
+fn mint_recording(
+    frame: &Frame,
+    member: &CommunityPassMemberInputV1<'_>,
+    step: CommunityNativeNodeReferenceV1,
+    recording: (&StateParts, CommunityInvocationEvidenceV1),
+) -> Result<Recorded, Error> {
+    let (parts, evidence) = recording;
     let revision = OverStep {
         slot: CommunityPassNodeSlotV1::StateRevision,
         kind: CommunityNativeNodeKindV1::StateRevision,
@@ -864,10 +902,14 @@ fn mint_recorded(
         content: content(*b"CIV1", evidence.digest()),
         horizon: frame.evidence.recording_horizon_micros,
     };
-    Ok(Recorded {
-        revision_node: mint_over_step(frame, member.roster_index, step, revision)?,
-        measurement_node: mint_over_step(frame, member.roster_index, step, measurement)?,
-        evidence,
+    mint_over_step(frame, member.roster_index, step, revision).and_then(|revision_node| {
+        mint_over_step(frame, member.roster_index, step, measurement).map(|measurement_node| {
+            Recorded {
+                revision_node,
+                measurement_node,
+                evidence,
+            }
+        })
     })
 }
 
@@ -877,18 +919,28 @@ fn mint_pieces(
     inputs: &[CommunityTypedInputRefV1<'_>],
 ) -> Result<Pieces, Error> {
     let parts = mint_state_parts(frame, member)?;
-    let groups = build_groups(frame, member, parts.step, inputs)?;
+    build_groups(frame, member, parts.step, inputs)
+        .and_then(|groups| mint_nodes(frame, member, inputs, (parts, groups)))
+}
+
+fn mint_nodes(
+    frame: &Frame,
+    member: &CommunityPassMemberInputV1<'_>,
+    inputs: &[CommunityTypedInputRefV1<'_>],
+    built: (StateParts, Vec<GroupBuild>),
+) -> Result<Pieces, Error> {
+    let (parts, groups) = built;
     let refs: Vec<CommunityNativeNodeReferenceV1> =
         groups.iter().map(|group| group.reference).collect();
-    let step_node = mint_step(frame, member, parts.step, inputs, &refs)?;
-    let recorded = mint_recorded(frame, member, step_node.reference, &parts)?;
-    Ok(Pieces {
-        parts,
-        groups,
-        step_node,
-        revision_node: recorded.revision_node,
-        measurement_node: recorded.measurement_node,
-        evidence: recorded.evidence,
+    mint_step(frame, member, parts.step, inputs, &refs).and_then(|step_node| {
+        mint_recorded(frame, member, step_node.reference, &parts).map(|recorded| Pieces {
+            parts,
+            groups,
+            step_node,
+            revision_node: recorded.revision_node,
+            measurement_node: recorded.measurement_node,
+            evidence: recorded.evidence,
+        })
     })
 }
 
@@ -1120,21 +1172,25 @@ fn build_member(
     let (inputs, mut pieces) = member_pieces(frame, member)?;
     let shape = heights(member, &pieces.groups);
     let records = member_records(member, &inputs, &mut pieces, shape);
-    Ok(MemberBuild {
-        roster_index: member.roster_index,
-        revision_digest: pieces.parts.revision_digest,
-        progress: successor_progress(member, pieces.parts.revision_digest)?,
-        step: pieces.step_node.reference,
-        revision: pieces.revision_node.reference,
-        measurement: pieces.measurement_node.reference,
-        measurement_height: height(&[1, shape.step]),
-        groups: pieces.groups.iter().map(|group| group.reference).collect(),
-        revision_height: shape.revision_node,
-        annotation: annotation_context(frame, member, &pieces)?,
-        evidence: pieces.evidence,
-        records,
-        external: external_terms(frame, member),
-        recorded: recorded_counts(inputs.len(), pieces.groups.len()),
+    let progress = successor_progress(member, pieces.parts.revision_digest);
+    let annotation = annotation_context(frame, member, &pieces);
+    progress.and_then(|progress| {
+        annotation.map(|annotation| MemberBuild {
+            roster_index: member.roster_index,
+            revision_digest: pieces.parts.revision_digest,
+            progress,
+            step: pieces.step_node.reference,
+            revision: pieces.revision_node.reference,
+            measurement: pieces.measurement_node.reference,
+            measurement_height: height(&[1, shape.step]),
+            groups: pieces.groups.iter().map(|group| group.reference).collect(),
+            revision_height: shape.revision_node,
+            annotation,
+            evidence: pieces.evidence,
+            records,
+            external: external_terms(frame, member),
+            recorded: recorded_counts(inputs.len(), pieces.groups.len()),
+        })
     })
 }
 
@@ -1256,28 +1312,37 @@ fn empty_drafts(
     input: &CommunityPassCandidateInputV1<'_>,
 ) -> Result<([CommunityCandidateRecordV1; 2], Hash), Error> {
     let empty: &[EventDraft] = &[];
-    let vector = community_event_draft_vector_bytes_v1(empty)?;
+    community_event_draft_vector_bytes_v1(empty).and_then(|vector| draft_manifest(input, &vector))
+}
+
+fn draft_manifest(
+    input: &CommunityPassCandidateInputV1<'_>,
+    vector: &[u8],
+) -> Result<([CommunityCandidateRecordV1; 2], Hash), Error> {
     let pass_key = input.reservation.pass_key;
-    let fragment = CommunityEventDraftFragmentV1::new(CommunityEventDraftFragmentInputV1 {
+    let empty: &[EventDraft] = &[];
+    let vector_digest = pipeline_draft_vector_digest_v1(empty);
+    CommunityEventDraftFragmentV1::new(CommunityEventDraftFragmentInputV1 {
         pass_key,
         byte_offset: 0,
         total_plaintext_bytes: u64::from(EMPTY_VECTOR_BYTES),
-        fragment_bytes: &vector,
-    })?;
-    let vector_digest = pipeline_draft_vector_digest_v1(empty);
-    let manifest = CommunityEventDraftManifestV1::new(CommunityEventDraftManifestInputV1 {
-        pass_key,
-        fragments: vec![CommunityEventDraftFragmentReferenceV1 {
-            byte_offset: 0,
-            fragment_length: EMPTY_VECTOR_BYTES,
-            fragment_digest: fragment.digest(),
-            materialization: input.event_draft_materialization,
-        }],
-        total_plaintext_bytes: u64::from(EMPTY_VECTOR_BYTES),
-        draft_count: 0,
-        draft_vector_digest: vector_digest,
-    })?;
-    Ok((draft_records(&fragment, &manifest), vector_digest))
+        fragment_bytes: vector,
+    })
+    .and_then(|fragment| {
+        CommunityEventDraftManifestV1::new(CommunityEventDraftManifestInputV1 {
+            pass_key,
+            fragments: vec![CommunityEventDraftFragmentReferenceV1 {
+                byte_offset: 0,
+                fragment_length: EMPTY_VECTOR_BYTES,
+                fragment_digest: fragment.digest(),
+                materialization: input.event_draft_materialization,
+            }],
+            total_plaintext_bytes: u64::from(EMPTY_VECTOR_BYTES),
+            draft_count: 0,
+            draft_vector_digest: vector_digest,
+        })
+        .map(|manifest| (draft_records(&fragment, &manifest), vector_digest))
+    })
 }
 
 fn draft_records(
@@ -1461,7 +1526,7 @@ fn selected_head(
     host: &CommunityHostProgressV1,
 ) -> Result<(Zeroizing<Vec<u8>>, Hash), Error> {
     let heads = member_heads(input, members);
-    let selected = CommunitySelectedHeadV1::new(CommunitySelectedHeadInputV1 {
+    CommunitySelectedHeadV1::new(CommunitySelectedHeadInputV1 {
         timeline: frame.timeline,
         generation: frame.generation,
         frontier: CommunityPassFrontierV1::Committed(frame.pass_key),
@@ -1469,10 +1534,12 @@ fn selected_head(
         event_logical_head: input.host.event_logical_head,
         profile_digest: input.reservation.profile_digest,
         host_progress_digest: host.digest(),
-    })?
-    .to_canonical_cbor();
-    let digest = record_digest(b"PiglorOS.Community.CSH1.v1", &selected);
-    Ok((selected, digest))
+    })
+    .map(|selected| {
+        let bytes = selected.to_canonical_cbor();
+        let digest = record_digest(b"PiglorOS.Community.CSH1.v1", &bytes);
+        (bytes, digest)
+    })
 }
 
 /// The CGR1 over the roots, with the generation horizon.
@@ -1502,20 +1569,32 @@ fn build_head(
     members: &[MemberBuild],
     counts: CommunityGraphCountsV1,
 ) -> Result<Head, Error> {
-    let host = CommunityHostProgressV1::new(
+    CommunityHostProgressV1::new(
         frame.timeline,
         frame.generation,
         Some(input.host.tick),
         Some(input.host.simulation_time),
-    )?;
-    let (selected, selected_digest) = selected_head(frame, input, members, &host)?;
-    let (root, root_digest) = graph_root(frame, input, members, (counts, selected_digest))?;
-    Ok(Head {
-        host: host.to_canonical_cbor(),
-        selected,
-        selected_digest,
-        root,
-        root_digest,
+    )
+    .and_then(|host| head_over(frame, input, members, (counts, &host)))
+}
+
+fn head_over(
+    frame: &Frame,
+    input: &CommunityPassCandidateInputV1<'_>,
+    members: &[MemberBuild],
+    chosen: (CommunityGraphCountsV1, &CommunityHostProgressV1),
+) -> Result<Head, Error> {
+    let (counts, host) = chosen;
+    selected_head(frame, input, members, host).and_then(|(selected, selected_digest)| {
+        graph_root(frame, input, members, (counts, selected_digest)).map(|(root, root_digest)| {
+            Head {
+                host: host.to_canonical_cbor(),
+                selected,
+                selected_digest,
+                root,
+                root_digest,
+            }
+        })
     })
 }
 
