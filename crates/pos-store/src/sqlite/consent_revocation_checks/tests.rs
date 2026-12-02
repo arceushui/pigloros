@@ -143,6 +143,7 @@ fn a_zero_coordinate_has_no_canonical_form() {
         Some(Refusal::Corrupt)
     );
     let zero_fence = request(timeline, entity(16));
+    assert!(revocation_binding(&zero_fence, 7).is_ok());
     assert_eq!(
         revocation_binding(&zero_fence, 0).err(),
         Some(Refusal::Corrupt)
@@ -188,6 +189,16 @@ fn a_v2_grant_of_another_subject_does_not_name_the_session() -> TestResult {
 
 #[test]
 fn an_undecodable_v2_grant_is_corrupt() -> TestResult {
+    let (control, control_timeline) = store_with_event("consent.granted.v2", &v2_payload()?)?;
+    let control_segments = segments(&control, control_timeline)?;
+    assert_eq!(
+        grant_exists(
+            &control.conn,
+            &control_segments,
+            &request(control_timeline, entity(16))
+        ),
+        Ok(true)
+    );
     let (store, timeline) = store_with_event("consent.granted.v2", &[0])?;
     let segments = segments(&store, timeline)?;
     let named = request(timeline, entity(16));
