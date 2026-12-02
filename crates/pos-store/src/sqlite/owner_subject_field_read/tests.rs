@@ -997,12 +997,12 @@ fn seed_with_other_subject_row() -> TestResult<Seed> {
 }
 
 fn corrupt_event(store: &mut QualifiedSqliteStoreV1, timeline: TimelineId, n: u64) -> TestResult {
-    exec(
-        store,
-        &format!(
-            "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = {n}"
-        ),
-    )
+    let sql = format!(
+        "UPDATE events SET payload_hash = x'00' WHERE timeline_id = '{timeline}' AND seq = {n}"
+    );
+    let changed = store.guarded(|binding| binding.store().conn.execute(&sql, []))??;
+    assert_eq!(changed, 1);
+    Ok(())
 }
 
 #[test]
@@ -1102,18 +1102,17 @@ fn a_row_sealed_for_another_subject_with_another_tag_delivers_integrity() -> Tes
     Ok(())
 }
 
-fn seed_forked_with_child_value() -> TestResult<(Seed, TimelineId)> {
+fn installed_forked_with_child_value() -> TestResult<(World, TimelineId)> {
     let mut seed = seed_with_first()?;
     let parent = seed.timeline;
     let child = seed.fork(parent, 1, "child")?;
     seed.append(child, "second")?;
-    Ok((seed, child))
+    Ok((seed.install()?, child))
 }
 
 #[test]
 fn an_unreadable_row_in_a_child_segment_never_falls_back_to_the_parents_value() -> TestResult {
-    let (seed, child) = seed_forked_with_child_value()?;
-    let world = seed.install()?;
+    let (world, child) = installed_forked_with_child_value()?;
     let mut store = world.open()?;
     assert_eq!(world.read(&mut store, child), present("second"));
     corrupt_event(&mut store, child, 1)?;

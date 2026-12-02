@@ -1187,7 +1187,7 @@ fn append_other_subject_row(seed: &mut Seed) -> TestResult<Event> {
             payload,
         )],
     )?;
-    events.pop().ok_or_else(|| "event".into())
+    Ok(events.pop().ok_or("event")?)
 }
 
 #[test]
@@ -1206,12 +1206,16 @@ fn another_subjects_value_of_the_same_field_is_never_the_predecessor() -> TestRe
     closed(store)
 }
 
+fn installed_with_other_subject_row_only() -> TestResult<(World, Event)> {
+    let mut seed = seed()?;
+    let other = append_other_subject_row(&mut seed)?;
+    Ok((seed.install()?, other))
+}
+
 #[test]
 fn another_subjects_value_alone_leaves_the_field_empty() -> TestResult {
-    let mut seed = seed()?;
-    let timeline = seed.timeline;
-    let other = append_other_subject_row(&mut seed)?;
-    let mut world = seed.install()?;
+    let (mut world, other) = installed_with_other_subject_row_only()?;
+    let timeline = world.timeline;
     let mut store = world.open()?;
     let second = weight_set("second");
     assert_eq!(
@@ -1363,18 +1367,17 @@ fn corrupt_event(store: &mut QualifiedSqliteStoreV1, timeline: TimelineId, n: u6
     )
 }
 
-fn seed_forked_with_child_value() -> TestResult<(Seed, TimelineId, Event)> {
+fn installed_forked_with_child_value() -> TestResult<(World, TimelineId, Event)> {
     let (mut seed, first) = seed_with_first()?;
     let parent = seed.timeline;
     let child = seed.fork(parent, 1, "child")?;
     seed.append(child, "second")?;
-    Ok((seed, child, first))
+    Ok((seed.install()?, child, first))
 }
 
 #[test]
 fn an_unreadable_row_in_a_child_segment_never_falls_back_to_the_parents_value() -> TestResult {
-    let (seed, child, first) = seed_forked_with_child_value()?;
-    let mut world = seed.install()?;
+    let (mut world, child, first) = installed_forked_with_child_value()?;
     let mut store = world.open()?;
     let third = weight_set("third");
     assert_eq!(
