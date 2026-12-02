@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 # Enables explicitly named containment fixtures for downstream test targets,
-# and `mint_owner_consent_permit` with its randomness source (ADR-137 G2).
+# and `mint_owner_consent_permit` with its randomness source.
 # This feature is intentionally off in production dependency graphs.
 test-support = ["dep:getrandom"]
 # Mints `CounterfactualAdapterSealV1`, which builds ADR-064 counterfactual
