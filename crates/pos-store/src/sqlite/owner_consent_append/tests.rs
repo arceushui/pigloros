@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
-use pos_core::owner_consent_v2_permit::mint_owner_consent_v2_permit;
+use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
     ConsentAuthority, ErasureContainmentGateV1, EventId, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1,
@@ -185,7 +185,7 @@ struct World {
     guards: RefCell<Vec<OwnerStoreRootGuardV1>>,
     timeline: TimelineId,
     owner: Identity,
-    permit: pos_core::OwnerConsentV2PermitV1,
+    permit: pos_core::OwnerConsentPermitV1,
     writer: Writer,
 }
 
@@ -222,7 +222,7 @@ fn world_with(owner_name: &'static str, with_subject_key: bool) -> TestResult<Wo
         directory,
         timeline,
         owner,
-        permit: mint_owner_consent_v2_permit()?,
+        permit: mint_owner_consent_permit()?,
         writer: Writer {
             keys,
             nonces,
@@ -315,7 +315,7 @@ struct Parts<'a> {
     mac_key: &'a SubjectAppendMacKeyV1,
     owner: &'a Identity,
     timeline: TimelineId,
-    permit: pos_core::OwnerConsentV2PermitV1,
+    permit: pos_core::OwnerConsentPermitV1,
 }
 
 fn world_parts(world: &mut World) -> Parts<'_> {
@@ -595,7 +595,7 @@ fn the_permit_gate_refuses_an_unbound_a_foreign_and_a_gateway_bound_store() -> T
     );
     assert_eq!(count(&mut unbound, GRANT_EVENTS)?, 0);
     // A store that binds a different owner permit refuses the presented one.
-    bind_owner_consent_permit(&mut unbound, mint_owner_consent_v2_permit()?)?;
+    bind_owner_consent_permit(&mut unbound, mint_owner_consent_permit()?)?;
     assert_eq!(
         append(&mut world, &mut unbound, &grant(0)),
         Err(Refusal::AppendRefused)
@@ -619,7 +619,7 @@ fn the_permit_gate_refuses_an_unbound_a_foreign_and_a_gateway_bound_store() -> T
     // Binding the same permit again is accepted and a different one is not.
     bind_owner_consent_permit(&mut bound, world.permit)?;
     assert_eq!(
-        bind_owner_consent_permit(&mut bound, mint_owner_consent_v2_permit()?).err(),
+        bind_owner_consent_permit(&mut bound, mint_owner_consent_permit()?).err(),
         Some(OwnerStoreBindingErrorV1::Unavailable)
     );
     closed(bound)

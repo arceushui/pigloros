@@ -706,7 +706,7 @@ pub struct ConsentRevocationReservation {
     completed: bool,
 }
 
-/// Opaque capability of the owner process to append `consent.granted.v2`.
+/// Opaque capability of the owner process to append `consent.granted.v1`.
 ///
 /// It is minted once at the owner composition root from fresh randomness and
 /// is not derived from a [`ConsentAuthority`] or the Gateway consent lease.

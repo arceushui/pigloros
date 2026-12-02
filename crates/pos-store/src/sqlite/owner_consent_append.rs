@@ -27,7 +27,7 @@
 
 use pos_core::{
     CanonicalBytes, EntityId, Event, EventDraft, EventStore, KeyRegistryStateV1, Kind,
-    OwnerConsentV2PermitV1, TimelineEventEnvelopeInputV1,
+    OwnerConsentPermitV1, TimelineEventEnvelopeInputV1,
 };
 use pos_crypto::consent_grant::{
     ConsentGrantPayloadV1, ConsentGrantPolicyV1, CONSENT_GRANTED_V1_EVENT_TYPE,
@@ -51,7 +51,7 @@ pub struct OwnerConsentGateV1 {
     /// The grantee the committed payload must name.
     pub grantee: EntityId,
     /// The owner consent permit the store must have bound.
-    pub permit: OwnerConsentV2PermitV1,
+    pub permit: OwnerConsentPermitV1,
 }
 
 /// Bind the owner consent permit to the store inside one guarded operation.
@@ -61,10 +61,10 @@ pub struct OwnerConsentGateV1 {
 /// already binds the Gateway permit or a different owner permit.
 pub fn bind_owner_consent_permit(
     store: &mut QualifiedSqliteStoreV1,
-    permit: OwnerConsentV2PermitV1,
+    permit: OwnerConsentPermitV1,
 ) -> Result<(), OwnerStoreBindingErrorV1> {
     store
-        .guarded(|binding| binding.store().bind_owner_consent_v2_permit(permit))
+        .guarded(|binding| binding.store().bind_owner_consent_permit(permit))
         .and_then(|bound| bound.map_err(|_| OwnerStoreBindingErrorV1::Unavailable))
 }
 
@@ -126,7 +126,7 @@ fn run_gates(
 /// Gate 1: the presented permit must be the one this store binds.
 fn require_owner_permit(
     store: &SqliteStore,
-    permit: OwnerConsentV2PermitV1,
+    permit: OwnerConsentPermitV1,
 ) -> Result<(), SubjectDataConsumerErrorV1> {
     if store.consent_permits.owner() == Some(permit) {
         Ok(())

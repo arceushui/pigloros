@@ -1527,7 +1527,7 @@ impl ConsentPermitBinding {
         target_os = "linux",
         any(test, feature = "test-support")
     ))]
-    pub(crate) const fn owner(&self) -> Option<pos_core::OwnerConsentV2PermitV1> {
+    pub(crate) const fn owner(&self) -> Option<pos_core::OwnerConsentPermitV1> {
         self.owner
     }
 
