@@ -75,8 +75,6 @@ import re
 import struct
 import sys
 
-from qemu_timeout_proof import MAX_RECORD_BYTES, TimeoutProofError, check_timeout_proof
-
 
 PINNED_NIXPKGS_REV = "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0"
 PINNED_NIXPKGS_URL = f"https://github.com/NixOS/nixpkgs/archive/{PINNED_NIXPKGS_REV}.tar.gz"
@@ -1518,6 +1516,9 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
 
 def check_execute_bundle(evidence: Evidence, base: str, observations: dict,
                          audit_count: int, expect_timeout: bool) -> None:
+    # The certificate extraction CLI runs with Python's isolated mode.
+    from qemu_timeout_proof import MAX_RECORD_BYTES, TimeoutProofError, check_timeout_proof
+
     path = f"{base}/execute-bundle"
     directory = evidence.root / path
     expected = {"agr1", "rqe1", "koe1", "tme2", "spr1", "spy1", "ready1", "release1"}

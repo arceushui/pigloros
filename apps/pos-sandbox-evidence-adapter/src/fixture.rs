@@ -64,8 +64,10 @@ pub enum Fixture {
     OversizedOutput(u64),
     /// Fail at once.
     AdapterCrash,
-    /// Terminate the fixture process with a signal.
-    AdapterSignal,
+    /// Exit without output after receiving a manager termination signal.
+    TerminalWatchdog,
+    /// Create and feed a child before reporting completion.
+    TerminalStraggler,
     /// Write bytes that are not an EAO1 stream.
     MalformedOutput,
     /// Sleep this many milliseconds, then exit (the orphan's own mode).
@@ -125,7 +127,8 @@ impl Fixture {
                 | Self::ForeignSignals
                 | Self::OrphanedChild
                 | Self::AdapterCrash
-                | Self::AdapterSignal
+                | Self::TerminalWatchdog
+                | Self::TerminalStraggler
                 | Self::MalformedOutput,
                 None,
             ) => Some(self),
@@ -153,11 +156,10 @@ pub fn apply(
         Fixture::NetworkEscape => judge(&probe::network_escape(targets)),
         Fixture::ForeignSignals => judge(&probe::foreign_signals(targets.last_pid)),
         Fixture::AdapterCrash => Err(AdapterRunError::Crashed),
-        Fixture::AdapterSignal => {
-            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
-                .map_err(|_| AdapterRunError::Escaped)?;
-            Err(AdapterRunError::Crashed)
-        }
+        Fixture::TerminalWatchdog => wait_for_terminal_stop(),
+        Fixture::TerminalStraggler => leave_own_orphan(attempt)
+            .map(|_| After::Report)
+            .ok_or(AdapterRunError::Escaped),
         Fixture::MalformedOutput => write_all(output, MALFORMED).map(|()| After::Written),
         Fixture::OversizedOutput(bytes) => write_filler(output, bytes).map(|()| After::Written),
         Fixture::OrphanedChild => Ok(then_report(leave_own_orphan(attempt))),
@@ -228,6 +230,18 @@ fn leave_own_orphan(attempt: &CaseAttempt) -> Option<u32> {
 /// Start a detached idle child of `executable`, hand it `attempt` on its
 /// standard input, do not wait for it, and return its process ID.
 ///
+fn wait_for_terminal_stop() -> Result<After, AdapterRunError> {
+    let (stopped, signal) = mpsc::sync_channel(1);
+    ctrlc::set_handler(move || {
+        stopped.try_send(()).ok();
+    })
+    .map_err(|_| AdapterRunError::Escaped)?;
+    signal
+        .recv_timeout(Duration::from_mins(3))
+        .map(|()| After::Written)
+        .map_err(|_| AdapterRunError::Crashed)
+}
+
 /// The child is the adapter in its idle mode, which reads one EAI1 attempt
 /// before it idles, so it needs the attempt to outlive its parent. If it
 /// cannot be started or fed there is nothing to orphan.

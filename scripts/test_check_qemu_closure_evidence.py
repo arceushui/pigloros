@@ -801,7 +801,7 @@ class CertificateListTests(unittest.TestCase):
             (base / "vmlinux").write_bytes(vmlinux(self.DER))
             (base / "stripped").write_bytes(vmlinux(self.DER, symtab=False))
             (base / "short").write_bytes(b"\x7fELF\x02\x01")
-            command = [sys.executable, str(pathlib.Path(checker.__file__)), "extract-certificate-list",
+            command = [sys.executable, "-I", str(pathlib.Path(checker.__file__)), "extract-certificate-list",
                        str(base / "vmlinux"), str(base / "list")]
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)

@@ -100,6 +100,9 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
             }
         }
     );
+    if matches!(finish, Finish::Escalated) {
+        assert_eq!(processes.stop_calls(), 1);
+    }
     let stop_seen = stop_seen?;
     drop(store_root);
     Ok(SupervisorRun {

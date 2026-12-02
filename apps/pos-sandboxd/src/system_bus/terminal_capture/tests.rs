@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use zbus::{fdo, OwnedObjectPath};
@@ -24,6 +24,7 @@ struct Manager {
     escalation: Arc<Escalation>,
     subscribed: Arc<AtomicBool>,
     stopped: Arc<Notify>,
+    stop_calls: Arc<AtomicUsize>,
     unpinned: Arc<AtomicBool>,
 }
 
@@ -44,6 +45,7 @@ impl Manager {
         if mode != "replace" {
             return Err(fdo::Error::InvalidArgs(mode.to_owned()));
         }
+        self.stop_calls.fetch_add(1, Ordering::AcqRel);
         self.stopped.notify_one();
         OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1")
             .map_err(|error| fdo::Error::Failed(error.to_string()))
@@ -337,6 +339,7 @@ pub(crate) struct FixtureProcesses {
     escalation: Arc<Escalation>,
     phase: Phase,
     stopped: Arc<Notify>,
+    stop_calls: Arc<AtomicUsize>,
     unpinned: Arc<AtomicBool>,
 }
 
@@ -389,6 +392,10 @@ impl FixtureProcesses {
         .map_err(std::io::Error::other)?
     }
 
+    pub(crate) fn stop_calls(&self) -> usize {
+        self.stop_calls.load(Ordering::Acquire)
+    }
+
     pub(crate) fn unpinned(&self) -> bool {
         self.unpinned.load(Ordering::Acquire)
     }
@@ -427,6 +434,7 @@ pub(crate) async fn terminal_fixture(
     let escalation = Arc::clone(&peer.escalation);
     let subscribed = Arc::clone(&peer.subscribed);
     let stopped = Arc::clone(&peer.stopped);
+    let stop_calls = Arc::clone(&peer.stop_calls);
     let unpinned = Arc::clone(&peer.unpinned);
     let phase = Phase {
         settled: Arc::new(AtomicBool::new(false)),
@@ -492,6 +500,7 @@ pub(crate) async fn terminal_fixture(
             escalation,
             phase,
             stopped,
+            stop_calls,
             unpinned,
         },
     })
