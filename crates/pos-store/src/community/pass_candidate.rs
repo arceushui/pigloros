@@ -18,7 +18,7 @@
 //! bytes are not part of the candidate's shared counts, which Seal needs
 //! first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pos_core::community_lifecycle::{
     community_event_draft_vector_bytes_v1, CommunityAnnotationContextV1,
@@ -54,9 +54,6 @@ use super::private_hash::private_digest;
 
 /// The length of the canonical empty Event draft vector.
 const EMPTY_VECTOR_BYTES: u32 = 1;
-
-/// The largest horizon a record can carry.
-const MAXIMUM_HORIZON: u64 = u64::MAX / 2;
 
 /// The node ordinals one roster member owns.
 const STRIDE: usize = 32;
@@ -712,7 +709,7 @@ fn check_member(
         closure.timeline == frame.timeline && closure.generation == frame.generation,
         prepared.simulation_time == frame.simulation_time,
         member.output.state_schema_digest == member.binding.as_input().state_schema_digest,
-        (1..=MAXIMUM_HORIZON).contains(&trace) && trace <= frame.outcome_horizon,
+        (1..=frame.outcome_horizon).contains(&trace),
     ];
     if facts.iter().all(|fact| *fact) {
         Ok(())
@@ -1161,6 +1158,27 @@ fn annotation_context(
     )
 }
 
+/// The retained members are distinct from the invoked ones and from each
+/// other, and each root is a node of this store in the selected closure.
+fn check_retained(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> {
+    let mut seen: BTreeSet<Hash> = (input.members.iter())
+        .map(|member| member.binding.digest())
+        .collect();
+    let sound = input.retained.iter().all(|member| {
+        let root = member.root;
+        seen.insert(member.head.member_binding_digest)
+            && member.head.member_binding_digest != Hash::zero()
+            && member.head.member_progress_digest != Hash::zero()
+            && root.store_incarnation == input.store_incarnation
+            && input.prior.required_nodes.contains(&root)
+    });
+    if sound {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
 /// The roster the pass covers: the invoked members in strict roster order
 /// and the retained ones, together exactly the roster.
 fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> {
@@ -1188,9 +1206,20 @@ fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> 
     }
 }
 
+/// The recording and trace horizons are within the outcome horizon, which is
+/// within the generation horizon.
+const fn horizons_are_ordered(input: &CommunityPassCandidateInputV1<'_>) -> bool {
+    let outcome = input.reservation.evidence_not_after_micros;
+    input.evidence.recording_horizon_micros <= outcome
+        && outcome <= input.evidence.execution_horizon_micros
+}
+
 fn frame(input: &CommunityPassCandidateInputV1<'_>) -> Result<Frame, Error> {
     let pass_key = input.reservation.pass_key;
     let horizon = input.evidence.execution_horizon_micros;
+    if !horizons_are_ordered(input) {
+        return Err(Error::InvalidBinding);
+    }
     CommunityProtectionSizesV1::for_horizon(pass_key.timeline(), pass_key.generation(), horizon)
         .map(|sizes| Frame {
             store_incarnation: input.store_incarnation,
@@ -1496,6 +1525,11 @@ impl CommunityPassCandidateV1 {
     /// Returns `InvalidBinding` for:
     /// - a roster that the invoked and retained members do not cover
     ///   exactly, or a roster index at or above the roster maximum;
+    /// - a retained member whose binding repeats another member's, whose
+    ///   digests are zero, or whose root is of another store or absent from
+    ///   the selected closure;
+    /// - horizons out of order: the recording horizon above the outcome
+    ///   horizon, or the outcome horizon above the generation horizon;
     /// - a closure of another Timeline or generation, a prepared invocation
     ///   whose source closure, Simulation Time or State schema differs from
     ///   the member's, or a trace horizon outside `1..=i64::MAX` or above the
@@ -1513,6 +1547,7 @@ impl CommunityPassCandidateV1 {
     /// Returns `BoundsExceeded` for more required nodes than a CPD1 lists.
     pub fn build(input: &CommunityPassCandidateInputV1<'_>) -> Result<Self, Error> {
         check_roster(input)?;
+        check_retained(input)?;
         Self::assemble(&frame(input)?, input)
     }
 
