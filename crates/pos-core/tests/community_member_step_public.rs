@@ -407,6 +407,16 @@ fn retained_step_requires_exact_original_preimages_and_canonical_bytes() -> Test
     Ok(())
 }
 
+/// The encoding with the 32 bytes `digest` replaced by zeros.
+fn zeroed(encoded: &[u8], digest: &[u8; 32]) -> Fallible<Vec<u8>> {
+    let mut bytes = encoded.to_vec();
+    let at = (bytes.windows(32))
+        .position(|window| window == digest)
+        .ok_or("a digest in the encoding")?;
+    bytes[at..at + 32].fill(0);
+    Ok(bytes)
+}
+
 #[test]
 fn a_step_decodes_to_the_fields_it_encodes_and_refuses_anything_else() -> TestResult {
     let key = implementation()?;
@@ -423,16 +433,19 @@ fn a_step_decodes_to_the_fields_it_encodes_and_refuses_anything_else() -> TestRe
     let mut trailing = encoded.to_vec();
     trailing.push(0);
     assert!(Step::from_canonical_cbor(&trailing).is_err());
-    let mut zeroed = encoded.to_vec();
-    let at = zeroed
-        .windows(32)
-        .position(|window| window == [22; 32])
-        .ok_or("rule bundle")?;
-    zeroed[at..at + 32].fill(0);
-    assert_eq!(
-        Step::from_canonical_cbor(&zeroed).err(),
-        Some(Error::InvalidBinding)
-    );
+    let fields = step.as_input();
+    for digest in [
+        fields.member_binding_digest,
+        fields.negotiated_tuple_digest,
+        fields.prepared_invocation_digest,
+        fields.source_closure_root,
+        fields.rule_bundle_digest,
+    ] {
+        assert_eq!(
+            Step::from_canonical_cbor(&zeroed(&encoded, digest.as_bytes())?).err(),
+            Some(Error::InvalidBinding)
+        );
+    }
     let mut unbounded = encoded.to_vec();
     let last = unbounded.len() - 1;
     unbounded.splice(

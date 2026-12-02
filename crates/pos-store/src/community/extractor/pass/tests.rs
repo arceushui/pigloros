@@ -357,8 +357,9 @@ fn member_inputs<'a>(
     members
 }
 
-/// The roster rank of each invoked member and each retained one: the
-/// roster is in member digest order.
+/// The roster rank of each invoked member and each retained one. The
+/// candidate requires an index to be the member's binding-digest rank, so the
+/// indexes follow the digest order and not the order of `shapes`.
 fn ranks_of(parts: &Parts<'_>, kept: &[u8]) -> (Vec<usize>, Vec<usize>) {
     let invoked: Vec<Hash> = parts
         .bindings
@@ -2506,4 +2507,104 @@ fn a_revision_over_a_node_that_is_no_step_is_refused() -> TestResult {
     let mut plan = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
     strand_second_member(&mut plan)?;
     refuses_plan(&plan)
+}
+
+/// Two invoked members whose order in `shapes` is not their digest order.
+fn reversed_pair() -> Fallible<Plan> {
+    for second in 1..8 {
+        let plan = base_of(&[shape(0, 1, 0), shape(second, 1, 0)], &[])?;
+        if plan.members[0] > plan.members[1] {
+            return Ok(plan);
+        }
+    }
+    Err("a pair in reversed digest order".into())
+}
+
+#[test]
+fn the_roster_is_in_digest_order_when_the_stable_entry_order_differs() -> TestResult {
+    let plan = reversed_pair()?;
+    admitted_of(&plan)?;
+    let head = CommunitySelectedHeadV1::from_canonical_cbor(&plan.head)?;
+    let roster: Vec<Hash> = (head.as_input().member_heads.iter())
+        .map(|member| member.member_binding_digest)
+        .collect();
+    let mut sorted = plan.members.clone();
+    sorted.sort_unstable();
+    assert_eq!(roster, sorted);
+    assert_ne!(roster, plan.members);
+    Ok(())
+}
+
+#[test]
+fn a_roster_in_the_stable_entry_order_moves_every_block_and_is_refused() -> TestResult {
+    let mut plan = reversed_pair()?;
+    let stable = plan.members.clone();
+    reroster(&mut plan, &stable)?;
+    refuses_plan(&plan)
+}
+
+/// The CSH1 with one coordinate changed, and the CGR1 naming it.
+fn recoordinate(
+    plan: &mut Plan,
+    edit: impl FnOnce(&mut CommunitySelectedHeadInputV1<'_>),
+) -> TestResult {
+    let source = plan.head.clone();
+    let head = CommunitySelectedHeadV1::from_canonical_cbor(&source)?;
+    let fields = head.as_input();
+    let members: Vec<CommunityMemberHeadV1> = fields.member_heads.iter().collect();
+    let mut made = CommunitySelectedHeadInputV1 {
+        timeline: fields.timeline,
+        generation: fields.generation,
+        frontier: fields.frontier,
+        member_heads: CommunityMemberHeadsV1::from_members(&members),
+        event_logical_head: fields.event_logical_head,
+        profile_digest: fields.profile_digest,
+        host_progress_digest: fields.host_progress_digest,
+    };
+    edit(&mut made);
+    let bytes = CommunitySelectedHeadV1::new(made)?
+        .to_canonical_cbor()
+        .to_vec();
+    let digest = domain_digest(*b"CSH1", &bytes)?;
+    with_root(plan, |root| root.selected_head_digest = digest)?;
+    plan.head = bytes;
+    Ok(())
+}
+
+#[test]
+fn every_head_binding_fact_is_checked() -> TestResult {
+    let edits: [fn(&mut CommunitySelectedHeadInputV1<'_>); 3] = [
+        |fields| fields.timeline = TimelineId::from_ulid(Ulid::from_bytes([8; 16])),
+        |fields| fields.generation = [9; 16],
+        |fields| fields.profile_digest = hash(0x65),
+    ];
+    for edit in edits {
+        refused(|plan| recoordinate(plan, edit))?;
+    }
+    Ok(())
+}
+
+/// The CGR1 in another store, with its roots in that store too: the roots and
+/// the store cannot differ alone, so the batch's nodes no longer match either.
+fn rehome_root(plan: &mut Plan, store: [u8; 16]) -> TestResult {
+    let source = plan.root.clone();
+    let root = CommunityGraphRootV1::from_canonical_cbor(&source)?;
+    let roots: Vec<Reference> = (root.as_input().roots.iter().flatten())
+        .map(|reference| Reference {
+            store_incarnation: store,
+            ..reference
+        })
+        .collect();
+    let made = CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
+        store_incarnation: store,
+        roots: CommunityNativeNodeReferencesV1::from_references(&roots),
+        ..*root.as_input()
+    })?;
+    plan.root = made.to_canonical_cbor().to_vec();
+    Ok(())
+}
+
+#[test]
+fn a_root_of_another_store_is_refused() -> TestResult {
+    refused(|plan| rehome_root(plan, [4; 16]))
 }

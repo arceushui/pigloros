@@ -295,10 +295,10 @@ struct Root {
 /// passes that bound and is judged by the rest), `StaleFrontier` for a head
 /// mismatch, and `InvalidBinding` for any mismatch of its records or of the
 /// materialization they form. The Pass form returns `StaleFrontier` for a head
-/// mismatch, `BoundsExceeded` for more than 2048 records, and `InvalidBinding` for a key
-/// of another pass, a retained record that is not required or not registered, a family
-/// or kind the pass does not mint, and any mismatch of a record, a child list, a node
-/// layout, a root or the closure.
+/// mismatch, `BoundsExceeded` for more than 2048 records, and `InvalidBinding`
+/// for a key of another pass, a retained record that is not required or not
+/// registered, a family or kind the pass does not mint, and any mismatch of a
+/// record, a child list, a node layout, a root or the closure.
 pub fn prepare_community_artifact_batch_v1(
     _seal: &'static AuthorityTrustRootSealV1,
     form: CommunityArtifactBatchFormV1<'_>,

@@ -13,21 +13,21 @@
 //! registration must be in the selected closure or in the Reserve's rows.
 //!
 //! The CGR1 roots are one `StateRevision` CPN1 per roster member: the new one
-//! of an invoked member (in the batch) or the retained one. The Replay root
-//! (CRR1), the draft root (CED1) and the optional trace root (the Annotation
-//! CPN1) are outside the CGR1 closure. A record that no root reaches, a
-//! missing record and an unlisted child are all refused. A family the pass
-//! does not mint, such as a GCA1, is refused.
+//! of an invoked member (in the batch) or the retained one. Three records are
+//! roots outside the CGR1 closure: the Replay root (CRR1), the draft root
+//! (CED1) and the optional trace root (the Annotation CPN1). A record that no
+//! root reaches, a missing record and an unlisted child are all refused. A
+//! family the pass does not mint, such as a GCA1, is refused.
 //!
-//! The CED1 is a fourth root beside the CGR1 roots, the CRR1 and the trace root. The CGR1
-//! `graph_counts` are cumulative over the selected closure, so Seal and Commit verify them,
-//! not the extractor. A retained CGR1 root is matched by node digest only; which member it
-//! belongs to is the caller's concern, since the roster head is not a record of the batch.
+//! The CGR1 `graph_counts` are cumulative over the selected closure, so Seal
+//! and Commit verify them, not the extractor. A retained CGR1 root is matched
+//! by node digest only; which member it belongs to is the caller's concern,
+//! since the roster head is not a record of the batch.
 //!
-//! The node ordinals follow the member's block: `32 * r + k`, with `k` the
-//! group position below 16, then 16 for the step, 17 for the revision, 18 for
-//! the measurement and 19 for the annotation. The block of a member is its position
-//! in the CSH1 roster order.
+//! The node ordinals follow the member's block: `32 * r + k`, with `r` the
+//! member's position in the CSH1 roster, which is its binding-digest order,
+//! and `k` the group position below 16, then 16 for the step, 17 for the
+//! revision, 18 for the measurement and 19 for the annotation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -945,9 +945,10 @@ fn chain(graph: &Graph<'_>, step: usize) -> Result<Chain, Error> {
 
 /// The step ordinal of a member: its roster position's block, slot 16.
 fn step_ordinal(graph: &Graph<'_>, member: Hash) -> Option<u32> {
-    let rank = graph.roster.iter().position(|head| *head == member)?;
-    let block = u32::try_from(rank).ok()?;
-    (rank < COMMUNITY_MAXIMUM_ROSTER_V1).then_some(block * STRIDE + STEP_SLOT)
+    (graph.roster.iter().take(COMMUNITY_MAXIMUM_ROSTER_V1))
+        .zip(0_u32..)
+        .find(|(head, _)| **head == member)
+        .map(|(_, block)| block * STRIDE + STEP_SLOT)
 }
 
 /// The ordinal of `slot` in the block of the step ordinal.
