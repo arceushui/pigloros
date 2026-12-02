@@ -142,7 +142,7 @@ impl AttemptRecords {
         }
         let mut fields = stored.clone();
         fields.output_transfer = Some(transfer);
-        fields.previous_tme1_digest = Some(self.termination.digest());
+        fields.previous_termination_digest = Some(self.termination.digest());
         classified(self.requested.clone(), self.observed.clone(), fields)
     }
 
@@ -156,7 +156,11 @@ impl AttemptRecords {
     ) -> Result<TransferRecord, EvidenceFault> {
         // The stored TME1 must be a first one (no predecessor): R9 §4.7
         // then gives it no output transfer.
-        let reissuable = self.termination.fields().previous_tme1_digest.is_none()
+        let reissuable = self
+            .termination
+            .fields()
+            .previous_termination_digest
+            .is_none()
             && self.classification.code().is_none()
             && !transfer.is_some_and(|transfer| transfer.complete);
         if reissuable {
@@ -441,8 +445,8 @@ fn transfers(
 }
 
 /// TME1 `baseline` and `terminal`. Before a release they are recorded as a
-/// pair or not at all (R9 §4.6.3): either one missing leaves both null,
-/// which is missing evidence for a bound unit.
+/// pair or not at all (R9 §4.6.3). After a release both are required; without
+/// either one, the attempt has no representable TME1.
 fn snapshots(
     evidence: Option<&ResourceEvidence>,
     released: bool,
@@ -456,6 +460,9 @@ fn snapshots(
         .and_then(|terminal| terminal.terminal().as_ref().ok())
         .map(sources)
         .transpose()?;
+    if released && (baseline.is_none() || terminal.is_none()) {
+        return Err(EvidenceFault::Unrepresentable);
+    }
     Ok(if released || (baseline.is_some() && terminal.is_some()) {
         (baseline, terminal)
     } else {
@@ -564,7 +571,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
             watchdog_deadline: self.watchdog_deadline(reached),
             cancel_source: self.cancel_source(),
             cleanup: self.cleanup_record(bound)?,
-            previous_tme1_digest: None,
+            previous_termination_digest: None,
             terminal_code: None,
             adapter_input,
         })

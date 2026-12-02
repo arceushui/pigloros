@@ -155,7 +155,7 @@ fn readback_value(value: &SystemdTransientUnitReadbackValue) -> DbusValue {
         SystemdTransientUnitReadbackValue::TemporaryFileSystem(mounts) => {
             DbusValue::StringPairs(mounts.clone())
         }
-        SystemdTransientUnitReadbackValue::ExecStart(commands) => {
+        SystemdTransientUnitReadbackValue::ExecCommands(commands) => {
             DbusValue::Commands(commands.clone())
         }
         SystemdTransientUnitReadbackValue::U32(value) => DbusValue::U32(*value),

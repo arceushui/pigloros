@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::io::Read;
+use std::num::NonZeroU32;
 
 use rustix::fs::{openat2, Mode, OFlags};
 use rustix::io::Errno;
@@ -299,6 +300,42 @@ impl BoundAttemptCgroup {
         self.capture_limit_events_with_verifier(Self::verify_limit_event_identity)
     }
 
+    /// Read the terminal counters and the retained work mount while the verified
+    /// control process occupies the original cgroup alone.
+    ///
+    /// The caller identifies the control process and keeps its pidfd alive
+    /// throughout the manager observations that bracket this capture.
+    ///
+    /// # Errors
+    /// Rejects an unreadable source, a changed cgroup identity, another process,
+    /// or a descendant cgroup at either membership check.
+    pub fn capture_terminal_events<T>(
+        &self,
+        control_pid: NonZeroU32,
+        read_work: impl FnOnce() -> T,
+    ) -> Result<(AttemptLimitEventSnapshot, T), AttemptCgroupError> {
+        self.require_sole_process(control_pid)?;
+        let terminal = self.capture_limit_events()?;
+        let work = read_work();
+        self.require_sole_process(control_pid)?;
+        Ok((terminal, work))
+    }
+
+    fn require_sole_process(&self, control_pid: NonZeroU32) -> Result<(), AttemptCgroupError> {
+        const STAT: &str = "cgroup.stat";
+        self.verify_limit_event_identity()?;
+        let stat = self.read_cgroup_source(STAT)?;
+        let counters = parse_flat_counters(&stat, STAT)?;
+        let descendants = counters
+            .get("nr_descendants")
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: STAT })?;
+        let processes = self.read_cgroup_source("cgroup.procs")?;
+        if *descendants != 0 || processes != format!("{control_pid}\n").into_bytes() {
+            return Err(AttemptCgroupError::ControlProcessNotAlone);
+        }
+        self.verify_limit_event_identity()
+    }
+
     fn capture_limit_events_with_verifier(
         &self,
         mut verify: impl FnMut(&Self) -> Result<(), AttemptCgroupError>,
@@ -308,11 +345,11 @@ impl BoundAttemptCgroup {
         let mut counters = [0; COUNTER_SPECS.len()];
         for spec in SOURCE_SPECS {
             let source = spec.source;
-            let bytes = self.read_limit_event_source(source)?;
-            let parsed = parse_flat_counters(&bytes, source)?;
+            let bytes = self.read_cgroup_source(source.file_name())?;
+            let parsed = parse_flat_counters(&bytes, source.file_name())?;
             for &counter in spec.required_counters {
                 let Some(&value) = parsed.get(counter.key()) else {
-                    return Err(AttemptCgroupError::MalformedLimitEvents {
+                    return Err(AttemptCgroupError::CgroupSourceMalformed {
                         property: source.file_name(),
                     });
                 };
@@ -345,11 +382,7 @@ impl BoundAttemptCgroup {
         }
     }
 
-    fn read_limit_event_source(
-        &self,
-        source: AttemptLimitEventSource,
-    ) -> Result<Vec<u8>, AttemptCgroupError> {
-        let property = source.file_name();
+    fn read_cgroup_source(&self, property: &'static str) -> Result<Vec<u8>, AttemptCgroupError> {
         let mut file = openat2(
             &self.directory,
             property,
@@ -358,26 +391,24 @@ impl BoundAttemptCgroup {
             RESOLVE_CHILD,
         )
         .map(File::from)
-        .map_err(|error| AttemptCgroupError::LimitEventOpen { property, error })?;
+        .map_err(|error| AttemptCgroupError::CgroupSourceOpen { property, error })?;
         let mut raw = Vec::new();
         (&mut file)
             .take(MAX_SOURCE_BYTES + 1)
             .read_to_end(&mut raw)
-            .map_err(|error| AttemptCgroupError::LimitEventRead { property, error })?;
+            .map_err(|error| AttemptCgroupError::CgroupSourceRead { property, error })?;
         if raw.len() as u64 > MAX_SOURCE_BYTES {
-            return Err(AttemptCgroupError::LimitEventTooLong { property });
+            return Err(AttemptCgroupError::CgroupSourceTooLong { property });
         }
         Ok(raw)
     }
 }
 
-fn parse_flat_counters(
-    raw: &[u8],
-    source: AttemptLimitEventSource,
-) -> Result<BTreeMap<&str, u64>, AttemptCgroupError> {
-    let malformed = || AttemptCgroupError::MalformedLimitEvents {
-        property: source.file_name(),
-    };
+fn parse_flat_counters<'a>(
+    raw: &'a [u8],
+    property: &'static str,
+) -> Result<BTreeMap<&'a str, u64>, AttemptCgroupError> {
+    let malformed = || AttemptCgroupError::CgroupSourceMalformed { property };
     let text = std::str::from_utf8(raw).map_err(|_| malformed())?;
     if !raw.ends_with(b"\n") {
         return Err(malformed());
@@ -512,6 +543,105 @@ mod tests {
     }
 
     #[test]
+    fn terminal_capture_checks_membership_around_counters_and_work() -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let (bound, directory) = fixture(temporary.path())?;
+        let processes = directory.join("cgroup.procs");
+        let stat = directory.join("cgroup.stat");
+        let pid = NonZeroU32::new(42).ok_or("control PID")?;
+        fs::write(&processes, b"42\n")?;
+        fs::write(&stat, b"nr_descendants 0\nnr_dying_descendants 0\n")?;
+
+        let (terminal, work) = bound.capture_terminal_events(pid, || 7)?;
+        assert_eq!(work, 7);
+        for source in sources() {
+            assert_eq!(terminal.raw(source), source_bytes(source));
+        }
+
+        let result = bound.capture_terminal_events(pid, || fs::write(&processes, b"42\n43\n"));
+        assert!(matches!(
+            result,
+            Err(AttemptCgroupError::ControlProcessNotAlone)
+        ));
+        assert_eq!(fs::read(&processes)?, b"42\n43\n");
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_capture_needs_exact_membership_before_reading_work() -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let (bound, directory) = fixture(temporary.path())?;
+        let processes = directory.join("cgroup.procs");
+        let stat = directory.join("cgroup.stat");
+        let pid = NonZeroU32::new(42).ok_or("control PID")?;
+        let reads = std::cell::Cell::new(0);
+        let read_work = || reads.set(reads.get() + 1);
+        for row in [b"".as_slice(), b"43\n", b"42\n42\n", b"42", b"+42\n"] {
+            fs::write(&processes, row)?;
+            fs::write(&stat, b"nr_descendants 0\n")?;
+            assert!(matches!(
+                bound.capture_terminal_events(pid, read_work),
+                Err(AttemptCgroupError::ControlProcessNotAlone)
+            ));
+        }
+        fs::write(&processes, b"42\n")?;
+        fs::write(&stat, b"nr_descendants 1\n")?;
+        assert!(matches!(
+            bound.capture_terminal_events(pid, read_work),
+            Err(AttemptCgroupError::ControlProcessNotAlone)
+        ));
+
+        for row in [
+            b"nr_dying_descendants 0\n".as_slice(),
+            b"nr_descendants 0\nnr_descendants 0\n",
+        ] {
+            fs::write(&stat, row)?;
+            assert!(matches!(
+                bound.capture_terminal_events(pid, read_work),
+                Err(AttemptCgroupError::CgroupSourceMalformed {
+                    property: "cgroup.stat"
+                })
+            ));
+        }
+        assert_eq!(reads.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_capture_rejects_missing_sources_or_cgroup_before_reading_work(
+    ) -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let (bound, directory) = fixture(temporary.path())?;
+        let pid = NonZeroU32::new(42).ok_or("control PID")?;
+        fs::write(directory.join("cgroup.stat"), b"nr_descendants 0\n")?;
+        fs::write(directory.join("cgroup.procs"), b"42\n")?;
+        let work_reads = std::cell::Cell::new(0);
+        let read_work = || work_reads.set(work_reads.get() + 1);
+
+        for property in ["cgroup.stat", "cgroup.procs", "pids.events.local"] {
+            let path = directory.join(property);
+            let bytes = fs::read(&path)?;
+            fs::remove_file(&path)?;
+            assert!(matches!(
+                bound.capture_terminal_events(pid, read_work),
+                Err(AttemptCgroupError::CgroupSourceOpen {
+                    property: missing,
+                    error: Errno::NOENT
+                }) if missing == property
+            ));
+            fs::write(path, bytes)?;
+        }
+
+        fs::rename(&directory, directory.with_extension("retired"))?;
+        assert!(matches!(
+            bound.capture_terminal_events(pid, read_work),
+            Err(AttemptCgroupError::PathOpen(Errno::NOENT))
+        ));
+        assert_eq!(work_reads.get(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn unchanged_and_cpu_throttling_only_snapshots_do_not_claim_exhaustion(
     ) -> Result<(), Box<dyn Error>> {
         let temporary = tempfile::tempdir()?;
@@ -564,7 +694,7 @@ mod tests {
                 fs::write(&path, bytes)?;
                 assert!(matches!(
                     bound.capture_limit_events(),
-                    Err(AttemptCgroupError::MalformedLimitEvents { property })
+                    Err(AttemptCgroupError::CgroupSourceMalformed { property })
                         if property == source.file_name()
                 ));
             }
@@ -584,13 +714,13 @@ mod tests {
             fs::remove_file(&path)?;
             assert!(matches!(
                 bound.capture_limit_events(),
-                Err(AttemptCgroupError::LimitEventOpen { property, .. })
+                Err(AttemptCgroupError::CgroupSourceOpen { property, .. })
                     if property == source.file_name()
             ));
             symlink(&outside, &path)?;
             assert!(matches!(
                 bound.capture_limit_events(),
-                Err(AttemptCgroupError::LimitEventOpen { property, .. })
+                Err(AttemptCgroupError::CgroupSourceOpen { property, .. })
                     if property == source.file_name()
             ));
             fs::remove_file(&path)?;
@@ -602,16 +732,27 @@ mod tests {
         fs::create_dir(&memory)?;
         assert!(matches!(
             bound.capture_limit_events(),
-            Err(AttemptCgroupError::LimitEventRead {
+            Err(AttemptCgroupError::CgroupSourceRead {
                 property: "memory.events.local",
                 ..
             })
         ));
         fs::remove_dir(&memory)?;
-        fs::write(&memory, vec![b'0'; usize::try_from(MAX_SOURCE_BYTES)? + 1])?;
+        let limit = usize::try_from(MAX_SOURCE_BYTES)?;
+        let mut maximum = b"max 5\noom_kill 5\n".to_vec();
+        maximum.resize(limit - 3, b'x');
+        maximum.extend_from_slice(b" 0\n");
+        fs::write(&memory, &maximum)?;
+        let snapshot = bound.capture_limit_events()?;
+        assert_eq!(
+            snapshot.raw(AttemptLimitEventSource::MemoryEventsLocal),
+            maximum
+        );
+        maximum.push(b'\n');
+        fs::write(&memory, maximum)?;
         assert!(matches!(
             bound.capture_limit_events(),
-            Err(AttemptCgroupError::LimitEventTooLong {
+            Err(AttemptCgroupError::CgroupSourceTooLong {
                 property: "memory.events.local"
             })
         ));

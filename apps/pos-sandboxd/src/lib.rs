@@ -55,6 +55,8 @@ mod namespace_network;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod network_removal;
+// Public so that its crate-visible readers stay `pub(crate)` without Clippy's
+// `redundant_pub_crate`; it exports nothing.
 #[cfg(target_os = "linux")]
 mod provider_barrier;
 #[cfg(target_os = "linux")]
@@ -558,8 +560,7 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// The command and the standard descriptors;
-    /// `StandardErrorFileDescriptor` is the final kind.
+    /// The start command and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",
@@ -663,13 +664,14 @@ impl SystemCallFilter {
 
 /// Run the binary for `arguments` (without the program name).
 ///
-/// The modes are `launch-barrier <lpv1-hex>`, `provider-runtime` and
-/// `recovery-peer <endpoint-id-hex>`. A released adapter replaces the
-/// launcher's process image, and the provider runtime serves until a
-/// listener invariant fails, so neither returns success. The recovery peer
-/// exits with status 0 after it acknowledged its one exchange (ADR-069 R12
-/// §5). Any other argument vector exits with status 2; a failure of any mode
-/// ends with status 1 and one fixed diagnostic on standard error.
+/// The launcher replaces its process image with the released adapter. The
+/// provider runtime serves until a listener invariant fails. The recovery peer
+/// exits with status 0 after acknowledging one exchange.
+///
+/// `terminal-hold` exits silently with status 0 after sleeping, or status 1
+/// if the sleep fails. Invalid arguments print usage and exit with status 2.
+/// Other mode failures print a fixed diagnostic. The launcher uses the closed
+/// statuses in `launcher::failure_status`, and the other modes use status 1.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
@@ -686,17 +688,23 @@ pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::proc
 enum ModeOutcome {
     /// The arguments name no mode: exit status 2.
     Usage,
-    /// The recovery peer acknowledged its one exchange: exit status 0.
-    Succeeded,
-    /// A mode failed with this diagnostic: exit status 1.
-    Failed(String),
+    /// The mode exits without a diagnostic.
+    Silent(u8),
+    /// A mode failed with this diagnostic and exit status (1, except for the launcher, see
+    /// `launcher::failure_status`).
+    Failed(String, u8),
 }
 
 #[cfg(target_os = "linux")]
 impl ModeOutcome {
     /// A failure of a mode, with its one fixed diagnostic.
     fn failed(error: impl std::fmt::Display) -> Self {
-        Self::Failed(format!("pos-sandboxd: {error}"))
+        Self::failed_with(error, 1)
+    }
+
+    /// A failure of a mode with its one fixed diagnostic and its own exit status.
+    fn failed_with(error: impl std::fmt::Display, status: u8) -> Self {
+        Self::Failed(format!("pos-sandboxd: {error}"), status)
     }
 
     /// Report the outcome on standard error and give the exit status.
@@ -704,15 +712,15 @@ impl ModeOutcome {
         match self {
             Self::Usage => {
                 report(
-                    "usage: pos-sandboxd launch-barrier <lpv1-hex> | provider-runtime \
+                    "usage: pos-sandboxd launch-barrier <lpv1-hex> | terminal-hold | provider-runtime \
                      | recovery-peer <endpoint-id-hex>",
                 );
                 std::process::ExitCode::from(2)
             }
-            Self::Succeeded => std::process::ExitCode::SUCCESS,
-            Self::Failed(diagnostic) => {
+            Self::Silent(status) => std::process::ExitCode::from(status),
+            Self::Failed(diagnostic, status) => {
                 report(&diagnostic);
-                std::process::ExitCode::FAILURE
+                std::process::ExitCode::from(status)
             }
         }
     }
@@ -724,10 +732,11 @@ type Mode = fn(&[std::ffi::OsString]) -> Option<ModeOutcome>;
 
 /// Every mode the binary has, tried in order.
 #[cfg(target_os = "linux")]
-const MODES: [Mode; 3] = [
+const MODES: [Mode; 4] = [
     provider_runtime_mode,
     recovery_peer_mode,
     launch_barrier_mode,
+    terminal_hold_mode,
 ];
 
 /// `provider-runtime`: serve until a listener invariant fails.
@@ -748,7 +757,7 @@ fn recovery_peer_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
         [mode, endpoint_id] if mode == provider_runtime::recovery_peer::RECOVERY_PEER_ARGUMENT => {
             Some(
                 provider_runtime::recovery_peer::serve_recovery_peer(endpoint_id)
-                    .map_or_else(ModeOutcome::failed, |()| ModeOutcome::Succeeded),
+                    .map_or_else(ModeOutcome::failed, |()| ModeOutcome::Silent(0)),
             )
         }
         _ => None,
@@ -761,10 +770,24 @@ fn recovery_peer_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
 fn launch_barrier_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
     match arguments {
         [mode, lpv1] if mode == launcher::LAUNCH_BARRIER_MODE => {
-            Some(ModeOutcome::failed(lpv1.to_str().map_or(
+            let error = lpv1.to_str().map_or(
                 launcher::LauncherError::Parameters,
                 launcher::run_launch_barrier,
-            )))
+            );
+            let status = launcher::failure_status(&error);
+            Some(ModeOutcome::failed_with(error, status))
+        }
+        _ => None,
+    }
+}
+
+/// Wait until the hold deadline while systemd keeps the cgroup readable.
+#[cfg(target_os = "linux")]
+fn terminal_hold_mode(arguments: &[std::ffi::OsString]) -> Option<ModeOutcome> {
+    match arguments {
+        [mode] if mode == launcher::TERMINAL_HOLD_MODE => {
+            let status = u8::from(launcher::hold_terminal_cgroup().is_err());
+            Some(ModeOutcome::Silent(status))
         }
         _ => None,
     }
