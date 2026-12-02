@@ -4,7 +4,7 @@
 //! Projection of a root Timeline at a cut. A malformed `timeline_id`,
 //! `at_seq`, `limit` or `cursor`, a cursor of another Timeline and a cursor
 //! whose cut differs from `at_seq` are `400` before the authority decision.
-//! The decided request is folded by [`Gateway::read_projection`] and
+//! The decided request is folded by `Gateway::read_projection` and
 //! answered as the `ProjectionView` resource. Every response carries
 //! `Cache-Control: no-store` (see `http::finish`).
 
