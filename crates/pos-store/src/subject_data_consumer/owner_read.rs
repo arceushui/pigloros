@@ -86,9 +86,9 @@ fn verified_subject_data(
         })
 }
 
-/// Every failure is the one payload-free `Integrity` outcome ADR-121 allows:
-/// a typed derivation, context, authentication or grammar cause never reaches
-/// the callback.
+/// Every failure is the one payload-free `Integrity` outcome: a typed
+/// derivation, context, authentication or grammar cause never reaches the
+/// callback.
 fn open_subject_field(
     unlocked: &UnlockedEpoch,
     data: &SubjectDataV1,

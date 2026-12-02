@@ -22,7 +22,7 @@
 
 use pos_core::{
     CanonicalBytes, ConsentGrantPolicyV1, EntityId, KeyIdentityV1, KeyRegistryStateV1,
-    OwnerConsentV2PermitV1, PreparedSubjectAppendAuthorizationV1, Signature,
+    OwnerConsentPermitV1, PreparedSubjectAppendAuthorizationV1, Signature,
     TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, TimelineId,
 };
 use pos_crypto::consent_grant::{
@@ -87,7 +87,7 @@ pub struct OwnerConsentGrantAppendV1<'a> {
     /// The exact bytes of the policy document the grant came from.
     pub document: &'a [u8],
     /// The owner consent permit bound to the store.
-    pub permit: OwnerConsentV2PermitV1,
+    pub permit: OwnerConsentPermitV1,
     /// The owner-process `TimelineIntegritySigning` material of the keyring's anchor.
     pub signing: &'a SigningKeyMaterial,
 }

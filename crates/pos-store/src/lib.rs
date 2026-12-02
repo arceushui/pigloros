@@ -488,11 +488,12 @@ fn finalize_timeline_signing_event(
     Ok((event, envelope))
 }
 
-/// Check the exact ADR-097 order for a prepared protected append: active
-/// `SubjectDataEncryption` first, then active `TimelineIntegritySigning`.
+/// Check the order for a prepared protected append: an active encryption key
+/// first, then an active signing key.
 ///
 /// Neither check runs a crypto operation; both only fix the identities that
-/// the caller's serialization boundary keeps unchanged through commit.
+/// the caller's serialization boundary keeps unchanged through commit. The
+/// caller must already have pinned the signing identity's role.
 #[cfg(all(
     feature = "sqlite",
     target_os = "linux",
@@ -1488,12 +1489,12 @@ fn resolve_import_event_key(
 
 /// The consent permit bound to one store adapter (ADR-137 L8). A store
 /// carries the Gateway's [`pos_core::ConsentAppendPermit`] or the owner's
-/// [`pos_core::OwnerConsentV2PermitV1`], never both, and each binding accepts
+/// [`pos_core::OwnerConsentPermitV1`], never both, and each binding accepts
 /// only the same permit again; the Memory and `SQLite` adapters share it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ConsentPermitBinding {
     gateway: Option<pos_core::ConsentAppendPermit>,
-    owner: Option<pos_core::OwnerConsentV2PermitV1>,
+    owner: Option<pos_core::OwnerConsentPermitV1>,
 }
 
 impl ConsentPermitBinding {
@@ -1508,7 +1509,7 @@ impl ConsentPermitBinding {
         target_os = "linux",
         any(test, feature = "test-support")
     ))]
-    pub(crate) const fn owner(&self) -> Option<pos_core::OwnerConsentV2PermitV1> {
+    pub(crate) const fn owner(&self) -> Option<pos_core::OwnerConsentPermitV1> {
         self.owner
     }
 
@@ -1525,10 +1526,10 @@ impl ConsentPermitBinding {
         )
     }
 
-    /// Bind the owner V2 consent permit.
+    /// Bind the owner consent permit.
     pub(crate) fn bind_owner(
         &mut self,
-        permit: pos_core::OwnerConsentV2PermitV1,
+        permit: pos_core::OwnerConsentPermitV1,
     ) -> Result<(), pos_core::CoreError> {
         bind_consent_permit_once(
             &mut self.owner,

@@ -22,7 +22,7 @@
 
 use crate::{
     clock::{Seq, WallTime},
-    consent::{ConsentAppendPermit, OwnerConsentV2PermitV1},
+    consent::{ConsentAppendPermit, OwnerConsentPermitV1},
     crypto::Hash,
     error::CoreError,
     event::{CanonicalBytes, Event, EventDraft},
@@ -551,20 +551,20 @@ pub trait EventStore: Send {
         Ok(())
     }
 
-    /// Bind this adapter to the owner process's V2 consent permit (ADR-137
+    /// Bind this adapter to the owner process's consent permit (ADR-137
     /// L8; ADR-097 B1 as amended by ADR-137).
     ///
     /// The owner composition root binds it before any consumer gets a handle.
     /// Concrete adapters accept the same permit again, refuse a different
     /// one, and refuse it while a Gateway [`ConsentAppendPermit`] is bound.
     /// The default fails closed: an adapter that does not implement the
-    /// binding cannot carry owner V2 consent.
+    /// binding cannot carry owner consent.
     ///
     /// # Errors
     /// Returns a binding error when the adapter rejects the supplied permit.
-    fn bind_owner_consent_v2_permit(
+    fn bind_owner_consent_permit(
         &mut self,
-        _permit: OwnerConsentV2PermitV1,
+        _permit: OwnerConsentPermitV1,
     ) -> Result<(), CoreError> {
         Err(CoreError::Storage(
             "EventStore does not implement the owner consent permit binding".to_owned(),
@@ -2658,7 +2658,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut store = FlakyStore::new(FlakyMode::Healthy);
         let error = store
-            .bind_owner_consent_v2_permit(crate::owner_consent_v2_permit::fresh_permit()?)
+            .bind_owner_consent_permit(crate::owner_consent_permit::fresh_permit()?)
             .test_err()?;
         assert_eq!(
             error.to_string(),
