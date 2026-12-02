@@ -195,8 +195,7 @@ impl MemoryCommunityDomainV1 {
         check_counted(minted, observation)?;
         check_evidence(observation, sealed)?;
         let request = community_event_source_authority_digest_v1(&observation.authority_rows)?;
-        let identity = sealed.authority.as_input().input_identity;
-        let expected = self.expected_binding((staged, minted), observation.operation_id, identity);
+        let expected = self.batch_binding((staged, minted), observation);
         check_cohort_keys(observation, (request, sealed, &expected)).map(|()| request)
     }
 
@@ -212,8 +211,7 @@ impl MemoryCommunityDomainV1 {
         sealed: &SealedV1<'_>,
     ) -> Result<(), Error> {
         ensure(staged.materialization_id == Some(observation.operation_id))?;
-        let identity = sealed.authority.as_input().input_identity;
-        let expected = self.expected_binding((staged, minted), observation.operation_id, identity);
+        let expected = self.batch_binding((staged, minted), observation);
         check_sealed_bindings(observation, (&expected, minted.reference), sealed)
     }
 
@@ -251,35 +249,50 @@ impl MemoryCommunityDomainV1 {
         ),
         sealed: &SealedV1<'_>,
     ) -> Result<(), Error> {
-        let reserved = &staged.record.reserved;
-        let owner = community_catalogue_owner_reference_v1(
-            staged.key.0,
-            reserved.reservation.pass_key.generation(),
-        )
-        .unwrap_or(Hash::zero());
-        let facts = BatchFacts {
-            owner,
-            genesis: self.genesis_of(staged.key.0),
-        };
+        let facts = self.batch_facts(staged)?;
         let found = sealed.authority.as_input();
-        let pass = (profile, reserved.cbq1_digest);
+        let pass = (profile, staged.record.reserved.cbq1_digest);
         ensure(
             Self::follows_batch(found, observation)
                 && names_pass(sealed, pass, (observation, &facts)),
         )
     }
 
+    /// The catalogue owner reference of the CES1s, and the coverage row of the `SourceGenesis`
+    /// an empty cut names.
+    fn batch_facts(&self, staged: &CommunityStagedReserveV1) -> Result<BatchFacts, Error> {
+        let generation = staged.record.reserved.reservation.pass_key.generation();
+        let owner = community_catalogue_owner_reference_v1(staged.key.0, generation)?;
+        let (timeline, genesis_chain_hash) = self.genesis_of(staged.key.0)?;
+        let genesis = CommunityTypedInputRefV1::SourceGenesis {
+            timeline,
+            genesis_chain_hash,
+        };
+        Ok(BatchFacts {
+            owner,
+            genesis: (genesis.digest(), scope_digest(&[])?),
+        })
+    }
+
     /// The root of T's Fork chain and the pinned Hasher's genesis hash: the one
     /// `SourceGenesis` an empty cut names.
-    fn genesis_of(&self, timeline: TimelineId) -> Option<(TimelineId, Hash)> {
+    pub(super) fn genesis_of(&self, timeline: TimelineId) -> Result<(TimelineId, Hash), Error> {
         let (events, hasher) = self.event_history();
-        fork_segments(events, timeline, EVENT_READ_BOUNDS.max_fork_depth())
-            .ok()
-            .and_then(|segments| {
-                segments
-                    .first()
-                    .map(|(root, _)| (*root, hasher.genesis_hash()))
-            })
+        let segments = fork_segments(events, timeline, EVENT_READ_BOUNDS.max_fork_depth())?;
+        segments
+            .first()
+            .map(|(root, _)| (*root, hasher.genesis_hash()))
+            .ok_or(Error::EvidenceUnavailable)
+    }
+
+    /// What the batch binds, with the `input_identity` of the batch's one CPE1.
+    fn batch_binding(
+        &self,
+        (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
+        observation: &CommunityObservationPublicationV1,
+    ) -> BindingV1 {
+        let identity = proof_identity(observation);
+        self.expected_binding((staged, minted), observation.operation_id, identity)
     }
 
     /// What the batch binds in every sealed record of the materialization.
@@ -358,6 +371,7 @@ impl MemoryCommunityDomainV1 {
                     let edge = &retained.edge;
                     (row.artifact_class(), row.artifact_digest())
                         == (edge.artifact_class, edge.artifact_digest)
+                        && edge.artifact_class == ErasureArtifactClassV1::TimelineReplay
                 });
         ensure(rows_are_edges)
     }
@@ -511,10 +525,10 @@ const fn authority_binding_of(input: &CommunityAuthorityEvidenceInputV1) -> Bind
 }
 
 /// What the domain knows of the cut besides the publication: the catalogue owner
-/// reference of the CES1s and the Fork root and genesis hash of an empty cut.
+/// reference of the CES1s and the coverage row of an empty cut's `SourceGenesis`.
 struct BatchFacts {
     owner: Hash,
-    genesis: Option<(TimelineId, Hash)>,
+    genesis: (Hash, Hash),
 }
 
 /// Whether the CSB1 carries the profile's source catalogue, the CPV1 its execution
@@ -552,7 +566,7 @@ fn covers_batch(
                 .collect();
             digests.sort_unstable();
             let named: Vec<Hash> = expected.iter().map(|row| row.0).collect();
-            !expected.is_empty() && rows == expected && digests == named
+            rows == expected && digests == named
         })
 }
 
@@ -563,17 +577,11 @@ fn expected_rows(
     facts: &BatchFacts,
 ) -> Vec<(Hash, Hash)> {
     let sources = batch_sources(observation, facts.owner);
-    if !sources.is_empty() {
-        return sources;
+    if sources.is_empty() {
+        vec![facts.genesis]
+    } else {
+        sources
     }
-    let genesis = facts.genesis.map(|(timeline, genesis_chain_hash)| {
-        CommunityTypedInputRefV1::SourceGenesis {
-            timeline,
-            genesis_chain_hash,
-        }
-        .digest()
-    });
-    genesis.zip(scope_digest(&[]).ok()).into_iter().collect()
 }
 
 /// The `(typed ref digest, source scope)` of every CES1 of the batch, new and
@@ -587,8 +595,7 @@ fn batch_sources(
         let reference = (retained.digest, edge.registration_address);
         source_row(owner, reference, retained.source_scope_binding_digest)
     });
-    let fresh = ces_records(observation).map(|cmi| {
-        let input = cmi.as_input();
+    let fresh = ces_records(observation).map(|input| {
         let address = (
             input.logical_record_digest,
             input.materialization.registration_address,
@@ -600,24 +607,38 @@ fn batch_sources(
     rows
 }
 
-/// The CMI1 of every CES1 the batch's records mint.
+/// The decoded CMI1 fields of every staged record.
+fn staged_inputs(
+    observation: &CommunityObservationPublicationV1,
+) -> impl Iterator<Item = CommunityMaterializationInputV1> + '_ {
+    observation.staged.records().iter().filter_map(|record| {
+        CommunityMaterializationV1::from_canonical_cbor(record.materialization())
+            .ok()
+            .map(|cmi| *cmi.as_input())
+    })
+}
+
+/// The CMI1 fields of every CES1 the batch's records mint.
 fn ces_records(
     observation: &CommunityObservationPublicationV1,
-) -> impl Iterator<Item = CommunityMaterializationV1> + '_ {
-    observation
-        .staged
-        .records()
-        .iter()
-        .filter_map(|record| {
-            CommunityMaterializationV1::from_canonical_cbor(record.materialization()).ok()
-        })
-        .filter(|cmi| cmi.as_input().record_magic == *b"CES1")
+) -> impl Iterator<Item = CommunityMaterializationInputV1> + '_ {
+    staged_inputs(observation).filter(|input| input.record_magic == *b"CES1")
+}
+
+/// The `input_identity` of the batch: the logical digest of its one CPE1, or the zero
+/// digest, which no sealed record carries, for a batch without exactly one.
+pub(super) fn proof_identity(observation: &CommunityObservationPublicationV1) -> Hash {
+    let mut proofs = staged_inputs(observation)
+        .filter(|input| input.record_magic == *b"CPE1")
+        .map(|input| input.logical_record_digest);
+    let (first, second) = (proofs.next(), proofs.next());
+    first.filter(|_| second.is_none()).unwrap_or(Hash::zero())
 }
 
 /// The source scopes of the CES1s the batch mints.
 fn fresh_scopes(observation: &CommunityObservationPublicationV1) -> BTreeSet<Hash> {
     ces_records(observation)
-        .map(|cmi| cmi.as_input().scope_binding_digest)
+        .map(|input| input.scope_binding_digest)
         .collect()
 }
 
@@ -821,12 +842,9 @@ impl<'a> SealedV1<'a> {
     }
 
     /// The `ScopeSet` digest of the CSB1's scope members: the union key's scope set.
-    fn union_scope(&self) -> Hash {
-        self.scope
-            .as_input()
-            .scope_members
-            .to_canonical_cbor()
-            .map_or(Hash::zero(), |rows| scope_set_digest(&rows))
+    fn union_scope(&self) -> Result<Hash, Error> {
+        let rows = self.scope.as_input().scope_members.to_canonical_cbor()?;
+        Ok(scope_set_digest(&rows))
     }
 
     /// The digests of the CSB1, CPV1 and CAU1.
@@ -856,7 +874,7 @@ fn check_cohort_keys(
 ) -> Result<(), Error> {
     let bindings = KeyBindingsV1 {
         union_request,
-        union_scope: sealed.union_scope(),
+        union_scope: sealed.union_scope()?,
         union_cover: observation.evidence.scope_binding_digest,
         expected,
         authority_rows: &observation.authority_rows,

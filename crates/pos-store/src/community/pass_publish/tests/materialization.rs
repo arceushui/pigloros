@@ -37,7 +37,8 @@ use super::super::super::private_hash::scope_set_digest;
 use super::super::super::sealer::SealedMetadataV1;
 use super::super::super::vault::VaultKeyV1;
 use super::super::materialization::{
-    check_counted, check_evidence, key_is_bound, names_record, BindingV1, KeyBindingsV1, SealedV1,
+    check_counted, check_evidence, key_is_bound, names_record, proof_identity, BindingV1,
+    KeyBindingsV1, SealedV1,
 };
 use super::abort::{abort, seals};
 use super::{
@@ -253,16 +254,31 @@ fn cohort_over(
     operation_id: [u8; 16],
     cover: Hash,
     kinds: &[CommunityArtifactKindV1],
-    (identified, (authority, scope_set)): (Option<[u8; 16]>, (Hash, Hash)),
+    bound: KeyBound,
 ) -> Fallible<CommunityArtifactProtectorV1> {
+    let execution = (CommunityArtifactPurposeV1::ExecutionState, HORIZON);
+    cohort_with(operation_id, cover, execution, (kinds, bound))
+}
+
+/// A key's protection ID when given, its authority request digest and its scope set digest.
+type KeyBound = (Option<[u8; 16]>, (Hash, Hash));
+
+/// [`cohort_over`] under the key `purpose` and the horizon.
+fn cohort_with(
+    operation_id: [u8; 16],
+    cover: Hash,
+    (purpose, horizon): (CommunityArtifactPurposeV1, u64),
+    (kinds, bound): (&[CommunityArtifactKindV1], KeyBound),
+) -> Fallible<CommunityArtifactProtectorV1> {
+    let (identified, (authority, scope_set)) = bound;
     let cohort = CommunityProtectionCohortV1 {
         parent_operation: CommunityArtifactOperationV1::Control(operation_id),
         timeline: target(),
         generation: GENERATION,
-        purpose: CommunityArtifactPurposeV1::ExecutionState,
+        purpose,
         scope_set_digest: scope_set,
         scope_cover_digest: cover,
-        evidence_not_after_micros: HORIZON,
+        evidence_not_after_micros: horizon,
         allowed_record_kinds: kinds
             .iter()
             .fold(CommunityRecordKindsV1::empty(), |allowed, kind| {
@@ -404,6 +420,7 @@ struct KeyFacts {
     union_scope: Option<Hash>,
     union_cover: Option<Hash>,
     ces_cover: Option<Hash>,
+    early_ces: bool,
 }
 
 /// The CES1 phase of a materialization: its protected CES1s, the cohort key
@@ -465,7 +482,14 @@ fn ces_phase(
         facts.ces_scope.unwrap_or(scope),
     );
     let cover = facts.ces_cover.unwrap_or(scope);
-    let mut key = cohort_key(sources, cover, &CES_KINDS, (None, bound))?;
+    let horizon = if facts.early_ces {
+        HORIZON - 1
+    } else {
+        HORIZON
+    };
+    let execution = (CommunityArtifactPurposeV1::ExecutionState, horizon);
+    let (operation, kinds) = (sources.operation_id(), &CES_KINDS[..]);
+    let mut key = cohort_with(operation, cover, execution, (kinds, (None, bound)))?;
     let (retained, catalogued) = retained_first(&mut key, first, retain_first)?;
     let mut keys = [CommunityObservationSourceKeyV1 {
         timeline: target(),
@@ -2299,13 +2323,6 @@ fn an_empty_cut_without_its_genesis_ref_refuses() -> TestResult {
     Ok(())
 }
 
-/// The first scope member twice, under another scope reference.
-fn double_first_member(members: &mut Vec<CommunityScopeMemberV1>) {
-    let mut second = members[0];
-    second.scope_reference = hash(0x71);
-    members.push(second);
-}
-
 /// The publication's source scopes made the one-row scope digests of the CSB1's scope
 /// members, each under T.
 fn sync_source_scopes(observation: &mut CommunityObservationPublicationV1) -> TestResult {
@@ -2320,28 +2337,97 @@ fn sync_source_scopes(observation: &mut CommunityObservationPublicationV1) -> Te
     Ok(())
 }
 
-/// The Timeline's source scope twice, each the one-row digest of a scope member.
+/// A scope member of T under another scope reference.
+fn second_member() -> CommunityScopeMemberV1 {
+    CommunityScopeMemberV1 {
+        scope_reference: hash(0x71),
+        source_timeline: target(),
+        owner_reference: hash(0x72),
+        retention_lease_reference: hash(0x73),
+        not_after_micros: HORIZON,
+    }
+}
+
+/// The digest of the typed ref of the CES1 registered at `address`.
+fn ref_digest_at(observation: &CommunityObservationPublicationV1, address: Hash) -> Fallible<Hash> {
+    let bytes = observation.evidence.provenance.clone();
+    let input = *CommunityOriginalProvenanceV1::from_canonical_cbor(&bytes)?.as_input();
+    for reference in input.source_root_refs.iter() {
+        let reference = reference?;
+        if let CommunityTypedInputRefV1::Artifact {
+            registration_address,
+            ..
+        } = reference
+        {
+            if registration_address == address {
+                return Ok(reference.digest());
+            }
+        }
+    }
+    Err("a typed ref of the CES1".into())
+}
+
+/// The retained CES1 under another source scope: its retained entry, its typed ref and
+/// its coverage row follow.
+fn move_retained_scope(
+    observation: &mut CommunityObservationPublicationV1,
+    scope: Hash,
+) -> TestResult {
+    let address = observation.retained_sources[0].edge.registration_address;
+    observation.retained_sources[0].source_scope_binding_digest = scope;
+    let old = ref_digest_at(observation, address)?;
+    rewrite_refs(observation, |refs| {
+        for reference in refs.iter_mut() {
+            if let CommunityTypedInputRefV1::Artifact {
+                registration_address,
+                source_scope_binding_digest,
+                ..
+            } = reference
+            {
+                if *registration_address == address {
+                    *source_scope_binding_digest = scope;
+                }
+            }
+        }
+    })?;
+    let new = ref_digest_at(observation, address)?;
+    rewrite_rows(observation, |rows| {
+        for row in rows
+            .iter_mut()
+            .filter(|row| row.typed_input_ref_digest == old)
+        {
+            *row = CommunityScopeCoverageRowV1 {
+                typed_input_ref_digest: new,
+                scope_set_digest: scope,
+            };
+        }
+        rows.sort_by_key(|row| row.typed_input_ref_digest);
+    })
+}
+
+/// The Timeline's source scope twice, a fresh CES1's and a retained CES1's, each the
+/// one-row digest of a scope member.
 fn double_source_scope(observation: &mut CommunityObservationPublicationV1) -> TestResult {
-    rewrite_members(observation, double_first_member)?;
+    let member = second_member();
+    rewrite_members(observation, move |members| members.push(member))?;
+    move_retained_scope(observation, scope_digest(&[member])?)?;
     sync_source_scopes(observation)
 }
 
-/// A source scope list that is not the CSB1's scope members refuses though each key is
-/// bound to a row of it.
+/// A CSB1 whose scope members are not the source scopes' refuses though the source
+/// scopes, the keys and the CES1s agree.
 #[test]
 fn source_scopes_that_are_not_the_csb1s_members_refuse() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
     append_events(&mut case, 2)?;
-    let scope = Some(hash(0x4d));
-    let facts = KeyFacts {
-        ces_scope: scope,
-        ces_cover: scope,
-        ..KeyFacts::default()
-    };
-    let (staged, mut observation) = minted_keyed(&mut case, &rows, (None, true), facts)?;
-    observation.source_scopes[0].1 = hash(0x4d);
+    let keys = KeyFacts::default();
+    let (staged, mut observation) = minted_keyed(&mut case, &rows, (None, true), keys)?;
+    assert!(check(&case, &staged, &observation).is_ok());
+    rewrite_members(&mut observation, |members| {
+        members[0].scope_reference = hash(0x4d);
+    })?;
     assert_eq!(
         check(&case, &staged, &observation),
         Err(Error::InvalidBinding)
@@ -2349,8 +2435,8 @@ fn source_scopes_that_are_not_the_csb1s_members_refuse() -> TestResult {
     Ok(())
 }
 
-/// A Timeline named twice in the source scopes refuses though they are the CSB1's
-/// scope members.
+/// A Timeline named twice in the source scopes refuses though the scopes are the CSB1's
+/// scope members and the batch's CES1 scopes: a fresh CES1's and a retained CES1's.
 #[test]
 fn a_timeline_twice_in_the_source_scopes_refuses() -> TestResult {
     let roster = Roster::release_one()?;
@@ -2536,6 +2622,164 @@ fn a_publication_of_another_m_id_is_a_misbinding_before_the_catalogue_is_read() 
         check(&case, &staged, &observation),
         Err(Error::InvalidBinding)
     );
+    Ok(())
+}
+
+/// The genesis of a Timeline is its Fork chain root's, whichever Timeline of the chain
+/// it is asked of.
+#[test]
+fn the_genesis_of_a_fork_child_is_its_roots() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let domain = &mut case.domain.world.domain;
+    let child = domain.store.fork(target(), Seq::ZERO, "child")?.id();
+    let root = domain.genesis_of(target())?;
+    assert_eq!(root.0, target());
+    assert_eq!(domain.genesis_of(child)?, root);
+    Ok(())
+}
+
+/// The batch's identity is the logical digest of its one CPE1.
+#[test]
+fn the_batchs_identity_is_its_cpe1s_logical_digest() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (_, observation) = minted(&mut case, &rows, None)?;
+    let proof = cmi1_of(&cmi1_inputs(&observation)?, *b"CPE1")?;
+    let identity = proof_identity(&observation);
+    assert_eq!(identity, proof.logical_record_digest);
+    assert_ne!(identity, Hash::zero());
+    Ok(())
+}
+
+/// The CAU1 with another `input_identity`.
+fn forged_identity(input: &mut CommunityAuthorityEvidenceInputV1) {
+    input.input_identity = hash(0x5f);
+}
+
+/// The `input_identity` of the sealed CSB1 and CPV1 forged.
+fn forge_shared_identity(shared: &mut Shared) {
+    shared.4 = hash(0x5f);
+}
+
+/// An `input_identity` forged alike in the CSB1, the CPV1 and the CAU1 refuses: it is the
+/// batch's CPE1's, not what the sealed records agree on.
+#[test]
+fn an_identity_forged_across_the_sealed_records_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let keys = KeyFacts::default();
+    let (sources, mut plan) = minting_plan(&mut case, &rows, (None, false), keys)?;
+    plan.cau1 = forged_identity;
+    let (staged, mut observation) = staged_minting(&mut case, &sources, plan)?;
+    restamp_scope(&mut observation, forge_shared_identity)?;
+    restamp_provenance(&mut observation, forge_shared_identity)?;
+    assert_eq!(
+        check(&case, &staged, &observation),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// A union key with the CES1 key it needs dropped refuses.
+#[test]
+fn a_publication_without_the_ces_key_it_needs_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    append_events(&mut case, 2)?;
+    let keys = KeyFacts::default();
+    let (staged, mut observation) = minted_keyed(&mut case, &rows, (None, true), keys)?;
+    assert!(check(&case, &staged, &observation).is_ok());
+    observation.keys.remove(0);
+    assert_eq!(
+        check(&case, &staged, &observation),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// One new record ending at another horizon than the others and the token refuses on its
+/// own: the CES1s are protected under a key that ends earlier than the union key.
+#[test]
+fn records_ending_at_different_horizons_refuse_the_count() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    append_events(&mut case, 2)?;
+    let keys = KeyFacts {
+        early_ces: true,
+        ..KeyFacts::default()
+    };
+    let (staged, observation) = minted_keyed(&mut case, &rows, (None, false), keys)?;
+    let token = staged.minted.as_ref().ok_or("a minting Reserve")?;
+    assert_eq!(
+        check_counted(token, &observation),
+        Err(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// A key of the replay-evidence purpose, whose records are of the `ReproManifest` class.
+fn replay_key(operation: [u8; 16]) -> Fallible<CommunityArtifactProtectorV1> {
+    let replay = (CommunityArtifactPurposeV1::ReplayEvidence, HORIZON);
+    let kinds = [
+        CommunityArtifactKindV1::BoundedRecordBundle,
+        CommunityArtifactKindV1::ClassificationProof,
+    ];
+    cohort_with(
+        operation,
+        hash(0x61),
+        replay,
+        (&kinds, (None, (hash(0x44), hash(0x45)))),
+    )
+}
+
+/// The retained entry of a record protected under `key`, and its catalogue row.
+fn retained_in_class(
+    key: &mut CommunityArtifactProtectorV1,
+    template: CommunityRetainedSourceV1,
+) -> Fallible<(CommunityRetainedSourceV1, ArtifactRegistrationCatalogRowV1)> {
+    let evidence = CommunityRecordEvidenceV1 {
+        owner_binding_digest: COB,
+        host_provenance_digest: hash(0x46),
+        children: &[],
+    };
+    let record = key.protect(
+        CommunityArtifactKindV1::BoundedRecordBundle,
+        b"bundle",
+        evidence,
+    )?;
+    let registration = record.registration();
+    let mut retained = template;
+    retained.edge = ArtifactChildEdgeV1 {
+        artifact_class: registration.fields().artifact_class,
+        artifact_digest: registration.fields().artifact_digest,
+        registration_address: registration.address(),
+        required: true,
+    };
+    Ok((retained, catalogue_row_of(&record)?))
+}
+
+/// A retained CES1 catalogued in another class than `TimelineReplay` refuses though its
+/// edge names that class and digest.
+#[test]
+fn a_retained_ces_catalogued_in_another_class_refuses() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (staged, mut observation) = retained_cut(&mut case, &rows)?;
+    let domain = &mut case.domain.world.domain;
+    assert_eq!(domain.check_catalogued(&staged, &observation), Ok(()));
+    let mut key = replay_key(observation.operation_id)?;
+    let (retained, row) = retained_in_class(&mut key, observation.retained_sources[0])?;
+    domain.store.bind_erasure_rows_for_test(target(), vec![row]);
+    observation.retained_sources[0] = retained;
+    let refused = domain.check_catalogued(&staged, &observation);
+    assert_eq!(refused, Err(Error::InvalidBinding));
     Ok(())
 }
 
