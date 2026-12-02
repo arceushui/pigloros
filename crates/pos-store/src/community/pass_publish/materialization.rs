@@ -46,10 +46,9 @@ use super::PreparedReserveV1;
 /// the batch, the installed profile and the pass quote, the role, decision, scope and
 /// multiplicity of the cohort keys, and the catalogue rows of retained CES1s. It cannot
 /// recompute the token's `additions`, `graph`, `scope` and `scope_reference`, the fields
-/// derived from the planner and the authority decisions, or a retained CES1's digest,
-/// owner reference and scope binding; the caller must derive and check those. It reads
-/// each retained CES1's horizon from the admission a committed Reserve of the Timeline
-/// stored, and judges it against the pass's.
+/// derived from the planner and the authority decisions; the caller must derive and check
+/// those. It reads each retained CES1's horizon from the admission a committed Reserve of
+/// the Timeline stored, and judges it against the pass's.
 ///
 /// No CNT1 or counter row is sealed here.
 pub struct CommunityObservationPublicationV1 {
