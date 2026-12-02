@@ -22,7 +22,7 @@ from ci_stage_policy import (
 
 
 CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-INSTALL_ACTION = "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c"
+INSTALL_ACTION = "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83"
 UPLOAD_ACTION = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 DOWNLOAD_ACTION = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
 BASELINE_RESOLVER = "scripts/resolve_cargo_crap_baseline.sh"
