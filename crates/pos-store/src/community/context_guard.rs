@@ -7,6 +7,8 @@
 //! checked before 15. The latch is an in-memory flag: it is cleared only by
 //! dropping the domain, no durable record changes, and a durable Commit
 //! stands.
+//!
+//! `run_pass` and the Commit pipeline do not enter the guard yet.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
