@@ -2,6 +2,8 @@
 
 use std::future::Future;
 
+#[cfg(target_os = "linux")]
+use futures_util::TryFutureExt as _;
 use futures_util::{Stream, StreamExt};
 use zbus::{
     address::{transport::Transport, Address},
@@ -862,7 +864,11 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> Result<(), SystemdTransientUnitTransportError> {
-        Self::stop_job(self, unit_name).await.map(|_completed| ())
+        ManagerProxy::new(&self.connection)
+            .map_err(SystemdTransientUnitTransportError::Proxy)
+            .and_then(|proxy| async move { submit_stop_job(&proxy, unit_name.as_str()).await })
+            .await
+            .map(drop)
     }
 
     fn kill(
@@ -904,12 +910,19 @@ where
     S: Stream<Item = Result<SystemdJobCompletion, SystemdTransientUnitTransportError>> + Unpin,
 {
     let name = unit_name.as_str().to_owned();
-    let job = proxy
-        .stop_unit(name.clone(), STOP_JOB_MODE.to_owned())
-        .await
-        .map_err(SystemdTransientUnitTransportError::StopCall)?;
+    let job = submit_stop_job(proxy, &name).await?;
     await_job_completion(completions, job.as_str(), name).await?;
     Ok(SystemdStopJobCompleted { unit_name, job })
+}
+
+async fn submit_stop_job(
+    proxy: &ManagerProxy<'_>,
+    name: &str,
+) -> Result<OwnedObjectPath, SystemdTransientUnitTransportError> {
+    proxy
+        .stop_unit(name.to_owned(), STOP_JOB_MODE.to_owned())
+        .await
+        .map_err(SystemdTransientUnitTransportError::StopCall)
 }
 
 async fn force_kill_with_proxy(
@@ -1125,7 +1138,7 @@ async fn read_last_property(
 ) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
     match kind {
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
-            SystemdTransientUnitReadbackValue::ExecStart(exec_start_commands(commands))
+            SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
         }),
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
@@ -1326,7 +1339,7 @@ impl SystemdTransientUnitValue {
                 return self.descriptor_dbus_value()
             }
             Self::TemporaryFileSystem(value) => Variant::from(value),
-            Self::ExecStart(value) => Variant::from(value),
+            Self::ExecCommands(value) => Variant::from(value),
         })
     }
 
@@ -1355,7 +1368,7 @@ fn static_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
 
 fn numeric_dbus_value(value: crate::SystemdTransientUnitNumericValue) -> Variant<'static> {
     match value {
-        crate::SystemdTransientUnitNumericValue::OperatingLimit(value) => Variant::from(value),
+        crate::SystemdTransientUnitNumericValue::U64(value) => Variant::from(value),
         crate::SystemdTransientUnitNumericValue::FileDescriptorStoreMax(value) => {
             Variant::from(value)
         }

@@ -116,7 +116,7 @@ impl SystemdTransientUnitTransport {
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 
-    /// The unit's result once it settled, or the last failure at `settle_by`.
+    /// Read the settled result before `settle_by`, including time spent on the bus.
     async fn settled_result(
         &self,
         started: Option<(&SystemdVerifiedStart, [u8; 16])>,
@@ -125,17 +125,38 @@ impl SystemdTransientUnitTransport {
         let Some((started, invocation)) = started else {
             return Err(TerminalServiceError::Unstarted);
         };
-        let mut read = self.read_unit_result(started, invocation).await;
-        while matches!(read, Err(SystemdUnitResultError::NotSettled { .. }))
-            && !settle_by
-                .saturating_duration_since(Instant::now())
-                .is_zero()
-        {
-            tokio::time::sleep(SETTLE_POLL).await;
-            read = self.read_unit_result(started, invocation).await;
-        }
-        read.map_err(TerminalServiceError::from)
+        let read =
+            tokio::time::timeout_at(settle_by, self.read_until_settled(started, invocation)).await;
+        accept_settled_result(read.ok(), Instant::now(), settle_by)
     }
+
+    async fn read_until_settled(
+        &self,
+        started: &SystemdVerifiedStart,
+        invocation: [u8; 16],
+    ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
+        loop {
+            let read = self.read_unit_result(started, invocation).await;
+            if !matches!(
+                read,
+                Err(SystemdUnitResultError::NotSettled { .. }
+                    | SystemdUnitResultError::StateChanged)
+            ) {
+                return read;
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+    }
+}
+
+fn accept_settled_result(
+    read: Option<Result<SystemdUnitResultObservation, SystemdUnitResultError>>,
+    completed_at: Instant,
+    settle_by: Instant,
+) -> Result<SystemdUnitResultObservation, TerminalServiceError> {
+    read.filter(|_| completed_at < settle_by)
+        .ok_or(TerminalServiceError::SettleDeadline)?
+        .map_err(TerminalServiceError::from)
 }
 
 /// A reference whose request or `bind` has not finished; dropped armed, it

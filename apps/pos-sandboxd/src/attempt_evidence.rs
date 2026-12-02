@@ -161,6 +161,9 @@ pub enum TerminalServiceError {
     /// exact unit invocation is known to read.
     #[error("no verified start is known for the unit")]
     Unstarted,
+    /// The result did not settle within the observation deadline.
+    #[error("the systemd result observation deadline expired")]
+    SettleDeadline,
     /// The result could not be read over the retained connection; the pin
     /// may be gone with it, so it is never read again elsewhere.
     #[error(transparent)]
