@@ -5,8 +5,8 @@ use crate::{
         CreatePredictionOperation, CreatePreferenceOperation, CreateScenarioRoomOperation,
         CreateTimelineOperation, DeriveScenarioRoomOperation, OperationAuthority,
         ReadDecisionPreviewOperation, ReadErasureOperation, ReadOptionSpecOperation,
-        ReadPreferenceOperation, ReadScenarioRoomOperation, ReadSessionOperation,
-        RequestErasureOperation, RevokeConsentOperation,
+        ReadPreferenceOperation, ReadProjectionOperation, ReadScenarioRoomOperation,
+        ReadSessionOperation, RequestErasureOperation, RevokeConsentOperation,
     },
     problem::{
         method_not_allowed, not_routed, problem_instance, ContractJson, ContractPath,
@@ -158,6 +158,10 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
         .route("/v1/timelines", post(create_timeline))
         .route("/v1/timelines/{timeline_id}/events", get(list_events))
         .route("/v1/timelines/{timeline_id}/actions", post(post_action))
+        .route(
+            "/v1/timelines/{timeline_id}/projection",
+            get(get_projection),
+        )
         .route("/v1/timelines/{timeline_id}/signals", post(post_signal))
         .route("/v1/session", get(get_session))
         .route("/v1/scenario-rooms", post(create_scenario_room))
@@ -220,6 +224,7 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/timelines"),
     ("GET", "/v1/timelines/{timeline_id}/events"),
     ("POST", "/v1/timelines/{timeline_id}/actions"),
+    ("GET", "/v1/timelines/{timeline_id}/projection"),
     ("POST", "/v1/timelines/{timeline_id}/signals"),
     ("GET", "/v1/session"),
     ("POST", "/v1/scenario-rooms"),
@@ -871,6 +876,21 @@ async fn get_decision_preview(
     route::read_decision_preview_route(&state.gateway, authority, &preview_id).await
 }
 
+async fn get_projection(
+    State(state): State<AppState>,
+    ContractPath(timeline_id): ContractPath<String>,
+    RawQuery(raw_query): RawQuery,
+    authority: OperationAuthority<ReadProjectionOperation>,
+) -> Response {
+    crate::projection::route::read_projection_route(
+        &state.gateway,
+        authority,
+        &timeline_id,
+        raw_query.as_deref(),
+    )
+    .await
+}
+
 async fn post_simulated_action(
     State(state): State<AppState>,
     ContractPath(preview_id): ContractPath<String>,
@@ -1112,7 +1132,8 @@ const fn bound_problem(error: &GatewayError) -> ProblemShape {
             StatusCode::INSUFFICIENT_STORAGE,
             false,
         ),
-        GatewayError::CompatibilityReadTruncated { .. } => {
+        GatewayError::CompatibilityReadTruncated { .. }
+        | GatewayError::ProjectionFoldTooLarge { .. } => {
             (Code::ResourceLimitExceeded, StatusCode::CONFLICT, false)
         }
         _ => (Code::InvalidRequest, StatusCode::BAD_REQUEST, false),
