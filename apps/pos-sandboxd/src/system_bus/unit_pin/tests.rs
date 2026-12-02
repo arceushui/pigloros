@@ -37,10 +37,13 @@ struct Bus {
     activated_us: u64,
     invocation: [u8; 16],
     result: &'static str,
+    result_delay: Duration,
     /// `ExecMainCode` and `ExecMainStatus`.
     main_exit: (i32, i32),
     /// How often the service's `Result` was read.
     result_reads: usize,
+    /// The unit's `SubState`.
+    sub_state: &'static str,
 }
 
 type Shared = Arc<Mutex<Bus>>;
@@ -65,6 +68,15 @@ impl Manager {
         } else {
             Ok(())
         }
+    }
+
+    fn get_unit(&self, name: &str) -> fdo::Result<OwnedObjectPath> {
+        self.0
+            .lock()
+            .map_err(failed)?
+            .calls
+            .push(format!("get {name}"));
+        OwnedObjectPath::try_from(UNIT_PATH).map_err(failed)
     }
 
     async fn unref_unit(&self, name: &str) -> fdo::Result<()> {
@@ -102,6 +114,11 @@ impl Unit {
         Ok(self.0.lock().map_err(failed)?.invocation.to_vec())
     }
 
+    #[zbus(property, name = "SubState")]
+    fn sub_state(&self) -> fdo::Result<String> {
+        Ok(self.0.lock().map_err(failed)?.sub_state.to_owned())
+    }
+
     #[zbus(property, name = "ActiveEnterTimestampMonotonic")]
     fn active_enter_timestamp_monotonic(&self) -> fdo::Result<u64> {
         Ok(self.0.lock().map_err(failed)?.activated_us)
@@ -114,10 +131,14 @@ struct Service(Shared);
 #[zbus::interface(name = "org.freedesktop.systemd1.Service")]
 impl Service {
     #[zbus(property, name = "Result")]
-    fn result(&self) -> fdo::Result<String> {
-        let mut bus = self.0.lock().map_err(failed)?;
-        bus.result_reads += 1;
-        Ok(bus.result.to_owned())
+    async fn result(&self) -> fdo::Result<String> {
+        let (result, delay) = {
+            let mut bus = self.0.lock().map_err(failed)?;
+            bus.result_reads += 1;
+            (bus.result, bus.result_delay)
+        };
+        tokio::time::sleep(delay).await;
+        Ok(result.to_owned())
     }
 
     #[zbus(property, name = "ExecMainCode")]
@@ -143,7 +164,8 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 
-const CGROUP_SOURCES: [(&str, &[u8]); 8] = [
+const CGROUP_SOURCES: [(&str, &[u8]); 9] = [
+    ("cgroup.kill", b"0"),
     ("memory.events.local", b"low 0\nmax 0\noom_kill 0\n"),
     ("memory.swap.events", b"max 0\nfail 0\n"),
     ("pids.events.local", b"max 0\n"),
@@ -580,6 +602,16 @@ async fn an_exited_unit_is_measured_read_and_then_unpinned() -> TestResult {
 }
 
 #[tokio::test]
+async fn stop_post_is_retried_before_reading_the_service_result() -> TestResult {
+    let fixture = Fixture::new(&["deactivating", "inactive"]).await?;
+    fixture.set(|bus| bus.sub_state = "stop-post")?;
+    let terminal = fixture.conclude(Some(&fixture.started)).await;
+    assert!(terminal.service().is_ok());
+    assert_eq!(fixture.bus.lock().map_err(|_| "poisoned")?.result_reads, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_unit_that_settles_late_is_read_once_settled() -> TestResult {
     let fixture = Fixture::new(&["deactivating", "deactivating", "inactive"]).await?;
     let terminal = fixture.conclude(Some(&fixture.started)).await;
@@ -599,13 +631,46 @@ async fn a_unit_that_never_settles_has_no_result() -> TestResult {
     assert!(waited < Duration::from_millis(200) + 30 * SETTLE_POLL);
     assert!(matches!(
         terminal.service(),
-        Err(TerminalServiceError::Read(
-            SystemdUnitResultError::NotSettled { .. }
-        ))
+        Err(TerminalServiceError::SettleDeadline)
     ));
     // The pin is released all the same, so the teardown can see it unloaded.
     assert!(terminal.unpinned().is_ok());
     Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_service_read_cannot_consume_the_teardown_window() -> TestResult {
+    let fixture = Fixture::new(&["inactive"]).await?;
+    fixture.set(|bus| bus.result_delay = Duration::from_secs(5))?;
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.conclude(Some(&fixture.started)),
+    )
+    .await?;
+    assert_eq!(fixture.bus.lock().map_err(|_| "poisoned")?.result_reads, 1);
+    assert!(matches!(
+        terminal.service(),
+        Err(TerminalServiceError::SettleDeadline)
+    ));
+    assert!(terminal.unpinned().is_ok());
+    assert_eq!(fixture.calls()?, [named("unref", fixture.unit())]);
+    Ok(())
+}
+
+#[test]
+fn a_result_received_at_the_deadline_is_too_late() {
+    let completed_at = Instant::now();
+    let read = || Some(Err(SystemdUnitResultError::InvocationMismatch));
+    assert!(matches!(
+        accept_settled_result(read(), completed_at, completed_at),
+        Err(TerminalServiceError::SettleDeadline)
+    ));
+    assert!(matches!(
+        accept_settled_result(read(), completed_at, completed_at + Duration::from_nanos(1)),
+        Err(TerminalServiceError::Read(
+            SystemdUnitResultError::InvocationMismatch
+        ))
+    ));
 }
 
 #[tokio::test]

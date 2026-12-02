@@ -49,7 +49,8 @@ pub use context_guard::ContextCallV1;
 pub use extractor::{
     prepare_community_artifact_batch_v1, prepare_community_pass_control_batch_v1,
     CommunityArtifactBatchFormV1, CommunityArtifactBatchInputV1, CommunityArtifactBatchV1,
-    CommunityArtifactRecordInputV1, CommunityControlBatchInputV1, CommunityPassControlBatchInputV1,
+    CommunityArtifactRecordInputV1, CommunityControlBatchInputV1, CommunityObservationBatchInputV1,
+    CommunityPassControlBatchInputV1, CommunityRetainedSourceV1,
 };
 #[cfg(target_os = "linux")]
 pub use initialize::{
@@ -77,9 +78,13 @@ pub use observation::{
     CommunityObservationAuthorityV1, CommunityObservationBindingsV1,
     CommunityObservationConsumerV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
-    CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
-    CommunityObservationMaterializationV1, CommunityObservationPassV1, CommunityObservationQuoteV1,
-    CommunityObservationRecordsV1, CommunityObservationSourcesV1,
+    CommunityObservationGroupV1, CommunityObservationInstallationV1,
+    CommunityObservationMaterializationInputV1, CommunityObservationMaterializationV1,
+    CommunityObservationPassV1, CommunityObservationProtectedSourcesV1,
+    CommunityObservationProtectedV1, CommunityObservationQuoteV1, CommunityObservationRecordsV1,
+    CommunityObservationSourceKeyV1, CommunityObservationSourcesV1,
+    CommunityObservationStageInputV1, CommunityObservationUnionKeyV1, CommunityStagedObservationV1,
+    CommunityStagedRecordV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_abort::{
