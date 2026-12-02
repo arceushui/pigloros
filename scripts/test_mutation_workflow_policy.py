@@ -289,7 +289,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
             },
             {
-                "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
+                "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
                 "with": {"tool": "cargo-mutants@27.1.0"},
             },
             {
@@ -367,7 +367,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             "with": {"shared-key": "mutation", "save-if": "false"},
         },
         {
-            "uses": "taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c",
+            "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
             "with": {"tool": "cargo-mutants@27.1.0"},
         },
         {"name": "Capture pull-request diff", "run": MUTATION_DIFF_RUN},
