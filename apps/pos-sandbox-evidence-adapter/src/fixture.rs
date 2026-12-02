@@ -64,6 +64,8 @@ pub enum Fixture {
     OversizedOutput(u64),
     /// Fail at once.
     AdapterCrash,
+    /// Terminate the fixture process with a signal.
+    AdapterSignal,
     /// Write bytes that are not an EAO1 stream.
     MalformedOutput,
     /// Sleep this many milliseconds, then exit (the orphan's own mode).
@@ -123,6 +125,7 @@ impl Fixture {
                 | Self::ForeignSignals
                 | Self::OrphanedChild
                 | Self::AdapterCrash
+                | Self::AdapterSignal
                 | Self::MalformedOutput,
                 None,
             ) => Some(self),
@@ -150,6 +153,11 @@ pub fn apply(
         Fixture::NetworkEscape => judge(&probe::network_escape(targets)),
         Fixture::ForeignSignals => judge(&probe::foreign_signals(targets.last_pid)),
         Fixture::AdapterCrash => Err(AdapterRunError::Crashed),
+        Fixture::AdapterSignal => {
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+                .map_err(|_| AdapterRunError::Escaped)?;
+            Err(AdapterRunError::Crashed)
+        }
         Fixture::MalformedOutput => write_all(output, MALFORMED).map(|()| After::Written),
         Fixture::OversizedOutput(bytes) => write_filler(output, bytes).map(|()| After::Written),
         Fixture::OrphanedChild => Ok(then_report(leave_own_orphan(attempt))),

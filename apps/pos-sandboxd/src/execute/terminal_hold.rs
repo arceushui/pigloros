@@ -5,10 +5,9 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use super::{
-    finish_kill, instant_at_monotonic, release_unit, sigkill, with_removal, AttemptEnding,
-    AttemptExecution, Bound, CancelSignal, ExecuteError, ExecuteFailure, ExecuteJob, Failure,
-    LaunchBarrier, NetworkEvidence, PrepareUnit, ReleasedUnit, SubmissionGuard, UnitHost as _,
-    UnitState,
+    instant_at_monotonic, release_unit, with_removal, AttemptEnding, AttemptExecution, Bound,
+    CancelSignal, ExecuteError, ExecuteFailure, ExecuteJob, Failure, LaunchBarrier,
+    NetworkEvidence, PrepareUnit, ReleasedUnit, SubmissionGuard, UnitHost as _, UnitState,
 };
 use crate::network_removal::RemovalReport;
 use crate::terminal_capture::{
@@ -162,7 +161,7 @@ impl SystemdTransientUnitTransport {
         let ReleasedUnit {
             active,
             started,
-            mut cgroup,
+            cgroup,
             evidence,
             bound,
             store,
@@ -190,7 +189,7 @@ impl SystemdTransientUnitTransport {
         let mut unit_state = UnitState::KillFailed;
         let outcome = match decision.capture {
             Ok(capture) => {
-                let settle_by = decision.deadlines.settle_cutoff(capture.retired_at, grace);
+                let settle_by = decision.deadlines.handoff_cutoff(capture.retired_at, grace);
                 let empty = prove_empty(&cgroup, settle_by).await;
                 workers.ended.send_replace(Some(empty.is_ok()));
                 match empty {
@@ -209,13 +208,12 @@ impl SystemdTransientUnitTransport {
                 }
             }
             Err(error) => {
-                let call = bounds
-                    .call
-                    .min(grace.saturating_duration_since(Instant::now()) / 2);
-                if sigkill(self, unit, call).await {
+                let now = Instant::now();
+                let kill_by = decision.deadlines.handoff_cutoff(now, now + bounds.call);
+                if matches!(by(kill_by, self.kill(unit.clone())).await, Ok(Ok(()))) {
                     unit_state = UnitState::Killed;
                 }
-                finish_kill(self, unit, Some(&mut cgroup), call).await;
+                cgroup.kill_all().ok();
                 Err(error)
             }
         };

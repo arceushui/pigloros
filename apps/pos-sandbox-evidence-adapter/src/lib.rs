@@ -73,6 +73,7 @@ pub const MODES: &[(&str, Mode)] = &[
         Mode::Fixture(Fixture::OversizedOutput(0)),
     ),
     ("adapter-crash", Mode::Fixture(Fixture::AdapterCrash)),
+    ("adapter-signal", Mode::Fixture(Fixture::AdapterSignal)),
     ("malformed-output", Mode::Fixture(Fixture::MalformedOutput)),
     ("idle", Mode::Fixture(Fixture::Idle(0))),
 ];

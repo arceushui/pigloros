@@ -212,7 +212,8 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
     files.update(case_files())
     files.update(executable_files(architecture))
     files.update(network_files())
-    files.update(daemon_files())
+    for name in ("start", "nonzero-exit", "signal", "straggler", "runtime-timeout"):
+        files.update(daemon_files(name))
     for pid, exe, environ in (
         ("310", DAEMON, b"LANG=C.UTF-8\0NOTIFY_SOCKET=/run/systemd/notify\0"),
         ("311", WORKER, b"LANG=C.UTF-8\0MOUNTFS_FIXED_WORKER=1\0"),
@@ -583,11 +584,27 @@ ATTEMPT_JOURNAL = (
 )
 
 
-def daemon_files() -> dict[str, bytes | str]:
-    base = "guest/daemon/start"
+def daemon_files(case: str) -> dict[str, bytes | str]:
+    base = f"guest/daemon/{case}"
     raw = {name: name.encode() for name in
            ("agr1", "rqe1", "koe1", "spr1", "spy1", "ready1", "release1", "sau1-0", "sau1-1")}
     raw["tme2"] = encode_tme2_fixture({(13,): [0, 1, 0], (28,): None})
+    report = EXECUTE_REPORT
+    journal = ATTEMPT_JOURNAL
+    if case in {"nonzero-exit", "signal", "runtime-timeout"}:
+        code, service = {
+            "nonzero-exit": (8, "exit-code"), "signal": (8, "signal"), "runtime-timeout": (6, "timeout"),
+        }[case]
+        report = (report.replace("outcome\tCompleted", "outcome\tUnavailableAfterAdmission")
+                  .replace("events\t11,12", f"events\t11,12,{code}")
+                  .replace(f"output\t6\t{D1}\n", f"raw\tsau1\t2\t{D1}\n"))
+        journal = journal.replace("Deactivated successfully.", f"Failed with result '{service}'.")
+        raw["sau1-2"] = b"sau1-2"
+        if case == "runtime-timeout":
+            raw["tme2"] = encode_tme2_fixture()
+        else:
+            result = [5, 2, 9] if case == "signal" else [4, 1, 70]
+            raw["tme2"] = encode_tme2_fixture({(13,): result, (28,): None})
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
@@ -601,11 +618,11 @@ def daemon_files() -> dict[str, bytes | str]:
         f"{base}/runtime-properties": RUNTIME_PROPERTIES, f"{base}/runtime-exe": PROVIDER_BINARY + "\n",
         f"{base}/runtime-credentials": RUNTIME_CREDENTIALS,
         f"{base}/runtime-tree": RUNTIME_TREE, f"{base}/runtime-log": RUNTIME_LOG,
-        f"{base}/execute-report": EXECUTE_REPORT + "".join(
+        f"{base}/execute-report": report + "".join(
             f"bundle-record\t{name}\t{hashlib.sha256(content).hexdigest()}\n" for name, content in raw.items()),
         f"{base}/execute-stderr": "",
         **{f"{base}/execute-bundle/{name}": content for name, content in raw.items()},
-        f"{base}/execute-status": "0\n", f"{base}/attempt-journal": ATTEMPT_JOURNAL,
+        f"{base}/execute-status": "0\n", f"{base}/attempt-journal": journal,
         f"{base}/exchange-journal": "", f"{base}/executable-diagnostics": "",
         f"{base}/leftover-mounts": "",
         f"{base}/leftover-umount-failures": "",
@@ -1608,6 +1625,29 @@ class EvidenceTests(unittest.TestCase):
     def test_the_execute_evidence_is_the_selectors_own_observation(self):
         execution = self.verdict()["provider_runtime"]["start"]["execution"]
         self.assertEqual(execution, {"outcome": "Completed", "events": "11,12"})
+
+    def test_the_runtime_timeout_fixture_requires_the_independently_validated_proof(self):
+        base = "guest/daemon/runtime-timeout"
+        execution = self.verdict()["provider_runtime"]["runtime-timeout"]["execution"]
+        self.assertEqual(execution, {"outcome": "UnavailableAfterAdmission", "events": "11,12,6"})
+
+        def substitute(files, replacement):
+            record = f"{base}/execute-bundle/tme2"
+            report = f"{base}/execute-report"
+            old_digest = hashlib.sha256(files[record]).hexdigest()
+            new_digest = hashlib.sha256(replacement).hexdigest()
+            files[report] = files[report].replace(
+                f"bundle-record\ttme2\t{old_digest}", f"bundle-record\ttme2\t{new_digest}")
+            files[record] = replacement
+
+        cases = (
+            (encode_tme2_fixture({(28,): None}), "released timeout proof"),
+            (encode_tme2_fixture({(13,): [0, 1, 0], (28,): None}), "does not match the execute fixture"),
+            (encode_tme2_fixture({(24, 2): 25_000_000_000}), "cleanup are out of order"),
+        )
+        for record, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(checker.EvidenceError, error):
+                self.verdict(change=lambda files, record=record: substitute(files, record))
 
     def test_a_leaked_mount_or_a_failed_detach_fails_closed(self):
         base = "guest/daemon/start"

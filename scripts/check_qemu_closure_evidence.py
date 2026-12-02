@@ -193,7 +193,14 @@ NETWORK_PROBE_FILES = {"netns", "links", "addrs", "routes4", "routes6"}
 # is later work. These rows are the ones R11 5.2 lists, and `Result` after the stop is read
 # from the journal, because the unit is collected (CollectMode=inactive-or-failed) once it
 # stops.
-DAEMON_CASES = ("start",)
+EXECUTE_CASES = {
+    "start": ("Completed", None, "Deactivated successfully."),
+    "nonzero-exit": ("UnavailableAfterAdmission", "8", "Failed with result 'exit-code'."),
+    "signal": ("UnavailableAfterAdmission", "8", "Failed with result 'signal'."),
+    "straggler": ("Completed", None, "Deactivated successfully."),
+    "runtime-timeout": ("UnavailableAfterAdmission", "6", "Failed with result 'timeout'."),
+}
+DAEMON_CASES = tuple(EXECUTE_CASES)
 DAEMON_STAGE_FILES = {"stage-report", "stage-stderr", "stage-status", "start-status", "stop-status",
                       "start-stderr", "launcher-sha256", "launcher-program-headers", "fb-tunnels-sysctl"}
 # `start-state` and `start-journal` are diagnostics: required to exist, and read only to explain
@@ -231,7 +238,7 @@ EXECUTE_DIGESTS = ("rqe1", "koe1", "termination", "agr1")
 EXECUTE_RAW = ("agr1", "spr1", "spy1")
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 # A Completed SPY1 has exactly the ReadyV1 and ReleaseV1 events, in that order.
-COMPLETED_EVENTS = ("11", "12")
+RELEASED_EVENTS = ("11", "12")
 # PID 1's line for the exact attempt unit derived from the SPY1 identity.
 # "Deactivated successfully" is what systemd v260.5 says for Result=success.
 PROVIDER_BINARY_PATH = re.compile(r"/var/lib/pigloros/sandbox/providers/[0-9a-f]{64}")
@@ -1459,20 +1466,22 @@ def execute_observations(report: list[str]) -> dict[tuple[str, ...], list[str]]:
 
 
 def check_execute(evidence: Evidence, base: str, name: str) -> dict:
-    """The selector client saw a Completed attempt, ReadyV1 and ReleaseV1, and nonzero digests."""
+    """Bind the case's signed selector outcome and the manager's result to one attempt."""
+    expected_outcome, terminal_code, journal_result = EXECUTE_CASES[name]
+    expected_events = RELEASED_EVENTS if terminal_code is None else (*RELEASED_EVENTS, terminal_code)
     report = evidence.text(f"{base}/execute-report").splitlines()
     if evidence.line(f"{base}/execute-status") != "0" or report[:1] != ["execute\texecuted"]:
         raise EvidenceError(f"the {name} execute exchange did not execute: {report[:1]}; stderr: "
                             f"{evidence.text(f'{base}/execute-stderr').strip()[:400]!r}")
     seen = execute_observations(report)
-    if seen.get(("outcome",)) != ["Completed"]:
-        raise EvidenceError(f"the {name} attempt outcome is {seen.get(('outcome',))}, not Completed")
+    if seen.get(("outcome",)) != [expected_outcome]:
+        raise EvidenceError(f"the {name} attempt outcome is {seen.get(('outcome',))}, not {expected_outcome}")
     for ordinal in ("ready1", "release1"):
         if seen.get((ordinal,)) != ["present"]:
             raise EvidenceError(f"the {name} receipt has no {ordinal}: {seen.get((ordinal,))}")
     events = seen.get(("events",))
-    if events != [",".join(COMPLETED_EVENTS)]:
-        raise EvidenceError(f"the {name} Completed execute report has invalid lifecycle events")
+    if events != [",".join(expected_events)]:
+        raise EvidenceError(f"the {name} execute report has invalid lifecycle events")
     for key in EXECUTE_DIGESTS + tuple(("raw", raw) for raw in EXECUTE_RAW):
         key = (key,) if isinstance(key, str) else key
         value = seen.get(key, [""])
@@ -1481,37 +1490,38 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     sau1_keys = [key for key in seen if key[:2] == ("raw", "sau1")]
     if not sau1_keys:
         raise EvidenceError(f"the {name} execute report names no SAU1 record or no events")
-    if {key[2] for key in sau1_keys} != {str(index) for index in range(len(COMPLETED_EVENTS))}:
+    if {key[2] for key in sau1_keys} != {str(index) for index in range(len(expected_events))}:
         raise EvidenceError(f"the {name} execute report needs one raw SAU1 record per event in order")
     for key in sau1_keys:
         value = seen[key]
         if len(value) != 1 or not HEX_DIGEST.fullmatch(value[0]) or value[0] == "0" * 64:
             raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
     output = seen.get(("output",))
-    if output is None or output[0] == "0":
+    if terminal_code is None and (output is None or output[0] == "0"):
         raise EvidenceError(f"the {name} Completed fixture has no nonempty output")
+    if terminal_code is not None and output is not None:
+        raise EvidenceError(f"the {name} failed fixture has signed output")
     attempt = seen.get(("attempt",))
     if attempt is None or attempt[0] == "0" * 32:
         raise EvidenceError(f"the {name} execute report has no valid attempt identity")
     if seen.get(("bundle",)) != ["verified"]:
         raise EvidenceError(f"the {name} selector did not verify the terminal bundle")
-    check_execute_bundle(evidence, base, seen)
+    check_execute_bundle(evidence, base, seen, len(expected_events), name == "runtime-timeout")
     unit = f"pigloros-attempt-{attempt[0]}.service"
-    deactivated = re.compile(
-        rf"^\[[^\]]+\] \S+ systemd\[1\]: {re.escape(unit)}: Deactivated successfully\.$", re.M
+    observation = re.compile(
+        rf"^\[[^\]]+\] \S+ systemd\[1\]: {re.escape(unit)}: {re.escape(journal_result)}$", re.M
     )
-    if not deactivated.search(evidence.text(f"{base}/attempt-journal")):
-        raise EvidenceError(
-            f"the {name} attempt unit {unit} has no Deactivated successfully line from systemd[1]"
-        )
-    return {"outcome": "Completed", "events": events[0]}
+    if not observation.search(evidence.text(f"{base}/attempt-journal")):
+        raise EvidenceError(f"the {name} attempt unit {unit} has no {journal_result.removesuffix('.')} line from systemd[1]")
+    return {"outcome": expected_outcome, "events": events[0]}
 
 
-def check_execute_bundle(evidence: Evidence, base: str, observations: dict) -> None:
+def check_execute_bundle(evidence: Evidence, base: str, observations: dict,
+                         audit_count: int, expect_timeout: bool) -> None:
     path = f"{base}/execute-bundle"
     directory = evidence.root / path
-    expected = {"agr1", "rqe1", "koe1", "tme2", "spr1", "spy1", "ready1", "release1",
-                "sau1-0", "sau1-1"}
+    expected = {"agr1", "rqe1", "koe1", "tme2", "spr1", "spy1", "ready1", "release1"}
+    expected.update(f"sau1-{index}" for index in range(audit_count))
     if not directory.is_dir() or {entry.name for entry in directory.iterdir()} != expected:
         raise EvidenceError("the execute bundle is incomplete or contains unexpected records")
     hashes = {key[1]: values for key, values in observations.items() if key[0] == "bundle-record"}
@@ -1528,8 +1538,8 @@ def check_execute_bundle(evidence: Evidence, base: str, observations: dict) -> N
         timed_out = check_timeout_proof(records["tme2"])
     except TimeoutProofError as error:
         raise EvidenceError(f"the execute bundle has invalid TME2 timeout evidence: {error}") from error
-    if timed_out:
-        raise EvidenceError("the Completed execute fixture has runtime timeout proof")
+    if timed_out != expect_timeout:
+        raise EvidenceError("the TME2 timeout proof does not match the execute fixture")
 
 
 def check_daemon_case(evidence: Evidence, name: str) -> dict:

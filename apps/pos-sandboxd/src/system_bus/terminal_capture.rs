@@ -37,8 +37,8 @@ impl TerminalDeadlines {
             .then_some(cutoff)
     }
 
-    pub(crate) fn settle_cutoff(self, retired: Instant, earlier: Instant) -> Instant {
-        self.half_grace_after(retired).min(earlier)
+    pub(crate) fn handoff_cutoff(self, start: Instant, earlier: Instant) -> Instant {
+        self.half_grace_after(start).min(earlier)
     }
 
     pub(crate) const fn cleanup(self) -> AttemptCleanupDeadlines {
@@ -338,11 +338,11 @@ mod tests {
         );
         assert_eq!(deadlines.capture_cutoff(anchor), None);
         assert_eq!(
-            deadlines.settle_cutoff(anchor + at(39), anchor + at(81)),
+            deadlines.handoff_cutoff(anchor + at(39), anchor + at(81)),
             anchor + at(60)
         );
         assert_eq!(
-            deadlines.settle_cutoff(anchor + at(39), anchor + at(50)),
+            deadlines.handoff_cutoff(anchor + at(39), anchor + at(50)),
             anchor + at(50)
         );
         assert_eq!(
