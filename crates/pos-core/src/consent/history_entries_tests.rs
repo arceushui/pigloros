@@ -196,6 +196,8 @@ fn revocation_events_must_decode_and_name_their_own_coordinates() -> TestResult 
     let authority = ConsentAuthority::new();
     let timeline = TimelineId::new();
     let policy = policy();
+    restore_grant(&authority, timeline, policy)?;
+    let token = session_token(&authority, timeline, policy.subject_id)?;
     let malformed = event(
         EVENT_TYPE_CONSENT_REVOKED_V1,
         policy.subject_id,
@@ -215,12 +217,25 @@ fn revocation_events_must_decode_and_name_their_own_coordinates() -> TestResult 
     let refused = authority.restore_from_history_entries(timeline, &entries);
     assert_eq!(refused, Err(ConsentCodecError::HistoryCoordinateMismatch));
 
+    let mut foreign = revocation_event(&policy, 9)?;
+    foreign.entity = EntityId::new();
+    let entries = [
+        ConsentHistoryEntry::Grant(policy),
+        ConsentHistoryEntry::Event(&foreign),
+    ];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::HistoryCoordinateMismatch));
+    let unfenced = authority.validate_on_timeline(timeline, &token, 100, 0);
+    assert_eq!(unfenced, Ok(()));
+
     let aligned = revocation_event(&policy, 9)?;
     let entries = [
         ConsentHistoryEntry::Grant(policy),
         ConsentHistoryEntry::Event(&aligned),
     ];
     authority.restore_from_history_entries(timeline, &entries)?;
+    let fenced = authority.validate_on_timeline(timeline, &token, 100, 0);
+    assert_eq!(fenced, Err(ConsentError::Revoked));
     Ok(())
 }
 

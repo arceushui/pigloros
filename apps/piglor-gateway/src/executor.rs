@@ -1799,6 +1799,7 @@ impl StoreExecutor {
     ) -> Result<Timeline, StoreExecutorError> {
         submit!(self, |reply| Command::Create { name, owner, reply })
     }
+    #[cfg(test)]
     pub(crate) async fn read(
         &self,
         timeline: TimelineId,

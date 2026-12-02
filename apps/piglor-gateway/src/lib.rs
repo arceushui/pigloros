@@ -1025,41 +1025,58 @@ mod coverage_tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     async fn privileged_geographic_admission_refuses_a_revoked_grant() {
-        let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("geo-revocation-fence").test_ok();
-        let entity = EntityId::new();
-        let gateway = Gateway::new_with_geo_location_admission(store);
-        let token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
-        gateway
-            .issue_consent_revocation(
-                &timeline.id().to_string(),
-                ConsentRevokedV1 {
-                    subject_id: entity,
-                    grantee_id: token.grantee_id(),
-                    grant_seq: token.grant_seq(),
-                    fence_seq: 1,
-                },
-            )
-            .await
-            .test_ok();
-        let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
-            timeline.id(),
-            entity,
-            CanonicalBytes::from_static(b"revoked-geo-payload"),
-            1,
-            ([1; 32], 1, [2; 32]),
-            (1, false, 0),
-            ([4; 32], [5; 32]),
-        ));
-        assert!(matches!(
-            gateway
+        for revoked in [false, true] {
+            let mut store = MemoryStore::default();
+            let timeline = store.create_timeline("geo-revocation-fence").test_ok();
+            let entity = EntityId::new();
+            store
+                .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
+                    timeline.id(),
+                    entity,
+                    GeoLocationAdmissionFenceV1::new(7, ([1; 32], 8, [2; 32]), (1, false, 9)),
+                    [42; 32],
+                ))
+                .test_ok();
+            let gateway = Gateway::new_with_geo_location_admission(store);
+            let token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
+            if revoked {
+                gateway
+                    .issue_consent_revocation(
+                        &timeline.id().to_string(),
+                        ConsentRevokedV1 {
+                            subject_id: entity,
+                            grantee_id: token.grantee_id(),
+                            grant_seq: token.grant_seq(),
+                            fence_seq: 1,
+                        },
+                    )
+                    .await
+                    .test_ok();
+            }
+            let input = GeoLocationAdmissionInputV1::new(
+                timeline.id(),
+                entity,
+                CanonicalBytes::from_static(b"geo-payload"),
+                7,
+                ([1; 32], 8, [2; 32]),
+                (1, false, 10),
+                ([4; 32], [5; 32]),
+            );
+            let request = GeoLocationAdmissionRequestV1::from_input(input);
+            let admitted = gateway
                 .admit_geo_location_with_consent(request, &token, 0)
-                .await,
-            Err(GatewayError::Consent(ConsentError::Revoked))
-        ));
-        drop(gateway);
+                .await;
+            if revoked {
+                assert!(matches!(
+                    admitted,
+                    Err(GatewayError::Consent(ConsentError::Revoked))
+                ));
+            } else {
+                assert!(admitted.test_ok().is_accepted());
+            }
+            drop(gateway);
+        }
     }
 
     #[tokio::test]

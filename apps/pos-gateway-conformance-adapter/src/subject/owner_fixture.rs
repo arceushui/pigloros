@@ -69,7 +69,7 @@ pub(super) fn record_owner_grants(
                                     sign_timeline_event_for_registered_role(
                                         authorized, &material, envelope, payload,
                                     )
-                                    .map_err(|error| CoreError::Storage(error.to_string()))
+                                    .or(Err(CoreError::SignatureVerificationFailed))
                                 };
                             sender
                                 .append_timeline_signed_authorized(

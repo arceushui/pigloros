@@ -27,7 +27,8 @@ type RangeResult = Result<TimelineSignedRangeReportV1, CoreError>;
 type RangeVerifier<'a> = dyn FnMut(SeqRange, &[Event], &Anchors) -> RangeResult + 'a;
 
 /// One committed Event of a consent Timeline after the verified read.
-pub(crate) enum ConsentHistoryItem {
+#[derive(Clone, Debug)]
+pub enum ConsentHistoryItem {
     /// A grant whose Event verified, with its structurally decoded policy.
     Grant(Event, ConsentPolicyV2),
     /// Any other Event, which the authority decodes itself.
@@ -35,6 +36,13 @@ pub(crate) enum ConsentHistoryItem {
 }
 
 impl ConsentHistoryItem {
+    /// The committed Event of the item.
+    pub(crate) const fn event(&self) -> &Event {
+        match self {
+            Self::Grant(event, _) | Self::Other(event) => event,
+        }
+    }
+
     /// The Event and clear policy of a verified grant.
     pub(crate) const fn grant(&self) -> Option<(&Event, &ConsentPolicyV2)> {
         match self {

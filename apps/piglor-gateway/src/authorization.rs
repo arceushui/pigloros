@@ -12,8 +12,8 @@ use pos_core::{
     AuthorizationDenialEvidenceV1, AuthorizationDenialRecordV1, AuthorizationDenialScopeV1,
     AuthorizationDenialSuppressionV1, AuthorizationExpiryV1, AuthorizationOutcomeV1,
     AuthorizationRequestDraftV1, AuthorizationRequestV1, CapabilityScopeV1, ConsentEvidenceV1,
-    EntityId, Event, EventId, Hash, PersistedAuthorityV1, PluginId, PrincipalRefV1, Seq,
-    TimelineId, WallTime,
+    EntityId, EventId, Hash, PersistedAuthorityV1, PluginId, PrincipalRefV1, Seq, TimelineId,
+    WallTime,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -22,6 +22,8 @@ use std::{
 };
 use thiserror::Error;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as AsyncRwLock};
+
+use crate::consent_read::ConsentHistoryItem;
 
 mod consent;
 pub mod revocation;
@@ -780,8 +782,8 @@ pub struct GatewayConsentRecordV1 {
     pub chains: Vec<PersistedAuthorityV1>,
     /// The consent Timeline head.
     pub head: Seq,
-    /// The consent Timeline's Events through `head`, once read.
-    pub events: Option<Vec<Event>>,
+    /// The consent Timeline's verified history through `head`, once read.
+    pub events: Option<Vec<ConsentHistoryItem>>,
 }
 
 /// The authority a host decides with: its recorded chain, the consent-bound

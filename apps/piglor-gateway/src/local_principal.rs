@@ -76,11 +76,11 @@ use pos_core::{
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, AuthorityTrustRootSealV1, AuthorityViewV1,
     CanonicalBytes, CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1,
     CapabilityScopeV1, ConsentGrantRefDraftV1, ConsentGrantRefV1, ConsentGrantStatusV1,
-    ConsentPolicyV2, ConsentRevokedV1, EntityId, Event, EventReadBounds, Hash,
-    PersistedAuthorityV1, PrincipalRefV1, Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1, MAX_CAPABILITY_CONSENT_REFERENCES, MAX_CONSENT_HISTORY_EVENTS,
+    ConsentPolicyV2, ConsentRevokedV1, EntityId, EventReadBounds, Hash, PersistedAuthorityV1,
+    PrincipalRefV1, Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_REVOKED_V1,
+    MAX_CAPABILITY_CONSENT_REFERENCES, MAX_CONSENT_HISTORY_EVENTS,
 };
-use pos_crypto::consent_v2::{consent_purpose_digest, consent_purpose_plaintext, ConsentGrantedV2};
+use pos_crypto::consent_v2::{consent_purpose_digest, consent_purpose_plaintext};
 use pos_local_erasure_loader::local_principal::{
     derived_hash, derived_timeline, local_principal_authority_timeline, local_principal_grant_id,
 };
@@ -198,7 +198,8 @@ pub struct LocalConsentDraftV1 {
 }
 
 /// The clear terms and purpose digest the owner's grant of one consent must
-/// carry.
+/// carry; it grants no modality, geographic floor, Fork, retention or expiry
+/// beyond what the Local Principal's consent records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ExpectedConsentV1 {
     subject: EntityId,
@@ -213,6 +214,11 @@ impl ExpectedConsentV1 {
             && policy.grantee_id == self.grantee
             && policy.export_permitted == self.export_permitted
             && policy.purpose_digest == self.purpose_digest
+            && policy.modalities == 0
+            && policy.min_geo_resolution == 0
+            && !policy.fork_permitted
+            && policy.retention_days == 0
+            && policy.expiry_secs == 0
     }
 }
 
@@ -553,7 +559,7 @@ fn expected_consents(
                         &purpose,
                     ),
                 })
-                .map_err(|_| LocalPrincipalErrorV1::Invalid)
+                .or(Err(LocalPrincipalErrorV1::Invalid))
         })
         .collect()
 }
@@ -606,7 +612,7 @@ impl ConsentPlanV1 {
                     })
                     .map(|(_, registry)| ConsentedV1 { grants, registry })
             })
-            .map_err(|_| LocalPrincipalErrorV1::Invalid)
+            .or(Err(LocalPrincipalErrorV1::Invalid))
     }
 
     /// The owner's grants of `items` when they are exactly the document's
@@ -648,6 +654,11 @@ fn consent_commit(
         .map_err(|_| LocalPrincipalErrorV1::Conflict)
         .and_then(|_| plan.stored_grants(items))
         .and_then(|stored| plan.consented(&provision.grant, &stored))
+        .and_then(|consented| {
+            local_consents(&consented.grants, items)
+                .map(|_| consented)
+                .ok_or(LocalPrincipalErrorV1::Conflict)
+        })
 }
 
 /// The consent Timeline's verified history, empty when the store does not
@@ -661,7 +672,7 @@ fn recorded_history(
     let timeline = local_principal_consent_timeline();
     host.command_sender()
         .and_then(|mut sender| sender.records_timeline(timeline))
-        .map_err(|_| LocalPrincipalErrorV1::Unavailable)
+        .or(Err(LocalPrincipalErrorV1::Unavailable))
         .and_then(|recorded| {
             if recorded {
                 host_consent_history(host, timeline, consent_bounds())
@@ -674,37 +685,29 @@ fn recorded_history(
 
 /// Run the next phase of `provision` in the store `host` owns.
 ///
-/// A document without consents commits its root grant. A document with
+/// A store whose consent Timeline is empty or absent takes the first phase: a
+/// document without consents commits its root grant, and a document with
 /// consents commits its root grant and opens the consent Timeline until the
-/// owner's grants exist, and then commits the consent-bound grants. Every
-/// phase is an exact retry of itself.
+/// owner's grants exist. A store whose consent Timeline holds Events takes
+/// the second phase, which commits the consent-bound grants of a document
+/// with consents and refuses a document without. Every phase is an exact
+/// retry of itself.
 ///
 /// # Errors
 /// Returns an error when the consent Timeline cannot be read, the owner's
-/// grants do not verify or are not the document's, or the store cannot
-/// commit; nothing is written for the grants then.
+/// grants do not verify or are not the document's, the Timeline holds
+/// anything else, or the store cannot commit; nothing is written for the
+/// grants then.
 pub(crate) fn provision_next_phase(
     host: &mut ErasureExecutionHostV1,
     provision: &LocalPrincipalProvisionV1,
 ) -> io::Result<()> {
-    match &provision.consent {
-        None => commit_root(host, provision),
-        Some(plan) => next_consent_phase(host, provision, plan),
-    }
-}
-
-/// The next phase of a document with consents: the first until the owner's
-/// grants are recorded, the second after.
-fn next_consent_phase(
-    host: &mut ErasureExecutionHostV1,
-    provision: &LocalPrincipalProvisionV1,
-    plan: &ConsentPlanV1,
-) -> io::Result<()> {
     let items = recorded_history(host).map_err(io::Error::other)?;
-    if items.iter().any(|item| item.grant().is_some()) {
-        commit_consented(host, provision, plan, &items)
-    } else {
-        open_consent_timeline(host).and_then(|()| commit_root(host, provision))
+    match (&provision.consent, items.is_empty()) {
+        (None, true) => commit_root(host, provision),
+        (Some(_), true) => open_consent_timeline(host).and_then(|()| commit_root(host, provision)),
+        (Some(plan), false) => commit_consented(host, provision, plan, &items),
+        (None, false) => Err(io::Error::other(LocalPrincipalErrorV1::Conflict)),
     }
 }
 
@@ -1273,7 +1276,10 @@ type ReplayedConsentV1<'a> = (GatewayConsentV1, Hash, &'a CapabilityGrantV1);
 /// sequence of an earlier grant (a later revocation of a revoked consent
 /// keeps the first fence); every grant's consent is granted. Anything else
 /// is refused.
-fn local_consents(grants: &[CapabilityGrantV1], events: &[Event]) -> Option<GatewayConsentsV1> {
+fn local_consents(
+    grants: &[CapabilityGrantV1],
+    items: &[ConsentHistoryItem],
+) -> Option<GatewayConsentsV1> {
     grants
         .first()
         .and_then(|grant| grant.scope().subject_ids().first().copied())
@@ -1283,33 +1289,32 @@ fn local_consents(grants: &[CapabilityGrantV1], events: &[Event]) -> Option<Gate
                 .all(|grant| grant.scope().subject_ids() == [*subject])
         })
         .and_then(|subject| {
-            events
+            items
                 .iter()
-                .try_fold(Vec::new(), |consents, event| {
-                    replay_consent_event(consents, grants, subject, event)
+                .try_fold(Vec::new(), |consents, item| {
+                    replay_consent_event(consents, grants, subject, item)
                 })
                 .and_then(|consents| {
-                    let head = events.last().map_or(Seq::ZERO, |event| event.seq);
+                    let head = items.last().map_or(Seq::ZERO, |item| item.event().seq);
                     consent_state(grants.len(), subject, head, consents)
                 })
         })
 }
 
-/// `consents` after the consent Timeline Event `event` of `subject`.
+/// `consents` after the verified consent Timeline item `item` of `subject`.
 fn replay_consent_event<'a>(
     mut consents: Vec<ReplayedConsentV1<'a>>,
     grants: &'a [CapabilityGrantV1],
     subject: EntityId,
-    event: &Event,
+    item: &ConsentHistoryItem,
 ) -> Option<Vec<ReplayedConsentV1<'a>>> {
+    let event = item.event();
     let own = |entity: EntityId, seq: u64| {
         event.entity == subject && entity == subject && seq == event.seq.as_u64()
     };
-    match event.event_type.as_str() {
-        EVENT_TYPE_CONSENT_GRANTED_V1 => ConsentGrantedV2::from_bytes(event.payload.as_slice())
-            .ok()
-            .map(|granted| *granted.policy())
-            .filter(|granted| own(granted.subject_id, granted.grant_seq))
+    match item {
+        ConsentHistoryItem::Grant(_, granted) => own(granted.subject_id, granted.grant_seq)
+            .then_some(granted)
             .and_then(|granted| {
                 let id = consent_id(&event.payload);
                 grants
@@ -1330,28 +1335,32 @@ fn replay_consent_event<'a>(
                         consents
                     })
             }),
-        EVENT_TYPE_CONSENT_REVOKED_V1 => ConsentRevokedV1::decode(&event.payload)
-            .ok()
-            .filter(|revoked| own(revoked.subject_id, revoked.fence_seq))
-            .and_then(|revoked| {
-                consents
-                    .iter_mut()
-                    .find(|(consent, _, _)| {
-                        consent.grant_seq().as_u64() == revoked.grant_seq
-                            && consent.grantee() == revoked.grantee_id
-                    })
-                    .map(|(consent, _, _)| {
-                        if consent.revocation().is_none() {
-                            *consent = consent.revoked_by(GatewayConsentRevocationV1::new(
-                                event.id,
-                                event.seq,
-                                event.correlation_id,
-                            ));
-                        }
-                    })
-            })
-            .map(|()| consents),
-        _ => None,
+        ConsentHistoryItem::Other(_)
+            if event.event_type.as_str() == EVENT_TYPE_CONSENT_REVOKED_V1 =>
+        {
+            ConsentRevokedV1::decode(&event.payload)
+                .ok()
+                .filter(|revoked| own(revoked.subject_id, revoked.fence_seq))
+                .and_then(|revoked| {
+                    consents
+                        .iter_mut()
+                        .find(|(consent, _, _)| {
+                            consent.grant_seq().as_u64() == revoked.grant_seq
+                                && consent.grantee() == revoked.grantee_id
+                        })
+                        .map(|(consent, _, _)| {
+                            if consent.revocation().is_none() {
+                                *consent = consent.revoked_by(GatewayConsentRevocationV1::new(
+                                    event.id,
+                                    event.seq,
+                                    event.correlation_id,
+                                ));
+                            }
+                        })
+                })
+                .map(|()| consents)
+        }
+        ConsentHistoryItem::Other(_) => None,
     }
 }
 
@@ -1426,8 +1435,8 @@ fn consent_reference_of(
     })
 }
 
-/// The ADR-059 identity of the consent whose stored
-/// `consent.granted.v1` payload is `payload`.
+/// The identity of the consent whose stored `consent.granted.v1` payload is
+/// `payload`.
 fn consent_id(payload: &CanonicalBytes) -> Hash {
     Hash::from_bytes(blake3::derive_key(
         "pigloros gateway local consent v1",
@@ -1672,7 +1681,8 @@ mod tests {
     use piglor_ledger::LedgerView;
     use pos_core::{
         store::EventStore, AuthorityViewV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-        ErasureContainmentGateV1, ErasureRecoveryLimitsV1, KeyRegistryStateV1, Kind, SeqRange,
+        ErasureContainmentGateV1, ErasureRecoveryLimitsV1, Event, KeyRegistryStateV1, Kind,
+        SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
     };
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
@@ -4324,6 +4334,81 @@ mod tests {
         Ok(())
     }
 
+    /// The refusal text of `result`, or `Ok` for a commit.
+    fn refusal(result: io::Result<()>) -> Result<(), String> {
+        result.map_err(|error| error.to_string())
+    }
+
+    /// The text of the refusal `expected` names, `Ok` for none.
+    fn refusal_of(expected: Option<LocalPrincipalErrorV1>) -> Result<(), String> {
+        expected.map_or(Ok(()), |error| Err(error.to_string()))
+    }
+
+    /// The owner's signing key of a store at `path` as a ledger of the
+    /// consent Timeline.
+    fn consent_ledger(path: &str, owner: &Signer) -> TestResult<Ledger<SqliteStore>> {
+        let mut store = SqliteStore::open(path)?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        let mut registry = KeyRegistryStateV1::new();
+        registry.register_key(owner.registration())?;
+        store.save_key_registry(&registry)?;
+        Ok(Ledger {
+            store,
+            registry,
+            timeline: local_principal_consent_timeline(),
+        })
+    }
+
+    /// Append one owner-signed Event of the actor to the consent Timeline of
+    /// the store at `path`.
+    fn append_consent_event(path: &str, kind: &str, body: Vec<u8>) -> TestResult {
+        let owner = signer(OWNER, 1);
+        let mut ledger = consent_ledger(path, &owner)?;
+        flat(ledger.append(&owner, actor()?, kind, body))?;
+        Ok(())
+    }
+
+    /// The revocation of the consent granted at `grant_seq`, at the fence
+    /// after the three grants.
+    fn revocation_body(grant_seq: u64) -> TestResult<Vec<u8>> {
+        let revoked = ConsentRevokedV1 {
+            subject_id: actor()?,
+            grantee_id: actor()?,
+            grant_seq,
+            fence_seq: 4,
+        };
+        Ok(revoked.encode()?.as_slice().to_vec())
+    }
+
+    /// Whether the store at `path` records the chain of `kind`.
+    fn grant_recorded(path: &str, kind: LocalGrantKindV1) -> TestResult<bool> {
+        let chain = load_chain(&SqliteStore::open(path)?, kind)?;
+        Ok(chain.is_some())
+    }
+
+    /// Provision the first phase, record `policies` signed by `author` and
+    /// run the second phase: it commits exactly when `expected` is `None`,
+    /// and otherwise refuses with `expected` and writes nothing.
+    fn assert_second_phase(
+        provision: &LocalPrincipalProvisionV1,
+        (label, author, policies): (&str, Signer, Vec<ConsentPolicyV2>),
+        expected: Option<LocalPrincipalErrorV1>,
+    ) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        provision_on_host(&mut sqlite_host(&path)?, provision)?;
+        seed_grants(&path, &author, &policies)?;
+        let before = recorded_state(&path)?;
+        let committed = provision_on_host(&mut sqlite_host(&path)?, provision);
+        assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+        if expected.is_some() {
+            assert_eq!(recorded_state(&path)?, before, "{label}");
+            assert!(!grant_recorded(&path, LocalGrantKindV1::Consented(0))?);
+        }
+        Ok(())
+    }
+
     /// The second phase commits only the document's grants, in count and
     /// order, with its clear fields and purpose digests, verified against
     /// the registered owner; anything else is refused and writes nothing.
@@ -4342,9 +4427,15 @@ mod tests {
             policies[0].grant_seq = 1;
             policies[1].grant_seq = 2;
         };
-        for (label, author, policies, accepted) in [
-            ("the documented grants", owner(), documented.clone(), true),
-            ("a missing grant", owner(), with(&|p| p.truncate(2)), false),
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, author, policies, expected) in [
+            ("the documented grants", owner(), documented.clone(), None),
+            (
+                "a missing grant",
+                owner(),
+                with(&|p| p.truncate(2)),
+                conflict,
+            ),
             (
                 "an extra grant",
                 owner(),
@@ -4354,62 +4445,191 @@ mod tests {
                         ..p[0]
                     });
                 }),
-                false,
+                conflict,
             ),
-            ("another order", owner(), with(&swapped), false),
+            ("another order", owner(), with(&swapped), conflict),
             (
                 "a grant naming another sequence",
                 owner(),
                 with(&|p| p[0].grant_seq = 5),
-                false,
+                conflict,
             ),
             (
                 "another purpose digest",
                 owner(),
                 with(&|p| p[0].purpose_digest = [9; 32]),
-                false,
+                conflict,
             ),
             (
                 "another export permission",
                 owner(),
                 with(&|p| p[0].export_permitted = !p[0].export_permitted),
-                false,
+                conflict,
             ),
             (
                 "another subject",
                 owner(),
                 with(&|p| p[0].subject_id = EntityId::new()),
-                false,
+                conflict,
             ),
             (
                 "another grantee",
                 owner(),
                 with(&|p| p[0].grantee_id = EntityId::new()),
-                false,
+                conflict,
+            ),
+        ] {
+            assert_second_phase(&provision, (label, author, policies), expected)?;
+        }
+        Ok(())
+    }
+
+    /// A grant that carries a modality, a geographic floor, a Fork
+    /// permission, a retention bound or an expiry, or that another key than
+    /// the owner's signed, is refused by the second phase.
+    #[test]
+    fn the_second_phase_refuses_grants_with_other_terms() -> TestResult {
+        let provision = consented_provision()?;
+        let documented = documented_grants(&provision)?;
+        let with = |change: &dyn Fn(&mut Vec<ConsentPolicyV2>)| {
+            let mut policies = documented.clone();
+            change(&mut policies);
+            policies
+        };
+        let owner = || signer(OWNER, 1);
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, author, policies, expected) in [
+            ("the documented grants", owner(), documented.clone(), None),
+            (
+                "a modality",
+                owner(),
+                with(&|p| p[0].modalities = 1),
+                conflict,
             ),
             (
-                "an unregistered signer",
+                "a geographic floor",
+                owner(),
+                with(&|p| p[0].min_geo_resolution = 1),
+                conflict,
+            ),
+            (
+                "a Fork permission",
+                owner(),
+                with(&|p| p[0].fork_permitted = true),
+                conflict,
+            ),
+            (
+                "a retention bound",
+                owner(),
+                with(&|p| p[0].retention_days = 30),
+                conflict,
+            ),
+            (
+                "an expiry",
+                owner(),
+                with(&|p| p[0].expiry_secs = 60),
+                conflict,
+            ),
+            (
+                "a registered signer that is not the owner",
                 signer("someone-else", 1),
                 documented.clone(),
+                Some(LocalPrincipalErrorV1::Unavailable),
+            ),
+        ] {
+            assert_second_phase(&provision, (label, author, policies), expected)?;
+        }
+        Ok(())
+    }
+
+    /// The first phase of a document with consents runs only on an empty
+    /// consent Timeline, and the second only on the document's grants:
+    /// every other Event is refused, a revocation of a documented consent
+    /// excepted.
+    #[test]
+    fn other_consent_events_are_refused_in_both_phases() -> TestResult {
+        let provision = consented_provision()?;
+        let revoked = EVENT_TYPE_CONSENT_REVOKED_V1;
+        let note = || ("note.v1", b"note".to_vec());
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, seeded, extra, expected) in [
+            ("the documented grants only", true, None, None),
+            (
+                "a revocation of a documented consent",
+                true,
+                Some((revoked, revocation_body(1)?)),
+                None,
+            ),
+            ("a note after the grants", true, Some(note()), conflict),
+            (
+                "an unmatched revocation",
+                true,
+                Some((revoked, revocation_body(9)?)),
+                conflict,
+            ),
+            (
+                "a garbled revocation",
+                true,
+                Some((revoked, b"garbled".to_vec())),
+                conflict,
+            ),
+            ("a note before any grant", false, Some(note()), conflict),
+            (
+                "a revocation before any grant",
                 false,
+                Some((revoked, revocation_body(1)?)),
+                conflict,
             ),
         ] {
             let directory = tempfile::tempdir()?;
             let path = sqlite_path(&directory)?;
             bind_local(&path)?;
             provision_on_host(&mut sqlite_host(&path)?, &provision)?;
-            seed_grants(&path, &author, &policies)?;
-            let before = recorded_state(&path)?;
-            let committed = provision_on_host(&mut sqlite_host(&path)?, &provision);
-            assert_eq!(committed.is_ok(), accepted, "{label}");
-            if !accepted {
-                assert_eq!(recorded_state(&path)?, before, "{label}");
-                assert!(
-                    load_chain(&SqliteStore::open(&path)?, LocalGrantKindV1::Consented(0))?
-                        .is_none()
-                );
+            if seeded {
+                seed_owner_grants(&path, &provision)?;
             }
+            if let Some((kind, body)) = extra {
+                append_consent_event(&path, kind, body)?;
+            }
+            let committed = provision_on_host(&mut sqlite_host(&path)?, &provision);
+            assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+            let consented = grant_recorded(&path, LocalGrantKindV1::Consented(0))?;
+            assert_eq!(consented, expected.is_none(), "{label}");
         }
+        Ok(())
+    }
+
+    /// A document without consents runs only on a store whose consent
+    /// Timeline holds no Event, and a Timeline the erasure fence refuses is
+    /// unavailable.
+    #[test]
+    fn a_document_without_consents_refuses_a_consent_timeline_that_holds_events() -> TestResult {
+        let provision = served_provision()?;
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, grants, expected) in [
+            ("an empty consent Timeline", false, None),
+            ("recorded grants", true, conflict),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = sqlite_path(&directory)?;
+            bind_local(&path)?;
+            open_consent_timeline(&mut sqlite_host(&path)?)?;
+            if grants {
+                seed_owner_grants(&path, &consented_provision()?)?;
+            }
+            let committed = provision_next_phase(&mut sqlite_host(&path)?, &provision);
+            assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+            let root = grant_recorded(&path, LocalGrantKindV1::Root)?;
+            assert_eq!(root, expected.is_none(), "{label}");
+        }
+        let mut host = memory_host()?;
+        open_consent_timeline(&mut host)?;
+        host.freeze_timeline_for_test(local_principal_consent_timeline());
+        let frozen = provision_next_phase(&mut host, &provision);
+        assert_eq!(
+            refusal(frozen),
+            refusal_of(Some(LocalPrincipalErrorV1::Unavailable))
+        );
         Ok(())
     }
 
@@ -4417,40 +4637,32 @@ mod tests {
     /// not decode as one, is an integrity failure, never a fallback.
     #[test]
     fn an_undecodable_grant_is_refused_by_the_second_phase() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let path = sqlite_path(&directory)?;
-        bind_local(&path)?;
         let provision = consented_provision()?;
-        provision_on_host(&mut sqlite_host(&path)?, &provision)?;
-        let owner = signer(OWNER, 1);
-        let mut store = SqliteStore::open(&path)?;
-        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-        let mut registry = KeyRegistryStateV1::new();
-        registry.register_key(owner.registration())?;
-        store.save_key_registry(&registry)?;
-        let mut ledger = Ledger {
-            store,
-            registry,
-            timeline: local_principal_consent_timeline(),
-        };
-        flat(ledger.append(
-            &owner,
-            actor()?,
-            EVENT_TYPE_CONSENT_GRANTED_V1,
-            b"not a grant".to_vec(),
-        ))?;
-        drop(ledger);
-        assert!(provision_on_host(&mut sqlite_host(&path)?, &provision).is_err());
-        assert!(load_chain(&SqliteStore::open(&path)?, LocalGrantKindV1::Consented(0))?.is_none());
+        for (label, undecodable) in [
+            ("the documented grants", false),
+            ("an undecodable grant", true),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = sqlite_path(&directory)?;
+            bind_local(&path)?;
+            provision_on_host(&mut sqlite_host(&path)?, &provision)?;
+            seed_owner_grants(&path, &provision)?;
+            if undecodable {
+                let body = b"not a grant".to_vec();
+                append_consent_event(&path, EVENT_TYPE_CONSENT_GRANTED_V1, body)?;
+            }
+            let committed = provision_on_host(&mut sqlite_host(&path)?, &provision);
+            let expected = undecodable.then_some(LocalPrincipalErrorV1::Unavailable);
+            assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+            let consented = grant_recorded(&path, LocalGrantKindV1::Consented(0))?;
+            assert_eq!(consented, !undecodable, "{label}");
+        }
         Ok(())
     }
 
-    /// The consent-bound grants of `provision` and the owner's grants as
-    /// Events of the consent Timeline at sequences 1, 2, ...
-    fn consent_events(
-        provision: &LocalPrincipalProvisionV1,
-    ) -> TestResult<(Vec<CapabilityGrantV1>, Vec<Event>)> {
-        let stored = documented_grants(provision)?
+    /// The owner's stored grants of the document of `provision`.
+    fn stored_of(provision: &LocalPrincipalProvisionV1) -> TestResult<Vec<StoredGrantV1>> {
+        documented_grants(provision)?
             .into_iter()
             .map(|policy| -> TestResult<StoredGrantV1> {
                 Ok((
@@ -4458,24 +4670,62 @@ mod tests {
                     policy,
                 ))
             })
-            .collect::<TestResult<Vec<_>>>()?;
+            .collect()
+    }
+
+    /// The consent-bound grants and registry of `provision` over the owner's
+    /// documented grants.
+    fn consented_of(provision: &LocalPrincipalProvisionV1) -> TestResult<ConsentedV1> {
         let plan = provision
             .consent
             .as_ref()
             .ok_or("a provisioning with consents")?;
-        let grants = plan.consented(&provision.grant, &stored)?.grants;
-        let events = stored
+        Ok(plan.consented(&provision.grant, &stored_of(provision)?)?)
+    }
+
+    /// The consent-bound grants of `provision` and the owner's grants as
+    /// verified items of the consent Timeline at sequences 1, 2, ...
+    fn consent_events(
+        provision: &LocalPrincipalProvisionV1,
+    ) -> TestResult<(Vec<CapabilityGrantV1>, Vec<ConsentHistoryItem>)> {
+        let grants = consented_of(provision)?.grants;
+        let items = stored_of(provision)?
             .into_iter()
             .map(|(payload, policy)| {
-                consent_event(
+                let event = consent_event(
                     policy.subject_id,
                     EVENT_TYPE_CONSENT_GRANTED_V1,
                     payload,
                     policy.grant_seq,
-                )
+                );
+                ConsentHistoryItem::Grant(event, policy)
             })
             .collect();
-        Ok((grants, events))
+        Ok((grants, items))
+    }
+
+    /// `item` with its Event changed by `change`.
+    fn changed_item(
+        mut item: ConsentHistoryItem,
+        change: impl FnOnce(&mut Event),
+    ) -> ConsentHistoryItem {
+        match &mut item {
+            ConsentHistoryItem::Grant(event, _) | ConsentHistoryItem::Other(event) => {
+                change(event);
+            }
+        }
+        item
+    }
+
+    /// `items` with the Event at `index` changed by `change`.
+    fn changed(
+        items: &[ConsentHistoryItem],
+        index: usize,
+        change: impl FnOnce(&mut Event),
+    ) -> Vec<ConsentHistoryItem> {
+        let mut items = items.to_vec();
+        items[index] = changed_item(items[index].clone(), change);
+        items
     }
 
     fn consent_event(
@@ -4501,29 +4751,32 @@ mod tests {
         }
     }
 
-    /// A consent Timeline this host cannot reproduce exactly is refused; an
-    /// exact duplicate revocation keeps the first fence (L3).
+    /// The revocation Event of the consent granted at `grant_seq`, at `seq`.
+    fn revocation_item(grant_seq: u64, seq: u64) -> TestResult<ConsentHistoryItem> {
+        Ok(ConsentHistoryItem::Other(consent_event(
+            actor()?,
+            EVENT_TYPE_CONSENT_REVOKED_V1,
+            ConsentRevokedV1 {
+                subject_id: actor()?,
+                grantee_id: actor()?,
+                grant_seq,
+                fence_seq: seq,
+            }
+            .encode()?,
+            seq,
+        )))
+    }
+
+    /// The consents of the owner's grants replay, and an exact duplicate
+    /// revocation keeps the first fence.
     #[test]
-    fn a_consent_timeline_out_of_contract_is_refused() -> TestResult {
-        let (grants, events) = consent_events(&consented_provision()?)?;
-        let consents = local_consents(&grants, &events).ok_or("the recorded consents replay")?;
+    fn a_consent_timeline_in_contract_replays() -> TestResult {
+        let (grants, items) = consent_events(&consented_provision()?)?;
+        let consents = local_consents(&grants, &items).ok_or("the recorded consents replay")?;
         assert_eq!(consents.disclosed().len(), 3);
         assert_eq!(consents.head(), Seq::from_u64(3));
-        let revocation = |grant_seq: u64, seq: u64| -> TestResult<Event> {
-            Ok(consent_event(
-                actor()?,
-                EVENT_TYPE_CONSENT_REVOKED_V1,
-                ConsentRevokedV1 {
-                    subject_id: actor()?,
-                    grantee_id: actor()?,
-                    grant_seq,
-                    fence_seq: seq,
-                }
-                .encode()?,
-                seq,
-            ))
-        };
-        let duplicated = [events.clone(), vec![revocation(1, 4)?, revocation(1, 5)?]].concat();
+        let revocations = vec![revocation_item(1, 4)?, revocation_item(1, 5)?];
+        let duplicated = [items, revocations].concat();
         let replayed =
             local_consents(&grants, &duplicated).ok_or("a duplicate revocation replays")?;
         assert_eq!(
@@ -4533,48 +4786,89 @@ mod tests {
             Some(Seq::from_u64(4))
         );
         assert!(replayed.disclosed()[1].revocation().is_none());
-        let mut foreign = events.clone();
-        foreign[0].entity = EntityId::new();
-        let mut shifted = events.clone();
-        shifted[1].seq = Seq::from_u64(4);
-        let mut unknown = events.clone();
-        unknown[0].event_type = Kind::new("consent.renewed.v1");
-        let mut garbled = events.clone();
-        garbled[1].payload = CanonicalBytes::from_static(b"garbled");
-        let mut late_revocation = revocation(1, 4)?;
-        late_revocation.seq = Seq::from_u64(5);
-        let mut foreign_revocation = revocation(1, 4)?;
-        foreign_revocation.entity = EntityId::new();
+        Ok(())
+    }
+
+    /// An Event that is not a grant of the document or a revocation of an
+    /// earlier one is refused.
+    #[test]
+    fn a_consent_timeline_out_of_contract_is_refused() -> TestResult {
+        let (grants, items) = consent_events(&consented_provision()?)?;
+        let revocation = revocation_item;
+        let foreign = changed(&items, 0, |event| event.entity = EntityId::new());
+        let shifted = changed(&items, 1, |event| event.seq = Seq::from_u64(4));
+        let unreferenced = changed(&items, 1, |event| {
+            event.payload = CanonicalBytes::from_static(b"unreferenced");
+        });
+        let unverified = ConsentHistoryItem::Other(consent_event(
+            actor()?,
+            EVENT_TYPE_CONSENT_GRANTED_V1,
+            CanonicalBytes::from_static(b"unverified"),
+            4,
+        ));
+        let note = ConsentHistoryItem::Other(consent_event(
+            actor()?,
+            "consent.renewed.v1",
+            CanonicalBytes::from_static(b"renewed"),
+            4,
+        ));
+        let late_revocation = changed_item(revocation(1, 4)?, |event| {
+            event.seq = Seq::from_u64(5);
+        });
+        let foreign_revocation = changed_item(revocation(1, 4)?, |event| {
+            event.entity = EntityId::new();
+        });
+        let garbled_revocation = changed_item(revocation(1, 4)?, |event| {
+            event.payload = CanonicalBytes::from_static(b"garbled");
+        });
         let mixed = vec![grants[0].clone(), local_grant_without_subject(&grants[1])?];
-        for (label, grants, events) in [
+        for (label, grants, items) in [
             ("a foreign entity", &grants, foreign),
             ("a grant at another sequence", &grants, shifted),
-            ("an unknown event type", &grants, unknown),
-            ("a garbled payload", &grants, garbled),
-            ("a missing grant", &grants, events[..2].to_vec()),
+            (
+                "a grant no consent-bound grant references",
+                &grants,
+                unreferenced,
+            ),
+            (
+                "an unknown event type",
+                &grants,
+                [items.clone(), vec![note]].concat(),
+            ),
+            (
+                "a grant-typed Event that did not verify",
+                &grants,
+                [items.clone(), vec![unverified]].concat(),
+            ),
+            ("a missing grant", &grants, items[..2].to_vec()),
             (
                 "a repeated grant",
                 &grants,
-                [events.clone(), vec![events[0].clone()]].concat(),
+                [items.clone(), vec![items[0].clone()]].concat(),
             ),
             (
                 "a revocation of no grant",
                 &grants,
-                [events.clone(), vec![revocation(7, 4)?]].concat(),
+                [items.clone(), vec![revocation(7, 4)?]].concat(),
             ),
             (
                 "a revocation at another sequence",
                 &grants,
-                [events.clone(), vec![late_revocation]].concat(),
+                [items.clone(), vec![late_revocation]].concat(),
             ),
             (
                 "a revocation by a foreign entity",
                 &grants,
-                [events.clone(), vec![foreign_revocation]].concat(),
+                [items.clone(), vec![foreign_revocation]].concat(),
             ),
-            ("grants without one subject", &mixed, events.clone()),
+            (
+                "a garbled revocation",
+                &grants,
+                [items.clone(), vec![garbled_revocation]].concat(),
+            ),
+            ("grants without one subject", &mixed, items.clone()),
         ] {
-            assert!(local_consents(grants, &events).is_none(), "{label}");
+            assert!(local_consents(grants, &items).is_none(), "{label}");
         }
         Ok(())
     }
@@ -4715,7 +5009,17 @@ mod tests {
     /// root grant still decides the operations no consent governs.
     #[test]
     fn unread_consents_bind_nothing() -> TestResult {
-        let authorization = loaded(&consented_provision()?)?;
+        let provision = consented_provision()?;
+        let consented = consented_of(&provision)?;
+        let mut store = MemoryStore::new();
+        commit_grants(
+            &mut store,
+            &consented.registry,
+            (&provision.grant, &consented.grants),
+        )?;
+        assert!(load_chain(&store, LocalGrantKindV1::Consented(0))?.is_some());
+        let authorization =
+            load_local_principal(&store)?.ok_or("a provisioned store recomposes")?;
         let actor = actor()?;
         let request = |operation| {
             crate::GatewayAuthorizationRequest::operation(actor, operation, None, WallTime::now())
