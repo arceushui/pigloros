@@ -3141,8 +3141,7 @@ fn staging_refuses(tamper: fn(&mut CommunityObservationRecordsV1)) -> TestResult
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let (ordinal, sources) = burned_sources(&mut case, &rows)?;
-    let outcome = staging_outcome(&case, (&sources, ordinal), tamper)?;
+    let outcome = staging_outcome(&mut case, &rows, tamper)?;
     assert_eq!(outcome, (Some(Error::InvalidBinding), 0));
     Ok(())
 }
@@ -3150,18 +3149,19 @@ fn staging_refuses(tamper: fn(&mut CommunityObservationRecordsV1)) -> TestResult
 /// The refusal of staging the records `tamper` changed, and the credits the union key
 /// burned.
 fn staging_outcome(
-    case: &Case<'_>,
-    (sources, ordinal): (&CommunityObservationSourcesV1, u64),
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
     tamper: fn(&mut CommunityObservationRecordsV1),
 ) -> Fallible<(Option<Error>, u32)> {
+    let (ordinal, sources) = burned_sources(case, rows)?;
     let held = sources.protect_sources(&mut [], &[], COB)?;
     let Evidenced {
         evidence,
         mut records,
-    } = evidenced(&case.domain.world.domain, sources, (ordinal, &[]))?;
+    } = evidenced(&case.domain.world.domain, &sources, (ordinal, &[]))?;
     tamper(&mut records);
     let mut key = union_key(
-        sources,
+        &sources,
         evidence.scope_binding_digest,
         None,
         (hash(0x44), hash(0x71)),
