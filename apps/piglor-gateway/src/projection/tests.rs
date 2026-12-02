@@ -366,7 +366,8 @@ async fn a_permit_covers_world_actions_only_when_the_grant_does() {
         without.gateway.authorization.as_deref(),
         with.gateway.authorization.as_deref(),
     );
-    assert!(undecided.covers_world_actions(with_authorization, timeline));
+    assert!(!undecided.covers_world_actions(with_authorization, timeline));
+    assert!(undecided.covers_world_actions(None, timeline));
     assert!(denied.covers_world_actions(None, timeline));
     assert!(!denied.covers_world_actions(without_authorization, timeline));
     assert!(granted.covers_world_actions(with_authorization, timeline));
@@ -534,17 +535,14 @@ fn a_fold_overruns_only_past_a_budget() {
         time: Duration::from_secs(2),
         chunk_events: 4,
     };
-    assert!(fold_overrun(10, Duration::from_secs(2), &budgets).is_none());
+    let just_under = Duration::from_secs(2) - Duration::from_nanos(1);
+    assert!(fold_overrun(10, just_under, &budgets).is_none());
     let bytes = fold_overrun(11, Duration::ZERO, &budgets);
     assert!(matches!(
         bytes,
         Some(GatewayError::ProjectionFoldTooLarge { maximum: 10 })
     ));
-    let time = fold_overrun(
-        0,
-        Duration::from_secs(2) + Duration::from_nanos(1),
-        &budgets,
-    );
+    let time = fold_overrun(0, Duration::from_secs(2), &budgets);
     assert!(matches!(
         time,
         Some(GatewayError::EventReadTimeExceeded {
@@ -783,4 +781,84 @@ fn an_event_is_bounded_by_its_payload_and_type_bytes() {
         MAX_EVENT_BYTES,
         MAX_EVENT_PAYLOAD_BYTES + MAX_EVENT_TYPE_BYTES
     );
+}
+
+#[test]
+fn a_failed_read_past_the_time_budget_is_the_time_failure() {
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::from_secs(1),
+        ..ProjectionBudgetsV1::default()
+    };
+    let late = ProjectionRunV1::start(Seq::from_u64(1), budgets, clock_at(Duration::from_secs(1)));
+    let failure = late.read_failure(GatewayError::Store(CoreError::Storage("bound".into())));
+    assert!(matches!(
+        failure,
+        GatewayError::EventReadTimeExceeded {
+            maximum_micros: 1_000_000
+        }
+    ));
+    let frozen = late.read_failure(GatewayError::Store(CoreError::ErasureAccessFrozen));
+    assert!(matches!(
+        frozen,
+        GatewayError::Store(CoreError::ErasureAccessFrozen)
+    ));
+    let early = ProjectionRunV1::start(Seq::from_u64(1), budgets, clock_at(Duration::ZERO));
+    let kept = early.read_failure(GatewayError::Store(CoreError::Storage("bound".into())));
+    assert!(matches!(kept, GatewayError::Store(CoreError::Storage(_))));
+}
+
+#[tokio::test]
+async fn a_chunk_read_that_fails_after_the_budget_is_a_504() {
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::from_millis(40),
+        ..ProjectionBudgetsV1::default()
+    };
+    let folded = fold_chunks(Seq::from_u64(1), budgets, Instant::now(), |_, _| async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        Err(GatewayError::Store(CoreError::Storage("bound".into())))
+    })
+    .await;
+    assert!(matches!(
+        folded,
+        Err(GatewayError::EventReadTimeExceeded {
+            maximum_micros: 40_000
+        })
+    ));
+}
+
+#[test]
+fn the_last_possible_sequence_ends_the_chunks() {
+    let mut run = ProjectionRunV1::start(
+        Seq::from_u64(u64::MAX),
+        ProjectionBudgetsV1::default(),
+        clock_at(Duration::ZERO),
+    );
+    run.next_from = Some(u64::MAX);
+    let chunk = run
+        .next_chunk()
+        .map(|(range, _)| (range.from.as_u64(), range.to.map(Seq::as_u64)));
+    assert_eq!(chunk, Some((u64::MAX, Some(u64::MAX))));
+    assert!(run.next_chunk().is_none());
+}
+
+#[test]
+fn the_byte_bound_of_a_chunk_saturates() {
+    let budgets = ProjectionBudgetsV1 {
+        bytes: usize::MAX,
+        time: Duration::from_secs(1),
+        chunk_events: usize::MAX,
+    };
+    let events = chunk_events_for(&budgets, 0);
+    let mut run =
+        ProjectionRunV1::start(Seq::from_u64(u64::MAX), budgets, clock_at(Duration::ZERO));
+    let bounds = run.next_chunk().map(|(_, bounds)| bounds);
+    let expected = EventReadBounds::new_with_total_bytes_and_elapsed(
+        MAX_EVENT_PAYLOAD_BYTES,
+        MAX_EVENT_TYPE_BYTES,
+        MAX_FORK_DEPTH,
+        events,
+        usize::MAX,
+        1_000_000,
+    );
+    assert_eq!(bounds, Some(expected));
 }

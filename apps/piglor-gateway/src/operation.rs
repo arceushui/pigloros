@@ -397,26 +397,29 @@ impl GatewayOperationPermitV1 {
 
     /// Whether the permit's actor may also submit World actions on
     /// `timeline`, decided under the fence the permit holds. No denial
-    /// evidence is recorded. A permit without a decision or an authorizer,
-    /// issued by a composition that protects nothing, covers everything.
+    /// evidence is recorded. Without an authorizer nothing is protected and
+    /// everything is covered; with one, a permit lacking its decision or
+    /// fence covers nothing.
     pub(crate) fn covers_world_actions(
         &self,
         authorization: Option<&GatewayAuthorization>,
         timeline: TimelineId,
     ) -> bool {
-        authorization
-            .zip(self.fence.as_ref())
-            .zip(self.decision.as_ref())
-            .is_none_or(|((authorization, fence), decision)| {
-                let request = GatewayAuthorizationRequest::action(
-                    decision.actor_entity_id(),
-                    timeline,
-                    crate::EVENT_TYPE_ACTION,
-                    GatewayOperationV1::SUBMIT_WORLD_ACTION.name(),
-                    decision.request().at_time,
-                );
-                fence.authorize(authorization, request).is_ok()
-            })
+        authorization.is_none_or(|authorization| {
+            self.fence
+                .as_ref()
+                .zip(self.decision.as_ref())
+                .is_some_and(|(fence, decision)| {
+                    let request = GatewayAuthorizationRequest::action(
+                        decision.actor_entity_id(),
+                        timeline,
+                        crate::EVENT_TYPE_ACTION,
+                        GatewayOperationV1::SUBMIT_WORLD_ACTION.name(),
+                        decision.request().at_time,
+                    );
+                    fence.authorize(authorization, request).is_ok()
+                })
+        })
     }
 
     /// The permit of an action `decision` taken under `fence` (ADR-141 P37).

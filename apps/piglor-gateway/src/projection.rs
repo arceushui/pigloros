@@ -18,7 +18,7 @@ use std::{
 
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    EntityId, Event, Seq, TimelineId,
+    CoreError, EntityId, Event, Seq, TimelineId,
 };
 use pos_plugin_world::WorldReducer;
 use pos_state::{ProjectionFoldV1, ProjectionPageLimitV1, ProjectionPageV1};
@@ -143,7 +143,7 @@ fn fold_overrun(
         Some(GatewayError::ProjectionFoldTooLarge {
             maximum: budgets.bytes,
         })
-    } else if elapsed > budgets.time {
+    } else if elapsed >= budgets.time {
         Some(GatewayError::EventReadTimeExceeded {
             maximum_micros: micros_of(budgets.time),
         })
@@ -164,7 +164,7 @@ fn chunk_events_for(budgets: &ProjectionBudgetsV1, read: usize) -> usize {
 struct ProjectionRunV1<E> {
     fold: ProjectionFoldV1,
     at_seq: u64,
-    next_from: u64,
+    next_from: Option<u64>,
     read: usize,
     elapsed: E,
     budgets: ProjectionBudgetsV1,
@@ -176,7 +176,7 @@ impl<E: Fn() -> Duration> ProjectionRunV1<E> {
         Self {
             fold: ProjectionFoldV1::for_projection_cut_v1(Box::new(WorldReducer), at_seq),
             at_seq: at_seq.as_u64(),
-            next_from: 1,
+            next_from: Some(1),
             read: 0,
             elapsed,
             budgets,
@@ -191,12 +191,12 @@ impl<E: Fn() -> Duration> ProjectionRunV1<E> {
     /// The range and read bounds of the next chunk; `None` once the whole
     /// prefix is read.
     fn next_chunk(&mut self) -> Option<(SeqRange, EventReadBounds)> {
-        let from = self.next_from;
+        let from = self.next_from?;
         (from <= self.at_seq).then(|| {
             let events = chunk_events_for(&self.budgets, self.read);
             let span = u64::try_from(events.saturating_sub(1)).unwrap_or(u64::MAX);
             let to = from.saturating_add(span).min(self.at_seq);
-            self.next_from = to + 1;
+            self.next_from = to.checked_add(1);
             let range = SeqRange {
                 from: Seq::from_u64(from),
                 to: Some(Seq::from_u64(to)),
@@ -207,11 +207,24 @@ impl<E: Fn() -> Duration> ProjectionRunV1<E> {
                 MAX_EVENT_TYPE_BYTES,
                 MAX_FORK_DEPTH,
                 events,
-                events * MAX_EVENT_BYTES,
+                events.saturating_mul(MAX_EVENT_BYTES),
                 micros_of(left),
             );
             (range, bounds)
         })
+    }
+
+    /// The failure of a chunk read: past the time budget a read that failed
+    /// is the fold's time failure, except a frozen Timeline.
+    fn read_failure(&self, error: GatewayError) -> GatewayError {
+        let frozen = matches!(error, GatewayError::Store(CoreError::ErasureAccessFrozen));
+        if frozen || (self.elapsed)() < self.budgets.time {
+            error
+        } else {
+            GatewayError::EventReadTimeExceeded {
+                maximum_micros: micros_of(self.budgets.time),
+            }
+        }
     }
 
     /// Count and fold one chunk.
@@ -248,7 +261,9 @@ where
     let mut run = ProjectionRunV1::start(at_seq, budgets, move || started.elapsed());
     run.check()?;
     while let Some((range, bounds)) = run.next_chunk() {
-        let events = read(range, bounds).await?;
+        let events = read(range, bounds)
+            .await
+            .map_err(|error| run.read_failure(error))?;
         run.absorb(&events)?;
     }
     Ok(run.fold)
