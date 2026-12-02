@@ -1273,6 +1273,31 @@ fn the_trust_is_evaluated_at_the_second_of_the_reservation_sample() -> TestResul
     Ok(())
 }
 
+/// The reset evaluates the member's trust at T's committed host Tick: a
+/// revocation in force from Tick 5 does not block a reset at Tick 0 and
+/// blocks one at Tick 5, leaving the ledger as it was.
+#[test]
+fn a_reset_evaluates_trust_at_the_committed_host_tick() -> TestResult {
+    let mut baseline = seeded(Revocation::ArtifactFromTick5)?;
+    reset(&mut baseline, &Claim::of_seeded())??;
+    assert_ne!(ledger(&baseline)?.head, HEAD);
+
+    let mut case = seeded(Revocation::ArtifactFromTick5)?;
+    case.domain
+        .world
+        .domain
+        .pass_states
+        .get_mut(&target())
+        .ok_or("the initialized pass state")?
+        .committed_tick = 5;
+    assert_eq!(
+        reset(&mut case, &Claim::of_seeded())?.err(),
+        Some(Error::EvidenceUnavailable)
+    );
+    assert_eq!(ledger(&case)?.head, HEAD);
+    Ok(())
+}
+
 /// A stable entry the key refuses gives an error before any decision, and
 /// the quarantine stays.
 #[test]
