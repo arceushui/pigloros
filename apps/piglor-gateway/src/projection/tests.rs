@@ -883,6 +883,7 @@ fn the_byte_bound_of_a_chunk_saturates() {
 fn a_chunk_is_bounded_by_the_one_clock_sample_it_was_checked_under() {
     let budgets = ProjectionBudgetsV1 {
         time: Duration::from_secs(1),
+        chunk_events: 1,
         ..ProjectionBudgetsV1::default()
     };
     let calls = std::cell::Cell::new(0_u32);
@@ -930,4 +931,17 @@ fn the_time_left_is_the_budget_less_the_time_spent() {
     let (time, spent) = (Duration::from_secs(2), Duration::from_millis(500));
     assert_eq!(time_left_micros(time, spent), 1_500_000);
     assert_eq!(time_left_micros(spent, time), 0);
+}
+
+#[tokio::test]
+async fn a_zero_time_budget_folds_an_empty_prefix_to_nothing() {
+    let budgets = ProjectionBudgetsV1 {
+        time: Duration::ZERO,
+        ..ProjectionBudgetsV1::default()
+    };
+    let folded = fold_chunks(Seq::ZERO, budgets, Instant::now(), |_, _| async {
+        Err(GatewayError::StoreExecutorClosed)
+    })
+    .await;
+    assert!(folded.is_ok());
 }
