@@ -32,6 +32,7 @@ pos-core = { path = "../../crates/pos-core", features = [
 pos-crypto = { path = "../../crates/pos-crypto" }
 pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader" }
 pos-runtime = { path = "../../crates/pos-runtime" }
+pos-state = { path = "../../crates/pos-state" }
 pos-store = { path = "../../crates/pos-store" }
 pos-plugin-ledger = { path = "../../plugins/ledger" }
 pos-plugin-society = { path = "../../plugins/society" }
@@ -74,7 +75,6 @@ pos-core = { path = "../../crates/pos-core", features = [
 ] }
 pos-experiment = { path = "../pos-experiment", features = ["test-support"] }
 pos-runtime = { path = "../../crates/pos-runtime", features = ["test-support"] }
-pos-state = { path = "../../crates/pos-state" }
 pos-store = { path = "../../crates/pos-store", features = ["test-support"] }
 pos-plugin-agent = { path = "../../plugins/agent" }
 pos-plugin-eval = { path = "../../plugins/eval" }

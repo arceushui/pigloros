@@ -59,6 +59,7 @@ pub mod operation;
 pub mod owntracks;
 pub mod owntracks_http;
 pub mod problem;
+pub mod projection;
 pub mod receipt_maintenance;
 pub mod revision;
 pub mod scenario_room;
@@ -1758,6 +1759,10 @@ pub enum GatewayError {
     /// The deprecated aggregate-style read would silently truncate Events.
     #[error("compatibility read exceeds its bounded page of {maximum} events")]
     CompatibilityReadTruncated { maximum: usize },
+    /// The committed prefix of a Projection cut holds more payload and type
+    /// bytes than one fold reads.
+    #[error("projection fold exceeds maximum of {maximum} bytes")]
+    ProjectionFoldTooLarge { maximum: usize },
     /// Sensitive and absent resources share one bounded, non-enumerable shape.
     #[error("resource not found")]
     ResourceUnavailable,
