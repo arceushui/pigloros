@@ -31,6 +31,7 @@ use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
 use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
+use crate::sqlite::owner_subject_seed::{OwnerSeedWriterV1, SeedAppendV1};
 use crate::sqlite::subject_append_receipts::{
     purge_expired_subject_append_receipts, SubjectAppendMacKeyV1, APPEND_MAC_KEY_FILE_NAME,
 };
@@ -38,9 +39,8 @@ use crate::subject_data_consumer::owner_write::{
     append_owner_subject_field, bind_refusal, operation_key, OwnerSubjectFieldAppendV1,
 };
 use crate::subject_data_consumer::{
-    append_subject_preference_weights, SubjectDataAppendV1, SubjectDataConsumerErrorV1 as Refusal,
-    SubjectKeyringV1, SubjectNonceReservationPortV1, VolatileSubjectNonceLedgerV1,
-    PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG as TAG,
+    SubjectDataConsumerErrorV1 as Refusal, SubjectKeyringV1, SubjectNonceReservationPortV1,
+    VolatileSubjectNonceLedgerV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG as TAG,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -90,8 +90,13 @@ fn open_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
 }
 
-fn bind_mode(store: &mut SqliteStore) -> TestResult {
+fn mode_profile() -> TestResult<GatewayModeProfileRefV1> {
     let profile = GatewayModeProfileRefV1::try_new("owner-subject-append-test", [7; 32])?;
+    Ok(profile)
+}
+
+fn bind_mode(store: &mut SqliteStore) -> TestResult {
+    let profile = mode_profile()?;
     store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
     Ok(())
 }
@@ -104,6 +109,14 @@ fn bind_gate(store: &mut SqliteStore) -> TestResult {
 fn open_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
     let mut store = open_store(directory)?;
     bind_mode(&mut store)?;
+    bind_gate(&mut store)?;
+    Ok(store)
+}
+
+/// Open a store whose mode binding an earlier handle already committed.
+fn reopen_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> {
+    let mut store = open_store(directory)?;
+    store.attach_mode_binding(&mode_profile()?)?;
     bind_gate(&mut store)?;
     Ok(store)
 }
@@ -190,6 +203,7 @@ struct Seed {
     gateway: (SigningKeyMaterial, KeyIdentityV1),
     keys: SubjectKeyringV1,
     nonces: VolatileSubjectNonceLedgerV1,
+    writer: OwnerSeedWriterV1,
 }
 
 fn seeded_registry(
@@ -229,19 +243,35 @@ fn seeded_store(
     Ok((store, timeline, owner, gateway))
 }
 
+fn seed_state(
+    owner: &Identity,
+) -> TestResult<(
+    SubjectKeyringV1,
+    VolatileSubjectNonceLedgerV1,
+    OwnerSeedWriterV1,
+)> {
+    Ok((
+        unlocked_keyring(owner)?,
+        nonce_ledger()?,
+        OwnerSeedWriterV1::new()?,
+    ))
+}
+
 impl Seed {
     fn assemble(
         directory: tempfile::TempDir,
         (store, timeline, owner, gateway): (SqliteStore, TimelineId, Identity, Identity),
     ) -> TestResult<Self> {
+        let (keys, nonces, writer) = seed_state(&owner)?;
         Ok(Self {
-            keys: unlocked_keyring(&owner)?,
-            nonces: nonce_ledger()?,
             store,
             directory,
             timeline,
             owner,
             gateway,
+            keys,
+            nonces,
+            writer,
         })
     }
 }
@@ -309,19 +339,22 @@ fn install_namespace(directory: &tempfile::TempDir) -> TestResult<SubjectStoreFi
 }
 
 impl Seed {
-    /// Commit one value through the ordinary consumer, before installation.
+    /// Commit one value through the owner write API, then reopen the ordinary store.
     fn append(&mut self, timeline: TimelineId, name: &str) -> TestResult<Event> {
-        Ok(append_subject_preference_weights(
-            &mut self.store,
-            &mut self.keys,
-            &mut self.nonces,
-            &SubjectDataAppendV1 {
-                timeline_id: timeline,
-                epoch: 1,
-                signing: &self.owner.0,
-                weights: &weight_set(name),
-            },
-        )?)
+        // The owner store cannot be installed while the ordinary one is open.
+        let ordinary = std::mem::replace(&mut self.store, SqliteStore::open_in_memory()?);
+        drop(ordinary);
+        let event = self.writer.append(SeedAppendV1 {
+            directory: self.directory.path(),
+            main: MAIN,
+            keys: &mut self.keys,
+            nonces: &mut self.nonces,
+            signing: &self.owner.0,
+            timeline,
+            plaintext: &weight_set(name),
+        });
+        self.store = reopen_bound_store(&self.directory)?;
+        event
     }
 
     /// A clear `subject.data.v1` Event of the subject with `payload`.
@@ -338,10 +371,12 @@ impl Seed {
     }
 
     fn fork(&mut self, parent: TimelineId, at: u64, name: &str) -> TestResult<TimelineId> {
-        Ok(self.store.fork(parent, Seq::from_u64(at), name)?.id())
+        let child = self.store.fork(parent, Seq::from_u64(at), name)?.id();
+        self.writer.forked(parent, child);
+        Ok(child)
     }
 
-    /// Close the ordinary store, install the namespace and load a fresh MAC key.
+    /// Close the ordinary store, install the namespace and keep the seeding MAC key.
     fn install(self) -> TestResult<World> {
         let Self {
             store,
@@ -351,12 +386,13 @@ impl Seed {
             gateway,
             keys,
             nonces,
+            writer,
         } = self;
         drop(store);
         let key = install_namespace(&directory)?;
-        let state = private_directory()?;
+        let (state, mac_key) = writer.into_state();
         Ok(World {
-            mac_key: SubjectAppendMacKeyV1::load_or_create(state.path())?,
+            mac_key,
             key,
             state,
             directory,
@@ -822,6 +858,100 @@ fn an_unreadable_or_inactive_registry_spends_no_counter() -> TestResult {
     closed(store)
 }
 
+type RegistryOf = fn(&Seed) -> TestResult<KeyRegistryStateV1>;
+
+fn signing_only_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = KeyRegistryStateV1::new();
+    register_signing(&mut registry, &seed.owner)?;
+    register_signing(&mut registry, &seed.gateway)?;
+    Ok(registry)
+}
+
+fn other_root_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = signing_only_registry(seed)?;
+    let encryption = KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(SUBJECT)?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    );
+    let other_root = pos_core::Hash::from_bytes([0x66; 32]);
+    registry.register_key(KeyRegistrationV1::new(encryption, other_root, None))?;
+    Ok(registry)
+}
+
+fn encryption_only_registry(_: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = KeyRegistryStateV1::new();
+    register_encryption(&mut registry)?;
+    Ok(registry)
+}
+
+fn other_material_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let (key, _) = generate_keypair();
+    let other = (SigningKeyMaterial::new(key), seed.owner.1);
+    seeded_registry(&other, &seed.gateway)
+}
+
+fn replace_registry(seed: &mut Seed, registry_of: RegistryOf) -> TestResult {
+    let registry = registry_of(seed)?;
+    seed.store.conn.execute_batch("DELETE FROM key_registry")?;
+    seed.store.save_key_registry(&registry)?;
+    Ok(())
+}
+
+fn assert_refused_as(
+    world: &mut World,
+    store: &mut QualifiedSqliteStoreV1,
+    (refusal, data_next): (Refusal, u64),
+) -> TestResult {
+    let first = weight_set("first");
+    let request = write(world.timeline, &first, 1, None);
+    assert_eq!(world.append(store, &request), Err(refusal));
+    assert_eq!(
+        (world.data_next(), count(store, DATA_EVENTS)?),
+        (data_next, 0)
+    );
+    Ok(())
+}
+
+fn installed_with(registry_of: RegistryOf) -> TestResult<(World, QualifiedSqliteStoreV1)> {
+    let mut seed = seed()?;
+    replace_registry(&mut seed, registry_of)?;
+    let world = seed.install()?;
+    let store = world.open()?;
+    Ok((world, store))
+}
+
+fn refused_as(registry_of: RegistryOf, expected: (Refusal, u64)) -> TestResult {
+    let (mut world, mut store) = installed_with(registry_of)?;
+    assert_refused_as(&mut world, &mut store, expected)?;
+    closed(store)
+}
+
+fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
+    refused_as(registry_of, (Refusal::KeyNotActive, 1))
+}
+
+fn full_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    seeded_registry(&seed.owner, &seed.gateway)
+}
+
+fn commits_with_registry(registry_of: RegistryOf) -> TestResult {
+    let (mut world, mut store) = installed_with(registry_of)?;
+    let first = weight_set("first");
+    let request = write(world.timeline, &first, 1, None);
+    committed(world.append(&mut store, &request))?;
+    closed(store)
+}
+
+#[test]
+fn a_registry_without_this_epochs_exact_keys_refuses_and_appends_nothing() -> TestResult {
+    commits_with_registry(full_registry)?;
+    refused_as_not_active(signing_only_registry)?;
+    refused_as_not_active(other_root_registry)?;
+    refused_as(encryption_only_registry, (Refusal::AppendRefused, 2))?;
+    refused_as(other_material_registry, (Refusal::AppendRefused, 2))
+}
+
 #[test]
 fn a_counter_not_above_the_last_one_is_refused_and_an_unusable_one_appends_nothing() -> TestResult {
     let mut world = seed()?.install()?;
@@ -1165,6 +1295,55 @@ fn append_sealed(
             sign: &mut sign,
         },
     ))
+}
+
+/// Append with a signing digest the registry does not hold; returns the outcome
+/// and how many times the encryption and signing callbacks ran.
+fn append_with_unregistered_signing_digest(
+    world: &World,
+    store: &mut QualifiedSqliteStoreV1,
+) -> TestResult<(Outcome, (u32, u32))> {
+    let registry = read_owner_key_registry(store)?.ok_or("registry")?;
+    let mut authority = owner_authority(world, registry);
+    authority.authorization.signing_material_digest = pos_core::Hash::from_bytes([0x77; 32]);
+    let operation = SubjectDataOperationIdV1 {
+        operation_key: [1; 32],
+        request_mac: [2; 32],
+    };
+    let request =
+        OwnerSubjectAppendRequestV1::bind((world.timeline, SUBJECT), TAG, None, operation)?;
+    let calls = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
+    let mut prepare_payload = |input: &TimelineEventEnvelopeInputV1| {
+        calls.0.set(calls.0.get() + 1);
+        sealed_payload(input, (SUBJECT, TAG))
+    };
+    let mut sign = |authorized: &mut KeyRegistryStateV1,
+                    envelope: &TimelineEventEnvelopeV1,
+                    payload: &CanonicalBytes| {
+        calls.1.set(calls.1.get() + 1);
+        real_sign(&world.owner.0, authorized, envelope, payload)
+    };
+    let outcome = append_owner_subject_data(
+        store,
+        &request,
+        &authority,
+        OwnerAppendCallbacksV1 {
+            prepare_payload: &mut prepare_payload,
+            sign: &mut sign,
+        },
+    );
+    Ok((outcome, (calls.0.get(), calls.1.get())))
+}
+
+#[test]
+fn a_signing_digest_the_registry_does_not_hold_refuses_before_any_crypto_callback() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    let (outcome, calls) = append_with_unregistered_signing_digest(&world, &mut store)?;
+    assert_eq!(outcome.err(), Some(Refusal::AppendRefused));
+    assert_eq!(calls, (0, 0));
+    assert_eq!(count(&mut store, DATA_EVENTS)?, 0);
+    closed(store)
 }
 
 fn seed_with_first() -> TestResult<(Seed, Event)> {
