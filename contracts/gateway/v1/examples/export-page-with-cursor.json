@@ -1,11 +1,13 @@
 {
-  "name": "draft-export-exported",
+  "name": "export-page-with-cursor",
   "operation_id": "getExport",
   "request": {
     "path": {
       "export_id": "01JC0GATEWAYW90EXP0RT00001"
     },
-    "headers": {}
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
   },
   "request_valid": true,
   "response": {
@@ -13,9 +15,9 @@
     "body": {
       "schema_id": "urn:pigloros:gateway:v1:schema:export",
       "id": "01JC0GATEWAYW90EXP0RT00001",
-      "generation": 2,
+      "generation": 0,
       "provenance": {
-        "digest": "0303030303030303030303030303030303030303030303030303030303030303",
+        "digest": "7070707070707070707070707070707070707070707070707070707070707070",
         "origin": "host-derived"
       },
       "mode_profile": {
@@ -34,39 +36,43 @@
         "state": "available",
         "withheld": []
       },
-      "preview_id": "01JC0GATEWAYW90PREV1EW0001",
+      "include": [
+        "events",
+        "revisions"
+      ],
       "state": "exported",
       "repro_manifest": {
-        "digest": "1616161616161616161616161616161616161616161616161616161616161616",
-        "byte_size": 1840,
-        "signature": "signed",
+        "digest": "6060606060606060606060606060606060606060606060606060606060606060",
+        "byte_size": 1024,
+        "signature": "unsigned",
         "replay_claim": "exact"
       },
       "member_count": 3,
       "members": [
         {
+          "index": 0,
           "class": "repro-manifest",
+          "ref": "5050505050505050505050505050505050505050505050505050505050505050",
           "media_type": "application/cbor",
-          "digest": "1616161616161616161616161616161616161616161616161616161616161616",
-          "byte_size": 1840,
-          "redaction": "none"
+          "digest": "6060606060606060606060606060606060606060606060606060606060606060",
+          "byte_size": 1024,
+          "state": "none",
+          "replay_claim": "exact",
+          "optionality": "required"
         },
         {
+          "index": 1,
           "class": "events",
+          "ref": "5151515151515151515151515151515151515151515151515151515151515151",
           "media_type": "application/cbor",
-          "digest": "1717171717171717171717171717171717171717171717171717171717171717",
+          "digest": "6161616161616161616161616161616161616161616161616161616161616161",
           "byte_size": 9216,
-          "redaction": "none"
-        },
-        {
-          "class": "trace",
-          "media_type": "application/json",
-          "digest": "1818181818181818181818181818181818181818181818181818181818181818",
-          "byte_size": 2048,
-          "redaction": "redacted"
+          "state": "none",
+          "replay_claim": "exact",
+          "optionality": "required"
         }
       ],
-      "next_cursor": null,
+      "next_cursor": "e1.01JC0GATEWAYW90EXP0RT00001.0.2",
       "replay_claim": "exact",
       "external_copy_disclosure": "copies-outside-pigloros-cannot-be-recalled",
       "produced_under_mode_profiles": [
