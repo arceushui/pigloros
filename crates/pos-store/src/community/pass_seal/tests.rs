@@ -21,9 +21,9 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::community_lifecycle::{
     CommunityContentReferenceV1, CommunityGraphRootInputV1, CommunityGraphRootV1,
-    CommunityInputIndexV1, CommunityMemberHeadV1, CommunityNativeNodeInputV1,
-    CommunityNativeNodeKindV1 as NodeKind, CommunityNativeNodeReferencesV1, CommunityNativeNodeV1,
-    CommunityStateProducerV1, CommunityStateRevisionInputV1, CommunityStateRevisionV1,
+    CommunityInputIndexV1, CommunityNativeNodeInputV1, CommunityNativeNodeKindV1 as NodeKind,
+    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityStateProducerV1,
+    CommunityStateRevisionInputV1, CommunityStateRevisionV1,
 };
 use pos_core::store::EventStore;
 use pos_core::{
@@ -1101,11 +1101,7 @@ fn kept<'a>(
     node: &'a CommunityNativeNodeV1<'static>,
 ) -> Retained<'a> {
     Retained {
-        head: CommunityMemberHeadV1 {
-            member_binding_digest: hash(head),
-            member_progress_digest: hash(0x55),
-        },
-        root: node.reference(),
+        member_binding_digest: hash(head),
         revision_node: node,
         revision,
     }
@@ -1114,7 +1110,11 @@ fn kept<'a>(
 /// The two due roots and the retained members' roots, in native order.
 fn roots_of(retained: &[Retained<'_>]) -> Vec<Reference> {
     let mut roots = ROOTS.to_vec();
-    roots.extend(retained.iter().map(|member| member.root));
+    roots.extend(
+        retained
+            .iter()
+            .map(|member| member.revision_node.reference()),
+    );
     roots.sort();
     roots
 }
@@ -1153,21 +1153,6 @@ fn retained_members_that_own_their_roots_seal() -> TestResult {
     assert!(seals(&over(&one, &roots_of(&one))));
     let two = [kept(3, &three, &node_three), kept(4, &four, &node_four)];
     assert!(seals(&over(&two, &roots_of(&two))));
-    Ok(())
-}
-
-#[test]
-fn a_retained_root_must_be_the_node_of_its_revision() -> TestResult {
-    let (bytes, node) = revision(3, 1)?;
-    let good = kept(3, &bytes, &node);
-    let moved = [Retained {
-        root: Reference {
-            node_ordinal: 99,
-            ..good.root
-        },
-        ..good
-    }];
-    assert!(refuses(&over(&moved, &roots_of(&moved))));
     Ok(())
 }
 

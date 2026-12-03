@@ -17,10 +17,9 @@
 //! - with the annotations' charge they are within `P`, and with the prior
 //!   counters within `C.nodes` and `C.edges`.
 //!
-//! R10.3(7) says only that Seal refuses a pass that fails them and that an
-//! Abort resolves it. This module refuses with `InvalidBinding` (3): the
-//! path is reachable only when the trusted actual counts exceed a quote that
-//! already fitted at Reserve, a host defect.
+//! A pass that fails them is refused with `InvalidBinding` (3) and resolved
+//! by an Abort. The path is reachable only when the trusted actual counts
+//! exceed a quote that already fitted at Reserve, a host defect.
 //!
 //! Annotations never refuse a pass (parent section 5). The invocations are
 //! taken in selection order and the first with an included item keeps the
@@ -56,7 +55,8 @@
 //!   could reach the store-wide limit. The pass record does not say whether
 //!   the trace cohort's key was provisioned at Reserve, so Seal counts one
 //!   more and may omit an annotation that a later accounting would admit.
-//!   An erratum should record the gap.
+//!   Once Reserve records whether the trace key was provisioned, Seal can
+//!   count no extra key for it.
 //! - The trace objects (R11.4(4)) are not re-derived: a pass of the largest
 //!   roster binds at most 128 of the 2,048 object bindings, which a test
 //!   pins.
@@ -73,10 +73,11 @@
 //! pass does not apply to it.
 //!
 //! The retained members are checked here, not by the extractor, which has
-//! only the member progress digests: each names its selected root, the
-//! revision node behind it and the CSR1 that node commits to, and Seal
-//! refuses with `InvalidBinding` unless the CSR1 names the member, the roots
-//! cover the roster exactly and they hash to the CGR1 the candidate binds.
+//! only the member progress digests: each names its binding digest, the
+//! revision node that is its root and the CSR1 that node commits to, and
+//! Seal refuses with `InvalidBinding` unless the CSR1 names the member, the
+//! roots are one per due or retained member with every retained root among
+//! them, and they hash to the CGR1 the candidate binds.
 //!
 //! The Reserve pipeline (A4c-3) supplies the candidate and A5 supplies the
 //! annotation context and charges the same records at Commit, reusing the
@@ -93,10 +94,10 @@ use pos_core::community_lifecycle::{
     CommunityContentReferenceV1, CommunityDependencyBundleInputV1, CommunityDependencyBundleV1,
     CommunityDigestListV1, CommunityEvidenceRootsV1, CommunityFactualBindingV1,
     CommunityGraphCountsV1, CommunityGraphRootInputV1, CommunityGraphRootV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMemberHeadV1, CommunityNativeNodeKindV1,
-    CommunityNativeNodeReferenceV1, CommunityNativeNodeReferencesV1, CommunityNativeNodeV1,
-    CommunityReservationV1, CommunitySealedResultInputV1, CommunitySealedResultV1,
-    CommunitySharedCountsV1, CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
+    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1,
+    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationV1,
+    CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySharedCountsV1,
+    CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
     COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
     COMMUNITY_SHARED_RECORD_LIMITS_V1,
 };
@@ -150,11 +151,9 @@ pub struct CommunitySealCandidateV1<'a> {
 /// root to it.
 #[derive(Clone, Copy)]
 pub struct CommunitySealRetainedV1<'a> {
-    /// The member's selected binding and progress digests.
-    pub head: CommunityMemberHeadV1,
-    /// The member's selected `StateRevision` node, a root of the new graph.
-    pub root: CommunityNativeNodeReferenceV1,
-    /// The `StateRevision` CPN1 the root names.
+    /// The member's CMB1 binding digest.
+    pub member_binding_digest: Hash,
+    /// The member's selected `StateRevision` CPN1, a root of the new graph.
     pub revision_node: &'a CommunityNativeNodeV1<'a>,
     /// The canonical CSR1 that node commits to.
     pub revision: &'a [u8],
@@ -418,8 +417,8 @@ impl MemoryCommunityDomainV1 {
     /// and is refused only for a different one. A replay is also a fresh
     /// read of the store-wide live key count, so one that comes after the
     /// count grew to its limit can be refused with `Conflict` (fail
-    /// closed). The clean fix is a flag on the pass record saying whether
-    /// the trace key was provisioned at Reserve (R11.1(6)).
+    /// closed. A flag on the pass record saying whether the trace key was
+    /// provisioned at Reserve would remove this.
     ///
     /// # Errors
     /// Returns the errors of [`Self::plan_annotations`], `InvalidBinding`
@@ -509,15 +508,16 @@ impl MemoryCommunityDomainV1 {
         let reserved = &record.reserved;
         let facts = [
             input.retained.iter().all(owns_root),
-            input.retained.windows(2).all(|pair| {
-                pair[0].head.member_binding_digest < pair[1].head.member_binding_digest
-            }),
+            input
+                .retained
+                .windows(2)
+                .all(|pair| pair[0].member_binding_digest < pair[1].member_binding_digest),
             !reserved.members.iter().any(|due| {
-                (input.retained.iter())
-                    .any(|kept| kept.head.member_binding_digest == due.cmb1_digest)
+                (input.retained.iter()).any(|kept| kept.member_binding_digest == due.cmb1_digest)
             }),
             input.graph_roots.len() == reserved.members.len() + input.retained.len(),
-            (input.retained.iter()).all(|kept| input.graph_roots.contains(&kept.root)),
+            (input.retained.iter())
+                .all(|kept| input.graph_roots.contains(&kept.revision_node.reference())),
             self.graph_root_digest(record, input) == Some(input.candidate.graph_root_digest),
         ];
         if facts.iter().all(|fact| *fact) {
@@ -614,10 +614,9 @@ fn owns_root(member: &CommunitySealRetainedV1<'_>) -> bool {
     };
     CommunityStateRevisionV1::from_canonical_cbor(member.revision).is_ok_and(|revision| {
         let facts = [
-            member.revision_node.reference() == member.root,
             node.kind == CommunityNativeNodeKindV1::StateRevision,
             node.content == committed,
-            revision.as_input().member_binding_digest == member.head.member_binding_digest,
+            revision.as_input().member_binding_digest == member.member_binding_digest,
         ];
         facts.iter().all(|fact| *fact)
     })
