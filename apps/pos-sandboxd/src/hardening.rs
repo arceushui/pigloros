@@ -99,10 +99,16 @@ impl SystemdHardeningValue {
         match self {
             Self::Bool(_) => "b",
             Self::String(_) => "s",
+            Self::StringArray(_) => "as",
+            Self::U64(_) | Self::U32(_) | Self::I32(_) => self.integer_signature(),
+        }
+    }
+
+    const fn integer_signature(self) -> &'static str {
+        match self {
             Self::U64(_) => "t",
             Self::U32(_) => "u",
-            Self::I32(_) => "i",
-            Self::StringArray(_) => "as",
+            _ => "i",
         }
     }
 
@@ -114,6 +120,18 @@ impl SystemdHardeningValue {
             (Self::String(expected), SystemdHardeningReadbackValue::String(actual)) => {
                 expected == actual
             }
+            (Self::StringArray(expected), SystemdHardeningReadbackValue::StringArray(actual)) => {
+                expected
+                    .iter()
+                    .copied()
+                    .eq(actual.iter().map(String::as_str))
+            }
+            _ => self.integer_matches(readback),
+        }
+    }
+
+    const fn integer_matches(self, readback: &SystemdHardeningReadbackValue) -> bool {
+        match (self, readback) {
             (Self::U64(expected), SystemdHardeningReadbackValue::U64(actual)) => {
                 expected == *actual
             }
@@ -122,12 +140,6 @@ impl SystemdHardeningValue {
             }
             (Self::I32(expected), SystemdHardeningReadbackValue::I32(actual)) => {
                 expected == *actual
-            }
-            (Self::StringArray(expected), SystemdHardeningReadbackValue::StringArray(actual)) => {
-                expected
-                    .iter()
-                    .copied()
-                    .eq(actual.iter().map(String::as_str))
             }
             _ => false,
         }
@@ -159,12 +171,21 @@ impl From<SystemdHardeningValue> for SystemdHardeningReadbackValue {
         match value {
             SystemdHardeningValue::Bool(value) => Self::Bool(value),
             SystemdHardeningValue::String(value) => Self::String(value.to_owned()),
-            SystemdHardeningValue::U64(value) => Self::U64(value),
-            SystemdHardeningValue::U32(value) => Self::U32(value),
-            SystemdHardeningValue::I32(value) => Self::I32(value),
             SystemdHardeningValue::StringArray(value) => {
                 Self::StringArray(value.iter().map(ToString::to_string).collect())
             }
+            integer => Self::from_integer(integer),
+        }
+    }
+}
+
+impl SystemdHardeningReadbackValue {
+    fn from_integer(value: SystemdHardeningValue) -> Self {
+        match value {
+            SystemdHardeningValue::U64(value) => Self::U64(value),
+            SystemdHardeningValue::U32(value) => Self::U32(value),
+            SystemdHardeningValue::I32(value) => Self::I32(value),
+            other => Self::from(other),
         }
     }
 }
@@ -217,15 +238,26 @@ impl SystemdHardeningProperty {
             Self::RestrictSuidSgid => "RestrictSUIDSGID",
             Self::RestrictRealtime => "RestrictRealtime",
             Self::LockPersonality => "LockPersonality",
-            Self::SystemCallArchitectures => "SystemCallArchitectures",
-            Self::SystemCallErrorNumber => "SystemCallErrorNumber",
-            Self::UMask => "UMask",
-            Self::KillMode
+            Self::SystemCallArchitectures
+            | Self::SystemCallErrorNumber
+            | Self::UMask
+            | Self::KillMode
             | Self::KillSignal
             | Self::SendSigKill
             | Self::StandardInput
             | Self::StandardOutput
-            | Self::StandardError => self.kill_and_stdio_name(),
+            | Self::StandardError => self.tail_name(),
+        }
+    }
+
+    /// The name of a system-call, `UMask`, kill or standard-stream property.
+    const fn tail_name(self) -> &'static str {
+        match self {
+            Self::SystemCallArchitectures => "SystemCallArchitectures",
+            Self::SystemCallErrorNumber => "SystemCallErrorNumber",
+            Self::UMask => "UMask",
+            Self::KillSignal => "KillSignal",
+            _ => self.kill_and_stdio_name(),
         }
     }
 
@@ -234,7 +266,6 @@ impl SystemdHardeningProperty {
     const fn kill_and_stdio_name(self) -> &'static str {
         match self {
             Self::KillMode => "KillMode",
-            Self::KillSignal => "KillSignal",
             Self::SendSigKill => "SendSIGKILL",
             Self::StandardInput => "StandardInput",
             Self::StandardOutput => "StandardOutput",
@@ -272,15 +303,26 @@ impl SystemdHardeningProperty {
             Self::ProtectProc => SystemdHardeningValue::String("invisible"),
             Self::ProcSubset => SystemdHardeningValue::String("pid"),
             Self::RestrictNamespaces => SystemdHardeningValue::U64(0x7e02_0080),
-            Self::SystemCallArchitectures => SystemdHardeningValue::StringArray(&["native"]),
-            Self::SystemCallErrorNumber => SystemdHardeningValue::I32(1),
-            Self::UMask => SystemdHardeningValue::U32(0o077),
-            Self::KillMode
+            Self::SystemCallArchitectures
+            | Self::SystemCallErrorNumber
+            | Self::UMask
+            | Self::KillMode
             | Self::KillSignal
             | Self::SendSigKill
             | Self::StandardInput
             | Self::StandardOutput
-            | Self::StandardError => self.kill_and_stdio_value(),
+            | Self::StandardError => self.tail_value(),
+        }
+    }
+
+    /// The value of a system-call, `UMask`, kill or standard-stream property.
+    const fn tail_value(self) -> SystemdHardeningValue {
+        match self {
+            Self::SystemCallArchitectures => SystemdHardeningValue::StringArray(&["native"]),
+            Self::SystemCallErrorNumber => SystemdHardeningValue::I32(1),
+            Self::UMask => SystemdHardeningValue::U32(0o077),
+            Self::KillSignal => SystemdHardeningValue::I32(9),
+            _ => self.kill_and_stdio_value(),
         }
     }
 
@@ -289,7 +331,6 @@ impl SystemdHardeningProperty {
     const fn kill_and_stdio_value(self) -> SystemdHardeningValue {
         match self {
             Self::KillMode => SystemdHardeningValue::String("control-group"),
-            Self::KillSignal => SystemdHardeningValue::I32(9),
             Self::SendSigKill => SystemdHardeningValue::Bool(true),
             _ => SystemdHardeningValue::String("null"),
         }
@@ -376,5 +417,19 @@ impl TransientUnitHardening {
         } else {
             Err(TransientUnitHardeningError::ReadbackMismatch)
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_that_is_no_integer_converts_by_the_general_rule() {
+        assert_eq!(
+            SystemdHardeningReadbackValue::from_integer(SystemdHardeningValue::Bool(true)),
+            SystemdHardeningReadbackValue::Bool(true)
+        );
     }
 }

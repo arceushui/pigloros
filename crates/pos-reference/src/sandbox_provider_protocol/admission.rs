@@ -1790,6 +1790,13 @@ mod tests {
     }
 
     #[test]
+    fn the_provable_bound_is_the_stop_timeout_less_two_graces_and_a_nanosecond() {
+        assert_eq!(MAX_WATCHDOG_MS, 57_999);
+        assert_eq!(super::super::STOP_TIMEOUT_NS, 60_000_000_000);
+        assert_eq!(super::super::WATCHDOG_GRACE_NS, 1_000_000_000);
+    }
+
+    #[test]
     fn the_effective_watchdog_is_admitted_only_up_to_the_provable_bound() -> TestResult {
         assert!(!provable_watchdog(0));
         assert!(provable_watchdog(1));

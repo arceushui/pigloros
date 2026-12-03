@@ -1579,10 +1579,7 @@ where
         watchdog if cancelled => return Ok(Supervised::Cancelled { watchdog }),
         Some(killed) => {
             // SIGKILL ran during the join.
-            if !killed {
-                let held = held_process(host, unit, Instant::now() + bounds.call).await;
-                finish_kill(host, unit, Some(cgroup), held, bounds.call).await;
-            }
+            finish_unacknowledged_kill(host, unit, Some(cgroup), killed, bounds.call).await;
             Finish::Watchdog { killed }
         }
         None if protocol_failure => Finish::ProtocolFailure {
@@ -1702,6 +1699,13 @@ where
     until(deadline, host.control_pid(unit)).await.flatten()
 }
 
+/// Kill every process of the cgroup but the held one, when reaping and a helper holds the unit.
+fn reap_except<C: UnitCgroup>(cgroup: &mut C, held: Option<NonZeroU32>, reap: bool) {
+    if reap && held.is_some() {
+        cgroup.kill_except(held).ok();
+    }
+}
+
 /// Poll until the cgroup holds nothing but the unit's stop-post control process (`true`) or
 /// `deadline` passes (`false`). With `reap`, every other process is killed meanwhile.
 async fn wait_cgroup_empty<H>(
@@ -1722,9 +1726,7 @@ where
         {
             return Ok(true);
         }
-        if reap && held.is_some() {
-            cgroup.kill_except(held).ok();
-        }
+        reap_except(cgroup, held, reap);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(false);
@@ -1814,11 +1816,25 @@ where
     H: UnitHost + Sync,
 {
     let killed = sigkill_main(host, unit, call).await;
+    finish_unacknowledged_kill(host, unit, Some(cgroup), killed, call).await;
+    killed
+}
+
+/// Clean up after a kill that was not acknowledged, sparing the stop-post helper that holds
+/// the unit.
+async fn finish_unacknowledged_kill<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    cgroup: Option<&mut H::Cgroup>,
+    killed: bool,
+    call: Duration,
+) where
+    H: UnitHost + Sync,
+{
     if !killed {
         let held = held_process(host, unit, Instant::now() + call).await;
-        finish_kill(host, unit, Some(cgroup), held, call).await;
+        finish_kill(host, unit, cgroup, held, call).await;
     }
-    killed
 }
 
 /// SIGKILL the unit, kill its cgroup when bound, then stop its job, each host

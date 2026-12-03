@@ -285,10 +285,15 @@ impl UnitState {
         self.active_state == "deactivating" && self.sub_state == "stop-post"
     }
 
+    /// Whether the state is settled or the unit is held in its stop-post helper.
+    fn settled(&self) -> bool {
+        self.held() || SETTLED_STATES.contains(&self.active_state.as_str())
+    }
+
     /// Require a settled state, or the terminal hold that follows the main exit, before
     /// querying the service result: the manager has recorded the result by then.
     fn require_settled(self) -> Result<Self, SystemdUnitResultError> {
-        if !self.held() && !SETTLED_STATES.contains(&self.active_state.as_str()) {
+        if !self.settled() {
             return Err(SystemdUnitResultError::NotSettled {
                 active_state: self.active_state,
             });
@@ -627,6 +632,14 @@ mod tests {
     const UNIT_PATH: &str =
         "/org/freedesktop/systemd1/unit/pigloros_2dattempt_2d40404040404040404040404040404040_2eservice";
     const INVOCATION: [u8; 16] = [0x11; 16];
+
+    #[test]
+    fn the_monotonic_clock_advances_with_real_time() {
+        let before = monotonic_ns();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let after = monotonic_ns();
+        assert!(after - before >= 5_000_000);
+    }
 
     fn failed() -> Vec<(String, Vec<u8>)> {
         vec![("failed".to_owned(), INVOCATION.to_vec())]

@@ -901,6 +901,12 @@ fn descriptor_names(value: OwnedVariant) -> fdo::Result<Vec<String>> {
         .collect()
 }
 
+#[test]
+fn a_value_that_is_no_integer_converts_by_the_general_rule() {
+    let variant = integer_dbus_value(SystemdHardeningValue::Bool(true));
+    assert_eq!(variant.value_signature().to_string(), "b");
+}
+
 #[tokio::test]
 async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dyn Error>> {
     let observed = Arc::new(Mutex::new(None));

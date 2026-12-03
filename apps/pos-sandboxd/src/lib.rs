@@ -562,11 +562,18 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// The start command and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
+    /// The start commands.
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",
             Self::ExecStopPost => "ExecStopPost",
+            later => later.final_name(),
+        }
+    }
+
+    /// The stop timeout and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
+    const fn final_name(self) -> &'static str {
+        match self {
             Self::TimeoutStopUSec => "TimeoutStopUSec",
             Self::StandardInputFileDescriptor => "StandardInputFileDescriptor",
             Self::StandardOutputFileDescriptor => "StandardOutputFileDescriptor",

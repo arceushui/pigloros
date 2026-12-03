@@ -1169,9 +1169,7 @@ async fn read_tail_property(
     }
 }
 
-/// The command and the standard descriptors, recorded under each
-/// descriptor's own name (ADR-069 R10 §4.3); `StandardErrorFileDescriptor`
-/// is the final kind.
+/// The start commands, then the stop timeout and the standard descriptors.
 async fn read_last_property(
     service: &ServiceProxy<'_>,
     kind: SystemdDynamicPropertyKind,
@@ -1185,6 +1183,17 @@ async fn read_last_property(
                 SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
             })
         }
+        later => read_final_property(service, later).await,
+    }
+}
+
+/// The stop timeout and the standard descriptors; `StandardErrorFileDescriptor` is the final
+/// kind.
+async fn read_final_property(
+    service: &ServiceProxy<'_>,
+    kind: SystemdDynamicPropertyKind,
+) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
+    match kind {
         SystemdDynamicPropertyKind::TimeoutStopUSec => service
             .timeout_stop_u_sec()
             .await
@@ -1286,6 +1295,24 @@ async fn read_hardening(
         SystemdHardeningProperty::LockPersonality => {
             service.lock_personality().await.map(bool_readback)
         }
+        SystemdHardeningProperty::SystemCallArchitectures
+        | SystemdHardeningProperty::SystemCallErrorNumber
+        | SystemdHardeningProperty::UMask
+        | SystemdHardeningProperty::KillMode
+        | SystemdHardeningProperty::KillSignal
+        | SystemdHardeningProperty::SendSigKill
+        | SystemdHardeningProperty::StandardInput
+        | SystemdHardeningProperty::StandardOutput
+        | SystemdHardeningProperty::StandardError => read_tail_hardening(service, property).await,
+    }
+}
+
+/// The system-call, `UMask`, kill and standard-stream properties.
+async fn read_tail_hardening(
+    service: &ServiceProxy<'_>,
+    property: SystemdHardeningProperty,
+) -> Result<SystemdHardeningReadbackValue, zbus::Error> {
+    match property {
         SystemdHardeningProperty::SystemCallArchitectures => service
             .system_call_architectures()
             .await
@@ -1295,12 +1322,11 @@ async fn read_hardening(
             .await
             .map(SystemdHardeningReadbackValue::I32),
         SystemdHardeningProperty::UMask => service.u_mask().await.map(u32_readback),
-        SystemdHardeningProperty::KillMode
-        | SystemdHardeningProperty::KillSignal
-        | SystemdHardeningProperty::SendSigKill
-        | SystemdHardeningProperty::StandardInput
-        | SystemdHardeningProperty::StandardOutput
-        | SystemdHardeningProperty::StandardError => read_kill_and_stdio(service, property).await,
+        SystemdHardeningProperty::KillSignal => service
+            .kill_signal()
+            .await
+            .map(SystemdHardeningReadbackValue::I32),
+        _ => read_kill_and_stdio(service, property).await,
     }
 }
 
@@ -1311,10 +1337,6 @@ async fn read_kill_and_stdio(
 ) -> Result<SystemdHardeningReadbackValue, zbus::Error> {
     match property {
         SystemdHardeningProperty::KillMode => service.kill_mode().await.map(string_readback),
-        SystemdHardeningProperty::KillSignal => service
-            .kill_signal()
-            .await
-            .map(SystemdHardeningReadbackValue::I32),
         SystemdHardeningProperty::SendSigKill => service.send_sigkill().await.map(bool_readback),
         SystemdHardeningProperty::StandardInput => {
             service.standard_input().await.map(string_readback)
@@ -1416,12 +1438,19 @@ fn static_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
     match value {
         SystemdHardeningValue::Bool(value) => Variant::from(value),
         SystemdHardeningValue::String(value) => Variant::from(value.to_owned()),
-        SystemdHardeningValue::U64(value) => Variant::from(value),
-        SystemdHardeningValue::U32(value) => Variant::from(value),
-        SystemdHardeningValue::I32(value) => Variant::from(value),
         SystemdHardeningValue::StringArray(value) => {
             Variant::from(value.iter().map(ToString::to_string).collect::<Vec<_>>())
         }
+        integer => integer_dbus_value(integer),
+    }
+}
+
+fn integer_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
+    match value {
+        SystemdHardeningValue::U64(value) => Variant::from(value),
+        SystemdHardeningValue::U32(value) => Variant::from(value),
+        SystemdHardeningValue::I32(value) => Variant::from(value),
+        other => static_dbus_value(other),
     }
 }
 

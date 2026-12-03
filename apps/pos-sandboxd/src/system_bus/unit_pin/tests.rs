@@ -12,7 +12,7 @@ use super::*;
 use crate::system_bus::test_support::peer_connections;
 use crate::system_bus::SystemdStartJob;
 use crate::{
-    AttemptLimitEventCounter, CgroupRoot, SystemdManagerReadback,
+    AttemptLimitEventCounter, CgroupRoot, StopPostObservation, SystemdManagerReadback,
     SystemdManagerReadbackOnlyProperty, SystemdServiceResult,
 };
 
@@ -52,12 +52,27 @@ struct Bus {
     unreadable: Unreadable,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Unreadable {
     #[default]
     Nothing,
     SubState,
     ControlPid,
+}
+
+impl Bus {
+    /// `value`, unless the bus makes `property` unreadable.
+    fn readable<T: ToOwned + ?Sized>(
+        &self,
+        property: Unreadable,
+        value: &T,
+    ) -> fdo::Result<T::Owned> {
+        if self.unreadable == property {
+            Err(failed("unreadable"))
+        } else {
+            Ok(value.to_owned())
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Bus>>;
@@ -131,10 +146,7 @@ impl Unit {
     #[zbus(property, name = "SubState")]
     fn sub_state(&self) -> fdo::Result<String> {
         let bus = self.0.lock().map_err(failed)?;
-        if bus.unreadable == Unreadable::SubState {
-            return Err(failed("no SubState"));
-        }
-        Ok(bus.sub_state.to_owned())
+        bus.readable(Unreadable::SubState, bus.sub_state)
     }
 
     #[zbus(property, name = "ActiveEnterTimestampMonotonic")]
@@ -177,10 +189,7 @@ impl Service {
     #[zbus(property, name = "ControlPID")]
     fn control_pid(&self) -> fdo::Result<u32> {
         let bus = self.0.lock().map_err(failed)?;
-        if bus.unreadable == Unreadable::ControlPid {
-            return Err(failed("no ControlPID"));
-        }
-        Ok(bus.control_pid)
+        bus.readable(Unreadable::ControlPid, &bus.control_pid)
     }
 }
 
@@ -656,34 +665,37 @@ fn hold_cgroup(fixture: &Fixture, procs: &[u8]) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_held_unit_is_captured_with_its_control_process_alone() -> TestResult {
+/// A fixture whose unit is held in its stop-post helper, changed by `change`.
+async fn held(change: impl FnOnce(&mut Bus)) -> TestResult<Fixture> {
     let fixture = Fixture::new(&["deactivating"]).await?;
     fixture.set(|bus| {
         bus.sub_state = "stop-post";
         bus.control_pid = 77;
-        bus.exited_us = 5;
+        change(bus);
     })?;
+    Ok(fixture)
+}
+
+fn stop_post_of(terminal: &TerminalResources) -> TestResult<StopPostObservation> {
+    let service = terminal.service().as_ref().map_err(ToString::to_string)?;
+    Ok(service.stop_post().ok_or("no stop-post observation")?)
+}
+
+#[tokio::test]
+async fn a_held_unit_is_captured_with_its_control_process_alone() -> TestResult {
+    let fixture = held(|bus| bus.exited_us = 5).await?;
     hold_cgroup(&fixture, b"77\n")?;
     let settle_by = Instant::now() + Duration::from_millis(200);
-    let terminal = fixture
-        .transport
-        .conclude(
-            fixture.unit(),
-            Some((&fixture.started, INVOCATION)),
-            &fixture.cgroup,
-            Some(fs::File::open("/dev/shm")?),
-            settle_by,
-        )
-        .await;
+    let work = Some(fs::File::open("/dev/shm")?);
+    let started = Some((&fixture.started, INVOCATION));
+    let concluded =
+        fixture
+            .transport
+            .conclude(fixture.unit(), started, &fixture.cgroup, work, settle_by);
+    let terminal = concluded.await;
     assert!(terminal.terminal().is_ok());
     assert!(matches!(terminal.work_after(), Some(Ok(_))));
-    let stop_post = terminal
-        .service()
-        .as_ref()
-        .map_err(ToString::to_string)?
-        .stop_post()
-        .ok_or("no stop-post observation")?;
+    let stop_post = stop_post_of(&terminal)?;
     assert_eq!(stop_post.control_pid.get(), 77);
     assert_eq!(stop_post.active_exit_ns.get(), 5_000);
     Ok(())
@@ -705,43 +717,54 @@ async fn a_held_unit_with_another_process_has_no_terminal_snapshot() -> TestResu
     Ok(())
 }
 
+async fn control_pid_of(fixture: &Fixture) -> Option<std::num::NonZeroU32> {
+    fixture.transport.control_pid(fixture.unit()).await
+}
+
 #[tokio::test]
-async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult {
-    let fixture = Fixture::new(&["deactivating"]).await?;
-    fixture.set(|bus| {
-        bus.sub_state = "stop-post";
-        bus.control_pid = 77;
-    })?;
+async fn the_control_process_is_read_while_the_unit_is_held() -> TestResult {
+    let fixture = held(|_| {}).await?;
     assert_eq!(
-        fixture.transport.control_pid(fixture.unit()).await,
+        control_pid_of(&fixture).await,
         std::num::NonZeroU32::new(77)
     );
-    assert_eq!(
-        crate::UnitHost::control_pid(&fixture.transport, fixture.unit()).await,
-        std::num::NonZeroU32::new(77)
-    );
-    fixture.set(|bus| bus.control_pid = 0)?;
-    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
-    fixture.set(|bus| {
-        bus.control_pid = 77;
-        bus.sub_state = "running";
-    })?;
-    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
-    let unreadable = Fixture::new(&[]).await?;
-    assert_eq!(
-        unreadable.transport.control_pid(unreadable.unit()).await,
-        None
-    );
-    fixture.set(|bus| {
-        bus.control_pid = 77;
-        bus.sub_state = "stop-post";
-        bus.unreadable = Unreadable::SubState;
-    })?;
-    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
-    fixture.set(|bus| {
-        bus.unreadable = Unreadable::ControlPid;
-    })?;
-    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
+    let host = crate::UnitHost::control_pid(&fixture.transport, fixture.unit()).await;
+    assert_eq!(host, std::num::NonZeroU32::new(77));
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_control_process_is_read_when_the_helper_has_none() -> TestResult {
+    let fixture = held(|bus| bus.control_pid = 0).await?;
+    assert_eq!(control_pid_of(&fixture).await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_control_process_is_read_unless_the_unit_is_held() -> TestResult {
+    let fixture = held(|bus| bus.sub_state = "running").await?;
+    assert_eq!(control_pid_of(&fixture).await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_control_process_is_read_from_an_unserved_unit() -> TestResult {
+    let fixture = Fixture::new(&[]).await?;
+    assert_eq!(control_pid_of(&fixture).await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_sub_state_leaves_no_control_process() -> TestResult {
+    let fixture = held(|bus| bus.unreadable = Unreadable::SubState).await?;
+    assert_eq!(control_pid_of(&fixture).await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_control_process_is_none() -> TestResult {
+    let fixture = held(|bus| bus.unreadable = Unreadable::ControlPid).await?;
+    assert_eq!(control_pid_of(&fixture).await, None);
     Ok(())
 }
 
@@ -803,34 +826,43 @@ async fn an_unavailable_proxy_observes_nothing() -> TestResult {
     Ok(())
 }
 
+async fn running_at_release(fixture: &Fixture) -> TestResult<Option<RunningObservation>> {
+    let released = fixture
+        .transport
+        .release_resources(&fixture.started, &fixture.cgroup)
+        .await?;
+    Ok(released.1.running())
+}
+
 #[tokio::test]
 async fn a_running_unit_is_observed_at_the_release() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
     fixture.set(|bus| bus.sub_state = "running")?;
-    let (_, resources) = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await?;
-    let running = resources.running().ok_or("no running observation")?;
+    let running = running_at_release(&fixture).await?;
+    let running = running.ok_or("no running observation")?;
     assert!(running.started_at_ns <= running.checked_at_ns);
-    let not_running = Fixture::new(&["active"]).await?;
-    let (_, resources) = not_running
-        .transport
-        .release_resources(&not_running.started, &not_running.cgroup)
-        .await?;
-    assert_eq!(resources.running(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_unit_that_is_not_running_is_not_observed_running() -> TestResult {
+    let fixture = Fixture::new(&["active"]).await?;
+    assert_eq!(running_at_release(&fixture).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_sub_state_is_not_observed_running() -> TestResult {
+    let fixture = Fixture::new(&["active"]).await?;
     fixture.set(|bus| bus.unreadable = Unreadable::SubState)?;
-    let (_, resources) = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await?;
-    assert_eq!(resources.running(), None);
-    let unreadable = Fixture::new(&[]).await?;
-    let (_, resources) = unreadable
-        .transport
-        .release_resources(&unreadable.started, &unreadable.cgroup)
-        .await?;
-    assert_eq!(resources.running(), None);
+    assert_eq!(running_at_release(&fixture).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unserved_unit_is_not_observed_running() -> TestResult {
+    let fixture = Fixture::new(&[]).await?;
+    assert_eq!(running_at_release(&fixture).await?, None);
     Ok(())
 }
 
