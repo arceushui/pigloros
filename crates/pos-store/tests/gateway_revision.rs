@@ -847,3 +847,22 @@ fn sqlite_the_subject_indexes_are_created_repaired_and_validated() {
         drop(open_file(&path));
     }
 }
+
+#[test]
+fn sqlite_a_read_only_open_refuses_a_store_without_the_subject_indexes_until_a_writable_open() {
+    let directory = ok(tempdir());
+    let path = directory.path().join("before.db");
+    drop(open_file(&path));
+    for (name, _) in SUBJECT_INDEXES {
+        execute(&path, &format!("DROP INDEX {name}"));
+    }
+    assert_eq!(index_count(&path), 0);
+    assert_eq!(
+        open_message(&path, true),
+        "SQLite index idx_gateway_revisions_subject is missing or has an incompatible schema"
+    );
+    assert_eq!(index_count(&path), 0);
+    drop(open_file(&path));
+    assert_eq!(index_count(&path), 2);
+    assert!(SqliteStore::open_read_only(path.to_str().unwrap_or_default()).is_ok());
+}
