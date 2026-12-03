@@ -9,8 +9,8 @@
 //!
 //! The gate order of the combined append (A5), the predecessor check (A3) and
 //! the owner write API that calls these functions are other slices. Gate 1,
-//! the `OwnerConsentV2PermitV1` binding, is already the store's
-//! `bind_owner_consent_v2_permit`. Everything here stays test-support gated
+//! the `OwnerConsentPermitV1` binding, is already the store's
+//! `bind_owner_consent_permit`. Everything here stays test-support gated
 //! until owner activation (#1438).
 //!
 //! Only a writable open creates the table. A read-only open neither creates
