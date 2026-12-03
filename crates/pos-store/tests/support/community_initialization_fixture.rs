@@ -674,10 +674,10 @@ pub enum Revocation {
 ///
 /// For a revocation, an adopted policy revokes it at UTC 51, Tick 6. With `origin` every chain is
 /// instead evaluated at UTC second 0 and Tick 0, the coordinates a reset evaluates at under the
-/// fixture's wall (500 microseconds). Each origin revocation is effective from Tick 0, except
-/// `ArtifactFromTick5`, which is effective from Tick 5. The policy material the trust gate
-/// evaluates is returned with it (the genesis material for [`Revocation::None`]). Keep the
-/// harness alive while the store is used.
+/// fixture's wall (500 microseconds). A revocation then applies from Tick 0, except
+/// `ArtifactFromTick5`, which applies from Tick 5. The policy material the trust gate evaluates is
+/// returned with it (the genesis material for [`Revocation::None`]). Keep the harness alive while
+/// the store is used.
 ///
 /// # Errors
 /// Returns the fixture construction or registry error.

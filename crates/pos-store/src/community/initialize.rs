@@ -332,8 +332,7 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: CommunityInitializeCallV1<'_>,
     ) -> Result<CommunityInitializationReceiptV1, Error> {
-        let _call = self.enter_context()?;
-        self.initialize_in_context(seal, context, lifecycle, metadata, call)
+        self.in_context(|this| this.initialize_in_context(seal, context, lifecycle, metadata, call))
     }
 
     /// The call itself, inside the context's guard.

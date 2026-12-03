@@ -70,7 +70,8 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   current binding, with the operator's `network_grants` and the Principal's `network` (`absent`
   in Air-Gapped mode; in Local mode `capability-granted` only for a Principal holding
   `gateway.network.v1`, a capability that authorizes no operation in v1, otherwise `denied`). An
-  `Export` lists every produced-under binding in `produced_under_mode_profiles`. GMP1 profiles are
+  `Export` (`GET /v1/me/exports/{export_id}`) lists every produced-under binding in
+  `produced_under_mode_profiles`. GMP1 profiles are
   composition-verified, never installed or qualified, and carry no reproducibility claim. Their
   public declaration is `execution-mode-profiles.json` (closed schema
   `execution-mode-profiles.schema.json`); `mode_profile_digest` is
@@ -128,7 +129,8 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   fail with `409 incompatible-profile`.
 - A request body is `application/json` (`content-type: application/json`; any other type is
   `415 invalid-request`).
-- A success body is `application/json`; every failure, including unknown paths (`404`), unserved
+- A success body is `application/json`, except `getExportMember`, whose body is the member's
+  canonical CBOR (`application/cbor`); every failure, including unknown paths (`404`), unserved
   methods (`405`) and oversized bodies (`413`), is `application/problem+json`.
 - `x-pigloros-limits` states every normative request and response limit with its value, unit,
   scope, `surface` (`served` or `draft`), `direction` and enforcement: a `schema` limit by the
@@ -456,13 +458,103 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   committed across every subject. Every caller of `getErasure` on a Local host is an actor of its
   one Local Principal.
 
+## Subject exports
+
+`POST /v1/me/exports` (`createExport`), `GET /v1/me/exports/{export_id}` (`getExport`) and
+`GET /v1/me/exports/{export_id}/members/{member_index}` (`getExportMember`) serve the acting
+subject's export of its own data. Each has its own grant: `export.create` (resource `export`),
+`export.read` (resource `export.status`) and `export.member.read` (resource `export.member`), so a
+Principal can hold one without another. Only `export.read` is consent-exempt, so a revoked consent
+never refuses the status read. A **Subject Export** is not a Recipient Export: the Gateway never
+serves a sealed TRX1 publication, and the `export_id` here is the ID of the claim Event, unrelated
+to the TRX1 `export_id`.
+
+- **Consent.** `createExport` is governed by a consent whose grant lists the data category
+  `export` with purpose `operation`, whose subject is the acting entity, and which carries
+  `export_permitted`. A consent that lists only `timeline`, even with `export_permitted`, leaves
+  `export.create` on the root chain and is `403 consent-invalid`; so is a consent without
+  `export_permitted` or one whose grantee is the actor but whose subject is another entity. A
+  revoked consent is `403 revoked`. Each refusal is recorded as authorization denial evidence.
+  `getExportMember` re-checks the consent the export was created under: a consent the store no
+  longer holds is `403 consent-invalid` and a revoked one `403 revoked`. Bytes already delivered
+  are never retracted.
+- **Subject scope.** The data of the subject is the Timelines an erasure would freeze: every
+  Timeline, root or Fork, owned by the acting entity, and every Fork descendant of one of them
+  whatever its owner, and every Preference and OptionSpec revision of the subject. Scenario Rooms,
+  Decision Previews, host Timelines, the actor's Events in other Timelines and Events by others
+  about the actor are out of scope. An export never discloses a payload byte the served reads
+  would not disclose to the same actor: an Event of a subject-controlled type or of another entity
+  is a withheld row that keeps only its position, and a Fork descendant of another owner has its
+  owner field closed. The wall time of an unsigned Event is not exported; a signed Event carries
+  the signing context its signature covers. A withheld row has no hash, so the store's chain
+  cannot be re-verified across it. Until the store can enumerate a subject's revisions, an
+  `include` of `revisions` is `409 incompatible-profile`.
+- **Admission.** A malformed body, an `external_copy_acknowledged` that is not `true`, an
+  `include` outside `events` and `revisions` and a missing or malformed `Idempotency-Key` are
+  `400 invalid-request` before the decision; any `schema_version` number but the integer 1 is
+  `400 unsupported-version`. After the decision and the consent check, the same key with another
+  request is `409 idempotency-conflict` and an exact retry answers the original `202` bytes, also
+  after a restart, a mode rotation or an erasure of the subject, without building anything. A
+  fresh request takes the store-wide single-flight build slot (`export_builds_in_flight`; a
+  retryable `429` without `Retry-After` while another build runs, which the status read and the
+  member read share) and builds and evaluates every member in one store command with a
+  two-second budget and its own byte totals. While it runs, a command another route submitted
+  can wait past its executor deadline. A fresh request is also bounded by
+  `exports_per_minute` (a retryable `429` with `Retry-After`) and `exports_per_store` (a permanent
+  `429`). An export over `export_members`, `export_bytes`, `export_read_bytes` or
+  `export_mode_profiles` is a permanent `409 resource-limit-exceeded`, because a pinned cut only
+  grows; the invariant `export_bytes` is at most `export_member_bytes` holds. The `202` receipt names the export
+  (`request_id` = `operation_id`), and `bound_inputs` are the `cut` (the digest of the pinned
+  Timelines and revisions), the `consent` and the `mode_profile`.
+- **The Timeline.** The claim is the one `export.request.v1` Event of the export, on the host
+  Timeline `exports`. It records identities and heads, never member bytes or digests, so no new
+  erasure obligation exists; members and states are recomputed from store facts on every read.
+  The first export of a store publishes a new inventory generation, so every outstanding Event
+  cursor then answers `409 append-conflict`. The host Timeline is never reachable by a client
+  route and is not in any erasure closure, so an export stays readable after its subject's
+  erasure, weakened.
+- **Read.** The `Export` carries the manifest (member 0, class `repro-manifest`, unsigned) and a
+  `members` page of at most `page_items`, each with `index`, `class`, `ref` (its stable
+  identity), `media_type`, `digest` and `byte_size` (both null exactly when `state` is
+  `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
+  withheld as `/members/<i>/digest` with reason `deleted`, `<i>` being its position in the page,
+  and a page stops before a 65th withheld entry. The export's `replay_claim` is the weakest
+  required member's; `state` is `exported`, or `degraded` once a member available at creation is
+  `evidence-missing` or `structural-only`. `generation` is the store's redaction generation. An
+  unknown export, another subject's and another Principal's answer the same
+  `404 not-found-or-unavailable`; a refused decision is `403`, since the decision precedes any
+  lookup. A read whose rebuild passes its budget is a retryable `504`.
+- **Cursor.** `next_cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`. A cursor of
+  another export is `400 invalid-request`, as is one whose `next_index` is at or beyond
+  `member_count`; a cursor of an older redaction generation is `409 append-conflict`. Member
+  indexes never move, because the cut is pinned, so a cursor goes stale only through erasure;
+  member states can still change between pages inside one generation.
+- **Members.** `GET .../members/{member_index}` answers `200` with `content-type:
+  application/cbor` and the exact bytes; its body is bounded by `export_member_bytes`, not by
+  `response_body_bytes`. The `digest` is BLAKE3 of the bytes under the domain
+  `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v1`),
+  each followed by a zero byte and the bytes. A member without evidence is `403 deleted`.
+- **Offline evaluation.** The manifest lists every data member with the five published inputs of
+  the ADR-060 evaluator and its `ref` as the artifact digest. An offline consumer evaluates
+  them and matches each evaluated artifact to its row by `ref`, because the evaluator answers
+  in its own order.
+- **Mode profiles.** An exported commit written while the store was unbound, and a revision
+  erased before the export, contribute no `produced_under_mode_profiles` entry.
+- **Erasure.** An erasure changes no stored record of an export. The next read sees each affected
+  member weaker (a frozen Timeline's `events` member is `evidence-missing`, an erased revision
+  `structural-only`), so the export becomes `degraded`, its claim weakens and its manifest and
+  `provenance.digest` change. The export's claim and `getErasure`'s describe different artifacts:
+  the erasure's is derived over its own closure, the export's over its members. Member bytes a
+  client already received are external copies and cannot be recalled
+  (`external_copy_disclosure`).
+
 ## Client cache
 
 The rules below define the Gateway's cache behavior and the client behavior required by v1. A
 *managed representation* is any response body of a protected loopback operation: a Timeline's
 Events, a Session, a consent, a Scenario Room, Preference or OptionSpec
 revision, a Decision Preview or its admission receipt, a simulated-action receipt, an erasure
-receipt or projection, a Timeline Projection, and every problem.
+receipt or projection, an export page or member body, a Timeline Projection, and every problem.
 
 1. **The Gateway marks every answer `no-store`.** Every response of every operation, problems
    included, carries `Cache-Control: no-store` (the required `CacheControl` response header of
@@ -490,6 +582,7 @@ receipt or projection, a Timeline Projection, and every problem.
    `availability.state` `partial`, or `unavailable` when nothing is left to show. A `degraded`
    Decision Preview withholds `/recommendation` with reason `deleted` and state `partial`, and
    a Decision Preview whose factual Timeline is erased withholds `/last_action` the same way;
+   an export withholds each member without evidence as `/members/<i>/digest` the same way;
    every other erased resource is wholly refused as in rule 3, so its `availability` withholds
    nothing.
    A Projection page withholds a value the actor may not act on as `unauthorized`, with the
@@ -545,7 +638,7 @@ a denial is `503 temporarily-unavailable` instead.
 A mutation that is retry-safe carries an `Idempotency-Key` header of 1 to 128 visible ASCII
 characters (schema `idempotency-key`); every Draft mutation requires one, and of the served
 routes `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
-`POST /v1/me/erasures`, `POST /v1/decision-previews` and
+`POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews` and
 `POST /v1/decision-previews/{preview_id}/actions` do. A
 consent revocation is monotonic: revoking a revoked consent returns its original revocation
 (`200`) whatever its key, and the revocation Event records the key (with the Principal and the
@@ -571,6 +664,8 @@ Only an Event with a Timeline sequence is a commit receipt.
   the host's erasure inventory generation; it is null when the host binds no generation. Pass it
   back unchanged as `?cursor=`; `cursor` and `from_seq` are mutually exclusive.
 - A cursor of an older generation is `409 append-conflict`: restart from a fresh `from_seq`.
+- `GET /v1/me/exports/{export_id}` pages by an `e1.` cursor bound to the export and the redaction
+  generation, with its own rules (see *Subject exports*).
 - A page is at most 1 MiB and may hold fewer than `limit` Events. Continue until
   `next_from_seq` is null.
 
