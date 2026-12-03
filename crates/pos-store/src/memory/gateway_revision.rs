@@ -235,6 +235,114 @@ mod tests {
         assert_eq!(revisions.subject_count(subject), 4_096);
     }
 
+    fn binding() -> GatewayModeBindingRecordV1 {
+        GatewayModeBindingRecordV1::new(
+            pos_core::GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [7; 32])
+                .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error.to_string()))),
+            NonZeroU64::MIN,
+        )
+    }
+
+    fn assert_counts_match(revisions: &MemoryGatewayRevisionsV1, subjects: &[EntityId]) {
+        for subject in subjects {
+            assert_eq!(
+                revisions.subject_count(*subject),
+                revisions.subject_keys(*subject).count()
+            );
+        }
+    }
+
+    fn identity(request: u8) -> RequestIdentityV1 {
+        ([1; 16], GatewayRevisionKindV1::Preference, [request; 32])
+    }
+
+    fn erasure_permit(key: GatewayRevisionKeyV1) -> GatewayRevisionErasurePermitV1 {
+        GatewayRevisionErasureHostV1::new().authorize_erasure(key)
+    }
+
+    #[test]
+    fn a_subjects_count_equals_the_keys_it_holds_through_every_operation() {
+        let mut store = MemoryStore::new();
+        let (subject, other) = (EntityId::new(), EntityId::new());
+        let both = [subject, other];
+        for resource in 1..=5 {
+            let admitted = store.gateway_revisions.admit(
+                identity(resource),
+                &draft(resource, resource, subject),
+                binding(),
+            );
+            assert!(admitted.is_ok());
+            assert_counts_match(&store.gateway_revisions, &both);
+        }
+        for resource in 6..=8 {
+            let admitted = store.gateway_revisions.admit(
+                identity(resource),
+                &draft(resource, resource, other),
+                binding(),
+            );
+            assert!(admitted.is_ok());
+            assert_counts_match(&store.gateway_revisions, &both);
+        }
+        assert_eq!(
+            (
+                store.gateway_revisions.subject_count(subject),
+                store.gateway_revisions.subject_count(other)
+            ),
+            (5, 3)
+        );
+        let revisions = &mut store.gateway_revisions;
+        let stored = revisions.requests.get(&identity(1)).copied();
+        let replayed = stored.map(|stored| revisions.replay(&stored, &draft(1, 1, subject)));
+        assert!(matches!(
+            replayed,
+            Some(Ok(GatewayRevisionCommitV1::Replayed(_)))
+        ));
+        assert_counts_match(revisions, &both);
+        let refused = revisions.admit(identity(9), &draft(1, 9, subject), binding());
+        assert_eq!(refused, Err(GatewayRevisionErrorV1::ParentNotHead));
+        assert_counts_match(revisions, &both);
+    }
+
+    #[test]
+    fn erasing_keeps_a_subjects_count_whatever_the_key() {
+        let mut store = MemoryStore::new();
+        let (subject, other) = (EntityId::new(), EntityId::new());
+        for resource in 1..=3 {
+            let admitted = store.gateway_revisions.admit(
+                identity(resource),
+                &draft(resource, resource, subject),
+                binding(),
+            );
+            assert!(admitted.is_ok());
+        }
+        let key = |resource: u8| draft(resource, resource, subject).key();
+        let unknown = draft(40, 40, other).key();
+        assert_eq!(store.gateway_revisions.subject_count(subject), 3);
+        assert_eq!(
+            store.erase_gateway_revision(erasure_permit(unknown)),
+            Ok(None)
+        );
+        assert_counts_match(&store.gateway_revisions, &[subject, other]);
+        assert!(matches!(
+            store.erase_gateway_revision(erasure_permit(key(1))),
+            Ok(Some(_))
+        ));
+        assert_eq!(store.gateway_revisions.subject_count(subject), 3);
+        let erased = store.erase_gateway_revisions(
+            [key(1), key(2), unknown, key(2)]
+                .into_iter()
+                .map(erasure_permit)
+                .collect(),
+        );
+        assert!(matches!(
+            erased.as_deref(),
+            Ok([Some(_), Some(_), None, Some(_)])
+        ));
+        assert_eq!(store.gateway_revisions.subject_count(subject), 3);
+        assert_eq!(store.gateway_revisions.subject_count(other), 0);
+        assert_counts_match(&store.gateway_revisions, &[subject, other]);
+    }
+
     #[test]
     fn erasure_keeps_no_content_derived_bytes() {
         let mut store = MemoryStore::new();
