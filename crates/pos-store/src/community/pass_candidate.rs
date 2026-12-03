@@ -1259,12 +1259,11 @@ fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> 
     }
 }
 
-/// The members are present and as many as the bounded roster.
+/// The members are present and within the bounded roster.
 fn roster_fits(input: &CommunityPassCandidateInputV1<'_>) -> bool {
     let size = input.members.len() + input.retained.len();
     let facts = [
         !input.members.is_empty(),
-        size == input.roster_size,
         size <= COMMUNITY_MAXIMUM_ROSTER_V1,
     ];
     facts.iter().all(|fact| *fact)
