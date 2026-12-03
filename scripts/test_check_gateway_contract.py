@@ -1626,11 +1626,16 @@ class CheckGatewayContractTest(unittest.TestCase):
         del removed["events_per_timeline"]
         with self.assertRaisesRegex(checker.ContractError, "events_per_timeline was removed"):
             checker.check_frozen_limits(frozen, removed, prefixes)
-        draft = copy.deepcopy(current)
-        draft["page_items"]["enforced_by"]["schema"].append(
-            "/components/schemas/Ensemble/properties/forks/maxItems"
-        )
-        checker.check_frozen_limits(frozen, draft, prefixes)
+        served_path = "/components/schemas/Export/properties/members/maxItems"
+        self.assertIn(served_path, frozen["page_items"]["enforced_by"]["schema"])
+        dropped = copy.deepcopy(current)
+        dropped["page_items"]["enforced_by"]["schema"].remove(served_path)
+        with self.assertRaisesRegex(checker.ContractError, "keyword was dropped"):
+            checker.check_frozen_limits(frozen, dropped, prefixes)
+        draft_path = "/components/schemas/Ensemble/properties/forks/maxItems"
+        was_draft = copy.deepcopy(frozen)
+        was_draft["page_items"]["enforced_by"]["schema"].append(draft_path)
+        checker.check_frozen_limits(was_draft, current, prefixes)
 
     def test_a_limit_declares_its_surface_and_direction(self) -> None:
         document = copy.deepcopy(DOCUMENT)

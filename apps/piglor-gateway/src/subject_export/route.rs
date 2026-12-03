@@ -254,6 +254,15 @@ fn export_resource(page: &SubjectExportPageV1) -> Option<Value> {
         .iter()
         .map(export_produced_entry)
         .collect::<Option<Vec<_>>>()?;
+    Some(export_body(page, &mode, &produced))
+}
+
+/// The `Export` body of `page` under its resolved bindings.
+fn export_body(
+    page: &SubjectExportPageV1,
+    mode: &GatewayProducedUnderV1,
+    produced: &[Value],
+) -> Value {
     let withheld = export_withheld(&page.members);
     let members = page
         .members
@@ -263,7 +272,7 @@ fn export_resource(page: &SubjectExportPageV1) -> Option<Value> {
     let next_cursor = page
         .next
         .map(|cursor| export_cursor_text(page.export_id, cursor));
-    Some(json!({
+    json!({
         "schema_id": EXPORT_SCHEMA_ID,
         "id": page.export_id.to_string(),
         "generation": page.generation,
@@ -292,17 +301,20 @@ fn export_resource(page: &SubjectExportPageV1) -> Option<Value> {
         "replay_claim": crate::erasure::replay_claim_name(page.replay_claim),
         "external_copy_disclosure": "copies-outside-pigloros-cannot-be-recalled",
         "produced_under_mode_profiles": produced,
-    }))
+    })
 }
 
-/// The canonical decimal `text`, no larger than `maximum`: `0` or digits
-/// without a leading zero.
+/// Whether `text` is `0` or digits without a leading zero.
+fn is_canonical_decimal(text: &str) -> bool {
+    text == "0"
+        || (text.starts_with(|first: char| matches!(first, '1'..='9'))
+            && text.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The canonical decimal `text`, no larger than `maximum`.
 fn canonical_decimal(text: &str, maximum: u64) -> Option<u64> {
-    let canonical = text == "0" || text.starts_with(|first: char| matches!(first, '1'..='9'));
-    (canonical && text.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| text.parse::<u64>().ok())
-        .flatten()
-        .filter(|value| *value <= maximum)
+    let value = text.parse::<u64>().ok()?;
+    (is_canonical_decimal(text) && value <= maximum).then_some(value)
 }
 
 /// The export and position of a cursor `text`.
@@ -343,61 +355,68 @@ fn parse_page_cursor(
 
 /// The problem of a refusal that is not a Gateway or store failure.
 fn export_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
-    use ProblemCodeV1 as Code;
-    let (code, status, detail, retryable) = match error {
-        SubjectExportFailureV1::NotFound => {
-            return ProblemV1::from(GatewayError::ResourceUnavailable)
+    match error {
+        SubjectExportFailureV1::NotFound => ProblemV1::from(GatewayError::ResourceUnavailable),
+        SubjectExportFailureV1::BuildBusy | SubjectExportFailureV1::StoreFull => {
+            limit_refusal(error)
         }
-        SubjectExportFailureV1::BuildBusy => (
-            Code::ResourceLimitExceeded,
+        SubjectExportFailureV1::IdempotencyConflict
+        | SubjectExportFailureV1::StaleCursor
+        | SubjectExportFailureV1::RevisionsUnavailable
+        | SubjectExportFailureV1::CursorOutOfRange
+        | SubjectExportFailureV1::MemberDeleted => request_refusal(error),
+        _ => ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// The `429` of a busy build slot (retryable) or a full store (not).
+fn limit_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
+    match error {
+        SubjectExportFailureV1::BuildBusy => ProblemV1::new(
+            ProblemCodeV1::ResourceLimitExceeded,
             StatusCode::TOO_MANY_REQUESTS,
             "another export build is running",
-            true,
+        )
+        .retryable(),
+        _ => ProblemV1::new(
+            ProblemCodeV1::ResourceLimitExceeded,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the store holds its maximum number of exports; a retry cannot succeed",
         ),
+    }
+}
+
+/// The non-retryable problem of a request or a cursor the export refuses.
+fn request_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
+    use ProblemCodeV1 as Code;
+    let (code, status, detail) = match error {
         SubjectExportFailureV1::IdempotencyConflict => (
             Code::IdempotencyConflict,
             StatusCode::CONFLICT,
             "the Idempotency-Key was used for a different request",
-            false,
-        ),
-        SubjectExportFailureV1::StoreFull => (
-            Code::ResourceLimitExceeded,
-            StatusCode::TOO_MANY_REQUESTS,
-            "the store holds its maximum number of exports; a retry cannot succeed",
-            false,
         ),
         SubjectExportFailureV1::StaleCursor => (
             Code::AppendConflict,
             StatusCode::CONFLICT,
             "the cursor names an older redaction generation",
-            false,
-        ),
-        SubjectExportFailureV1::CursorOutOfRange => (
-            Code::InvalidRequest,
-            StatusCode::BAD_REQUEST,
-            "the cursor names a member past the export",
-            false,
-        ),
-        SubjectExportFailureV1::MemberDeleted => (
-            Code::Deleted,
-            StatusCode::FORBIDDEN,
-            "the member's evidence is erased or frozen",
-            false,
         ),
         SubjectExportFailureV1::RevisionsUnavailable => (
             Code::IncompatibleProfile,
             StatusCode::CONFLICT,
             "this store cannot export revisions yet",
-            false,
         ),
-        _ => return ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR),
+        SubjectExportFailureV1::CursorOutOfRange => (
+            Code::InvalidRequest,
+            StatusCode::BAD_REQUEST,
+            "the cursor names a member past the export",
+        ),
+        _ => (
+            Code::Deleted,
+            StatusCode::FORBIDDEN,
+            "the member's evidence is erased or frozen",
+        ),
     };
-    let problem = ProblemV1::new(code, status, detail);
-    if retryable {
-        problem.retryable()
-    } else {
-        problem
-    }
+    ProblemV1::new(code, status, detail)
 }
 
 /// The problem of one refused Subject Export operation.

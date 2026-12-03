@@ -410,7 +410,14 @@ fn a_create_body_is_parsed_by_its_schema() {
         with("preview_id", json!("x")),
         Err(ProblemCodeV1::InvalidRequest)
     );
-    for version in [json!(0), json!(2), json!(1.5), json!(-1)] {
+    for version in [
+        json!(0),
+        json!(2),
+        json!(1.5),
+        json!(-1),
+        json!(1.0),
+        json!(u64::MAX),
+    ] {
         assert_eq!(
             with("schema_version", version),
             Err(ProblemCodeV1::UnsupportedVersion)
