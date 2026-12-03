@@ -10,16 +10,11 @@
 //! performs: it never consults `max_owned_events`.
 //!
 //! Only the lease-holding Gateway composes these writers (I7); the owner
-//! composition has no API that reaches them. The I3 append is admitted by the
-//! generic `ErasureProtectedOperationV1::Append` decision. The exemption for
-//! a frozen Timeline needs `ConsentRevocationAppend`, which is admitted only
-//! for a Gateway-signed revocation; this journal append is unsigned, so a
-//! frozen Timeline refuses closed until the signed append lands.
-//!
-//! Nothing in production admits `ConsentRevocationAppend` yet: it is a seam
-//! covered by tests. A revocation on an `AccessFrozen` Timeline therefore maps
-//! to `Indeterminate` permanently until the Gateway-signed `consent.revoked.v1`
-//! append lands.
+//! composition has no API that reaches them. The I3 append is signed by the
+//! Gateway's `TimelineIntegritySigning` identity inside its transaction and is
+//! admitted by the `ErasureProtectedOperationV1::ConsentRevocationAppend`
+//! decision, which lifts the frozen refusal and nothing else: unavailable
+//! containment state still refuses, as a transient failure.
 //!
 //! Everything here stays test-support gated until owner activation.
 
@@ -36,6 +31,7 @@ use super::consent_revocation_checks::{
     grant_exists, revocation_binding, revocation_exists, sql_integer, stitched_segments,
     RevocationBinding,
 };
+use super::consent_revocation_signing::ConsentRevocationSigningV1;
 use super::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationAbortV1, ConsentRevocationAppendV1,
     ConsentRevocationIntentV1, ConsentRevocationJournalErrorV1 as Refusal,
@@ -199,7 +195,7 @@ const fn require(condition: bool, refusal: Refusal) -> Result<(), Refusal> {
     }
 }
 
-/// Run `effect` under the generic append fence and keep its value (I4).
+/// Run `effect` under the revocation append fence and keep its value.
 ///
 /// Only a refusal of the fence itself is an error here, so containment that
 /// turns unavailable after the effect committed cannot discard the committed
@@ -209,8 +205,12 @@ fn fenced<T>(
     timeline: TimelineId,
     effect: impl FnOnce() -> T,
 ) -> Result<T, Attempt> {
-    gate.with_fence_value(timeline, ErasureProtectedOperationV1::Append, effect)
-        .map_err(|error| gate_refusal(pos_core::store::erasure_containment_error(error)))
+    gate.with_fence_value(
+        timeline,
+        ErasureProtectedOperationV1::ConsentRevocationAppend,
+        effect,
+    )
+    .map_err(|error| gate_refusal(pos_core::store::erasure_containment_error(error)))
 }
 
 /// Classify a refusal of the erasure gate (I4).
@@ -687,20 +687,24 @@ impl SqliteStore {
     /// is the revocation appended, without any owned-event ceiling (I9), with
     /// its cleanup marker and `Committed`.
     ///
-    /// The draft is not signed here, as with the V1 revocation append it
-    /// replaces; Gateway signing arrives with the signing identity wiring.
+    /// The Event is signed by `signing` inside the transaction. An identity
+    /// that is absent, inactive, destroyed or pending destruction refuses with
+    /// `SigningIdentityUnavailable`, which rolls back and leaves the row
+    /// `Pending`.
     ///
     /// # Errors
     /// Returns `Authority(LeaseFenced)` for a wrong permit, a lease
     /// generation mismatch or a row of another generation, `Corrupt` for a
     /// draft that is not the row's canonical revocation, `NoConsent`,
-    /// `UnknownOperation`, `RetryBoundExhausted`, and `Indeterminate` for any
+    /// `UnknownOperation`, `SigningIdentityUnavailable`, `RetryBoundExhausted`, and
+    /// `Indeterminate` for any
     /// store refusal other than unavailable erasure containment state, which
     /// is transient and retried like a transaction that never began
     /// (`RetryBoundExhausted` once the schedule runs out).
     pub fn append_consent_revocation(
         &self,
         request: &ConsentRevocationAppendRequestV1,
+        signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<ConsentRevocationAppendV1, Refusal> {
@@ -715,13 +719,16 @@ impl SqliteStore {
             )
             .map_err(|_| Refusal::Corrupt)
         })
-        .and_then(|()| with_begin_retry(sleep, || self.append_attempt(request, generation)))
+        .and_then(|()| {
+            with_begin_retry(sleep, || self.append_attempt(request, signing, generation))
+        })
     }
 
     /// One I3 attempt under the erasure fence.
     fn append_attempt(
         &self,
         request: &ConsentRevocationAppendRequestV1,
+        signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
     ) -> Result<ConsentRevocationAppendV1, Attempt> {
         self.validated_erasure_gate()
@@ -729,7 +736,7 @@ impl SqliteStore {
             .and_then(|gate| {
                 fenced(&gate, request.timeline, || {
                     run_transaction(&self.conn, |conn| {
-                        self.append_body(conn, request, generation)
+                        self.append_body(conn, request, signing, generation)
                     })
                 })
             })
@@ -748,6 +755,7 @@ impl SqliteStore {
         &self,
         conn: &Connection,
         request: &ConsentRevocationAppendRequestV1,
+        signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
     ) -> Result<Decision, Attempt> {
         fence(conn, generation)
@@ -757,7 +765,7 @@ impl SqliteStore {
                     .map_err(gate_refusal)
             })
             .and_then(|()| {
-                self.append_row(conn, request, generation)
+                self.append_row(conn, (request, signing), generation)
                     .map_err(Attempt::from)
             })
     }
@@ -766,7 +774,10 @@ impl SqliteStore {
     fn append_row(
         &self,
         conn: &Connection,
-        request: &ConsentRevocationAppendRequestV1,
+        (request, signing): (
+            &ConsentRevocationAppendRequestV1,
+            &ConsentRevocationSigningV1<'_>,
+        ),
         generation: ConsentLeaseGenerationV1,
     ) -> Result<Decision, Refusal> {
         load_row(conn, request.operation_id)
@@ -775,7 +786,7 @@ impl SqliteStore {
                 require(row.request.timeline == request.timeline, Refusal::Corrupt).map(|()| row)
             })
             .and_then(|row| match row.state {
-                STATE_PENDING => self.append_pending(conn, request, generation, &row),
+                STATE_PENDING => self.append_pending(conn, (request, signing), generation, &row),
                 _ => row
                     .receipt()
                     .map(|receipt| Decision::Done(ConsentRevocationAppendV1::Receipt(receipt))),
@@ -786,7 +797,10 @@ impl SqliteStore {
     fn append_pending(
         &self,
         conn: &Connection,
-        request: &ConsentRevocationAppendRequestV1,
+        (request, signing): (
+            &ConsentRevocationAppendRequestV1,
+            &ConsentRevocationSigningV1<'_>,
+        ),
         generation: ConsentLeaseGenerationV1,
         row: &JournalRow,
     ) -> Result<Decision, Refusal> {
@@ -804,7 +818,13 @@ impl SqliteStore {
                 .and_then(|binding| {
                     coordinates.next_fence().and_then(|fence| {
                         if fence == row.requested_fence {
-                            self.decide_session(conn, request, row, &coordinates, &binding)
+                            self.decide_session(
+                                conn,
+                                (request, signing),
+                                row,
+                                &coordinates,
+                                &binding,
+                            )
                         } else {
                             abort_with_successor(conn, generation, row, fence)
                         }
@@ -817,7 +837,10 @@ impl SqliteStore {
     fn decide_session(
         &self,
         conn: &Connection,
-        request: &ConsentRevocationAppendRequestV1,
+        append: (
+            &ConsentRevocationAppendRequestV1,
+            &ConsentRevocationSigningV1<'_>,
+        ),
         row: &JournalRow,
         coordinates: &Coordinates,
         binding: &RevocationBinding,
@@ -837,7 +860,7 @@ impl SqliteStore {
                             ))
                         })
                     } else {
-                        self.commit_revocation(conn, request, row, coordinates, binding)
+                        self.commit_revocation(conn, append, row, coordinates, binding)
                     }
                 })
             })
@@ -848,7 +871,10 @@ impl SqliteStore {
     fn commit_revocation(
         &self,
         conn: &Connection,
-        request: &ConsentRevocationAppendRequestV1,
+        (request, signing): (
+            &ConsentRevocationAppendRequestV1,
+            &ConsentRevocationSigningV1<'_>,
+        ),
         row: &JournalRow,
         coordinates: &Coordinates,
         binding: &RevocationBinding,
@@ -878,14 +904,12 @@ impl SqliteStore {
             .map_err(Refusal::from)
         })
         .and_then(|_| {
-            Self::append_one_in_transaction(
-                conn,
-                self.hasher.as_ref(),
-                self.mode_binding_epoch,
+            self.append_signed_revocation(
                 request.timeline,
+                (coordinates.owned_head, coordinates.prefix),
                 request.draft.clone(),
+                signing,
             )
-            .map_err(Refusal::from)
             .and_then(|event| {
                 conn.execute(
                     "INSERT OR IGNORE INTO pending_append_identity_cleanup (scope_key)
