@@ -340,6 +340,7 @@ fn a_provisioned_bundle_signed_by_its_root_composes() -> TestResult {
             (0, "artifact-store"),
             (0, "client-cache-signal"),
             (0, "export-recipient"),
+            (0, "gateway-revision"),
             (0, "managed-report"),
             (0, "timeline-payload"),
             (1, "key-registry"),
