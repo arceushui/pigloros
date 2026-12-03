@@ -417,7 +417,7 @@ impl MemoryCommunityDomainV1 {
     /// and is refused only for a different one. A replay is also a fresh
     /// read of the store-wide live key count, so one that comes after the
     /// count grew to its limit can be refused with `Conflict` (fail
-    /// closed. A flag on the pass record saying whether the trace key was
+    /// closed). A flag on the pass record saying whether the trace key was
     /// provisioned at Reserve would remove this.
     ///
     /// # Errors
@@ -604,7 +604,7 @@ impl MemoryCommunityDomainV1 {
     }
 }
 
-/// The member's revision node is the root it names, commits to a CSR1 that
+/// The member's revision node is a `StateRevision` committing to a CSR1 that
 /// names the member.
 fn owns_root(member: &CommunitySealRetainedV1<'_>) -> bool {
     let node = member.revision_node.as_input();
