@@ -1724,12 +1724,15 @@ pub mod owner_seed {
             .collect()
     }
 
-    /// The store at `path` as an offline writer attached to its binding.
+    /// The store at `path` as an offline writer, attached to its binding when
+    /// it has one.
     fn offline_store(path: &str) -> SeedResult<SqliteStore> {
         let mut store = SqliteStore::open(path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-        crate::mode_profile::attach_offline_writer_v1(&mut store)
-            .map_err(|error| format!("{error:?}"))?;
+        if pos_core::GatewayModeBindingPortV1::load_mode_binding(&store)?.is_some() {
+            crate::mode_profile::attach_offline_writer_v1(&mut store)
+                .map_err(|error| format!("{error:?}"))?;
+        }
         Ok(store)
     }
 
