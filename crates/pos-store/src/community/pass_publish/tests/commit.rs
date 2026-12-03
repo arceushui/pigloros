@@ -86,9 +86,9 @@ pub(super) fn commit(
 }
 
 /// After a Commit the pass metadata key and the failure cohort key refuse to
-/// encrypt but still open what they sealed, T's selected view is the committed head with
-/// the pass as its frontier, and its registration closure and Tick are the
-/// Commit's.
+/// encrypt but still open what they sealed, T's selected view is the
+/// committed head with the pass as its frontier, and its registration closure
+/// and Tick are the Commit's.
 #[test]
 fn a_commit_closes_both_keys_and_moves_the_selected_view() -> TestResult {
     let roster = Roster::release_one()?;
