@@ -316,6 +316,15 @@ impl GatewayOperationV1 {
     /// `GET /v1/timelines/{timeline_id}/events`, as [`GatewayAuthorizationRequest::read`] builds it.
     pub const READ_EVENTS: Self =
         Self::new("timeline.events.read", "timeline.events", "read", "read");
+    /// `GET /v1/timelines/{timeline_id}/projection`: read one Projection cut of
+    /// a Timeline. Its own resource, so a grant of the Event read never
+    /// authorizes it.
+    pub const READ_PROJECTION: Self = Self::new(
+        "timeline.projection.read",
+        "timeline.projection",
+        "read",
+        "read",
+    );
     /// `POST /v1/timelines/{timeline_id}/actions`, as [`GatewayAuthorizationRequest::action`]
     /// builds it for `world.action.v1`.
     pub const SUBMIT_WORLD_ACTION: Self = Self::new(
@@ -381,6 +390,7 @@ impl GatewayOperationV1 {
         Self::READ_SESSION,
         Self::CREATE_TIMELINE,
         Self::READ_EVENTS,
+        Self::READ_PROJECTION,
         Self::APPEND_SIGNAL,
         Self::SUBMIT_WORLD_ACTION,
     ];

@@ -35,6 +35,7 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 
 type TestResult = Fallible<()>;
 
+mod after_reset;
 mod limits;
 mod retry;
 
@@ -216,6 +217,57 @@ fn a_new_reason_commits_every_record_in_one_transaction() -> TestResult {
         materialization.materialization.attestation_address,
         admission.digest()
     );
+    Ok(())
+}
+
+fn bad_claim() -> Claim<'static> {
+    Claim {
+        control: [0; 16],
+        ..claim(Basis::Artifact)
+    }
+}
+
+#[test]
+fn a_set_reason_during_another_call_gives_15_before_the_shape() -> TestResult {
+    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
+    let held = domain(&case).enter_context()?;
+    assert_eq!(
+        set_reason(&mut case, bad_claim())?.err(),
+        Some(Error::OperationActive)
+    );
+    drop(held);
+    Ok(())
+}
+
+#[test]
+fn a_set_reason_releases_the_guard_after_an_error_and_after_success() -> TestResult {
+    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
+    assert_eq!(
+        set_reason(&mut case, bad_claim())?.err(),
+        Some(Error::InvalidBinding)
+    );
+    assert!(domain(&case).enter_context().is_ok());
+    set_reason(&mut case, claim(Basis::Artifact))??;
+    assert!(domain(&case).enter_context().is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_latched_context_gives_a_set_reason_17_before_the_shape() -> TestResult {
+    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
+    let held = domain(&case).enter_context()?;
+    held.latch();
+    assert_eq!(
+        set_reason(&mut case, bad_claim())?.err(),
+        Some(Error::ContextClosed)
+    );
+    drop(held);
+    for claim in [bad_claim(), claim(Basis::Artifact)] {
+        assert_eq!(
+            set_reason(&mut case, claim)?.err(),
+            Some(Error::ContextClosed)
+        );
+    }
     Ok(())
 }
 

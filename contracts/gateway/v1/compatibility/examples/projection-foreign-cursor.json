@@ -1,0 +1,27 @@
+{
+  "name": "projection-foreign-cursor",
+  "operation_id": "getProjection",
+  "request": {
+    "path": {
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
+    },
+    "headers": {},
+    "query": {
+      "cursor": "p1.01JC0GATEWAYW9F0RK00000001.3.01JC0GATEWAYF1XTVREB0DY000"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 400,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:invalid-request",
+      "title": "Invalid request",
+      "status": 400,
+      "detail": "the cursor does not continue this projection",
+      "instance": "/v1/timelines/{timeline_id}/projection",
+      "code": "invalid-request",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

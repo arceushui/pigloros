@@ -250,13 +250,13 @@ pub(super) struct ResetBoundV1 {
     pub(super) expected_head: Hash,
 }
 
-/// One committed reset, retained for its retry (A5.3(5)): its bound
-/// content and the administrative decision's leaf grant, whose grantee is
-/// the principal that may retry (A5.3(6)). Slice R15-6b adds its sealed
-/// records.
+/// One committed reset, retained for its retry: its bound
+/// content, the administrative decision's leaf grant, whose grantee is the
+/// principal that may retry, and its sealed metadata records.
 pub(super) struct RetainedResetV1 {
     pub(super) bound: ResetBoundV1,
     pub(super) leaf_grant_id: Hash,
+    pub(super) sealed: SealedControlV1,
 }
 
 /// One CQK1's current ledger head in the domain-private quarantine index
@@ -284,9 +284,10 @@ pub(super) struct QuarantineReasonStateV1 {
 /// The receipt's CQO1 is live at `sample_micros`: its
 /// `evidence_not_after_micros` is after the sample (`EvidenceExpired`, 13,
 /// otherwise). The CQO1 plaintext is the receipt's own, so no sealed record
-/// is opened. Plaintext that does not decode is live here: the receipt is
-/// the one this domain retained, and `resolve_original` compares it byte for
-/// byte with the sealed CQO1 next, which gives 12 for any such difference.
+/// is opened here. Plaintext that does not decode is live: the receipt is
+/// the one this domain retained, and `resolve_original` and `resolve_sealed`
+/// compare it byte for byte with the sealed CQO1 next, which gives 12 for
+/// any such difference.
 fn outcome_live(receipt: &CommunityQuarantineReceiptV1, sample_micros: u64) -> Result<(), Error> {
     let expired = CommunityQuarantineOutcomeV1::from_canonical_cbor(receipt.outcome())
         .is_ok_and(|outcome| sample_micros >= outcome.as_input().evidence_not_after_micros);
@@ -327,8 +328,7 @@ pub(super) struct RetainedSetReasonV1 {
 }
 
 /// What a committed control retains for its retry, by operation kind: the
-/// key `(T, control_operation_id)` fixes the rest. A reset keeps its bound
-/// content only, since its records are R15-6's.
+/// key `(T, control_operation_id)` fixes the rest.
 pub(super) enum RetainedControlV1 {
     /// A `SetReason`, in or out of a failure Abort.
     SetReason(Box<RetainedSetReasonV1>),
@@ -357,6 +357,10 @@ impl CommittedQuarantineControlV1 {
                     expected_head: Hash::from_bytes([30; 32]),
                 },
                 leaf_grant_id: Hash::from_bytes([3; 32]),
+                sealed: SealedControlV1 {
+                    metadata_key: [0; 16],
+                    records: Vec::new(),
+                },
             }),
             receipt: CommunityQuarantineReceiptV1 {
                 timeline,
@@ -523,6 +527,9 @@ impl MemoryCommunityDomainV1 {
     /// the original outcome of a retry.
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for a reason other than
     /// `Revoked`, a host failure other than `ArtifactRevoked`, a zero
     /// control identity, an invalid CQK1 or a profile other than the
@@ -537,6 +544,19 @@ impl MemoryCommunityDomainV1 {
     /// after the retained CQO1's horizon or when the bound is after the CFO1
     /// or quarantine horizon; and the codec refusals.
     pub fn set_quarantine_reason(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        context: CommunityQuarantineContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        call: CommunitySetReasonCallV1<'_>,
+    ) -> Result<CommunityQuarantineReceiptV1, Error> {
+        let _call = self.enter_context()?;
+        self.set_reason_in_context(seal, context, lifecycle, metadata, call)
+    }
+
+    /// The call itself, inside the context's guard.
+    fn set_reason_in_context(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
         context: CommunityQuarantineContextV1<'_>,
@@ -673,8 +693,9 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// A retry of a `SetReason`: the original outcome for identical bound
-    /// content, otherwise 4; at or after the retained CQO1's horizon, 13,
-    /// judged before the CQO1 is opened (R16.9(1)).
+    /// content, otherwise 4; 12 when the retained records or key are gone,
+    /// then at or after the retained CQO1's horizon 13, judged before the
+    /// CQO1 is opened.
     fn retry_set_reason(
         &self,
         original: &CommittedQuarantineControlV1,
@@ -682,10 +703,10 @@ impl MemoryCommunityDomainV1 {
         sample_micros: u64,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
         match &original.kind {
-            RetainedControlV1::SetReason(held) if held.bound == *bound => {
-                outcome_live(&original.receipt, sample_micros)
-                    .and_then(|()| self.resolve_original(held, &original.receipt))
-            }
+            RetainedControlV1::SetReason(held) if held.bound == *bound => self
+                .sealed_present(&held.sealed)
+                .and_then(|()| outcome_live(&original.receipt, sample_micros))
+                .and_then(|()| self.resolve_original(held, &original.receipt)),
             _ => Err(Error::Conflict),
         }
     }
@@ -710,11 +731,34 @@ impl MemoryCommunityDomainV1 {
                 )
             })
         });
+        published
+            .then_some(())
+            .ok_or(Error::EvidenceUnavailable)
+            .and_then(|()| self.resolve_sealed(&original.sealed, receipt))
+    }
+
+    /// Whether the retained sealed records and their metadata key are still
+    /// present (12 when either is gone).
+    fn sealed_present(&self, sealed: &SealedControlV1) -> Result<(), Error> {
+        if self.keys.contains_key(&sealed.metadata_key) && !sealed.records.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::EvidenceUnavailable)
+        }
+    }
+
+    /// The receipt, when the last record of `sealed` still opens under its
+    /// metadata key as the receipt's CQO1 (12 otherwise).
+    fn resolve_sealed(
+        &self,
+        sealed: &SealedControlV1,
+        receipt: &CommunityQuarantineReceiptV1,
+    ) -> Result<CommunityQuarantineReceiptV1, Error> {
         self.keys
-            .get(&original.sealed.metadata_key)
-            .zip(original.sealed.records.last())
-            .and_then(|(key, sealed)| key.open(sealed).ok())
-            .filter(|outcome| published && outcome.as_slice() == receipt.outcome())
+            .get(&sealed.metadata_key)
+            .zip(sealed.records.last())
+            .and_then(|(key, record)| key.open(record).ok())
+            .filter(|outcome| outcome.as_slice() == receipt.outcome())
             .map(|_| receipt.clone())
             .ok_or(Error::EvidenceUnavailable)
     }

@@ -207,6 +207,9 @@ impl MemoryCommunityDomainV1 {
     /// (ADR-129 R15 O6; as A4e-1's `SetReason`).
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for a reason other than 0 or 4 or
     /// a zero identity or reservation, and for a CDP1 other than the one the
     /// pass was reserved under; `EvidenceUnavailable` for every authority
@@ -221,6 +224,19 @@ impl MemoryCommunityDomainV1 {
     /// horizon; `CapacityExhausted` when the pass metadata key cannot seal;
     /// and the codec refusals.
     pub fn abort_pass(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        context: CommunityQuarantineContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        call: CommunityPassAbortCallV1<'_>,
+    ) -> Result<CommunityPassAbortReceiptV1, Error> {
+        let _call = self.enter_context()?;
+        self.abort_in_context(seal, context, lifecycle, metadata, call)
+    }
+
+    /// The call itself, inside the context's guard.
+    fn abort_in_context(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
         context: CommunityQuarantineContextV1<'_>,
@@ -790,7 +806,7 @@ fn abort_evidence(
 }
 
 /// The CAU1 decision row of `request`'s decision.
-pub(super) fn decision_row(
+pub(in crate::community) fn decision_row(
     request: &AuthorizationRequestV1,
     decision_digest: Hash,
     leaf_grant_id: Hash,

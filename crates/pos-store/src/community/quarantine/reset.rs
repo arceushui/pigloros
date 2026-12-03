@@ -16,18 +16,19 @@
 //!    owner expiry)`;
 //! 3. the retry lookup by `(T, control_operation_id)`: a committed
 //!    materialization `M_id` of T (4), a retained `SetReason` (4), a retained
-//!    reset with other bound content or another leaf grantee (4), otherwise
-//!    the original receipt. The retry at the retained CQO1's horizon (13)
-//!    and the sealed CQO1 read (12) belong to slice R15-6b with the reset's
-//!    sealed records;
+//!    reset with other bound content or another leaf grantee (4), then 12
+//!    for records or a key that are gone, 13 at the retained CQO1's horizon
+//!    and 12 when the sealed CQO1 does not open as the receipt's, otherwise
+//!    the original receipt;
 //! 4. the first-reset premises: this domain's registry evaluates the
 //!    member's current release under its own retained anchor and TPS1 from
 //!    the caller's PTR1/PRV1 histories (12, a revoked release stays denied),
 //!    the generation (5) and head (6), the member of that generation whose
 //!    PMF1 is the evidence's (12), no unresolved pass of T (7), the quarantine
 //!    index row (12 when there is none), its ledger digest and complete
-//!    reason set (4) and then the erasure budget for the re-armed `F_q`
-//!    shares (14, never for a reset that re-arms none);
+//!    reason set (4), the erasure budget for the re-armed `F_q` shares (14,
+//!    never for a reset that re-arms none), room for one more live key (14)
+//!    and a deadline `B` within the metadata horizon (13);
 //! 5. the writer: the administrative and metadata decisions and the registry
 //!    TPS1 digest still equal the evaluated ones, the writer is before `B`,
 //!    and the inventory generation and CSI1 are unmoved (12), then one
@@ -39,13 +40,15 @@
 //! It re-arms only the `F_q` shares a pre-execution `SetReason` spent
 //! (R15.3(6)).
 //!
-//! This domain has no context-wide operation guard (17, or 15): neither the
-//! `SetReason` nor the authenticated Abort has one, and the pass's own live
-//! call is judged by the pass planner. A reset's guard lands with A5.
+//! The reset, the `SetReason` and both Aborts run under the context-wide
+//! operation guard: a call on a latched context gives 17, and one that finds
+//! another call active gives 15, both before any other check. The reset's
+//! trust evaluation reads T's committed host Tick under it.
 //!
 //! The commit advances the inventory generation once, as every committed
-//! control does. The reset's CAV1, CAU1, metadata key and sealed records are
-//! slice R15-6b's.
+//! control does. It retains the reset's metadata key and its sealed CCI1,
+//! CAV1, CAU1, CQC1, CQR1 and CQO1, which a retry reads back; the reset
+//! registers no ARD1, COA1 or CMI1.
 
 use std::collections::BTreeMap;
 
@@ -56,17 +59,19 @@ use pos_core::community_lifecycle::{
     CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1, CommunityQuarantineOutcomeInputV1,
     CommunityQuarantineOutcomeV1, CommunityQuarantineReasonEvidenceV1,
     CommunityQuarantineReasonsV1, CommunityQuarantineRevisionInputV1,
-    CommunityQuarantineRevisionV1,
+    CommunityQuarantineRevisionV1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
 };
 use pos_core::{
-    AuthorityGranteeV1, AuthorityTrustRootSealV1, AuthorizationDecisionV1, Hash,
-    ImplementationKeyV1, Seq, TimelineId,
+    AuthorityGranteeV1, AuthorityTrustRootSealV1, AuthorizationDecisionV1, AuthorizationRequestV1,
+    Hash, ImplementationKeyV1, Seq, TimelineId,
 };
 use pos_crypto::plugin_trust::ValidatedPluginManifestProjectionV1;
+use zeroize::Zeroizing;
 
 use super::{
-    CommittedQuarantineControlV1, CommunityQuarantineContextV1, CommunityQuarantineReceiptV1,
-    MemberRefV1, MemberV1, QuarantineLedgerV1, ResetBoundV1, RetainedControlV1, RetainedResetV1,
+    outcome_live, CommittedQuarantineControlV1, CommunityQuarantineContextV1,
+    CommunityQuarantineReceiptV1, MemberRefV1, MemberV1, QuarantineLedgerV1, ResetBoundV1,
+    RetainedControlV1, RetainedResetV1, SealedControlV1,
 };
 use crate::community::lifecycle_authority::{
     CommunityAdministrativeOperationV1, CommunityAdministrativeRequestV1,
@@ -74,14 +79,13 @@ use crate::community::lifecycle_authority::{
 };
 use crate::community::memory_domain::MemoryCommunityDomainV1;
 use crate::community::metadata_authority::{CommunityMetadataAuthorityV1, MetadataActionV1};
+use crate::community::pass_planner::CommunityPassReadPortV1;
+use crate::community::sealer::SealedMetadataV1;
 use crate::community::store_domain::CommunityStoreDomainV1;
+use crate::community::vault::VaultKeyV1;
 #[cfg(target_os = "linux")]
 use crate::plugin_trust_registry::{PluginTrustPolicyRegistryV1, TrustedUtcSecondV1};
-
-/// The Tick of the reset's trust evaluation: T's committed host Tick from
-/// the selected CST1, which is 0 while CST1 holds `[0]` (R16.6). No Commit
-/// exists yet, so every CST1 holds `[0]`; A5 Commit supplies the real Tick.
-const RESET_TRUST_TICK: u64 = 0;
+use provision::SealFactsV1;
 
 /// One quarantine reset caller form (R16.6).
 ///
@@ -143,11 +147,33 @@ pub struct CommunityResetTrustEvidenceV1<'a> {
     pub projection: &'a ValidatedPluginManifestProjectionV1,
 }
 
+mod provision;
+
 /// The CQC1, CQR1 and CQO1 of one reset, and the ledger they select.
 struct ResetRecordsV1 {
+    request: Zeroizing<Vec<u8>>,
     request_digest: Hash,
-    outcome: zeroize::Zeroizing<Vec<u8>>,
+    revision: Zeroizing<Vec<u8>>,
+    outcome: Zeroizing<Vec<u8>>,
     ledger: QuarantineLedgerV1,
+}
+
+/// The metadata `write` decision of a reset: what the writer re-compares
+/// and what the CKP1 and the CAU1 bind.
+#[derive(Clone)]
+struct ResetMetadataV1 {
+    key: DecisionKeyV1,
+    request: AuthorizationRequestV1,
+    decision_digest: Hash,
+    request_digest: Hash,
+    leaf_grant_id: Hash,
+}
+
+/// The metadata key a reset provisions and the records sealed under it, the
+/// CQO1 last.
+struct ResetSealedV1 {
+    key: VaultKeyV1,
+    records: Vec<SealedMetadataV1>,
 }
 
 /// A decision's leaf grant, authority head and chain bindings: what a later
@@ -172,7 +198,7 @@ type ResetDecisionsV1 = (Hash, ArtifactRefV1, DecisionKeyV1, Hash);
 struct ResetDecidedV1 {
     authenticated: CommunityAuthorityCallV1,
     administrative: CommunityAuthorityAdmissionV1,
-    write: DecisionKeyV1,
+    write: ResetMetadataV1,
 }
 
 /// The shape of a reset (3): the CQK1, the `expected_reasons` set and the
@@ -210,19 +236,21 @@ struct ResetAuthorityV1 {
     sample_micros: u64,
     /// The deadline `B`.
     bound_micros: u64,
-    metadata: DecisionKeyV1,
+    /// The reservation's CAU1 `reservation_id`.
+    reservation_id: u64,
+    administrative_request: AuthorizationRequestV1,
+    metadata: ResetMetadataV1,
 }
 
 /// What the premises of a first reset found: the records and what the commit
 /// retains.
 struct ResetPremisesV1 {
+    member: MemberV1,
     records: ResetRecordsV1,
     /// The reasons whose `F_q` share a pre-execution `SetReason` spent.
     spent: u64,
     /// The TPS1 digest the registry evaluated under.
     trust_snapshot_digest: Hash,
-    /// The CSI1 address the premises read.
-    selection_address: Hash,
 }
 
 /// Everything one reset commits, staged before the writer.
@@ -232,6 +260,7 @@ struct StagedResetV1 {
     bound: ResetBoundV1,
     authority: ResetAuthorityV1,
     premises: ResetPremisesV1,
+    sealed: ResetSealedV1,
     /// The inventory generation the operation read.
     inventory_generation: u64,
 }
@@ -276,6 +305,9 @@ impl MemoryCommunityDomainV1 {
     /// ```
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the R16.7 order: `InvalidBinding` for an invalid CQK1, an invalid
     /// `expected_reasons` set, a zero Timeline or control identity and a CDP1
     /// other than the generation's;
@@ -300,8 +332,10 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: &CommunityQuarantineResetCallV1<'_>,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
-        self.prepare_reset(context, lifecycle, metadata, call)
-            .and_then(|prepared| self.finish_reset(context, lifecycle, metadata, prepared))
+        self.in_context(|this| {
+            this.prepare_reset(context, lifecycle, metadata, call)
+                .and_then(|prepared| this.finish_reset(context, lifecycle, metadata, prepared))
+        })
     }
 
     /// The original receipt of a retry, or the writer over a staged reset.
@@ -333,7 +367,8 @@ impl MemoryCommunityDomainV1 {
             self.reset_decided((context, &mut *lifecycle, &mut *metadata), call, request)?;
         let bound = reset_bound(call, cqk1.digest());
         let control = (call.timeline, call.control_operation_id);
-        if let Some(retry) = self.reset_retry(control, &bound, &decided.administrative) {
+        let sample = decided.authenticated.at_time().as_micros();
+        if let Some(retry) = self.reset_retry(control, &bound, (&decided.administrative, sample)) {
             return retry.map(ResetPreparedV1::Original);
         }
         self.stage_reset((context, &*lifecycle), call, (cqk1, bound), decided)
@@ -374,21 +409,20 @@ impl MemoryCommunityDomainV1 {
         (cqk1, bound): (CommunityQuarantineKeyV1<'_>, ResetBoundV1),
         decided: ResetDecidedV1,
     ) -> Result<ResetPreparedV1, Error> {
-        let authority = ResetAuthorityV1 {
-            leaf_grant_id: decided.administrative.leaf_grant_id(),
-            principal_ref: decided.administrative.principal_ref(),
-            authorization_ref: decided.administrative.authorization_ref(),
-            sample_micros: decided.authenticated.at_time().as_micros(),
-            bound_micros: decided.authenticated.decision_bound().as_micros(),
-            metadata: decided.write,
-        };
-        let premises = self.reset_premises(lifecycle, context, call, (cqk1, &authority))?;
+        let authority = reset_authority(
+            &decided.authenticated,
+            &decided.administrative,
+            decided.write,
+        );
+        let (premises, sealed) =
+            self.reset_sealed((lifecycle, context), call, (cqk1, &authority))?;
         let staged = StagedResetV1 {
             key: cqk1.digest(),
             control: (call.timeline, call.control_operation_id),
             bound,
             authority,
             premises,
+            sealed,
             inventory_generation: CommunityStoreDomainV1::inventory_generation(self),
         };
         Ok(ResetPreparedV1::Staged(
@@ -397,45 +431,85 @@ impl MemoryCommunityDomainV1 {
         ))
     }
 
+    /// Room for the reset's metadata key under the key bound and the
+    /// metadata horizon.
+    fn check_reset_room(
+        &self,
+        context: CommunityQuarantineContextV1<'_>,
+        authority: &ResetAuthorityV1,
+    ) -> Result<(), Error> {
+        reset_room(
+            CommunityPassReadPortV1::live_keys(self),
+            authority.bound_micros,
+            metadata_horizon(context),
+        )
+    }
+
+    /// The metadata key of a first reset and its records sealed under it.
+    fn seal_premises(
+        &self,
+        lifecycle: &CommunityLifecycleAuthorityV1,
+        context: CommunityQuarantineContextV1<'_>,
+        call: &CommunityQuarantineResetCallV1<'_>,
+        (authority, premises): (&ResetAuthorityV1, &ResetPremisesV1),
+    ) -> Result<ResetSealedV1, Error> {
+        self.seal_reset(
+            lifecycle,
+            &SealFactsV1 {
+                call,
+                authority,
+                member: &premises.member,
+                records: &premises.records,
+                horizon: metadata_horizon(context),
+                inventory_generation: CommunityStoreDomainV1::inventory_generation(self),
+            },
+        )
+    }
+
     /// The metadata `write` decision of the reset, which alone admits every
-    /// CNE1 read or write (A5.4, no latch).
-    ///
-    /// This copies `abort_metadata_write` of `pass_abort/operator.rs`, to be
-    /// unified with it once #1599 lands.
+    /// CNE1 read or write (no latch).
     fn reset_metadata_write(
         &self,
         context: CommunityQuarantineContextV1<'_>,
         metadata: &mut CommunityMetadataAuthorityV1,
-    ) -> Result<DecisionKeyV1, Error> {
+    ) -> Result<ResetMetadataV1, Error> {
         let policy = context.binding.metadata_policy;
-        CommunityStoreDomainV1::load_authority(
-            self,
-            policy.as_input().metadata_authority_leaf_grant,
-        )
-        .ok()
-        .and_then(|persisted| {
-            metadata
-                .authorize_request(
-                    policy,
-                    &persisted,
-                    self.store_incarnation,
-                    MetadataActionV1::Write,
-                )
-                .ok()
-        })
-        .map(|(_request, decision)| decision_key(&decision))
-        .ok_or(Error::EvidenceUnavailable)
+        let leaf_grant_id = policy.as_input().metadata_authority_leaf_grant;
+        CommunityStoreDomainV1::load_authority(self, leaf_grant_id)
+            .ok()
+            .and_then(|persisted| {
+                metadata
+                    .authorize_request(
+                        policy,
+                        &persisted,
+                        self.store_incarnation,
+                        MetadataActionV1::Write,
+                    )
+                    .ok()
+            })
+            .and_then(|(request, decision)| {
+                decision.encode().ok().map(|aud| ResetMetadataV1 {
+                    key: decision_key(&decision),
+                    request,
+                    decision_digest: Hash::from_bytes(*blake3::hash(aud.as_slice()).as_bytes()),
+                    request_digest: decision.request_digest(),
+                    leaf_grant_id,
+                })
+            })
+            .ok_or(Error::EvidenceUnavailable)
     }
 
-    /// The A5.5 step-4 lookup of a reset under `control`: 4 when the identity
-    /// is a committed materialization's `M_id` (R16.9(2)), 4 for a retained
-    /// `SetReason`, other bound content or another leaf grantee (A5.3(6)),
-    /// otherwise the original receipt of a retry, if any.
+    /// The lookup of a reset under `control`: 4 when the identity is a
+    /// committed materialization's `M_id`, a retained `SetReason`, other
+    /// bound content or another leaf grantee; then 12 when the retained
+    /// sealed records or their key are gone, 13 for a sample at or after the
+    /// retained CQO1's horizon and 12 for a sealed CQO1 that does not open
+    /// as the receipt's; otherwise the original receipt of a retry, if any.
     fn reset_retry(
         &self,
         control: (TimelineId, [u8; 16]),
         bound: &ResetBoundV1,
-        administrative: &CommunityAuthorityAdmissionV1,
+        (administrative, sample_micros): (&CommunityAuthorityAdmissionV1, u64),
     ) -> Option<Result<CommunityQuarantineReceiptV1, Error>> {
         if self.materialization_ids.contains(&control) {
             return Some(Err(Error::Conflict));
@@ -447,7 +521,9 @@ impl MemoryCommunityDomainV1 {
                     if held.bound == *bound
                         && self.is_grantee(held.leaf_grant_id, administrative) =>
                 {
-                    Ok(original.receipt.clone())
+                    self.sealed_present(&held.sealed)
+                        .and_then(|()| outcome_live(&original.receipt, sample_micros))
+                        .and_then(|()| self.resolve_sealed(&held.sealed, &original.receipt))
                 }
                 _ => Err(Error::Conflict),
             })
@@ -475,6 +551,21 @@ impl MemoryCommunityDomainV1 {
             ))
     }
 
+    /// The premises of a first reset and its records sealed under a fresh key.
+    fn reset_sealed(
+        &self,
+        (lifecycle, context): (
+            &CommunityLifecycleAuthorityV1,
+            CommunityQuarantineContextV1<'_>,
+        ),
+        call: &CommunityQuarantineResetCallV1<'_>,
+        (cqk1, authority): (CommunityQuarantineKeyV1<'_>, &ResetAuthorityV1),
+    ) -> Result<(ResetPremisesV1, ResetSealedV1), Error> {
+        let premises = self.reset_premises(lifecycle, context, call, (cqk1, authority))?;
+        let sealed = self.seal_premises(lifecycle, context, call, (authority, &premises))?;
+        Ok((premises, sealed))
+    }
+
     /// The premises of a first reset, in order, and its records.
     fn reset_premises(
         &self,
@@ -485,7 +576,7 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<ResetPremisesV1, Error> {
         let (trust_snapshot_digest, member) =
             self.reset_member(lifecycle, context, call, authority.sample_micros)?;
-        let (current, spent) = self.reset_ledger(call, cqk1.digest())?;
+        let (current, spent) = self.reset_current(context, call, (cqk1.digest(), authority))?;
         reset_records(
             context,
             (cqk1, &member),
@@ -497,10 +588,10 @@ impl MemoryCommunityDomainV1 {
             },
         )
         .map(|records| ResetPremisesV1 {
+            member,
             records,
             spent,
             trust_snapshot_digest,
-            selection_address: member.selection_address,
         })
     }
 
@@ -530,6 +621,19 @@ impl MemoryCommunityDomainV1 {
             return Err(Error::PassUnresolved);
         }
         Ok((trust, member))
+    }
+
+    /// The member's current ledger and shares ([`Self::reset_ledger`]), then
+    /// room for the reset's metadata key.
+    fn reset_current(
+        &self,
+        context: CommunityQuarantineContextV1<'_>,
+        call: &CommunityQuarantineResetCallV1<'_>,
+        (key, authority): (Hash, &ResetAuthorityV1),
+    ) -> Result<(&QuarantineLedgerV1, u64), Error> {
+        let ledger = self.reset_ledger(call, key)?;
+        self.check_reset_room(context, authority)?;
+        Ok(ledger)
     }
 
     /// The member's quarantine ledger under `key` (12 with none), the
@@ -577,7 +681,7 @@ impl MemoryCommunityDomainV1 {
                 evidence.prv1_histories,
                 evidence.projection,
                 TrustedUtcSecondV1::from_micros(sample_micros),
-                RESET_TRUST_TICK,
+                self.committed_host_tick(call.timeline),
             )
             .map(|evaluation| Hash::from_bytes(evaluation.tps1_digest()))
             .or(Err(Error::EvidenceUnavailable))
@@ -608,7 +712,7 @@ impl MemoryCommunityDomainV1 {
         let evaluated = (
             authority.leaf_grant_id,
             authority.authorization_ref,
-            authority.metadata.clone(),
+            authority.metadata.key.clone(),
             staged.premises.trust_snapshot_digest,
         );
         if found? != evaluated {
@@ -616,7 +720,7 @@ impl MemoryCommunityDomainV1 {
         }
         self.selection_unmoved(
             staged.inventory_generation,
-            staged.premises.selection_address,
+            staged.premises.member.selection_address,
         )?;
         Ok(self.retain_reset(staged))
     }
@@ -638,48 +742,96 @@ impl MemoryCommunityDomainV1 {
         Ok((
             administrative.leaf_grant_id(),
             administrative.authorization_ref(),
-            write,
+            write.key,
             Hash::from_bytes(policy.tps1_digest()),
         ))
     }
 
-    /// Retain the reset: the successor ledger, the retry index entry, the
-    /// re-armed `F_q` shares and the advanced inventory generation. The
-    /// records are CQC1, CQR1 and CQO1 only (the reset's registrations and
-    /// metadata records are R15-6b's).
+    /// Retain the reset: the metadata key with its sealed records, the
+    /// successor ledger, the retry index entry, the re-armed `F_q` shares and
+    /// the advanced inventory generation.
     fn retain_reset(&mut self, staged: StagedResetV1) -> CommunityQuarantineReceiptV1 {
-        let StagedResetV1 {
-            key,
-            control,
-            bound,
-            authority,
-            premises,
-            ..
-        } = staged;
-        let ResetPremisesV1 { records, spent, .. } = premises;
-        let receipt = CommunityQuarantineReceiptV1 {
-            timeline: control.0,
-            control_operation_id: control.1,
-            request_digest: records.request_digest,
-            selected_ledger_digest: records.ledger.head,
-            already_quarantined: false,
-            outcome: records.outcome,
-        };
-        self.count_quarantine_pairs(control.0, spent, 0);
+        let receipt = reset_receipt(&staged);
+        self.count_quarantine_pairs(staged.control.0, staged.premises.spent, 0);
+        let metadata_key = staged
+            .sealed
+            .key
+            .intent()
+            .as_input()
+            .protection_operation_id;
+        self.keys.insert(metadata_key, staged.sealed.key);
         self.inventory_generation += 1;
-        self.quarantine_index.insert(key, records.ledger);
+        self.quarantine_index
+            .insert(staged.key, staged.premises.records.ledger);
         self.quarantine_controls.insert(
-            control,
+            staged.control,
             CommittedQuarantineControlV1 {
                 kind: RetainedControlV1::Reset(RetainedResetV1 {
-                    bound,
-                    leaf_grant_id: authority.leaf_grant_id,
+                    bound: staged.bound,
+                    leaf_grant_id: staged.authority.leaf_grant_id,
+                    sealed: SealedControlV1 {
+                        metadata_key,
+                        records: staged.sealed.records,
+                    },
                 }),
                 receipt: receipt.clone(),
             },
         );
         receipt
     }
+}
+
+/// The receipt of the staged reset.
+fn reset_receipt(staged: &StagedResetV1) -> CommunityQuarantineReceiptV1 {
+    let records = &staged.premises.records;
+    CommunityQuarantineReceiptV1 {
+        timeline: staged.control.0,
+        control_operation_id: staged.control.1,
+        request_digest: records.request_digest,
+        selected_ledger_digest: records.ledger.head,
+        already_quarantined: false,
+        outcome: records.outcome.clone(),
+    }
+}
+
+/// What the authority steps of a reset found.
+fn reset_authority(
+    authenticated: &CommunityAuthorityCallV1,
+    administrative: &CommunityAuthorityAdmissionV1,
+    metadata: ResetMetadataV1,
+) -> ResetAuthorityV1 {
+    ResetAuthorityV1 {
+        leaf_grant_id: administrative.leaf_grant_id(),
+        principal_ref: administrative.principal_ref(),
+        authorization_ref: administrative.authorization_ref(),
+        sample_micros: authenticated.at_time().as_micros(),
+        bound_micros: authenticated.decision_bound().as_micros(),
+        reservation_id: authenticated.reservation_id(),
+        administrative_request: administrative.request().clone(),
+        metadata,
+    }
+}
+
+/// Room for the reset's metadata key: one more live key within the
+/// store-wide bound (14), then the deadline `B` within the metadata horizon
+/// (13).
+const fn reset_room(live_keys: u64, bound_micros: u64, horizon: u64) -> Result<(), Error> {
+    if live_keys >= COMMUNITY_MAXIMUM_STORE_KEYS_V1 {
+        Err(Error::CapacityExhausted)
+    } else if bound_micros > horizon {
+        Err(Error::EvidenceExpired)
+    } else {
+        Ok(())
+    }
+}
+
+/// The metadata horizon of the reset's records and key.
+const fn metadata_horizon(context: CommunityQuarantineContextV1<'_>) -> u64 {
+    context
+        .binding
+        .metadata_policy
+        .as_input()
+        .metadata_not_after_micros
 }
 
 /// The bound content of the reset `call` of the quarantine key `key`.
@@ -717,15 +869,31 @@ fn same_reasons(current: &QuarantineLedgerV1, call: &CommunityQuarantineResetCal
 }
 
 /// The CQC1 `AuthenticatedReset` with the host-derived refs, deadline `B`,
-/// TPS1 digest and the R8.5(4) provenance of the current admission, the CQR1
-/// with an empty active set whose horizon is the reset's own metadata
-/// horizon (R15.2(1)), and the CQO1.
+/// TPS1 digest and the provenance of the current admission, the CQR1 with an
+/// empty active set whose horizon is the reset's own metadata horizon, and
+/// the CQO1.
 fn reset_records(
     context: CommunityQuarantineContextV1<'_>,
     (cqk1, member): (CommunityQuarantineKeyV1<'_>, &MemberV1),
     current: &QuarantineLedgerV1,
     facts: &ResetFactsV1<'_>,
 ) -> Result<ResetRecordsV1, Error> {
+    reset_request(cqk1, member, current, facts).and_then(|request| {
+        reset_successor(
+            (cqk1, current),
+            facts.call,
+            (&request, metadata_horizon(context)),
+        )
+    })
+}
+
+/// The CQC1 of the reset.
+fn reset_request<'a>(
+    cqk1: CommunityQuarantineKeyV1<'a>,
+    member: &MemberV1,
+    current: &QuarantineLedgerV1,
+    facts: &ResetFactsV1<'a>,
+) -> Result<CommunityQuarantineControlV1<'a>, Error> {
     let call = facts.call;
     let provenance = community_decision_provenance_digest_v1(CommunityDecisionProvenanceInputV1 {
         pass_key: None,
@@ -734,12 +902,6 @@ fn reset_records(
         host_failure: None,
         trust_snapshot_digest: facts.trust_snapshot_digest,
     });
-    let horizon = context
-        .binding
-        .metadata_policy
-        .as_input()
-        .metadata_not_after_micros;
-    let ordinal = current.ordinal + 1;
     CommunityQuarantineControlV1::new(CommunityQuarantineControlInputV1 {
         control_operation_id: call.control_operation_id,
         key: cqk1,
@@ -754,36 +916,65 @@ fn reset_records(
         authorization_not_after_micros: facts.authority.bound_micros,
         host_decision_provenance_digest: provenance,
     })
-    .and_then(|request| {
-        CommunityQuarantineRevisionV1::new(CommunityQuarantineRevisionInputV1 {
-            key: cqk1,
-            ledger_ordinal: ordinal,
-            predecessor_ledger_digest: Some(current.head),
-            active_reasons: CommunityQuarantineReasonsV1::from_reasons(&[]),
-            control_request_digest: request.digest(),
-            evidence_not_after_micros: horizon,
+}
+
+/// The CQR1 and CQO1 that follow `request`, and the ledger they select.
+fn reset_successor(
+    (cqk1, current): (CommunityQuarantineKeyV1<'_>, &QuarantineLedgerV1),
+    call: &CommunityQuarantineResetCallV1<'_>,
+    (request, horizon): (&CommunityQuarantineControlV1<'_>, u64),
+) -> Result<ResetRecordsV1, Error> {
+    let ordinal = current.ordinal + 1;
+    CommunityQuarantineRevisionV1::new(CommunityQuarantineRevisionInputV1 {
+        key: cqk1,
+        ledger_ordinal: ordinal,
+        predecessor_ledger_digest: Some(current.head),
+        active_reasons: CommunityQuarantineReasonsV1::from_reasons(&[]),
+        control_request_digest: request.digest(),
+        evidence_not_after_micros: horizon,
+    })
+    .and_then(|revision| {
+        reset_outcome(
+            call,
+            current.head,
+            (request.digest(), revision.digest()),
+            horizon,
+        )
+        .map(|outcome| ResetRecordsV1 {
+            request: request.to_canonical_cbor(),
+            request_digest: request.digest(),
+            revision: revision.to_canonical_cbor(),
+            outcome: outcome.to_canonical_cbor(),
+            ledger: cleared_ledger(revision.digest(), ordinal, horizon),
         })
-        .and_then(|revision| {
-            CommunityQuarantineOutcomeV1::new(CommunityQuarantineOutcomeInputV1 {
-                control_operation_id: call.control_operation_id,
-                control_request_digest: request.digest(),
-                prior_ledger_digest: Some(current.head),
-                selected_ledger_digest: revision.digest(),
-                disposition: CommunityQuarantineDispositionV1::Applied,
-                evidence_not_after_micros: horizon,
-            })
-            .map(|outcome| ResetRecordsV1 {
-                request_digest: request.digest(),
-                outcome: outcome.to_canonical_cbor(),
-                ledger: QuarantineLedgerV1 {
-                    head: revision.digest(),
-                    ordinal,
-                    reasons: Vec::new(),
-                    evidence_not_after_micros: horizon,
-                    states: BTreeMap::new(),
-                },
-            })
-        })
+    })
+}
+
+/// The ledger of a reset: no active reason, headed by `head`.
+const fn cleared_ledger(head: Hash, ordinal: u64, horizon: u64) -> QuarantineLedgerV1 {
+    QuarantineLedgerV1 {
+        head,
+        ordinal,
+        reasons: Vec::new(),
+        evidence_not_after_micros: horizon,
+        states: BTreeMap::new(),
+    }
+}
+
+/// The CQO1 that applies the reset: from `prior` to the `selected` revision.
+fn reset_outcome(
+    call: &CommunityQuarantineResetCallV1<'_>,
+    prior: Hash,
+    (request_digest, selected): (Hash, Hash),
+    horizon: u64,
+) -> Result<CommunityQuarantineOutcomeV1, Error> {
+    CommunityQuarantineOutcomeV1::new(CommunityQuarantineOutcomeInputV1 {
+        control_operation_id: call.control_operation_id,
+        control_request_digest: request_digest,
+        prior_ledger_digest: Some(prior),
+        selected_ledger_digest: selected,
+        disposition: CommunityQuarantineDispositionV1::Applied,
+        evidence_not_after_micros: horizon,
     })
 }
 

@@ -57,10 +57,16 @@ pub fn cache_control_v1<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Optio
 /// The `(schema_id, member, field)` rows of the digests a placeholder replaces in an object of
 /// that schema: a Scenario Room revision's provenance covers its run-local descriptor hash and
 /// Event ID, and an erasure's ERS1 state digest and an admission receipt's bundle digest cover
-/// the store's own erasure identity (#1449).
-const MASKED_DIGESTS: [(&str, &str, &str); 3] = [
+/// the store's own erasure identity (#1449), and a Projection's provenance covers its run-local
+/// Timeline ID.
+const MASKED_DIGESTS: [(&str, &str, &str); 4] = [
     (
         "urn:pigloros:gateway:v1:schema:scenario-room-revision",
+        "provenance",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:projection",
         "provenance",
         "digest",
     ),
