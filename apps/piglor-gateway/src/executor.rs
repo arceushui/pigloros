@@ -86,6 +86,7 @@ macro_rules! submit {
 
 pub mod decision_preview;
 pub mod erasure;
+pub mod projection;
 pub mod scenario_room;
 pub mod simulated_action;
 pub mod subject_export;
