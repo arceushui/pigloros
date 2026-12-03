@@ -486,6 +486,34 @@ mod tests {
     use pos_core::ArtifactRegistrationPersistenceErrorV1;
 
     #[test]
+    fn a_detached_view_reads_nothing() {
+        let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
+        let timeline = TimelineId::from_ulid(ulid::Ulid::from_bytes([2; 16]));
+        assert!(matches!(
+            DETACHED.gateway_revision_keys(actor),
+            Err(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing
+            ))
+        ));
+        assert!(matches!(
+            DETACHED.artifact_registrations(timeline),
+            Err(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing
+            ))
+        ));
+        assert!(matches!(
+            DETACHED.recipient_export_publications(&[]),
+            Err(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing
+            ))
+        ));
+        assert!(matches!(
+            DETACHED.key_registry(),
+            Err(ErasureErrorV1::ProvenanceMissing)
+        ));
+    }
+
+    #[test]
     fn only_an_over_bound_list_read_is_over_bound() {
         assert_eq!(
             registration_read_error(ArtifactRegistrationPersistenceErrorV1::FieldOutOfBounds),
