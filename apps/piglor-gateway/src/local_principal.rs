@@ -881,7 +881,7 @@ pub fn provision_local_principal_from_credentials(
 ///
 /// It attaches the offline writer, refuses a Principal its mode does not
 /// allow or a store that holds another Principal, then runs the next phase
-/// of the provisioning (see [`provision_next_phase`]): run it again after
+/// of the provisioning (`provision_next_phase`): run it again after
 /// the owner recorded the document's consents to commit the consent-bound
 /// grants.
 ///
