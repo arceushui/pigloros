@@ -8,7 +8,8 @@
 //! dropping the domain, no durable record changes, and a durable Commit
 //! stands.
 //!
-//! `run_pass` and the Commit pipeline do not enter the guard yet.
+//! `run_pass`, the Commit pipeline and `install_pass_horizons` do not enter
+//! the guard yet.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -74,20 +75,6 @@ impl MemoryCommunityDomainV1 {
     /// `OperationActive` (15) while another call holds the context.
     pub fn enter_context(&self) -> Result<ContextCallV1, Error> {
         self.context.enter()
-    }
-
-    /// Run `call` as one lifecycle call, holding the context for its
-    /// duration.
-    ///
-    /// # Errors
-    /// The entry refusals of `enter_context`, otherwise `call`'s result.
-    #[cfg(target_os = "linux")]
-    pub(super) fn in_context<T>(
-        &mut self,
-        call: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let _held = self.enter_context()?;
-        call(self)
     }
 }
 

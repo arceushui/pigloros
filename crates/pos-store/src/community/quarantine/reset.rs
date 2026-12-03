@@ -332,10 +332,9 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: &CommunityQuarantineResetCallV1<'_>,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
-        self.in_context(|this| {
-            this.prepare_reset(context, lifecycle, metadata, call)
-                .and_then(|prepared| this.finish_reset(context, lifecycle, metadata, prepared))
-        })
+        let _call = self.enter_context()?;
+        self.prepare_reset(context, lifecycle, metadata, call)
+            .and_then(|prepared| self.finish_reset(context, lifecycle, metadata, prepared))
     }
 
     /// The original receipt of a retry, or the writer over a staged reset.

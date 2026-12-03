@@ -122,7 +122,8 @@ pub use pass_record::{
 #[cfg(target_os = "linux")]
 pub use pass_seal::{
     CommunityAnnotationPlanV1, CommunitySealCandidateV1, CommunitySealInputV1,
-    CommunitySealInvocationV1, CommunitySealedPassV1, CommunityStagedSealV1,
+    CommunitySealInvocationV1, CommunitySealRetainedV1, CommunitySealedPassV1,
+    CommunityStagedSealV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_writer::{
