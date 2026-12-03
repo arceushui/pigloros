@@ -53,8 +53,9 @@
 //! Schema validation at the qualified open also checks the exact shapes of
 //! the ADR-137 objects that only a writable open creates: the
 //! `gateway_consent_lease` table, the `consent_revocation_journal` table, its
-//! single-`Pending` index and `idx_events_entity_type`. The store is never
-//! initialized, so a store without them fails closed.
+//! single-`Pending` index, `idx_events_entity_type`, the
+//! `subject_data_append_receipts` table and the `subject_key_staging` table.
+//! The store is never initialized, so a store without them fails closed.
 
 use std::fmt;
 #[cfg(not(test))]
@@ -623,6 +624,8 @@ fn validate_and_attach(
         .finish_open(false, true)
         .and_then(|()| binding.store().validate_consent_revocation_journal_schema())
         .and_then(|()| binding.store().validate_gateway_consent_lease_schema())
+        .and_then(|()| binding.store().validate_subject_append_receipts_schema())
+        .and_then(|()| binding.store().validate_subject_key_staging_schema())
         .map_err(|_| OwnerStoreBindingErrorV1::Unavailable)
         .and_then(|()| {
             attach_owner_mode(binding.store())
