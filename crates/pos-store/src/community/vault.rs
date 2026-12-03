@@ -6,9 +6,10 @@
 //! identity: a caller that finds an intent resolves it instead.
 
 use pos_core::community_lifecycle::{
-    CommunityArtifactHeaderV1, CommunityEncryptedEnvelopeV1, CommunityKeyIntentInputV1,
-    CommunityKeyIntentV1, CommunityKeyUseV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMetadataSchemaV1, CommunityMetadataScopeV1,
+    CommunityArtifactHeaderV1, CommunityCopyInventoryV1, CommunityCopyStateV1,
+    CommunityEncryptedEnvelopeV1, CommunityKeyIntentInputV1, CommunityKeyIntentV1,
+    CommunityKeyUseV1, CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1,
+    CommunityMetadataScopeV1,
 };
 use pos_crypto::community_cipher::{CommunityArtifactCipherV1, MAX_COMMUNITY_KEY_ENCRYPTIONS_V1};
 use rand::{rngs::SysRng, TryRng};
@@ -16,11 +17,20 @@ use zeroize::Zeroizing;
 
 use super::sealer::{open_metadata, seal_metadata, SealedMetadataV1};
 
+/// Whether a vault key still takes new records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EncryptionV1 {
+    Open,
+    DisposalOnly,
+    Closed,
+}
+
 /// One retained operation key; it has no material getter.
 pub(super) struct VaultKeyV1 {
     intent: CommunityKeyIntentV1,
     credits: CommunityKeyUseV1,
     cipher: CommunityArtifactCipherV1,
+    encryption: EncryptionV1,
 }
 
 impl VaultKeyV1 {
@@ -42,6 +52,7 @@ impl VaultKeyV1 {
                         intent,
                         credits,
                         cipher,
+                        encryption: EncryptionV1::Open,
                     })
                 })
             })
@@ -54,10 +65,48 @@ impl VaultKeyV1 {
         schema: CommunityMetadataSchemaV1,
         plaintext: &[u8],
     ) -> Result<SealedMetadataV1, Error> {
+        self.refuse_unless(EncryptionV1::Open)
+            .and_then(|()| self.seal_committed(scope, schema, plaintext))
+    }
+
+    /// Seal one CCI1 that records a `Disposed` copy: the one record a
+    /// disposal-only key still takes.
+    pub(super) fn seal_disposal(
+        &mut self,
+        scope: &CommunityMetadataScopeV1<'_>,
+        copy: &CommunityCopyInventoryV1,
+    ) -> Result<SealedMetadataV1, Error> {
+        if copy.as_input().state != CommunityCopyStateV1::Disposed {
+            return Err(Error::InvalidBinding);
+        }
+        if self.encryption == EncryptionV1::Closed {
+            return Err(Error::CapacityExhausted);
+        }
+        self.seal_committed(
+            scope,
+            CommunityMetadataSchemaV1::Cci1,
+            &copy.to_canonical_cbor(),
+        )
+    }
+
+    fn seal_committed(
+        &mut self,
+        scope: &CommunityMetadataScopeV1<'_>,
+        schema: CommunityMetadataSchemaV1,
+        plaintext: &[u8],
+    ) -> Result<SealedMetadataV1, Error> {
         self.credits.next_credit().and_then(|credits| {
             self.credits = credits;
             seal_metadata(&mut self.cipher, scope, schema, plaintext)
         })
+    }
+
+    fn refuse_unless(&self, wanted: EncryptionV1) -> Result<(), Error> {
+        if self.encryption == wanted {
+            Ok(())
+        } else {
+            Err(Error::CapacityExhausted)
+        }
     }
 
     /// Commit the next credit, then encrypt `plaintext` under `header` into
@@ -68,6 +117,7 @@ impl VaultKeyV1 {
         header: CommunityArtifactHeaderV1,
         plaintext: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        self.refuse_unless(EncryptionV1::Open)?;
         self.credits.next_credit().and_then(|credits| {
             self.credits = credits;
             self.cipher
@@ -103,6 +153,18 @@ impl VaultKeyV1 {
     /// Make this operation key permanently decryption-only.
     pub(super) const fn close(&mut self) {
         self.cipher.close_encryption();
+        self.encryption = EncryptionV1::Closed;
+    }
+
+    /// Close this key for every record except the `Disposed` CCI1s of
+    /// [`Self::seal_disposal`].
+    pub(super) const fn close_for_disposal(&mut self) {
+        self.encryption = EncryptionV1::DisposalOnly;
+    }
+
+    /// Whether this key takes only disposal records.
+    pub(super) const fn is_disposal_only(&self) -> bool {
+        matches!(self.encryption, EncryptionV1::DisposalOnly)
     }
 
     /// Authenticate one sealed record under this key.
@@ -129,6 +191,7 @@ impl VaultKeyV1 {
                 intent,
                 credits,
                 cipher: self.cipher,
+                encryption: self.encryption,
             })
         })
     }
