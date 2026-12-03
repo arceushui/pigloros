@@ -35,11 +35,10 @@ const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
 /// How often an unsettled unit's result is read again.
 const SETTLE_POLL: Duration = Duration::from_millis(10);
 /// How long the manager has to answer the reads of the held unit's control process; a caller
-/// under a shorter bound cuts the read off first. It guards a hung manager: under load the
-/// manager of a slow machine takes seconds to answer.
-const CONTROL_PID_READ_BOUND: Duration = Duration::from_secs(30);
-/// How long the manager has to answer the release of the unit's reference, for the same reason.
-const UNPIN_BOUND: Duration = Duration::from_secs(30);
+/// under a shorter bound cuts the read off first.
+const CONTROL_PID_READ_BOUND: Duration = Duration::from_secs(2);
+/// How long the manager has to answer the release of the unit's reference.
+const UNPIN_BOUND: Duration = Duration::from_secs(1);
 
 type TransportResult<T> = Result<T, SystemdTransientUnitTransportError>;
 
