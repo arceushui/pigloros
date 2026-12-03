@@ -680,6 +680,7 @@ impl MemoryCommunityDomainV1 {
         staged.committed.records = self.seal_abort_records(&staged)?;
         self.apply_abort(seal, &token).map(|()| {
             self.close_pass_metadata_key(staged.committed.metadata_key);
+            self.close_reserve_cohort_keys(staged.key);
             self.inventory_generation += 1;
             let receipt = CommunityPassAbortReceiptV1 {
                 timeline: staged.key.0,
