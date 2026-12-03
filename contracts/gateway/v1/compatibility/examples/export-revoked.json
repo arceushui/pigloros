@@ -1,0 +1,33 @@
+{
+  "name": "export-revoked",
+  "operation_id": "createExport",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-66",
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "schema_version": 1,
+      "include": [
+        "events",
+        "revisions"
+      ],
+      "external_copy_acknowledged": true
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 403,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:revoked",
+      "title": "Revoked",
+      "status": 403,
+      "detail": "authority revoked",
+      "instance": "/v1/me/exports",
+      "code": "revoked",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

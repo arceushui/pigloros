@@ -9,7 +9,8 @@ fixtures disagree:
 1. the description is OpenAPI 3.1.1 with the 2020-12 dialect, every component schema is a valid
    2020-12 schema with a unique `urn:pigloros:gateway:v1:schema:` identifier, every reference
    resolves, every operation has a unique `operationId`, a `x-pigloros-status` and only JSON or
-   problem+json content, and every 4xx/5xx answer is a problem;
+   problem+json content (a `200` may instead be a CBOR byte string, see `CBOR_SCHEMA`), and
+   every 4xx/5xx answer is a problem;
 2. the registry codes, types and titles are unique, follow the URN rule and equal the `code`
    enumeration of the `Problem` schema in order;
 3. every golden example under `contracts/gateway/v1/examples/` names an operation (or an
@@ -125,7 +126,11 @@ MODE_PROFILE_ROTATION_CHAINS = {
 SCHEMA_ID_PREFIX = "urn:pigloros:gateway:v1:schema:"
 PROBLEM_TYPE_PREFIX = "urn:pigloros:gateway:v1:problem:"
 DIALECT = "https://json-schema.org/draft/2020-12/schema"
-MEDIA_TYPES = {"application/json", "application/problem+json"}
+CBOR_MEDIA_TYPE = "application/cbor"
+# The only schema of a CBOR success body: the bytes themselves, which a golden example states as
+# lower-case hex in `body_hex`.
+CBOR_SCHEMA = {"type": "string", "contentMediaType": CBOR_MEDIA_TYPE}
+MEDIA_TYPES = {"application/json", "application/problem+json", CBOR_MEDIA_TYPE}
 METHODS = ("get", "put", "post", "delete", "patch")
 STATUSES = {"served", "draft"}
 MUTATIONS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -620,6 +625,10 @@ def check_responses(contract: Contract, where: str, operation: dict) -> None:
         content = contract.resolve(response).get("content", {})
         if set(content) - MEDIA_TYPES:
             raise ContractError(f"{where} {status}: unsupported media type")
+        if CBOR_MEDIA_TYPE in content and (
+            status != "200" or content[CBOR_MEDIA_TYPE].get("schema") != CBOR_SCHEMA
+        ):
+            raise ContractError(f"{where} {status}: a CBOR body is a 200 byte string")
         failure = status == "default" or int(status) >= 400
         if failure and set(content) != {"application/problem+json"}:
             raise ContractError(f"{where} {status}: a failure must be a problem body")
@@ -718,14 +727,37 @@ def check_example(
     if (not errors) != example["request_valid"]:
         raise ContractError(f"{name}: request validity is not {example['request_valid']}")
     response = example["response"]
-    errors = contract.response_errors(operation, response["status"], response["body"], template)
     responses = operation["responses"]
     declared = responses.get(str(response["status"]), responses.get("default", {}))
+    if "body_hex" in response:
+        errors = cbor_body_errors(contract, declared, response)
+    else:
+        errors = contract.response_errors(
+            operation, response["status"], response["body"], template
+        )
+        errors += fork_ordinal_errors(response["body"])
+        errors += mode_profile_errors(response["body"], frozen=frozen)
     errors += contract.header_errors(declared, response.get("headers"))
-    errors += fork_ordinal_errors(response["body"])
-    errors += mode_profile_errors(response["body"], frozen=frozen)
     if errors:
         raise ContractError(f"{name}: response invalid: {errors[:3]}")
+
+
+def cbor_body_errors(contract: Contract, declared: dict, response: dict) -> list[str]:
+    """Check the `body_hex` of an example whose declared response is a CBOR byte string.
+
+    The bytes are lower-case hex, never empty and within the `export_member_bytes` limit; the
+    example states `body_hex` instead of `body`, never both.
+    """
+    if CBOR_MEDIA_TYPE not in contract.resolve(declared).get("content", {}):
+        return [f"status {response['status']} does not answer {CBOR_MEDIA_TYPE}"]
+    text = response["body_hex"]
+    if "body" in response or not isinstance(text, str):
+        return ["a CBOR response states body_hex and no body"]
+    if not re.fullmatch(r"(?:[0-9a-f]{2})+", text):
+        return ["body_hex is not lower-case hex bytes"]
+    if len(text) // 2 > contract.document["x-pigloros-limits"]["export_member_bytes"]["value"]:
+        return ["body_hex exceeds export_member_bytes"]
+    return []
 
 
 def check_unrouted_example(contract: Contract, name: str, example: dict) -> None:
