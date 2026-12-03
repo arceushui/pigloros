@@ -101,7 +101,7 @@ impl DbusValue {
     }
 
     /// Code 9 lists descriptor names; code 10 is one descriptor, which is
-    /// never recorded (R10 §4.4); code 11 is a signed integer.
+    /// never recorded; code 11 is a signed integer.
     const fn tail_code(&self) -> u8 {
         match self {
             Self::Descriptor => 10,

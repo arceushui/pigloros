@@ -854,7 +854,10 @@ async fn a_unit_that_is_not_running_is_not_observed_running() -> TestResult {
 #[tokio::test]
 async fn an_unreadable_sub_state_is_not_observed_running() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
-    fixture.set(|bus| bus.unreadable = Unreadable::SubState)?;
+    fixture.set(|bus| {
+        bus.sub_state = "running";
+        bus.unreadable = Unreadable::SubState;
+    })?;
     assert_eq!(running_at_release(&fixture).await?, None);
     Ok(())
 }
