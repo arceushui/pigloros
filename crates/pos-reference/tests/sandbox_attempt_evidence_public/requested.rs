@@ -98,6 +98,7 @@ fn every_code() -> TestResult<(Vec<Value>, Vec<Value>)> {
             "SystemCallArchitectures",
             dbus(4, Value::Array(vec![text("native")])),
         ),
+        entry("SystemCallErrorNumber", dbus(11, integer(1))),
         entry(
             "SystemCallFilter",
             dbus(
@@ -219,7 +220,7 @@ fn rqe1_every_value_code_round_trips() -> TestResult {
         .map(|property| property.value.code())
         .collect::<Vec<_>>();
     codes.sort_unstable();
-    assert_eq!(codes, (0..=10).collect::<Vec<_>>());
+    assert_eq!(codes, (0..=11).collect::<Vec<_>>());
     let values = requested
         .into_iter()
         .map(|property| property.value)
@@ -245,6 +246,7 @@ fn rqe1_every_value_code_round_trips() -> TestResult {
         )]),
         DbusValue::DescriptorNames(strings(&["release"])),
         DbusValue::Descriptor,
+        DbusValue::I32(1),
     ] {
         assert!(values.contains(&expected), "{expected:?} did not decode");
     }

@@ -1,11 +1,14 @@
 use std::error::Error;
+use std::fmt::Debug;
 
 use pos_sandboxd::{
     SystemdHardeningReadback, SystemdHardeningReadbackValue, SystemdHardeningValue,
     TransientUnitHardening, TransientUnitHardeningError,
 };
+use serde::{de::DeserializeOwned, Serialize};
 use zbus::{
     wire::{serialized::Context, to_bytes, LE},
+    zvariant::Type,
     Variant,
 };
 
@@ -99,64 +102,31 @@ const fn expected_static_hardening_properties(
 
 fn assert_dbus_roundtrip(value: SystemdHardeningValue) -> Result<(), Box<dyn Error>> {
     match value {
-        SystemdHardeningValue::Bool(value) => {
-            assert_eq!(Variant::from(value).value_signature().to_string(), "b");
-            let encoded = to_bytes(Context::new(LE, 0), &value)?;
-            let (decoded, consumed): (bool, usize) = encoded.deserialize()?;
-            assert_eq!(decoded, value);
-            assert_eq!(consumed, encoded.len());
-        }
-        SystemdHardeningValue::String(value) => {
-            assert_eq!(Variant::from(value).value_signature().to_string(), "s");
-            let encoded = to_bytes(Context::new(LE, 0), &value)?;
-            let (decoded, consumed): (String, usize) = encoded.deserialize()?;
-            assert_eq!(decoded, value);
-            assert_eq!(consumed, encoded.len());
-        }
-        SystemdHardeningValue::U64(value) => {
-            assert_eq!(Variant::from(value).value_signature().to_string(), "t");
-            let encoded = to_bytes(Context::new(LE, 0), &value)?;
-            let (decoded, consumed): (u64, usize) = encoded.deserialize()?;
-            assert_eq!(decoded, value);
-            assert_eq!(consumed, encoded.len());
-        }
-        SystemdHardeningValue::U32(value) => {
-            assert_eq!(Variant::from(value).value_signature().to_string(), "u");
-            let encoded = to_bytes(Context::new(LE, 0), &value)?;
-            let (decoded, consumed): (u32, usize) = encoded.deserialize()?;
-            assert_eq!(decoded, value);
-            assert_eq!(consumed, encoded.len());
-        }
-        other => assert_signed_and_array_roundtrip(other)?,
+        SystemdHardeningValue::Bool(value) => roundtrip(&value, "b"),
+        SystemdHardeningValue::String(value) => roundtrip(&value.to_owned(), "s"),
+        SystemdHardeningValue::U64(value) => roundtrip(&value, "t"),
+        SystemdHardeningValue::U32(value) => roundtrip(&value, "u"),
+        SystemdHardeningValue::I32(value) => roundtrip(&value, "i"),
+        SystemdHardeningValue::StringArray(value) => roundtrip(
+            &value.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "as",
+        ),
     }
-    Ok(())
 }
 
-fn assert_signed_and_array_roundtrip(value: SystemdHardeningValue) -> Result<(), Box<dyn Error>> {
-    match value {
-        SystemdHardeningValue::I32(value) => {
-            assert_eq!(Variant::from(value).value_signature().to_string(), "i");
-            let encoded = to_bytes(Context::new(LE, 0), &value)?;
-            let (decoded, consumed): (i32, usize) = encoded.deserialize()?;
-            assert_eq!(decoded, value);
-            assert_eq!(consumed, encoded.len());
-        }
-        SystemdHardeningValue::StringArray(value) => {
-            let value = value.iter().map(ToString::to_string).collect::<Vec<_>>();
-            assert_eq!(
-                Variant::from(value.clone()).value_signature().to_string(),
-                "as"
-            );
-            let encoded = to_bytes(Context::new(LE, 0), &value)?;
-            let (decoded, consumed): (Vec<String>, usize) = encoded.deserialize()?;
-            assert_eq!(decoded, value);
-            assert_eq!(consumed, encoded.len());
-        }
-        SystemdHardeningValue::Bool(_)
-        | SystemdHardeningValue::String(_)
-        | SystemdHardeningValue::U64(_)
-        | SystemdHardeningValue::U32(_) => {}
-    }
+fn roundtrip<T>(value: &T, signature: &str) -> Result<(), Box<dyn Error>>
+where
+    T: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Type,
+    Variant<'static>: From<T>,
+{
+    assert_eq!(
+        Variant::from(value.clone()).value_signature().to_string(),
+        signature
+    );
+    let encoded = to_bytes(Context::new(LE, 0), value)?;
+    let (decoded, consumed): (T, usize) = encoded.deserialize()?;
+    assert_eq!(&decoded, value);
+    assert_eq!(consumed, encoded.len());
     Ok(())
 }
 
@@ -217,9 +187,8 @@ fn substituted_readback_value(value: SystemdHardeningValue) -> SystemdHardeningR
         SystemdHardeningValue::Bool(_) => SystemdHardeningReadbackValue::Bool(false),
         SystemdHardeningValue::String(_) => SystemdHardeningReadbackValue::U64(0),
         SystemdHardeningValue::U64(_) => SystemdHardeningReadbackValue::U32(0),
-        SystemdHardeningValue::U32(_) | SystemdHardeningValue::I32(_) => {
-            SystemdHardeningReadbackValue::String("0".to_owned())
-        }
+        SystemdHardeningValue::U32(_) => SystemdHardeningReadbackValue::String("0".to_owned()),
+        SystemdHardeningValue::I32(_) => SystemdHardeningReadbackValue::I32(0),
         SystemdHardeningValue::StringArray(_) => {
             SystemdHardeningReadbackValue::StringArray(vec!["not-native".to_owned()])
         }

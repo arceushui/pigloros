@@ -148,7 +148,7 @@ let
         } "$out"
       '';
 
-  # The single-execute provider conformance cases (#216), one row each: the id, the five
+  # The single-execute provider conformance cases, one row each: the id, the five
   # ceilings that the committed vector gives all cases (memory, tasks, watchdog ms, output,
   # work area) and the adapter arguments. The vector is the one place the ceilings are written;
   # scripts/check_provider_conformance.py judges the same file.
@@ -237,12 +237,6 @@ in
   system.stateVersion = "26.05";
   # Part (b) activates loop, dm-verity and EROFS devices; load the modules
   # up front rather than on the first request.
-  boot.kernelParams = [
-    "audit=1"
-    "audit_backlog_limit=8192"
-    "log_buf_len=64M"
-  ];
-  services.journald.audit = false;
   boot.kernelModules = [
     "loop"
     "dm_verity"

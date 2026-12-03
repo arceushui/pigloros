@@ -313,7 +313,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
   rm -rf "${RUNTIME_ROOT}"
 }
 
-# --- The provider conformance cases (#216) ---------------------------------
+# --- The provider conformance cases ---------------------------------
 
 # The mount points of the runtime root itself and of everything below it, not of a sibling that
 # only shares its prefix.
@@ -475,14 +475,10 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   journalctl --sync || true
   { journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
     --unit='pigloros-attempt-*' || true; } | tail -n 300 >>"${dir}/execute-stderr"
-  # The kernel's audit records (a SIGSYS names its syscall there) and the stdout and stderr of
-  # the runtime and attempt units.
-  {
-    { journalctl --dmesg --boot --no-pager --output=cat --grep='^audit: type=1326' || true; } | tail -n 200
-    { journalctl --dmesg --boot --no-pager --output=cat --grep='^audit:' || true; } | tail -n 200
-    { journalctl --boot --no-pager --output=cat _TRANSPORT=stdout \
-      --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } | tail -n 2000
-  } >"${dir}/runtime-output"
+  # The stdout and stderr of the runtime and attempt units.
+  { journalctl --boot --no-pager --output=cat _TRANSPORT=stdout \
+    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
+    | tail -n 2000 >"${dir}/runtime-output"
   cap_evidence "${dir}/runtime-output"
   # Cut first, so that a noisy stderr cannot lose the stager's status line.
   cap_evidence "${dir}/execute-stderr"
@@ -705,7 +701,7 @@ journalctl --boot --no-pager --output=short-monotonic --unit=systemd-mountfsd.se
 mkdir daemon
 daemon_case start "${images}/positive.raw" "${images}/positive.der" "$(cat "${images}/positive.description")"
 
-# The provider conformance cases (#216), each on its own staged installation.
+# The provider conformance cases, each on its own staged installation.
 mkdir provider-cases
 while IFS=$'\t' read -r -u 3 id memory tasks watchdog output work arguments; do
   read -r -a case_arguments <<<"${arguments}"
