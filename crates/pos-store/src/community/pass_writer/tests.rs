@@ -222,6 +222,7 @@ fn pass_state() -> CommunityPassStateV1 {
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::new(),
         highest_pass_ordinal: 0,
+        committed_tick: 0,
         retained: BTreeMap::new(),
     }
 }
@@ -432,6 +433,7 @@ fn commit_input() -> CommunityCommitInputV1 {
         observation: Some(reference()),
         bound_rows: 20,
         scope_rows: vec![(hash(70), vec![scope_row()])],
+        host_tick: 9,
     }
 }
 
@@ -756,6 +758,7 @@ fn a_commit_replaces_the_entry_and_advances_the_state() -> TestResult {
     );
     let state = domain.pass_states.get(&id(1)).ok_or("state")?;
     assert_eq!(state.head, hash(31));
+    assert_eq!(domain.committed_host_tick(id(1)), 9);
     assert!(state.scope_rows.contains_key(&hash(70)));
     assert!(state.scope_rows.contains_key(&hash(40)));
     assert!(domain.pending_erasure_demand(actor(10)).rows.is_empty());
