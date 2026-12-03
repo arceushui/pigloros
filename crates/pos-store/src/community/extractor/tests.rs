@@ -866,6 +866,14 @@ fn read_root_refuses_each_binding_fact_alone() -> TestResult {
 }
 
 #[test]
+fn a_form_the_records_dispatch_does_not_own_is_handed_back() {
+    let form = CommunityArtifactBatchFormV1::Closure(batch(&[], &[], &[]));
+    let handed = form.prepare_records(&[]).err();
+    assert!(handed.is_some());
+    assert_eq!(handed, form.prepare(&[]).err());
+}
+
+#[test]
 fn the_forged_base_graph_is_admitted() -> TestResult {
     assert_eq!(forge(&Spec::BASE)?, Ok(()));
     Ok(())

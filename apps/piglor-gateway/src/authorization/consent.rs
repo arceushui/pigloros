@@ -322,6 +322,7 @@ impl GatewayOperationV1 {
     /// reading the Session stays available whatever consent is revoked,
     /// revoking a consent must stay possible after another is revoked, a
     /// subject may always request and observe its own erasure,
+    /// a subject may always observe the status of its own exports,
     /// and the network capability authorizes no data operation.
     pub const CONSENT_EXEMPT: &'static [Self] = &[
         Self::NETWORK,
@@ -329,6 +330,7 @@ impl GatewayOperationV1 {
         Self::REVOKE_CONSENT,
         Self::REQUEST_ERASURE,
         Self::READ_ERASURE,
+        Self::READ_EXPORT,
     ];
 
     /// Whether no consent may govern this operation.

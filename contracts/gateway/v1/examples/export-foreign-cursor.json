@@ -1,0 +1,29 @@
+{
+  "name": "export-foreign-cursor",
+  "operation_id": "getExport",
+  "request": {
+    "path": {
+      "export_id": "01JC0GATEWAYW90EXP0RT00001"
+    },
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "query": {
+      "cursor": "e1.01JC0GATEWAYW90EXP0RT00002.0.1"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 400,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:invalid-request",
+      "title": "Invalid request",
+      "status": 400,
+      "detail": "the cursor names another export",
+      "instance": "/v1/me/exports/{export_id}",
+      "code": "invalid-request",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}
