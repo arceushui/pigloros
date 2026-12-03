@@ -171,8 +171,9 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: CommunityPassAbortFailureCallV1<'_>,
     ) -> Result<CommunityPassAbortReceiptV1, Error> {
-        let _call = self.enter_context()?;
-        self.abort_failure_in_context(seal, context, lifecycle, metadata, call)
+        self.in_context(|this| {
+            this.abort_failure_in_context(seal, context, lifecycle, metadata, call)
+        })
     }
 
     /// The call itself, inside the context's guard.
