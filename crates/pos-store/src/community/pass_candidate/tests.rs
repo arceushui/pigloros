@@ -2167,21 +2167,46 @@ fn a_retained_root_outside_the_selected_closure_or_the_store_is_refused() -> Tes
 
 #[test]
 fn a_retained_head_with_a_zero_digest_is_refused() -> TestResult {
-    let good = kept_member(1);
-    let head = |binding: Hash, progress: Hash| CommunityMemberHeadV1 {
-        member_binding_digest: binding,
-        member_progress_digest: progress,
-    };
-    let zero_progress = head(good.head.member_binding_digest, Hash::zero());
-    for head in [zero_progress, head(Hash::zero(), hash(1))] {
-        let case = CommunityRetainedMemberV1 { head, ..good };
-        assert_eq!(retained_error(&[case])?, Some(Error::InvalidBinding));
-    }
+    let outcome = with_input(&[shape(1, 1, 0)], &[0], normal(), &|input| {
+        let good = input.retained[0];
+        let head = |binding: Hash, progress: Hash| CommunityMemberHeadV1 {
+            member_binding_digest: binding,
+            member_progress_digest: progress,
+        };
+        let heads = [
+            good.head,
+            head(good.head.member_binding_digest, Hash::zero()),
+            head(Hash::zero(), hash(1)),
+        ];
+        Ok(heads.map(|head| {
+            let case = [CommunityRetainedMemberV1 { head, ..good }];
+            let changed = Input {
+                retained: &case,
+                ..*input
+            };
+            CommunityPassCandidateV1::build(&changed).err()
+        }))
+    })?;
+    let refused = Some(Error::InvalidBinding);
+    assert_eq!(outcome, [None, refused, refused]);
     Ok(())
 }
 
 #[test]
-fn a_retained_binding_that_repeats_another_member_is_refused() -> TestResult {
+fn a_roster_size_that_differs_from_the_members_is_refused() -> TestResult {
+    let outcome = with_input(&[shape(0, 1, 0)], &[1], normal(), &|input| {
+        let changed = Input {
+            roster_size: input.roster_size + 1,
+            ..*input
+        };
+        Ok(CommunityPassCandidateV1::build(&changed).err())
+    })?;
+    assert_eq!(outcome, Some(Error::InvalidBinding));
+    Ok(())
+}
+
+#[test]
+fn a_binding_digest_shared_by_two_members_is_refused() -> TestResult {
     let refused = Some(Error::InvalidBinding);
     let twin = CommunityRetainedMemberV1 {
         roster_index: 2,
