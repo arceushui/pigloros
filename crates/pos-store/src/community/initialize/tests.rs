@@ -214,6 +214,19 @@ fn staged(prepared: Result<PreparedV1, Error>) -> Fallible<Box<StagedInitializat
     }
 }
 
+/// The domain's registration closure is the registration addresses of `rows`.
+fn assert_closure_is(
+    domain: &MemoryCommunityDomainV1,
+    rows: &[pos_core::ArtifactRegistrationCatalogRowV1],
+) {
+    let mut addresses: Vec<Hash> = rows
+        .iter()
+        .map(pos_core::ArtifactRegistrationCatalogRowV1::registration_address)
+        .collect();
+    addresses.sort();
+    assert_eq!(domain.registration_closure(target()), addresses);
+}
+
 fn copy(records: &[SealedMetadataV1]) -> Vec<SealedMetadataV1> {
     records
         .iter()
@@ -262,6 +275,7 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
         .store
         .artifact_registrations_for_timeline(target(), 64)?;
     assert_eq!(published.len(), 10);
+    assert_closure_is(domain, &published);
     for row in &published {
         assert_eq!(row.owner_id(), &owner);
         assert!(domain

@@ -4,22 +4,24 @@
 use pos_core::community_lifecycle::{
     community_prepared_input_set_digest_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityArtifactPurposeV1, CommunityCopyHolderV1, CommunityCopyInventoryV1,
-    CommunityCopyStateV1, CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1, CommunityMetadataPolicyV1,
-    CommunityMetadataSchemaV1, CommunityNativeNodeReferenceV1, CommunityPassKeyV1,
-    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityRecordKindsV1,
-    CommunityReservationRequestInputV1, CommunityReservationRequestV1, CommunityReservationV1,
+    CommunityCopyStateV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
+    CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1,
+    CommunityMetadataEnvelopeV1, CommunityMetadataPolicyV1, CommunityMetadataSchemaV1,
+    CommunityNativeNodeReferenceV1, CommunityPassKeyV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityRecordKindsV1, CommunityReservationRequestInputV1,
+    CommunityReservationRequestV1, CommunityReservationV1, CommunitySourceCatalogueV1,
 };
 use pos_core::store::EventStore;
 use pos_core::{AuthorityTrustRootSealV1, Hash};
 use zeroize::Zeroizing;
 
+use super::super::observation::CommunityObservationCutV1;
 use super::super::pass_install::{CommunityHorizonPolicyV1, CommunityOwnerHorizonsV1};
 use super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassStatusV1};
 use super::super::pass_state::CommunityRetainedObservationV1;
 use super::super::pass_writer::{
-    community_reserve_selection_v1, CommunityObservationCutV1, CommunityReserveInputV1,
-    CommunityReservePassFactsV1, CommunityStagedReserveV1,
+    community_reserve_selection_v1, CommunityReserveInputV1, CommunityReservePassFactsV1,
+    CommunityStagedReserveV1,
 };
 use super::super::private_hash::scope_set_digest;
 use super::super::sealer::SealedMetadataV1;
@@ -39,6 +41,7 @@ type TestResult = Fallible<()>;
 
 mod abort;
 mod commit;
+mod materialization;
 
 /// The reservation identity of the first Reserve.
 const OPERATION: [u8; 16] = [0x30; 16];
@@ -52,6 +55,8 @@ const METADATA: [u8; 16] = [0x61; 16];
 const FAILURE: [u8; 16] = [0x62; 16];
 /// The Reserve's metadata `write` request digest.
 const WRITE: Hash = hash(0x55);
+/// `H(CBQ1)` of the pass quote.
+const CBQ1: Hash = hash(84);
 /// `authority_request_digest` of the pass CRI1.
 const AUTHORITY: Hash = hash(88);
 
@@ -70,8 +75,32 @@ fn bootstrapped<'a>(
     rows: &'a [CommunityProfileMemberV1<'a>],
 ) -> Fallible<(Bootstrapped, CommunityDurableProfileV1<'a>)> {
     let domain = Bootstrapped::new(&SEAL, roster, true, true)?;
-    let profile = profile_until(rows, HORIZON, hash(1), domain.world.catalogue)?;
+    let profile = observed_catalogue_profile(rows, domain.world.catalogue)?;
     Ok((domain, profile))
+}
+
+/// The CDP1 over `rows` whose source catalogue is the one the observation tests install.
+fn observed_catalogue_profile<'a>(
+    rows: &'a [CommunityProfileMemberV1<'a>],
+    authority_catalogue: Hash,
+) -> Fallible<CommunityDurableProfileV1<'a>> {
+    Ok(CommunityDurableProfileV1::new(
+        CommunityDurableProfileInputV1 {
+            backend: CommunityDurableBackendV1::RetainedMemory,
+            execution_profile_digest: hash(1),
+            roster: rows,
+            source_catalogue_digest: CommunitySourceCatalogueV1::new(&materialization::RULES)?
+                .digest(),
+            authority_catalogue_digest: authority_catalogue,
+            retention: CommunityProfileRetentionV1 {
+                generation_not_after_micros: HORIZON,
+                recovery_window_micros: 1,
+                quarantine_not_after_micros: HORIZON,
+                metadata_not_after_micros: HORIZON,
+                recording_not_after_micros: HORIZON,
+            },
+        },
+    )?)
 }
 
 /// Initialize [`target`] under `profile`; its committed head.
@@ -181,7 +210,7 @@ impl<'a> Case<'a> {
                 requested_evidence_horizon: 1_001,
             },
             pass: CommunityReservePassFactsV1 {
-                cbq1_digest: hash(84),
+                cbq1_digest: CBQ1,
                 quote_maxima: [1, 2, 3],
                 trace_rows: 3,
                 members,
@@ -338,7 +367,7 @@ fn a_reserve_publishes_its_keys_records_selection_and_state() -> TestResult {
     case.domain
         .world
         .domain
-        .publish_reserved_pass(&SEAL, staged, publication)?;
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
     let domain = &case.domain.world.domain;
     assert_eq!(domain.inventory_generation, before.1 + 1);
     assert_eq!(domain.keys.len(), before.0 + 2);
@@ -428,7 +457,7 @@ fn the_failure_horizon_is_the_earlier_of_quarantine_and_generation() -> TestResu
         case.domain
             .world
             .domain
-            .publish_reserved_pass(&SEAL, staged, publication)?;
+            .publish_reserved_pass(&SEAL, staged, publication, None)?;
         let key = case
             .domain
             .world
@@ -452,7 +481,7 @@ fn the_keys_stay_encryption_open() -> TestResult {
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
     let metadata = domain.keys.get(&METADATA).ok_or("metadata key")?;
     assert_eq!(metadata.burned_credits(), 5);
@@ -496,7 +525,7 @@ fn the_original_reserve_reads_back_its_cri1_and_cpr1() -> TestResult {
         domain.original_reserve(target(), OPERATION, SAMPLE).err(),
         Some(Error::EvidenceUnavailable)
     );
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let original = domain.original_reserve(target(), OPERATION, SAMPLE)?;
     assert_eq!(original.request(), request.as_slice());
     assert_eq!(original.reservation(), reservation.as_slice());
@@ -654,7 +683,7 @@ fn a_refused_publication_changes_nothing() -> TestResult {
             case.domain
                 .world
                 .domain
-                .publish_reserved_pass(&SEAL, staged, publication)
+                .publish_reserved_pass(&SEAL, staged, publication, None)
                 .err(),
             Some(expected),
             "case {index}"
@@ -675,7 +704,7 @@ fn the_writer_compares_the_inventory_generation_and_the_selection() -> TestResul
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    let mut prepared = domain.prepare_reserve_records(&SEAL, &staged, publication)?;
+    let mut prepared = domain.prepare_reserve_records(&SEAL, &staged, publication, None)?;
     assert!(domain.check_reserve_publication(&staged, &prepared).is_ok());
 
     domain.inventory_generation += 1;
@@ -727,7 +756,7 @@ fn a_reused_key_id_refuses_without_overwriting() -> TestResult {
         case.domain
             .world
             .domain
-            .publish_reserved_pass(&SEAL, staged, publication)?;
+            .publish_reserved_pass(&SEAL, staged, publication, None)?;
         // The first pass resolves, so only the key IDs can refuse the next.
         let domain = &mut case.domain.world.domain;
         assert!(domain.set_pass_status(target(), OPERATION, CommunityPassStatusV1::Aborted));
@@ -741,7 +770,7 @@ fn a_reused_key_id_refuses_without_overwriting() -> TestResult {
             case.domain
                 .world
                 .domain
-                .publish_reserved_pass(&SEAL, staged, publication)
+                .publish_reserved_pass(&SEAL, staged, publication, None)
                 .err(),
             Some(Error::Conflict)
         );
@@ -783,12 +812,12 @@ fn a_stale_token_is_refused_by_the_successor_before_the_compares() -> TestResult
         .stage_reserve(second_input(&case)?)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, first, publication)?;
+    domain.publish_reserved_pass(&SEAL, first, publication, None)?;
     let before = snapshot(domain);
     for stale in [replay, second] {
         assert_eq!(
             domain
-                .publish_reserved_pass(&SEAL, stale, publication)
+                .publish_reserved_pass(&SEAL, stale, publication, None)
                 .err(),
             Some(Error::InvalidBinding)
         );
@@ -815,9 +844,9 @@ fn the_writer_refuses_a_replay_and_a_second_unresolved_pass() -> TestResult {
         .stage_reserve(second_input(&case)?)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    let replay_records = domain.prepare_reserve_records(&SEAL, &replay, publication)?;
-    let second_records = domain.prepare_reserve_records(&SEAL, &second, publication)?;
-    domain.publish_reserved_pass(&SEAL, first, publication)?;
+    let replay_records = domain.prepare_reserve_records(&SEAL, &replay, publication, None)?;
+    let second_records = domain.prepare_reserve_records(&SEAL, &second, publication, None)?;
+    domain.publish_reserved_pass(&SEAL, first, publication, None)?;
     let before = snapshot(domain);
     assert_eq!(
         domain
@@ -847,7 +876,7 @@ fn two_keys_of_one_id_refuse() -> TestResult {
     staged.record.reserved.failure_cohort_key = staged.record.reserved.metadata_key;
     let publication = publication(&case.profile, &case.policy);
     let domain = &case.domain.world.domain;
-    let prepared = domain.prepare_reserve_records(&SEAL, &staged, publication)?;
+    let prepared = domain.prepare_reserve_records(&SEAL, &staged, publication, None)?;
     assert_eq!(
         domain.check_fresh_keys(&prepared).err(),
         Some(Error::Conflict)
@@ -869,7 +898,7 @@ fn discovery_of_expired_original_evidence_gives_13() -> TestResult {
     assert!(horizon > SAMPLE + 1);
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     assert!(domain
         .original_reserve(target(), OPERATION, horizon - 1)
         .is_ok());
@@ -898,7 +927,7 @@ fn a_resolved_pass_is_discovered_by_the_same_horizon() -> TestResult {
     let horizon = staged.record.reserved.reservation.evidence_not_after_micros;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let abort = domain.stage_abort(target(), OPERATION, 0)?;
     domain.apply_abort(&SEAL, &abort)?;
     assert!(domain.original_reserve(target(), OPERATION, SAMPLE).is_ok());
@@ -926,7 +955,7 @@ fn the_kept_horizon_is_the_sealed_cpr1_horizon() -> TestResult {
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let original = domain.original_reserve(target(), OPERATION, SAMPLE)?;
     let sealed = CommunityReservationV1::from_canonical_cbor(original.reservation())?;
     let kept = domain
@@ -950,7 +979,7 @@ fn an_unopenable_record_is_12_past_the_horizon() -> TestResult {
     let horizon = staged.record.reserved.reservation.evidence_not_after_micros;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     assert_eq!(
         domain.original_reserve(target(), OPERATION, horizon).err(),
         Some(Error::EvidenceExpired)
@@ -993,7 +1022,7 @@ fn disposed_evidence_is_12_before_it_is_13() -> TestResult {
     let horizon = staged.record.reserved.reservation.evidence_not_after_micros;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     domain.keys.remove(&METADATA);
     for sample in [SAMPLE, horizon, u64::MAX] {
         assert_eq!(

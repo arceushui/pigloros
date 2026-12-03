@@ -22,7 +22,7 @@ use crate::community_initialization_fixture::DATA_LEAF;
 
 /// The authenticated Abort of reason 0 on the pass `OPERATION`, over the
 /// CDP1 and policy the Reserve was published under.
-fn abort(case: &mut Case<'_>) -> Fallible<Result<CommunityPassAbortReceiptV1, Error>> {
+pub(super) fn abort(case: &mut Case<'_>) -> Fallible<Result<CommunityPassAbortReceiptV1, Error>> {
     let request =
         CommunityAdministrativeRequestV1::derive(&CommunityAdministrativeOperationV1::PassAbort {
             timeline: target(),
@@ -91,7 +91,7 @@ fn a_published_reserve_is_aborted_once_its_call_ended() -> TestResult {
     case.domain
         .world
         .domain
-        .publish_reserved_pass(&SEAL, staged, publication)?;
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
 
     // The call that reserved the pass is live: the Abort is refused and
     // changes nothing.

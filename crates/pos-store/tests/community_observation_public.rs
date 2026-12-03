@@ -40,9 +40,9 @@ use pos_crypto::chain::Blake3Hasher;
 use pos_store::community::{
     prepare_community_artifact_batch_v1, prepare_community_observation_v1,
     CommunityArtifactBatchFormV1, CommunityArtifactProtectorV1, CommunityArtifactRecordInputV1,
-    CommunityControlBatchInputV1, CommunityObservationAuthorityInputV1,
-    CommunityObservationBatchInputV1, CommunityObservationBindingsV1,
-    CommunityObservationConsumerV1, CommunityObservationEventV1,
+    CommunityControlBatchInputV1, CommunityMintedObservationV1,
+    CommunityObservationAuthorityInputV1, CommunityObservationBatchInputV1,
+    CommunityObservationBindingsV1, CommunityObservationConsumerV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationInstallationV1, CommunityObservationMaterializationInputV1,
     CommunityObservationMaterializationV1, CommunityObservationPassV1,
@@ -1022,9 +1022,12 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
                     .plus(sizes.record(minted.group.len() as u64, 0))
                     .plus(sizes.record(minted.node.len() as u64, 1 + leaves));
             }
-            expected.keys = 1;
+            // One CES1 cohort key when a CES1 is new, and always the union
+            // cohort key: the metadata key makes 2 + cohorts.
+            let cohorts = u64::from(!retain && events > 0);
+            expected.keys = 1 + cohorts;
             assert_eq!(quote.graph, expected);
-            assert_eq!(quote.keys, 2);
+            assert_eq!(quote.keys, 2 + cohorts);
             // Revision 13, R13.1(3) and R13.3: the ARD1 rows are the new
             // CES1s, the COV1, the Observation CPN1, each CIB1 and its
             // InputIndex CPN1, and the CPE1: E + 3 + 2g when minted fresh.
@@ -1039,6 +1042,358 @@ fn quote_terms_measure_the_minted_records_at_the_widest_producer_ordinal() -> Te
             }
         }
     }
+    Ok(())
+}
+
+/// A CES1 an earlier materialization holds, named by its logical digest.
+fn held(
+    sources: &CommunityObservationSourcesV1,
+    index: usize,
+) -> Fallible<CommunityRetainedSourceV1> {
+    let digest = sources
+        .event_sources()
+        .nth(index)
+        .map(|bytes| adr_h("CES1", bytes))
+        .ok_or("a row")?;
+    Ok(CommunityRetainedSourceV1 {
+        digest,
+        edge: edge(digest, hash(0xd0)),
+        owner_reference: hash(0xd1),
+        source_scope_binding_digest: hash(0xd2),
+        evidence_not_after_micros: u64::MAX,
+    })
+}
+
+/// The stage-1 sources, stage-2 records and token of `input`, with the CES1
+/// rows at `retained` held by an earlier materialization.
+fn minted_token_of(
+    history: &History,
+    input: CommunityObservationMaterializationInputV1,
+    retained: &[usize],
+) -> Fallible<(
+    CommunityObservationSourcesV1,
+    CommunityObservationRecordsV1,
+    CommunityMintedObservationV1,
+)> {
+    let installed = Installed::new(vec![RULE])?;
+    let rows = input.events.len();
+    let sources = prepare(history, &installed, input)??;
+    let registrations = vec![hash(0xcc); rows];
+    let authority: Vec<_> = sources
+        .owning_timelines()
+        .iter()
+        .map(|owner| (*owner, hash(0x90)))
+        .collect();
+    let records = finished(&sources, bindings(&registrations, &authority))?;
+    let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
+    let held = retained
+        .iter()
+        .map(|index| held(&sources, *index))
+        .collect::<Fallible<Vec<_>>>()?;
+    let token = sources.minted(&sizes, &held, &records)?;
+    Ok((sources, records, token))
+}
+
+/// The publisher's input for the root's cut, whose consumer is cheap enough
+/// for any prefix.
+fn cheap(history: &History) -> CommunityObservationMaterializationInputV1 {
+    let mut input = honest(history, history.root);
+    input.consumers = vec![consumer(0x50, Duration::from_micros(1))];
+    input
+}
+
+/// The encoded bytes `records` add, less the CES1 rows in `retained`.
+fn actual_bytes(
+    sources: &CommunityObservationSourcesV1,
+    records: &CommunityObservationRecordsV1,
+    retained: &[usize],
+) -> u64 {
+    let fresh: usize = sources
+        .event_sources()
+        .enumerate()
+        .filter(|(index, _)| !retained.contains(index))
+        .map(|(_, bytes)| bytes.len())
+        .sum();
+    let rest = sources.observation_value().len()
+        + records.source_proof.len()
+        + records
+            .input_groups
+            .iter()
+            .map(|minted| minted.group.len() + minted.node.len())
+            .sum::<usize>()
+        + records.observation_node.len();
+    (fresh + rest) as u64
+}
+
+#[test]
+fn a_minted_token_carries_the_quote_and_the_actual_additions() -> TestResult {
+    // The counters grow by the records the Reserve adds, not by the quote's
+    // upper bound; the closure terms and scope rows are the quote's. The cases
+    // hold nothing, one row of three and every row.
+    for (events, retained) in [
+        (0, vec![]),
+        (1, vec![]),
+        (3, vec![]),
+        (3, vec![1]),
+        (3, vec![0, 1, 2]),
+        (300, vec![5, 299]),
+    ] {
+        let history = history(events, EVENT_TYPE, None)?;
+        let input = cheap(&history);
+        let (sources, records, token) = minted_token_of(&history, input, &retained)?;
+        let held_digests: Vec<_> = retained
+            .iter()
+            .map(|index| held(&sources, *index).map(|source| source.digest))
+            .collect::<Fallible<_>>()?;
+        let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
+        let quote = sources.quote_terms(&sizes, |digest| held_digests.contains(&digest))?;
+        assert!(token.reference == records.observation_reference);
+        assert_eq!(token.graph, quote.graph);
+        assert_eq!(token.rows, quote.erasure_rows);
+        assert!(token.scope == quote.scope);
+        assert_eq!(token.not_after_micros, HORIZON);
+        let digest = CommunityTypedInputRefV1::Native(records.observation_reference).digest();
+        assert_eq!(token.scope_reference, digest);
+        let counts = token.additions;
+        let groups = records.input_groups.len() as u64;
+        assert_eq!(counts.nodes, 1 + groups);
+        assert_eq!(counts.edges, events.max(1) as u64 + groups);
+        assert_eq!(counts.declared_inputs, 0);
+        assert_eq!(
+            counts.encoded_record_bytes,
+            actual_bytes(&sources, &records, &retained)
+        );
+        // Holding a row saves exactly that row's CES1 bytes.
+        let (_, _, whole) = minted_token_of(&history, cheap(&history), &[])?;
+        let saved: usize = retained
+            .iter()
+            .filter_map(|index| sources.event_sources().nth(*index))
+            .map(<[u8]>::len)
+            .sum();
+        assert_eq!(
+            whole.additions.encoded_record_bytes - counts.encoded_record_bytes,
+            saved as u64
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retained_ces1_that_is_no_row_of_the_cut_is_refused() -> TestResult {
+    let history = history(2, EVENT_TYPE, None)?;
+    let mut stranger = {
+        let (sources, _, _) = minted_token_of(&history, honest(&history, history.root), &[])?;
+        held(&sources, 0)?
+    };
+    stranger.digest = hash(0xee);
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(&history, &installed, honest(&history, history.root))??;
+    let authority = [(history.root, hash(0x90))];
+    let records = finished(&sources, bindings(&[hash(1), hash(2)], &authority))?;
+    let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
+    assert_eq!(
+        sources.minted(&sizes, &[stranger], &records).err(),
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cohort_key_is_supplied_only_for_a_timeline_with_a_fresh_ces1() -> TestResult {
+    let installed = Installed::new(vec![RULE])?;
+    let full = history(3, EVENT_TYPE, None)?;
+    let sources = prepare(&full, &installed, cheap(&full))??;
+    let every: Vec<_> = (0..3)
+        .map(|index| held(&sources, index))
+        .collect::<Fallible<_>>()?;
+    assert_eq!(sources.fresh_timelines(&[]), [full.root]);
+    assert_eq!(sources.fresh_timelines(&every[..2]), [full.root]);
+    assert!(sources.fresh_timelines(&every).is_empty());
+    let empty = history(0, EVENT_TYPE, None)?;
+    let none = prepare(&empty, &installed, cheap(&empty))??;
+    assert!(none.fresh_timelines(&[]).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_fork_with_events_names_only_the_timelines_with_a_fresh_ces1() -> TestResult {
+    let history = grown_history(2, EVENT_TYPE, (Some(2), 2))?;
+    let child = history.child.ok_or("child")?;
+    let installed = Installed::new(vec![RULE])?;
+    let sources = prepare(&history, &installed, honest_stitched(&history)?)??;
+    let owned = |indexes: &[usize]| -> Fallible<Vec<CommunityRetainedSourceV1>> {
+        indexes.iter().map(|index| held(&sources, *index)).collect()
+    };
+    let mut both = vec![history.root, child];
+    both.sort_by_key(|timeline| id(*timeline));
+    assert_eq!(sources.fresh_timelines(&owned(&[0, 2])?), both);
+    assert_eq!(sources.fresh_timelines(&owned(&[0, 1])?), [child]);
+    assert_eq!(sources.fresh_timelines(&owned(&[2, 3])?), [history.root]);
+    assert!(sources.fresh_timelines(&owned(&[0, 1, 2, 3])?).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_reserve_takes_its_token_and_keys_from_stage_one_and_refuses_a_short_ces1() -> TestResult {
+    let history = history(3, EVENT_TYPE, None)?;
+    let (sources, records, token) = minted_token_of(&history, cheap(&history), &[1])?;
+    let sizes = CommunityProtectionSizesV1::new(history.root, GENERATION)?;
+    let kept = [held(&sources, 1)?];
+    let reserve = sources.reserve_minted(&sizes, (&kept, u64::MAX), &records)?;
+    assert_eq!(
+        reserve.token.additions.encoded_record_bytes,
+        token.additions.encoded_record_bytes
+    );
+    assert_eq!(reserve.token.rows, token.rows);
+    assert_eq!(reserve.fresh_timelines, [history.root]);
+    let short = [CommunityRetainedSourceV1 {
+        evidence_not_after_micros: 9,
+        ..kept[0]
+    }];
+    assert!(sources
+        .reserve_minted(&sizes, (&short, 9), &records)
+        .is_ok());
+    assert_eq!(
+        sources.reserve_minted(&sizes, (&short, 10), &records).err(),
+        Some(Error::EvidenceExpired)
+    );
+    let stranger = [CommunityRetainedSourceV1 {
+        digest: hash(0xee),
+        ..kept[0]
+    }];
+    assert_eq!(
+        sources
+            .reserve_minted(&sizes, (&stranger, 0), &records)
+            .err(),
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+/// The chain hash at each seq `0..=len` of the stitched prefix, folded from
+/// the pinned Hasher's genesis.
+fn folded(events: &[Event]) -> Vec<Hash> {
+    let mut chain = vec![Blake3Hasher.genesis_hash()];
+    for event in events {
+        let previous = chain[chain.len() - 1];
+        chain.push(Blake3Hasher.hash_event(
+            &previous,
+            event.id.to_string().as_bytes(),
+            &event.payload,
+        ));
+    }
+    chain
+}
+
+/// A root of two Events, a child forked at 2 with one Event of its own and a
+/// grandchild forked at 3 with one more: the grandchild's stitched prefix.
+fn deep_history() -> Fallible<(History, TimelineId)> {
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let root = store.create_timeline("root")?.id();
+    store.append(root, &drafts_of(2, EVENT_TYPE))?;
+    let child = store.fork(root, Seq::from_u64(2), "child")?.id();
+    store.append(child, &drafts_of(1, EVENT_TYPE))?;
+    let grandchild = store.fork(child, Seq::from_u64(3), "grandchild")?.id();
+    store.append(grandchild, &drafts_of(1, EVENT_TYPE))?;
+    let read = |timeline, to| {
+        store.read(
+            timeline,
+            SeqRange {
+                from: Seq::from_u64(1),
+                to: Some(Seq::from_u64(to)),
+            },
+        )
+    };
+    let events = read(root, 2)?;
+    let stitched = read(grandchild, 4)?;
+    let chain = folded(&events);
+    Ok((
+        History {
+            domain: MemoryCommunityDomainV1::new(
+                store,
+                INCARNATION,
+                MemoryTrustedClockAuthorityV1::new(),
+            )?,
+            root,
+            child: Some(grandchild),
+            cut: 2,
+            events,
+            chain,
+            stitched,
+        },
+        child,
+    ))
+}
+
+#[test]
+fn a_minted_token_keeps_the_cut_stage_one_read() -> TestResult {
+    // T's chain hash at its cut and every Fork-prefix source's at its
+    // immutable Fork cut, read from the domain's own history.
+    let history = history(3, EVENT_TYPE, None)?;
+    let (sources, _, token) = minted_token_of(&history, honest(&history, history.root), &[])?;
+    assert_eq!(sources.cut().through_seq, token.cut.through_seq);
+    assert_eq!(sources.cut().chain_heads, token.cut.chain_heads);
+    assert_eq!(token.cut.through_seq, 3);
+    assert_eq!(token.cut.chain_heads, [(history.root, 3, history.chain[3])]);
+    let forked = self::history(2, EVENT_TYPE, Some(2))?;
+    let child = forked.child.ok_or("child")?;
+    let (_, _, token) = minted_token_of(&forked, honest(&forked, child), &[])?;
+    assert_eq!(token.cut.through_seq, 2);
+    assert_eq!(
+        token.cut.chain_heads,
+        [
+            (forked.root, 2, forked.chain[2]),
+            (child, 2, forked.chain[2])
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_fork_child_with_its_own_events_cuts_at_the_fork_and_at_its_head() -> TestResult {
+    // Through_seq passes the Fork cut: the source keeps its Fork cut, T its
+    // own head.
+    let history = grown_history(2, EVENT_TYPE, (Some(2), 2))?;
+    let child = history.child.ok_or("child")?;
+    let (_, _, token) = minted_token_of(&history, honest_stitched(&history)?, &[])?;
+    let chain = folded(&history.stitched);
+    assert_eq!(token.cut.through_seq, 4);
+    assert_eq!(
+        token.cut.chain_heads,
+        [(history.root, 2, chain[2]), (child, 4, chain[4])]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_three_deep_fork_chain_keeps_one_cut_per_source() -> TestResult {
+    let (deep, child) = deep_history()?;
+    let grandchild = deep.child.ok_or("grandchild")?;
+    let mut input = honest_stitched(&deep)?;
+    for row in &mut input.events {
+        row.owning_timeline = match row.logical_seq {
+            1..=2 => deep.root,
+            3 => child,
+            _ => grandchild,
+        };
+    }
+    input.timeline_scopes = vec![
+        (deep.root, hash(0x71)),
+        (child, hash(0x72)),
+        (grandchild, hash(0x70)),
+    ];
+    let (_, _, token) = minted_token_of(&deep, input, &[])?;
+    let chain = folded(&deep.stitched);
+    assert_eq!(token.cut.through_seq, 4);
+    assert_eq!(
+        token.cut.chain_heads,
+        [
+            (deep.root, 2, chain[2]),
+            (child, 3, chain[3]),
+            (grandchild, 4, chain[4])
+        ]
+    );
     Ok(())
 }
 
@@ -1948,6 +2303,7 @@ fn retained_source(minted: &Minted, index: usize) -> Fallible<CommunityRetainedS
         edge: edge_of(&minted.ces[index]),
         owner_reference: community_catalogue_owner_reference_v1(minted.root, GENERATION)?,
         source_scope_binding_digest: minted.scope,
+        evidence_not_after_micros: u64::MAX,
     })
 }
 
@@ -2350,6 +2706,7 @@ fn grouped_fixture() -> Fallible<Grouped> {
             edge: edge(adr_h("CES1", bytes), *registration),
             owner_reference: owner,
             source_scope_binding_digest: scope,
+            evidence_not_after_micros: u64::MAX,
         })
         .collect();
     let operation_id = sources.operation_id();
@@ -3611,6 +3968,7 @@ fn earlier_sources(
         edge: edge_of(&record),
         owner_reference: community_catalogue_owner_reference_v1(root, GENERATION)?,
         source_scope_binding_digest: scope,
+        evidence_not_after_micros: u64::MAX,
     }])
 }
 
