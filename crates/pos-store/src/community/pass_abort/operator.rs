@@ -806,7 +806,7 @@ fn abort_evidence(
 }
 
 /// The CAU1 decision row of `request`'s decision.
-pub(super) fn decision_row(
+pub(in crate::community) fn decision_row(
     request: &AuthorizationRequestV1,
     decision_digest: Hash,
     leaf_grant_id: Hash,
