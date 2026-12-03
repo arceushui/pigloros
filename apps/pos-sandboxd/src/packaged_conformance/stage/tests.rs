@@ -471,6 +471,10 @@ fn the_guest_bounds_are_these_literal_numbers() -> TestResult {
     // Written out, so that a raised bound is a failure here and not only a changed constant.
     let literal = [134_217_728_u64, 256, 57_999, 1_048_576, 16_777_216];
     assert_eq!(GUEST_BOUNDS, literal);
+    assert_eq!(
+        GUEST_BOUNDS[2],
+        pos_reference::sandbox_provider_protocol::MAX_WATCHDOG_MS
+    );
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("file");
     std::fs::write(&file, "bytes")?;
