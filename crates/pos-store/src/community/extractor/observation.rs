@@ -96,6 +96,8 @@ pub struct CommunityRetainedSourceV1 {
     pub owner_reference: Hash,
     /// Its CES1 `source_scope_binding_digest`.
     pub source_scope_binding_digest: Hash,
+    /// Its CES1 `evidence_not_after`, in microseconds.
+    pub evidence_not_after_micros: u64,
 }
 
 /// One minted materialization's batch and the facts every record must bind.
