@@ -22,7 +22,7 @@
 
 use crate::{
     clock::{Seq, WallTime},
-    consent::{ConsentAppendPermit, OwnerConsentV2PermitV1},
+    consent::{ConsentAppendPermit, OwnerConsentPermitV1},
     crypto::Hash,
     error::CoreError,
     event::{CanonicalBytes, Event, EventDraft},
@@ -551,20 +551,19 @@ pub trait EventStore: Send {
         Ok(())
     }
 
-    /// Bind this adapter to the owner process's V2 consent permit (ADR-137
-    /// L8; ADR-097 B1 as amended by ADR-137).
+    /// Bind this adapter to the owner process's consent permit.
     ///
     /// The owner composition root binds it before any consumer gets a handle.
     /// Concrete adapters accept the same permit again, refuse a different
     /// one, and refuse it while a Gateway [`ConsentAppendPermit`] is bound.
     /// The default fails closed: an adapter that does not implement the
-    /// binding cannot carry owner V2 consent.
+    /// binding cannot carry owner consent.
     ///
     /// # Errors
     /// Returns a binding error when the adapter rejects the supplied permit.
-    fn bind_owner_consent_v2_permit(
+    fn bind_owner_consent_permit(
         &mut self,
-        _permit: OwnerConsentV2PermitV1,
+        _permit: OwnerConsentPermitV1,
     ) -> Result<(), CoreError> {
         Err(CoreError::Storage(
             "EventStore does not implement the owner consent permit binding".to_owned(),
@@ -1272,47 +1271,6 @@ pub trait EventStore: Send {
     ) -> Result<Event, CoreError> {
         Err(CoreError::Storage(
             "atomic Timeline signing is unavailable for this EventStore".to_owned(),
-        ))
-    }
-
-    /// Atomically authorize active subject encryption and Timeline signing,
-    /// finalize Event context, prepare its protected payload, then sign and append.
-    ///
-    /// The callback is synchronous and non-escaping. It receives the immutable
-    /// first-commit context before the payload exists; adapters retain the same
-    /// registry serialization boundary through commit or rollback.
-    ///
-    /// Only the draft's metadata (entity, type, schema version, wall time, and
-    /// causal IDs) is used: `draft.payload` is ignored, and the committed
-    /// payload is exactly the bytes returned by `prepare_payload`.
-    ///
-    /// Authorization order is registry match, then `SubjectDataEncryption`,
-    /// then `TimelineIntegritySigning`; any failure invokes neither callback.
-    /// `sign` receives a clone of the authorized registry. A nonce reserved by
-    /// `prepare_payload` stays spent if a later step rolls back. Callbacks run
-    /// while the boundary is held and must return errors instead of panicking.
-    ///
-    /// # Errors
-    /// Returns a closed error when either identity is unavailable or the
-    /// callback, signature verification, insertion, or commit fails.
-    fn append_prepared_subject_encrypted_timeline_signed(
-        &mut self,
-        _timeline: TimelineId,
-        _expected_registry: &crate::KeyRegistryStateV1,
-        _draft: EventDraft,
-        _authorization: PreparedSubjectAppendAuthorizationV1,
-        _prepare_payload: &mut dyn FnMut(
-            &crate::TimelineEventEnvelopeInputV1,
-        ) -> Result<CanonicalBytes, CoreError>,
-        _sign: &mut dyn FnMut(
-            &mut crate::KeyRegistryStateV1,
-            &crate::TimelineEventEnvelopeV1,
-            &CanonicalBytes,
-        ) -> Result<crate::Signature, CoreError>,
-    ) -> Result<Event, CoreError> {
-        Err(CoreError::Storage(
-            "prepared subject-encryption Timeline append is unavailable for this EventStore"
-                .to_owned(),
         ))
     }
 
@@ -2514,37 +2472,6 @@ mod tests {
             .to_string()
             .contains("atomic Timeline signing is unavailable"));
 
-        let mut prepare = |_: &crate::TimelineEventEnvelopeInputV1| {
-            Err::<CanonicalBytes, _>(CoreError::Storage("callback must not run".to_owned()))
-        };
-        let error = store
-            .append_prepared_subject_encrypted_timeline_signed(
-                TimelineId::new(),
-                &crate::KeyRegistryStateV1::new(),
-                EventDraft::new(
-                    EntityId::new(),
-                    Kind::new("test.prepared"),
-                    CanonicalBytes::from_static(b"test"),
-                ),
-                PreparedSubjectAppendAuthorizationV1 {
-                    encryption_identity: crate::KeyIdentityV1::new(
-                        "test-owner",
-                        crate::KeyRoleV1::SubjectDataEncryption,
-                        1,
-                    ),
-                    encryption_material_digest: Hash::from_bytes([3; 32]),
-                    signing_identity: identity,
-                    signing_material_digest: Hash::from_bytes([1; 32]),
-                    signing_public_key: crate::PublicKey::from_bytes([2; 32]),
-                },
-                &mut prepare,
-                &mut sign,
-            )
-            .test_err()?;
-        assert!(error
-            .to_string()
-            .contains("prepared subject-encryption Timeline append is unavailable"));
-
         let error = store
             .begin_key_registry_destruction(crate::KeyDestructionRequestV1::new(
                 crate::KeyIdentityV1::new(
@@ -2774,7 +2701,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut store = FlakyStore::new(FlakyMode::Healthy);
         let error = store
-            .bind_owner_consent_v2_permit(crate::owner_consent_v2_permit::fresh_permit()?)
+            .bind_owner_consent_permit(crate::owner_consent_permit::fresh_permit()?)
             .test_err()?;
         assert_eq!(
             error.to_string(),

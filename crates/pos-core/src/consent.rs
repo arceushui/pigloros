@@ -711,24 +711,24 @@ pub struct ConsentRevocationReservation {
 /// It is minted once at the owner composition root from fresh randomness and
 /// is not derived from a [`ConsentAuthority`] or the Gateway consent lease.
 /// The root binds it with
-/// [`EventStore::bind_owner_consent_v2_permit`](crate::EventStore::bind_owner_consent_v2_permit)
+/// [`EventStore::bind_owner_consent_permit`](crate::EventStore::bind_owner_consent_permit)
 /// before any consumer gets a handle. Until activation, only the test-support
-/// `mint_owner_consent_v2_permit` can mint it.
+/// `mint_owner_consent_permit` can mint it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct OwnerConsentV2PermitV1 {
+pub struct OwnerConsentPermitV1 {
     nonce: [u8; 32],
 }
 
-impl OwnerConsentV2PermitV1 {
+impl OwnerConsentPermitV1 {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn from_nonce(nonce: [u8; 32]) -> Self {
         Self { nonce }
     }
 }
 
-impl std::fmt::Debug for OwnerConsentV2PermitV1 {
+impl std::fmt::Debug for OwnerConsentPermitV1 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("OwnerConsentV2PermitV1(..)")
+        formatter.write_str("OwnerConsentPermitV1(..)")
     }
 }
 
