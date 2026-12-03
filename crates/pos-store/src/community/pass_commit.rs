@@ -168,7 +168,7 @@ impl CommunityCommitRecordsV1 {
 ///
 /// # Errors
 /// Returns `InvalidBinding` for lists of different lengths, for refs that
-/// are not the records' registrations, for a
+/// are not the records' registrations or are not strictly sorted, for a
 /// zero identity or link in the CPC1 or the CAU1, and for a name whose
 /// family does not match its record or whose logical digest is zero.
 /// Returns `BoundsExceeded` for an inventory generation with no successor,

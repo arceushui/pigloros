@@ -340,13 +340,19 @@ fn each_record_has_an_admission_and_a_materialization() -> TestResult {
 fn refs_that_are_not_the_registrations_are_refused() -> TestResult {
     let records = protected()?;
     let names = names();
-    let mutations: [fn(&mut Vec<CommunityInventoryRefV1>); 4] = [
+    let mutations: [fn(&mut Vec<CommunityInventoryRefV1>); 5] = [
         |refs| {
             refs.pop();
         },
-        |refs| refs[0].artifact_class = ErasureArtifactClassV1::CausalTrace,
-        |refs| refs[0].artifact_digest = hash(90),
-        |refs| refs[0].registration_address = hash(91),
+        |refs| refs[1].artifact_class = ErasureArtifactClassV1::CausalTrace,
+        |refs| refs[1].artifact_digest = hash(0xff),
+        |refs| refs[1].registration_address = hash(0xff),
+        |refs| {
+            let mut extra = refs[1];
+            extra.artifact_digest = hash(0xff);
+            extra.registration_address = hash(0xff);
+            refs.push(extra);
+        },
     ];
     for mutate in mutations {
         let mut facts = facts(&records)?;
@@ -359,12 +365,19 @@ fn refs_that_are_not_the_registrations_are_refused() -> TestResult {
     Ok(())
 }
 
-/// Lists of different lengths are refused before any record is derived.
+/// Lists of different lengths, and refs that are not strictly sorted, are
+/// refused before any record is derived.
 #[test]
-fn a_misaligned_input_is_refused() -> TestResult {
+fn a_misaligned_or_unsorted_input_is_refused() -> TestResult {
     let records = protected()?;
     assert_eq!(
         build_commit_records(&SEAL, &facts(&records)?, &records, &names()[..1]).err(),
+        Some(Error::InvalidBinding)
+    );
+    let mut unsorted = facts(&records)?;
+    unsorted.refs.reverse();
+    assert_eq!(
+        build_commit_records(&SEAL, &unsorted, &records, &names()).err(),
         Some(Error::InvalidBinding)
     );
     Ok(())
