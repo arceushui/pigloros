@@ -435,7 +435,8 @@ fn evidence_of(
 
 /// The stop-post observation of a unit that left `running` at the terminal read.
 fn stop_post(terminal_at: (i64, i64)) -> TestResult<StopPostObservation> {
-    let exit = u64::try_from(terminal_at.0)? * 1_000_000_000 + u64::try_from(terminal_at.1)?;
+    let seconds = u64::try_from(terminal_at.0).unwrap_or_default();
+    let exit = (seconds * 1_000_000_000 + u64::try_from(terminal_at.1).unwrap_or_default()).max(1);
     Ok(StopPostObservation {
         control_pid: NonZeroU32::new(77).ok_or("zero")?,
         active_exit_ns: NonZeroU64::new(exit).ok_or("zero")?,
