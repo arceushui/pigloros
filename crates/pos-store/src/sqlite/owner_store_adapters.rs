@@ -1,0 +1,230 @@
+#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+//! Receipt, key-staging and lease-fence operations over the qualified owner
+//! store.
+//!
+//! Every function takes the binding of an already-open guarded transaction,
+//! the one `QualifiedSqliteStoreV1::guarded` hands to its operation, and runs
+//! on that transaction's connection. Admission, the filesystem interlock, the
+//! witness recheck and the native proof therefore ran before the operation
+//! starts, and the operation commits or rolls back with the guarded
+//! transaction: nothing here begins or ends a transaction of its own, and none
+//! of it needs an ordinary store handle that bypasses the qualified open.
+//!
+//! The functions add no checks beyond the ones the operations carry. The
+//! receipt functions still require an open transaction, and the staging
+//! functions run in a savepoint of the guarded transaction, so a failed step
+//! undoes only itself and an `Err` from the caller's operation undoes all of
+//! it. Everything here stays test-support gated until owner activation.
+
+use pos_core::{error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, Hash, WallTime};
+
+use super::gateway_consent_lease::{
+    require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
+};
+use super::owner_store_binding::ProtectedStoreFileBindingV1;
+use super::subject_append_receipts::{
+    insert_subject_append_receipt, lookup_subject_append_receipt,
+    purge_expired_subject_append_receipts, SubjectAppendReceiptLookupV1,
+    SubjectAppendReceiptRefusalV1, SubjectAppendReceiptV1,
+};
+use super::subject_key_staging::{
+    PendingKeyDestructionsV1, SubjectKeyLifecycleV1, SubjectKeyStagingIdentityV1,
+    SubjectKeyStagingRecordV1,
+};
+
+/// Look up the receipt of `operation_key` against the request's digest.
+///
+/// # Errors
+/// Returns the refusal of the receipt lookup: `Unreadable` when the table
+/// cannot be read and `Malformed` when a matching row does not parse.
+pub fn lookup_append_receipt(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    operation_key: &[u8; 32],
+    request_digest: &[u8; 32],
+) -> Result<SubjectAppendReceiptLookupV1, SubjectAppendReceiptRefusalV1> {
+    lookup_subject_append_receipt(&binding.store().conn, operation_key, request_digest)
+}
+
+/// Insert the receipt of an append committed in this transaction.
+///
+/// # Errors
+/// Returns the refusal of the receipt insert: `InvalidRequest` for a nil
+/// subject or an overflowing expiry and `NotStored` when the insert fails.
+pub fn insert_append_receipt(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    receipt: &SubjectAppendReceiptV1,
+    admitted_at: WallTime,
+) -> Result<(), SubjectAppendReceiptRefusalV1> {
+    insert_subject_append_receipt(&binding.store().conn, receipt, admitted_at)
+}
+
+/// Delete every receipt whose retention has ended at `now`, returning the count.
+///
+/// # Errors
+/// Returns `Unreadable` when the delete fails.
+pub fn purge_expired_append_receipts(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    now: WallTime,
+) -> Result<usize, SubjectAppendReceiptRefusalV1> {
+    purge_expired_subject_append_receipts(&binding.store().conn, now)
+}
+
+/// The highest epoch the registry holds for the subject owner, or zero.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner, a fence on
+/// `timeline`, an absent registry or a failed read.
+pub fn staging_epoch_ceiling(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    timeline: TimelineId,
+) -> Result<u64, CoreError> {
+    binding
+        .store()
+        .subject_registry_epoch_ceiling(owner_id, timeline)
+}
+
+/// Stage the key `(owner_id, epoch)` for the bound store.
+///
+/// The record names the store file identity the binding proved.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner or epoch, a
+/// record that already exists or a failed write.
+pub fn commit_key_staging_record(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<(), CoreError> {
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding
+        .store()
+        .commit_subject_key_staging_record(&SubjectKeyStagingIdentityV1::new(
+            owner_id,
+            epoch,
+            &store_file_id,
+        ))
+}
+
+/// Register and activate a staged key and delete its staging record.
+///
+/// The staging record must name the store file identity the binding proved.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner or epoch, a
+/// fence on `timeline`, an epoch at or below the high-water mark, a missing or
+/// foreign record or a failed write.
+pub fn register_staged_key(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+    timeline: TimelineId,
+    root_material_digest: Hash,
+) -> Result<(), CoreError> {
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding.store().register_subject_key(
+        &SubjectKeyStagingIdentityV1::new(owner_id, epoch, &store_file_id),
+        timeline,
+        root_material_digest,
+    )
+}
+
+/// Delete this store's own staging record of `(owner_id, epoch)`; a missing
+/// record and a record of another store both leave the table unchanged.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner or epoch or a
+/// failed write.
+pub fn delete_key_staging_record(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<(), CoreError> {
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding
+        .store()
+        .delete_subject_key_staging_record(&SubjectKeyStagingIdentityV1::new(
+            owner_id,
+            epoch,
+            &store_file_id,
+        ))
+}
+
+/// Read every staging record without changing the table.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an absent registry, a table that
+/// does not parse or a failed read.
+pub fn read_key_staging_records(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
+    binding.store().read_subject_key_staging_records()
+}
+
+/// Delete the staging records that need no file work and return the orphans
+/// of the store the binding proved.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an absent registry, a row that
+/// does not parse or a failed write.
+pub fn recover_key_staging(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding.store().recover_subject_key_staging(&store_file_id)
+}
+
+/// The lifecycle of the subject key `(owner_id, epoch)`.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner or epoch, an
+/// absent registry or a failed read.
+pub fn key_lifecycle(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<SubjectKeyLifecycleV1, CoreError> {
+    binding.store().subject_key_lifecycle(owner_id, epoch)
+}
+
+/// The root fingerprint of a registered, live subject key.
+///
+/// # Errors
+/// Fails closed with the staging refusal for a key that is not live and for
+/// every refusal of [`key_lifecycle`].
+pub fn registered_key_root_digest(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<Hash, CoreError> {
+    binding
+        .store()
+        .registered_subject_root_material_digest(owner_id, epoch)
+}
+
+/// Every key destruction that startup recovery resumes, split by kind.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an absent registry or a failed
+/// read.
+pub fn pending_key_destructions(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<PendingKeyDestructionsV1, CoreError> {
+    binding.store().pending_subject_key_destructions()
+}
+
+/// Require that the store still holds the lease generation `expected`.
+///
+/// # Errors
+/// Returns `LeaseFenced` when the stored generation differs, the row is
+/// missing or corrupt, or the read fails.
+pub fn require_lease_generation(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    expected: ConsentLeaseGenerationV1,
+) -> Result<(), GatewayConsentLeaseErrorV1> {
+    require_current_consent_lease_generation(&binding.store().conn, expected)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
