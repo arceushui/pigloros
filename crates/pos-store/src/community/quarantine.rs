@@ -523,6 +523,9 @@ impl MemoryCommunityDomainV1 {
     /// the original outcome of a retry.
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for a reason other than
     /// `Revoked`, a host failure other than `ArtifactRevoked`, a zero
     /// control identity, an invalid CQK1 or a profile other than the
@@ -537,6 +540,19 @@ impl MemoryCommunityDomainV1 {
     /// after the retained CQO1's horizon or when the bound is after the CFO1
     /// or quarantine horizon; and the codec refusals.
     pub fn set_quarantine_reason(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        context: CommunityQuarantineContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        call: CommunitySetReasonCallV1<'_>,
+    ) -> Result<CommunityQuarantineReceiptV1, Error> {
+        let _call = self.enter_context()?;
+        self.set_reason_in_context(seal, context, lifecycle, metadata, call)
+    }
+
+    /// The call itself, inside the context's guard.
+    fn set_reason_in_context(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
         context: CommunityQuarantineContextV1<'_>,

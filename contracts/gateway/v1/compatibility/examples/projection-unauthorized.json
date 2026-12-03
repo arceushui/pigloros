@@ -1,0 +1,25 @@
+{
+  "name": "projection-unauthorized",
+  "operation_id": "getProjection",
+  "request": {
+    "path": {
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
+    },
+    "headers": {},
+    "query": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 403,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:unauthorized",
+      "title": "Unauthorized",
+      "status": 403,
+      "detail": "authorization denied",
+      "instance": "/v1/timelines/{timeline_id}/projection",
+      "code": "unauthorized",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

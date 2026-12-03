@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use pos_core::community_lifecycle::{
     CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
@@ -165,7 +166,7 @@ pub struct MemoryCommunityDomainV1 {
     pub(super) keys: BTreeMap<[u8; 16], VaultKeyV1>,
     pub(super) bootstrap: Option<BootstrapRecordV1>,
     /// The context latch and context-wide guard (A5-5); in memory only.
-    pub(super) context: ContextGuardV1,
+    pub(super) context: Arc<ContextGuardV1>,
     /// The community inventory generation (G5): 0 at bootstrap, advanced
     /// only by a committed inventory effect.
     pub(super) inventory_generation: u64,
@@ -277,7 +278,7 @@ impl MemoryCommunityDomainV1 {
                 clock,
                 keys: BTreeMap::new(),
                 bootstrap: None,
-                context: ContextGuardV1::default(),
+                context: Arc::default(),
                 inventory_generation: 0,
                 #[cfg(target_os = "linux")]
                 native_producer_ordinal: 0,

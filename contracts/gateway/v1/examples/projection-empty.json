@@ -1,0 +1,45 @@
+{
+  "name": "projection-empty",
+  "operation_id": "getProjection",
+  "request": {
+    "path": {
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
+    },
+    "headers": {},
+    "query": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:projection",
+      "id": "6FFDPG8WFNNFDV2SX5Z8HQK76P",
+      "generation": 0,
+      "provenance": {
+        "digest": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P",
+      "at_seq": 0,
+      "fold_cursor": 0,
+      "entries": [],
+      "next_cursor": null
+    }
+  }
+}
