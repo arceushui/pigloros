@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
@@ -288,7 +288,7 @@ fn every_probe_fixture_lists_the_attempts_it_makes() -> TestResult {
 #[test]
 fn the_table_names_every_mode_once_and_marks_the_bounded_rows() -> TestResult {
     let names: Vec<&str> = MODES.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 16);
     for (index, name) in names.iter().enumerate() {
         assert!(!names[index + 1..].contains(name), "{name}");
     }
@@ -881,6 +881,88 @@ fn the_orphan_outlives_the_adapter_that_left_it() -> TestResult {
         None
     );
     Ok(())
+}
+
+#[test]
+fn terminal_straggler_starts_a_child_before_reporting_success() -> TestResult {
+    let marker = unique_marker()?;
+    let _sweep = Sweep(marker.clone());
+    let mut adapter = Command::new(BINARY)
+        .env(MARKER, &marker)
+        .arg("terminal-straggler")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    adapter
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all(&encoded()?)?;
+    let output = adapter.wait_with_output()?;
+    assert!(output.status.success());
+    assert!(read_observation(output.stdout.as_slice(), 1 << 10).is_ok());
+    let children = idle_orphans(&marker)?;
+    assert_eq!(children.len(), 1, "{children:?}");
+    kill_and_wait(children[0])?;
+    Ok(())
+}
+
+#[test]
+fn terminal_watchdog_responds_to_sigterm_without_output() -> TestResult {
+    let mut adapter = Command::new(BINARY)
+        .arg("terminal-watchdog")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> TestResult {
+        adapter
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(&encoded()?)?;
+        let raw_pid = adapter.id();
+        let pid = Pid::from_raw(i32::try_from(raw_pid)?).ok_or("invalid adapter PID")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = fs::read_to_string(format!("/proc/{raw_pid}/status"))?;
+            let catches_term = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigCgt:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .is_some_and(|mask| mask & 0x4000 != 0);
+            if catches_term {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("adapter did not catch SIGTERM".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_process(pid, Signal::TERM)?;
+        loop {
+            if let Some(status) = adapter.try_wait()? {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("adapter did not exit after SIGTERM".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut output = Vec::new();
+        adapter
+            .stdout
+            .take()
+            .ok_or("no stdout")?
+            .read_to_end(&mut output)?;
+        assert!(output.is_empty());
+        Ok(())
+    })();
+    if result.is_err() {
+        adapter.kill().ok();
+        adapter.wait().ok();
+    }
+    result
 }
 
 #[test]

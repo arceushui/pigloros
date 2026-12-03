@@ -227,9 +227,6 @@ fn leave_own_orphan(attempt: &CaseAttempt) -> Option<u32> {
         .and_then(|executable| leave_orphan(&executable, attempt))
 }
 
-/// Start a detached idle child of `executable`, hand it `attempt` on its
-/// standard input, do not wait for it, and return its process ID.
-///
 fn wait_for_terminal_stop() -> Result<After, AdapterRunError> {
     let (stopped, signal) = mpsc::sync_channel(1);
     ctrlc::set_handler(move || {
@@ -242,6 +239,9 @@ fn wait_for_terminal_stop() -> Result<After, AdapterRunError> {
         .map_err(|_| AdapterRunError::Crashed)
 }
 
+/// Start a detached idle child of `executable`, hand it `attempt` on its
+/// standard input, do not wait for it, and return its process ID.
+///
 /// The child is the adapter in its idle mode, which reads one EAI1 attempt
 /// before it idles, so it needs the attempt to outlive its parent. If it
 /// cannot be started or fed there is nothing to orphan.

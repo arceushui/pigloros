@@ -603,7 +603,7 @@ class ProducerShellTests(unittest.TestCase):
                     f'case "$1" in list-units) printf "%s\\n" "{listed}";; '
                     'show) echo 42;; kill) echo "$*";; esac'))
                 self.shell.stub("readlink", f'[[ $1 == /proc/42/exe ]] && echo "{exe}"')
-                result = self.shell.run("signal_fixture_payload", COLLECTOR)
+                result = self.shell.run('signal_fixture_payload "$$"', COLLECTOR)
                 self.assertEqual(result.returncode == 0, expected, result.stderr)
                 self.assertEqual(
                     result.stdout,
