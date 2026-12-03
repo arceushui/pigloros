@@ -4716,11 +4716,19 @@ mod tests {
     /// The consent-bound grants and registry of `provision` over the owner's
     /// documented grants.
     fn consented_of(provision: &LocalPrincipalProvisionV1) -> TestResult<ConsentedV1> {
+        consented_over(provision, &stored_of(provision)?)
+    }
+
+    /// The consent-bound grants of `provision` over exactly `stored`.
+    fn consented_over(
+        provision: &LocalPrincipalProvisionV1,
+        stored: &[StoredGrantV1],
+    ) -> TestResult<ConsentedV1> {
         let plan = provision
             .consent
             .as_ref()
             .ok_or("a provisioning with consents")?;
-        Ok(plan.consented(&provision.grant, &stored_of(provision)?)?)
+        Ok(plan.consented(&provision.grant, stored)?)
     }
 
     /// The consent-bound grants of `provision` and the owner's grants as
@@ -4728,8 +4736,9 @@ mod tests {
     fn consent_events(
         provision: &LocalPrincipalProvisionV1,
     ) -> TestResult<(Vec<CapabilityGrantV1>, Vec<ConsentHistoryItem>)> {
-        let grants = consented_of(provision)?.grants;
-        let items = stored_of(provision)?
+        let stored = stored_of(provision)?;
+        let grants = consented_over(provision, &stored)?.grants;
+        let items = stored
             .into_iter()
             .map(|(payload, policy)| {
                 let event = consent_event(
