@@ -11,6 +11,9 @@
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod action_admission_tests;
 pub mod authorization;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_quarantine_tests;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod decision_preview;
@@ -1731,6 +1734,9 @@ pub enum GatewayError {
     /// Host consent fence rejected the protected operation.
     #[error(transparent)]
     Consent(#[from] ConsentError),
+    /// The consent authority refused the operation.
+    #[error(transparent)]
+    ConsentAuthority(#[from] pos_core::ConsentAuthorityErrorV1),
     /// Ledger domain error.
     #[error(transparent)]
     Ledger(#[from] pos_plugin_ledger::LedgerError),
@@ -2207,6 +2213,23 @@ impl Gateway {
             usize::try_from(hasher.finish() % CONSENT_LOCK_STRIPES_U64).unwrap_or_default();
         let lock = Arc::clone(&self.consent_history_locks[stripe]);
         lock.lock_owned().await
+    }
+
+    async fn lock_consent_append(
+        &self,
+        timeline_id: &str,
+    ) -> Result<
+        (
+            TimelineId,
+            tokio::sync::OwnedMutexGuard<()>,
+            pos_core::ConsentAppendPermit,
+        ),
+        GatewayError,
+    > {
+        let timeline = parse_timeline_id(timeline_id)?;
+        let guard = self.lock_consent_timeline(timeline).await;
+        let permit = self.consent_authority.serving_append_permit()?;
+        Ok((timeline, guard, permit))
     }
 
     async fn restore_consent_history_locked(
@@ -2921,18 +2944,15 @@ impl Gateway {
         timeline_id: &str,
         grant: ConsentGrantedV1,
     ) -> Result<(Event, ConsentCapabilityToken), GatewayError> {
-        let timeline = match parse_timeline_id(timeline_id) {
-            Ok(timeline) => timeline,
-            Err(error) => return Err(error),
-        };
+        let (timeline, _consent_timeline_guard, permit) =
+            self.lock_consent_append(timeline_id).await?;
         grant.encode()?;
-        let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
         let event = match self
             .store
             .append_consent_grant(
                 timeline,
                 grant.clone(),
-                self.consent_authority.append_permit(),
+                permit,
                 self.limits.max_events_per_timeline,
             )
             .await
@@ -2980,12 +3000,9 @@ impl Gateway {
         revocation: ConsentRevokedV1,
         key: Option<pos_core::CorrelationId>,
     ) -> Result<Event, GatewayError> {
-        let timeline = match parse_timeline_id(timeline_id) {
-            Ok(timeline) => timeline,
-            Err(error) => return Err(error),
-        };
+        let (timeline, _consent_timeline_guard, permit) =
+            self.lock_consent_append(timeline_id).await?;
         revocation.encode()?;
-        let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
         let reservation = match self
             .consent_authority
             .begin_revocation_on_timeline(timeline, &revocation)
@@ -3015,7 +3032,7 @@ impl Gateway {
                 timeline,
                 (revocation.clone(), key),
                 scope,
-                self.consent_authority.append_permit(),
+                permit,
                 self.limits.max_events_per_timeline,
                 reservation,
             )
