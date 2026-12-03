@@ -4,7 +4,8 @@ use std::error::Error;
 
 use axum::{http::StatusCode, response::IntoResponse};
 use pos_core::{
-    ConsentAuthorityErrorV1, ConsentGrantedV1, ConsentRevokedV1, EntityId, MODALITY_LOCATION,
+    ConsentAuthorityErrorV1, ConsentCodecError, ConsentGrantedV1, ConsentRevokedV1, EntityId,
+    MODALITY_LOCATION,
 };
 use pos_store::{open_store, StoreConfig};
 
@@ -90,6 +91,85 @@ async fn a_quarantined_authority_refuses_a_consent_revocation() -> Check {
         .await
         .err()
         .ok_or("a quarantined authority issued a revocation")?;
+    assert!(is_quarantined(&refused));
+    drop(gateway);
+    Ok(())
+}
+
+fn invalid_grant() -> ConsentGrantedV1 {
+    ConsentGrantedV1 {
+        modalities: 0x10,
+        ..grant(1)
+    }
+}
+
+fn invalid_revocation(revocation: &ConsentRevokedV1) -> ConsentRevokedV1 {
+    ConsentRevokedV1 {
+        fence_seq: 0,
+        ..revocation.clone()
+    }
+}
+
+fn is_field_out_of_bounds(error: &GatewayError) -> bool {
+    matches!(
+        error,
+        GatewayError::ConsentCodec(ConsentCodecError::FieldOutOfBounds)
+    )
+}
+
+#[tokio::test]
+async fn a_serving_authority_reports_an_invalid_grant_as_a_codec_error() -> Check {
+    let gateway = gateway()?;
+    let (timeline, _) = granted(&gateway).await?;
+    let refused = gateway
+        .issue_consent_grant(&timeline, invalid_grant())
+        .await
+        .err()
+        .ok_or("an invalid grant was issued")?;
+    assert!(is_field_out_of_bounds(&refused));
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_serving_authority_reports_an_invalid_revocation_as_a_codec_error() -> Check {
+    let gateway = gateway()?;
+    let (timeline, revocation) = granted(&gateway).await?;
+    let refused = gateway
+        .issue_consent_revocation(&timeline, invalid_revocation(&revocation))
+        .await
+        .err()
+        .ok_or("an invalid revocation was issued")?;
+    assert!(is_field_out_of_bounds(&refused));
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_quarantined_authority_refuses_an_invalid_grant_as_quarantined() -> Check {
+    let gateway = gateway()?;
+    let (timeline, _) = granted(&gateway).await?;
+    gateway.consent_authority.quarantine();
+    let refused = gateway
+        .issue_consent_grant(&timeline, invalid_grant())
+        .await
+        .err()
+        .ok_or("a quarantined authority issued an invalid grant")?;
+    assert!(is_quarantined(&refused));
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_quarantined_authority_refuses_an_invalid_revocation_as_quarantined() -> Check {
+    let gateway = gateway()?;
+    let (timeline, revocation) = granted(&gateway).await?;
+    gateway.consent_authority.quarantine();
+    let refused = gateway
+        .issue_consent_revocation(&timeline, invalid_revocation(&revocation))
+        .await
+        .err()
+        .ok_or("a quarantined authority issued an invalid revocation")?;
     assert!(is_quarantined(&refused));
     drop(gateway);
     Ok(())
