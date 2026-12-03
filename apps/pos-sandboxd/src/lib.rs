@@ -318,8 +318,8 @@ pub use adapter_stdio::{AdapterIo, FencedOutput, ReleasedOutput, StdioChannelErr
 pub use attempt::{ActiveAttempt, AdmittedAttempt};
 #[cfg(target_os = "linux")]
 pub use attempt_evidence::{
-    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, TerminalResources,
-    TerminalServiceError,
+    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, RunningObservation,
+    TerminalResources, TerminalServiceError,
 };
 #[cfg(target_os = "linux")]
 pub use attempt_records::{
@@ -438,10 +438,10 @@ pub use kernel_cgroup::{
 #[cfg(target_os = "linux")]
 pub use kernel_cgroup::{AttemptShutdownDeadlines, AttemptShutdownError};
 pub use system_bus::{
-    SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation, SystemdJobFailure,
-    SystemdMainExit, SystemdServiceResult, SystemdStartJob, SystemdStopJobCompleted,
-    SystemdTransientUnitTransport, SystemdTransientUnitTransportError, SystemdUnitOutcome,
-    SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
+    StopPostObservation, SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation,
+    SystemdJobFailure, SystemdMainExit, SystemdServiceResult, SystemdStartJob,
+    SystemdStopJobCompleted, SystemdTransientUnitTransport, SystemdTransientUnitTransportError,
+    SystemdUnitOutcome, SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
     TransientServiceUnitName, TransientServiceUnitNameError,
 };
 #[cfg(target_os = "linux")]

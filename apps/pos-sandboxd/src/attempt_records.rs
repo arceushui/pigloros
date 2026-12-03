@@ -26,16 +26,17 @@ use pos_reference::sandbox_provider_protocol::{
     attempt_watchdog_deadline, AttemptProgressCode, BarrierFailure, CgroupSources, CleanupRecord,
     CleanupResult, EndingCode, KernelObservationEvidence, KernelObservationEvidenceFields,
     KernelObservationStatus, LaunchFailure, LocalNetworkRecord, RequestedConfigurationEvidence,
-    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus, SandboxExecutionMode,
-    SandboxProviderProtocolError, ServiceFacts, StartJobResult, TerminalClassification,
-    TerminationEvidence, TerminationEvidenceFields, TransferRecord, UnitIdentity, WorkMountFacts,
-    WorkStatfsFacts,
+    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus, RuntimeTimeoutProof,
+    SandboxExecutionMode, SandboxProviderProtocolError, ServiceFacts, ServiceResultCode,
+    StartJobResult, TerminalClassification, TerminationEvidence, TerminationEvidenceFields,
+    TransferRecord, UnitIdentity, WorkMountFacts, WorkStatfsFacts,
 };
 
 use crate::{
     AdapterIo, AttemptLimitEventSnapshot, AttemptLimitEventSource, AttemptProgress, DeviceNumber,
-    EndedAttempt, ExecuteError, IssuedGrant, NetworkEvidence, RequestedConfiguration,
-    ResourceEvidence, UnitState, UnverifiedStart,
+    EndedAttempt, ExecuteError, IssuedGrant, NetworkEvidence, ReleaseResources,
+    RequestedConfiguration, ResourceEvidence, SystemdUnitResultObservation, UnitState,
+    UnverifiedStart,
 };
 
 /// ELM1 limit IDs the records read (ADR-069 §8).
@@ -143,7 +144,12 @@ impl AttemptRecords {
         let mut fields = stored.clone();
         fields.output_transfer = Some(transfer);
         fields.previous_termination_digest = Some(self.termination.digest());
-        classified(self.requested.clone(), self.observed.clone(), fields)
+        classified(
+            self.requested.clone(),
+            self.observed.clone(),
+            fields,
+            self.termination.runtime_timeout(),
+        )
     }
 
     /// The output transfer a re-issue records: refused
@@ -171,19 +177,51 @@ impl AttemptRecords {
     }
 }
 
+/// The manager proof that a released attempt's timeout is the runtime limit, from the `running`
+/// observation taken at the release and the stop-post observation of the terminal read; present
+/// only for a released attempt whose unit ended with a timeout.
+fn runtime_timeout_proof(
+    evidence: Option<&ResourceEvidence>,
+    fields: &TerminationEvidenceFields,
+) -> Option<RuntimeTimeoutProof> {
+    let timed_out = fields.progress == AttemptProgressCode::Released
+        && fields
+            .service
+            .is_some_and(|service| service.result == ServiceResultCode::Timeout);
+    let evidence = evidence.filter(|_| timed_out)?;
+    let service = evidence
+        .terminal()
+        .and_then(|terminal| terminal.service().as_ref().ok());
+    let stop_post = service.and_then(SystemdUnitResultObservation::stop_post);
+    let running = evidence.resources().and_then(ReleaseResources::running);
+    match (service, stop_post, running, fields.unit) {
+        (Some(service), Some(stop_post), Some(running), Some(unit)) => Some(RuntimeTimeoutProof {
+            invocation_id: unit.invocation_id,
+            running_started_at: running.started_at_ns,
+            running_checked_at: running.checked_at_ns,
+            stop_post_checked_at: stop_post.checked_at_ns,
+            control_pid: stop_post.control_pid,
+            stop_post_service: ServiceFacts::from(service),
+            active_exit: stop_post.active_exit_ns,
+        }),
+        _ => None,
+    }
+}
+
 /// Classify the TME1 of `fields` from the records themselves, and record
 /// its contradiction and terminal code (R9 §6 rule 7).
 fn classified(
     requested: RequestedConfigurationEvidence,
     observed: KernelObservationEvidence,
     mut fields: TerminationEvidenceFields,
+    proof: Option<RuntimeTimeoutProof>,
 ) -> Result<AttemptRecords, EvidenceFault> {
-    TerminationEvidence::new_systemd(&fields, None)
+    TerminationEvidence::new_systemd(&fields, proof)
         .map(|draft| draft.facts(&requested, &observed).classify())
         .and_then(|classification| {
             fields.contradiction = classification.contradiction();
             fields.terminal_code = classification.code();
-            TerminationEvidence::new_systemd(&fields, None).map(|termination| AttemptRecords {
+            TerminationEvidence::new_systemd(&fields, proof).map(|termination| AttemptRecords {
                 requested,
                 observed,
                 termination,
@@ -516,7 +554,8 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         )
         .and_then(|observed| {
             let fields = self.termination_fields(&reached, observed.digest())?;
-            classified(requested, observed, fields)
+            let proof = runtime_timeout_proof(reached.evidence, &fields);
+            classified(requested, observed, fields, proof)
         })
     }
 

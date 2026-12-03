@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 
 use rustix::fs::{openat2, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use rustix::time::{clock_gettime, ClockId};
 
 use super::{
@@ -319,6 +320,54 @@ impl BoundAttemptCgroup {
         let work = read_work();
         self.require_sole_process(control_pid)?;
         Ok((terminal, work))
+    }
+
+    /// The process IDs `cgroup.procs` lists for the bound cgroup.
+    fn listed_processes(&self) -> Result<Vec<u32>, AttemptCgroupError> {
+        const PROCS: &str = "cgroup.procs";
+        self.verify_limit_event_identity()?;
+        let raw = self.read_cgroup_source(PROCS)?;
+        std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| text.lines().map(|line| line.parse().ok()).collect())
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: PROCS })
+    }
+
+    /// Whether the bound cgroup lists no process other than `held`.
+    pub(super) fn is_empty_except_process(
+        &self,
+        held: NonZeroU32,
+    ) -> Result<bool, AttemptCgroupError> {
+        Ok(self
+            .listed_processes()?
+            .iter()
+            .all(|process| *process == held.get()))
+    }
+
+    /// SIGKILL every listed process other than `held`, each through a pidfd opened while the
+    /// process is still listed.
+    pub(super) fn kill_other_processes(&self, held: NonZeroU32) -> Result<(), AttemptCgroupError> {
+        for process in self.listed_processes()? {
+            if process != held.get() {
+                self.kill_member(process);
+            }
+        }
+        Ok(())
+    }
+
+    fn kill_member(&self, process: u32) {
+        let pidfd = i32::try_from(process)
+            .ok()
+            .and_then(Pid::from_raw)
+            .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+        if let Some(pidfd) = pidfd {
+            if self
+                .listed_processes()
+                .is_ok_and(|listed| listed.contains(&process))
+            {
+                pidfd_send_signal(&pidfd, Signal::KILL).ok();
+            }
+        }
     }
 
     fn require_sole_process(&self, control_pid: NonZeroU32) -> Result<(), AttemptCgroupError> {

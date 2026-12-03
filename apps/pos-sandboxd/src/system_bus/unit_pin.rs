@@ -13,18 +13,21 @@
 
 use std::fs::File;
 use std::future::Future;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use tokio::time::Instant;
 use zbus::proxy::CacheProperties;
-use zbus_systemd::systemd1::{ManagerProxy, UnitProxy};
+use zbus_systemd::systemd1::{ManagerProxy, ServiceProxy, UnitProxy};
 
+use super::unit_result::monotonic_ns;
 use super::{
     SystemdTransientUnitTransport, SystemdTransientUnitTransportError, SystemdUnitResultError,
     SystemdUnitResultObservation, SystemdVerifiedStart, TransientServiceUnitName,
 };
 use crate::{
-    BoundAttemptCgroup, ReleaseResources, TerminalResources, TerminalServiceError, WorkUsage,
+    BoundAttemptCgroup, ReleaseResources, RunningObservation, TerminalResources,
+    TerminalServiceError, WorkUsage,
 };
 
 const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
@@ -82,12 +85,61 @@ impl SystemdTransientUnitTransport {
             .build()
             .await;
         let activated = activated_with(unit).await?;
+        let running = self.observe_running(started).await;
         let baseline = cgroup.capture_limit_events()?;
         let effective = cgroup.read_effective_limits()?;
         Ok((
             activated,
-            ReleaseResources::new(activated, baseline, effective),
+            ReleaseResources::new(activated, baseline, effective, running),
         ))
+    }
+
+    /// The unit's `active` and `running` state with the monotonic times around the reads.
+    async fn observe_running(&self, started: &SystemdVerifiedStart) -> Option<RunningObservation> {
+        let began = monotonic_ns();
+        let unit = UnitProxy::builder(&self.connection)
+            .path(started.unit_path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+        let running = unit.active_state().await.ok()? == "active"
+            && unit.sub_state().await.ok()? == "running";
+        let checked = monotonic_ns();
+        running
+            .then(|| {
+                Some(RunningObservation {
+                    started_at_ns: NonZeroU64::new(began)?,
+                    checked_at_ns: NonZeroU64::new(checked)?,
+                })
+            })
+            .flatten()
+    }
+
+    /// The control process of the unit's `ExecStopPost` helper while the unit is held in it.
+    pub(crate) async fn control_pid(&self, unit: &TransientServiceUnitName) -> Option<NonZeroU32> {
+        let manager = ManagerProxy::new(&self.connection).await.ok()?;
+        let path = manager.get_unit(unit.as_str().to_owned()).await.ok()?;
+        let state = UnitProxy::builder(&self.connection)
+            .path(path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+        let held = state.active_state().await.ok()? == "deactivating"
+            && state.sub_state().await.ok()? == "stop-post";
+        if !held {
+            return None;
+        }
+        let service = ServiceProxy::builder(&self.connection)
+            .path(path)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+        // Bound to a local so the call's temporaries drop before the proxies.
+        let control_pid = NonZeroU32::new(service.control_pid().await.ok()?);
+        control_pid
     }
 
     /// The terminal evidence of the exited `unit`, before teardown: its
@@ -106,11 +158,22 @@ impl SystemdTransientUnitTransport {
         work: Option<File>,
         settle_by: Instant,
     ) -> TerminalResources {
-        let terminal = cgroup.capture_limit_events();
+        let held = self.control_pid(unit).await;
+        let mut work = work;
+        let mut work_after = None;
         // The `/work` handle is consumed by `work-after` and closed here,
         // before the result read, the unpin and the later `StopUnit`
         // (ADR-069 R15 §3.6 item 3, N9).
-        let work_after = work.map(|work| WorkUsage::observe(&work));
+        let mut read_work = || work.take().map(|work| WorkUsage::observe(&work));
+        let terminal = held.map_or_else(
+            || cgroup.capture_limit_events(),
+            |control_pid| {
+                cgroup
+                    .capture_terminal_events(control_pid, || work_after = read_work())
+                    .map(|(snapshot, ())| snapshot)
+            },
+        );
+        let work_after = work_after.or_else(read_work);
         let service = self.settled_result(started, settle_by).await;
         let unpinned = self.unpin(unit).await;
         TerminalResources::new(terminal, work_after, service, unpinned)

@@ -44,6 +44,10 @@ struct Bus {
     result_reads: usize,
     /// The unit's `SubState`.
     sub_state: &'static str,
+    /// The service's `ControlPID`.
+    control_pid: u32,
+    /// The unit's `ActiveExitTimestampMonotonic`.
+    exited_us: u64,
 }
 
 type Shared = Arc<Mutex<Bus>>;
@@ -123,6 +127,11 @@ impl Unit {
     fn active_enter_timestamp_monotonic(&self) -> fdo::Result<u64> {
         Ok(self.0.lock().map_err(failed)?.activated_us)
     }
+
+    #[zbus(property, name = "ActiveExitTimestampMonotonic")]
+    fn active_exit_timestamp_monotonic(&self) -> fdo::Result<u64> {
+        Ok(self.0.lock().map_err(failed)?.exited_us)
+    }
 }
 
 /// The unit's service: it exited with the bus's recorded main exit.
@@ -149,6 +158,11 @@ impl Service {
     #[zbus(property, name = "ExecMainStatus")]
     fn exec_main_status(&self) -> fdo::Result<i32> {
         Ok(self.0.lock().map_err(failed)?.main_exit.1)
+    }
+
+    #[zbus(property, name = "ControlPID")]
+    fn control_pid(&self) -> fdo::Result<u32> {
+        Ok(self.0.lock().map_err(failed)?.control_pid)
     }
 }
 
@@ -597,7 +611,10 @@ async fn an_exited_unit_is_measured_read_and_then_unpinned() -> TestResult {
     // A settled unit is read once, never polled to the deadline.
     assert_eq!(fixture.bus.lock().map_err(|_| "poisoned")?.result_reads, 1);
     assert!(terminal.unpinned().is_ok());
-    assert_eq!(fixture.calls()?, [named("unref", fixture.unit())]);
+    assert_eq!(
+        fixture.calls()?,
+        [named("get", fixture.unit()), named("unref", fixture.unit())]
+    );
     Ok(())
 }
 
@@ -608,6 +625,113 @@ async fn a_unit_held_in_stop_post_is_read_at_once() -> TestResult {
     let terminal = fixture.conclude(Some(&fixture.started)).await;
     assert!(terminal.service().is_ok());
     assert_eq!(fixture.bus.lock().map_err(|_| "poisoned")?.result_reads, 1);
+    Ok(())
+}
+
+/// The held unit's cgroup lists the control process alone.
+fn hold_cgroup(fixture: &Fixture, procs: &[u8]) -> TestResult {
+    fs::write(fixture.directory.join("cgroup.procs"), procs)?;
+    fs::write(
+        fixture.directory.join("cgroup.stat"),
+        b"nr_descendants 0\nnr_dying_descendants 0\n",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_unit_is_captured_with_its_control_process_alone() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    fixture.set(|bus| {
+        bus.sub_state = "stop-post";
+        bus.control_pid = 77;
+        bus.exited_us = 5;
+    })?;
+    hold_cgroup(&fixture, b"77\n")?;
+    let settle_by = Instant::now() + Duration::from_millis(200);
+    let terminal = fixture
+        .transport
+        .conclude(
+            fixture.unit(),
+            Some((&fixture.started, INVOCATION)),
+            &fixture.cgroup,
+            Some(fs::File::open("/dev/shm")?),
+            settle_by,
+        )
+        .await;
+    assert!(terminal.terminal().is_ok());
+    assert!(matches!(terminal.work_after(), Some(Ok(_))));
+    let stop_post = terminal
+        .service()
+        .as_ref()
+        .map_err(ToString::to_string)?
+        .stop_post()
+        .ok_or("no stop-post observation")?;
+    assert_eq!(stop_post.control_pid.get(), 77);
+    assert_eq!(stop_post.active_exit_ns.get(), 5_000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_unit_with_another_process_has_no_terminal_snapshot() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    fixture.set(|bus| {
+        bus.sub_state = "stop-post";
+        bus.control_pid = 77;
+    })?;
+    hold_cgroup(&fixture, b"77\n78\n")?;
+    let terminal = fixture.conclude(Some(&fixture.started)).await;
+    assert!(matches!(
+        terminal.terminal(),
+        Err(crate::AttemptCgroupError::ControlProcessNotAlone)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    fixture.set(|bus| {
+        bus.sub_state = "stop-post";
+        bus.control_pid = 77;
+    })?;
+    assert_eq!(
+        fixture.transport.control_pid(fixture.unit()).await,
+        std::num::NonZeroU32::new(77)
+    );
+    fixture.set(|bus| bus.control_pid = 0)?;
+    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
+    fixture.set(|bus| {
+        bus.control_pid = 77;
+        bus.sub_state = "running";
+    })?;
+    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
+    let unreadable = Fixture::new(&[]).await?;
+    assert_eq!(
+        unreadable.transport.control_pid(unreadable.unit()).await,
+        None
+    );
+    let (_server, client) = peer_connections(|server| server).await?;
+    let unserved = SystemdTransientUnitTransport { connection: client };
+    assert_eq!(unserved.control_pid(fixture.unit()).await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_unit_is_observed_at_the_release() -> TestResult {
+    let fixture = Fixture::new(&["active"]).await?;
+    fixture.set(|bus| bus.sub_state = "running")?;
+    let (_, resources) = fixture
+        .transport
+        .release_resources(&fixture.started, &fixture.cgroup)
+        .await?;
+    let running = resources.running().ok_or("no running observation")?;
+    assert!(running.started_at_ns <= running.checked_at_ns);
+    let not_running = Fixture::new(&["active"]).await?;
+    let (_, resources) = not_running
+        .transport
+        .release_resources(&not_running.started, &not_running.cgroup)
+        .await?;
+    assert_eq!(resources.running(), None);
     Ok(())
 }
 
@@ -653,7 +777,10 @@ async fn a_pending_service_read_cannot_consume_the_teardown_window() -> TestResu
         Err(TerminalServiceError::SettleDeadline)
     ));
     assert!(terminal.unpinned().is_ok());
-    assert_eq!(fixture.calls()?, [named("unref", fixture.unit())]);
+    assert_eq!(
+        fixture.calls()?,
+        [named("get", fixture.unit()), named("unref", fixture.unit())]
+    );
     Ok(())
 }
 

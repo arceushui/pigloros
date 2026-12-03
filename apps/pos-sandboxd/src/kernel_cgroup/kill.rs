@@ -111,15 +111,15 @@ mod tests {
         use crate::UnitCgroup;
 
         let mut fixture = Fixture::new()?;
-        assert!(!UnitCgroup::is_empty(&mut fixture.bound)?);
-        UnitCgroup::kill_all(&mut fixture.bound)?;
+        assert!(!UnitCgroup::is_empty_except(&mut fixture.bound, None)?);
+        UnitCgroup::kill_except(&mut fixture.bound, None)?;
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
         fs::write(fixture.directory.join("cgroup.events"), b"populated 0\n")?;
-        assert!(UnitCgroup::is_empty(&mut fixture.bound)?);
+        assert!(UnitCgroup::is_empty_except(&mut fixture.bound, None)?);
         // Anything but populated or empty is a failure, never emptiness.
         fs::write(fixture.directory.join("cgroup.events"), b"populated 2\n")?;
         assert!(matches!(
-            UnitCgroup::is_empty(&mut fixture.bound),
+            UnitCgroup::is_empty_except(&mut fixture.bound, None),
             Err(AttemptCgroupError::MalformedEvents)
         ));
         Ok(())
@@ -216,6 +216,57 @@ mod tests {
         assert!(matches!(
             fixture.bound.kill_all(),
             Err(AttemptCgroupError::PathReused)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_held_process_alone_makes_the_cgroup_empty_of_the_attempt() -> Result<(), Box<dyn Error>>
+    {
+        use crate::UnitCgroup;
+        use std::num::NonZeroU32;
+
+        let mut fixture = Fixture::new()?;
+        let held = NonZeroU32::new(41).ok_or("zero")?;
+        let procs = fixture.directory.join("cgroup.procs");
+        fs::write(&procs, b"41\n")?;
+        assert!(UnitCgroup::is_empty_except(&mut fixture.bound, Some(held))?);
+        fs::write(&procs, b"41\n42\n")?;
+        assert!(!UnitCgroup::is_empty_except(
+            &mut fixture.bound,
+            Some(held)
+        )?);
+        fs::write(&procs, b"not a pid\n")?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceMalformed { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn killing_except_the_held_process_signals_every_other_listed_process(
+    ) -> Result<(), Box<dyn Error>> {
+        use crate::UnitCgroup;
+        use std::num::NonZeroU32;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        let mut fixture = Fixture::new()?;
+        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let held = NonZeroU32::new(41).ok_or("zero")?;
+        fs::write(
+            fixture.directory.join("cgroup.procs"),
+            format!("41\n{}\n", child.id()),
+        )?;
+        UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
+        assert_eq!(child.wait()?.signal(), Some(9));
+        fs::write(fixture.directory.join("cgroup.procs"), b"")?;
+        UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
+        fs::write(fixture.directory.join("cgroup.procs"), b"x\n")?;
+        assert!(matches!(
+            UnitCgroup::kill_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceMalformed { .. })
         ));
         Ok(())
     }

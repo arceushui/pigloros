@@ -42,8 +42,8 @@ mod unit_absence;
 pub use unit_absence::SystemdAttemptUnitAbsenceObservation;
 mod unit_result;
 pub use unit_result::{
-    SystemdMainExit, SystemdServiceResult, SystemdUnitOutcome, SystemdUnitResultError,
-    SystemdUnitResultObservation,
+    StopPostObservation, SystemdMainExit, SystemdServiceResult, SystemdUnitOutcome,
+    SystemdUnitResultError, SystemdUnitResultObservation,
 };
 #[cfg(target_os = "linux")]
 mod unit_pin;
@@ -876,6 +876,13 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
         Self::force_kill(self, unit_name)
+    }
+
+    fn control_pid(
+        &self,
+        unit_name: &TransientServiceUnitName,
+    ) -> impl Future<Output = Option<std::num::NonZeroU32>> + Send {
+        Self::control_pid(self, unit_name)
     }
 }
 

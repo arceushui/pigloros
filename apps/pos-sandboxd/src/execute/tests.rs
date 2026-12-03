@@ -109,6 +109,8 @@ enum Fault {
     Lingering,
     /// A task keeps the attempt cgroup populated after the adapter is done, until a kill or stop.
     CgroupRemainsPopulated,
+    /// A task other than the stop-post helper keeps the cgroup populated until it is reaped.
+    Straggler,
 }
 
 type ExecCommands = Vec<(String, Vec<String>, bool)>;
@@ -137,6 +139,10 @@ struct FakeHost {
     /// Set once an acknowledged kill or a stop ended the unit's tasks: the
     /// cgroup is then empty, however many polls it had to see otherwise.
     host_ended: Arc<AtomicBool>,
+    /// The stop-post control process the manager reports, if any.
+    hold: Option<NonZeroU32>,
+    /// Set once the stragglers of a held cgroup were killed.
+    reaped: Arc<AtomicBool>,
     /// What the stdio adapter observed.
     stdio_report: Arc<Mutex<adapter::StdioReport>>,
     /// The releases the barrier made, seen by the stdio adapter.
@@ -175,6 +181,8 @@ impl FakeHost {
             stdio: None,
             adapter_done: Arc::default(),
             host_ended: Arc::default(),
+            hold: None,
+            reaped: Arc::default(),
             stdio_report: Arc::default(),
             released: Arc::default(),
             systemd_held: Arc::default(),
@@ -318,6 +326,9 @@ struct FakeCgroup {
     adapter_done: Arc<AtomicBool>,
     /// No unit task remains once a kill or stop ended them.
     host_ended: Arc<AtomicBool>,
+    /// A task other than the stop-post helper remains until it is reaped.
+    straggler: bool,
+    reaped: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -339,7 +350,7 @@ impl FakeCgroup {
 impl UnitCgroup for FakeCgroup {
     type Error = Injected;
 
-    fn is_empty(&mut self) -> Result<bool, Injected> {
+    fn is_empty_except(&mut self, held: Option<NonZeroU32>) -> Result<bool, Injected> {
         if let Some(deadline) = self.first_read_finishes_at.take() {
             let before_read = Instant::now();
             assert!(
@@ -354,15 +365,19 @@ impl UnitCgroup for FakeCgroup {
             CgroupReadFailure::FirstRead => polls == 1,
             CgroupReadFailure::AfterFirst => polls > 1,
         };
+        let others = self.straggler && held.is_some() && !self.reaped.load(Ordering::SeqCst);
         if failed {
             Err(Injected)
         } else {
-            Ok(self.tasks_gone(polls))
+            Ok(!others && self.tasks_gone(polls))
         }
     }
 
-    fn kill_all(&mut self) -> Result<(), Injected> {
+    fn kill_except(&mut self, held: Option<NonZeroU32>) -> Result<(), Injected> {
         record(&self.log, "cgroup_kill");
+        if held.is_some() {
+            self.reaped.store(true, Ordering::SeqCst);
+        }
         self.kills.fetch_add(1, Ordering::SeqCst);
         if self.fail_kill {
             Err(Injected)
@@ -504,6 +519,8 @@ impl UnitHost for FakeHost {
                     remains_populated: self.faulty(Fault::CgroupRemainsPopulated),
                     adapter_done: Arc::clone(&self.adapter_done),
                     host_ended: Arc::clone(&self.host_ended),
+                    straggler: self.faulty(Fault::Straggler),
+                    reaped: Arc::clone(&self.reaped),
                 })
         };
         let hang = self.faulty(Fault::HangBind);
@@ -551,6 +568,13 @@ impl UnitHost for FakeHost {
             hang_if(hang).await;
             Ok(())
         }
+    }
+
+    fn control_pid(
+        &self,
+        _unit_name: &TransientServiceUnitName,
+    ) -> impl Future<Output = Option<NonZeroU32>> + Send {
+        std::future::ready(self.hold)
     }
 
     fn kill(
@@ -2032,7 +2056,6 @@ async fn expired(
 async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
     let (scenario, execution) = expired(&[Fault::CgroupRemainsPopulated]).await?;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(scenario.cgroup_kills() > 0);
     assert!(scenario.entries().contains(&"kill".to_owned()));
     Ok(())
 }
@@ -2047,7 +2070,8 @@ async fn a_populated_read_that_crosses_the_cutoff_does_not_wait_again() -> TestR
     let cutoff = Instant::now() + Duration::from_millis(250);
     cgroup.first_read_finishes_at = Some(cutoff);
 
-    let empty = wait_cgroup_empty(&mut cgroup, cutoff)
+    let unit = TransientServiceUnitName::from_attempt_id(ATTEMPT)?;
+    let empty = wait_cgroup_empty(&scenario.host, &unit, &mut cgroup, cutoff, false)
         .now_or_never()
         .ok_or("waited again after the cutoff")??;
     assert!(!empty);
@@ -2072,16 +2096,27 @@ async fn the_watchdog_kills_an_attempt_that_never_empties() -> TestResult {
     let (scenario, execution) = expired(&[]).await?;
     assert!(started.elapsed() >= Duration::from_millis(100));
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(scenario
-        .entries()
-        .ends_with(&names(&["release", "kill", "cgroup_kill", "stop"])));
+    assert!(scenario.entries().ends_with(&names(&["release", "kill"])));
+    assert_eq!(scenario.cgroup_kills(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_cgroup_kill_does_not_change_the_unacknowledged_kill_outcome() -> TestResult {
+    let (scenario, execution) = expired(&[Fault::Kill, Fault::KillCgroup]).await?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
     assert_eq!(scenario.cgroup_kills(), 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_failed_cgroup_kill_does_not_change_the_watchdog_outcome() -> TestResult {
-    let (scenario, execution) = expired(&[Fault::KillCgroup]).await?;
+async fn the_watchdog_reaps_every_process_but_the_stop_post_helper() -> TestResult {
+    let mut scenario = Scenario::new()?;
+    scenario.host.hold = NonZeroU32::new(7);
+    scenario.host.empty_after = usize::MAX;
+    scenario.host.faults.push(Fault::Straggler);
+    let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
+    let execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
     assert_eq!(scenario.cgroup_kills(), 1);
     Ok(())
@@ -2108,9 +2143,7 @@ async fn the_watchdog_closes_a_silent_fd3_and_kills_the_unit() -> TestResult {
         NetworkEvidence::Local(served) if served.watchdog_expired
     ));
     assert!(execution.network.transcript_digests().is_empty());
-    assert!(scenario
-        .entries()
-        .ends_with(&names(&["release", "kill", "cgroup_kill", "stop"])));
+    assert!(scenario.entries().ends_with(&names(&["release", "kill"])));
     Ok(())
 }
 
@@ -2190,10 +2223,8 @@ async fn a_protocol_violation_on_fd3_kills_the_unit_and_keeps_the_evidence() -> 
         Some(LocalNetworkTermination::ProtocolFailure)
     );
     assert!(execution.network.transcript_digests().is_empty());
-    assert!(scenario
-        .entries()
-        .ends_with(&names(&["release", "kill", "cgroup_kill", "stop"])));
-    assert_eq!(scenario.cgroup_kills(), 1);
+    assert!(scenario.entries().ends_with(&names(&["release", "kill"])));
+    assert_eq!(scenario.cgroup_kills(), 0);
     Ok(())
 }
 
@@ -2292,7 +2323,7 @@ async fn the_unit_is_killed_while_a_slow_connector_is_still_being_joined() -> Te
     assert!(network.saw_kill.load(Ordering::SeqCst));
     assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert_eq!(scenario.cgroup_kills(), 1);
+    assert_eq!(scenario.cgroup_kills(), 0);
     Ok(())
 }
 
