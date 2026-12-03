@@ -7,8 +7,8 @@
 //! not an erasure read, so they also run over a frozen ancestor segment.
 
 use pos_core::{
-    CanonicalBytes, ConsentGrantedV1, ConsentRevokedV1, EntityId, Seq, TimelineId,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    CanonicalBytes, ConsentRevokedV1, EntityId, Seq, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use rusqlite::{params, Connection};
@@ -233,19 +233,16 @@ fn stored_events(
     .map_err(Refusal::from)
 }
 
-/// Whether a stored grant payload, encrypted or plaintext, names the request's subject and grantee.
+/// Whether a stored encrypted grant payload names the request's subject and grantee.
 fn grant_names_session(
     payload: &[u8],
     request: &ConsentRevocationRequestV1,
 ) -> Result<bool, Refusal> {
-    if let Ok(grant) = ConsentGrantPayloadV1::from_bytes(payload) {
-        return Ok(grant.policy().subject_id == request.subject_id
-            && grant.policy().grantee_id == request.grantee_id);
-    }
-    ConsentGrantedV1::decode(&CanonicalBytes::from_vec(payload.to_vec()))
+    ConsentGrantPayloadV1::from_bytes(payload)
         .map_err(|_| Refusal::Corrupt)
         .map(|grant| {
-            grant.subject_id == request.subject_id && grant.grantee_id == request.grantee_id
+            grant.policy().subject_id == request.subject_id
+                && grant.policy().grantee_id == request.grantee_id
         })
 }
 

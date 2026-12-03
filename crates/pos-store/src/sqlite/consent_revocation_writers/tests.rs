@@ -5,10 +5,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pos_core::{
-    AppendDedupScope, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1,
-    ConsentLeaseGenerationV1, ConsentRevokedV1, EntityId, ErasureContainmentGateV1, EventDraft,
-    EventStore, Kind, Seq, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    clock::WallTime, AppendDedupScope, CanonicalBytes, ConsentAppendPermit, ConsentAuthority,
+    ConsentGrantPolicyV1, ConsentLeaseGenerationV1, ConsentRevokedV1, EntityId,
+    ErasureContainmentGateV1, EventDraft, EventId, EventStore, KeyIdentityV1, KeyRoleV1, Kind, Seq,
+    TimelineEventEnvelopeInputV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
     EVENT_TYPE_CONSENT_REVOKED_V1,
+};
+use pos_crypto::consent_grant::{
+    consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
+};
+use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
+use pos_crypto::subject_key::{
+    SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
 };
 
 use super::{
@@ -41,15 +49,11 @@ fn millis(values: &[u64]) -> Vec<Duration> {
     values.iter().map(|v| Duration::from_millis(*v)).collect()
 }
 
-fn grant_draft(
-    subject: EntityId,
-    grantee: EntityId,
-    grant_seq: u64,
-) -> Result<EventDraft, Failure> {
-    let grant = ConsentGrantedV1 {
+fn grant_policy(subject: EntityId, grantee: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: subject,
         grantee_id: grantee,
-        purpose: "journal".to_owned(),
+        purpose_digest: [5; 32],
         modalities: pos_core::MODALITY_LOCATION,
         min_geo_resolution: 1,
         fork_permitted: false,
@@ -57,11 +61,72 @@ fn grant_draft(
         retention_days: 1,
         expiry_secs: 0,
         grant_seq,
-    };
+    }
+}
+
+fn subject_wrap(subject: EntityId, root: &SubjectRootKeyV1) -> Result<SubjectKeyWrapV1, Failure> {
+    Ok(SubjectKeyWrapV1::seal(
+        SubjectKeyWrapParamsV1 {
+            subject_id: subject,
+            epoch: 1,
+            rp_id: "localhost".to_owned(),
+            credential_id: vec![9; 16],
+            prf_input: [1; 32],
+            wrap_salt: [2; 32],
+            subkey_salt: [3; 32],
+            wrap_nonce: [4; 12],
+        },
+        root,
+        &SubjectPrfOutputV1::from_bytes([8; 32]),
+    )?)
+}
+
+fn grant_envelope(policy: &ConsentGrantPolicyV1) -> TimelineEventEnvelopeInputV1 {
+    TimelineEventEnvelopeInputV1 {
+        identity: KeyIdentityV1::new("owner", KeyRoleV1::TimelineIntegritySigning, 1),
+        origin_timeline_id: TimelineId::new(),
+        event_id: EventId::new(),
+        origin_logical_seq: Seq::from_u64(policy.grant_seq),
+        entity_id: policy.subject_id,
+        event_type: Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
+        schema_version: 1,
+        wall_time: WallTime::from_micros(1),
+        causation_id: None,
+        correlation_id: None,
+    }
+}
+
+fn grant_ciphertext(policy: &ConsentGrantPolicyV1) -> Result<SubjectCiphertextV1, Failure> {
+    let root = SubjectRootKeyV1::from_bytes([7; 32]);
+    let subkey =
+        subject_wrap(policy.subject_id, &root)?.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?;
+    Ok(SubjectCiphertextV1::encrypt(
+        &subkey,
+        1,
+        &grant_envelope(policy),
+        &consent_policy_public_header(policy)?,
+        "purpose",
+        &consent_purpose_plaintext("journal")?,
+    )?)
+}
+
+fn grant_payload(subject: EntityId, grantee: EntityId, grant_seq: u64) -> Result<Vec<u8>, Failure> {
+    let policy = grant_policy(subject, grantee, grant_seq);
+    let ciphertext = grant_ciphertext(&policy)?;
+    Ok(ConsentGrantPayloadV1::new(policy, ciphertext)?
+        .as_bytes()
+        .to_vec())
+}
+
+fn grant_draft(
+    subject: EntityId,
+    grantee: EntityId,
+    grant_seq: u64,
+) -> Result<EventDraft, Failure> {
     Ok(EventDraft::new(
         subject,
         Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
-        grant.encode()?,
+        CanonicalBytes::from_vec(grant_payload(subject, grantee, grant_seq)?),
     ))
 }
 
@@ -144,12 +209,29 @@ impl World {
         Ok(SqliteStore::logical_head_unchecked_on(&self.store.conn, timeline)?.as_u64())
     }
 
-    /// Append one grant for `grantee` to `timeline`, whose ceiling equals the new head.
+    /// Store one encrypted grant for `grantee` at the next sequence of `timeline`.
     fn grant_to(&mut self, timeline: TimelineId, grantee: EntityId) -> Result<u64, Failure> {
         let seq = self.head(timeline)? + 1;
-        let draft = grant_draft(self.subject, grantee, seq)?;
-        self.store
-            .append_consent_bounded(timeline, &[draft], self.permit, seq)?;
+        let payload = grant_payload(self.subject, grantee, seq)?;
+        let transaction = self.store.conn.transaction()?;
+        transaction.execute(
+            "INSERT INTO events (timeline_id, seq, event_id, entity_id, event_type, payload,
+                 wall_time, schema_version, payload_hash, origin_timeline_id, origin_logical_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, zeroblob(32), ?1, ?2)",
+            rusqlite::params![
+                timeline.to_string(),
+                i64::try_from(seq)?,
+                EventId::new().to_string(),
+                self.subject.to_string(),
+                EVENT_TYPE_CONSENT_GRANTED_V1,
+                payload
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE timelines SET head_seq = ?2 WHERE id = ?1",
+            rusqlite::params![timeline.to_string(), i64::try_from(seq)?],
+        )?;
+        transaction.commit()?;
         Ok(seq)
     }
 
