@@ -485,31 +485,36 @@ pub(crate) async fn read_export_route(
     let Some(export_id) = canonical_ulid(export_id).map(EventId::from_ulid) else {
         return invalid_export_request("the path names no canonical export ID").into_response();
     };
-    let cursor = match parse_page_cursor(raw_query) {
-        Ok(cursor) => cursor,
+    let position = match page_position(export_id, raw_query) {
+        Ok(position) => position,
         Err(problem) => return problem.into_response(),
     };
     match authority.authorize(gateway, None).await {
-        Ok(permit) => read_export_page(gateway, permit, export_id, cursor).await,
+        Ok(permit) => read_export_page(gateway, permit, export_id, position).await,
         Err(error) => error.into_response(),
     }
 }
 
-/// The page `cursor` continues of `export_id`; a cursor of another export is
-/// refused.
+/// The position a raw query continues of `export_id`; a cursor of another
+/// export is refused.
+fn page_position(
+    export_id: EventId,
+    raw_query: Option<&str>,
+) -> Result<Option<SubjectExportCursorV1>, ProblemV1> {
+    match parse_page_cursor(raw_query)? {
+        Some((bound, position)) if bound == export_id => Ok(Some(position)),
+        Some(_) => Err(invalid_export_request("the cursor names another export")),
+        None => Ok(None),
+    }
+}
+
+/// The page at `position` of `export_id`.
 async fn read_export_page(
     gateway: &Gateway,
     permit: crate::GatewayOperationPermitV1,
     export_id: EventId,
-    cursor: Option<(EventId, SubjectExportCursorV1)>,
+    position: Option<SubjectExportCursorV1>,
 ) -> Response {
-    let position = match cursor {
-        Some((bound, position)) if bound == export_id => Some(position),
-        Some(_) => {
-            return invalid_export_request("the cursor names another export").into_response()
-        }
-        None => None,
-    };
     let gateway = gateway.clone();
     run_detached(async move {
         gateway

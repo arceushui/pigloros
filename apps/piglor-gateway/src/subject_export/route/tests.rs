@@ -44,6 +44,8 @@ const EXPORTS: &str = "/v1/me/exports";
 const LOCAL_DIGEST: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 /// A canonical ULID no fixture export has.
 const UNKNOWN_EXPORT: &str = "01JC0GATEWAYW90PREV1EW0099";
+/// Another canonical ULID no fixture export has.
+const EXPORTS_OTHER: &str = "01JC0GATEWAYW90PREV1EW0098";
 /// Every operation of the export family and the ones the fixtures need.
 const EXPORT_GRANTS: [GatewayOperationV1; 6] = [
     GatewayOperationV1::CREATE_EXPORT,
@@ -941,6 +943,44 @@ async fn an_export_is_admitted_retried_read_and_delivered() {
     assert_eq!(second["members"].as_array().map(Vec::len), Some(1));
     assert_eq!(second["members"][0]["index"], 1);
     assert_eq!(second["next_cursor"], Value::Null);
+    finish(&served).await;
+    drop(served);
+}
+
+/// A cursor of another export is refused before the authority decision, so a
+/// Principal without the grant gets the `400`, while a cursor of its own
+/// export reaches the decision and is `403`.
+#[tokio::test]
+async fn a_foreign_cursor_is_refused_before_the_authority_decision() {
+    let directory = tempfile::tempdir().must();
+    let served = served_with(
+        &directory,
+        &["timeline"],
+        true,
+        &[
+            GatewayOperationV1::CREATE_TIMELINE,
+            GatewayOperationV1::READ_SESSION,
+        ],
+    )
+    .await;
+    let foreign = get(
+        &served.app,
+        &format!("/v1/me/exports/{UNKNOWN_EXPORT}?cursor=e1.{EXPORTS_OTHER}.0.1"),
+    )
+    .await;
+    assert_eq!(
+        (foreign.status, foreign.code()),
+        (StatusCode::BAD_REQUEST, json!("invalid-request"))
+    );
+    let own = get(
+        &served.app,
+        &format!("/v1/me/exports/{UNKNOWN_EXPORT}?cursor=e1.{UNKNOWN_EXPORT}.0.1"),
+    )
+    .await;
+    assert_eq!(
+        (own.status, own.code()),
+        (StatusCode::FORBIDDEN, json!("unauthorized"))
+    );
     finish(&served).await;
     drop(served);
 }
