@@ -223,7 +223,9 @@ pub fn build_commit_records(
 
 /// One ref per record's registration with its derived `required`, sorted by
 /// class, then digest, then address.
-fn inventory_refs(records: &[CommunityProtectedRecordV1]) -> Vec<CommunityInventoryRefV1> {
+pub(super) fn inventory_refs(
+    records: &[CommunityProtectedRecordV1],
+) -> Vec<CommunityInventoryRefV1> {
     let mut refs: Vec<CommunityInventoryRefV1> = records
         .iter()
         .map(|record| {

@@ -264,7 +264,8 @@ impl MemoryCommunityDomainV1 {
             .map_or(0, |state| state.committed_tick)
     }
 
-    /// The registration addresses of `timeline`'s selected closure, sorted:
+    /// The registration addresses of `timeline`'s selected closure and of
+    /// every materialization a Reserve published, selected or not, sorted:
     /// the pass extractor's closure index. Empty for a Timeline with no pass
     /// state.
     #[must_use]

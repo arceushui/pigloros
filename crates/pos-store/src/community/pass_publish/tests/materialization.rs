@@ -1562,6 +1562,10 @@ fn a_cut_with_events_publishes_its_cohort_keys_and_the_quoted_count() -> TestRes
         assert!(seeded.is_subset(known));
         assert!(published.iter().all(|address| known.contains(address)));
         assert_eq!(known.len(), seeded.len() + published.len());
+        // An Abort keeps the observation for a later pass to retain.
+        abort(&mut case)??;
+        let kept = case.domain.world.domain.registration_closure(key.0);
+        assert!(published.iter().all(|address| kept.contains(address)));
     }
     Ok(())
 }

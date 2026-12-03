@@ -260,7 +260,8 @@ pub struct CommunityCommitInputV1 {
     /// The scope rows of the nodes it mints, by ref digest (R11.4(3)).
     pub scope_rows: Vec<(Hash, Vec<CommunityScopeMemberV1>)>,
     /// The registration addresses of every registration a selected closure
-    /// has reached: the pass batch's closure index, which replaces T's.
+    /// has reached: the pass batch's closure index, which replaces T's and so
+    /// drops a published materialization that was never selected.
     pub registration_closure: Vec<Hash>,
     /// The CMI1 `materialization_ref` of the first roster member's CSR1 in
     /// the head the Commit selects, which every later CAV1 names as its

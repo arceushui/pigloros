@@ -50,8 +50,7 @@ use pos_core::community_lifecycle::{
     CommunityTypedInputRefV1,
 };
 use pos_core::{
-    ArtifactChildEdgeV1, ArtifactOptionalityV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1,
-    Hash, TimelineId,
+    ArtifactChildEdgeV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1, Hash, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -204,27 +203,7 @@ impl CommunityArtifactBatchV1 {
     /// derived it, sorted by class, then digest and address.
     #[must_use]
     pub fn inventory_refs(&self) -> Vec<CommunityInventoryRefV1> {
-        let mut refs: Vec<CommunityInventoryRefV1> = self
-            .records
-            .iter()
-            .map(|record| {
-                let registration = record.registration();
-                CommunityInventoryRefV1 {
-                    artifact_class: registration.fields().artifact_class,
-                    artifact_digest: registration.fields().artifact_digest,
-                    registration_address: registration.address(),
-                    required: registration.fields().optionality == ArtifactOptionalityV1::Required,
-                }
-            })
-            .collect();
-        refs.sort_by_key(|reference| {
-            (
-                reference.artifact_class,
-                reference.artifact_digest,
-                reference.registration_address,
-            )
-        });
-        refs
+        super::pass_commit::inventory_refs(&self.records)
     }
 }
 
