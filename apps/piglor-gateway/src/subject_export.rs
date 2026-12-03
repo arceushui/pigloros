@@ -46,6 +46,8 @@ use crate::{
     GatewayOperationPermitV1,
 };
 
+pub mod route;
+
 /// The derivation context of the `exports` Timeline identity (P21).
 const TIMELINE_CONTEXT: &str = "pigloros gateway subject exports timeline v1";
 /// The name the `exports` Timeline is opened with; it is never looked up by

@@ -53,12 +53,17 @@ use pos_core::{
 };
 use zeroize::Zeroizing;
 
+use super::extractor::CommunityRetainedSourceV1;
 use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
 mod evidence;
 #[cfg(target_os = "linux")]
 pub(super) use evidence::holds_reads;
+#[cfg(target_os = "linux")]
+mod minted;
+#[cfg(target_os = "linux")]
+pub use minted::CommunityMintedReserveV1;
 mod staging;
 pub use evidence::{
     CommunityObservationAuthorityInputV1, CommunityObservationAuthorityV1,
@@ -69,6 +74,19 @@ pub use staging::{
     CommunityObservationSourceKeyV1, CommunityObservationStageInputV1,
     CommunityObservationUnionKeyV1, CommunityStagedObservationV1, CommunityStagedRecordV1,
 };
+
+/// The Event history a materialization's CPE1 observes.
+#[derive(Clone)]
+pub struct CommunityObservationCutV1 {
+    /// `through_seq`, which must still be T's Logical Head.
+    pub through_seq: u64,
+    /// The chain hash at each owning Timeline's cut: T at `through_seq` and
+    /// every Fork-prefix source at its immutable Fork cut. The writer
+    /// derives which are required from the topology, so a missing entry
+    /// refuses; an entry for any other Timeline or sequence is inert and is
+    /// never compared.
+    pub chain_heads: Vec<(TimelineId, u64, Hash)>,
+}
 
 /// One prefix Event as the publisher folded it (R9.6).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,6 +203,9 @@ pub struct CommunityObservationSourcesV1 {
     observation_value: Zeroizing<Vec<u8>>,
     observation_value_digest: Hash,
     evidence_not_after_micros: u64,
+    /// The chain hash at each owning Timeline's cut, as stage 1 read them:
+    /// what the Reserve writer compares.
+    cut: CommunityObservationCutV1,
     /// The CDP1 `source_catalogue_digest`, the CSB1 `policy_revision`.
     policy_revision: Hash,
     /// The CDP1 `execution_profile_digest`, the CPV1 `rule_bundle_digest`.
@@ -402,11 +423,15 @@ fn check_installation(
     }
 }
 
+/// Each Event of the prefix with its chain hash and owning Timeline.
+type Folded = Vec<(Event, Hash, TimelineId)>;
+
 /// The domain's own facts of the cut: each Event with its chain hash
 /// `h_seq` and owning Timeline, and the Fork chain's root genesis.
 struct History {
-    events: Vec<(Event, Hash, TimelineId)>,
+    events: Folded,
     genesis: (TimelineId, Hash),
+    cut: CommunityObservationCutV1,
 }
 
 /// Re-read the stitched prefix, re-derive every chain hash from the pinned
@@ -419,43 +444,115 @@ fn recheck_history(
     input: &CommunityObservationMaterializationInputV1,
 ) -> Result<History, Error> {
     fork_segments(events, input.timeline, bounds.max_fork_depth()).and_then(|segments| {
-        let root = segments[0].0;
         let genesis = hasher.genesis_hash();
-        let stored = match events.read_bounded(
-            input.timeline,
-            SeqRange {
-                from: Seq::from_u64(1),
-                to: Some(Seq::from_u64(input.through_seq)),
-            },
-            bounds,
-        ) {
-            Ok(stored) => Some(chain(hasher, genesis, &segments, stored)),
-            Err(CoreError::PayloadTooLarge { .. } | CoreError::ReadBytesTooLarge { .. }) => {
-                return Err(Error::CapacityExhausted);
-            }
-            Err(_) => None,
-        };
-        let head = events.logical_head(input.timeline).ok();
-        let tip = events
-            .chain_hash_at(input.timeline, Seq::from_u64(input.through_seq))
-            .ok();
-        let base = events.chain_hash_at(root, Seq::ZERO).ok();
-        match (head, stored, tip, base) {
-            (Some(head), Some(stored), Some(tip), Some(base))
-                if head.as_u64() == input.through_seq
-                    && stored.len() == input.events.len()
-                    && base == genesis
-                    && stored.last().map_or(genesis, |(_, hash, _)| *hash) == tip =>
-            {
-                let history = History {
+        read_stitched(events, hasher, bounds, input, (&segments, genesis))
+            .and_then(|stored| verify_heads(events, input, &segments, (genesis, stored)))
+    })
+}
+
+/// The prefix `1..=through_seq` as the domain stores it, folded from
+/// `genesis`, or `None` when the store cannot read it.
+fn read_stitched(
+    events: &dyn EventStore,
+    hasher: &dyn Hasher,
+    bounds: EventReadBounds,
+    input: &CommunityObservationMaterializationInputV1,
+    (segments, genesis): (&[(TimelineId, u64)], Hash),
+) -> Result<Option<Folded>, Error> {
+    let range = SeqRange {
+        from: Seq::from_u64(1),
+        to: Some(Seq::from_u64(input.through_seq)),
+    };
+    match events.read_bounded(input.timeline, range, bounds) {
+        Ok(stored) => Ok(Some(chain(hasher, genesis, segments, stored))),
+        Err(CoreError::PayloadTooLarge { .. } | CoreError::ReadBytesTooLarge { .. }) => {
+            Err(Error::CapacityExhausted)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// The Logical Head, the chain tip and the root genesis agree with the
+/// folded prefix, which then gives the cut the Reserve writer compares.
+fn verify_heads(
+    events: &dyn EventStore,
+    input: &CommunityObservationMaterializationInputV1,
+    segments: &[(TimelineId, u64)],
+    (genesis, stored): (Hash, Option<Folded>),
+) -> Result<History, Error> {
+    let root = segments[0].0;
+    let head = events.logical_head(input.timeline).ok();
+    let tip = events
+        .chain_hash_at(input.timeline, Seq::from_u64(input.through_seq))
+        .ok();
+    let base = events.chain_hash_at(root, Seq::ZERO).ok();
+    match (head, stored, tip, base) {
+        (Some(head), Some(stored), Some(tip), Some(base))
+            if prefix_agrees(input, &stored, (head, base, tip), genesis) =>
+        {
+            observed_cut(events, segments, (input.timeline, input.through_seq, tip))
+                .ok_or(Error::EvidenceUnavailable)
+                .map(|cut| History {
                     events: stored,
                     genesis: (root, genesis),
-                };
-                compare_rows(&history, input).map(|()| history)
-            }
-            _ => Err(Error::EvidenceUnavailable),
+                    cut,
+                })
+                .and_then(|history| compare_rows(&history, input).map(|()| history))
         }
-    })
+        _ => Err(Error::EvidenceUnavailable),
+    }
+}
+
+/// The Logical Head is the cut, the root's seq-0 hash is the pinned genesis
+/// and the folded prefix ends at the stored chain tip.
+fn prefix_agrees(
+    input: &CommunityObservationMaterializationInputV1,
+    stored: &[(Event, Hash, TimelineId)],
+    (head, base, tip): (Seq, Hash, Hash),
+    genesis: Hash,
+) -> bool {
+    head.as_u64() == input.through_seq
+        && stored.len() == input.events.len()
+        && base == genesis
+        && stored.last().map_or(genesis, |(_, hash, _)| *hash) == tip
+}
+
+/// The chain hash at T's cut (`tip`, already read) and at every Fork-prefix
+/// source's immutable Fork cut: the compare the Reserve writer repeats. `None`
+/// when a source's hash cannot be read, which is the same refusal as an
+/// unreadable tip.
+fn observed_cut(
+    events: &dyn EventStore,
+    segments: &[(TimelineId, u64)],
+    (timeline, through_seq, tip): (TimelineId, u64, Hash),
+) -> Option<CommunityObservationCutV1> {
+    fork_cuts(segments)
+        .map(|(owner, seq)| {
+            events
+                .chain_hash_at(owner, Seq::from_u64(seq))
+                .ok()
+                .map(|hash| (owner, seq, hash))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|mut chain_heads| {
+            chain_heads.push((timeline, through_seq, tip));
+            CommunityObservationCutV1 {
+                through_seq,
+                chain_heads,
+            }
+        })
+}
+
+/// Every Fork-prefix source's immutable Fork cut, from the root down. A
+/// segment starts one after its Fork cut, so a source's cut is the next
+/// segment's start less one.
+pub(super) fn fork_cuts(
+    segments: &[(TimelineId, u64)],
+) -> impl Iterator<Item = (TimelineId, u64)> + '_ {
+    segments
+        .iter()
+        .zip(segments.iter().skip(1))
+        .map(|(source, child)| (source.0, child.1 - 1))
 }
 
 /// `(segment Timeline, first owned seq)` from the Fork chain's root down to
@@ -726,6 +823,7 @@ fn mint_sources(
                         observation_value: value.to_canonical_cbor(),
                         observation_value_digest: value.digest(),
                         evidence_not_after_micros: horizon,
+                        cut: history.cut.clone(),
                         policy_revision: installation.profile.as_input().source_catalogue_digest,
                         rule_bundle_digest: installation
                             .profile
@@ -748,6 +846,13 @@ fn owning_timelines(input: &CommunityObservationMaterializationInputV1) -> Vec<T
 }
 
 impl CommunityObservationSourcesV1 {
+    /// The chain hashes stage 1 read at T's cut and at every Fork-prefix
+    /// source's cut: what the Reserve writer compares.
+    #[must_use]
+    pub const fn cut(&self) -> &CommunityObservationCutV1 {
+        &self.cut
+    }
+
     /// `M_id`, the materialization's control identity.
     #[must_use]
     pub const fn operation_id(&self) -> [u8; 16] {
@@ -775,6 +880,23 @@ impl CommunityObservationSourcesV1 {
     #[must_use]
     pub fn owning_timelines(&self) -> &[TimelineId] {
         &self.owning_timelines
+    }
+
+    /// The sorted owning Timelines with a CES1 not in `retained`: the only
+    /// ones whose cohort key a Reserve supplies, as a key no record names is
+    /// refused.
+    #[must_use]
+    pub fn fresh_timelines(&self, retained: &[CommunityRetainedSourceV1]) -> Vec<TimelineId> {
+        self.owning_timelines
+            .iter()
+            .copied()
+            .filter(|timeline| {
+                self.sources.iter().any(|source| {
+                    source.member.source_timeline == *timeline
+                        && retained.iter().all(|held| held.digest != source.digest)
+                })
+            })
+            .collect()
     }
 
     /// The materialization's share of the pass quote (ADR-129 revisions 10

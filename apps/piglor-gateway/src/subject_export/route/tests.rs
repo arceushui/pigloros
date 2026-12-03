@@ -1,0 +1,1353 @@
+//! The served Subject Export routes: the request grammar, the problem of
+//! every refusal, the rendering of a page and the three routes on the
+//! production composition.
+
+use std::{num::NonZeroU64, time::Duration};
+
+use axum::{
+    body::Body,
+    http::{HeaderMap, Request},
+    Router,
+};
+use piglor_ledger::LedgerView;
+use pos_core::{
+    CoreError, EntityId, ErasureReplayClaimV1, GatewayModeProfileRefV1, PrincipalRefV1,
+};
+use pos_runtime::{
+    export_manifest_digest_v1, export_member_digest_v1, ErasureCoordinatorCompositionV1,
+    ExportClaimV1, ExportMemberContentV1,
+};
+use pos_store::{sqlite::SqliteStore, StoreConfig};
+use tower::ServiceExt;
+
+use super::*;
+use crate::{
+    decision_preview::tests::store_path,
+    executor::decision_preview::tests::{actor, PRINCIPAL},
+    executor::subject_export::{tests::MustV1, ExportLimitsV1},
+    local_principal::{
+        local_gateway, provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
+        LocalPrincipalProvisionV1,
+    },
+    mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
+    operation::ACTOR_ENTITY_HEADER,
+    router,
+    scenario_room::digest_bytes,
+    startup::{open_recovered_erasure_host, GatewayHostStoreV1},
+    subject_export::ExportBuildSlotV1,
+    AppState, GatewayOperationV1, LedgerWriteMode,
+};
+
+/// The create route.
+const EXPORTS: &str = "/v1/me/exports";
+/// The golden GMP1 digest of the Local mode profile.
+const LOCAL_DIGEST: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
+/// A canonical ULID no fixture export has.
+const UNKNOWN_EXPORT: &str = "01JC0GATEWAYW90PREV1EW0099";
+/// Another canonical ULID no fixture export has.
+const EXPORTS_OTHER: &str = "01JC0GATEWAYW90PREV1EW0098";
+/// Every operation of the export family and the ones the fixtures need.
+const EXPORT_GRANTS: [GatewayOperationV1; 6] = [
+    GatewayOperationV1::CREATE_EXPORT,
+    GatewayOperationV1::CREATE_TIMELINE,
+    GatewayOperationV1::READ_EXPORT,
+    GatewayOperationV1::READ_EXPORT_MEMBER,
+    GatewayOperationV1::READ_SESSION,
+    GatewayOperationV1::REVOKE_CONSENT,
+];
+
+/// A served Gateway, its router and its Principal's one consent.
+struct ServedRoutes {
+    gateway: Gateway,
+    app: Router,
+    consent: String,
+}
+
+/// One answer of the router.
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn code(&self) -> Value {
+        self.json()["code"].clone()
+    }
+}
+
+/// One request: the Idempotency-Key, the body and the acting entity are
+/// optional.
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    key: Option<&str>,
+    body: Option<String>,
+    acting: bool,
+) -> Reply {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(key) = key {
+        builder = builder.header("idempotency-key", key);
+    }
+    if acting {
+        builder = builder.header(ACTOR_ENTITY_HEADER, actor().must().to_string());
+    }
+    let request = builder
+        .body(body.map_or_else(Body::empty, Body::from))
+        .must();
+    let response = app.clone().oneshot(request).await.must();
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 22).await.must();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: bytes.to_vec(),
+    }
+}
+
+/// A `GET` by the acting entity.
+async fn get(app: &Router, uri: &str) -> Reply {
+    call(app, "GET", uri, None, None, true).await
+}
+
+/// A `createExport` request under `key` with `body`.
+async fn create(app: &Router, key: &str, body: &Value) -> Reply {
+    call(
+        app,
+        "POST",
+        EXPORTS,
+        Some(key),
+        Some(body.to_string()),
+        true,
+    )
+    .await
+}
+
+/// A well formed `createExport` body of `include`.
+fn request_of(include: &Value) -> Value {
+    json!({
+        "schema_version": 1,
+        "include": include,
+        "external_copy_acknowledged": true,
+    })
+}
+
+fn provision(
+    categories: &[&str],
+    export_permitted: bool,
+    grants: &[GatewayOperationV1],
+) -> LocalPrincipalProvisionV1 {
+    let actor = actor().must();
+    LocalPrincipalProvisionV1::try_new_provisioned(
+        &PrincipalRefV1::try_new(PRINCIPAL, "local").must(),
+        [actor],
+        grants.iter().copied(),
+        Some(&LocalConsentDraftV1 {
+            subject: actor,
+            grantee: actor,
+            grants: vec![LocalConsentGrantDraftV1 {
+                purpose: "operation".to_owned(),
+                data_categories: categories
+                    .iter()
+                    .map(|category| (*category).to_owned())
+                    .collect(),
+                export_permitted,
+            }],
+        }),
+        None,
+    )
+    .must()
+}
+
+/// A served Gateway whose Principal holds `grants` and one consent over
+/// `categories`.
+async fn served_with(
+    directory: &tempfile::TempDir,
+    categories: &[&str],
+    export_permitted: bool,
+    grants: &[GatewayOperationV1],
+) -> ServedRoutes {
+    let path = store_path(directory).must();
+    bind_test_store(
+        &mut SqliteStore::open(&path).must(),
+        GatewayModeProfileIdV1::Local,
+    )
+    .must();
+    let host = || {
+        open_recovered_erasure_host(
+            StoreConfig::Sqlite { path: path.clone() },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )
+    };
+    provision_on_host(
+        &mut host().must(),
+        &provision(categories, export_permitted, grants),
+    )
+    .must();
+    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let gateway = local_gateway(test_attach_host(host().must(), &binding), None, &binding).must();
+    let app = router(AppState {
+        gateway: gateway.clone(),
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    });
+    let session = get(&app, "/v1/session").await.json();
+    let consent = session["consents"][0]["consent_ref"]
+        .as_str()
+        .ok_or("the Principal discloses its consent")
+        .must()
+        .to_owned();
+    ServedRoutes {
+        gateway,
+        app,
+        consent,
+    }
+}
+
+/// The fixture Principal with every export operation and a consent that
+/// governs `export.create`.
+async fn served(directory: &tempfile::TempDir) -> ServedRoutes {
+    served_with(directory, &["export"], true, &EXPORT_GRANTS).await
+}
+
+/// Create one empty root owned by the fixture actor.
+async fn owned_root(gateway: &Gateway) {
+    let actor = actor().must();
+    gateway
+        .store
+        .subject_export_command(move |host| {
+            Ok(host
+                .command_sender()
+                .and_then(|mut commands| commands.create_owned_timeline("t", actor)))
+        })
+        .await
+        .must()
+        .must()
+        .must();
+}
+
+async fn finish(served: &ServedRoutes) {
+    served.gateway.shutdown().await.must();
+}
+
+/// The export ID a `202` names.
+fn export_id_of(reply: &Reply) -> String {
+    reply.json()["request_id"]
+        .as_str()
+        .ok_or("the receipt names its export")
+        .must()
+        .to_owned()
+}
+
+fn hex_of(digest: [u8; 32]) -> String {
+    blake3::Hash::from_bytes(digest).to_hex().to_string()
+}
+
+/// The problem body and `Retry-After` of a handler's answer, before the
+/// router renders it.
+fn problem_of(response: &Response) -> (Value, Option<String>) {
+    let problem = response
+        .extensions()
+        .get::<ProblemV1>()
+        .ok_or("the answer is a problem")
+        .must();
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .map(|value| value.to_str().must().to_owned());
+    (problem.body(EXPORTS), retry_after)
+}
+
+/// Each refusal is its contract problem. A quota refusal states
+/// `Retry-After` in whole seconds, rounded up; a store or host that cannot
+/// answer now is the retryable `503`; every other store failure is the
+/// internal-failure arm.
+#[test]
+fn every_refusal_answers_its_problem() {
+    use SubjectExportFailureV1 as Failure;
+    const LIMIT: &str = "resource-limit-exceeded";
+    const UNAVAILABLE: &str = "temporarily-unavailable";
+    const INTERNAL: &str = "internal-safe-failure";
+    let too_large = Failure::Gateway(GatewayError::ExportBuildTooLarge { maximum: 8 });
+    let late = Failure::Gateway(GatewayError::EventReadTimeExceeded {
+        maximum_micros: 2_000_000,
+    });
+    let quota = Failure::QuotaExceeded {
+        retry_after: Duration::from_millis(36_200),
+    };
+    let cases: [(Failure, u16, &str, bool, Option<&str>); 16] = [
+        (
+            Failure::Gateway(GatewayError::AuthorizationUnavailable),
+            401,
+            "unauthenticated",
+            false,
+            None,
+        ),
+        (too_large, 409, LIMIT, false, None),
+        (late, 504, UNAVAILABLE, true, None),
+        (Failure::BuildBusy, 429, LIMIT, true, None),
+        (
+            Failure::NotFound,
+            404,
+            "not-found-or-unavailable",
+            false,
+            None,
+        ),
+        (
+            Failure::IdempotencyConflict,
+            409,
+            "idempotency-conflict",
+            false,
+            None,
+        ),
+        (quota, 429, LIMIT, true, Some("37")),
+        (Failure::StoreFull, 429, LIMIT, false, None),
+        (Failure::StaleCursor, 409, "append-conflict", false, None),
+        (
+            Failure::CursorOutOfRange,
+            400,
+            "invalid-request",
+            false,
+            None,
+        ),
+        (Failure::MemberDeleted, 403, "deleted", false, None),
+        (
+            Failure::RevisionsUnavailable,
+            409,
+            "incompatible-profile",
+            false,
+            None,
+        ),
+        (Failure::Internal, 500, INTERNAL, false, None),
+        (
+            Failure::Store(CoreError::ErasureContainmentUnavailable),
+            503,
+            UNAVAILABLE,
+            true,
+            None,
+        ),
+        (
+            Failure::Store(CoreError::ModeBindingStale),
+            503,
+            UNAVAILABLE,
+            true,
+            None,
+        ),
+        (
+            Failure::Store(CoreError::ErasureAccessFrozen),
+            500,
+            INTERNAL,
+            false,
+            None,
+        ),
+    ];
+    for (error, status, code, retryable, retry_after) in cases {
+        let case = format!("{error:?}");
+        let response = export_problem(error);
+        assert_eq!(response.status().as_u16(), status, "{case}");
+        let (body, header) = problem_of(&response);
+        assert_eq!(body["code"], code, "{case}");
+        assert_eq!(body["retryable"], retryable, "{case}");
+        assert_eq!(header.as_deref(), retry_after, "{case}");
+    }
+}
+
+/// The request grammar: a body outside the schema is `invalid-request` and
+/// any number but the integer 1 is an unsupported version.
+#[test]
+fn a_create_body_is_parsed_by_its_schema() {
+    let ok = |include: Value| parse_export_request(&request_of(&include)).map_err(|p| p.code());
+    assert_eq!(
+        ok(json!(["events"])),
+        Ok(ExportIncludeV1 {
+            events: true,
+            revisions: false,
+        })
+    );
+    assert_eq!(
+        ok(json!(["revisions"])),
+        Ok(ExportIncludeV1 {
+            events: false,
+            revisions: true,
+        })
+    );
+    assert_eq!(
+        ok(json!(["revisions", "events"])),
+        Ok(ExportIncludeV1 {
+            events: true,
+            revisions: true,
+        })
+    );
+    for include in [
+        json!([]),
+        json!(["events", "events"]),
+        json!(["trace"]),
+        json!("events"),
+    ] {
+        assert_eq!(ok(include), Err(ProblemCodeV1::InvalidRequest));
+    }
+    let with = |field: &str, value: Value| {
+        let mut body = request_of(&json!(["events"]));
+        body[field] = value;
+        parse_export_request(&body).map_err(|problem| problem.code())
+    };
+    assert_eq!(
+        with("external_copy_acknowledged", json!(false)),
+        Err(ProblemCodeV1::InvalidRequest)
+    );
+    assert_eq!(
+        with("external_copy_acknowledged", json!("true")),
+        Err(ProblemCodeV1::InvalidRequest)
+    );
+    assert_eq!(
+        with("preview_id", json!("x")),
+        Err(ProblemCodeV1::InvalidRequest)
+    );
+    for version in [
+        json!(0),
+        json!(2),
+        json!(1.5),
+        json!(-1),
+        json!(1.0),
+        json!(u64::MAX),
+    ] {
+        assert_eq!(
+            with("schema_version", version),
+            Err(ProblemCodeV1::UnsupportedVersion)
+        );
+    }
+    for version in [json!("1"), json!(null), json!(true)] {
+        assert_eq!(
+            with("schema_version", version),
+            Err(ProblemCodeV1::InvalidRequest)
+        );
+    }
+    let mut missing = request_of(&json!(["events"]));
+    missing
+        .as_object_mut()
+        .ok_or("the body is an object")
+        .must()
+        .remove("schema_version");
+    assert_eq!(
+        parse_export_request(&missing).map_err(|problem| problem.code()),
+        Err(ProblemCodeV1::InvalidRequest)
+    );
+    assert_eq!(
+        parse_export_request(&json!([])).map_err(|problem| problem.code()),
+        Err(ProblemCodeV1::InvalidRequest)
+    );
+}
+
+/// A canonical decimal is `0` or digits without a leading zero, no larger
+/// than its maximum.
+#[test]
+fn a_canonical_decimal_is_bounded() {
+    assert_eq!(canonical_decimal("0", 1023), Some(0));
+    assert_eq!(canonical_decimal("7", 1023), Some(7));
+    assert_eq!(canonical_decimal("1023", 1023), Some(1023));
+    assert_eq!(canonical_decimal("1024", 1023), None);
+    for text in [
+        "",
+        "00",
+        "01",
+        "+1",
+        "-1",
+        "1a",
+        " 1",
+        "1 ",
+        "99999999999999999999",
+    ] {
+        assert_eq!(canonical_decimal(text, u64::MAX), None, "{text:?}");
+    }
+    assert_eq!(
+        canonical_decimal("18446744073709551615", u64::MAX),
+        Some(u64::MAX)
+    );
+}
+
+/// A cursor is `e1.<export>.<generation>.<index>` with canonical integers
+/// within their maxima.
+#[test]
+fn a_cursor_is_parsed_and_rendered_exactly() {
+    let export = EventId::new();
+    let text = |generation: &str, index: &str| format!("e1.{export}.{generation}.{index}");
+    assert_eq!(
+        parse_cursor_text(&text("0", "0")),
+        Some((
+            export,
+            SubjectExportCursorV1 {
+                generation: 0,
+                next_index: 0,
+            }
+        ))
+    );
+    assert_eq!(
+        parse_cursor_text(&text("9007199254740991", "1023")),
+        Some((
+            export,
+            SubjectExportCursorV1 {
+                generation: 9_007_199_254_740_991,
+                next_index: 1023,
+            }
+        ))
+    );
+    for rejected in [
+        text("9007199254740992", "1"),
+        text("0", "1024"),
+        text("00", "1"),
+        text("0", "01"),
+        text("", "1"),
+        text("0", ""),
+        format!("e2.{export}.0.1"),
+        format!("E1.{export}.0.1"),
+        format!("e1.{export}.0"),
+        format!("e1.{export}.0.1.1"),
+        format!("e1.{}.0.1", export.to_string().to_lowercase()),
+        "e1.x.0.1".to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(parse_cursor_text(&rejected), None, "{rejected}");
+    }
+    let cursor = SubjectExportCursorV1 {
+        generation: 3,
+        next_index: 5,
+    };
+    assert_eq!(export_cursor_text(export, cursor), text("3", "5"));
+}
+
+/// No query is no cursor; the only field is one `cursor` that parses.
+#[test]
+fn the_page_query_carries_only_a_cursor() {
+    let export = EventId::new();
+    let cursor = format!("cursor=e1.{export}.2.9");
+    let parsed = |query: Option<&str>| parse_page_cursor(query).map_err(|problem| problem.code());
+    assert_eq!(parsed(None), Ok(None));
+    assert_eq!(parsed(Some("")), Ok(None));
+    assert_eq!(
+        parsed(Some(cursor.as_str())),
+        Ok(Some((
+            export,
+            SubjectExportCursorV1 {
+                generation: 2,
+                next_index: 9,
+            }
+        )))
+    );
+    for rejected in [
+        "cursor=".to_owned(),
+        "cursor".to_owned(),
+        "limit=1".to_owned(),
+        format!("{cursor}&limit=1"),
+        format!("limit=1&{cursor}"),
+        format!("{cursor}&{cursor}"),
+        format!("cursor=x{export}"),
+    ] {
+        assert_eq!(
+            parsed(Some(rejected.as_str())),
+            Err(ProblemCodeV1::InvalidRequest),
+            "{rejected}"
+        );
+    }
+}
+
+/// The wire names of the member classes, states and lifecycles are the
+/// contract's.
+#[test]
+fn the_wire_names_are_the_contract_values() {
+    assert_eq!(
+        [
+            SubjectExportClassV1::ReproManifest,
+            SubjectExportClassV1::Events,
+            SubjectExportClassV1::Revisions,
+        ]
+        .map(export_class_name),
+        ["repro-manifest", "events", "revisions"]
+    );
+    assert_eq!(
+        [
+            ArtifactRedactionStateV1::None,
+            ArtifactRedactionStateV1::RedactedViews,
+            ArtifactRedactionStateV1::StructuralOnly,
+            ArtifactRedactionStateV1::EvidenceMissing,
+        ]
+        .map(export_state_name),
+        [
+            "none",
+            "redacted-views",
+            "structural-only",
+            "evidence-missing"
+        ]
+    );
+    assert_eq!(
+        [
+            SubjectExportLifecycleV1::Exported,
+            SubjectExportLifecycleV1::Degraded,
+        ]
+        .map(export_lifecycle_name),
+        ["exported", "degraded"]
+    );
+    assert_eq!(
+        export_include_names(ExportIncludeV1 {
+            events: false,
+            revisions: true,
+        }),
+        ["revisions"]
+    );
+    assert_eq!(
+        export_include_names(ExportIncludeV1 {
+            events: true,
+            revisions: true,
+        }),
+        ["events", "revisions"]
+    );
+    assert_eq!(
+        export_include_names(ExportIncludeV1 {
+            events: true,
+            revisions: false,
+        }),
+        ["events"]
+    );
+}
+
+fn record(epoch: u64, digest: [u8; 32]) -> GatewayModeBindingRecordV1 {
+    GatewayModeBindingRecordV1::new(
+        GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", digest).must(),
+        NonZeroU64::new(epoch).ok_or("a binding epoch").must(),
+    )
+}
+
+fn local_record(epoch: u64) -> GatewayModeBindingRecordV1 {
+    record(epoch, digest_bytes(LOCAL_DIGEST).ok_or("a digest").must())
+}
+
+fn item(
+    index: u64,
+    class: SubjectExportClassV1,
+    content: Option<ExportMemberContentV1>,
+    state: ArtifactRedactionStateV1,
+    replay_claim: ErasureReplayClaimV1,
+) -> SubjectExportMemberItemV1 {
+    SubjectExportMemberItemV1 {
+        index,
+        class,
+        member_ref: [u8::try_from(index).must() + 1; 32],
+        content,
+        state,
+        replay_claim,
+    }
+}
+
+fn content(seed: u8, byte_size: u64) -> ExportMemberContentV1 {
+    ExportMemberContentV1 {
+        digest: [seed; 32],
+        byte_size,
+    }
+}
+
+/// A degraded page of an export of both classes: its member without
+/// evidence is withheld by its position in the page, its cursor continues
+/// the export and its produced-under entries are the compiled bindings.
+fn degraded_page() -> SubjectExportPageV1 {
+    SubjectExportPageV1 {
+        export_id: EventId::new(),
+        claim: ExportClaimV1 {
+            principal_id: [1; 16],
+            actor_entity_id: EntityId::new(),
+            include: ExportIncludeV1 {
+                events: true,
+                revisions: true,
+            },
+            consent_ref: EventId::new(),
+            consent_digest: [2; 32],
+            mode_profile_digest: [3; 32],
+            produced_under_epochs: Vec::new(),
+            timelines: Vec::new(),
+            revisions: Vec::new(),
+        },
+        generation: 3,
+        mode_profile: local_record(2),
+        provenance_digest: [7; 32],
+        manifest: ExportMemberContentV1 {
+            digest: [8; 32],
+            byte_size: 99,
+        },
+        replay_claim: ErasureReplayClaimV1::UnverifiableArtifactsMissing,
+        lifecycle: SubjectExportLifecycleV1::Degraded,
+        produced_under: vec![local_record(1), local_record(2)],
+        member_count: 8,
+        members: vec![
+            item(
+                4,
+                SubjectExportClassV1::Events,
+                None,
+                ArtifactRedactionStateV1::EvidenceMissing,
+                ErasureReplayClaimV1::UnverifiableArtifactsMissing,
+            ),
+            item(
+                5,
+                SubjectExportClassV1::Revisions,
+                Some(content(9, 12)),
+                ArtifactRedactionStateV1::StructuralOnly,
+                ErasureReplayClaimV1::StructuralOnly,
+            ),
+        ],
+        next: Some(SubjectExportCursorV1 {
+            generation: 3,
+            next_index: 6,
+        }),
+    }
+}
+
+/// A page renders as the `Export` resource: its withheld members by page
+/// position, its state, claim, cursor and every digest in hex.
+#[test]
+fn a_degraded_page_renders_as_the_export_resource() {
+    let page = degraded_page();
+    let resource = export_resource(&page).ok_or("the page renders").must();
+    let id = page.export_id.to_string();
+    assert_eq!(
+        resource["schema_id"],
+        "urn:pigloros:gateway:v1:schema:export"
+    );
+    assert_eq!(resource["id"], id);
+    assert_eq!(resource["generation"], 3);
+    assert_eq!(
+        resource["provenance"],
+        json!({"digest": hex_of([7; 32]), "origin": "host-derived"})
+    );
+    assert_eq!(
+        resource["mode_profile"],
+        json!({
+            "profile_kind": "gateway-mode-v1",
+            "mode_profile_id": "gateway-mode-local-v1",
+            "mode": "local",
+            "mode_profile_digest": LOCAL_DIGEST,
+            "binding_epoch": 2,
+        })
+    );
+    assert_eq!(
+        resource["execution_profile"],
+        json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
+    );
+    assert_eq!(
+        resource["availability"],
+        json!({
+            "state": "partial",
+            "withheld": [{"member": "/members/0/digest", "reason": "deleted"}],
+        })
+    );
+    assert_eq!(resource["include"], json!(["events", "revisions"]));
+    assert_eq!(resource["state"], "degraded");
+    assert_eq!(
+        resource["repro_manifest"],
+        json!({
+            "digest": hex_of([8; 32]),
+            "byte_size": 99,
+            "signature": "unsigned",
+            "replay_claim": "unverifiable-artifacts-missing",
+        })
+    );
+    assert_eq!(resource["member_count"], 8);
+    assert_eq!(resource["next_cursor"], format!("e1.{id}.3.6"));
+    assert_eq!(resource["replay_claim"], "unverifiable-artifacts-missing");
+    assert_eq!(
+        resource["external_copy_disclosure"],
+        "copies-outside-pigloros-cannot-be-recalled"
+    );
+    let produced = |epoch: u64| {
+        json!({
+            "mode_profile_id": "gateway-mode-local-v1",
+            "mode_profile_digest": LOCAL_DIGEST,
+            "binding_epoch": epoch,
+        })
+    };
+    assert_eq!(
+        resource["produced_under_mode_profiles"],
+        json!([produced(1), produced(2)])
+    );
+    assert_eq!(
+        resource["members"],
+        json!([
+            {
+                "index": 4,
+                "class": "events",
+                "ref": hex_of([5; 32]),
+                "media_type": "application/cbor",
+                "digest": null,
+                "byte_size": null,
+                "state": "evidence-missing",
+                "replay_claim": "unverifiable-artifacts-missing",
+                "optionality": "required",
+            },
+            {
+                "index": 5,
+                "class": "revisions",
+                "ref": hex_of([6; 32]),
+                "media_type": "application/cbor",
+                "digest": hex_of([9; 32]),
+                "byte_size": 12,
+                "state": "structural-only",
+                "replay_claim": "structural-only",
+                "optionality": "required",
+            },
+        ])
+    );
+}
+
+/// The last page has no cursor, an export without a withheld member is
+/// available, and a binding of no compiled profile cannot be rendered.
+#[test]
+fn a_last_page_has_no_cursor_and_an_unknown_binding_is_refused() {
+    let mut page = degraded_page();
+    page.next = None;
+    page.members.remove(0);
+    page.lifecycle = SubjectExportLifecycleV1::Exported;
+    let resource = export_resource(&page).ok_or("the page renders").must();
+    assert_eq!(resource["next_cursor"], Value::Null);
+    assert_eq!(resource["state"], "exported");
+    assert_eq!(
+        resource["availability"],
+        json!({"state": "available", "withheld": []})
+    );
+    let mut unknown_mode = page.clone();
+    unknown_mode.mode_profile = record(1, [0; 32]);
+    assert_eq!(export_resource(&unknown_mode), None);
+    let mut unknown_produced = page;
+    unknown_produced.produced_under = vec![local_record(1), record(2, [0; 32])];
+    assert_eq!(export_resource(&unknown_produced), None);
+}
+
+/// The withheld entries name each member without evidence by its position
+/// in the page, not by its index in the export.
+#[test]
+fn withheld_members_are_named_by_page_position() {
+    let missing = |index| {
+        item(
+            index,
+            SubjectExportClassV1::Events,
+            None,
+            ArtifactRedactionStateV1::EvidenceMissing,
+            ErasureReplayClaimV1::UnverifiableArtifactsMissing,
+        )
+    };
+    let present = item(
+        1,
+        SubjectExportClassV1::Events,
+        Some(content(1, 1)),
+        ArtifactRedactionStateV1::None,
+        ErasureReplayClaimV1::Exact,
+    );
+    assert_eq!(
+        export_withheld(&[present, missing(2), present, missing(4)]),
+        [
+            json!({"member": "/members/1/digest", "reason": "deleted"}),
+            json!({"member": "/members/3/digest", "reason": "deleted"}),
+        ]
+    );
+    assert!(export_withheld(&[present]).is_empty());
+}
+
+/// An export is admitted, retried byte for byte, read, paged and delivered
+/// over HTTP on the production composition.
+#[tokio::test]
+async fn an_export_is_admitted_retried_read_and_delivered() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let body = request_of(&json!(["events"]));
+    let created = create(&served.app, "k-1", &body).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED);
+    assert_eq!(created.headers[header::CACHE_CONTROL], "no-store");
+    let id = export_id_of(&created);
+    let receipt = created.json();
+    assert_eq!(
+        receipt["schema_id"],
+        "urn:pigloros:gateway:v1:schema:admission-receipt"
+    );
+    assert_eq!(receipt["operation_id"], id);
+    assert_eq!(receipt["state"], "admitted");
+    assert_eq!(receipt["operation_url"], format!("/v1/me/exports/{id}"));
+    assert_eq!(
+        receipt["idempotency_key_digest"],
+        hex_of(*blake3::hash(b"k-1").as_bytes())
+    );
+    assert_eq!(receipt["bound_inputs"]["mode_profile"], LOCAL_DIGEST);
+    assert_eq!(
+        receipt["bound_inputs"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(3)
+    );
+    let retried = create(&served.app, "k-1", &body).await;
+    assert_eq!(retried.status, StatusCode::ACCEPTED);
+    assert_eq!(retried.body, created.body);
+
+    let page = get(&served.app, &format!("/v1/me/exports/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
+    let page = page.json();
+    assert_eq!(page["id"], id);
+    assert_eq!(page["generation"], 0);
+    assert_eq!(page["state"], "exported");
+    assert_eq!(page["include"], json!(["events"]));
+    assert_eq!(page["member_count"], 2);
+    assert_eq!(page["next_cursor"], Value::Null);
+    assert_eq!(page["replay_claim"], "exact");
+    assert_eq!(page["produced_under_mode_profiles"], json!([]));
+    assert_eq!(page["mode_profile"]["mode_profile_digest"], LOCAL_DIGEST);
+    assert_eq!(page["availability"]["state"], "available");
+    let members = page["members"].as_array().ok_or("members").must();
+    assert_eq!(members.len(), 2);
+    assert_eq!(
+        (members[0]["index"].clone(), members[0]["class"].clone()),
+        (json!(0), json!("repro-manifest"))
+    );
+    assert_eq!(
+        (members[1]["index"].clone(), members[1]["class"].clone()),
+        (json!(1), json!("events"))
+    );
+    assert_eq!(page["repro_manifest"]["digest"], members[0]["digest"]);
+    assert_eq!(page["repro_manifest"]["byte_size"], members[0]["byte_size"]);
+    for (index, member) in members.iter().enumerate() {
+        assert_eq!(member["state"], "none");
+        assert_eq!(member["replay_claim"], "exact");
+        let delivered = get(&served.app, &format!("/v1/me/exports/{id}/members/{index}")).await;
+        assert_eq!(delivered.status, StatusCode::OK);
+        assert_eq!(delivered.headers[header::CONTENT_TYPE], "application/cbor");
+        assert_eq!(delivered.headers[header::CACHE_CONTROL], "no-store");
+        let digest = if index == 0 {
+            export_manifest_digest_v1(&delivered.body)
+        } else {
+            export_member_digest_v1(&delivered.body)
+        };
+        assert_eq!(member["digest"], hex_of(digest));
+        assert_eq!(member["byte_size"], delivered.body.len());
+    }
+
+    let second = get(
+        &served.app,
+        &format!("/v1/me/exports/{id}?cursor=e1.{id}.0.1"),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK);
+    let second = second.json();
+    assert_eq!(second["members"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second["members"][0]["index"], 1);
+    assert_eq!(second["next_cursor"], Value::Null);
+    finish(&served).await;
+    drop(served);
+}
+
+/// A cursor of another export is refused before the authority decision, so a
+/// Principal without the grant gets the `400`, while a cursor of its own
+/// export reaches the decision and is `403`.
+#[tokio::test]
+async fn a_foreign_cursor_is_refused_before_the_authority_decision() {
+    let directory = tempfile::tempdir().must();
+    let served = served_with(
+        &directory,
+        &["timeline"],
+        true,
+        &[
+            GatewayOperationV1::CREATE_TIMELINE,
+            GatewayOperationV1::READ_SESSION,
+        ],
+    )
+    .await;
+    let foreign = get(
+        &served.app,
+        &format!("/v1/me/exports/{UNKNOWN_EXPORT}?cursor=e1.{EXPORTS_OTHER}.0.1"),
+    )
+    .await;
+    assert_eq!(
+        (foreign.status, foreign.code()),
+        (StatusCode::BAD_REQUEST, json!("invalid-request"))
+    );
+    let own = get(
+        &served.app,
+        &format!("/v1/me/exports/{UNKNOWN_EXPORT}?cursor=e1.{UNKNOWN_EXPORT}.0.1"),
+    )
+    .await;
+    assert_eq!(
+        (own.status, own.code()),
+        (StatusCode::FORBIDDEN, json!("unauthorized"))
+    );
+    finish(&served).await;
+    drop(served);
+}
+
+/// A stale or foreign cursor and every malformed path or query are refused
+/// as the contract states.
+#[tokio::test]
+async fn a_cursor_or_path_outside_the_contract_is_refused() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let created = create(&served.app, "k-1", &request_of(&json!(["events"]))).await;
+    let id = export_id_of(&created);
+    let page = |query: String| {
+        let app = served.app.clone();
+        let uri = format!("/v1/me/exports/{id}{query}");
+        async move { get(&app, &uri).await }
+    };
+    let stale = page(format!("?cursor=e1.{id}.1.1")).await;
+    assert_eq!(
+        (stale.status, stale.code()),
+        (StatusCode::CONFLICT, json!("append-conflict"))
+    );
+    let beyond = page(format!("?cursor=e1.{id}.0.2")).await;
+    assert_eq!(
+        (beyond.status, beyond.code()),
+        (StatusCode::BAD_REQUEST, json!("invalid-request"))
+    );
+    let foreign = page(format!("?cursor=e1.{UNKNOWN_EXPORT}.0.1")).await;
+    assert_eq!(
+        (foreign.status, foreign.code()),
+        (StatusCode::BAD_REQUEST, json!("invalid-request"))
+    );
+    for query in [
+        "?limit=1",
+        "?cursor=",
+        "?cursor=e1.x.0.1",
+        "?cursor=e1.0.0.1",
+    ] {
+        let refused = page(query.to_owned()).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    for uri in [
+        "/v1/me/exports/not-a-ulid".to_owned(),
+        "/v1/me/exports/not-a-ulid/members/0".to_owned(),
+        format!("/v1/me/exports/{id}/members/abc"),
+        format!("/v1/me/exports/{id}/members/01"),
+        format!("/v1/me/exports/{id}/members/-1"),
+        format!("/v1/me/exports/{id}/members/1024"),
+    ] {
+        let refused = get(&served.app, &uri).await;
+        assert_eq!(
+            (refused.status, refused.code()),
+            (StatusCode::BAD_REQUEST, json!("invalid-request")),
+            "{uri}"
+        );
+    }
+    let unknown = get(&served.app, &format!("/v1/me/exports/{UNKNOWN_EXPORT}")).await;
+    assert_eq!(
+        (unknown.status, unknown.code()),
+        (StatusCode::NOT_FOUND, json!("not-found-or-unavailable"))
+    );
+    for uri in [
+        format!("/v1/me/exports/{UNKNOWN_EXPORT}/members/0"),
+        format!("/v1/me/exports/{id}/members/2"),
+        format!("/v1/me/exports/{id}/members/1023"),
+    ] {
+        let missing = get(&served.app, &uri).await;
+        assert_eq!(
+            (missing.status, missing.code()),
+            (StatusCode::NOT_FOUND, json!("not-found-or-unavailable")),
+            "{uri}"
+        );
+    }
+    let unauthenticated = call(
+        &served.app,
+        "GET",
+        &format!("/v1/me/exports/{id}"),
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+    finish(&served).await;
+    drop(served);
+}
+
+/// A create body outside the schema is refused before the authority
+/// decision, and a key reused for another request is a conflict.
+#[tokio::test]
+async fn a_create_request_outside_the_contract_is_refused() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let events = request_of(&json!(["events"]));
+    let mut unacknowledged = events.clone();
+    unacknowledged["external_copy_acknowledged"] = json!(false);
+    let mut other_version = events.clone();
+    other_version["schema_version"] = json!(2);
+    for (key, body, status, code) in [
+        ("k-1", &unacknowledged, 400, "invalid-request"),
+        ("k-1", &other_version, 400, "unsupported-version"),
+        (
+            "k-1",
+            &request_of(&json!(["trace"])),
+            400,
+            "invalid-request",
+        ),
+    ] {
+        let refused = create(&served.app, key, body).await;
+        assert_eq!(refused.status.as_u16(), status, "{body}");
+        assert_eq!(refused.code(), code, "{body}");
+    }
+    let malformed = call(
+        &served.app,
+        "POST",
+        EXPORTS,
+        Some("k-1"),
+        Some("{".to_owned()),
+        true,
+    )
+    .await;
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    let keyless = call(
+        &served.app,
+        "POST",
+        EXPORTS,
+        None,
+        Some(events.to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        (keyless.status, keyless.code()),
+        (StatusCode::BAD_REQUEST, json!("invalid-request"))
+    );
+    let created = create(&served.app, "k-1", &events).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED);
+    let conflict = create(&served.app, "k-1", &request_of(&json!(["revisions"]))).await;
+    assert_eq!(
+        (conflict.status, conflict.code()),
+        (StatusCode::CONFLICT, json!("idempotency-conflict"))
+    );
+    let revisions = create(&served.app, "k-2", &request_of(&json!(["revisions"]))).await;
+    assert_eq!(
+        (revisions.status, revisions.code()),
+        (StatusCode::CONFLICT, json!("incompatible-profile"))
+    );
+    finish(&served).await;
+    drop(served);
+}
+
+/// A consent that does not govern `export.create`, one without
+/// `export_permitted` and a Principal without the grant are refused.
+#[tokio::test]
+async fn a_create_request_needs_its_grant_and_its_consent() {
+    let body = request_of(&json!(["events"]));
+    let cases: [(&[&str], bool, &[GatewayOperationV1], &str); 3] = [
+        (&["timeline"], true, &EXPORT_GRANTS, "consent-invalid"),
+        (&["export"], false, &EXPORT_GRANTS, "consent-invalid"),
+        (
+            &["timeline"],
+            true,
+            &[
+                GatewayOperationV1::CREATE_TIMELINE,
+                GatewayOperationV1::READ_SESSION,
+            ],
+            "unauthorized",
+        ),
+    ];
+    for (categories, permitted, grants, code) in cases {
+        let directory = tempfile::tempdir().must();
+        let served = served_with(&directory, categories, permitted, grants).await;
+        let refused = create(&served.app, "k-1", &body).await;
+        assert_eq!(
+            (refused.status, refused.code()),
+            (StatusCode::FORBIDDEN, json!(code)),
+            "{categories:?} {permitted}"
+        );
+        finish(&served).await;
+        drop(served);
+    }
+}
+
+/// A revoked consent stops creation and delivery and leaves the status read
+/// answered.
+#[tokio::test]
+async fn a_revoked_consent_stops_creation_and_delivery_not_the_status() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let created = create(&served.app, "k-1", &request_of(&json!(["events"]))).await;
+    let id = export_id_of(&created);
+    let revoked = call(
+        &served.app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some("revoke"),
+        Some(json!({"consent_ref": served.consent}).to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(revoked.status, StatusCode::CREATED);
+    let fresh = create(&served.app, "k-2", &request_of(&json!(["events"]))).await;
+    assert_eq!(
+        (fresh.status, fresh.code()),
+        (StatusCode::FORBIDDEN, json!("revoked"))
+    );
+    let status = get(&served.app, &format!("/v1/me/exports/{id}")).await;
+    assert_eq!(status.status, StatusCode::OK);
+    let member = get(&served.app, &format!("/v1/me/exports/{id}/members/1")).await;
+    assert_eq!(
+        (member.status, member.code()),
+        (StatusCode::FORBIDDEN, json!("revoked"))
+    );
+    finish(&served).await;
+    drop(served);
+}
+
+/// While another build holds the store-wide slot, every route answers the
+/// retryable `429` without `Retry-After`, and an exact retry builds nothing.
+#[tokio::test]
+async fn a_busy_build_slot_is_a_retryable_429() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let body = request_of(&json!(["events"]));
+    let created = create(&served.app, "k-1", &body).await;
+    let id = export_id_of(&created);
+    let slot = ExportBuildSlotV1::take_export_build_slot(&served.gateway.subject_exports.building)
+        .ok_or("the slot is free")
+        .must();
+    let busy = [
+        create(&served.app, "k-2", &body).await,
+        get(&served.app, &format!("/v1/me/exports/{id}")).await,
+        get(&served.app, &format!("/v1/me/exports/{id}/members/1")).await,
+    ];
+    for reply in &busy {
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(reply.code(), "resource-limit-exceeded");
+        assert_eq!(reply.json()["retryable"], true);
+        assert!(!reply.headers.contains_key(header::RETRY_AFTER));
+    }
+    let retried = create(&served.app, "k-1", &body).await;
+    assert_eq!(retried.body, created.body);
+    drop(slot);
+    assert_eq!(
+        get(&served.app, &format!("/v1/me/exports/{id}"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    finish(&served).await;
+    drop(served);
+}
+
+/// The build bounds answer their problems on the wire: a passed deadline is
+/// the retryable `504` and a size refusal the permanent `409`.
+#[tokio::test]
+async fn the_build_bounds_answer_their_problems_over_http() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let body = request_of(&json!(["events"]));
+    let limited = |limits: ExportLimitsV1| {
+        let gateway = served
+            .gateway
+            .clone()
+            .with_subject_export_limits_for_test(limits);
+        router(AppState {
+            gateway,
+            ledger_view: LedgerView::default(),
+            ledger_write: LedgerWriteMode::Disabled,
+        })
+    };
+    let late = limited(ExportLimitsV1 {
+        build_budget: Duration::ZERO,
+        ..ExportLimitsV1::SERVED
+    });
+    let timed_out = create(&late, "k-1", &body).await;
+    assert_eq!(
+        (timed_out.status, timed_out.code()),
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            json!("temporarily-unavailable")
+        )
+    );
+    assert_eq!(timed_out.json()["retryable"], true);
+    let small = limited(ExportLimitsV1 {
+        data_members: 0,
+        ..ExportLimitsV1::SERVED
+    });
+    let too_large = create(&small, "k-1", &body).await;
+    assert_eq!(
+        (too_large.status, too_large.code()),
+        (StatusCode::CONFLICT, json!("resource-limit-exceeded"))
+    );
+    assert_eq!(too_large.json()["retryable"], false);
+    drop((late, small));
+    finish(&served).await;
+    drop(served);
+}
+
+/// The served limits the contract states are the Gateway's own constants.
+#[test]
+fn the_contract_limits_are_the_gateway_constants() {
+    let path = format!(
+        "{}/../../contracts/gateway/v1/openapi.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let contract: Value = serde_json::from_str(&std::fs::read_to_string(path).must()).must();
+    let limit = |name: &str| contract["x-pigloros-limits"][name]["value"].clone();
+    let served = ExportLimitsV1::SERVED;
+    assert_eq!(limit("export_members"), served.data_members + 1);
+    assert_eq!(limit("export_bytes"), served.bytes);
+    assert_eq!(limit("export_member_bytes"), served.bytes);
+    assert_eq!(limit("export_read_bytes"), served.read_bytes);
+    assert_eq!(limit("export_mode_profiles"), served.mode_profiles);
+    assert_eq!(limit("exports_per_store"), served.exports);
+    assert_eq!(limit("exports_per_minute"), served.per_minute);
+    assert_eq!(limit("export_builds_in_flight"), 1);
+    assert_eq!(served.build_budget, Duration::from_secs(2));
+    assert_eq!(MAX_MEMBER_INDEX + 1, 1024);
+    assert_eq!(limit("export_members"), MAX_MEMBER_INDEX + 1);
+}
+
+/// The three grants are the operations the contract names, keyed by their
+/// own resources; only the status read is consent-exempt.
+#[test]
+fn the_export_grants_are_keyed_and_only_the_status_is_exempt() {
+    let grants = [
+        (
+            GatewayOperationV1::CREATE_EXPORT,
+            "export.create",
+            "export",
+            "create",
+            "operation",
+        ),
+        (
+            GatewayOperationV1::READ_EXPORT,
+            "export.read",
+            "export.status",
+            "read",
+            "read",
+        ),
+        (
+            GatewayOperationV1::READ_EXPORT_MEMBER,
+            "export.member.read",
+            "export.member",
+            "read",
+            "read",
+        ),
+    ];
+    for (operation, name, resource, action, purpose) in grants {
+        assert_eq!(
+            (
+                operation.name(),
+                operation.resource(),
+                operation.action(),
+                operation.purpose()
+            ),
+            (name, resource, action, purpose)
+        );
+        assert!(GatewayOperationV1::ALL.contains(&operation), "{name}");
+    }
+    assert!(!GatewayOperationV1::CREATE_EXPORT.consent_exempt());
+    assert!(GatewayOperationV1::READ_EXPORT.consent_exempt());
+    assert!(!GatewayOperationV1::READ_EXPORT_MEMBER.consent_exempt());
+}

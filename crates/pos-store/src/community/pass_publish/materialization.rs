@@ -46,8 +46,9 @@ use super::{key_id, PreparedReserveV1};
 /// the batch, the installed profile and the pass quote, the role, decision, scope and
 /// multiplicity of the cohort keys, and the catalogue rows of retained CES1s. It cannot
 /// recompute the token's `additions`, `graph`, `scope` and `scope_reference`, the fields
-/// derived from the planner and the authority decisions, or a retained CES1's horizon;
-/// the caller must derive and check those.
+/// derived from the planner and the authority decisions; the caller must derive and check
+/// those. It reads each retained CES1's horizon from the admission a committed Reserve of
+/// the Timeline stored, and judges it against the pass's.
 ///
 /// No CNT1 or counter row is sealed here.
 pub struct CommunityObservationPublicationV1 {
@@ -115,10 +116,13 @@ impl MemoryCommunityDomainV1 {
     /// scope set and cover, a role held twice or missing, source scopes that are not
     /// the CSB1's members and the batch's CES1 scopes, and a retained CES1 whose
     /// catalogue row is of another class or digest. `EvidenceUnavailable` for a CAU1 or
-    /// a COA1 of another inventory generation, a retained CES1 nobody catalogued and a
+    /// a COA1 of another inventory generation, a retained CES1 nobody catalogued, and a
     /// Timeline without pass state. The facts, keys and scopes and the coordinates and
     /// `M_id` of the sealed records are checked before the evidence that moved or is
-    /// gone, which comes before the rest of their content. `StaleFrontier` (the
+    /// gone, which comes before the rest of their content. The retained CES1 horizons
+    /// are checked last: `EvidenceUnavailable` for a CES1 no committed Reserve of the
+    /// Timeline admitted, `InvalidBinding` for a claimed horizon other than the stored
+    /// one, `EvidenceExpired` for a stored horizon below the pass's. `StaleFrontier` (the
     /// extractor's) for a head that is not the CRI1's expected head, and the
     /// extractor's other refusals. The codec's refusal for a sealed CSB1, CPV1 or CAU1
     /// that is not a record.
@@ -162,8 +166,8 @@ impl MemoryCommunityDomainV1 {
     /// codec's refusal for bytes that are not the record), the counts, sealed evidence,
     /// cohort keys and source scopes, the sealed records' coordinates and `M_id`, the
     /// evidence that moved or is gone (the inventory generation, the catalogued retained
-    /// CES1s), then the rest of the sealed records' content. The CPE1's
-    /// `authority_request_digest` it derives is the extractor's.
+    /// CES1s), the rest of the sealed records' content, then the retained CES1 horizons.
+    /// The CPE1's `authority_request_digest` it derives is the extractor's.
     pub(super) fn check_publication(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
@@ -178,6 +182,7 @@ impl MemoryCommunityDomainV1 {
         Self::check_coordinates(staged, observation, (&sealed, &expected, minted.reference))
             .and_then(|()| self.check_unavailable(staged, observation, &sealed))
             .and_then(|()| self.check_content(staged, (profile, observation), &sealed))
+            .and_then(|()| self.check_retained_horizon(staged, observation))
             .map(|()| request)
     }
 
@@ -369,6 +374,51 @@ impl MemoryCommunityDomainV1 {
         } else {
             Err(Error::EvidenceUnavailable)
         }
+    }
+
+    /// Every retained CES1 outlives the pass: its horizon, as the admission a
+    /// committed Reserve of the Timeline stored it, is at least the pass's.
+    ///
+    /// # Errors
+    /// Returns `EvidenceUnavailable` for a CES1 no committed Reserve of the Timeline
+    /// admitted, `InvalidBinding` for a claimed horizon other than the stored one and
+    /// `EvidenceExpired` for a stored horizon below the pass's.
+    fn check_retained_horizon(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        observation: &CommunityObservationPublicationV1,
+    ) -> Result<(), Error> {
+        let horizon = staged.record.reserved.generation_horizon_micros;
+        observation
+            .retained_sources
+            .iter()
+            .try_for_each(|retained| {
+                let stored = self
+                    .stored_horizon(staged.key.0, retained)
+                    .ok_or(Error::EvidenceUnavailable)?;
+                ensure(stored == retained.evidence_not_after_micros)?;
+                if stored < horizon {
+                    Err(Error::EvidenceExpired)
+                } else {
+                    Ok(())
+                }
+            })
+    }
+
+    /// The horizon of the admission a committed Reserve of `timeline` stored for the
+    /// retained CES1's registration.
+    fn stored_horizon(
+        &self,
+        timeline: TimelineId,
+        retained: &CommunityRetainedSourceV1,
+    ) -> Option<u64> {
+        self.reserve_publications
+            .iter()
+            .filter(|((owner, _), _)| *owner == timeline)
+            .flat_map(|(_, committed)| committed.admissions.iter())
+            .map(CommunityArtifactAdmissionV1::as_input)
+            .find(|admitted| admitted.registration_address == retained.edge.registration_address)
+            .map(|admitted| admitted.evidence_not_after_micros)
     }
 
     /// Every CES1 the closure already holds is catalogued under this `(T, G)` owner

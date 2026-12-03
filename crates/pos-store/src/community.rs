@@ -52,7 +52,8 @@ pub use extractor::{
     prepare_community_artifact_batch_v1, prepare_community_pass_control_batch_v1,
     CommunityArtifactBatchFormV1, CommunityArtifactBatchInputV1, CommunityArtifactBatchV1,
     CommunityArtifactRecordInputV1, CommunityControlBatchInputV1, CommunityObservationBatchInputV1,
-    CommunityPassControlBatchInputV1, CommunityRetainedSourceV1,
+    CommunityPassBatchInputV1, CommunityPassControlBatchInputV1, CommunityRetainedRecordV1,
+    CommunityRetainedSourceV1,
 };
 #[cfg(target_os = "linux")]
 pub use initialize::{
@@ -75,10 +76,12 @@ pub use native_graph::{
     CommunityAssembledRecordV1, CommunityInitializationGraphInputV1,
     CommunityInitializationGraphV1, CommunityInitializationMemberV1,
 };
+#[cfg(target_os = "linux")]
+pub use observation::CommunityMintedReserveV1;
 pub use observation::{
     prepare_community_observation_v1, CommunityObservationAuthorityInputV1,
     CommunityObservationAuthorityV1, CommunityObservationBindingsV1,
-    CommunityObservationConsumerV1, CommunityObservationEventV1,
+    CommunityObservationConsumerV1, CommunityObservationCutV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationGroupV1, CommunityObservationInstallationV1,
     CommunityObservationMaterializationInputV1, CommunityObservationMaterializationV1,
@@ -124,13 +127,14 @@ pub use pass_record::{
 #[cfg(target_os = "linux")]
 pub use pass_seal::{
     CommunityAnnotationPlanV1, CommunitySealCandidateV1, CommunitySealInputV1,
-    CommunitySealInvocationV1, CommunitySealedPassV1, CommunityStagedSealV1,
+    CommunitySealInvocationV1, CommunitySealRetainedV1, CommunitySealedPassV1,
+    CommunityStagedSealV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_writer::{
     community_reserve_selection_v1, CommunityCommitInputV1, CommunityMintedObservationV1,
-    CommunityObservationCutV1, CommunityReserveInputV1, CommunityReservePassFactsV1,
-    CommunityStagedAbortV1, CommunityStagedCommitV1, CommunityStagedReserveV1,
+    CommunityReserveInputV1, CommunityReservePassFactsV1, CommunityStagedAbortV1,
+    CommunityStagedCommitV1, CommunityStagedReserveV1,
 };
 pub use planner::{
     CommunityInitializationAuthorityV1, CommunityInitializationBindingsV1,
