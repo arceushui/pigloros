@@ -157,9 +157,10 @@ pub(crate) const fn policy(
     }
 }
 
-fn seed<const N: usize>(label: &str) -> [u8; N] {
+fn seed<const N: usize>(subject_id: EntityId, label: &str) -> [u8; N] {
     let mut bytes = [0; N];
     blake3::Hasher::new()
+        .update(&subject_id.inner().to_bytes())
         .update(label.as_bytes())
         .finalize_xof()
         .fill(&mut bytes);
@@ -167,20 +168,20 @@ fn seed<const N: usize>(label: &str) -> [u8; N] {
 }
 
 fn grant_subkey(subject_id: EntityId) -> TestResult<SubjectSubkeyV1> {
-    let root = SubjectRootKeyV1::from_bytes(seed("root"));
+    let root = SubjectRootKeyV1::from_bytes(seed(subject_id, "root"));
     let wrap = SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
             subject_id,
             epoch: 1,
             rp_id: "localhost".to_owned(),
-            credential_id: seed::<16>("credential").to_vec(),
-            prf_input: seed("prf-input"),
-            wrap_salt: seed("wrap-salt"),
-            subkey_salt: seed("subkey-salt"),
-            wrap_nonce: seed("wrap-nonce"),
+            credential_id: seed::<16>(subject_id, "credential").to_vec(),
+            prf_input: seed(subject_id, "prf-input"),
+            wrap_salt: seed(subject_id, "wrap-salt"),
+            subkey_salt: seed(subject_id, "subkey-salt"),
+            wrap_nonce: seed(subject_id, "wrap-nonce"),
         },
         &root,
-        &SubjectPrfOutputV1::from_bytes(seed("prf-output")),
+        &SubjectPrfOutputV1::from_bytes(seed(subject_id, "prf-output")),
     )?;
     Ok(wrap.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?)
 }
