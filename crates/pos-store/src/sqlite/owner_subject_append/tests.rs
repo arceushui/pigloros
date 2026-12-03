@@ -885,6 +885,12 @@ fn encryption_only_registry(_: &Seed) -> TestResult<KeyRegistryStateV1> {
     Ok(registry)
 }
 
+fn other_material_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let (key, _) = generate_keypair();
+    let other = (SigningKeyMaterial::new(key), seed.owner.1);
+    seeded_registry(&other, &seed.gateway)
+}
+
 fn replace_registry(seed: &mut Seed, registry_of: RegistryOf) -> TestResult {
     let registry = registry_of(seed)?;
     seed.store.conn.execute_batch("DELETE FROM key_registry")?;
@@ -942,7 +948,8 @@ fn a_registry_without_this_epochs_exact_keys_refuses_and_appends_nothing() -> Te
     commits_with_registry(full_registry)?;
     refused_as_not_active(signing_only_registry)?;
     refused_as_not_active(other_root_registry)?;
-    refused_as(encryption_only_registry, (Refusal::AppendRefused, 2))
+    refused_as(encryption_only_registry, (Refusal::AppendRefused, 2))?;
+    refused_as(other_material_registry, (Refusal::AppendRefused, 2))
 }
 
 #[test]
