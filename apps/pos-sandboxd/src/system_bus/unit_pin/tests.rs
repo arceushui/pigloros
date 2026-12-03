@@ -748,17 +748,35 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
 /// A manager that never answers leaves the control process unreadable once the bound passes.
 #[tokio::test]
 async fn a_silent_manager_leaves_the_control_process_unreadable() -> TestResult {
-    let fixture = Fixture::new(&["deactivating"]).await?;
+    let unit = TransientServiceUnitName::from_attempt_id([1; 16])?;
     let (_server, client) = peer_connections(|server| server).await?;
     let unserved = SystemdTransientUnitTransport { connection: client };
     let started = Instant::now();
-    assert_eq!(
-        unserved
-            .control_pid_within(fixture.unit(), Duration::from_millis(50))
-            .await,
-        None
-    );
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        unserved.control_pid_within(&unit, Duration::from_millis(50)),
+    )
+    .await?;
+    assert_eq!(read, None);
     assert!(started.elapsed() >= Duration::from_millis(50));
+    Ok(())
+}
+
+/// A manager that never answers the release fails it once the bound passes.
+#[tokio::test]
+async fn a_silent_manager_fails_the_release_of_the_pin() -> TestResult {
+    let unit = TransientServiceUnitName::from_attempt_id([1; 16])?;
+    let (_server, client) = peer_connections(|server| server).await?;
+    let unserved = SystemdTransientUnitTransport { connection: client };
+    let released = tokio::time::timeout(
+        Duration::from_secs(5),
+        unserved.unpin_within(&unit, Duration::from_millis(50)),
+    )
+    .await?;
+    assert!(matches!(
+        released,
+        Err(SystemdTransientUnitTransportError::UnitUnref(_))
+    ));
     Ok(())
 }
 

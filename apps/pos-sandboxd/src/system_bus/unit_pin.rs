@@ -34,8 +34,11 @@ use crate::{
 const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
 /// How often an unsettled unit's result is read again.
 const SETTLE_POLL: Duration = Duration::from_millis(10);
-/// How long the manager has to answer the reads of the held unit's control process.
+/// How long the manager has to answer the reads of the held unit's control process; a caller
+/// under a shorter bound cuts the read off first.
 const CONTROL_PID_READ_BOUND: Duration = Duration::from_secs(2);
+/// How long the manager has to answer the release of the unit's reference.
+const UNPIN_BOUND: Duration = Duration::from_secs(1);
 
 type TransportResult<T> = Result<T, SystemdTransientUnitTransportError>;
 
@@ -73,6 +76,21 @@ impl SystemdTransientUnitTransport {
     /// Release the unit's reference.
     pub(crate) async fn unpin(&self, unit: &TransientServiceUnitName) -> TransportResult<()> {
         unpin_with(ManagerProxy::new(&self.connection).await, unit).await
+    }
+
+    /// Release the unit's reference, which fails when the manager does not answer within `bound`.
+    async fn unpin_within(
+        &self,
+        unit: &TransientServiceUnitName,
+        bound: Duration,
+    ) -> TransportResult<()> {
+        tokio::time::timeout(bound, self.unpin(unit))
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(SystemdTransientUnitTransportError::UnitUnref(
+                    zbus::Error::Failure("the manager did not answer".to_owned()),
+                ))
+            })
     }
 
     /// The unit's activation time, then the bound cgroup's baseline counters
@@ -174,7 +192,7 @@ impl SystemdTransientUnitTransport {
         );
         let work_after = work_after.or_else(read_work);
         let service = self.settled_result(started, settle_by).await;
-        let unpinned = self.unpin(unit).await;
+        let unpinned = self.unpin_within(unit, UNPIN_BOUND).await;
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 

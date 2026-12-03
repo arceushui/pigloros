@@ -1577,7 +1577,7 @@ where
         Some(killed) => {
             // SIGKILL ran during the join.
             if !killed {
-                let held = host.control_pid(unit).await;
+                let held = held_process(host, unit, Instant::now() + bounds.call).await;
                 finish_kill(host, unit, Some(cgroup), held, bounds.call).await;
             }
             Finish::Watchdog { killed }
@@ -1686,6 +1686,19 @@ where
     within(call, async { host.stop(unit.clone()).await.ok() }).await;
 }
 
+/// The stop-post control process of the held unit; unreadable when the host does not answer by
+/// `deadline`.
+async fn held_process<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    deadline: Instant,
+) -> Option<NonZeroU32>
+where
+    H: UnitHost + Sync,
+{
+    until(deadline, host.control_pid(unit)).await.flatten()
+}
+
 /// Poll until the cgroup holds nothing but the unit's stop-post control process (`true`) or
 /// `deadline` passes (`false`). With `reap`, every other process is killed meanwhile.
 async fn wait_cgroup_empty<H>(
@@ -1699,7 +1712,7 @@ where
     H: UnitHost + Sync,
 {
     loop {
-        let held = host.control_pid(unit).await;
+        let held = held_process(host, unit, deadline).await;
         if cgroup
             .is_empty_except(held)
             .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?
@@ -1799,7 +1812,7 @@ where
 {
     let killed = sigkill_main(host, unit, call).await;
     if !killed {
-        let held = host.control_pid(unit).await;
+        let held = held_process(host, unit, Instant::now() + call).await;
         finish_kill(host, unit, Some(cgroup), held, call).await;
     }
     killed

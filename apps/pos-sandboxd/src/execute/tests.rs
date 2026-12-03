@@ -106,6 +106,7 @@ enum Fault {
     HangBind,
     HangKill,
     HangStop,
+    HangControlPid,
     /// A kill or stop is acknowledged, but the unit's tasks linger.
     Lingering,
     /// A task keeps the attempt cgroup populated after the adapter is done, until a kill or stop.
@@ -663,7 +664,12 @@ impl UnitHost for FakeHost {
         &self,
         _unit_name: &TransientServiceUnitName,
     ) -> impl Future<Output = Option<NonZeroU32>> + Send {
-        std::future::ready(self.hold)
+        let hang = self.faulty(Fault::HangControlPid);
+        let hold = self.hold;
+        async move {
+            hang_if(hang).await;
+            hold
+        }
     }
 
     fn kill(
@@ -2224,6 +2230,26 @@ async fn the_units_stop_pass_ends_the_children_of_a_killed_main_process() -> Tes
     assert_eq!(scenario.host.observed().kill_signal, Some(9));
     assert_eq!(scenario.cgroup_kills(), 0);
     assert!(execution.cgroup.is_empty_except(None)?);
+    Ok(())
+}
+
+/// A host that never answers the control process read leaves it unreadable at the deadline.
+#[tokio::test]
+async fn a_silent_host_leaves_the_control_process_unreadable() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.faults.push(Fault::HangControlPid);
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let read =
+        tokio::time::timeout(Duration::from_secs(5), held_process(&host, &unit, deadline)).await?;
+    assert_eq!(read, None);
+    host.faults.clear();
+    assert_eq!(
+        held_process(&host, &unit, Instant::now() + Duration::from_secs(1)).await,
+        NonZeroU32::new(7)
+    );
     Ok(())
 }
 
