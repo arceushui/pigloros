@@ -22,8 +22,6 @@
 //!
 //! [`TerminationFacts::classify`]: pos_reference::sandbox_provider_protocol::TerminationFacts::classify
 
-use std::io::Write;
-
 use pos_reference::sandbox_provider_protocol::{
     attempt_watchdog_deadline, AttemptProgressCode, BarrierFailure, CgroupSources, CleanupRecord,
     CleanupResult, EndingCode, KernelObservationEvidence, KernelObservationEvidenceFields,
@@ -180,12 +178,12 @@ fn classified(
     observed: KernelObservationEvidence,
     mut fields: TerminationEvidenceFields,
 ) -> Result<AttemptRecords, EvidenceFault> {
-    TerminationEvidence::new(&fields)
+    TerminationEvidence::new_systemd(&fields, None)
         .map(|draft| draft.facts(&requested, &observed).classify())
         .and_then(|classification| {
             fields.contradiction = classification.contradiction();
             fields.terminal_code = classification.code();
-            TerminationEvidence::new(&fields).map(|termination| AttemptRecords {
+            TerminationEvidence::new_systemd(&fields, None).map(|termination| AttemptRecords {
                 requested,
                 observed,
                 termination,
@@ -367,7 +365,7 @@ impl<S: RequestedConfiguration> Start<'_, S> {
     ) -> Result<RequestedConfigurationEvidence, EvidenceFault> {
         match self {
             Self::NotRequested => {
-                RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
+                RequestedConfigurationEvidence::new_systemd(&RequestedConfigurationEvidenceFields {
                     attempt_id,
                     agr1_digest,
                     status: RequestedConfigurationStatus::NotRequested,
@@ -463,15 +461,6 @@ fn snapshots(
         .map(sources)
         .transpose()?;
     if released && (baseline.is_none() || terminal.is_none()) {
-        writeln!(
-            std::io::stderr(),
-            "pos-sandboxd: released attempt lacks cgroup evidence: baseline {}, terminal {:?}",
-            baseline.is_some(),
-            evidence
-                .and_then(ResourceEvidence::terminal)
-                .map(|resources| resources.terminal().as_ref().err()),
-        )
-        .ok();
         return Err(EvidenceFault::Unrepresentable);
     }
     Ok(if released || (baseline.is_some() && terminal.is_some()) {

@@ -1140,6 +1140,15 @@ async fn read_last_property(
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
             SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
         }),
+        SystemdDynamicPropertyKind::ExecStopPost => {
+            service.exec_stop_post().await.map(|commands| {
+                SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
+            })
+        }
+        SystemdDynamicPropertyKind::TimeoutStopUSec => service
+            .timeout_stop_u_sec()
+            .await
+            .map(SystemdTransientUnitReadbackValue::U64),
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await

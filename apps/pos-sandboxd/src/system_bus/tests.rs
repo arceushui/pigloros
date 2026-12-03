@@ -33,7 +33,7 @@ const UNRELATED_UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/unrelated_2ese
 const CONTROL_GROUP_PATH: &str = "/system.slice/pigloros-attempt-test.service";
 const ROOT_DIRECTORY: &str = "/run/pigloros/attempt-381/root";
 const ROOT_IMAGE_POLICY: &str = "root=verity+signed";
-const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 51] = [
+const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 53] = [
     ("Type", "s"),
     ("RootDirectory", "s"),
     ("BindReadOnlyPaths", "a(ssbt)"),
@@ -82,6 +82,8 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 51] = [
     ("ExtraFileDescriptors", "a(hs)"),
     ("TemporaryFileSystem", "a(ss)"),
     ("ExecStart", "a(sasb)"),
+    ("ExecStopPost", "a(sasb)"),
+    ("TimeoutStopUSec", "t"),
     ("StandardInputFileDescriptor", "h"),
     ("StandardOutputFileDescriptor", "h"),
     ("StandardErrorFileDescriptor", "h"),
@@ -459,6 +461,7 @@ struct RecordingService {
     service_limits: [u64; 7],
     temporary_file_system: Vec<(String, String)>,
     exec_start: ExecCommands,
+    exec_stop_post: ExecCommands,
     main_pid: u32,
     invocation_id: Vec<u8>,
     failing_identity: Vec<&'static str>,
@@ -494,7 +497,8 @@ impl RecordingService {
                 "/work".to_owned(),
                 "size=1000,nosuid,nodev,noexec".to_owned(),
             )],
-            exec_start: expected_exec_start().unwrap_or_default(),
+            exec_start: expected_exec_commands(0).unwrap_or_default(),
+            exec_stop_post: expected_exec_commands(1).unwrap_or_default(),
             main_pid: 4242,
             invocation_id: vec![0x11; 16],
             failing_identity: Vec::new(),
@@ -823,6 +827,17 @@ impl RecordingService {
     fn exec_start(&self) -> Vec<ExecStartRecord> {
         self.record_read();
         exec_records(&self.exec_start)
+    }
+
+    #[zbus(property, name = "ExecStopPost")]
+    fn exec_stop_post(&self) -> Vec<ExecStartRecord> {
+        self.record_read();
+        exec_records(&self.exec_stop_post)
+    }
+
+    #[zbus(property, name = "TimeoutStopUSec")]
+    fn timeout_stop_u_sec(&self) -> u64 {
+        self.fixed(60_000_000)
     }
 
     #[zbus(property, name = "MainPID")]
@@ -2042,16 +2057,17 @@ fn exec_records(commands: &ExecCommands) -> Vec<ExecStartRecord> {
         .collect()
 }
 
-/// The `ExecStart=` command the fixture request asks for.
-fn expected_exec_start() -> Result<ExecCommands, Box<dyn Error>> {
+/// The `index`th command property the fixture request asks for: `ExecStart=`, then `ExecStopPost=`.
+fn expected_exec_commands(index: usize) -> Result<ExecCommands, Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
     Ok(request
         .requested_properties()
         .iter()
-        .find_map(|property| match property.value() {
+        .filter_map(|property| match property.value() {
             SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
+        .nth(index)
         .unwrap_or_default())
 }
 

@@ -384,9 +384,6 @@ impl Responder<'_> {
         // exists to write: nothing is emitted (R9 §5).
         response
             .inspect(|response| self.deliver(port, &stream, identity, response, true))
-            .inspect_err(|error| {
-                writeln!(io::stderr(), "pos-sandboxd: no execute response: {error:?}").ok();
-            })
             .ok();
     }
 

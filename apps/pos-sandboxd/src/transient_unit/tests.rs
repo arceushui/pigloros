@@ -21,7 +21,7 @@ const X86_64: &[u8] = include_bytes!(
     "../../../../crates/pos-conformance/vectors/systemd-provider-v260.2/systemd-v260.2-x86_64.scs1.cbor"
 );
 
-const EXPECTED_PROPERTY_NAMES: [&str; 51] = [
+const EXPECTED_PROPERTY_NAMES: [&str; 53] = [
     "Type",
     "RootDirectory",
     "BindReadOnlyPaths",
@@ -70,6 +70,8 @@ const EXPECTED_PROPERTY_NAMES: [&str; 51] = [
     "ExtraFileDescriptors",
     "TemporaryFileSystem",
     "ExecStart",
+    "ExecStopPost",
+    "TimeoutStopUSec",
     "StandardInputFileDescriptor",
     "StandardOutputFileDescriptor",
     "StandardErrorFileDescriptor",
@@ -266,6 +268,31 @@ fn the_launcher_argument_is_exactly_the_lpv1_record() -> Result<(), Box<dyn Erro
     let parameters = LaunchParameters::from_canonical_cbor(&bytes)?;
     assert_eq!(parameters.attempt_id, crate::test_fixtures::ATTEMPT);
     assert_eq!(parameters.to_canonical_cbor()?, bytes);
+    Ok(())
+}
+
+#[test]
+fn exec_stop_post_runs_the_terminal_hold() -> Result<(), Box<dyn Error>> {
+    let request = request(LaunchMode::AirGapped)?;
+    let properties = request.requested_properties();
+    assert_eq!(properties[48].dbus_signature(), "a(sasb)");
+    assert_eq!(properties[49].dbus_signature(), "t");
+    assert!(matches!(
+        properties[48].value(),
+        SystemdTransientUnitValue::ExecCommands(commands)
+            if commands == &[(
+                "/.pigloros/release-launcher".to_owned(),
+                vec![
+                    "/.pigloros/release-launcher".to_owned(),
+                    "terminal-hold".to_owned()
+                ],
+                true,
+            )]
+    ));
+    assert!(matches!(
+        properties[49].value(),
+        SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(60_000_000))
+    ));
     Ok(())
 }
 
@@ -905,7 +932,7 @@ fn property_clone_propagates_value_failure() {
 }
 
 /// Every dynamic kind with the name systemd gives it.
-fn pinned_names() -> [(SystemdDynamicPropertyKind, &'static str); 12] {
+fn pinned_names() -> [(SystemdDynamicPropertyKind, &'static str); 14] {
     [
         (SystemdDynamicPropertyKind::RootDirectory, "RootDirectory"),
         (
@@ -939,6 +966,11 @@ fn pinned_names() -> [(SystemdDynamicPropertyKind, &'static str); 12] {
             "TemporaryFileSystem",
         ),
         (SystemdDynamicPropertyKind::ExecStart, "ExecStart"),
+        (SystemdDynamicPropertyKind::ExecStopPost, "ExecStopPost"),
+        (
+            SystemdDynamicPropertyKind::TimeoutStopUSec,
+            "TimeoutStopUSec",
+        ),
         (
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
             "StandardInputFileDescriptor",
@@ -967,6 +999,8 @@ const fn is_dynamic_kind(kind: SystemdDynamicPropertyKind) -> bool {
         | SystemdDynamicPropertyKind::ExtraFileDescriptors
         | SystemdDynamicPropertyKind::TemporaryFileSystem
         | SystemdDynamicPropertyKind::ExecStart
+        | SystemdDynamicPropertyKind::ExecStopPost
+        | SystemdDynamicPropertyKind::TimeoutStopUSec
         | SystemdDynamicPropertyKind::StandardInputFileDescriptor
         | SystemdDynamicPropertyKind::StandardOutputFileDescriptor
         | SystemdDynamicPropertyKind::StandardErrorFileDescriptor => true,
@@ -1141,8 +1175,9 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
             &readback,
             &manager,
         )?;
-        let decoded =
-            RequestedConfigurationEvidence::from_canonical_cbor(evidence.canonical_bytes())?;
+        let decoded = RequestedConfigurationEvidence::from_systemd_canonical_cbor(
+            evidence.canonical_bytes(),
+        )?;
         assert_eq!(decoded, evidence);
         let fields = evidence.fields();
         assert_eq!(
@@ -1199,6 +1234,8 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
             ("FileDescriptorStoreMax", 3),
             ("TemporaryFileSystem", 7),
             ("ExecStart", 8),
+            ("ExecStopPost", 8),
+            ("TimeoutStopUSec", 2),
             ("NoNewPrivileges", 0),
             ("UMask", 3),
         ] {
@@ -1234,7 +1271,7 @@ fn a_start_with_no_requested_properties_is_no_rqe1() -> Result<(), Box<dyn Error
 fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn Error>> {
     let mut request = request(LaunchMode::AirGapped)?;
     let standard = |properties: &[SystemdTransientUnitProperty]| {
-        properties[48..]
+        properties[50..]
             .iter()
             .map(|property| match property.value() {
                 SystemdTransientUnitValue::StandardDescriptor(descriptor) => {
@@ -1245,7 +1282,7 @@ fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn
             .collect::<Vec<_>>()
     };
     assert_eq!(standard(request.requested_properties()), [Some(true); 3]);
-    for property in &request.requested_properties()[48..] {
+    for property in &request.requested_properties()[50..] {
         assert_eq!(property.dbus_signature(), "h");
     }
     let submitted = request.requested_properties_for_submission()?;
@@ -1310,7 +1347,7 @@ fn the_verifier_rejects_any_other_stdio_readback() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-/// No TTY property or `Exec*` property other than `ExecStart` is requested (ADR-069 R10 §4.2, I13).
+/// No TTY property or `Exec*` property other than `ExecStart` and `ExecStopPost` is requested.
 #[test]
 fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Error>> {
     for mode in [
@@ -1331,7 +1368,7 @@ fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Err
                 .iter()
                 .filter(|name| name.starts_with("Exec"))
                 .collect::<Vec<_>>(),
-            [&"ExecStart"]
+            [&"ExecStart", &"ExecStopPost"]
         );
     }
     Ok(())

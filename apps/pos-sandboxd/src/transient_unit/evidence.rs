@@ -57,7 +57,7 @@ pub fn verified_requested_configuration(
             }])
             .collect(),
     );
-    RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
+    RequestedConfigurationEvidence::new_systemd(&RequestedConfigurationEvidenceFields {
         attempt_id,
         agr1_digest,
         status: RequestedConfigurationStatus::Verified,
@@ -81,7 +81,7 @@ pub fn unverified_requested_configuration(
     let status = readback.map_or(RequestedConfigurationStatus::ReadbackUnavailable, |_| {
         RequestedConfigurationStatus::Mismatch
     });
-    RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
+    RequestedConfigurationEvidence::new_systemd(&RequestedConfigurationEvidenceFields {
         attempt_id,
         agr1_digest,
         status,
