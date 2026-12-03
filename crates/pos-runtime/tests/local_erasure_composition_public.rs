@@ -3121,16 +3121,16 @@ fn a_signed_private_freeze_commits_the_subject_closure() -> TestResult {
     )
 }
 
-/// Store one Preference revision of `subject` by row, as a Gateway commit
-/// leaves it; a populated store takes no mode binding.
-fn store_revision(store: &LocalStore, subject: EntityId) -> TestResult {
+/// Store revision `revision` of the one Preference of `subject` by row, as a
+/// Gateway commit leaves it; a populated store takes no mode binding.
+fn store_revision(store: &LocalStore, subject: EntityId, revision: i64) -> TestResult {
     rusqlite::Connection::open(&store.path)?.execute(
         "INSERT INTO gateway_revisions
          (kind, resource_id, revision, subject, digest, principal_id, mode_profile_id,
           mode_profile_digest, binding_epoch, content)
-         VALUES (1, ?1, 1, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
+         VALUES (1, ?1, ?2, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
                  zeroblob(32), 1, x'00')",
-        [subject.inner().to_bytes()],
+        rusqlite::params![subject.inner().to_bytes(), revision],
     )?;
     Ok(())
 }
@@ -3155,8 +3155,8 @@ fn revision_cell() -> TestResult<Cell> {
 #[test]
 fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> TestResult {
     let owned = OwnedStore::new()?;
-    store_revision(&owned.store, actor())?;
-    store_revision(&owned.store, other_actor())?;
+    store_revision(&owned.store, actor(), 1)?;
+    store_revision(&owned.store, other_actor(), 1)?;
     let (host, signed) = signed_freeze(
         &owned.store,
         1,
@@ -3181,7 +3181,7 @@ fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> 
 #[test]
 fn a_consented_freeze_has_no_revision_target_for_an_actor_with_revisions() -> TestResult {
     let owned = OwnedStore::new()?;
-    store_revision(&owned.store, actor())?;
+    store_revision(&owned.store, actor(), 1)?;
     let (host, signed) = signed_freeze(
         &owned.store,
         2,
@@ -6397,6 +6397,21 @@ impl Attempted {
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
             }
+            "gateway-revision" => {
+                let keys = pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(
+                    &self.store.sqlite()?,
+                    actor(),
+                    4_096,
+                )?;
+                let record = pos_core::LocalErasureGatewayRevisionsV1 {
+                    request: self.request,
+                    subject: local_erasure_subject_v1(principal_ref()?, actor())?,
+                    key_count: keys.len() as u64,
+                    keys_digest: pos_core::local_erasure_gateway_revision_keys_v1(&keys)?,
+                };
+                assert_eq!(elo1.effect_digest, record.reference()?);
+                assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
+            }
             "local-replica" => {
                 let record = LocalErasureReplicaPurgeV1 {
                     request: self.request,
@@ -6488,6 +6503,104 @@ fn every_owner_class_commits_its_effect_and_elo1_at_the_host_seam() -> TestResul
     for result in &results {
         attempted.assert_effect(result)?;
     }
+    Ok(())
+}
+
+/// The Gateway revisions of the fixture actor (two) and another actor (one),
+/// and the store frozen for the actor with the revision cell.
+fn revisions_attempted() -> TestResult<Attempted> {
+    let owned = OwnedStore::new()?;
+    store_revision(&owned.store, actor(), 1)?;
+    store_revision(&owned.store, actor(), 2)?;
+    store_revision(&owned.store, other_actor(), 1)?;
+    executor_attempted(owned, vec![revision_cell()?])
+}
+
+/// The state of every revision key `subject` holds.
+fn revision_states(
+    store: &LocalStore,
+    subject: EntityId,
+) -> TestResult<Vec<pos_core::GatewayRevisionStateV1>> {
+    let sqlite = store.sqlite()?;
+    let mut states = Vec::new();
+    for key in
+        pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(&sqlite, subject, 4_096)?
+    {
+        states.push(
+            pos_core::GatewayRevisionPortV1::load_gateway_revision(&sqlite, key)?
+                .ok_or("a listed revision has no state")?,
+        );
+    }
+    Ok(states)
+}
+
+#[test]
+fn the_gateway_revision_owner_erases_the_subjects_revisions_before_the_cache_signal() -> TestResult
+{
+    let attempted = revisions_attempted()?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let results = LocalErasureExecutorV1::replay(&mut host, request).map_err(fail)?;
+    let mut classes = Vec::new();
+    for result in &results {
+        classes.push(class_of(result.command().destruction.owner)?);
+    }
+    let position = |class: &str| classes.iter().position(|candidate| *candidate == class);
+    assert_eq!(position("key-registry"), Some(0));
+    assert!(position("gateway-revision") < position("client-cache-signal"));
+    assert_eq!(classes.last(), Some(&"local-replica"));
+    let mut expected = expected_outcomes(None).to_vec();
+    expected.push(("gateway-revision", None));
+    expected.sort_unstable_by_key(|(class, _)| *class);
+    assert_eq!(outcomes(&results)?, expected);
+    for result in &results {
+        attempted.assert_effect(result)?;
+    }
+    let states = revision_states(&attempted.store, actor())?;
+    assert_eq!(states.len(), 2);
+    assert!(states
+        .iter()
+        .all(|state| matches!(state, pos_core::GatewayRevisionStateV1::Erased(_))));
+    assert!(revision_states(&attempted.store, other_actor())?
+        .iter()
+        .all(|state| matches!(state, pos_core::GatewayRevisionStateV1::Present(_))));
+    // A replay finds the revisions erased and commits the same owner results.
+    assert_eq!(
+        LocalErasureExecutorV1::replay(&mut host, request).map_err(fail)?,
+        results
+    );
+    Ok(())
+}
+
+#[test]
+fn the_cache_signal_waits_for_the_revision_erasure() -> TestResult {
+    let attempted = revisions_attempted()?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let commands = host.command_sender()?.dispatched_owner_commands(request)?;
+    let mut revision = None;
+    let mut cache = None;
+    for command in commands {
+        match class_of(command.destruction.owner)? {
+            "gateway-revision" => revision = Some(command),
+            "client-cache-signal" => cache = Some(command),
+            _ => {}
+        }
+    }
+    let (revision, cache) = revision.zip(cache).ok_or("no revision or cache command")?;
+    assert_eq!(
+        executor().execute(&cache, &mut host),
+        Err(ErasureErrorV1::PolicyConflict)
+    );
+    assert_eq!(
+        host.command_sender()?
+            .erase_gateway_revisions_for_erasure(&cache)
+            .map(drop),
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    let erased = executor().execute(&revision, &mut host).map_err(fail)?;
+    assert_eq!(erased.error(), None);
+    assert!(executor().execute(&cache, &mut host).is_ok());
     Ok(())
 }
 
