@@ -1,0 +1,26 @@
+{
+  "name": "export-not-found",
+  "operation_id": "getExport",
+  "request": {
+    "path": {
+      "export_id": "01JC0GATEWAYW90EXP0RT00002"
+    },
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 404,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:not-found-or-unavailable",
+      "title": "Not found or unavailable",
+      "status": 404,
+      "detail": "resource not found",
+      "instance": "/v1/me/exports/{export_id}",
+      "code": "not-found-or-unavailable",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

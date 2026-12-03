@@ -109,7 +109,7 @@ const fn lifecycle_name(lifecycle: ErasureLifecycleV1) -> &'static str {
 }
 
 /// The wire name of an ADR-060 `ReplayClaim`.
-const fn replay_claim_name(claim: ErasureReplayClaimV1) -> &'static str {
+pub(crate) const fn replay_claim_name(claim: ErasureReplayClaimV1) -> &'static str {
     match claim {
         ErasureReplayClaimV1::Exact => "exact",
         ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews => {
