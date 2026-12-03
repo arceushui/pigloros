@@ -13,7 +13,7 @@
 //! composition has no API that reaches them. The I3 append is signed by the
 //! Gateway's `TimelineIntegritySigning` identity inside its transaction and is
 //! admitted by the `ErasureProtectedOperationV1::ConsentRevocationAppend`
-//! decision (E1), which lifts the frozen refusal and nothing else: unavailable
+//! decision, which lifts the frozen refusal and nothing else: unavailable
 //! containment state still refuses, as a transient failure.
 //!
 //! Everything here stays test-support gated until owner activation.
