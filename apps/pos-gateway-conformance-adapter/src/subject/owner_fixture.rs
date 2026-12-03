@@ -39,24 +39,49 @@ pub(super) fn record_owner_grants(path: &str, consent: &LocalConsentDraftV1) -> 
     let (secret, _) = generate_keypair();
     let material = SigningKeyMaterial::new(secret);
     let identity = KeyIdentityV1::new(OWNER_ID, KeyRoleV1::TimelineIntegritySigning, 1);
+    owner_registry(identity, &material)
+        .and_then(|registry| seeded_store(path, &registry).map(|store| (registry, store)))
+        .and_then(|(registry, mut store)| {
+            record_all(&mut store, &registry, (&material, identity), consent)
+        })
+}
+
+fn owner_registry(
+    identity: KeyIdentityV1,
+    material: &SigningKeyMaterial,
+) -> Option<KeyRegistryStateV1> {
     let mut registry = KeyRegistryStateV1::new();
-    let timeline = local_principal_consent_timeline();
     registry
         .register_key(KeyRegistrationV1::new(
             identity,
             material.material_digest(),
             Some(material.public_verification_key()),
         ))
-        .ok()?;
-    let mut store = SqliteStore::open(path).ok()?;
-    store
-        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
-        .ok()?;
-    store.save_key_registry(&registry).ok()?;
+        .ok()
+        .and(Some(registry))
+}
+
+fn seeded_store(path: &str, registry: &KeyRegistryStateV1) -> Option<SqliteStore> {
+    SqliteStore::open(path).ok().and_then(|mut store| {
+        let bound = store
+            .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+            .ok();
+        let saved = store.save_key_registry(registry).ok();
+        bound.and(saved).and(Some(store))
+    })
+}
+
+fn record_all(
+    store: &mut SqliteStore,
+    registry: &KeyRegistryStateV1,
+    (material, identity): (&SigningKeyMaterial, KeyIdentityV1),
+    consent: &LocalConsentDraftV1,
+) -> Option<()> {
+    let timeline = local_principal_consent_timeline();
     let mut sign = |authorized: &mut KeyRegistryStateV1,
                     envelope: &TimelineEventEnvelopeV1,
                     payload: &CanonicalBytes| {
-        sign_timeline_event_for_registered_role(authorized, &material, envelope, payload)
+        sign_timeline_event_for_registered_role(authorized, material, envelope, payload)
             .or(Err(CoreError::SignatureVerificationFailed))
     };
     consent
@@ -69,7 +94,7 @@ pub(super) fn record_owner_grants(path: &str, consent: &LocalConsentDraftV1) -> 
                     store
                         .seed_timeline_signed_authorized(
                             timeline,
-                            &registry,
+                            registry,
                             draft,
                             identity,
                             material.material_digest(),
