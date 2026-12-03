@@ -899,7 +899,8 @@ const OWNER_CLASSIFICATION: &str = "\
     2,1,0,artifact-store 2,1,1,key-registry 2,1,3,local-backup-inventory \
     3,0,0,managed-report 3,0,1,key-registry 3,0,3,local-backup-inventory \
     3,1,0,managed-report 3,1,1,key-registry 3,1,3,local-backup-inventory \
-    4,0,0,artifact-store 4,0,1,key-registry 4,0,3,local-backup-inventory \
+    4,0,0,artifact-store 4,0,0,gateway-revision 4,0,1,key-registry \
+    4,0,3,local-backup-inventory \
     4,1,0,artifact-store 4,1,0,export-recipient 4,1,1,key-registry \
     4,1,3,local-backup-inventory \
     5,0,0,artifact-store 5,0,1,key-registry 5,0,3,local-backup-inventory \
@@ -907,10 +908,11 @@ const OWNER_CLASSIFICATION: &str = "\
     6,0,0,managed-report 6,0,1,key-registry 6,0,3,local-backup-inventory \
     6,1,0,managed-report 6,1,1,key-registry 6,1,3,local-backup-inventory";
 
-const ACK_CLASSES: [&str; 8] = [
+const ACK_CLASSES: [&str; 9] = [
     "artifact-store",
     "client-cache-signal",
     "export-recipient",
+    "gateway-revision",
     "key-registry",
     "local-backup-inventory",
     "local-replica",
@@ -921,12 +923,12 @@ const ACK_CLASSES: [&str; 8] = [
 #[test]
 fn the_classification_is_exactly_the_owner_table() {
     let owner: Vec<&str> = OWNER_CLASSIFICATION.split_whitespace().collect();
-    assert_eq!(owner.len(), 48);
-    assert_eq!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1, 48);
+    assert_eq!(owner.len(), 49);
+    assert_eq!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1, 49);
     let rows = compiled_local_erasure_policy_v1().classification;
     assert_eq!(rows.len(), LOCAL_ERASURE_CLASSIFICATION_V1.len());
     // Every combination of the seven artifact classes, five data classes,
-    // four categories and eight acknowledgement classes is permitted
+    // four categories and nine acknowledgement classes is permitted
     // exactly when the owner table lists it.
     let mut permitted = 0;
     for artifact_class in 0..7_u64 {
@@ -947,7 +949,7 @@ fn the_classification_is_exactly_the_owner_table() {
             }
         }
     }
-    assert_eq!(permitted, 48);
+    assert_eq!(permitted, 49);
 }
 
 use pos_core::{
@@ -3115,6 +3117,84 @@ fn a_signed_private_freeze_commits_the_subject_closure() -> TestResult {
         request,
         vec![owned.owned, descendant],
         &cells,
+        &signed,
+    )
+}
+
+/// Store one Preference revision of `subject` by row, as a Gateway commit
+/// leaves it; a populated store takes no mode binding.
+fn store_revision(store: &LocalStore, subject: EntityId) -> TestResult {
+    rusqlite::Connection::open(&store.path)?.execute(
+        "INSERT INTO gateway_revisions
+         (kind, resource_id, revision, subject, digest, principal_id, mode_profile_id,
+          mode_profile_digest, binding_epoch, content)
+         VALUES (1, zeroblob(16), 1, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
+                 zeroblob(32), 1, x'00')",
+        [subject.inner().to_bytes()],
+    )?;
+    Ok(())
+}
+
+/// The `gateway-revision` cell of the actor's one revision target.
+fn revision_cell() -> TestResult<Cell> {
+    let subject = local_erasure_subject_v1(principal_ref()?, actor())?;
+    Ok((
+        local_target(
+            ErasureArtifactClassV1::Export,
+            pos_core::local_erasure_gateway_revisions_target_v1(
+                ErasureReferenceV1::from_digest(STORE_IDENTITY),
+                subject,
+            )?,
+            reference(0),
+        )?,
+        ErasureInventoryCategoryV1::Artifact,
+        "gateway-revision",
+    ))
+}
+
+#[test]
+fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> TestResult {
+    let owned = OwnedStore::new()?;
+    store_revision(&owned.store, actor())?;
+    store_revision(&owned.store, other_actor())?;
+    let (host, signed) = signed_freeze(
+        &owned.store,
+        1,
+        ErasureScopeV1::PrivateSubjectData,
+        |_| Ok(()),
+        refused_signatures,
+    )?;
+    let mut cells = store_cells()?;
+    cells.push(payload_cell(owned.owned)?);
+    cells.extend(subject_key_cells()?);
+    cells.push(revision_cell()?);
+    assert_committed_freeze(
+        &owned.store,
+        host,
+        request_of(1)?,
+        vec![owned.owned],
+        &cells,
+        &signed,
+    )
+}
+
+#[test]
+fn a_consented_freeze_has_no_revision_target_for_an_actor_with_revisions() -> TestResult {
+    let owned = OwnedStore::new()?;
+    store_revision(&owned.store, actor())?;
+    let (host, signed) = signed_freeze(
+        &owned.store,
+        2,
+        ErasureScopeV1::ConsentedSharedData,
+        |_| Ok(()),
+        |_| Ok(Vec::new()),
+    )?;
+    assert_committed_freeze(
+        &owned.store,
+        host,
+        request_of(2)?,
+        vec![owned.owned],
+        &store_cells()?,
         &signed,
     )
 }

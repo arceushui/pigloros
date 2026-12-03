@@ -58,10 +58,10 @@ const ARD1_ROWS: usize = 7 * 2 * 3;
 
 /// The rows of the other sources: `client-cache-signal` and `local-replica`
 /// for both data classes (four), `timeline-payload` for private data (one),
-/// and `export-recipient` for consented exports (one). A literal, since
-/// `2 * 2` and `2 + 2` are the same count; the table's array length checks
-/// it.
-const SOURCE_ROWS: usize = 6;
+/// `gateway-revision` for private data (one), and `export-recipient` for
+/// consented exports (one). A literal, since `2 * 2` and `2 + 2` are the
+/// same count; the table's array length checks it.
+const SOURCE_ROWS: usize = 7;
 
 /// The number of ELP1 classification rows.
 pub const LOCAL_ERASURE_CLASSIFICATION_COUNT_V1: usize = ARD1_ROWS + SOURCE_ROWS;
@@ -72,9 +72,9 @@ const _: () = assert!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1 <= 256);
 /// D1-a to D5 of 2026-11-16 on #1403).
 ///
 /// A target is an obligation only when its exact row is here. Non-ARD1
-/// Timeline obligations carry `TimelineReplay`, `export-recipient` carries
-/// `Export`, and a role-7 Key or Backup row carries the class of the
-/// artifact that depends on the key.
+/// Timeline obligations carry `TimelineReplay`, `export-recipient` and
+/// `gateway-revision` carry `Export`, and a role-7 Key or Backup row carries
+/// the class of the artifact that depends on the key.
 pub const LOCAL_ERASURE_CLASSIFICATION_V1: [LocalErasureClassificationRowV1;
     LOCAL_ERASURE_CLASSIFICATION_COUNT_V1] = [
     (TimelineReplay, Private, Artifact, "artifact-store"),
@@ -112,6 +112,7 @@ pub const LOCAL_ERASURE_CLASSIFICATION_V1: [LocalErasureClassificationRowV1;
         "local-backup-inventory",
     ),
     (Export, Private, Artifact, "artifact-store"),
+    (Export, Private, Artifact, "gateway-revision"),
     (Export, Private, Key, "key-registry"),
     (Export, Private, Backup, "local-backup-inventory"),
     (Export, Consented, Artifact, "artifact-store"),

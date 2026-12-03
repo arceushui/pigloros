@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pos_core::{
     local_erasure_export_recipient_v1, local_erasure_fork_admission_v1,
-    local_erasure_fork_scope_v1, local_erasure_key_digest_v1, local_erasure_owner_ref_v1,
-    local_erasure_replica_id_v1, local_erasure_replica_set_v1, local_erasure_signature_message_v1,
+    local_erasure_fork_scope_v1, local_erasure_gateway_revisions_target_v1,
+    local_erasure_key_digest_v1, local_erasure_owner_ref_v1, local_erasure_replica_id_v1,
+    local_erasure_replica_set_v1, local_erasure_signature_message_v1,
     local_erasure_store_target_v1, local_erasure_timeline_payload_v1, ArtifactDataClassV1,
     ArtifactRegistrationCatalogRowV1, CanonicalBytes, EntityId, ErasureApplicabilityDecisionV1,
     ErasureArtifactClassV1, ErasureAtomicFreezeAdmissionInputV1, ErasureAtomicFreezeAdmissionV1,
@@ -239,7 +240,7 @@ impl LocalErasureAuthorityV1 {
     pub(super) fn closure(
         &self,
         view: &dyn ErasureAuthorityReadViewV1,
-        actor: EntityId,
+        (actor, subject): (EntityId, ErasureReferenceV1),
         scope: ErasureScopeV1,
         affected: &[TimelineId],
     ) -> Result<ClosureV1, ShortfallV1> {
@@ -291,6 +292,10 @@ impl LocalErasureAuthorityV1 {
                         .and_then(|cells| extend_bounded(&mut closure, cells))
                 })
                 .and_then(|()| {
+                    Self::revision_cells(view, (actor, subject), private, store, target)
+                        .and_then(|cells| extend_bounded(&mut closure, cells))
+                })
+                .and_then(|()| {
                     Self::subject_keys(view, actor, private)
                         .map_err(ShortfallV1::from)
                         .and_then(|keys| {
@@ -326,6 +331,43 @@ impl LocalErasureAuthorityV1 {
                 })
             })
             .map(|()| closure)
+    }
+
+    /// The one `gateway-revision` cell of a private-subject-data request
+    /// whose actor holds at least one Preference or `OptionSpec` revision.
+    fn revision_cells(
+        view: &dyn ErasureAuthorityReadViewV1,
+        (actor, subject): (EntityId, ErasureReferenceV1),
+        private: bool,
+        store: ErasureReferenceV1,
+        target: impl Fn(
+            ErasureArtifactClassV1,
+            ErasureReferenceV1,
+            ErasureReferenceV1,
+        ) -> ErasureRequiredTargetV1,
+    ) -> Result<Vec<ClosureCellV1>, ShortfallV1> {
+        let count = if private {
+            view.gateway_revision_count(actor)
+        } else {
+            Ok(0)
+        };
+        count
+            .map_err(ShortfallV1::from)
+            .and_then(|count| {
+                (count > 0)
+                    .then(|| {
+                        local_erasure_gateway_revisions_target_v1(store, subject).map(|digest| {
+                            (
+                                target(Export, digest, NO_COMPONENT),
+                                Artifact,
+                                "gateway-revision",
+                            )
+                        })
+                    })
+                    .transpose()
+                    .map_err(ShortfallV1::from)
+            })
+            .map(|cell| cell.into_iter().collect())
     }
 
     /// The role-0 keys of the ADR-091 `subject:<hex>` owner, every epoch,
@@ -399,9 +441,13 @@ impl LocalErasureAuthorityV1 {
         actor: EntityId,
         scope: ErasureScopeV1,
     ) -> Result<bool, ErasureErrorV1> {
-        self.affected_timelines(view, actor)
+        self.actor_subject(view, actor)
+            .and_then(|subject| {
+                self.affected_timelines(view, actor)
+                    .map(|affected| (subject, affected))
+            })
             .map_err(ShortfallV1::from)
-            .and_then(|affected| self.closure(view, actor, scope, &affected))
+            .and_then(|(subject, affected)| self.closure(view, (actor, subject), scope, &affected))
             .map(Some)
             .or_else(ShortfallV1::resolved)
             .map(|closure| closure.is_some())
@@ -433,7 +479,7 @@ impl LocalErasureAuthorityV1 {
             })
             .map_err(ShortfallV1::from)
             .and_then(|(erq1, actor, affected)| {
-                self.closure(view, actor, erq1.scope(), &affected)
+                self.closure(view, (actor, erq1.subject()), erq1.scope(), &affected)
                     .and_then(|closure| {
                         permitted(
                             &closure,
