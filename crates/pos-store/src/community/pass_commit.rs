@@ -165,8 +165,9 @@ impl CommunityCommitRecordsV1 {
 ///
 /// # Errors
 /// Returns `InvalidBinding` for lists of different lengths, for two records
-/// with one registration, for a zero identity or link in the CPC1 or the CAU1, and for a name whose
-/// family does not match its record or whose logical digest is zero.
+/// with one registration, for a zero identity or link in the CPC1 or the
+/// CAU1, and for a name whose family does not match its record or whose
+/// logical digest is zero.
 /// Returns `BoundsExceeded` for an inventory generation with no successor,
 /// for no decision row or more than 2,048 records or rows, and for a name
 /// whose length is zero.

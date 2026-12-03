@@ -194,8 +194,8 @@ impl CommunityArtifactBatchV1 {
     /// for any other batch. It is the input index, which also holds every
     /// materialization a Reserve published, plus every record the CGR1 roots
     /// reach, batch or retained, so a reused Observation CPN1 and its CES1s
-    /// join it. These are registration
-    /// addresses, not the CES1 logical digests the planner state keys by.
+    /// join it. These are registration addresses, not the CES1 logical
+    /// digests the planner state keys by.
     #[must_use]
     pub fn closure_index(&self) -> &[Hash] {
         &self.closure_index
