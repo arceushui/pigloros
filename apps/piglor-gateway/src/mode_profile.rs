@@ -976,14 +976,14 @@ const fn binding_change_error(error: pos_core::GatewayModeBindingErrorV1) -> Gat
     }
 }
 
-/// Attach an offline writer's adapter to its store's binding and return the
-/// bound mode (ADR-134 §8). Offline writers never bind: an unbound,
-/// populated-unbound or unreadable store is refused, and so is a binding no
-/// compiled profile matches.
+/// Attach an offline writer to its store's binding and return the bound mode.
+///
+/// Offline writers never bind: an unbound, populated-unbound or unreadable
+/// store is refused, and so is a binding no compiled profile matches.
 ///
 /// # Errors
 /// Returns the store's refusal or [`GatewayModeErrorV1::ModeMismatch`].
-pub(crate) fn attach_offline_writer_v1(
+pub fn attach_offline_writer_v1(
     store: &mut dyn GatewayModeBindingPortV1,
 ) -> Result<GatewayModeProfileIdV1, GatewayModeErrorV1> {
     store

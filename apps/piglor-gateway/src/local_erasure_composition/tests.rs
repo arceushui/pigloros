@@ -39,7 +39,9 @@ use crate::local_erasure_signing_fixture::{
     bundle_root, signed, signer, Deployment, TestResult, ROTATED_SEED, SIGNER_SEED,
 };
 use crate::local_fork_authentication::MANAGED_CREDENTIAL_NAMES;
-use crate::local_principal::{local_gateway, provision_on_host, LocalPrincipalProvisionV1};
+use crate::local_principal::{
+    local_gateway, owner_seed::seed_owner_grants, provision_on_host, LocalPrincipalProvisionV1,
+};
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 use crate::startup::{open_recovered_erasure_host, GatewayHostStoreV1};
 use crate::Gateway;
@@ -514,6 +516,16 @@ pub(crate) fn erasure_world_provisioned(
     mode: GatewayModeProfileIdV1,
 ) -> TestResult<World> {
     let fixture = Fixture::in_mode(false, mode)?;
+    let mut host = open_recovered_erasure_host(
+        StoreConfig::Sqlite {
+            path: fixture.path.clone(),
+        },
+        GatewayHostStoreV1::Standard,
+        &ErasureCoordinatorCompositionV1::closed(),
+    )?;
+    provision_on_host(&mut host, provision)?;
+    drop(host);
+    seed_owner_grants(&fixture.path, provision)?;
     let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: fixture.path.clone(),

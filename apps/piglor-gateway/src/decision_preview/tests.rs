@@ -27,8 +27,8 @@ use crate::{
         actor, entity, interrupted, raw_revision, seeded, ACTOR, PRINCIPAL,
     },
     local_principal::{
-        local_gateway_with_catalogue, provision_on_host, LocalConsentDraftV1,
-        LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+        local_gateway_with_catalogue, owner_seed::seed_owner_grants, provision_on_host,
+        LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding},
     operation::ACTOR_ENTITY_HEADER,
@@ -196,7 +196,10 @@ pub(crate) async fn served_on(
             |clock| clocked_host(&path, clock),
         )
     };
-    provision_on_host(&mut host()?, &provision(extra)?)?;
+    let provisioned = provision(extra)?;
+    provision_on_host(&mut host()?, &provisioned)?;
+    seed_owner_grants(&path, &provisioned)?;
+    provision_on_host(&mut host()?, &provisioned)?;
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
     let gateway = local_gateway_with_catalogue(
         test_attach_host(host()?, &binding),

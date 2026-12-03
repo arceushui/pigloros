@@ -11,6 +11,7 @@ use std::sync::Arc;
 use piglor_gateway::local_principal::{
     local_principal_consent_timeline, LocalConsentDraftV1, LocalConsentGrantDraftV1,
 };
+use piglor_gateway::mode_profile::attach_offline_writer_v1;
 use pos_core::{
     store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError,
     ErasureContainmentGateV1, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
@@ -66,8 +67,9 @@ fn seeded_store(path: &str, registry: &KeyRegistryStateV1) -> Option<SqliteStore
         let bound = store
             .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
             .ok();
+        let attached = attach_offline_writer_v1(&mut store).ok();
         let saved = store.save_key_registry(registry).ok();
-        bound.and(saved).and(Some(store))
+        bound.and(attached).and(saved).and(Some(store))
     })
 }
 
