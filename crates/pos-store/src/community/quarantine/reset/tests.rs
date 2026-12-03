@@ -430,6 +430,51 @@ fn a_reset_applies_from_the_index_alone() -> TestResult {
     Ok(())
 }
 
+fn bad_reset() -> Claim {
+    Claim::of_seeded().with(|c| c.control = [0; 16])
+}
+
+#[test]
+fn a_reset_during_another_call_gives_15_before_the_shape() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let held = case.domain.world.domain.enter_context()?;
+    assert_eq!(
+        reset(&mut case, &bad_reset())?.err(),
+        Some(Error::OperationActive)
+    );
+    drop(held);
+    Ok(())
+}
+
+#[test]
+fn a_reset_releases_the_guard_after_an_error_and_after_success() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    assert_eq!(
+        reset(&mut case, &bad_reset())?.err(),
+        Some(Error::InvalidBinding)
+    );
+    assert!(case.domain.world.domain.enter_context().is_ok());
+    reset(&mut case, &Claim::of_seeded())??;
+    assert!(case.domain.world.domain.enter_context().is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_latched_context_gives_a_reset_17_before_the_shape() -> TestResult {
+    let mut case = seeded(Revocation::None)?;
+    let held = case.domain.world.domain.enter_context()?;
+    held.latch();
+    assert_eq!(
+        reset(&mut case, &bad_reset())?.err(),
+        Some(Error::ContextClosed)
+    );
+    drop(held);
+    for claim in [bad_reset(), Claim::of_seeded()] {
+        assert_eq!(reset(&mut case, &claim)?.err(), Some(Error::ContextClosed));
+    }
+    Ok(())
+}
+
 /// A reset of a ledger the earlier reset emptied is a new reset: it needs
 /// the same premises, and it appends one more empty revision.
 #[test]
