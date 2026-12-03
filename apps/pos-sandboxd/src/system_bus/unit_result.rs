@@ -134,10 +134,9 @@ pub enum SystemdUnitOutcome {
     /// systemd counts as a clean exit for a non-oneshot service.
     ///
     /// The unit's `KillSignal` is `SIGKILL`, so a stop the daemon requests, such
-    /// as a cancel, a shutdown or the runtime limit, kills the main process and
-    /// reads back as a `signal` result, not as this outcome. Callers still apply
-    /// their own cancel precedence first (R9: a revocation cancel yields SPY1
-    /// `Cancelled`).
+    /// as a cancel or a shutdown, kills the main process and reads back as a
+    /// `signal` result, not as this outcome, and so does the daemon's own
+    /// deadline kill. Callers still apply their own cancel precedence first.
     CleanSignal { signal: u8 },
     /// `exit-code` with a nonzero main exit status.
     ExitCode { status: u8 },

@@ -758,10 +758,10 @@ fn verifier_rejects_any_substituted_or_mistyped_service_limit() -> Result<(), Bo
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
     let request = request(LaunchMode::AirGapped)?;
     let mut missing = exact_readback(&request, &authority.expected_effective_names);
-    missing.remove(33);
+    missing.remove(38);
     let mut extra = exact_readback(&request, &authority.expected_effective_names);
     let duplicated = extra[38].clone();
-    extra.insert(34, duplicated);
+    extra.insert(39, duplicated);
     let mut reordered = exact_readback(&request, &authority.expected_effective_names);
     reordered.swap(38, 39);
     for readback in [missing, extra, reordered] {
