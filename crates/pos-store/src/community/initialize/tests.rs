@@ -962,6 +962,7 @@ fn a_second_pass_state_never_replaces_the_first() -> TestResult {
             counters: CommunitySharedCountsV1::default(),
             graph: staged.pass_state.graph,
             closure: BTreeSet::new(),
+            registrations: std::collections::BTreeSet::new(),
             observations: BTreeMap::new(),
             scope_rows: BTreeMap::new(),
             generations: BTreeMap::new(),

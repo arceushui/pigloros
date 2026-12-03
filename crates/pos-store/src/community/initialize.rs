@@ -866,6 +866,11 @@ impl MemoryCommunityDomainV1 {
                         operation.context.installation.profile.digest(),
                         history,
                         &graph,
+                        batch
+                            .records()
+                            .iter()
+                            .map(|record| record.registration().address())
+                            .collect(),
                     ),
                     key: (operation.timeline(), operation.call.form.operation_id),
                     committed: CommittedInitializationV1 {

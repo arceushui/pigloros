@@ -48,7 +48,7 @@ fn abort(case: &mut Case<'_>) -> Fallible<Result<CommunityPassAbortReceiptV1, Er
 
 /// Whether the key `id` still seals one probe record under the pass metadata
 /// cover: a closed key refuses.
-fn seals(case: &mut Case<'_>, id: [u8; 16]) -> Fallible<bool> {
+pub(super) fn seals(case: &mut Case<'_>, id: [u8; 16]) -> Fallible<bool> {
     let domain = &mut case.domain.world.domain;
     let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
     let scope = super::super::reserve_scope(

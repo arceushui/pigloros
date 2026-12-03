@@ -95,6 +95,7 @@ fn state() -> CommunityPassStateV1 {
             artifact_bytes: 10,
         },
         closure: std::iter::once(hash(1)).collect(),
+        registrations: std::collections::BTreeSet::new(),
         observations: BTreeMap::new(),
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::new(),
@@ -158,6 +159,21 @@ fn the_committed_host_tick_is_read_per_timeline() -> TestResult {
     assert_eq!(domain.committed_host_tick(id(1)), 7);
     assert_eq!(domain.committed_host_tick(id(2)), 0);
     assert_eq!(domain.committed_host_tick(id(3)), 0);
+    Ok(())
+}
+
+/// The registration closure is read per Timeline, sorted, and empty for a
+/// Timeline with no state.
+#[test]
+fn the_registration_closure_is_read_per_timeline() -> TestResult {
+    let mut domain = domain()?;
+    let mut held = state();
+    held.registrations = [hash(8), hash(7)].into_iter().collect();
+    domain.pass_states.insert(id(1), held);
+    domain.pass_states.insert(id(2), state());
+    assert_eq!(domain.registration_closure(id(1)), vec![hash(7), hash(8)]);
+    assert!(domain.registration_closure(id(2)).is_empty());
+    assert!(domain.registration_closure(id(3)).is_empty());
     Ok(())
 }
 

@@ -673,12 +673,11 @@ pub enum Revocation {
 /// A harness store whose `scope` has `release_one` admitted and revoked.
 ///
 /// For a revocation, an adopted policy revokes it at UTC 51, Tick 6. With `origin` every chain is
-/// instead evaluated at UTC second 0 and Tick 0 and a revocation is effective from Tick 0: the
-/// coordinates a reset evaluates at under the fixture's wall (500 microseconds) while no Commit
-/// exists. The
-/// policy material the trust gate evaluates is returned with it (the
-/// genesis material for [`Revocation::None`]). Keep the harness alive while
-/// the store is used.
+/// instead evaluated at UTC second 0 and Tick 0, the coordinates a reset evaluates at under the
+/// fixture's wall (500 microseconds). Each origin revocation is effective from Tick 0, except
+/// `ArtifactFromTick5`, which is effective from Tick 5. The policy material the trust gate
+/// evaluates is returned with it (the genesis material for [`Revocation::None`]). Keep the
+/// harness alive while the store is used.
 ///
 /// # Errors
 /// Returns the fixture construction or registry error.
