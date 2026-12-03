@@ -218,25 +218,74 @@ impl<'a> CommunityReplayRecordingV1<'a> {
         bytes: &[u8],
         expected: CommunityReplayRecordingInputV1<'a>,
     ) -> Result<Self> {
-        record_cursor(bytes, 65_536, 7, *b"CRR1").and_then(|mut cursor| {
-            Self::new(expected).and_then(|record| {
-                read_pass_key(&mut cursor).and_then(|pass| {
-                    if pass != record.0.pass_key {
-                        return Err(Error::InvalidBinding);
-                    }
-                    read_recordings(&mut cursor, record.0.members)
-                        .and_then(|()| read_coverage(&mut cursor, record.0.members))
-                        .and_then(|()| read_head(&mut cursor, 0))
-                        .and_then(|horizon| {
-                            if horizon != record.0.evidence_not_after_micros {
-                                return Err(Error::InvalidBinding);
-                            }
-                            canonical_end(&cursor).map(|()| record)
-                        })
-                })
+        validate_recording(bytes, expected, true)
+    }
+
+    /// Validate a retained CRR1 against the CIV1s of its pass, in due-roster order, without
+    /// knowing which annotations were retained.
+    ///
+    /// Every field the CIV1s determine must match: the pass, the CIV1 digests, the tuples, the
+    /// member bindings, each member's validated annotation count and the horizon. A coverage
+    /// row's retained count and omission reasons need only be consistent: at most the validated
+    /// count, with reasons exactly when some annotation was not retained.
+    ///
+    /// # Errors
+    /// Rejects what [`Self::validate_canonical_cbor`] rejects, except a retained count or reason
+    /// set that differs from the caller's, which this does not take.
+    pub fn validate_recorded_coverage(
+        bytes: &[u8],
+        pass_key: CommunityPassKeyV1,
+        invocations: &[&CommunityInvocationEvidenceV1],
+        evidence_not_after_micros: u64,
+    ) -> Result<()> {
+        let roster: Vec<CommunityReplayMemberBindingV1> = invocations
+            .iter()
+            .map(|invocation| CommunityReplayMemberBindingV1 {
+                member_binding_digest: invocation.as_input().member_binding_digest,
+                negotiated_tuple_digest: invocation.as_input().negotiated_tuple_digest,
+            })
+            .collect();
+        let members: Vec<CommunityReplayMemberV1<'_>> = invocations
+            .iter()
+            .map(|invocation| CommunityReplayMemberV1 {
+                invocation,
+                retained_annotation_count: invocation.as_input().validated_annotation_count,
+                omissions: CommunityAnnotationOmissionsV1::none(),
+            })
+            .collect();
+        let expected = CommunityReplayRecordingInputV1 {
+            pass_key,
+            due_roster: &roster,
+            members: &members,
+            evidence_not_after_micros,
+        };
+        validate_recording(bytes, expected, false).map(|_| ())
+    }
+}
+
+fn validate_recording<'b>(
+    bytes: &[u8],
+    expected: CommunityReplayRecordingInputV1<'b>,
+    exact: bool,
+) -> Result<CommunityReplayRecordingV1<'b>> {
+    record_cursor(bytes, 65_536, 7, *b"CRR1").and_then(|mut cursor| {
+        CommunityReplayRecordingV1::new(expected).and_then(|record| {
+            read_pass_key(&mut cursor).and_then(|pass| {
+                if pass != record.0.pass_key {
+                    return Err(Error::InvalidBinding);
+                }
+                read_recordings(&mut cursor, record.0.members)
+                    .and_then(|()| read_coverage(&mut cursor, record.0.members, exact))
+                    .and_then(|()| read_head(&mut cursor, 0))
+                    .and_then(|horizon| {
+                        if horizon != record.0.evidence_not_after_micros {
+                            return Err(Error::InvalidBinding);
+                        }
+                        canonical_end(&cursor).map(|()| record)
+                    })
             })
         })
-    }
+    })
 }
 
 fn read_recordings(
@@ -263,34 +312,64 @@ fn read_recordings(
     })
 }
 
+/// One coverage row as read from the wire.
+struct CoverageRow {
+    binding: Hash,
+    total: u64,
+    retained: u64,
+    omissions: CommunityAnnotationOmissionsV1,
+}
+
+impl CoverageRow {
+    /// The row repeats its member's CIV1 and either equals the member's coverage or, when not
+    /// `exact`, is merely consistent.
+    fn matches(&self, member: &CommunityReplayMemberV1<'_>, exact: bool) -> bool {
+        let evidence = member.invocation.as_input();
+        let repeats = self.binding == evidence.member_binding_digest
+            && self.total == evidence.validated_annotation_count;
+        let covered = if exact {
+            (self.retained, self.omissions) == (member.retained_annotation_count, member.omissions)
+        } else {
+            self.retained <= self.total
+                && (self.retained == self.total) == self.omissions.is_empty()
+        };
+        repeats && covered
+    }
+}
+
+fn read_row(cursor: &mut CborCursor<'_>) -> Result<CoverageRow> {
+    cursor.fixed(&[0x84]).map_err(Error::from).and_then(|()| {
+        read_hash(cursor).and_then(|binding| {
+            read_head(cursor, 0).and_then(|total| {
+                read_head(cursor, 0).and_then(|retained| {
+                    read_omissions(cursor).map(|omissions| CoverageRow {
+                        binding,
+                        total,
+                        retained,
+                        omissions,
+                    })
+                })
+            })
+        })
+    })
+}
+
 fn read_coverage(
     cursor: &mut CborCursor<'_>,
     members: &[CommunityReplayMemberV1<'_>],
+    exact: bool,
 ) -> Result<()> {
     read_head(cursor, 4).and_then(|count| {
         if count != members.len() as u64 {
             return Err(Error::InvalidBinding);
         }
         members.iter().try_for_each(|member| {
-            cursor.fixed(&[0x84]).map_err(Error::from).and_then(|()| {
-                read_hash(cursor).and_then(|binding| {
-                    read_head(cursor, 0).and_then(|total| {
-                        read_head(cursor, 0).and_then(|retained| {
-                            read_omissions(cursor).and_then(|omissions| {
-                                let evidence = member.invocation.as_input();
-                                if binding == evidence.member_binding_digest
-                                    && total == evidence.validated_annotation_count
-                                    && retained == member.retained_annotation_count
-                                    && omissions == member.omissions
-                                {
-                                    Ok(())
-                                } else {
-                                    Err(Error::InvalidBinding)
-                                }
-                            })
-                        })
-                    })
-                })
+            read_row(cursor).and_then(|row| {
+                if row.matches(member, exact) {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidBinding)
+                }
             })
         })
     })

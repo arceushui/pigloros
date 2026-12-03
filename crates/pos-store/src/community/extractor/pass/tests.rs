@@ -2235,6 +2235,83 @@ fn the_recording_and_draft_roots_are_exactly_one_each() -> TestResult {
 }
 
 #[test]
+fn a_civ1_no_measurement_names_is_refused_even_when_the_recording_lists_it() -> TestResult {
+    refused(|plan| {
+        let at = plan.at(*b"CIV1")?;
+        let evidence = CommunityInvocationEvidenceV1::from_canonical_cbor(&plan.items[at].bytes)?;
+        let bytes = CommunityInvocationEvidenceV1::new(
+            pos_core::community_lifecycle::CommunityInvocationEvidenceInputV1 {
+                next_state_content_digest: hash(0x78),
+                ..*evidence.as_input()
+            },
+        )?
+        .to_canonical_cbor();
+        let mut stray = plan.items[at].clone();
+        stray.digest = domain_digest(*b"CIV1", &bytes)?;
+        stray.bytes = bytes.to_vec();
+        let key = (*b"CIV1", stray.digest);
+        plan.items.push(stray);
+        let recording = plan.at(*b"CRR1")?;
+        plan.items[recording].children.push(key);
+        Ok(())
+    })
+}
+
+/// The first CIV1's digest, negotiated tuple and member binding.
+fn recorded_digests(plan: &Plan) -> Fallible<[Hash; 3]> {
+    let at = plan.at(*b"CIV1")?;
+    let evidence = CommunityInvocationEvidenceV1::from_canonical_cbor(&plan.items[at].bytes)?;
+    let fields = evidence.as_input();
+    Ok([
+        plan.items[at].digest,
+        fields.negotiated_tuple_digest,
+        fields.member_binding_digest,
+    ])
+}
+
+#[test]
+fn a_recording_that_repeats_another_digest_is_refused() -> TestResult {
+    for at in 0..3 {
+        refused(|plan| {
+            let from = recorded_digests(plan)?[at];
+            plan.patch(*b"CRR1", from.as_bytes(), hash(0x77).as_bytes())
+                .map(|_| ())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_recording_of_another_pass_is_refused() -> TestResult {
+    refused(|plan| {
+        let from = plan.facts.pass_key.to_canonical_cbor();
+        let to = CommunityPassKeyV1::new(T, G, 6)?.to_canonical_cbor();
+        plan.patch(*b"CRR1", &from, &to).map(|_| ())
+    })
+}
+
+#[test]
+fn a_recording_of_another_horizon_is_refused() -> TestResult {
+    let horizon = |value: u64| [&[0x1b][..], &value.to_be_bytes()].concat();
+    refused(|plan| {
+        let (from, to) = (horizon(RECORDING_HORIZON), horizon(RECORDING_HORIZON - 1));
+        plan.patch(*b"CRR1", &from, &to).map(|_| ())
+    })
+}
+
+#[test]
+fn a_recording_with_trailing_bytes_is_refused() -> TestResult {
+    refuses(
+        |plan| {
+            let mut bytes = plan.items[plan.at(*b"CRR1")?].bytes.clone();
+            bytes.push(0);
+            plan.swap(*b"CRR1", bytes).map(|_| ())
+        },
+        Error::InvalidEncoding,
+    )
+}
+
+#[test]
 fn an_annotation_must_name_its_step_member_slot_and_pass() -> TestResult {
     let broken: [fn(&mut Note); 5] = [
         |note| note.member = hash(0xaa),

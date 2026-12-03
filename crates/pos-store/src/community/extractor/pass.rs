@@ -19,10 +19,15 @@
 //! root reaches, a missing record and an unlisted child are all refused. A
 //! family the pass does not mint, such as a GCA1, is refused.
 //!
+//! The CRR1 is decoded against the CIV1s the measurements name: its pass, its
+//! CIV1 digests, tuples and member bindings in roster order, each member's
+//! validated annotation count and its horizon. Which annotations were
+//! retained, and why the others were not, is not derivable from the batch.
+//!
 //! The CGR1 `graph_counts` are cumulative over the selected closure, so Seal
 //! and Commit verify them, not the extractor. A retained CGR1 root is matched
-//! by node digest only; which member it belongs to is the caller's concern,
-//! since the roster head is not a record of the batch.
+//! by node digest only. Which member it belongs to is not checked here: the
+//! roster head carries member progress digests, not revision digests.
 //!
 //! The node ordinals follow the member's block: `32 * r + k`, with `r` the
 //! member's position in the CSH1 roster, which is its binding-digest order,
@@ -39,10 +44,10 @@ use pos_core::community_lifecycle::{
     CommunityInvocationStepV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeInputV1,
     CommunityNativeNodeKindV1 as NodeKind, CommunityNativeNodeReferenceV1 as Reference,
     CommunityNativeNodeV1, CommunityPassFrontierV1, CommunityPassKeyV1,
-    CommunityPreparedInvocationV1, CommunitySelectedHeadInputV1, CommunitySelectedHeadV1,
-    CommunitySourceClosureV1, CommunityStateContentV1, CommunityStateProducerV1,
-    CommunityStateRevisionInputV1, CommunityStateRevisionV1, CommunityTypedInputRefV1,
-    COMMUNITY_MAXIMUM_ROSTER_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
+    CommunityPreparedInvocationV1, CommunityReplayRecordingV1, CommunitySelectedHeadInputV1,
+    CommunitySelectedHeadV1, CommunitySourceClosureV1, CommunityStateContentV1,
+    CommunityStateProducerV1, CommunityStateRevisionInputV1, CommunityStateRevisionV1,
+    CommunityTypedInputRefV1, COMMUNITY_MAXIMUM_ROSTER_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
 use pos_core::{
     ArtifactChildEdgeV1, ErasureArtifactClassV1, Hash, RecordedDependencyClassV1, TimelineId,
@@ -52,6 +57,8 @@ use super::{
     authenticate, Authenticated, BatchBinding, CommunityArtifactBatchV1,
     CommunityArtifactProtectorV1, CommunityArtifactRecordInputV1,
 };
+use zeroize::Zeroizing;
+
 use crate::community::private_hash::private_digest;
 use crate::community::protection::CommunityProtectedRecordV1;
 
@@ -157,6 +164,10 @@ struct Facts {
     next_state: Hash,
     /// A CAT1's invocation step and a CIB1's consumer.
     step: Hash,
+    /// A CIV1's decoded evidence.
+    evidence: Option<CommunityInvocationEvidenceV1>,
+    /// A CRR1's horizon and plaintext.
+    recording: Option<(u64, Zeroizing<Vec<u8>>)>,
     kind: Option<NodeKind>,
     reference: Reference,
     natives: Vec<Reference>,
@@ -177,6 +188,8 @@ impl Facts {
             prepared: Hash::zero(),
             next_state: Hash::zero(),
             step: Hash::zero(),
+            evidence: None,
+            recording: None,
             kind: None,
             reference: Reference {
                 store_incarnation: [0; 16],
@@ -363,6 +376,7 @@ fn verify(input: &Input<'_>, keys: &[&CommunityArtifactProtectorV1]) -> Result<V
     };
     check_members(&graph)?;
     let reached = check_closure(&graph, input, &heads)?;
+    check_recording(&graph, input)?;
     Ok(Verified {
         reads,
         root_digest: heads.digest,
@@ -454,12 +468,17 @@ fn read_record(authenticated: Authenticated, input: &Input<'_>) -> Result<Read, 
     })
 }
 
-/// The CRR1 lists every CIV1 and every Measurement CPN1 of the pass.
+/// The CRR1 lists every Measurement CPN1 of the pass and the CIV1 each names.
 fn cover_recording(reads: &mut [Read]) {
     let covered: Vec<Want> = reads
         .iter()
-        .filter(|read| read.magic == *b"CIV1" || read.facts.kind == Some(NodeKind::Measurement))
-        .map(|read| Want::record(read.magic, read.facts.digest))
+        .filter(|read| read.facts.kind == Some(NodeKind::Measurement))
+        .flat_map(|read| {
+            [
+                Want::record(read.magic, read.facts.digest),
+                read.facts.wants[0],
+            ]
+        })
         .collect();
     for read in reads.iter_mut().filter(|read| read.magic == *b"CRR1") {
         read.facts.wants.clone_from(&covered);
@@ -599,21 +618,30 @@ fn read_evidence(authenticated: &Authenticated, input: &Input<'_>) -> Result<Fac
     if fields.pass_key != input.pass_key {
         return Err(Error::InvalidBinding);
     }
+    let digest = evidence.digest();
     Ok(Facts {
         member: fields.member_binding_digest,
         invocation: fields.invocation_id,
         tuple: fields.negotiated_tuple_digest,
         prepared: fields.prepared_invocation_digest,
         next_state: fields.next_state_content_digest,
-        ..Facts::new(evidence.digest())
+        evidence: Some(evidence),
+        ..Facts::new(digest)
     })
 }
 
 /// The CRR1 has no standalone decoder: its identity is the digest of its
-/// bytes, and its children come from the batch.
+/// bytes, its children come from the batch, and its content is checked
+/// against the batch's CIV1s once they are known.
 fn recording_facts(authenticated: &Authenticated) -> Facts {
     let bytes: &[u8] = &authenticated.plaintext;
-    Facts::new(private_digest(b"PiglorOS.Community.CRR1.v1", &[bytes]))
+    Facts {
+        recording: Some((
+            authenticated.header.evidence_not_after_micros,
+            authenticated.plaintext.clone(),
+        )),
+        ..Facts::new(private_digest(b"PiglorOS.Community.CRR1.v1", &[bytes]))
+    }
 }
 
 fn read_annotation(authenticated: &Authenticated, input: &Input<'_>) -> Result<Facts, Error> {
@@ -1305,6 +1333,27 @@ fn check_closure(graph: &Graph<'_>, input: &Input<'_>, heads: &Heads) -> Result<
     } else {
         Err(Error::InvalidBinding)
     }
+}
+
+/// The CRR1 repeats the pass, the CIV1 of every measurement in roster order
+/// and the recording horizon. Which annotations were retained is Seal's.
+fn check_recording(graph: &Graph<'_>, input: &Input<'_>) -> Result<(), Error> {
+    let mut named: Vec<&CommunityInvocationEvidenceV1> = (graph.nodes(NodeKind::Measurement))
+        .into_iter()
+        .filter_map(|node| graph.child(node, 0).ok())
+        .filter_map(|civ1| graph.facts(civ1).evidence.as_ref())
+        .collect();
+    named.sort_by_key(|evidence| evidence.as_input().member_binding_digest);
+    (graph.reads.iter())
+        .filter_map(|read| read.facts.recording.as_ref())
+        .try_for_each(|(horizon, bytes)| {
+            CommunityReplayRecordingV1::validate_recorded_coverage(
+                bytes,
+                input.pass_key,
+                &named,
+                *horizon,
+            )
+        })
 }
 
 /// The one CRR1 and CED1 of the pass and its Annotation CPN1.

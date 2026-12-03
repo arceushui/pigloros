@@ -408,13 +408,13 @@ fn retained_step_requires_exact_original_preimages_and_canonical_bytes() -> Test
 }
 
 /// The encoding with the 32 bytes `digest` replaced by zeros.
-fn zeroed(encoded: &[u8], digest: &[u8; 32]) -> Fallible<Vec<u8>> {
+fn zeroed(encoded: &[u8], digest: &[u8; 32]) -> Vec<u8> {
     let mut bytes = encoded.to_vec();
     let at = (bytes.windows(32))
         .position(|window| window == digest)
-        .ok_or("a digest in the encoding")?;
+        .unwrap_or(bytes.len());
     bytes[at..at + 32].fill(0);
-    Ok(bytes)
+    bytes
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn a_step_decodes_to_the_fields_it_encodes_and_refuses_anything_else() -> TestRe
         fields.rule_bundle_digest,
     ] {
         assert_eq!(
-            Step::from_canonical_cbor(&zeroed(&encoded, digest.as_bytes())?).err(),
+            Step::from_canonical_cbor(&zeroed(&encoded, digest.as_bytes())).err(),
             Some(Error::InvalidBinding)
         );
     }
@@ -452,6 +452,9 @@ fn a_step_decodes_to_the_fields_it_encodes_and_refuses_anything_else() -> TestRe
         last..=last,
         [0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
     );
-    assert!(Step::from_canonical_cbor(&unbounded).is_err());
+    assert_eq!(
+        Step::from_canonical_cbor(&unbounded).err(),
+        Some(Error::BoundsExceeded)
+    );
     Ok(())
 }
