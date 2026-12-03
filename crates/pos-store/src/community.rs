@@ -76,10 +76,12 @@ pub use native_graph::{
     CommunityAssembledRecordV1, CommunityInitializationGraphInputV1,
     CommunityInitializationGraphV1, CommunityInitializationMemberV1,
 };
+#[cfg(target_os = "linux")]
+pub use observation::CommunityMintedReserveV1;
 pub use observation::{
     prepare_community_observation_v1, CommunityObservationAuthorityInputV1,
     CommunityObservationAuthorityV1, CommunityObservationBindingsV1,
-    CommunityObservationConsumerV1, CommunityObservationEventV1,
+    CommunityObservationConsumerV1, CommunityObservationCutV1, CommunityObservationEventV1,
     CommunityObservationEvidenceInputV1, CommunityObservationEvidenceV1,
     CommunityObservationGroupV1, CommunityObservationInstallationV1,
     CommunityObservationMaterializationInputV1, CommunityObservationMaterializationV1,
@@ -131,8 +133,8 @@ pub use pass_seal::{
 #[cfg(target_os = "linux")]
 pub use pass_writer::{
     community_reserve_selection_v1, CommunityCommitInputV1, CommunityMintedObservationV1,
-    CommunityObservationCutV1, CommunityReserveInputV1, CommunityReservePassFactsV1,
-    CommunityStagedAbortV1, CommunityStagedCommitV1, CommunityStagedReserveV1,
+    CommunityReserveInputV1, CommunityReservePassFactsV1, CommunityStagedAbortV1,
+    CommunityStagedCommitV1, CommunityStagedReserveV1,
 };
 pub use planner::{
     CommunityInitializationAuthorityV1, CommunityInitializationBindingsV1,

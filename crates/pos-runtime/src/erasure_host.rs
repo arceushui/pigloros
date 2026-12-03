@@ -1320,6 +1320,25 @@ impl ErasureAuthorityStoreReadsV1 for RefCell<&mut dyn ErasureHostStore> {
             .and_then(|store| store.load_key_registry().ok())
             .ok_or(ErasureErrorV1::ProvenanceMissing)
     }
+
+    fn gateway_revision_keys(
+        &self,
+        actor: pos_core::EntityId,
+    ) -> Result<Vec<pos_core::GatewayRevisionKeyV1>, ErasureViewListErrorV1> {
+        self.try_borrow()
+            .ok()
+            .and_then(|store| {
+                pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(
+                    &**store,
+                    actor,
+                    pos_core::GATEWAY_REVISION_ERASURE_MAX_V1,
+                )
+                .ok()
+            })
+            .ok_or(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing,
+            ))
+    }
 }
 
 impl<'host> HostedCoordinatorPortV1<'host> {
@@ -8074,6 +8093,28 @@ mod tests {
         ) -> Result<Option<pos_core::GatewayRevisionTombstoneV1>, pos_core::GatewayRevisionErrorV1>
         {
             pos_core::GatewayRevisionPortV1::erase_gateway_revision(&mut self.inner, permit)
+        }
+
+        fn gateway_revisions_of_subject(
+            &self,
+            subject: pos_core::EntityId,
+            maximum: usize,
+        ) -> Result<Vec<pos_core::GatewayRevisionKeyV1>, pos_core::GatewayRevisionErrorV1> {
+            pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(
+                &self.inner,
+                subject,
+                maximum,
+            )
+        }
+
+        fn erase_gateway_revisions(
+            &mut self,
+            permits: Vec<pos_core::GatewayRevisionErasurePermitV1>,
+        ) -> Result<
+            Vec<Option<pos_core::GatewayRevisionTombstoneV1>>,
+            pos_core::GatewayRevisionErrorV1,
+        > {
+            pos_core::GatewayRevisionPortV1::erase_gateway_revisions(&mut self.inner, permits)
         }
     }
 

@@ -49,7 +49,7 @@ pub const ERASURE_RECORD_TAG_MIN_BYTES_V1: usize = 2;
 /// The longest record tag of a retained object, in bytes.
 pub const ERASURE_RECORD_TAG_MAX_BYTES_V1: usize = 8;
 
-/// The largest ELAD1, ELCG1, ELNEG1, ELRP1 or ELXW1 owner-effect record
+/// The largest ELAD1, ELCG1, ELGR1, ELNEG1, ELRP1 or ELXW1 owner-effect record
 /// (ADR-136 §4a, ADR-138 §5).
 pub const LOCAL_OWNER_EFFECT_MAX_BYTES_V1: usize = 1024;
 
@@ -269,6 +269,9 @@ pub enum LocalOwnerEffectV1 {
     Negative(Vec<u8>),
     /// One canonical ELRP1 local-replica purge, committed after the purge.
     ReplicaPurge(Vec<u8>),
+    /// One canonical ELGR1 revision erasure, committed after the subject's
+    /// Gateway revisions were erased.
+    GatewayRevisionErasure(Vec<u8>),
     /// One canonical ELXW1 recipient-export withdrawal (ADR-138 §5),
     /// committed after its owner step deleted the captured objects.
     RecipientExportWithdrawal(Vec<u8>),
@@ -347,7 +350,7 @@ impl PreparedLocalOwnerEffectV1 {
     ///
     /// The ELO1 `effect_digest` is derived here, never supplied: the new or
     /// existing key tombstone's deletion receipt, or the content address `CA(effect)` of
-    /// the ELAD1, ELCG1, ELNEG1, ELRP1 or ELXW1 record (ADR-136 §4a). A record
+    /// the ELAD1, ELCG1, ELGR1, ELNEG1, ELRP1 or ELXW1 record (ADR-136 §4a). A record
     /// effect must carry its own record tag. An ELNEG1 must be canonical and
     /// carry the binding's command, owner reference and closed error code. An
     /// ELXW1 must be canonical, and its fields are kept for the adapter's
@@ -463,6 +466,7 @@ fn effect_parts(effect: LocalOwnerEffectV1, binding: &LocalOwnerResultBindingV1)
         }
         LocalOwnerEffectV1::ArtifactDisposition(record)
         | LocalOwnerEffectV1::CacheGeneration(record)
+        | LocalOwnerEffectV1::GatewayRevisionErasure(record)
         | LocalOwnerEffectV1::ReplicaPurge(record) => {
             (None, None, None, record_effect(record, tag))
         }
@@ -474,11 +478,22 @@ fn effect_parts(effect: LocalOwnerEffectV1, binding: &LocalOwnerResultBindingV1)
 const fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
     match effect {
         LocalOwnerEffectV1::KeyTombstone { .. } | LocalOwnerEffectV1::ExistingTombstone(_) => "",
+        LocalOwnerEffectV1::Negative(_) => "ELNEG1",
+        LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "ELXW1",
+        LocalOwnerEffectV1::ArtifactDisposition(_)
+        | LocalOwnerEffectV1::CacheGeneration(_)
+        | LocalOwnerEffectV1::GatewayRevisionErasure(_)
+        | LocalOwnerEffectV1::ReplicaPurge(_) => owner_record_tag(effect),
+    }
+}
+
+/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect.
+const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> &'static str {
+    match effect {
         LocalOwnerEffectV1::ArtifactDisposition(_) => "ELAD1",
         LocalOwnerEffectV1::CacheGeneration(_) => "ELCG1",
-        LocalOwnerEffectV1::Negative(_) => "ELNEG1",
-        LocalOwnerEffectV1::ReplicaPurge(_) => "ELRP1",
-        LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "ELXW1",
+        LocalOwnerEffectV1::GatewayRevisionErasure(_) => "ELGR1",
+        _ => "ELRP1",
     }
 }
 
@@ -816,6 +831,11 @@ mod tests {
             ),
             (LocalOwnerEffectV1::Negative(elneg1), "ELNEG1", binding),
             (
+                LocalOwnerEffectV1::GatewayRevisionErasure(record("ELGR1", vec![1])?),
+                "ELGR1",
+                positive,
+            ),
+            (
                 LocalOwnerEffectV1::ReplicaPurge(record("ELRP1", vec![1])?),
                 "ELRP1",
                 positive,
@@ -841,6 +861,13 @@ mod tests {
         assert_eq!(
             PreparedLocalOwnerEffectV1::new(
                 LocalOwnerEffectV1::ReplicaPurge(record("ELCG1", vec![1])?),
+                binding
+            ),
+            Err(ErasureErrorV1::InvalidEncoding)
+        );
+        assert_eq!(
+            PreparedLocalOwnerEffectV1::new(
+                LocalOwnerEffectV1::GatewayRevisionErasure(record("ELCG1", vec![1])?),
                 binding
             ),
             Err(ErasureErrorV1::InvalidEncoding)
