@@ -22,6 +22,8 @@
 //!
 //! [`TerminationFacts::classify`]: pos_reference::sandbox_provider_protocol::TerminationFacts::classify
 
+use std::io::Write;
+
 use pos_reference::sandbox_provider_protocol::{
     attempt_watchdog_deadline, AttemptProgressCode, BarrierFailure, CgroupSources, CleanupRecord,
     CleanupResult, EndingCode, KernelObservationEvidence, KernelObservationEvidenceFields,
@@ -461,6 +463,15 @@ fn snapshots(
         .map(sources)
         .transpose()?;
     if released && (baseline.is_none() || terminal.is_none()) {
+        writeln!(
+            std::io::stderr(),
+            "pos-sandboxd: released attempt lacks cgroup evidence: baseline {}, terminal {:?}",
+            baseline.is_some(),
+            evidence
+                .and_then(ResourceEvidence::terminal)
+                .map(|resources| resources.terminal().as_ref().err()),
+        )
+        .ok();
         return Err(EvidenceFault::Unrepresentable);
     }
     Ok(if released || (baseline.is_some() && terminal.is_some()) {
