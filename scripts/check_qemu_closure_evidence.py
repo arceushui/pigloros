@@ -168,6 +168,7 @@ GUEST_FILES = {
     "kernel-log", "proc-keys", "builtin-trusted-keys", "verity-d", "mountfsd-units",
     "mountfsd-service-properties", "mountfsd-socket-properties", "manager-environment",
     "pid1-namespaces", "cases", "network", "daemon",
+    "terminal-i13", "terminal-i13-stderr", "terminal-i13-status",
 }
 DRIVER_CASES = ("positive", "tampered", "wrong-key", "verity-d")
 MOUNTED_CASES = ("positive", "tampered")
@@ -1720,6 +1721,23 @@ def check_daemon(evidence: Evidence) -> dict:
     return {name: check_daemon_case(evidence, name) for name in DAEMON_CASES}
 
 
+def check_terminal_i13(evidence: Evidence) -> dict:
+    """Require the guest's I13 observation from the live stop-post helper."""
+    if evidence.line("guest/terminal-i13-status") != "0":
+        diagnostic = evidence.text("guest/terminal-i13-stderr").strip()
+        raise EvidenceError(f"the terminal I13 fixture failed: {diagnostic[:400]!r}")
+    report = evidence.text("guest/terminal-i13")
+    observed = re.fullmatch(
+        r"i13\tverified\nlauncher-exit\t64\ncontrol-pid\t([1-9][0-9]*)\n"
+        r"stdin-pipe\t([1-9][0-9]*)\t\2\nstdout-pipe\t([1-9][0-9]*)\t\3\n"
+        r"stderr\t/dev/null\nstdout-queue\t0\teagain\n", report
+    )
+    if observed is None or observed[2] == observed[3]:
+        raise EvidenceError("the terminal I13 fixture did not prove distinct inherited pipes and empty stdout")
+    return {"launcher_exit": 64, "control_pid": int(observed[1]), "stdout_queue": 0,
+            "stdout_read": "eagain"}
+
+
 def check_network(evidence: Evidence) -> dict:
     """ADR-069 R14: the unit holds only lo whenever the sysctl is at least 1."""
     # The packaged value: the production sysctl.d drop-in sets 1 (the kernel's own default, 0, is
@@ -1805,6 +1823,7 @@ def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
         "mount_image_cases": check_cases(evidence, architecture, paths, (der, description), untrusted),
         "private_network": check_network(evidence),
         "provider_runtime": check_daemon(evidence),
+        "terminal_i13": check_terminal_i13(evidence),
     }
 
 

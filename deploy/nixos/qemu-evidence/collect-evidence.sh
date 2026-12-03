@@ -601,6 +601,32 @@ daemon_case runtime-timeout "${images}/positive.raw" "${images}/positive.der" "$
 daemon_case cancelled "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 daemon_case provider-death "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 
+# ADR-069 R10 I13: the launcher and stop-post helper share the unit's stdio.
+terminal_i13() {
+  local launcher="$1" directory unit runner input_write output_read observer_status=0
+  [[ "${launcher}" =~ ^/[[:alnum:]/._-]+$ ]] || return 1
+  directory="$(mktemp -d /run/piglor-i13.XXXXXX)" || return 1
+  trap 'rm -r -- '"$(printf '%q' "${directory}")" EXIT
+  unit="piglor-i13-${BASHPID}.service"
+  mkfifo -- "${directory}/input" "${directory}/output" || return 1
+  systemd-run --quiet --wait --collect --pipe --service-type=exec --unit="${unit}" \
+    --property="ExecStopPost=-${launcher} terminal-hold" --property=TimeoutStopSec=60s \
+    -- "${launcher}" launch-barrier 00 \
+    <"${directory}/input" >"${directory}/output" 2>/dev/null &
+  runner=$!
+  exec {input_write}>"${directory}/input" {output_read}<"${directory}/output" || return 1
+  pos-sandboxd-conformance terminal-i13 "${unit}" "${launcher}" \
+    <&"${output_read}" 3>&"${input_write}" || observer_status=$?
+  # The fixture's main command already has an independently verified failure.
+  wait "${runner}" || true
+  return "${observer_status}"
+}
+
+i13_status=0
+timeout 65 "${BASH}" -c "$(declare -f terminal_i13); terminal_i13 \"\$1\"" i13 "${launcher}" \
+  >terminal-i13 2>terminal-i13-stderr || i13_status=$?
+printf '%s\n' "${i13_status}" >terminal-i13-status
+
 # ADR-069 R14: the init namespace and its fallback tunnel devices, then the
 # unit namespace under each value of the fallback-tunnel sysctl. The modules
 # guest.nix loads are the ones that create fallback devices.

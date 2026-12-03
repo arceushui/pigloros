@@ -1061,6 +1061,27 @@ impl MainProcess {
             .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
     }
 
+    /// Read a qualification helper's stdio identities while its pidfd stays live.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn qualification_stdio(&self) -> std::io::Result<[std::fs::Metadata; 3]> {
+        let pidfd = self.anchor.pidfd.as_fd();
+        let procdir = self.anchor.procdir.as_fd();
+        alive(pidfd).map_err(std::io::Error::other)?;
+        let metadata = |path| {
+            // O_PATH observes the target inode without creating a new pipe writer.
+            openat(procdir, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+                .map(File::from)?
+                .metadata()
+        };
+        let entries = [metadata("fd/0")?, metadata("fd/1")?, metadata("fd/2")?];
+        alive(pidfd)
+            .map_err(std::io::Error::other)
+            .map(|()| entries)
+    }
+
     /// Signal a verified qualification process through its retained pidfd.
     #[cfg(all(
         feature = "test-support",

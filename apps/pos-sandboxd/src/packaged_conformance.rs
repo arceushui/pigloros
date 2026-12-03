@@ -5,7 +5,8 @@
 //! when `stage` is the first argument: it stages the installation for the
 //! composed provider runtime, holds it until its control input closes and
 //! removes it. It runs the selector's side of one provider exchange
-//! (`execute`) when that is the first argument. Otherwise one run is one
+//! (`execute`) when that is the first argument. The `terminal-i13` mode
+//! observes the inherited stdio of a separate stop-post fixture. Otherwise one run is one
 //! case ([`run`]):
 //!
 //! 1. `ConformanceCase::stage` stages the signed test installation around
@@ -23,9 +24,11 @@
 //!
 //! The guest collector provisions the fixed runtime directories, records the
 //! kernel state and passes everything to the host checker, which owns every
-//! judgement. Nothing here creates a unit, a process or launch authority.
+//! judgement. The I13 fixture creates its own transient test unit and does
+//! not mint launch authority.
 
 mod execute;
+mod i13;
 mod stage;
 
 use std::ffi::OsString;
@@ -323,7 +326,7 @@ where
         + Send,
 {
     if let Some(mode) = Mode::select(&arguments) {
-        return mode.run(&arguments[1..], control, report);
+        return mode.run(&arguments[1..], control, report).await;
     }
     run(arguments, control, report, describe, release).await
 }
@@ -332,6 +335,12 @@ where
 /// argument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
+    Synchronous(SynchronousMode),
+    TerminalI13,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SynchronousMode {
     Stage,
     Execute,
 }
@@ -339,14 +348,31 @@ enum Mode {
 impl Mode {
     /// The mode `arguments` start with, if any.
     fn select(arguments: &[OsString]) -> Option<Self> {
-        match arguments.first()?.to_str()? {
-            STAGE_MODE => Some(Self::Stage),
-            EXECUTE_MODE => Some(Self::Execute),
-            _ => None,
-        }
+        let name = arguments.first()?.to_str()?;
+        [
+            (STAGE_MODE, Self::Synchronous(SynchronousMode::Stage)),
+            (EXECUTE_MODE, Self::Synchronous(SynchronousMode::Execute)),
+            ("terminal-i13", Self::TerminalI13),
+        ]
+        .into_iter()
+        .find_map(|(flag, mode)| (name == flag).then_some(mode))
     }
 
     /// Run the mode with the arguments after its name.
+    async fn run(
+        self,
+        arguments: &[OsString],
+        control: impl Read + Send,
+        report: &mut (impl Write + Send),
+    ) -> Result<(), ConformanceError> {
+        match self {
+            Self::Synchronous(mode) => mode.run(arguments, control, report),
+            Self::TerminalI13 => i13::run(arguments, report).await,
+        }
+    }
+}
+
+impl SynchronousMode {
     fn run(
         self,
         arguments: &[OsString],

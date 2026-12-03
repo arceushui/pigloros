@@ -153,6 +153,11 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
         "guest/boot-id": "5f431e7d-06ad-4bf8-a098-5e35ceb5569a\n",
         "guest/mountinfo": MOUNTINFO,
         "guest/status": "complete\n",
+        "guest/terminal-i13": ("i13\tverified\nlauncher-exit\t64\ncontrol-pid\t271\n"
+                               "stdin-pipe\t91\t91\nstdout-pipe\t92\t92\n"
+                               "stderr\t/dev/null\nstdout-queue\t0\teagain\n"),
+        "guest/terminal-i13-stderr": "",
+        "guest/terminal-i13-status": "0\n",
         "guest/collector": f"{PATHS['collector']}/bin/piglor-qemu-evidence\n",
         "guest/uname-machine": f"{architecture}\n",
         "guest/uname-release": "6.12.117\n",
@@ -1657,6 +1662,27 @@ class EvidenceTests(unittest.TestCase):
         addresses = ADDRESSES.replace("1: lo ", "1: lo@lo ", 1)
         self.assertEqual(self.verdict(change=lambda f: f.update({"guest/network/fb-1/addrs": addresses}))
                          ["private_network"]["fb-1"]["addresses"], sorted(checker.LOOPBACK_ADDRESSES))
+
+    def test_terminal_i13_requires_a_live_helper_with_the_same_empty_stdout_pipe(self):
+        self.assertEqual(self.verdict()["terminal_i13"]["stdout_read"], "eagain")
+        for original, substituted in (
+            ("launcher-exit\t64", "launcher-exit\t0"),
+            ("control-pid\t271", "control-pid\t0"),
+            ("stdout-pipe\t92\t92", "stdout-pipe\t92\t93"),
+            ("stdout-pipe\t92\t92", "stdout-pipe\t91\t91"),
+            ("stdout-queue\t0\teagain", "stdout-queue\t0\teof"),
+            ("stdout-queue\t0\teagain", "stdout-queue\t1\teagain"),
+        ):
+            def change(files, old=original, new=substituted):
+                name = "guest/terminal-i13"
+                files[name] = files[name].replace(old, new)
+
+            with self.subTest(substituted=substituted), self.assertRaisesRegex(
+                checker.EvidenceError, "terminal I13"
+            ):
+                self.verdict(change=change)
+        with self.assertRaisesRegex(checker.EvidenceError, "terminal I13"):
+            self.verdict(change=lambda files: files.update({"guest/terminal-i13-status": "124\n"}))
 
     def test_the_provider_runtime_is_the_staged_binary_started_as_the_selector_would(self):
         daemon = self.verdict()["provider_runtime"]["start"]
