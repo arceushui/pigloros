@@ -6464,12 +6464,28 @@ fn every_owner_class_commits_its_effect_and_elo1_at_the_host_seam() -> TestResul
             ),
         });
     }
-    expected.sort_by_key(|command| match command.destruction.category {
-        ErasureInventoryCategoryV1::Key => 0,
-        ErasureInventoryCategoryV1::Artifact => 1,
-        ErasureInventoryCategoryV1::Backup => 2,
-        ErasureInventoryCategoryV1::Replica => 3,
-    });
+    // Keys, then the artifact owners (the revision erasure first, the cache
+    // signal last), then the backup and the local replica.
+    let mut ranked = Vec::new();
+    for command in expected {
+        let category = match command.destruction.category {
+            ErasureInventoryCategoryV1::Key => 0,
+            ErasureInventoryCategoryV1::Artifact => 1,
+            ErasureInventoryCategoryV1::Backup => 2,
+            ErasureInventoryCategoryV1::Replica => 3,
+        };
+        let tier = match class_of(command.destruction.owner)? {
+            "gateway-revision" => 0,
+            "client-cache-signal" => 2,
+            _ => 1,
+        };
+        ranked.push(((category, tier), command));
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let expected = ranked
+        .into_iter()
+        .map(|(_, command)| command)
+        .collect::<Vec<_>>();
     assert_eq!(
         host.command_sender()?.dispatched_owner_commands(request)?,
         expected
