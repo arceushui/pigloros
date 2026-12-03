@@ -39,7 +39,8 @@ pub(crate) enum ConsentHistoryItem {
 ///
 /// # Errors
 /// Returns the verifier's error, or `SignatureVerificationFailed` when the
-/// registry has no matching anchor or a grant does not verify.
+/// registry has no matching anchor, a grant does not verify, or an Event of the
+/// grant type does not decode as an encrypted grant.
 pub(crate) fn verified_history<V>(
     events: Vec<Event>,
     registry: Option<&KeyRegistryStateV1>,
@@ -72,19 +73,21 @@ fn classify(
     anchors: &Anchors,
     verify: &mut RangeVerifier<'_>,
 ) -> Result<ConsentHistoryItem, CoreError> {
-    let Some(grant) = grant_of(&event) else {
+    let Some(grant) = grant_of(&event)? else {
         return Ok(ConsentHistoryItem::Other(event));
     };
     require_verified(&event, anchors, verify)?;
     Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
 }
 
-fn grant_of(event: &Event) -> Option<ConsentGrantPayloadV1> {
+fn grant_of(event: &Event) -> Result<Option<ConsentGrantPayloadV1>, CoreError> {
     if event.event_type.as_str() != EVENT_TYPE_CONSENT_GRANTED_V1 {
-        return None;
+        return Ok(None);
     }
     let payload = event.payload.as_slice();
-    ConsentGrantPayloadV1::from_bytes(payload).ok()
+    ConsentGrantPayloadV1::from_bytes(payload)
+        .map(Some)
+        .map_err(|_| CoreError::SignatureVerificationFailed)
 }
 
 fn require_verified(
