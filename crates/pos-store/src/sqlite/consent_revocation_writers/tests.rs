@@ -12,8 +12,8 @@ use pos_core::{
 };
 
 use super::{
-    run_transaction, with_begin_retry, Attempt, ConsentRevocationAppendRequestV1, Refusal,
-    BACKOFF_MILLIS,
+    fenced, gate_refusal, run_transaction, with_begin_retry, Attempt,
+    ConsentRevocationAppendRequestV1, Refusal, BACKOFF_MILLIS,
 };
 use crate::sqlite::consent_revocation_checks::revocation_binding;
 use crate::sqlite::consent_revocation_types::{
@@ -226,6 +226,21 @@ impl World {
     fn revoke(&self, request: &Request) -> Result<Outcome, Failure> {
         let (operation_id, fence) = self.intent(request)?;
         self.append(request, operation_id, fence)
+    }
+
+    /// A `Pending` row for a fresh grant and the append that completes it.
+    fn pending_append(&mut self) -> Result<ConsentRevocationAppendRequestV1, Failure> {
+        let grant_seq = self.grant()?;
+        let request = self.request(grant_seq);
+        let (operation_id, fence) = self.intent(&request)?;
+        self.append_request(&request, operation_id, fence)
+    }
+
+    /// Assert that no append wrote anything: one `Pending` row and no revocation Event.
+    fn assert_untouched(&self) -> TestResult {
+        assert_eq!(self.rows()?, vec![(1, None)]);
+        assert_eq!(self.revoked_events()?, 0);
+        Ok(())
     }
 
     fn rows(&self) -> Result<Rows, Failure> {
@@ -851,19 +866,67 @@ fn a_terminal_receipt_is_not_returned_for_another_timeline() -> TestResult {
 }
 
 #[test]
-fn a_store_without_its_erasure_gate_refuses_closed() -> TestResult {
+fn unavailable_containment_is_retried_on_the_schedule_and_never_indeterminate() -> TestResult {
     let mut world = World::new()?;
-    let grant_seq = world.grant()?;
-    let request = world.request(grant_seq);
-    let (operation_id, fence) = world.intent(&request)?;
+    let append = world.pending_append()?;
     world.store = world.store.without_erasure_gate();
-    let outcome = world.append(&request, operation_id, fence)?;
-    assert_eq!(outcome, Err(Refusal::Indeterminate));
-    assert_eq!(world.rows()?, vec![(1, None)]);
+    let mut sleeps = Vec::new();
+    let outcome = world
+        .store
+        .append_consent_revocation(&append, world.g1, &mut |delay| sleeps.push(delay));
+    assert_eq!(outcome, Err(Refusal::RetryBoundExhausted));
+    assert_eq!(sleeps, millis(&BACKOFF_MILLIS));
+    world.assert_untouched()?;
     let mut gated = World::new()?;
     let gated_seq = gated.grant()?;
     assert!(World::committed(&gated.revoke(&gated.request(gated_seq))?));
     Ok(())
+}
+
+#[test]
+fn a_data_version_that_moved_inside_the_transaction_never_began() -> TestResult {
+    let mut world = World::new()?;
+    let append = world.pending_append()?;
+    world.store.erasure_inventory_data_version += 1;
+    let stale = run_transaction(&world.store.conn, |conn| {
+        world.store.append_body(conn, &append, world.g1)
+    });
+    assert!(matches!(stale, Err(Attempt::NeverBegan)));
+    world.assert_untouched()?;
+    world.store.erasure_inventory_data_version -= 1;
+    let current = run_transaction(&world.store.conn, |conn| {
+        world.store.append_body(conn, &append, world.g1)
+    });
+    assert!(current.is_ok());
+    assert_eq!(world.rows()?, vec![(2, None)]);
+    assert_eq!(world.revoked_events()?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_gate_refusal_other_than_unavailable_state_is_indeterminate() {
+    assert_eq!(
+        gate_refusal(pos_core::CoreError::ErasureContainmentUnavailable),
+        Attempt::NeverBegan
+    );
+    assert_eq!(
+        gate_refusal(pos_core::CoreError::ErasureAccessFrozen),
+        Attempt::Failed(Refusal::Indeterminate)
+    );
+}
+
+#[test]
+fn a_fence_keeps_the_value_of_an_effect_that_made_containment_unavailable() {
+    let gate = ErasureContainmentGateV1::new_test_open();
+    let outcome = fenced(&gate, TimelineId::new(), || {
+        gate.poison();
+        7
+    });
+    assert_eq!(outcome, Ok(7));
+    assert_eq!(
+        fenced(&gate, TimelineId::new(), || 8),
+        Err(Attempt::NeverBegan)
+    );
 }
 
 #[test]
@@ -1328,3 +1391,5 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
     assert_eq!(busy_timeout_millis(&world)?, default_busy_timeout_millis()?);
     Ok(())
 }
+
+mod inventory;

@@ -11,9 +11,15 @@
 //!
 //! Only the lease-holding Gateway composes these writers (I7); the owner
 //! composition has no API that reaches them. The I3 append is admitted by the
-//! generic `ErasureProtectedOperationV1::Append` decision. The E1 exemption
-//! for a frozen Timeline needs the `ConsentRevocationAppend` operation, which
-//! this slice does not add, so a frozen Timeline refuses closed for now.
+//! generic `ErasureProtectedOperationV1::Append` decision. The exemption for
+//! a frozen Timeline needs `ConsentRevocationAppend`, which is admitted only
+//! for a Gateway-signed revocation; this journal append is unsigned, so a
+//! frozen Timeline refuses closed until the signed append lands.
+//!
+//! Nothing in production admits `ConsentRevocationAppend` yet: it is a seam
+//! covered by tests. A revocation on an `AccessFrozen` Timeline therefore maps
+//! to `Indeterminate` permanently until the Gateway-signed `consent.revoked.v1`
+//! append lands.
 //!
 //! Everything here stays test-support gated until owner activation.
 
@@ -193,6 +199,33 @@ const fn require(condition: bool, refusal: Refusal) -> Result<(), Refusal> {
     }
 }
 
+/// Run `effect` under the generic append fence and keep its value (I4).
+///
+/// Only a refusal of the fence itself is an error here, so containment that
+/// turns unavailable after the effect committed cannot discard the committed
+/// result.
+fn fenced<T>(
+    gate: &pos_core::ErasureContainmentGateV1,
+    timeline: TimelineId,
+    effect: impl FnOnce() -> T,
+) -> Result<T, Attempt> {
+    gate.with_fence_value(timeline, ErasureProtectedOperationV1::Append, effect)
+        .map_err(|error| gate_refusal(pos_core::store::erasure_containment_error(error)))
+}
+
+/// Classify a refusal of the erasure gate (I4).
+///
+/// Unavailable containment state at the fence is transient: the fence refused
+/// before the effect ran, so the same `operation_id` is retried on the
+/// schedule and never becomes `Indeterminate`. Every other refusal leaves the
+/// outcome unproved.
+fn gate_refusal(error: pos_core::CoreError) -> Attempt {
+    match error {
+        pos_core::CoreError::ErasureContainmentUnavailable => Attempt::NeverBegan,
+        other => Attempt::Failed(Refusal::from(other)),
+    }
+}
+
 /// The L6 fence: the stored lease generation must equal `generation`.
 fn fence(conn: &Connection, generation: ConsentLeaseGenerationV1) -> Result<(), Refusal> {
     require_current_consent_lease_generation(conn, generation)
@@ -247,9 +280,9 @@ impl Drop for ZeroBusyTimeout<'_> {
 /// in WAL mode, which the store requires for every store file these writers
 /// accept. In a rollback-journal database a `COMMIT` waiting on readers would
 /// return `SQLITE_BUSY` at once and map to `Indeterminate`.
-fn run_transaction<T>(
+fn run_transaction<T, E: Into<Attempt>>(
     conn: &Connection,
-    body: impl FnOnce(&Connection) -> Result<T, Refusal>,
+    body: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, Attempt> {
     let _immediate = ZeroBusyTimeout::enter(conn);
     conn.execute_batch("BEGIN IMMEDIATE")
@@ -260,10 +293,10 @@ fn run_transaction<T>(
                 conn.execute_batch("ROLLBACK").ok();
                 Attempt::Failed(Refusal::Indeterminate)
             }),
-            Err(refusal) => conn
+            Err(failure) => conn
                 .execute_batch("ROLLBACK")
                 .map_err(|_| Attempt::Failed(Refusal::Indeterminate))
-                .and_then(|()| Err(Attempt::Failed(refusal))),
+                .and_then(|()| Err(failure.into())),
         })
 }
 
@@ -662,7 +695,9 @@ impl SqliteStore {
     /// generation mismatch or a row of another generation, `Corrupt` for a
     /// draft that is not the row's canonical revocation, `NoConsent`,
     /// `UnknownOperation`, `RetryBoundExhausted`, and `Indeterminate` for any
-    /// store refusal, including an erasure fence refusal.
+    /// store refusal other than unavailable erasure containment state, which
+    /// is transient and retried like a transaction that never began
+    /// (`RetryBoundExhausted` once the schedule runs out).
     pub fn append_consent_revocation(
         &self,
         request: &ConsentRevocationAppendRequestV1,
@@ -690,19 +725,14 @@ impl SqliteStore {
         generation: ConsentLeaseGenerationV1,
     ) -> Result<ConsentRevocationAppendV1, Attempt> {
         self.validated_erasure_gate()
+            .map_err(gate_refusal)
             .and_then(|gate| {
-                crate::with_validated_erasure_write_fence(
-                    &gate,
-                    request.timeline,
-                    ErasureProtectedOperationV1::Append,
-                    || {
-                        Ok(run_transaction(&self.conn, |conn| {
-                            self.append_body(conn, request, generation)
-                        }))
-                    },
-                )
+                fenced(&gate, request.timeline, || {
+                    run_transaction(&self.conn, |conn| {
+                        self.append_body(conn, request, generation)
+                    })
+                })
             })
-            .map_err(|error| Attempt::from(Refusal::from(error)))
             .and_then(std::convert::identity)
             .and_then(|decision| match decision {
                 Decision::Done(appended) => Ok(appended),
@@ -710,19 +740,36 @@ impl SqliteStore {
             })
     }
 
-    /// I3 steps 1 to 3: fence, look the row up and answer a terminal row.
+    /// I3 steps 1 to 3: fence, recheck the inventory data version and answer from the row.
+    ///
+    /// A data version that moved after the gate was validated fails before
+    /// any write, so the attempt never began and is retried.
     fn append_body(
         &self,
         conn: &Connection,
         request: &ConsentRevocationAppendRequestV1,
         generation: ConsentLeaseGenerationV1,
-    ) -> Result<Decision, Refusal> {
+    ) -> Result<Decision, Attempt> {
         fence(conn, generation)
+            .map_err(Attempt::from)
             .and_then(|()| {
                 self.validate_erasure_inventory_data_version()
-                    .map_err(Refusal::from)
+                    .map_err(gate_refusal)
             })
-            .and_then(|()| load_row(conn, request.operation_id))
+            .and_then(|()| {
+                self.append_row(conn, request, generation)
+                    .map_err(Attempt::from)
+            })
+    }
+
+    /// I3 steps 2 and 3: look the row up and answer a terminal row.
+    fn append_row(
+        &self,
+        conn: &Connection,
+        request: &ConsentRevocationAppendRequestV1,
+        generation: ConsentLeaseGenerationV1,
+    ) -> Result<Decision, Refusal> {
+        load_row(conn, request.operation_id)
             .and_then(|row| row.ok_or(Refusal::UnknownOperation))
             .and_then(|row| {
                 require(row.request.timeline == request.timeline, Refusal::Corrupt).map(|()| row)
@@ -865,6 +912,8 @@ impl SqliteStore {
         })
     }
 }
+
+mod inventory;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -40,6 +40,16 @@ pub(super) struct Segment {
     visible: u64,
 }
 
+impl Segment {
+    /// The segment and local sequence that hold `logical`, if this segment does.
+    pub(super) fn locate(&self, logical: u64) -> Option<(TimelineId, u64)> {
+        logical
+            .checked_sub(self.prefix)
+            .filter(|local| (1..=self.visible).contains(local))
+            .map(|local| (self.timeline, local))
+    }
+}
+
 /// The binding of `request` at `requested_fence`.
 ///
 /// # Errors

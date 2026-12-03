@@ -73,18 +73,32 @@ const ERASURE_FENCE_ROWS_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTab
     ],
 }];
 
+/// The SQL predicate that holds when one fence row has the stored B6 shape.
+///
+/// One definition serves every reader, so the predicate cannot drift from the
+/// table `CHECK` constraints.
+macro_rules! row_parses_sql {
+    () => {
+        "typeof(erasure_request_id) = 'blob'
+            AND length(erasure_request_id) = 32
+            AND typeof(lifecycle_code) = 'integer'
+            AND lifecycle_code IN (2, 3, 4, 5, 6)"
+    };
+}
+pub(crate) use row_parses_sql;
+
 /// Reads at most one row of the exact Timeline and reports whether it parses.
 ///
 /// One row is enough: any row refuses. The primary key's index bounds the
 /// read, and the order makes the reported row deterministic.
-const EXACT_TIMELINE_ROW_SQL: &str = "SELECT typeof(erasure_request_id) = 'blob'
-            AND length(erasure_request_id) = 32
-            AND typeof(lifecycle_code) = 'integer'
-            AND lifecycle_code IN (2, 3, 4, 5, 6)
-     FROM erasure_fence_rows
+const EXACT_TIMELINE_ROW_SQL: &str = concat!(
+    "SELECT ",
+    row_parses_sql!(),
+    " FROM erasure_fence_rows
      WHERE timeline_id = ?1
      ORDER BY erasure_request_id
-     LIMIT 1";
+     LIMIT 1"
+);
 
 /// Why the exact-Timeline check refused. Every variant fails closed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
