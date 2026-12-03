@@ -147,7 +147,7 @@ impl PreparedReserveV1 {
     fn key_ids(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
         [&self.metadata, &self.failure]
             .into_iter()
-            .map(|key| key.intent().as_input().protection_operation_id)
+            .map(key_id)
             .chain(
                 self.observation
                     .iter()
@@ -527,8 +527,7 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// The pass is terminal: the cohort keys its Reserve published never
-    /// encrypt again. Both Aborts close the pass metadata key; only the failure
-    /// Abort closes the failure cohort key.
+    /// encrypt again.
     pub(super) fn close_reserve_cohort_keys(&mut self, key: (TimelineId, [u8; 16])) {
         let cohorts = self
             .reserve_publications
