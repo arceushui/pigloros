@@ -11,8 +11,6 @@
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod action_admission_tests;
 pub mod authorization;
-// Public so its crate-only items satisfy `unreachable_pub` and
-// `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod consent_read;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
