@@ -233,20 +233,34 @@ fn stored_events(
     .map_err(Refusal::from)
 }
 
+/// Whether a grant's subject and grantee are the request's.
+fn names_request(
+    subject: EntityId,
+    grantee: EntityId,
+    request: &ConsentRevocationRequestV1,
+) -> bool {
+    subject == request.subject_id && grantee == request.grantee_id
+}
+
 /// Whether a stored grant payload, encrypted or plaintext, names the request's subject and grantee.
 fn grant_names_session(
     payload: &[u8],
     request: &ConsentRevocationRequestV1,
 ) -> Result<bool, Refusal> {
-    if let Ok(grant) = ConsentGrantPayloadV1::from_bytes(payload) {
-        return Ok(grant.policy().subject_id == request.subject_id
-            && grant.policy().grantee_id == request.grantee_id);
-    }
-    ConsentGrantedV1::decode(&CanonicalBytes::from_vec(payload.to_vec()))
-        .map_err(|_| Refusal::Corrupt)
-        .map(|grant| {
-            grant.subject_id == request.subject_id && grant.grantee_id == request.grantee_id
-        })
+    ConsentGrantPayloadV1::from_bytes(payload).map_or_else(
+        |_| {
+            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(payload.to_vec()))
+                .map_err(|_| Refusal::Corrupt)
+                .map(|grant| names_request(grant.subject_id, grant.grantee_id, request))
+        },
+        |grant| {
+            Ok(names_request(
+                grant.policy().subject_id,
+                grant.policy().grantee_id,
+                request,
+            ))
+        },
+    )
 }
 
 /// Whether a stored revocation payload names the request's session.
