@@ -1346,11 +1346,11 @@ fn forge_evidence(plan: &mut Plan, from: &[u8], to: &[u8]) -> TestResult {
     let old = plan.items[plan.at(*b"CIV1")?].digest;
     let new = plan.patch(*b"CIV1", from, to)?;
     plan.edit_node(NodeKind::Measurement, &Edit::Content(new))?;
-    follow_recording(plan, old.as_bytes(), new.as_bytes())?;
+    plan.patch(*b"CRR1", old.as_bytes(), new.as_bytes())?;
     follow_recording(plan, from, to)
 }
 
-/// The CRR1 repeats a change of the CIV1 wherever it holds the changed bytes.
+/// The CRR1 repeats the changed CIV1 bytes where it holds them.
 fn follow_recording(plan: &mut Plan, was: &[u8], now: &[u8]) -> TestResult {
     let recording = &plan.items[plan.at(*b"CRR1")?].bytes;
     let present = recording.windows(was.len()).any(|window| window == was);
@@ -2388,15 +2388,10 @@ fn an_annotation_over_no_step_or_a_second_annotation_is_refused() -> TestResult 
     refuses_plan(&plan)
 }
 
-/// The member of the two-member pass whose step the CAT1 covers.
-fn covered_member() -> Fallible<Hash> {
+/// The two members with `own` annotations on the one the CAT1 covers and `other` on the other.
+fn pair_shapes((own, other): (usize, usize)) -> Fallible<Vec<Shape>> {
     let probe = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
-    Ok(note_of(&probe)?.member)
-}
-
-/// The two members with `own` annotations on `covered` and `other` on the other.
-fn pair_shapes(covered: Hash, (own, other): (usize, usize)) -> Fallible<Vec<Shape>> {
-    let probe = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
+    let covered = note_of(&probe)?.member;
     Ok((probe.members.iter())
         .zip(0..)
         .map(|(member, index)| Shape {
@@ -2408,7 +2403,7 @@ fn pair_shapes(covered: Hash, (own, other): (usize, usize)) -> Fallible<Vec<Shap
 
 /// Two members, `own` annotations on the one the CAT1 covers and `other` on the other.
 fn annotated_pair(own: usize, other: usize) -> Fallible<Plan> {
-    let shapes = pair_shapes(covered_member()?, (own, other))?;
+    let shapes = pair_shapes((own, other))?;
     let mut plan = base_of(&shapes, &[])?;
     let note = note_of(&plan)?;
     annotate(&mut plan, &note)?;
