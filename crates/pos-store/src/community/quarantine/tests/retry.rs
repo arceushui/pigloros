@@ -48,6 +48,34 @@ fn a_retry_at_the_cqo1_horizon_gives_13() -> TestResult {
     Ok(())
 }
 
+/// Gone sealed records or key give 12 before an expired CQO1 gives 13.
+#[test]
+fn a_retry_with_the_key_gone_gives_12_before_13() -> TestResult {
+    let mut case = QuarantineCase::new(&SEAL, Revocation::Artifact)?;
+    let receipt = set_reason(&mut case, claim(Basis::Artifact))??;
+    let expired = CommunityQuarantineOutcomeV1::new(CommunityQuarantineOutcomeInputV1 {
+        control_operation_id: CONTROL,
+        control_request_digest: receipt.request_digest(),
+        prior_ledger_digest: None,
+        selected_ledger_digest: receipt.selected_ledger_digest(),
+        disposition: Disposition::Applied,
+        evidence_not_after_micros: crate::community_initialization_fixture::NOW,
+    })?;
+    let retained = retained(&mut case)?;
+    retained.receipt.outcome = expired.to_canonical_cbor();
+    let id = retained
+        .set_reason()
+        .ok_or("no SetReason")?
+        .sealed
+        .metadata_key;
+    domain_mut(&mut case).keys.remove(&id).ok_or("no key")?;
+    assert_eq!(
+        set_reason(&mut case, claim(Basis::Artifact))?.err(),
+        Some(Error::EvidenceUnavailable)
+    );
+    Ok(())
+}
+
 /// An undecodable CQO1 plaintext on the receipt is not a horizon: the retry
 /// goes on to the byte-for-byte comparison with the sealed CQO1, which gives
 /// 12.
