@@ -213,6 +213,7 @@ impl<'a> Case<'a> {
                 cbq1_digest: CBQ1,
                 quote_maxima: [1, 2, 3],
                 trace_rows: 3,
+                trace_keys_provisioned: true,
                 members,
                 metadata_key: METADATA,
                 failure_cohort_key: FAILURE,

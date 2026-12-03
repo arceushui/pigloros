@@ -325,6 +325,7 @@ fn facts() -> CommunityReservePassFactsV1 {
         cbq1_digest: hash(84),
         quote_maxima: [1, 2, 3],
         trace_rows: 2,
+        trace_keys_provisioned: true,
         members: vec![CommunityPassMemberDigestsV1 {
             roster_index: 0,
             cmb1_digest: hash(85),
@@ -1198,6 +1199,7 @@ fn a_reserve_indexes_its_pass_reserved_and_live() -> TestResult {
     assert_eq!(record.reserved.cbq1_digest, hash(84));
     assert_eq!(record.reserved.quote_maxima, [1, 2, 3]);
     assert_eq!(record.reserved.trace_rows, 2);
+    assert!(record.reserved.trace_keys_provisioned);
     assert!(record.reserved.members == facts().members);
     assert_eq!(record.reserved.metadata_key, [0x61; 16]);
     assert_eq!(record.reserved.failure_cohort_key, [0x62; 16]);

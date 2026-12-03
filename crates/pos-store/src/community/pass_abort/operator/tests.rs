@@ -190,6 +190,7 @@ impl Case {
                     cbq1_digest: hash(84),
                     quote_maxima: [1, 2, 3],
                     trace_rows: 2,
+                    trace_keys_provisioned: true,
                     members: vec![CommunityPassMemberDigestsV1 {
                         roster_index: 0,
                         cmb1_digest: hash(85),

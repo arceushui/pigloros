@@ -50,13 +50,10 @@
 //!   add up across passes. Counting the trace on top of the selected counts
 //!   over-counts, since the step's ancestry is already in them, and it bites
 //!   only when the selected graph is within the trace's terms of a maximum.
-//! - R11.1(6): one more live key against the store-wide 65,536. The row cap
-//!   of R13 is per Timeline, so about a hundred contexts at their floor
-//!   could reach the store-wide limit. The pass record does not say whether
-//!   the trace cohort's key was provisioned at Reserve, so Seal counts one
-//!   more and may omit an annotation that a later accounting would admit.
-//!   Once Reserve records whether the trace key was provisioned, Seal can
-//!   count no extra key for it.
+//! - R11.1(6): the trace cohort's key is provisioned at Reserve only from the
+//!   key headroom. The pass record says whether it was: Seal then counts no
+//!   extra key, and otherwise makes no trace plan and omits every annotation
+//!   with reason 3, without a headroom check of its own.
 //! - The trace objects (R11.4(4)) are not re-derived: a pass of the largest
 //!   roster binds at most 128 of the 2,048 object bindings, which a test
 //!   pins.
@@ -98,8 +95,7 @@ use pos_core::community_lifecycle::{
     CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationV1,
     CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySharedCountsV1,
     CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
-    COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1,
+    COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 
@@ -221,7 +217,7 @@ struct SealRoom {
     operations: u64,
     trace_rows: u64,
     graph: CommunityGraphCountsV1,
-    keys: u64,
+    trace_keys_provisioned: bool,
 }
 
 impl SealRoom {
@@ -278,14 +274,15 @@ impl SealRoom {
     }
 
     /// Whether the staged annotation records fit beside the pass: the
-    /// counted bounds, one more live key and the graph maxima.
+    /// counted bounds, the trace keys Reserve provisioned and the graph
+    /// maxima.
     fn admits(
         &self,
         additions: CommunitySharedCountsV1,
         records: &CommunityAnnotationRecordsV1,
     ) -> bool {
-        self.fits(additions, records.charge())
-            && self.keys.saturating_add(records.graph().keys) <= COMMUNITY_MAXIMUM_STORE_KEYS_V1
+        self.trace_keys_provisioned
+            && self.fits(additions, records.charge())
             && records.fits_graph(self.graph)
     }
 }
@@ -414,11 +411,8 @@ impl MemoryCommunityDomainV1 {
     /// count, runs twice in a pipeline.
     ///
     /// A Seal of a Sealed pass is a replay: it stages the same result again
-    /// and is refused only for a different one. A replay is also a fresh
-    /// read of the store-wide live key count, so one that comes after the
-    /// count grew to its limit can be refused with `Conflict` (fail
-    /// closed). A flag on the pass record saying whether the trace key was
-    /// provisioned at Reserve would remove this.
+    /// and is refused only for a different one. The live key count does not
+    /// enter a Seal, so a replay after the count grew stages the same result.
     ///
     /// # Errors
     /// Returns the errors of [`Self::plan_annotations`], `InvalidBinding`
@@ -563,7 +557,7 @@ impl MemoryCommunityDomainV1 {
             ),
             trace_rows: record.reserved.trace_rows,
             graph,
-            keys: self.live_keys(),
+            trace_keys_provisioned: record.reserved.trace_keys_provisioned,
         }
     }
 

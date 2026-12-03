@@ -70,6 +70,10 @@ pub struct CommunityReservedPassV1 {
     /// The trace rows held in the pass's entry: `n_due + 1`, the `F_p`
     /// share (R15.5), the most Seal's annotations may take.
     pub trace_rows: u64,
+    /// Whether the trace cohorts' keys were provisioned at Reserve, from the
+    /// key headroom. Seal counts no extra key when they were and omits every
+    /// annotation when they were not.
+    pub trace_keys_provisioned: bool,
     /// Each due member's digests, in roster order: what a failure Abort
     /// re-derives its CFO1 from once the CIN1 bytes are dropped (R15.3(2)).
     pub members: Vec<CommunityPassMemberDigestsV1>,

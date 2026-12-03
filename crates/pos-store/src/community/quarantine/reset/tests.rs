@@ -1010,6 +1010,7 @@ fn unresolved_pass(head: Hash) -> Fallible<CommunityPassRecordV1> {
             cbq1_digest: hash(84),
             quote_maxima: [1, 2, 3],
             trace_rows: 2,
+            trace_keys_provisioned: true,
             members: Vec::new(),
             metadata_key: [0x61; 16],
             failure_cohort_key: [0x62; 16],

@@ -180,6 +180,9 @@ pub struct CommunityReservePassFactsV1 {
     pub quote_maxima: [u64; 3],
     /// The trace rows held in the pass's entry: `n_due + 1` (R15.5).
     pub trace_rows: u64,
+    /// Whether the trace cohorts' keys were provisioned from the key
+    /// headroom.
+    pub trace_keys_provisioned: bool,
     /// Each due member's digests, in roster order (R15.3(2)).
     pub members: Vec<CommunityPassMemberDigestsV1>,
     /// The protection ID of the pass's one metadata key (R15.1(2)).
@@ -362,6 +365,7 @@ impl MemoryCommunityDomainV1 {
                     cbq1_digest: facts.cbq1_digest,
                     quote_maxima: facts.quote_maxima,
                     trace_rows: facts.trace_rows,
+                    trace_keys_provisioned: facts.trace_keys_provisioned,
                     members: facts.members,
                     metadata_key: facts.metadata_key,
                     failure_cohort_key: facts.failure_cohort_key,

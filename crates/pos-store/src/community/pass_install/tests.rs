@@ -388,6 +388,7 @@ fn a_reinstallation_is_refused_while_a_pass_is_unresolved() -> Fallible<()> {
             cbq1_digest: hash(6),
             quote_maxima: [1, 2, 3],
             trace_rows: 2,
+            trace_keys_provisioned: true,
             members: Vec::new(),
             metadata_key: [1; 16],
             failure_cohort_key: [2; 16],
