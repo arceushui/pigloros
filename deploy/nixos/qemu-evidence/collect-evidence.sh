@@ -231,9 +231,10 @@ start_runtime() { # BINARY
 # SPR1 ordinals, digests); the attempt unit's lines come from PID 1's journal, the only source
 # of the unit's Result as systemd reports it ("Deactivated successfully" is Result=success).
 # Their absence is judged by the checker, never here.
-signal_fixture_payload() {
+signal_fixture_payload() { # SELECTOR_PID
   local listing unit pid executable
-  for _ in $(seq 600); do
+  for _ in $(seq 2400); do
+    kill -0 "$1" 2>/dev/null || return 1
     listing="$(systemctl list-units --type=service --state=running --no-legend --plain --full 'pigloros-attempt-*.service')"
     if [[ -n ${listing} && ${listing} != *$'\n'* ]]; then
       read -r unit _ <<<"${listing}"
@@ -252,18 +253,21 @@ signal_fixture_payload() {
 }
 
 execute_case() { # DIR EXPORT_DIRECTORY
-  local main_pid attempt signal_worker="" status=0
+  local main_pid attempt selector signal_worker status=0
   local qualification="${TERMINAL_QUALIFICATION_ROOT}"
   install -d -m 0700 "${qualification}" "$1/execute-bundle"
   main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
   if [[ $1 == daemon/signal ]]; then
-    signal_fixture_payload &
+    timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
+      >"$1/execute-report" 2>"$1/execute-stderr" &
+    selector=$!
+    signal_fixture_payload "${selector}" &
     signal_worker=$!
-  fi
-  timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
-    >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
-  if [[ -n ${signal_worker} ]] && ! wait "${signal_worker}"; then
-    status=1
+    wait "${selector}" || status=$?
+    wait "${signal_worker}" || status=1
+  else
+    timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
+      >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
   fi
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
