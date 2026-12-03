@@ -11,6 +11,9 @@
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod action_admission_tests;
 pub mod authorization;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_quarantine_tests;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod decision_preview;
@@ -1731,6 +1734,9 @@ pub enum GatewayError {
     /// Host consent fence rejected the protected operation.
     #[error(transparent)]
     Consent(#[from] ConsentError),
+    /// The consent authority refused the operation.
+    #[error(transparent)]
+    ConsentAuthority(#[from] pos_core::ConsentAuthorityErrorV1),
     /// Ledger domain error.
     #[error(transparent)]
     Ledger(#[from] pos_plugin_ledger::LedgerError),
@@ -2927,12 +2933,13 @@ impl Gateway {
         };
         grant.encode()?;
         let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
+        let permit = self.consent_authority.serving_append_permit()?;
         let event = match self
             .store
             .append_consent_grant(
                 timeline,
                 grant.clone(),
-                self.consent_authority.append_permit(),
+                permit,
                 self.limits.max_events_per_timeline,
             )
             .await
@@ -2986,6 +2993,7 @@ impl Gateway {
         };
         revocation.encode()?;
         let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
+        let permit = self.consent_authority.serving_append_permit()?;
         let reservation = match self
             .consent_authority
             .begin_revocation_on_timeline(timeline, &revocation)
@@ -3015,7 +3023,7 @@ impl Gateway {
                 timeline,
                 (revocation.clone(), key),
                 scope,
-                self.consent_authority.append_permit(),
+                permit,
                 self.limits.max_events_per_timeline,
                 reservation,
             )

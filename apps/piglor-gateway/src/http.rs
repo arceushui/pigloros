@@ -1072,6 +1072,7 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         | GatewayError::StoreExecutorUnhealthy
         | GatewayError::LedgerUnavailable
         | GatewayError::OwnTracksOwnerKeyUnavailable
+        | GatewayError::ConsentAuthority(_)
         | GatewayError::ActionAdmissionUnavailable
         | GatewayError::AuthorizationEvidenceUnavailable => UNAVAILABLE,
         GatewayError::EventReadTimeExceeded { .. } => (
