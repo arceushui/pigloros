@@ -24,6 +24,8 @@ mod native_graph;
 mod observation;
 #[cfg(target_os = "linux")]
 mod pass_abort;
+#[cfg(target_os = "linux")]
+mod pass_candidate;
 mod pass_install;
 mod pass_planner;
 #[cfg(target_os = "linux")]
@@ -92,6 +94,14 @@ pub use pass_abort::{
     CommunityPassAbortFailureInputV1, CommunityPassAbortFailureV1, CommunityPassAbortReceiptV1,
     CommunityPassAbortScopeV1,
 };
+#[cfg(target_os = "linux")]
+pub use pass_candidate::{
+    community_pass_node_ordinal_v1, CommunityCandidateRecordV1, CommunityPassCandidateInputV1,
+    CommunityPassCandidateV1, CommunityPassEvidenceV1, CommunityPassHostV1,
+    CommunityPassMemberInputV1, CommunityPassNodeSlotV1, CommunityPassPriorV1,
+    CommunityPassProgressV1, CommunityPassWorkerOutputV1, CommunityRecordKeyV1,
+    CommunityRecordProducerV1, CommunityRetainedMemberV1,
+};
 pub use pass_install::{
     community_reservation_horizons_v1, community_reuse_horizon_v1,
     community_roster_quarantine_keys_v1, install_community_pass_profile_v1,
@@ -103,7 +113,9 @@ pub use pass_planner::{
     CommunityPassQuotedV1, CommunityPassRequestV1, CommunityPassStepInputsV1, CommunityPassViewV1,
 };
 #[cfg(target_os = "linux")]
-pub use pass_publish::{CommunityOriginalReserveV1, CommunityReservePublicationV1};
+pub use pass_publish::{
+    CommunityObservationPublicationV1, CommunityOriginalReserveV1, CommunityReservePublicationV1,
+};
 #[cfg(target_os = "linux")]
 pub use pass_record::{
     CommunityPassCountsV1, CommunityPassMemberDigestsV1, CommunityPassStatusV1,
