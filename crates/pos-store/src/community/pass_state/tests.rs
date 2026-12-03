@@ -99,6 +99,7 @@ fn state() -> CommunityPassStateV1 {
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::new(),
         highest_pass_ordinal: 0,
+        committed_tick: 0,
         retained: BTreeMap::new(),
     }
 }
@@ -141,6 +142,22 @@ fn a_timeline_without_state_serves_empty_reads() -> TestResult {
         Some(Error::EvidenceUnavailable)
     );
     assert_eq!(domain.live_keys(), 0);
+    assert_eq!(domain.committed_host_tick(id(1)), 0);
+    Ok(())
+}
+
+/// The committed host Tick is read per Timeline, and an initialized state
+/// starts at 0.
+#[test]
+fn the_committed_host_tick_is_read_per_timeline() -> TestResult {
+    let mut domain = domain()?;
+    let mut held = state();
+    held.committed_tick = 7;
+    domain.pass_states.insert(id(1), held);
+    domain.pass_states.insert(id(2), state());
+    assert_eq!(domain.committed_host_tick(id(1)), 7);
+    assert_eq!(domain.committed_host_tick(id(2)), 0);
+    assert_eq!(domain.committed_host_tick(id(3)), 0);
     Ok(())
 }
 

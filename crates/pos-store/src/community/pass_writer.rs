@@ -267,6 +267,8 @@ pub struct CommunityCommitInputV1 {
     pub bound_rows: u64,
     /// The scope rows of the nodes it mints, by ref digest (R11.4(3)).
     pub scope_rows: Vec<(Hash, Vec<CommunityScopeMemberV1>)>,
+    /// The host Tick of the CST1 the Commit selects.
+    pub host_tick: u64,
 }
 
 /// A Commit that fits its pending entry and awaits its apply.
@@ -825,6 +827,7 @@ impl MemoryCommunityDomainV1 {
                 state.counters = add_counts(state.counters, input.additions);
                 state.graph = input.graph;
                 state.head = input.selected_head;
+                state.committed_tick = input.host_tick;
                 state.closure.extend(input.closure);
                 if let Some(observation) = input.observation {
                     state.observations.remove(&observation);
