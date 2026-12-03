@@ -6,14 +6,16 @@
 //! identity: a caller that finds an intent resolves it instead.
 
 use pos_core::community_lifecycle::{
-    CommunityArtifactHeaderV1, CommunityCopyInventoryV1, CommunityCopyStateV1,
-    CommunityEncryptedEnvelopeV1, CommunityKeyIntentInputV1, CommunityKeyIntentV1,
-    CommunityKeyUseV1, CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1,
-    CommunityMetadataScopeV1,
+    CommunityArtifactHeaderV1, CommunityEncryptedEnvelopeV1, CommunityKeyIntentInputV1,
+    CommunityKeyIntentV1, CommunityKeyUseV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMetadataSchemaV1, CommunityMetadataScopeV1,
 };
 use pos_crypto::community_cipher::{CommunityArtifactCipherV1, MAX_COMMUNITY_KEY_ENCRYPTIONS_V1};
 use rand::{rngs::SysRng, TryRng};
 use zeroize::Zeroizing;
+
+#[cfg(target_os = "linux")]
+use pos_core::community_lifecycle::{CommunityCopyInventoryV1, CommunityCopyStateV1};
 
 use super::sealer::{open_metadata, seal_metadata, SealedMetadataV1};
 
@@ -21,6 +23,7 @@ use super::sealer::{open_metadata, seal_metadata, SealedMetadataV1};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EncryptionV1 {
     Open,
+    #[cfg(target_os = "linux")]
     DisposalOnly,
     Closed,
 }
@@ -67,26 +70,6 @@ impl VaultKeyV1 {
     ) -> Result<SealedMetadataV1, Error> {
         self.refuse_unless(EncryptionV1::Open)
             .and_then(|()| self.seal_committed(scope, schema, plaintext))
-    }
-
-    /// Seal one CCI1 that records a `Disposed` copy: the one record a
-    /// disposal-only key still takes.
-    pub(super) fn seal_disposal(
-        &mut self,
-        scope: &CommunityMetadataScopeV1<'_>,
-        copy: &CommunityCopyInventoryV1,
-    ) -> Result<SealedMetadataV1, Error> {
-        if copy.as_input().state != CommunityCopyStateV1::Disposed {
-            return Err(Error::InvalidBinding);
-        }
-        if self.encryption == EncryptionV1::Closed {
-            return Err(Error::CapacityExhausted);
-        }
-        self.seal_committed(
-            scope,
-            CommunityMetadataSchemaV1::Cci1,
-            &copy.to_canonical_cbor(),
-        )
     }
 
     fn seal_committed(
@@ -156,17 +139,6 @@ impl VaultKeyV1 {
         self.encryption = EncryptionV1::Closed;
     }
 
-    /// Close this key for every record except the `Disposed` CCI1s of
-    /// [`Self::seal_disposal`].
-    pub(super) const fn close_for_disposal(&mut self) {
-        self.encryption = EncryptionV1::DisposalOnly;
-    }
-
-    /// Whether this key takes only disposal records.
-    pub(super) const fn is_disposal_only(&self) -> bool {
-        matches!(self.encryption, EncryptionV1::DisposalOnly)
-    }
-
     /// Authenticate one sealed record under this key.
     pub(super) fn open(&self, sealed: &SealedMetadataV1) -> Result<Zeroizing<Vec<u8>>, Error> {
         open_metadata(&self.cipher, sealed)
@@ -196,10 +168,56 @@ impl VaultKeyV1 {
         })
     }
 
+    /// Set the highest burned credit, so tests reach exhaustion without
+    /// sealing the whole budget.
+    #[cfg(test)]
+    pub(super) fn with_burned_credits(mut self, highest: u32) -> Result<Self, Error> {
+        CommunityKeyUseV1::new(&self.intent, highest).map(|credits| {
+            self.credits = credits;
+            self
+        })
+    }
+
     /// Highest committed encryption ordinal.
     #[cfg(test)]
     pub(super) const fn burned_credits(&self) -> u32 {
         self.credits.highest_encryption_ordinal()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl VaultKeyV1 {
+    /// Seal one CCI1 that records a `Disposed` copy: the one record a
+    /// disposal-only key still takes.
+    pub(super) fn seal_disposal(
+        &mut self,
+        scope: &CommunityMetadataScopeV1<'_>,
+        copy: &CommunityCopyInventoryV1,
+    ) -> Result<SealedMetadataV1, Error> {
+        if copy.as_input().state != CommunityCopyStateV1::Disposed {
+            return Err(Error::InvalidBinding);
+        }
+        if self.encryption == EncryptionV1::Closed {
+            return Err(Error::CapacityExhausted);
+        }
+        self.seal_committed(
+            scope,
+            CommunityMetadataSchemaV1::Cci1,
+            &copy.to_canonical_cbor(),
+        )
+    }
+
+    /// Close this key for every record except the `Disposed` CCI1s of
+    /// [`Self::seal_disposal`].
+    pub(super) const fn close_for_disposal(&mut self) {
+        if matches!(self.encryption, EncryptionV1::Open) {
+            self.encryption = EncryptionV1::DisposalOnly;
+        }
+    }
+
+    /// Whether this key takes only disposal records.
+    pub(super) const fn is_disposal_only(&self) -> bool {
+        matches!(self.encryption, EncryptionV1::DisposalOnly)
     }
 }
 
