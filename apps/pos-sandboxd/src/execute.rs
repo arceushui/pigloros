@@ -153,7 +153,7 @@ pub trait UnitHost {
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Send SIGKILL to every process of the unit.
+    /// Send SIGKILL to the main process of the unit.
     fn kill(
         &self,
         unit_name: TransientServiceUnitName,
@@ -1738,7 +1738,7 @@ where
     }
 }
 
-/// SIGKILL the unit, bounded by `call`; `true` when it was acknowledged.
+/// SIGKILL the unit's main process, bounded by `call`; `true` when it was acknowledged.
 async fn sigkill<H>(host: &H, unit: &TransientServiceUnitName, call: Duration) -> bool
 where
     H: UnitHost + Sync,
@@ -1766,11 +1766,11 @@ async fn finish_kill<H>(
     request_stop(host, unit, call).await;
 }
 
-/// SIGKILL the unit at the watchdog or a protocol failure. The stop-post helper keeps the
-/// cgroup for the terminal capture, so when it is the only process left the attempt has already
-/// ended and nothing is signalled. The manager's kill covers every process of the unit, so it
-/// is skipped only on that fresh check; the unit is not stopped unless the kill was not
-/// acknowledged, and the cleanup then spares the helper.
+/// SIGKILL the unit's main process at the watchdog or a protocol failure. The stop-post helper
+/// that keeps the cgroup for the terminal capture is the control process, so it survives; the
+/// unit's other processes are reaped by the wait that follows. The unit is stopped only when the
+/// kill was not acknowledged, and the cleanup then spares whatever helper holds the unit by
+/// reading it again.
 async fn kill_attempt<H>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1780,12 +1780,9 @@ async fn kill_attempt<H>(
 where
     H: UnitHost + Sync,
 {
-    let held = host.control_pid(unit).await;
-    if held.is_some() && cgroup.is_empty_except(held).unwrap_or(false) {
-        return true;
-    }
     let killed = sigkill(host, unit, call).await;
     if !killed {
+        let held = host.control_pid(unit).await;
         finish_kill(host, unit, Some(cgroup), held, call).await;
     }
     killed

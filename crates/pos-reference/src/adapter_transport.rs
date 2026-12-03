@@ -17,7 +17,6 @@ use crate::evaluator_protocol::{
     text, uint, ProtocolError,
 };
 use crate::profile::{DeterministicBudget, NamespacedFailure};
-use crate::sandbox_provider_protocol::MAX_WATCHDOG_MS;
 
 const MAX_FRAME_BYTES: usize = 128 * 1024;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
@@ -631,7 +630,6 @@ const fn validate_header(
     caps: AttemptTransportCaps,
 ) -> Result<(), TransportError> {
     if watchdog_ms == 0
-        || watchdog_ms > MAX_WATCHDOG_MS
         || members < 2
         || members > MAX_MEMBERS
         || caps.max_member_bytes == 0

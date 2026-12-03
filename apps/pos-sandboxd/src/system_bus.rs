@@ -28,7 +28,8 @@ use pos_reference::sandbox_provider_protocol::{LaunchFailure, StartJobResult};
 const START_JOB_MODE: &str = "fail";
 // A stop must displace a conflicting queued start job for the same attempt unit.
 const STOP_JOB_MODE: &str = "replace";
-const KILL_WHOM: &str = "all";
+const KILL_ALL: &str = "all";
+const KILL_MAIN: &str = "main";
 const SIGKILL: i32 = 9;
 const UNIT_PREFIX: &str = "pigloros-attempt-";
 const UNIT_SUFFIX: &str = ".service";
@@ -585,7 +586,31 @@ impl SystemdTransientUnitTransport {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> Result<(), SystemdTransientUnitTransportError> {
-        force_kill_with_proxy(ManagerProxy::new(&self.connection).await, unit_name).await
+        force_kill_with_proxy(
+            ManagerProxy::new(&self.connection).await,
+            unit_name,
+            KILL_ALL,
+        )
+        .await
+    }
+
+    /// Send SIGKILL to the main process of one attempt unit only.
+    ///
+    /// The stop-post helper that holds the unit for the terminal capture is its control
+    /// process, never its main process, so it survives this kill.
+    ///
+    /// # Errors
+    /// Rejects a proxy or manager-call failure without claiming termination.
+    pub async fn kill_main(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> Result<(), SystemdTransientUnitTransportError> {
+        force_kill_with_proxy(
+            ManagerProxy::new(&self.connection).await,
+            unit_name,
+            KILL_MAIN,
+        )
+        .await
     }
 
     /// Bind the exact verified attempt unit to its kernel cgroup before termination.
@@ -875,7 +900,7 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
-        Self::force_kill(self, unit_name)
+        Self::kill_main(self, unit_name)
     }
 
     fn control_pid(
@@ -935,10 +960,11 @@ async fn submit_stop_job(
 async fn force_kill_with_proxy(
     proxy: Result<ManagerProxy<'_>, zbus::Error>,
     unit_name: TransientServiceUnitName,
+    whom: &str,
 ) -> Result<(), SystemdTransientUnitTransportError> {
     let proxy = proxy.map_err(SystemdTransientUnitTransportError::Proxy)?;
     let result = proxy
-        .kill_unit(unit_name.as_str().to_owned(), KILL_WHOM.to_owned(), SIGKILL)
+        .kill_unit(unit_name.as_str().to_owned(), whom.to_owned(), SIGKILL)
         .await
         .map_err(SystemdTransientUnitTransportError::KillCall);
     result

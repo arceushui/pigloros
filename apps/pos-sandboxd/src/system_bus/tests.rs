@@ -1551,14 +1551,14 @@ async fn the_execute_path_port_delegates_to_the_typed_transport() -> Result<(), 
         name: name.as_str().to_owned(),
         mode: "replace".to_owned(),
     };
-    let kill = ObservedControl::Kill {
+    let kill = |whom: &str| ObservedControl::Kill {
         name: name.as_str().to_owned(),
-        whom: "all".to_owned(),
+        whom: whom.to_owned(),
         signal: 9,
     };
     assert_eq!(
         calls.lock().map_err(|error| error.to_string())?.as_slice(),
-        &[stop.clone(), kill.clone(), kill, stop]
+        &[stop.clone(), kill("main"), kill("all"), stop]
     );
     Ok(())
 }
@@ -2397,6 +2397,7 @@ async fn stop_and_kill_proxy_failures_are_classified() {
     let kill = force_kill_with_proxy(
         Err(zbus::Error::Failure("test kill proxy failure".to_owned())),
         TransientServiceUnitName("pigloros-attempt-test.service".to_owned()),
+        "all",
     )
     .await;
     assert!(matches!(

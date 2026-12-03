@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use zbus::proxy::CacheProperties;
+use zbus::OwnedObjectPath;
 use zbus_systemd::systemd1::{ManagerProxy, ServiceProxy, UnitProxy};
 
 use super::unit_result::monotonic_ns;
@@ -97,37 +98,18 @@ impl SystemdTransientUnitTransport {
     /// The unit's `active` and `running` state with the monotonic times around the reads.
     async fn observe_running(&self, started: &SystemdVerifiedStart) -> Option<RunningObservation> {
         let began = monotonic_ns();
-        let Ok(unit) = UnitProxy::builder(&self.connection)
+        let unit = UnitProxy::builder(&self.connection)
             .path(started.unit_path.clone())
             .cache_properties(CacheProperties::No)
             .build()
-            .await
-        else {
-            return None;
-        };
-        let running = matches!(
-            (
-                unit.active_state().await.as_deref(),
-                unit.sub_state().await.as_deref()
-            ),
-            (Ok("active"), Ok("running"))
-        );
-        let checked = monotonic_ns();
-        running
-            .then(|| NonZeroU64::new(began).zip(NonZeroU64::new(checked)))
-            .flatten()
-            .map(|(started_at_ns, checked_at_ns)| RunningObservation {
-                started_at_ns,
-                checked_at_ns,
-            })
+            .await;
+        running_observation(unit, began).await
     }
 
     /// The control process of the unit's `ExecStopPost` helper while the unit is held in it.
     pub(crate) async fn control_pid(&self, unit: &TransientServiceUnitName) -> Option<NonZeroU32> {
-        let path = match ManagerProxy::new(&self.connection).await {
-            Ok(manager) => manager.get_unit(unit.as_str().to_owned()).await.ok(),
-            Err(_) => None,
-        }?;
+        let manager = ManagerProxy::new(&self.connection).await;
+        let path = unit_path(manager, unit.as_str().to_owned()).await?;
         let state = UnitProxy::builder(&self.connection)
             .path(path.clone())
             .cache_properties(CacheProperties::No)
@@ -138,21 +120,7 @@ impl SystemdTransientUnitTransport {
             .cache_properties(CacheProperties::No)
             .build()
             .await;
-        let (Ok(state), Ok(service)) = (state, service) else {
-            return None;
-        };
-        let held = matches!(
-            (
-                state.active_state().await.as_deref(),
-                state.sub_state().await.as_deref()
-            ),
-            (Ok("deactivating"), Ok("stop-post"))
-        );
-        if !held {
-            return None;
-        }
-        let read = service.control_pid().await;
-        read.ok().and_then(NonZeroU32::new)
+        held_control_pid(state, service).await
     }
 
     /// The terminal evidence of the exited `unit`, before teardown: its
@@ -307,6 +275,64 @@ async fn activated_with(unit: zbus::Result<UnitProxy<'_>>) -> TransportResult<u6
         .checked_mul(NANOSECONDS_PER_MICROSECOND)
         .filter(|&nanoseconds| nanoseconds != 0)
         .ok_or(SystemdTransientUnitTransportError::ActivationUnset)
+}
+
+/// The object path of `name`, when the manager is available and has the unit loaded.
+async fn unit_path(
+    manager: zbus::Result<ManagerProxy<'_>>,
+    name: String,
+) -> Option<OwnedObjectPath> {
+    match manager {
+        Ok(manager) => manager.get_unit(name).await.ok(),
+        Err(_) => None,
+    }
+}
+
+/// The `active` and `running` observation of `unit`, begun at `began`.
+async fn running_observation(
+    unit: zbus::Result<UnitProxy<'_>>,
+    began: u64,
+) -> Option<RunningObservation> {
+    let Ok(unit) = unit else {
+        return None;
+    };
+    let running = matches!(
+        (
+            unit.active_state().await.as_deref(),
+            unit.sub_state().await.as_deref()
+        ),
+        (Ok("active"), Ok("running"))
+    );
+    let checked = monotonic_ns();
+    running
+        .then(|| NonZeroU64::new(began).zip(NonZeroU64::new(checked)))
+        .flatten()
+        .map(|(started_at_ns, checked_at_ns)| RunningObservation {
+            started_at_ns,
+            checked_at_ns,
+        })
+}
+
+/// The control process of a unit held in `stop-post`.
+async fn held_control_pid(
+    state: zbus::Result<UnitProxy<'_>>,
+    service: zbus::Result<ServiceProxy<'_>>,
+) -> Option<NonZeroU32> {
+    let (Ok(state), Ok(service)) = (state, service) else {
+        return None;
+    };
+    let held = matches!(
+        (
+            state.active_state().await.as_deref(),
+            state.sub_state().await.as_deref()
+        ),
+        (Ok("deactivating"), Ok("stop-post"))
+    );
+    if !held {
+        return None;
+    }
+    let read = service.control_pid().await;
+    read.ok().and_then(NonZeroU32::new)
 }
 
 #[cfg(test)]

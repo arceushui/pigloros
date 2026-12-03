@@ -30,7 +30,7 @@ use super::{
     SandboxExecutionMode, SandboxLimit, SandboxProviderError, SandboxProviderManifest,
     SandboxProviderProtocolError, SandboxProviderReceipt, SandboxProviderResult,
     SandboxRevocationSnapshot, SandboxSyscallSet, SandboxTerminalOutcome, SandboxTrustError,
-    SandboxTrustRole, SandboxTrustSnapshot, SignedImageManifest,
+    SandboxTrustRole, SandboxTrustSnapshot, SignedImageManifest, MAX_WATCHDOG_MS,
 };
 
 const CAPABILITY_SET_DOMAIN: &[u8] = b"PiglorOS.ProviderCapabilitySet.v1\0";
@@ -1538,11 +1538,18 @@ fn derive_effective_limits(
                 .min(attempt_limit(broker.limit_id, attempt)),
         })
         .collect::<Vec<_>>();
-    if limits[4].value == 0 || limits[CONCURRENT_ATTEMPTS_LIMIT_ID].value > MAX_CONCURRENT_ATTEMPTS
+    if !provable_watchdog(limits[4].value)
+        || limits[CONCURRENT_ATTEMPTS_LIMIT_ID].value > MAX_CONCURRENT_ATTEMPTS
     {
         return Err(SandboxProviderProtocolError::InconsistentFields);
     }
     Ok(limits)
+}
+
+/// Whether an effective attempt watchdog in milliseconds is positive and short enough for its
+/// expiry to be proven as the unit's runtime timeout.
+const fn provable_watchdog(milliseconds: u64) -> bool {
+    milliseconds != 0 && milliseconds <= MAX_WATCHDOG_MS
 }
 
 const fn attempt_limit(limit_id: u8, attempt: &CaseAttempt) -> u64 {
@@ -1721,6 +1728,14 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn the_effective_watchdog_is_admitted_only_up_to_the_provable_bound() {
+        assert!(!provable_watchdog(0));
+        assert!(provable_watchdog(1));
+        assert!(provable_watchdog(MAX_WATCHDOG_MS));
+        assert!(!provable_watchdog(MAX_WATCHDOG_MS + 1));
+    }
 
     #[test]
     fn describe_authentication_closes_every_signed_identity_substitution() -> TestResult {

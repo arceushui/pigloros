@@ -2126,21 +2126,6 @@ async fn the_watchdog_reaps_every_process_but_the_stop_post_helper() -> TestResu
     Ok(())
 }
 
-/// A helper that took over the cgroup after the last poll is not killed.
-#[tokio::test]
-async fn a_kill_is_skipped_when_only_the_stop_post_helper_is_left() -> TestResult {
-    let scenario = Scenario::new()?;
-    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
-    let mut host = scenario.host;
-    host.hold = NonZeroU32::new(7);
-    host.empty_after = 0;
-    host.adapter_done.store(true, Ordering::SeqCst);
-    let mut cgroup = host.bind_cgroup(&String::new()).await?;
-    assert!(kill_attempt(&host, &unit, &mut cgroup, Duration::from_secs(1)).await);
-    assert!(!recorded(&host.log).contains(&"kill".to_owned()));
-    Ok(())
-}
-
 /// An unacknowledged kill cleans up around the stop-post helper.
 #[tokio::test]
 async fn an_unacknowledged_kill_spares_the_stop_post_helper() -> TestResult {

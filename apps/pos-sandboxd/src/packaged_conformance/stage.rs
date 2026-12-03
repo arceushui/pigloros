@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use pos_reference::provider_admission::test_support::{
     StagedImage, StagedInstallation, StagedLimits, StagedProvider,
 };
+use pos_reference::sandbox_provider_protocol::MAX_WATCHDOG_MS;
 
 use super::execute::{EVALUATION_FILE, INPUT_FILE, SPX1_FILE};
 use super::{hold, report_line, ConformanceError, HOST_ARCHITECTURE};
@@ -40,7 +41,7 @@ const FILE_SIZE_LIMIT: usize = 6;
 const GUEST_BOUNDS: [u64; 5] = [
     128 * 1024 * 1024,
     256,
-    120_000,
+    MAX_WATCHDOG_MS,
     1024 * 1024,
     16 * 1024 * 1024,
 ];

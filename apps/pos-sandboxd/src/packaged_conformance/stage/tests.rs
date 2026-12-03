@@ -169,7 +169,7 @@ fn the_stager_reports_nothing_when_staging_is_refused() -> TestResult {
             directory.path().into(),
             "134217728".into(),
             "256".into(),
-            "120000".into(),
+            "57999".into(),
             "1048576".into(),
             "16777216".into(),
         ],
@@ -367,7 +367,7 @@ fn the_guest_case_has_the_limits_of_a_real_attempt() {
         assert_eq!(limits[0], 134_217_728, "memory: 128 MiB");
         assert_eq!(limits[2], 256, "tasks");
         assert_eq!(limits[3], 1_000_000, "one whole CPU");
-        assert_eq!(limits[4], 120_000, "attempt watchdog, ms");
+        assert_eq!(limits[4], 57_999, "attempt watchdog, ms");
         assert_eq!(limits[6], 16_777_216, "files: 16 MiB");
         assert_eq!(limits[8], 1_048_576, "output: 1 MiB");
         assert_eq!(limits[9], 16_777_216, "work area: 16 MiB");
@@ -469,7 +469,7 @@ fn the_staged_limits_are_the_ceilings_with_the_fixed_cpu_and_file_limits() {
 #[test]
 fn the_guest_bounds_are_these_literal_numbers() -> TestResult {
     // Written out, so that a raised bound is a failure here and not only a changed constant.
-    let literal = [134_217_728_u64, 256, 120_000, 1_048_576, 16_777_216];
+    let literal = [134_217_728_u64, 256, 57_999, 1_048_576, 16_777_216];
     assert_eq!(GUEST_BOUNDS, literal);
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("file");

@@ -35,8 +35,10 @@ pub const STOP_TIMEOUT_NS: u64 = 60_000_000_000;
 
 /// The largest watchdog in milliseconds whose expiry is provable as a runtime timeout.
 ///
-/// The watchdog, the grace for the escalation, and one more grace for polling and teardown
-/// latency all fit strictly inside the stop timeout.
+/// The watchdog, the grace for the escalation, and one more grace for the drain and terminal
+/// capture after the kill all fit strictly inside the stop timeout. That last grace is a budget,
+/// not a guarantee: the QEMU lane's capture follows the kill within about half a second, so an
+/// attempt at the bound with a much slower teardown has no provable timeout.
 pub const MAX_WATCHDOG_MS: u64 = (STOP_TIMEOUT_NS - 2 * WATCHDOG_GRACE_NS - 1) / 1_000_000;
 
 /// The `SIGXFSZ` signal number on `x86_64` and `aarch64` (R9 code 7).

@@ -145,7 +145,7 @@ MOUNTINFO=/proc/self/mountinfo
 # The ceilings the stager takes after EXPORT_DIRECTORY for a case that is not a suite case, and
 # the most it accepts (GUEST_BOUNDS in apps/pos-sandboxd/src/packaged_conformance/stage.rs): memory
 # bytes, tasks, attempt watchdog ms, output bytes, work area bytes.
-GUEST_CEILINGS=(134217728 256 120000 1048576 16777216)
+GUEST_CEILINGS=(134217728 256 57999 1048576 16777216)
 DEVICE_POLLS=60
 # How many half-seconds the stager gets to report that it staged: 600 s, because staging
 # verifies the image and the first MountImage under aarch64 TCG has taken over 60 s; a case

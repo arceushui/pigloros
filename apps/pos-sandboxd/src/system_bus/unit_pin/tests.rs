@@ -749,6 +749,27 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
 }
 
 #[tokio::test]
+async fn an_unavailable_proxy_observes_nothing() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    let refused = || zbus::Error::Failure("no proxy".to_owned());
+    assert!(unit_path(Err(refused()), "unit".to_owned()).await.is_none());
+    assert!(running_observation(Err(refused()), 1).await.is_none());
+    let service = ServiceProxy::builder(&fixture.transport.connection)
+        .path(OwnedObjectPath::try_from(UNIT_PATH)?)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await;
+    assert!(held_control_pid(Err(refused()), service).await.is_none());
+    let state = UnitProxy::builder(&fixture.transport.connection)
+        .path(OwnedObjectPath::try_from(UNIT_PATH)?)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await;
+    assert!(held_control_pid(state, Err(refused())).await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_running_unit_is_observed_at_the_release() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
     fixture.set(|bus| bus.sub_state = "running")?;

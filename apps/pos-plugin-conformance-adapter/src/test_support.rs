@@ -126,7 +126,7 @@ pub fn attempt(
             execution_steps: 1,
             simulation_time_ns: 1,
         },
-        watchdog_ms: 50_000,
+        watchdog_ms: 60_000,
         network_allowed: false,
         capability_ids: Vec::new(),
         transport_caps: AttemptTransportCaps {

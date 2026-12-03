@@ -507,7 +507,7 @@ class ProducerShellTests(unittest.TestCase):
                      if line.startswith("pos-sandboxd-conformance stage"))
         self.assertRegex(stage, r"stage image\.raw signer\.der CN: 01 \S+/images/adapter \S+/spi1 "
                                 r"runtime-attestation\.ed25519 \S+/launcher \S+ "
-                                r"134217728 256 120000 1048576 16777216 honest$")
+                                r"134217728 256 57999 1048576 16777216 honest$")
         # The sysctl the runtime starts under is read from the override file, not a constant.
         self.assertEqual((case / "fb-tunnels-sysctl").read_text(), "2\n")
         self.assertEqual((case / "stage-report").read_text(), f"staged\t{installed}\nunstaged\n")
