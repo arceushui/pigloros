@@ -478,6 +478,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   # The kernel's audit records (a SIGSYS names its syscall there) and the stdout and stderr of
   # the runtime and attempt units.
   {
+    { journalctl --dmesg --boot --no-pager --output=cat --grep='^audit: type=1326' || true; } | tail -n 200
     { journalctl --dmesg --boot --no-pager --output=cat --grep='^audit:' || true; } | tail -n 200
     { journalctl --boot --no-pager --output=cat _TRANSPORT=stdout \
       --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } | tail -n 2000
