@@ -22,8 +22,8 @@ use pos_core::{EntityId, Hash, TimelineId};
 use super::erasure_budget::CommunityPendingErasureV1;
 use super::memory_domain::MemoryCommunityDomainV1;
 use super::native_graph::{CommunityAssembledRecordV1, CommunityInitializationGraphV1};
+use super::observation::CommunityObservationCutV1;
 use super::pass_planner::CommunityPassReadPortV1;
-use super::pass_writer::CommunityObservationCutV1;
 
 /// One generation's retained operation counts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
