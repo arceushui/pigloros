@@ -789,7 +789,15 @@ pub(super) fn with_terminal_hold(
         .flatten()
     {
         let path = "/.pigloros/release-launcher";
+        properties.retain(|property| {
+            !matches!(
+                property.name.as_str(),
+                "SystemCallErrorNumber" | "KillSignal"
+            )
+        });
         properties.extend([
+            property("SystemCallErrorNumber", DbusValue::I32(1)),
+            property("KillSignal", DbusValue::I32(9)),
             property("Type", DbusValue::String(service_type.to_owned())),
             property(
                 "ExecStopPost",
@@ -855,7 +863,12 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
     };
     for request in [fields, mismatch, unavailable] {
         RequestedConfigurationEvidence::new_systemd(&request)?;
-        for name in ["ExecStopPost", "TimeoutStopUSec"] {
+        for name in [
+            "ExecStopPost",
+            "TimeoutStopUSec",
+            "SystemCallErrorNumber",
+            "KillSignal",
+        ] {
             let mut missing = request.clone();
             missing
                 .requested
@@ -870,6 +883,10 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
         for (name, value) in [
             ("ExecStopPost", DbusValue::Commands(Vec::new())),
             ("TimeoutStopUSec", DbusValue::U64(59_999_999)),
+            ("SystemCallErrorNumber", DbusValue::I32(2)),
+            ("SystemCallErrorNumber", DbusValue::U64(1)),
+            ("KillSignal", DbusValue::I32(15)),
+            ("KillSignal", DbusValue::U64(9)),
         ] {
             let mut changed = request.clone();
             changed
@@ -883,6 +900,23 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
                 Err(ProtocolError::InconsistentFields)
             );
         }
+    }
+
+    for (name, value) in [
+        ("SystemCallErrorNumber", DbusValue::I32(2)),
+        ("KillSignal", DbusValue::I32(15)),
+    ] {
+        let mut changed = with_terminal_hold(&vector_a_fields(), "exec");
+        changed
+            .readback
+            .as_mut()
+            .and_then(|list| list.iter_mut().find(|property| property.name == name))
+            .ok_or("readback property")?
+            .value = value;
+        assert_eq!(
+            RequestedConfigurationEvidence::new_systemd(&changed),
+            Err(ProtocolError::InconsistentFields)
+        );
     }
 
     let not_requested = RequestedConfigurationEvidence::from_canonical_cbor(&unhex(RQE1_B)?)?;
