@@ -153,21 +153,30 @@ pub(crate) const fn policy(
     }
 }
 
+fn seed<const N: usize>(label: &str) -> [u8; N] {
+    let mut bytes = [0; N];
+    blake3::Hasher::new()
+        .update(label.as_bytes())
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
+}
+
 fn grant_subkey(subject_id: EntityId) -> TestResult<SubjectSubkeyV1> {
-    let root = SubjectRootKeyV1::from_bytes([7; 32]);
+    let root = SubjectRootKeyV1::from_bytes(seed("root"));
     let wrap = SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
             subject_id,
             epoch: 1,
             rp_id: "localhost".to_owned(),
-            credential_id: vec![9; 16],
-            prf_input: [1; 32],
-            wrap_salt: [2; 32],
-            subkey_salt: [3; 32],
-            wrap_nonce: [4; 12],
+            credential_id: seed::<16>("credential").to_vec(),
+            prf_input: seed("prf-input"),
+            wrap_salt: seed("wrap-salt"),
+            subkey_salt: seed("subkey-salt"),
+            wrap_nonce: seed("wrap-nonce"),
         },
         &root,
-        &SubjectPrfOutputV1::from_bytes([8; 32]),
+        &SubjectPrfOutputV1::from_bytes(seed("prf-output")),
     )?;
     Ok(wrap.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?)
 }
