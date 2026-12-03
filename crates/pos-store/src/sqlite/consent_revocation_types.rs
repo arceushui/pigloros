@@ -120,13 +120,19 @@ pub enum ConsentAuthorityErrorV1 {
     Quarantined,
 }
 
-impl fmt::Display for ConsentAuthorityErrorV1 {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
+impl ConsentAuthorityErrorV1 {
+    const fn text(self) -> &'static str {
+        match self {
             Self::LeaseFenced => "consent authority lease fenced",
             Self::Busy => "consent authority busy",
             Self::Quarantined => "consent authority quarantined",
-        })
+        }
+    }
+}
+
+impl fmt::Display for ConsentAuthorityErrorV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.text())
     }
 }
 
@@ -161,33 +167,25 @@ pub enum ConsentRevocationJournalErrorV1 {
 }
 
 impl ConsentRevocationJournalErrorV1 {
-    const fn admission_text(self) -> &'static str {
+    const fn text(self) -> &'static str {
         match self {
+            Self::Authority(authority) => authority.text(),
             Self::NoConsent => "consent revocation names no grant",
             Self::JournalBusy => "consent revocation journal busy",
             Self::AdmittedFork => "consent revocation names an admitted fork",
             Self::SigningIdentityUnavailable => "consent revocation signing identity unavailable",
-            _ => self.outcome_text(),
-        }
-    }
-
-    const fn outcome_text(self) -> &'static str {
-        match self {
             Self::UnknownOperation => "consent revocation operation unknown",
             Self::Indeterminate => "consent revocation outcome indeterminate",
             Self::RetryBoundExhausted => "consent revocation retry bound exhausted",
             Self::InventoryIncomplete => "consent revocation inventory incomplete",
-            _ => "consent revocation journal corrupt",
+            Self::Corrupt => "consent revocation journal corrupt",
         }
     }
 }
 
 impl fmt::Display for ConsentRevocationJournalErrorV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Authority(authority) => authority.fmt(formatter),
-            other => formatter.write_str(other.admission_text()),
-        }
+        formatter.write_str(self.text())
     }
 }
 
