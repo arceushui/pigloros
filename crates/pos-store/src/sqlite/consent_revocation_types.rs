@@ -160,25 +160,33 @@ pub enum ConsentRevocationJournalErrorV1 {
     Corrupt,
 }
 
+impl ConsentRevocationJournalErrorV1 {
+    const fn admission_text(self) -> &'static str {
+        match self {
+            Self::NoConsent => "consent revocation names no grant",
+            Self::JournalBusy => "consent revocation journal busy",
+            Self::AdmittedFork => "consent revocation names an admitted fork",
+            Self::SigningIdentityUnavailable => "consent revocation signing identity unavailable",
+            _ => self.outcome_text(),
+        }
+    }
+
+    const fn outcome_text(self) -> &'static str {
+        match self {
+            Self::UnknownOperation => "consent revocation operation unknown",
+            Self::Indeterminate => "consent revocation outcome indeterminate",
+            Self::RetryBoundExhausted => "consent revocation retry bound exhausted",
+            Self::InventoryIncomplete => "consent revocation inventory incomplete",
+            _ => "consent revocation journal corrupt",
+        }
+    }
+}
+
 impl fmt::Display for ConsentRevocationJournalErrorV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Authority(authority) => authority.fmt(formatter),
-            Self::NoConsent => formatter.write_str("consent revocation names no grant"),
-            Self::JournalBusy => formatter.write_str("consent revocation journal busy"),
-            Self::AdmittedFork => formatter.write_str("consent revocation names an admitted fork"),
-            Self::SigningIdentityUnavailable => {
-                formatter.write_str("consent revocation signing identity unavailable")
-            }
-            Self::UnknownOperation => formatter.write_str("consent revocation operation unknown"),
-            Self::Indeterminate => formatter.write_str("consent revocation outcome indeterminate"),
-            Self::RetryBoundExhausted => {
-                formatter.write_str("consent revocation retry bound exhausted")
-            }
-            Self::InventoryIncomplete => {
-                formatter.write_str("consent revocation inventory incomplete")
-            }
-            Self::Corrupt => formatter.write_str("consent revocation journal corrupt"),
+            other => formatter.write_str(other.admission_text()),
         }
     }
 }

@@ -124,13 +124,24 @@ impl World {
 
     fn lease_and_timeline(
         store: &mut SqliteStore,
-    ) -> Result<(ConsentLeaseGenerationV1, TimelineId), Failure> {
-        Ok((commit_generation(store, 1)?, Self::journal_timeline(store)?))
+    ) -> Result<
+        (
+            ConsentLeaseGenerationV1,
+            ConsentLeaseGenerationV1,
+            TimelineId,
+        ),
+        Failure,
+    > {
+        Ok((
+            commit_generation(store, 1)?,
+            generation(2)?,
+            Self::journal_timeline(store)?,
+        ))
     }
 
     fn from_store(mut store: SqliteStore) -> Result<Self, Failure> {
         let (permit, material, identity) = Self::prepare(&mut store)?;
-        let (g1, timeline) = Self::lease_and_timeline(&mut store)?;
+        let (g1, g2, timeline) = Self::lease_and_timeline(&mut store)?;
         Ok(Self {
             store,
             permit,
@@ -140,7 +151,7 @@ impl World {
             grantee: EntityId::new(),
             timeline,
             g1,
-            g2: generation(2)?,
+            g2,
         })
     }
 
