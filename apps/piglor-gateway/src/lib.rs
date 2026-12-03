@@ -2215,6 +2215,23 @@ impl Gateway {
         lock.lock_owned().await
     }
 
+    async fn lock_consent_append(
+        &self,
+        timeline_id: &str,
+    ) -> Result<
+        (
+            TimelineId,
+            tokio::sync::OwnedMutexGuard<()>,
+            pos_core::ConsentAppendPermit,
+        ),
+        GatewayError,
+    > {
+        let timeline = parse_timeline_id(timeline_id)?;
+        let guard = self.lock_consent_timeline(timeline).await;
+        let permit = self.consent_authority.serving_append_permit()?;
+        Ok((timeline, guard, permit))
+    }
+
     async fn restore_consent_history_locked(
         &self,
         timeline: TimelineId,
@@ -2927,13 +2944,9 @@ impl Gateway {
         timeline_id: &str,
         grant: ConsentGrantedV1,
     ) -> Result<(Event, ConsentCapabilityToken), GatewayError> {
-        let timeline = match parse_timeline_id(timeline_id) {
-            Ok(timeline) => timeline,
-            Err(error) => return Err(error),
-        };
+        let (timeline, _consent_timeline_guard, permit) =
+            self.lock_consent_append(timeline_id).await?;
         grant.encode()?;
-        let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
-        let permit = self.consent_authority.serving_append_permit()?;
         let event = match self
             .store
             .append_consent_grant(
@@ -2987,13 +3000,9 @@ impl Gateway {
         revocation: ConsentRevokedV1,
         key: Option<pos_core::CorrelationId>,
     ) -> Result<Event, GatewayError> {
-        let timeline = match parse_timeline_id(timeline_id) {
-            Ok(timeline) => timeline,
-            Err(error) => return Err(error),
-        };
+        let (timeline, _consent_timeline_guard, permit) =
+            self.lock_consent_append(timeline_id).await?;
         revocation.encode()?;
-        let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
-        let permit = self.consent_authority.serving_append_permit()?;
         let reservation = match self
             .consent_authority
             .begin_revocation_on_timeline(timeline, &revocation)
