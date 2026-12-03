@@ -113,7 +113,9 @@ pub use pass_planner::{
     CommunityPassQuotedV1, CommunityPassRequestV1, CommunityPassStepInputsV1, CommunityPassViewV1,
 };
 #[cfg(target_os = "linux")]
-pub use pass_publish::{CommunityOriginalReserveV1, CommunityReservePublicationV1};
+pub use pass_publish::{
+    CommunityObservationPublicationV1, CommunityOriginalReserveV1, CommunityReservePublicationV1,
+};
 #[cfg(target_os = "linux")]
 pub use pass_record::{
     CommunityPassCountsV1, CommunityPassMemberDigestsV1, CommunityPassStatusV1,
