@@ -2,7 +2,7 @@
 //!
 //! The extractor verifies the batch before anything changes. The artifact batch is the
 //! one fallible mutating step of the commit, so a refusal leaves the domain unchanged.
-//! Only an Abort closes the cohort keys; this commit closes none of the pass's keys.
+//! This commit closes none of the pass's keys.
 
 use pos_core::community_lifecycle::{
     community_catalogue_owner_reference_v1, community_catalogue_owner_v1,
@@ -37,7 +37,7 @@ use super::super::private_hash::scope_set_digest;
 use super::super::protection::{CommunityArtifactProtectorV1, CommunityProtectionCohortV1};
 use super::super::store_domain::CommunityStoreDomainV1;
 use super::super::vault::VaultKeyV1;
-use super::PreparedReserveV1;
+use super::{key_id, PreparedReserveV1};
 
 /// The trusted inputs of the materialization a Reserve mints; none comes from a guest.
 ///
@@ -93,9 +93,7 @@ pub(super) struct PreparedObservationV1 {
 impl PreparedObservationV1 {
     /// The protection IDs of the cohort keys.
     pub(super) fn key_ids(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
-        self.cohorts
-            .iter()
-            .map(|key| key.intent().as_input().protection_operation_id)
+        self.cohorts.iter().map(key_id)
     }
 }
 
