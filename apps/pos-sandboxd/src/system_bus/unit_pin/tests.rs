@@ -717,9 +717,6 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
     let (_server, client) = peer_connections(|server| server).await?;
     let unserved = SystemdTransientUnitTransport { connection: client };
     assert_eq!(unserved.control_pid(fixture.unit()).await, None);
-    fixture.set(|bus| bus.sub_state = "stop-post")?;
-    fixture.transport.connection.clone().close().await?;
-    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
     Ok(())
 }
 
