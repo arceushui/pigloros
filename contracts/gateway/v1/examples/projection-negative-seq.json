@@ -1,9 +1,9 @@
 {
-  "name": "draft-projection-negative-seq",
+  "name": "projection-negative-seq",
   "operation_id": "getProjection",
   "request": {
     "path": {
-      "timeline_id": "01JC0GATEWAYW90T1ME11NE001"
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
     },
     "headers": {},
     "query": {
@@ -17,7 +17,7 @@
       "type": "urn:pigloros:gateway:v1:problem:invalid-request",
       "title": "Invalid request",
       "status": 400,
-      "detail": "at_seq is not a sequence",
+      "detail": "the query is not a projection query",
       "instance": "/v1/timelines/{timeline_id}/projection",
       "code": "invalid-request",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",

@@ -368,8 +368,8 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_every_draft_array_string_and_map_is_bounded(self) -> None:
         document = copy.deepcopy(DOCUMENT)
         schemas = document["components"]["schemas"]
-        del schemas["ProjectionView"]["properties"]["entries"]["maxItems"]
-        del document["x-pigloros-limits"]["page_items"]["enforced_by"]["schema"][3]
+        del schemas["Ensemble"]["properties"]["forks"]["maxItems"]
+        del document["x-pigloros-limits"]["ensemble_forks"]["enforced_by"]["schema"][1]
         with self.assertRaisesRegex(checker.ContractError, "unbounded array"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
@@ -895,9 +895,15 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        projection = document["paths"]["/v1/timelines/{timeline_id}/projection"]["get"]
-        at_seq = next(p for p in projection["parameters"] if p.get("name") == "at_seq")
-        at_seq["schema"].pop("maximum")
+        replay = document["paths"]["/v1/replays/{replay_id}"]["get"]
+        replay["parameters"].append(
+            {
+                "name": "synthetic_seq",
+                "in": "query",
+                "required": False,
+                "schema": {"type": "integer", "minimum": 0},
+            }
+        )
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
@@ -1621,9 +1627,9 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "events_per_timeline was removed"):
             checker.check_frozen_limits(frozen, removed, prefixes)
         draft = copy.deepcopy(current)
-        draft["page_items"]["enforced_by"]["schema"] = [
-            path for path in draft["page_items"]["enforced_by"]["schema"] if "ProjectionView" not in path
-        ]
+        draft["page_items"]["enforced_by"]["schema"].append(
+            "/components/schemas/Ensemble/properties/forks/maxItems"
+        )
         checker.check_frozen_limits(frozen, draft, prefixes)
 
     def test_a_limit_declares_its_surface_and_direction(self) -> None:

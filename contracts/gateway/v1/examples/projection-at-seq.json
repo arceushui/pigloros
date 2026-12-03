@@ -1,9 +1,9 @@
 {
-  "name": "draft-projection-at-seq",
+  "name": "projection-at-seq",
   "operation_id": "getProjection",
   "request": {
     "path": {
-      "timeline_id": "01JC0GATEWAYW90T1ME11NE001"
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
     },
     "headers": {},
     "query": {
@@ -15,7 +15,7 @@
     "status": 200,
     "body": {
       "schema_id": "urn:pigloros:gateway:v1:schema:projection",
-      "id": "01JC0GATEWAYW90T1ME11NE001",
+      "id": "6FFDPG8WFNNFDV2SX5Z8HQK76P",
       "generation": 0,
       "provenance": {
         "digest": "0303030303030303030303030303030303030303030303030303030303030303",
@@ -42,22 +42,41 @@
           }
         ]
       },
-      "timeline_id": "01JC0GATEWAYW90T1ME11NE001",
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P",
       "at_seq": 3,
       "fold_cursor": 3,
       "entries": [
         {
-          "owner": "society",
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "state_schema_id": "society.means.v1",
+          "owner": "world",
+          "entity_id": "01JC0GATEWAYF1XTVREB0DY000",
+          "state_schema_id": "world.body.v1",
           "state_digest": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
           "value": {
-            "trust_micro": 600000
+            "body_entity_id": "01JC0GATEWAYF1XTVREB0DY000",
+            "tick": 3,
+            "step_index": 0,
+            "pos_x": 1.0,
+            "pos_y": 2.0,
+            "pos_z": 3.0,
+            "orient_w": 1.0,
+            "orient_x": 0.0,
+            "orient_y": 0.0,
+            "orient_z": 0.0,
+            "vel_lin_x": 0.0,
+            "vel_lin_y": 0.0,
+            "vel_lin_z": 0.0,
+            "vel_ang_x": 0.0,
+            "vel_ang_y": 0.0,
+            "vel_ang_z": 0.0,
+            "sensor_kind": 0,
+            "observation_id": "01JC0GATEWAYW90EV3NT000003",
+            "observation_seq": 3,
+            "causation_id": null
           }
         },
         {
           "owner": "world",
-          "entity_id": "01JC0GATEWAYF1XTVREB0DY000",
+          "entity_id": "01JC0GATEWAYW90B0DY0000001",
           "state_schema_id": "world.body.v1",
           "state_digest": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e"
         }

@@ -366,6 +366,37 @@ no route creates an Actuation.
   (`retryable: true`) before attempting anything: a client retries later. Reads and every other
   route stay available.
 
+## Projection
+
+`GET /v1/timelines/{timeline_id}/projection` (`getProjection`) is served. It folds the committed
+prefix of a root Timeline up to the Projection Cut `at_seq` with a fresh World reducer, on
+demand, and answers one page of the entities of that cut.
+
+- **Grant and filter.** The operation needs the grant `timeline.projection.read`. A World value
+  is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise each
+  value is withheld as `{member: "/entries/<i>/value", reason: "unauthorized"}` and
+  `availability.state` is `partial`. A Fork consent token plays no part.
+- **Order of answers.** `401` on a host without a Local Principal; then the request is decoded
+  (`400 invalid-request` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, an unknown
+  or repeated query parameter, a cursor of another Timeline, or a cursor whose cut differs from
+  `at_seq`); then the authority decision (`401`, `403 unauthorized`, `403 revoked`, `429`,
+  `503`); then one `404 not-found-or-unavailable` for a host Timeline, an unknown Timeline, a Fork
+  and a cut above the Logical Head; `403 deleted` for an erased Timeline; `409
+  resource-limit-exceeded` for a prefix above `projection_fold_bytes` (not retryable: every later
+  cut of that Timeline is refused too); `504` for a fold that exceeds five seconds (retryable);
+  then the page. No partial page is ever answered.
+- **The page.** `at_seq` defaults to the Logical Head and `fold_cursor` equals it. `entries` are
+  ordered by entity ID, at most `limit` (1 to 100, default 100); a page also stops before a 65th
+  withheld member and before it would exceed `response_body_bytes`, and its first entry is always
+  shown. `next_cursor` is null on the last page; otherwise pass it back as `?cursor=` (with the
+  same `at_seq`, if given), which continues the same cut. `state_digest` is the BLAKE3 digest of
+  the last World observation projected for the entity, and `provenance.digest` binds the Timeline,
+  the cut and every entity of the cut, so it equals on every page and under every filter.
+  `generation` is `0`, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
+  `mode_profile` is the binding current when the page is computed.
+- **No appender.** Every Timeline the Gateway can write folds to an empty page today, because no
+  route appends a World observation.
+
 ## Erasure
 
 `POST /v1/me/erasures` (`requestErasure`) and `GET /v1/me/erasures/{erasure_id}` (`getErasure`)
@@ -523,7 +554,7 @@ The rules below define the Gateway's cache behavior and the client behavior requ
 *managed representation* is any response body of a protected loopback operation: a Timeline's
 Events, a Session, a consent, a Scenario Room, Preference or OptionSpec
 revision, a Decision Preview or its admission receipt, a simulated-action receipt, an erasure
-receipt or projection, an export page or member body, and every problem.
+receipt or projection, an export page or member body, a Timeline Projection, and every problem.
 
 1. **The Gateway marks every answer `no-store`.** Every response of every operation, problems
    included, carries `Cache-Control: no-store` (the required `CacheControl` response header of
@@ -554,6 +585,8 @@ receipt or projection, an export page or member body, and every problem.
    an export withholds each member without evidence as `/members/<i>/digest` the same way;
    every other erased resource is wholly refused as in rule 3, so its `availability` withholds
    nothing.
+   A Projection page withholds a value the actor may not act on as `unauthorized`, with the
+   same `partial` state.
 5. **`Clear-Site-Data` is not sent.** The `Clear-Site-Data` response header (W3C) is a browser
    mechanism and only a precedent for rule 3: the Gateway never sends it, and a client must not
    wait for it.
@@ -635,6 +668,12 @@ Only an Event with a Timeline sequence is a commit receipt.
   generation, with its own rules (see *Subject exports*).
 - A page is at most 1 MiB and may hold fewer than `limit` Events. Continue until
   `next_from_seq` is null.
+
+`GET /v1/timelines/{timeline_id}/projection` pages by entity: its `next_cursor` (schema
+`PageCursor`, `p1.<timeline_id>.<at_seq>.<last_entity_id>`) is null only on the last page, is
+passed back unchanged as `?cursor=`, and continues the cut it names. A cursor of another
+Timeline, or one whose cut differs from `at_seq`, is `400 invalid-request`; a cursor never
+becomes stale, because the cut is a committed prefix.
 
 ## Compatibility and version negotiation
 
