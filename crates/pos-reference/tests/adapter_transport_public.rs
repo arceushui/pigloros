@@ -209,6 +209,27 @@ fn attempt_stream_round_trips_authenticated_artifacts_and_selected_caps() -> Tes
 }
 
 #[test]
+fn the_watchdog_is_bounded_by_what_a_runtime_timeout_can_prove() {
+    use pos_reference::sandbox_provider_protocol::{
+        MAX_WATCHDOG_MS, STOP_TIMEOUT_NS, WATCHDOG_GRACE_NS,
+    };
+
+    const {
+        assert!(MAX_WATCHDOG_MS * 1_000_000 + 2 * WATCHDOG_GRACE_NS < STOP_TIMEOUT_NS);
+        assert!((MAX_WATCHDOG_MS + 1) * 1_000_000 + 2 * WATCHDOG_GRACE_NS >= STOP_TIMEOUT_NS);
+    }
+    let mut at_bound = attempt();
+    at_bound.watchdog_ms = MAX_WATCHDOG_MS;
+    assert!(encoded_attempt(&at_bound).is_ok());
+    let mut over = attempt();
+    over.watchdog_ms = MAX_WATCHDOG_MS + 1;
+    assert_eq!(
+        encoded_attempt(&over),
+        Err(TransportError::FieldOutOfBounds)
+    );
+}
+
+#[test]
 fn attempt_writer_rejects_invalid_public_values() {
     let invalid: [fn(&mut CaseAttempt); 9] = [
         |value: &mut CaseAttempt| value.case_id.clear(),

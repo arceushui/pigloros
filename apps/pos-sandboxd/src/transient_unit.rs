@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    LaunchParameters, SandboxLimit, SandboxProviderProtocolError,
+    LaunchParameters, SandboxLimit, SandboxProviderProtocolError, STOP_TIMEOUT_NS,
 };
 use zbus::{Fd, OwnedFd};
 
@@ -21,7 +21,7 @@ const HOST_SERVICE_DESCRIPTOR_NAME: &str = "piglor-host-service-v1";
 const ELM1_LIMIT_COUNT: usize = 17;
 /// The one launcher-mode argument (`crate::launcher::LAUNCH_BARRIER_MODE`).
 const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
-const TERMINAL_HOLD_STOP_TIMEOUT_USEC: u64 = 60_000_000;
+const TERMINAL_HOLD_STOP_TIMEOUT_USEC: u64 = STOP_TIMEOUT_NS / 1_000;
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
 /// The sole writable mount point (ADR-069 section 6).

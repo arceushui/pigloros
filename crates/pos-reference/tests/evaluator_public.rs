@@ -20,6 +20,7 @@ use pos_reference::evaluator_protocol::{
 use pos_reference::profile::{
     DeterministicBudget, EvaluatorHardCaps, NamespacedFailure, Profile, ProfileError,
 };
+use pos_reference::sandbox_provider_protocol::MAX_WATCHDOG_MS;
 use pos_reference::signed_bundle::{
     preflight_signed_bundle, verify_signed_bundle, BundleError, TrustPolicyOperatorAnchor,
     DEPLOYMENT_OPERATOR_ROLE,
@@ -950,6 +951,34 @@ fn air_gapped_evaluation_preserves_declared_non_network_capabilities() -> TestRe
             && attempt.capability_ids.len() == 1
             && attempt.capability_ids[0] == "read-public-bundle"
     }));
+    Ok(())
+}
+
+#[test]
+fn a_fixture_watchdog_is_admitted_only_up_to_what_a_runtime_timeout_can_prove() -> TestResult {
+    for (watchdog_ms, admitted) in [(MAX_WATCHDOG_MS, true), (MAX_WATCHDOG_MS + 1, false)] {
+        let corpus = support::air_gapped_corpus_with_watchdog_ms(watchdog_ms)?;
+        let mut adapter = RecordingAdapter {
+            subject_digest: corpus.subject_digest,
+            output: corpus.expected_output,
+            attempts: Vec::new(),
+            case_ordinals: Vec::new(),
+        };
+        let result = evaluate(
+            &corpus.request,
+            &corpus.archive,
+            &corpus.trust_policy,
+            &support::trust_policy_operator()?,
+            &evaluator_identity()?,
+            &support::test_executors(),
+            &mut adapter,
+        );
+        if admitted {
+            assert_eq!(result?.report.cases.len(), 7);
+        } else {
+            assert_eq!(result.err(), Some(EvaluatorError::Profile));
+        }
+    }
     Ok(())
 }
 

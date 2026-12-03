@@ -21,6 +21,7 @@ use crate::evaluator_protocol::{
     eight_uints, encode, fixed_bytes, text, uint, valid_identifier, valid_semantic_version,
     EvaluationRequest, ProtocolError, SubjectAdapterKind,
 };
+use crate::sandbox_provider_protocol::MAX_WATCHDOG_MS;
 use crate::signed_bundle::{ExpectedResultKey, VerifiedBundle, VerifiedMember};
 
 const MAX_FIXTURES: usize = 65_536;
@@ -1114,6 +1115,7 @@ fn validate_fixture(fixture: &Fixture) -> Result<(), ProfileError> {
     if !valid_identifier(&fixture.case_id)
         || fixture.execution_profile_digest == [0; 32]
         || fixture.watchdog_ms == 0
+        || fixture.watchdog_ms > MAX_WATCHDOG_MS
         || fixture.auxiliary.len() > MAX_AUXILIARY
         || fixture.network_allowed
             && (fixture.subject_adapter == SubjectAdapterKind::PublicPluginProtocol

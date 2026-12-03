@@ -48,6 +48,16 @@ struct Bus {
     control_pid: u32,
     /// The unit's `ActiveExitTimestampMonotonic`.
     exited_us: u64,
+    /// The property whose reads fail.
+    unreadable: Unreadable,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Unreadable {
+    #[default]
+    Nothing,
+    SubState,
+    ControlPid,
 }
 
 type Shared = Arc<Mutex<Bus>>;
@@ -120,7 +130,11 @@ impl Unit {
 
     #[zbus(property, name = "SubState")]
     fn sub_state(&self) -> fdo::Result<String> {
-        Ok(self.0.lock().map_err(failed)?.sub_state.to_owned())
+        let bus = self.0.lock().map_err(failed)?;
+        if bus.unreadable == Unreadable::SubState {
+            return Err(failed("no SubState"));
+        }
+        Ok(bus.sub_state.to_owned())
     }
 
     #[zbus(property, name = "ActiveEnterTimestampMonotonic")]
@@ -162,7 +176,11 @@ impl Service {
 
     #[zbus(property, name = "ControlPID")]
     fn control_pid(&self) -> fdo::Result<u32> {
-        Ok(self.0.lock().map_err(failed)?.control_pid)
+        let bus = self.0.lock().map_err(failed)?;
+        if bus.unreadable == Unreadable::ControlPid {
+            return Err(failed("no ControlPID"));
+        }
+        Ok(bus.control_pid)
     }
 }
 
@@ -717,6 +735,16 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
     let (_server, client) = peer_connections(|server| server).await?;
     let unserved = SystemdTransientUnitTransport { connection: client };
     assert_eq!(unserved.control_pid(fixture.unit()).await, None);
+    fixture.set(|bus| {
+        bus.control_pid = 77;
+        bus.sub_state = "stop-post";
+        bus.unreadable = Unreadable::SubState;
+    })?;
+    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
+    fixture.set(|bus| {
+        bus.unreadable = Unreadable::ControlPid;
+    })?;
+    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
     Ok(())
 }
 
@@ -734,6 +762,12 @@ async fn a_running_unit_is_observed_at_the_release() -> TestResult {
     let (_, resources) = not_running
         .transport
         .release_resources(&not_running.started, &not_running.cgroup)
+        .await?;
+    assert_eq!(resources.running(), None);
+    fixture.set(|bus| bus.unreadable = Unreadable::SubState)?;
+    let (_, resources) = fixture
+        .transport
+        .release_resources(&fixture.started, &fixture.cgroup)
         .await?;
     assert_eq!(resources.running(), None);
     let unreadable = Fixture::new(&[]).await?;

@@ -345,6 +345,11 @@ impl FakeCgroup {
         let finished = polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst);
         (finished && !self.remains_populated) || self.host_ended.load(Ordering::SeqCst)
     }
+
+    /// Whether a task other than the held helper remains.
+    fn others_remain(&self, held: Option<NonZeroU32>) -> bool {
+        self.straggler && held.is_some() && !self.reaped.load(Ordering::SeqCst)
+    }
 }
 
 impl UnitCgroup for FakeCgroup {
@@ -365,11 +370,10 @@ impl UnitCgroup for FakeCgroup {
             CgroupReadFailure::FirstRead => polls == 1,
             CgroupReadFailure::AfterFirst => polls > 1,
         };
-        let others = self.straggler && held.is_some() && !self.reaped.load(Ordering::SeqCst);
         if failed {
             Err(Injected)
         } else {
-            Ok(!others && self.tasks_gone(polls))
+            Ok(!self.others_remain(held) && self.tasks_gone(polls))
         }
     }
 
@@ -2119,6 +2123,36 @@ async fn the_watchdog_reaps_every_process_but_the_stop_post_helper() -> TestResu
     let execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
     assert_eq!(scenario.cgroup_kills(), 1);
+    Ok(())
+}
+
+/// A helper that took over the cgroup after the last poll is not killed.
+#[tokio::test]
+async fn a_kill_is_skipped_when_only_the_stop_post_helper_is_left() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.empty_after = 0;
+    host.adapter_done.store(true, Ordering::SeqCst);
+    let mut cgroup = host.bind_cgroup(&String::new()).await?;
+    assert!(kill_attempt(&host, &unit, &mut cgroup, Duration::from_secs(1)).await);
+    assert!(!recorded(&host.log).contains(&"kill".to_owned()));
+    Ok(())
+}
+
+/// An unacknowledged kill cleans up around the stop-post helper.
+#[tokio::test]
+async fn an_unacknowledged_kill_spares_the_stop_post_helper() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.faults.push(Fault::Kill);
+    let mut cgroup = host.bind_cgroup(&String::new()).await?;
+    assert!(!kill_attempt(&host, &unit, &mut cgroup, Duration::from_secs(1)).await);
+    assert!(host.reaped.load(Ordering::SeqCst));
+    assert!(recorded(&host.log).contains(&"stop".to_owned()));
     Ok(())
 }
 

@@ -29,6 +29,16 @@ use super::SandboxTerminalOutcome;
 /// `D - G`.
 pub const WATCHDOG_GRACE_NS: u64 = 1_000_000_000;
 
+/// The stop timeout of the terminal-hold unit in nanoseconds: how long the stop-post helper may
+/// keep the attempt's cgroup, and the bound on a provable runtime timeout.
+pub const STOP_TIMEOUT_NS: u64 = 60_000_000_000;
+
+/// The largest watchdog in milliseconds whose expiry is provable as a runtime timeout.
+///
+/// The watchdog, the grace for the escalation, and one more grace for polling and teardown
+/// latency all fit strictly inside the stop timeout.
+pub const MAX_WATCHDOG_MS: u64 = (STOP_TIMEOUT_NS - 2 * WATCHDOG_GRACE_NS - 1) / 1_000_000;
+
 /// The `SIGXFSZ` signal number on `x86_64` and `aarch64` (R9 code 7).
 const SIGXFSZ: u8 = 25;
 

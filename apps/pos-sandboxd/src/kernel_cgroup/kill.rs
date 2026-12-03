@@ -69,6 +69,7 @@ mod tests {
             fs::create_dir(&directory)?;
             fs::write(directory.join("cgroup.events"), b"populated 1\n")?;
             fs::write(directory.join("cgroup.kill"), b"0")?;
+            fs::write(directory.join("cgroup.stat"), b"nr_descendants 0\n")?;
             let bound = BoundAttemptCgroup::open(
                 CgroupRoot::for_test(File::open(root.path())?),
                 TransientServiceUnitName::from_attempt_id([9; 16])?,
@@ -236,10 +237,29 @@ mod tests {
             &mut fixture.bound,
             Some(held)
         )?);
+        fs::write(&procs, b"41\n")?;
+        let stat = fixture.directory.join("cgroup.stat");
+        fs::write(&stat, b"nr_descendants 1\n")?;
+        assert!(!UnitCgroup::is_empty_except(
+            &mut fixture.bound,
+            Some(held)
+        )?);
+        fs::write(&stat, b"nr_dying_descendants 0\n")?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceMalformed { .. })
+        ));
+        fs::write(&stat, b"nr_descendants 0\n")?;
         fs::write(&procs, b"not a pid\n")?;
         assert!(matches!(
             UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
             Err(AttemptCgroupError::CgroupSourceMalformed { .. })
+        ));
+        fs::write(&procs, b"41\n")?;
+        fs::remove_file(&stat)?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceOpen { .. })
         ));
         fs::remove_file(&procs)?;
         assert!(matches!(
@@ -266,7 +286,7 @@ mod tests {
         let held = NonZeroU32::new(41).ok_or("zero")?;
         fs::write(
             fixture.directory.join("cgroup.procs"),
-            format!("41\n999999999\n{}\n", child.id()),
+            format!("41\n999999999\n4294967295\n{}\n", child.id()),
         )?;
         UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
         assert_eq!(child.wait()?.signal(), Some(9));

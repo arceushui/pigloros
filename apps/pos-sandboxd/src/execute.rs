@@ -1571,7 +1571,8 @@ where
         Some(killed) => {
             // SIGKILL ran during the join.
             if !killed {
-                finish_kill(host, unit, Some(cgroup), bounds.call).await;
+                let held = host.control_pid(unit).await;
+                finish_kill(host, unit, Some(cgroup), held, bounds.call).await;
             }
             Finish::Watchdog { killed }
         }
@@ -1748,24 +1749,28 @@ where
 }
 
 /// After SIGKILL: kill the cgroup when bound (a synchronous write that returns
-/// promptly, so a stalled manager cannot delay it), then stop the job, which
-/// replaces a queued start and is best effort because the kill covers it.
+/// promptly, so a stalled manager cannot delay it), sparing the stop-post helper `held`, then
+/// stop the job, which replaces a queued start and is best effort because the kill covers it.
 async fn finish_kill<H>(
     host: &H,
     unit: &TransientServiceUnitName,
     cgroup: Option<&mut H::Cgroup>,
+    held: Option<NonZeroU32>,
     call: Duration,
 ) where
     H: UnitHost + Sync,
 {
     if let Some(cgroup) = cgroup {
-        cgroup.kill_except(None).ok();
+        cgroup.kill_except(held).ok();
     }
     request_stop(host, unit, call).await;
 }
 
-/// SIGKILL the unit's main process. The stop-post helper keeps the cgroup for the terminal
-/// capture, so nothing else is killed or stopped unless SIGKILL was not acknowledged.
+/// SIGKILL the unit at the watchdog or a protocol failure. The stop-post helper keeps the
+/// cgroup for the terminal capture, so when it is the only process left the attempt has already
+/// ended and nothing is signalled. The manager's kill covers every process of the unit, so it
+/// is skipped only on that fresh check; the unit is not stopped unless the kill was not
+/// acknowledged, and the cleanup then spares the helper.
 async fn kill_attempt<H>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1775,9 +1780,13 @@ async fn kill_attempt<H>(
 where
     H: UnitHost + Sync,
 {
+    let held = host.control_pid(unit).await;
+    if held.is_some() && cgroup.is_empty_except(held).unwrap_or(false) {
+        return true;
+    }
     let killed = sigkill(host, unit, call).await;
     if !killed {
-        finish_kill(host, unit, Some(cgroup), call).await;
+        finish_kill(host, unit, Some(cgroup), held, call).await;
     }
     killed
 }
@@ -1794,7 +1803,7 @@ where
     H: UnitHost + Sync,
 {
     let killed = sigkill(host, unit, call).await;
-    finish_kill(host, unit, cgroup, call).await;
+    finish_kill(host, unit, cgroup, None, call).await;
     killed
 }
 

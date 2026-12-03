@@ -97,14 +97,21 @@ impl SystemdTransientUnitTransport {
     /// The unit's `active` and `running` state with the monotonic times around the reads.
     async fn observe_running(&self, started: &SystemdVerifiedStart) -> Option<RunningObservation> {
         let began = monotonic_ns();
-        let unit = UnitProxy::builder(&self.connection)
+        let Ok(unit) = UnitProxy::builder(&self.connection)
             .path(started.unit_path.clone())
             .cache_properties(CacheProperties::No)
             .build()
             .await
-            .ok()?;
-        let running = unit.active_state().await.ok()? == "active"
-            && unit.sub_state().await.ok()? == "running";
+        else {
+            return None;
+        };
+        let running = matches!(
+            (
+                unit.active_state().await.as_deref(),
+                unit.sub_state().await.as_deref()
+            ),
+            (Ok("active"), Ok("running"))
+        );
         let checked = monotonic_ns();
         running
             .then(|| NonZeroU64::new(began).zip(NonZeroU64::new(checked)))
@@ -117,28 +124,35 @@ impl SystemdTransientUnitTransport {
 
     /// The control process of the unit's `ExecStopPost` helper while the unit is held in it.
     pub(crate) async fn control_pid(&self, unit: &TransientServiceUnitName) -> Option<NonZeroU32> {
-        let manager = ManagerProxy::new(&self.connection).await.ok()?;
-        let path = manager.get_unit(unit.as_str().to_owned()).await.ok()?;
+        let path = match ManagerProxy::new(&self.connection).await {
+            Ok(manager) => manager.get_unit(unit.as_str().to_owned()).await.ok(),
+            Err(_) => None,
+        }?;
         let state = UnitProxy::builder(&self.connection)
             .path(path.clone())
             .cache_properties(CacheProperties::No)
             .build()
-            .await
-            .ok()?;
-        let held = state.active_state().await.ok()? == "deactivating"
-            && state.sub_state().await.ok()? == "stop-post";
-        if !held {
-            return None;
-        }
+            .await;
         let service = ServiceProxy::builder(&self.connection)
             .path(path)
             .cache_properties(CacheProperties::No)
             .build()
-            .await
-            .ok()?;
-        // Bound to a local so the call's temporaries drop before the proxies.
-        let control_pid = NonZeroU32::new(service.control_pid().await.ok()?);
-        control_pid
+            .await;
+        let (Ok(state), Ok(service)) = (state, service) else {
+            return None;
+        };
+        let held = matches!(
+            (
+                state.active_state().await.as_deref(),
+                state.sub_state().await.as_deref()
+            ),
+            (Ok("deactivating"), Ok("stop-post"))
+        );
+        if !held {
+            return None;
+        }
+        let read = service.control_pid().await;
+        read.ok().and_then(NonZeroU32::new)
     }
 
     /// The terminal evidence of the exited `unit`, before teardown: its
