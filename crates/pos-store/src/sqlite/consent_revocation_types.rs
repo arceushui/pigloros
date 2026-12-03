@@ -120,13 +120,19 @@ pub enum ConsentAuthorityErrorV1 {
     Quarantined,
 }
 
-impl fmt::Display for ConsentAuthorityErrorV1 {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
+impl ConsentAuthorityErrorV1 {
+    const fn text(self) -> &'static str {
+        match self {
             Self::LeaseFenced => "consent authority lease fenced",
             Self::Busy => "consent authority busy",
             Self::Quarantined => "consent authority quarantined",
-        })
+        }
+    }
+}
+
+impl fmt::Display for ConsentAuthorityErrorV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.text())
     }
 }
 
@@ -143,6 +149,11 @@ pub enum ConsentRevocationJournalErrorV1 {
     JournalBusy,
     /// The Timeline is an admitted Fork, whose Events need classified append authority.
     AdmittedFork,
+    /// The Gateway's signing identity is absent, inactive, destroyed or pending destruction.
+    ///
+    /// The refusal is rolled back and recurs on every attempt until an operator registers an
+    /// active signing identity.
+    SigningIdentityUnavailable,
     /// No row carries the operation identity.
     UnknownOperation,
     /// The outcome of the transaction is unknown, or its closure is unproved.
@@ -155,23 +166,26 @@ pub enum ConsentRevocationJournalErrorV1 {
     Corrupt,
 }
 
+impl ConsentRevocationJournalErrorV1 {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Authority(authority) => authority.text(),
+            Self::NoConsent => "consent revocation names no grant",
+            Self::JournalBusy => "consent revocation journal busy",
+            Self::AdmittedFork => "consent revocation names an admitted fork",
+            Self::SigningIdentityUnavailable => "consent revocation signing identity unavailable",
+            Self::UnknownOperation => "consent revocation operation unknown",
+            Self::Indeterminate => "consent revocation outcome indeterminate",
+            Self::RetryBoundExhausted => "consent revocation retry bound exhausted",
+            Self::InventoryIncomplete => "consent revocation inventory incomplete",
+            Self::Corrupt => "consent revocation journal corrupt",
+        }
+    }
+}
+
 impl fmt::Display for ConsentRevocationJournalErrorV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Authority(authority) => authority.fmt(formatter),
-            Self::NoConsent => formatter.write_str("consent revocation names no grant"),
-            Self::JournalBusy => formatter.write_str("consent revocation journal busy"),
-            Self::AdmittedFork => formatter.write_str("consent revocation names an admitted fork"),
-            Self::UnknownOperation => formatter.write_str("consent revocation operation unknown"),
-            Self::Indeterminate => formatter.write_str("consent revocation outcome indeterminate"),
-            Self::RetryBoundExhausted => {
-                formatter.write_str("consent revocation retry bound exhausted")
-            }
-            Self::InventoryIncomplete => {
-                formatter.write_str("consent revocation inventory incomplete")
-            }
-            Self::Corrupt => formatter.write_str("consent revocation journal corrupt"),
-        }
+        formatter.write_str(self.text())
     }
 }
 
