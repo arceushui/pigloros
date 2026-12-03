@@ -1862,7 +1862,7 @@ HARDENING_MOUNT_POINTS = {
     "ProtectHostname": (), "ProtectProc": ("proc",), "ProcSubset": ("proc",),
     "RestrictNamespaces": (), "RestrictSuidSgid": (), "RestrictRealtime": (),
     "LockPersonality": (), "SystemCallArchitectures": (), "SystemCallErrorNumber": (), "UMask": (), "KillMode": (),
-    "SendSigKill": (), "StandardInput": (), "StandardOutput": (), "StandardError": (),
+    "KillSignal": (), "SendSigKill": (), "StandardInput": (), "StandardOutput": (), "StandardError": (),
 }
 # The mount points that transient_unit.rs names as constants, by constant, as image paths.
 TRANSIENT_UNIT_MOUNT_POINTS = {"LAUNCHER_DESTINATION": ".pigloros/release-launcher", "WORK_MOUNT_PATH": "work"}

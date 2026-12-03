@@ -736,6 +736,7 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
         ("SystemCallErrorNumber", 11),
         ("UMask", 3),
         ("KillMode", 1),
+        ("KillSignal", 11),
         ("SendSIGKILL", 0),
         ("StandardInput", 1),
         ("StandardOutput", 1),

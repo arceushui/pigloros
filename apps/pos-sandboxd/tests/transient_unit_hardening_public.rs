@@ -29,7 +29,7 @@ fn static_hardening_bundle_has_exact_names_values_signatures_and_dbus_roundtrips
 }
 
 const fn expected_static_hardening_properties(
-) -> [(&'static str, &'static str, SystemdHardeningValue); 33] {
+) -> [(&'static str, &'static str, SystemdHardeningValue); 34] {
     [
         ("Type", "s", SystemdHardeningValue::String("exec")),
         ("DynamicUser", "b", SystemdHardeningValue::Bool(true)),
@@ -92,6 +92,7 @@ const fn expected_static_hardening_properties(
             "s",
             SystemdHardeningValue::String("control-group"),
         ),
+        ("KillSignal", "i", SystemdHardeningValue::I32(9)),
         ("SendSIGKILL", "b", SystemdHardeningValue::Bool(true)),
         // ADR-069 R10 §4.2: no enum routes a standard stream anywhere.
         ("StandardInput", "s", SystemdHardeningValue::String("null")),

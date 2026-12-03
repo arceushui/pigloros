@@ -61,6 +61,9 @@ pub enum SystemdHardeningProperty {
     UMask,
     /// `KillMode: s = control-group`.
     KillMode,
+    /// `KillSignal: i = 9`: systemd's stop pass kills every process but the main one the
+    /// moment the main process ends, before `ExecStopPost` starts.
+    KillSignal,
     /// `SendSIGKILL: b = true`.
     SendSigKill,
     /// `StandardInput: s = null` (ADR-069 R10 §4.2): fd 0 is the provider's
@@ -218,6 +221,7 @@ impl SystemdHardeningProperty {
             Self::SystemCallErrorNumber => "SystemCallErrorNumber",
             Self::UMask => "UMask",
             Self::KillMode
+            | Self::KillSignal
             | Self::SendSigKill
             | Self::StandardInput
             | Self::StandardOutput
@@ -230,6 +234,7 @@ impl SystemdHardeningProperty {
     const fn kill_and_stdio_name(self) -> &'static str {
         match self {
             Self::KillMode => "KillMode",
+            Self::KillSignal => "KillSignal",
             Self::SendSigKill => "SendSIGKILL",
             Self::StandardInput => "StandardInput",
             Self::StandardOutput => "StandardOutput",
@@ -271,6 +276,7 @@ impl SystemdHardeningProperty {
             Self::SystemCallErrorNumber => SystemdHardeningValue::I32(1),
             Self::UMask => SystemdHardeningValue::U32(0o077),
             Self::KillMode
+            | Self::KillSignal
             | Self::SendSigKill
             | Self::StandardInput
             | Self::StandardOutput
@@ -283,6 +289,7 @@ impl SystemdHardeningProperty {
     const fn kill_and_stdio_value(self) -> SystemdHardeningValue {
         match self {
             Self::KillMode => SystemdHardeningValue::String("control-group"),
+            Self::KillSignal => SystemdHardeningValue::I32(9),
             Self::SendSigKill => SystemdHardeningValue::Bool(true),
             _ => SystemdHardeningValue::String("null"),
         }
@@ -301,7 +308,7 @@ pub enum TransientUnitHardeningError {
 pub struct TransientUnitHardening;
 
 impl TransientUnitHardening {
-    const REQUESTED_PROPERTIES: [SystemdHardeningProperty; 33] = [
+    const REQUESTED_PROPERTIES: [SystemdHardeningProperty; 34] = [
         SystemdHardeningProperty::TypeExec,
         SystemdHardeningProperty::DynamicUser,
         SystemdHardeningProperty::NoNewPrivileges,
@@ -331,6 +338,7 @@ impl TransientUnitHardening {
         SystemdHardeningProperty::SystemCallErrorNumber,
         SystemdHardeningProperty::UMask,
         SystemdHardeningProperty::KillMode,
+        SystemdHardeningProperty::KillSignal,
         SystemdHardeningProperty::SendSigKill,
         SystemdHardeningProperty::StandardInput,
         SystemdHardeningProperty::StandardOutput,

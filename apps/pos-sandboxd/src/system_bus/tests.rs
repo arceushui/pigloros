@@ -33,7 +33,7 @@ const UNRELATED_UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/unrelated_2ese
 const CONTROL_GROUP_PATH: &str = "/system.slice/pigloros-attempt-test.service";
 const ROOT_DIRECTORY: &str = "/run/pigloros/attempt-381/root";
 const ROOT_IMAGE_POLICY: &str = "root=verity+signed";
-const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 53] = [
+const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 54] = [
     ("Type", "s"),
     ("RootDirectory", "s"),
     ("BindReadOnlyPaths", "a(ssbt)"),
@@ -67,6 +67,7 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 53] = [
     ("RestrictAddressFamilies", "(bas)"),
     ("UMask", "u"),
     ("KillMode", "s"),
+    ("KillSignal", "i"),
     ("SendSIGKILL", "b"),
     ("StandardInput", "s"),
     ("StandardOutput", "s"),
@@ -730,6 +731,11 @@ impl RecordingService {
         self.fixed("control-group")
     }
 
+    #[zbus(property, name = "KillSignal")]
+    fn kill_signal(&self) -> i32 {
+        self.fixed(9)
+    }
+
     #[zbus(property, name = "SendSIGKILL")]
     fn send_sigkill(&self) -> bool {
         self.fixed(true)
@@ -921,17 +927,17 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
     assert_eq!(verified.unit_name(), &name);
     assert_eq!(verified.job().as_str(), JOB_PATH);
     assert_eq!(verified.unit_path(), UNIT_PATH);
-    assert_eq!(verified.requested_readback().len(), 53);
+    assert_eq!(verified.requested_readback().len(), 54);
     assert_eq!(verified.requested_readback()[0].name(), "Type");
     assert_eq!(
-        verified.requested_readback()[45].name(),
+        verified.requested_readback()[46].name(),
         "ExtraFileDescriptors"
     );
     // The descriptor names are read back under the descriptors' own names.
     for (index, name) in [
-        (50, "StandardInputFileDescriptor"),
-        (51, "StandardOutputFileDescriptor"),
-        (52, "StandardErrorFileDescriptor"),
+        (51, "StandardInputFileDescriptor"),
+        (52, "StandardOutputFileDescriptor"),
+        (53, "StandardErrorFileDescriptor"),
     ] {
         assert_eq!(verified.requested_readback()[index].name(), name);
         assert_eq!(

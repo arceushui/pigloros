@@ -73,6 +73,7 @@ struct Observed {
     descriptors: Vec<String>,
     families: (bool, Vec<String>),
     work: Vec<(String, String)>,
+    kill_signal: Option<i32>,
 }
 
 enum AdapterScript {
@@ -109,8 +110,11 @@ enum Fault {
     Lingering,
     /// A task keeps the attempt cgroup populated after the adapter is done, until a kill or stop.
     CgroupRemainsPopulated,
-    /// A task other than the stop-post helper keeps the cgroup populated until it is reaped.
+    /// A task the unit's stop pass missed keeps the cgroup populated until it is reaped.
     Straggler,
+    /// A child of the main process: only the unit's own stop pass, which kills every process
+    /// but the main one when `KillSignal` is `SIGKILL`, ends it.
+    Child,
 }
 
 type ExecCommands = Vec<(String, Vec<String>, bool)>;
@@ -143,6 +147,10 @@ struct FakeHost {
     hold: Option<NonZeroU32>,
     /// Set once the stragglers of a held cgroup were killed.
     reaped: Arc<AtomicBool>,
+    /// The main process was killed.
+    main_ended: Arc<AtomicBool>,
+    /// The unit's stop pass killed every process but the main one.
+    stop_pass: Arc<AtomicBool>,
     /// What the stdio adapter observed.
     stdio_report: Arc<Mutex<adapter::StdioReport>>,
     /// The releases the barrier made, seen by the stdio adapter.
@@ -183,6 +191,8 @@ impl FakeHost {
             host_ended: Arc::default(),
             hold: None,
             reaped: Arc::default(),
+            main_ended: Arc::default(),
+            stop_pass: Arc::default(),
             stdio_report: Arc::default(),
             released: Arc::default(),
             systemd_held: Arc::default(),
@@ -195,6 +205,16 @@ impl FakeHost {
         for property in request.requested_properties() {
             absorb(&mut observed, property.value());
         }
+        observed.kill_signal = request
+            .requested_properties()
+            .iter()
+            .find(|property| property.name() == "KillSignal")
+            .and_then(|property| match property.value() {
+                SystemdTransientUnitValue::Static(crate::SystemdHardeningValue::I32(signal)) => {
+                    Some(*signal)
+                }
+                _other => None,
+            });
         observed.descriptors = extra_descriptors(request)
             .iter()
             .map(|(_, name)| name.clone())
@@ -267,6 +287,17 @@ impl FakeHost {
         }
     }
 
+    /// The kill ended the main process; the unit's stop pass then ends the other processes when
+    /// the unit asks for `SIGKILL`.
+    fn end_main(&self) {
+        if !self.faulty(Fault::Lingering) {
+            self.main_ended.store(true, Ordering::SeqCst);
+            if self.observed().kill_signal == Some(9) {
+                self.stop_pass.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn observed(&self) -> Observed {
         self.observed
             .lock()
@@ -326,9 +357,20 @@ struct FakeCgroup {
     adapter_done: Arc<AtomicBool>,
     /// No unit task remains once a kill or stop ended them.
     host_ended: Arc<AtomicBool>,
-    /// A task other than the stop-post helper remains until it is reaped.
-    straggler: bool,
+    /// The task that remains beyond the main process and the helper.
+    remaining: Remaining,
     reaped: Arc<AtomicBool>,
+    main_ended: Arc<AtomicBool>,
+    stop_pass: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Remaining {
+    Nothing,
+    /// A task the stop pass missed, until it is reaped.
+    Straggler,
+    /// A child of the main process, until the unit's stop pass.
+    Child,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -343,12 +385,19 @@ impl FakeCgroup {
     /// enough polls passed, or a kill or stop ended the tasks.
     fn tasks_gone(&self, polls: usize) -> bool {
         let finished = polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst);
-        (finished && !self.remains_populated) || self.host_ended.load(Ordering::SeqCst)
+        let child_left =
+            self.remaining == Remaining::Child && !self.stop_pass.load(Ordering::SeqCst);
+        let main_ended = self.main_ended.load(Ordering::SeqCst) && !child_left;
+        (finished && !self.remains_populated)
+            || self.host_ended.load(Ordering::SeqCst)
+            || main_ended
     }
 
     /// Whether a task other than the held helper remains.
     fn others_remain(&self, held: Option<NonZeroU32>) -> bool {
-        self.straggler && held.is_some() && !self.reaped.load(Ordering::SeqCst)
+        self.remaining == Remaining::Straggler
+            && held.is_some()
+            && !self.reaped.load(Ordering::SeqCst)
     }
 }
 
@@ -523,8 +572,16 @@ impl UnitHost for FakeHost {
                     remains_populated: self.faulty(Fault::CgroupRemainsPopulated),
                     adapter_done: Arc::clone(&self.adapter_done),
                     host_ended: Arc::clone(&self.host_ended),
-                    straggler: self.faulty(Fault::Straggler),
+                    remaining: if self.faulty(Fault::Straggler) {
+                        Remaining::Straggler
+                    } else if self.faulty(Fault::Child) {
+                        Remaining::Child
+                    } else {
+                        Remaining::Nothing
+                    },
                     reaped: Arc::clone(&self.reaped),
+                    main_ended: Arc::clone(&self.main_ended),
+                    stop_pass: Arc::clone(&self.stop_pass),
                 })
         };
         let hang = self.faulty(Fault::HangBind);
@@ -590,7 +647,7 @@ impl UnitHost for FakeHost {
         let outcome = if self.faulty(Fault::Kill) {
             Err(Injected)
         } else {
-            self.end_tasks();
+            self.end_main();
             Ok(())
         };
         let hang = self.faulty(Fault::HangKill);
@@ -1142,6 +1199,7 @@ async fn a_local_attempt_serves_fd3_once_released_and_reports_its_transcripts() 
             descriptors: names(&[HOST_SERVICE, RELEASE]),
             families: (true, names(&["AF_UNIX"])),
             work: vec![("/work".to_owned(), WORK.to_owned())],
+            kill_signal: Some(9),
         }
     );
     assert_eq!(run.execution.attempt_id, ATTEMPT);
@@ -1234,6 +1292,7 @@ async fn a_retained_capture_replays_offline_into_a_later_attempt() -> TestResult
             descriptors: names(&[RELEASE]),
             families: (true, Vec::new()),
             work: vec![("/work".to_owned(), WORK.to_owned())],
+            kill_signal: Some(9),
         }
     );
     Ok(())
@@ -2127,6 +2186,20 @@ async fn the_watchdog_reaps_every_process_but_the_stop_post_helper() -> TestResu
 }
 
 /// An unacknowledged kill cleans up around the stop-post helper.
+/// The kill signals the main process only: a child that survives it is ended by the unit's own
+/// stop pass, so nothing is left to reap when no helper holds the unit.
+#[tokio::test]
+async fn the_units_stop_pass_ends_the_children_of_a_killed_main_process() -> TestResult {
+    let mut scenario = Scenario::new()?;
+    scenario.host.faults.push(Fault::Child);
+    let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
+    let execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
+    assert_eq!(scenario.host.observed().kill_signal, Some(9));
+    assert_eq!(scenario.cgroup_kills(), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_unacknowledged_kill_spares_the_stop_post_helper() -> TestResult {
     let scenario = Scenario::new()?;

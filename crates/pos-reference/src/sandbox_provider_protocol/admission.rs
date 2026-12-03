@@ -1729,12 +1729,83 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn effective(
+        watchdog_ms: u64,
+        concurrent_attempts: u64,
+    ) -> Result<Vec<SandboxLimit>, SandboxProviderProtocolError> {
+        use crate::evaluator::{AttemptArtifact, AttemptTransportCaps};
+        use crate::evaluator_domain::{ClaimLayer, ExecutionMode, FixtureFamily};
+        use crate::profile::DeterministicBudget;
+
+        let broker: Vec<SandboxLimit> = (0..=16_u8)
+            .map(|limit_id| SandboxLimit {
+                limit_id,
+                value: match limit_id {
+                    4 => watchdog_ms,
+                    13 => concurrent_attempts,
+                    _ => 1_000_000,
+                },
+            })
+            .collect();
+        let launch = LaunchPolicy {
+            policy_id: "policy".to_owned(),
+            execution_mode: SandboxExecutionMode::AirGapped,
+            sim1_digest: [0; 32],
+            effective_limits: broker.clone(),
+            network_capabilities: Vec::new(),
+            policy_digest: [0; 32],
+        };
+        let artifact = AttemptArtifact {
+            digest: [1; 32],
+            bytes: vec![1],
+        };
+        let attempt = CaseAttempt {
+            case_id: "case".to_owned(),
+            claim_layer: ClaimLayer::EmpiricalEvaluation,
+            family: FixtureFamily::Downgrade,
+            mode: ExecutionMode::AirGapped,
+            fixture_digest: [7; 32],
+            schema: artifact.clone(),
+            payload: artifact,
+            auxiliary: Vec::new(),
+            budget: DeterministicBudget {
+                memory_bytes: u64::MAX,
+                cpu_fuel: 1,
+                host_calls: 1,
+                event_count: 1,
+                output_bytes: u64::MAX,
+                storage_bytes: u64::MAX,
+                execution_steps: 1,
+                simulation_time_ns: 1,
+            },
+            watchdog_ms,
+            network_allowed: false,
+            capability_ids: Vec::new(),
+            transport_caps: AttemptTransportCaps {
+                max_member_bytes: 1,
+                max_attempt_bytes: 1,
+            },
+        };
+        derive_effective_limits(&broker, &launch, &attempt)
+    }
+
     #[test]
-    fn the_effective_watchdog_is_admitted_only_up_to_the_provable_bound() {
+    fn the_effective_watchdog_is_admitted_only_up_to_the_provable_bound() -> TestResult {
         assert!(!provable_watchdog(0));
         assert!(provable_watchdog(1));
         assert!(provable_watchdog(MAX_WATCHDOG_MS));
         assert!(!provable_watchdog(MAX_WATCHDOG_MS + 1));
+        assert_eq!(effective(MAX_WATCHDOG_MS, 256)?[4].value, MAX_WATCHDOG_MS);
+        for (watchdog_ms, concurrent_attempts) in
+            [(MAX_WATCHDOG_MS + 1, 256), (0, 256), (MAX_WATCHDOG_MS, 257)]
+        {
+            assert_eq!(
+                effective(watchdog_ms, concurrent_attempts),
+                Err(SandboxProviderProtocolError::InconsistentFields),
+                "{watchdog_ms} ms, {concurrent_attempts} concurrent attempts"
+            );
+        }
+        Ok(())
     }
 
     #[test]

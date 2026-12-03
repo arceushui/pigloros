@@ -453,7 +453,7 @@ fn static_hardening_requested_code(name: &str) -> Option<u8> {
         "CapabilityBoundingSet" | "AmbientCapabilities" | "RestrictNamespaces" => Some(2),
         "UMask" => Some(3),
         "SystemCallArchitectures" => Some(4),
-        "SystemCallErrorNumber" => Some(11),
+        "SystemCallErrorNumber" | "KillSignal" => Some(11),
         _ => None,
     }
 }

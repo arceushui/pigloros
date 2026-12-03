@@ -1767,10 +1767,11 @@ async fn finish_kill<H>(
 }
 
 /// SIGKILL the unit's main process at the watchdog or a protocol failure. The stop-post helper
-/// that keeps the cgroup for the terminal capture is the control process, so it survives; the
-/// unit's other processes are reaped by the wait that follows. The unit is stopped only when the
-/// kill was not acknowledged, and the cleanup then spares whatever helper holds the unit by
-/// reading it again.
+/// that keeps the cgroup for the terminal capture is the control process, so it survives. The
+/// unit's `KillSignal=SIGKILL` stop pass kills every other process the moment the main one ends,
+/// before the helper starts, and the wait that follows reaps anything that pass missed. The unit
+/// is stopped only when the kill was not acknowledged, and the cleanup then spares whatever
+/// helper holds the unit by reading it again.
 async fn kill_attempt<H>(
     host: &H,
     unit: &TransientServiceUnitName,

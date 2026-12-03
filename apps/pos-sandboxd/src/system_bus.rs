@@ -1289,6 +1289,7 @@ async fn read_hardening(
             .map(SystemdHardeningReadbackValue::I32),
         SystemdHardeningProperty::UMask => service.u_mask().await.map(u32_readback),
         SystemdHardeningProperty::KillMode
+        | SystemdHardeningProperty::KillSignal
         | SystemdHardeningProperty::SendSigKill
         | SystemdHardeningProperty::StandardInput
         | SystemdHardeningProperty::StandardOutput
@@ -1303,6 +1304,10 @@ async fn read_kill_and_stdio(
 ) -> Result<SystemdHardeningReadbackValue, zbus::Error> {
     match property {
         SystemdHardeningProperty::KillMode => service.kill_mode().await.map(string_readback),
+        SystemdHardeningProperty::KillSignal => service
+            .kill_signal()
+            .await
+            .map(SystemdHardeningReadbackValue::I32),
         SystemdHardeningProperty::SendSigKill => service.send_sigkill().await.map(bool_readback),
         SystemdHardeningProperty::StandardInput => {
             service.standard_input().await.map(string_readback)

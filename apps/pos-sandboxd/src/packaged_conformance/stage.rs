@@ -33,7 +33,7 @@ const CPU_LIMIT: usize = 3;
 /// ELM1 limit 6, `LimitFSIZE`: 16 MiB, in place of the default fixture's 2000 bytes.
 const FILE_SIZE_LIMIT: usize = 6;
 
-/// The most each ceiling may be: 128 MiB of memory, 256 tasks, a 120 s attempt watchdog, 1 MiB of
+/// The most each ceiling may be: 128 MiB of memory, 256 tasks, a 57.999 s attempt watchdog, 1 MiB of
 /// output and a 16 MiB work area. They are fixed upper bounds of the guest, not derived from the
 /// suite's manifest ceilings (`pos-conformance` `provider_case_manifest`), which the guest
 /// passes unchanged and which are each within them.

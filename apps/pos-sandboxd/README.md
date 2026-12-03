@@ -23,9 +23,14 @@ property through the generated typed service proxy.
 The existing request verifier rejects any unequal complete readback. The
 effective `RootImagePolicy` is recorded separately because it is manager-owned
 state, not requested configuration or signature-admission evidence. The typed
-result proves requested-state verification only. The separate `stop_job` and
+result proves requested-state verification only. The separate `stop_job`, `kill_main` and
 `force_kill` operations command only the deterministic attempt unit through
-typed systemd D-Bus. Stop uses `replace` mode so a queued start job cannot
+typed systemd D-Bus. `kill_main` signals the main process only and is the
+deadline and protocol-failure kill: the stop-post helper that holds the unit
+for the terminal capture is the control process and survives it, and the
+unit's `KillSignal=SIGKILL` stop pass kills every other process at once.
+`force_kill` signals every process of the unit and is the drop-guard and
+cancellation killer. Stop uses `replace` mode so a queued start job cannot
 block cleanup; start retains `fail` mode. A completed stop job or acknowledged
 SIGKILL is not proof that the unit or cgroup is absent. The separate cgroup
 observer can verify process emptiness, but not complete cleanup. The bounded
@@ -150,7 +155,7 @@ the binary instead stages the installation around the real `pos-sandboxd`
 provider binary, an SPI1 file and the runtime key file, with the five ceilings
 (memory, tasks, attempt watchdog, output, work area) it is given as the
 attempt's limits, none above the guest's fixed upper bounds (128 MiB, 256,
-120 s, 1 MiB, 16 MiB), and holds it until its standard input closes, so that
+57.999 s, 1 MiB, 16 MiB), and holds it until its standard input closes, so that
 the composed `provider-runtime` can run as the staged binary; it activates
 nothing. The feature is never enabled in deployable builds.
 
