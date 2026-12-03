@@ -221,36 +221,37 @@ impl<'a> CommunityReplayRecordingV1<'a> {
         validate_recording(bytes, expected, true)
     }
 
-    /// Validate a retained CRR1 against the CIV1s of its pass, in due-roster order, without
-    /// knowing which annotations were retained.
+    /// Validate a retained CRR1 against the CIV1s of its pass and each member's retained
+    /// annotation count, in due-roster order, without knowing the omission reasons.
     ///
-    /// Every field the CIV1s determine must match: the pass, the CIV1 digests, the tuples, the
-    /// member bindings, each member's validated annotation count and the horizon. A coverage
-    /// row's retained count and omission reasons need only be consistent: at most the validated
-    /// count, with reasons exactly when some annotation was not retained.
+    /// Every field the CIV1s and counts determine must match: the pass, the CIV1 digests, the
+    /// tuples, the member bindings, each member's validated and retained annotation counts and
+    /// the horizon. A coverage row's reasons need only be consistent: present exactly when some
+    /// validated annotation was not retained.
     ///
     /// # Errors
-    /// Rejects what [`Self::validate_canonical_cbor`] rejects, except a retained count or reason
-    /// set that differs from the caller's, which this does not take.
+    /// Rejects what [`Self::validate_canonical_cbor`] rejects, except a reason set that differs
+    /// from the caller's, which this does not take. A retained count above its validated count
+    /// is `InvalidBinding`.
     pub fn validate_recorded_coverage(
         bytes: &[u8],
         pass_key: CommunityPassKeyV1,
-        invocations: &[&CommunityInvocationEvidenceV1],
+        invocations: &[(&CommunityInvocationEvidenceV1, u64)],
         evidence_not_after_micros: u64,
     ) -> Result<()> {
         let roster: Vec<CommunityReplayMemberBindingV1> = invocations
             .iter()
-            .map(|invocation| CommunityReplayMemberBindingV1 {
+            .map(|(invocation, _)| CommunityReplayMemberBindingV1 {
                 member_binding_digest: invocation.as_input().member_binding_digest,
                 negotiated_tuple_digest: invocation.as_input().negotiated_tuple_digest,
             })
             .collect();
         let members: Vec<CommunityReplayMemberV1<'_>> = invocations
             .iter()
-            .map(|invocation| CommunityReplayMemberV1 {
+            .map(|(invocation, retained)| CommunityReplayMemberV1 {
                 invocation,
-                retained_annotation_count: invocation.as_input().validated_annotation_count,
-                omissions: CommunityAnnotationOmissionsV1::none(),
+                retained_annotation_count: *retained,
+                omissions: omitted(invocation.as_input().validated_annotation_count != *retained),
             })
             .collect();
         let expected = CommunityReplayRecordingInputV1 {
@@ -260,6 +261,16 @@ impl<'a> CommunityReplayRecordingV1<'a> {
             evidence_not_after_micros,
         };
         validate_recording(bytes, expected, false).map(|_| ())
+    }
+}
+
+/// Some reason set when annotations were omitted, as a placeholder for the wire's own.
+const fn omitted(any: bool) -> CommunityAnnotationOmissionsV1 {
+    if any {
+        CommunityAnnotationOmissionsV1::none()
+            .with_reason(CommunityAnnotationOmissionV1::InvalidClaim)
+    } else {
+        CommunityAnnotationOmissionsV1::none()
     }
 }
 
@@ -321,19 +332,18 @@ struct CoverageRow {
 }
 
 impl CoverageRow {
-    /// The row repeats its member's CIV1 and either equals the member's coverage or, when not
-    /// `exact`, is merely consistent.
+    /// The row repeats its member's CIV1 and retained count, and its reasons either equal the
+    /// member's or, when not `exact`, are merely consistent.
     fn matches(&self, member: &CommunityReplayMemberV1<'_>, exact: bool) -> bool {
         let evidence = member.invocation.as_input();
         let repeats = self.binding == evidence.member_binding_digest
             && self.total == evidence.validated_annotation_count;
-        let covered = if exact {
-            (self.retained, self.omissions) == (member.retained_annotation_count, member.omissions)
+        let reasons = if exact {
+            self.omissions == member.omissions
         } else {
-            self.retained <= self.total
-                && (self.retained == self.total) == self.omissions.is_empty()
+            (self.retained == self.total) == self.omissions.is_empty()
         };
-        repeats && covered
+        repeats && self.retained == member.retained_annotation_count && reasons
     }
 }
 

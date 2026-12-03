@@ -21,13 +21,16 @@
 //!
 //! The CRR1 is decoded against the CIV1s the measurements name: its pass, its
 //! CIV1 digests, tuples and member bindings in roster order, each member's
-//! validated annotation count and its horizon. Which annotations were
-//! retained, and why the others were not, is not derivable from the batch.
+//! validated annotation count, its retained count (the CAT1's item count for
+//! the CAT1's member, zero for every other member) and its horizon. Only the
+//! omission reasons are not derivable from the batch; they need only be
+//! present exactly when an annotation was not retained.
 //!
 //! The CGR1 `graph_counts` are cumulative over the selected closure, so Seal
 //! and Commit verify them, not the extractor. A retained CGR1 root is matched
-//! by node digest only. Which member it belongs to is not checked here: the
-//! roster head carries member progress digests, not revision digests.
+//! by node digest only. Which member it belongs to is not checked here, since
+//! the roster head carries member progress digests, not revision digests; the
+//! Seal slice checks it.
 //!
 //! The node ordinals follow the member's block: `32 * r + k`, with `r` the
 //! member's position in the CSH1 roster, which is its binding-digest order,
@@ -164,6 +167,8 @@ struct Facts {
     next_state: Hash,
     /// A CAT1's invocation step and a CIB1's consumer.
     step: Hash,
+    /// A CAT1's retained item count.
+    retained: u64,
     /// A CIV1's decoded evidence.
     evidence: Option<CommunityInvocationEvidenceV1>,
     /// A CRR1's horizon and plaintext.
@@ -188,6 +193,7 @@ impl Facts {
             prepared: Hash::zero(),
             next_state: Hash::zero(),
             step: Hash::zero(),
+            retained: 0,
             evidence: None,
             recording: None,
             kind: None,
@@ -654,6 +660,7 @@ fn read_annotation(authenticated: &Authenticated, input: &Input<'_>) -> Result<F
     Ok(Facts {
         member: fields.member_binding_digest,
         step: fields.invocation_step_digest,
+        retained: fields.items.len() as u64,
         ..Facts::new(manifest.digest())
     })
 }
@@ -1335,15 +1342,33 @@ fn check_closure(graph: &Graph<'_>, input: &Input<'_>, heads: &Heads) -> Result<
     }
 }
 
-/// The CRR1 repeats the pass, the CIV1 of every measurement in roster order
-/// and the recording horizon. Which annotations were retained is Seal's.
+/// The CRR1 repeats the pass, the CIV1 of every measurement in roster order, each member's
+/// retained annotation count and the recording horizon. The omission reasons are Seal's.
 fn check_recording(graph: &Graph<'_>, input: &Input<'_>) -> Result<(), Error> {
-    let mut named: Vec<&CommunityInvocationEvidenceV1> = (graph.nodes(NodeKind::Measurement))
+    let notes: Vec<&Facts> = (graph.nodes(NodeKind::Annotation))
+        .into_iter()
+        .filter_map(|node| graph.child(node, 0).ok())
+        .map(|manifest| graph.facts(manifest))
+        .collect();
+    let retained = |member: Hash| -> u64 {
+        (notes.iter())
+            .filter(|note| note.member == member)
+            .map(|note| note.retained)
+            .sum()
+    };
+    let measurements = graph.nodes(NodeKind::Measurement);
+    let mut named: Vec<(&CommunityInvocationEvidenceV1, u64)> = measurements
         .into_iter()
         .filter_map(|node| graph.child(node, 0).ok())
         .filter_map(|civ1| graph.facts(civ1).evidence.as_ref())
+        .map(|evidence| {
+            (
+                evidence,
+                retained(evidence.as_input().member_binding_digest),
+            )
+        })
         .collect();
-    named.sort_by_key(|evidence| evidence.as_input().member_binding_digest);
+    named.sort_by_key(|(evidence, _)| evidence.as_input().member_binding_digest);
     (graph.reads.iter())
         .filter_map(|read| read.facts.recording.as_ref())
         .try_for_each(|(horizon, bytes)| {

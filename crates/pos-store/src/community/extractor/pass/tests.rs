@@ -13,17 +13,18 @@ use pos_core::community_lifecycle::{
     CommunityContentReferenceV1, CommunityDigestListV1, CommunityEventDraftFragmentInputV1,
     CommunityEventDraftFragmentV1, CommunityEventDraftManifestV1, CommunityGraphRootInputV1,
     CommunityGraphRootV1, CommunityInputGroupInputV1, CommunityInputGroupV1, CommunityInputIndexV1,
-    CommunityInvocationEvidenceV1, CommunityInvocationStepV1, CommunityLifecycleErrorV1 as Error,
-    CommunityLocatorProducerV1, CommunityMemberBindingInputV1, CommunityMemberBindingV1,
-    CommunityMemberHeadV1, CommunityMemberHeadsV1, CommunityMemberSlotsV1,
-    CommunityMetadataLocatorV1, CommunityMetadataSchemaV1, CommunityNativeNodeInputV1,
-    CommunityNativeNodeKindV1 as NodeKind, CommunityNativeNodeReferenceV1 as Reference,
-    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityPassFrontierV1,
-    CommunityPassKeyV1, CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1,
-    CommunityRecordKindsV1, CommunityReservationInputV1, CommunitySelectedHeadInputV1,
-    CommunitySelectedHeadV1, CommunitySourceClosureInputV1, CommunitySourceClosureV1,
-    CommunityStateProducerV1, CommunityStateRevisionInputV1, CommunityStateRevisionV1,
-    CommunityTypedInputRefV1 as Typed, CommunityTypedInputRefsV1, MeteringV1, TimelinePositionV1,
+    CommunityInvocationEvidenceInputV1, CommunityInvocationEvidenceV1, CommunityInvocationStepV1,
+    CommunityLifecycleErrorV1 as Error, CommunityLocatorProducerV1, CommunityMemberBindingInputV1,
+    CommunityMemberBindingV1, CommunityMemberHeadV1, CommunityMemberHeadsV1,
+    CommunityMemberSlotsV1, CommunityMetadataLocatorV1, CommunityMetadataSchemaV1,
+    CommunityNativeNodeInputV1, CommunityNativeNodeKindV1 as NodeKind,
+    CommunityNativeNodeReferenceV1 as Reference, CommunityNativeNodeReferencesV1,
+    CommunityNativeNodeV1, CommunityPassFrontierV1, CommunityPassKeyV1,
+    CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1, CommunityRecordKindsV1,
+    CommunityReservationInputV1, CommunitySelectedHeadInputV1, CommunitySelectedHeadV1,
+    CommunitySourceClosureInputV1, CommunitySourceClosureV1, CommunityStateProducerV1,
+    CommunityStateRevisionInputV1, CommunityStateRevisionV1, CommunityTypedInputRefV1 as Typed,
+    CommunityTypedInputRefsV1, MeteringV1, TimelinePositionV1,
 };
 use pos_core::{
     ArtifactChildEdgeV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1, ErasureArtifactClassV1,
@@ -108,6 +109,8 @@ struct Shape {
     natives: u8,
     artifacts: usize,
     metadata: u16,
+    /// Annotations the invocation validates, all retained.
+    annotations: usize,
 }
 
 const fn shape(roster_index: usize, natives: u8, artifacts: usize) -> Shape {
@@ -116,6 +119,7 @@ const fn shape(roster_index: usize, natives: u8, artifacts: usize) -> Shape {
         natives,
         artifacts,
         metadata: 0,
+        annotations: 0,
     }
 }
 
@@ -254,7 +258,13 @@ fn owned(shapes: &[Shape]) -> Fallible<Owned> {
                     .collect()
             })
             .collect(),
-        outputs: (7_u8..).take(shapes.len()).map(output).collect(),
+        outputs: (7_u8..)
+            .zip(shapes)
+            .map(|(state, shape)| CommunityPassWorkerOutputV1 {
+                validated_annotation_count: shape.annotations as u64,
+                ..output(state)
+            })
+            .collect(),
         inputs,
     })
 }
@@ -518,11 +528,13 @@ fn plain_item(magic: [u8; 4], kind: Kind, bytes: &[u8], digest: Hash, children: 
     }
 }
 
-fn empty_plan(count: usize) -> CommunityAnnotationPlanV1 {
+fn annotation_plan(shapes: &[Shape]) -> CommunityAnnotationPlanV1 {
     CommunityAnnotationPlanV1 {
         records: None,
-        omissions: vec![CommunityAnnotationOmissionsV1::none(); count],
-        retained: vec![Vec::new(); count],
+        omissions: vec![CommunityAnnotationOmissionsV1::none(); shapes.len()],
+        retained: (shapes.iter())
+            .map(|shape| (0..shape.annotations).collect())
+            .collect(),
     }
 }
 
@@ -602,9 +614,9 @@ fn candidate_of(
 fn items_of(
     parts: &Parts<'_>,
     candidate: &CommunityPassCandidateV1,
-    shapes: usize,
+    shapes: &[Shape],
 ) -> Fallible<Vec<Item>> {
-    let recording = candidate.replay_recording(&empty_plan(shapes))?;
+    let recording = candidate.replay_recording(&annotation_plan(shapes))?;
     let mut items: Vec<Item> = (parts.closures.iter().zip(&parts.prepared))
         .flat_map(|(closure, prepared)| prepared_items(closure, prepared))
         .collect();
@@ -655,7 +667,7 @@ fn base_of(shapes: &[Shape], kept: &[u8]) -> Fallible<Plan> {
     let owned = owned(shapes)?;
     let parts = parts(&owned)?;
     let candidate = candidate_of(shapes, &parts, kept)?;
-    let items = items_of(&parts, &candidate, shapes.len())?;
+    let items = items_of(&parts, &candidate, shapes)?;
     planned(&parts, &candidate, items, kept)
 }
 
@@ -727,6 +739,14 @@ fn spare_closure() -> Fallible<Vec<u8>> {
         .to_canonical_cbor()
         .to_vec(),
     )
+}
+
+const fn annotated_shape() -> Shape {
+    Shape {
+        metadata: 1,
+        annotations: 1,
+        ..shape(0, 1, 1)
+    }
 }
 
 fn base() -> Fallible<Plan> {
@@ -1499,8 +1519,9 @@ fn annotate(plan: &mut Plan, note: &Note) -> TestResult {
     Ok(())
 }
 
+/// The base pass with its member's one annotation, as the CAT1 retains it.
 fn annotated() -> Fallible<Plan> {
-    let mut plan = base()?;
+    let mut plan = base_of(&[annotated_shape()], &[])?;
     let note = note_of(&plan)?;
     annotate(&mut plan, &note)?;
     Ok(plan)
@@ -1799,12 +1820,10 @@ fn an_evidence_record_of_another_pass_is_refused() -> TestResult {
     refused(|plan| {
         let at = plan.at(*b"CIV1")?;
         let evidence = CommunityInvocationEvidenceV1::from_canonical_cbor(&plan.items[at].bytes)?;
-        let bytes = CommunityInvocationEvidenceV1::new(
-            pos_core::community_lifecycle::CommunityInvocationEvidenceInputV1 {
-                pass_key: CommunityPassKeyV1::new(T, G, 6)?,
-                ..*evidence.as_input()
-            },
-        )?
+        let bytes = CommunityInvocationEvidenceV1::new(CommunityInvocationEvidenceInputV1 {
+            pass_key: CommunityPassKeyV1::new(T, G, 6)?,
+            ..*evidence.as_input()
+        })?
         .to_canonical_cbor();
         plan.set_bytes(at, &bytes);
         Ok(())
@@ -2239,12 +2258,10 @@ fn a_civ1_no_measurement_names_is_refused_even_when_the_recording_lists_it() -> 
     refused(|plan| {
         let at = plan.at(*b"CIV1")?;
         let evidence = CommunityInvocationEvidenceV1::from_canonical_cbor(&plan.items[at].bytes)?;
-        let bytes = CommunityInvocationEvidenceV1::new(
-            pos_core::community_lifecycle::CommunityInvocationEvidenceInputV1 {
-                next_state_content_digest: hash(0x78),
-                ..*evidence.as_input()
-            },
-        )?
+        let bytes = CommunityInvocationEvidenceV1::new(CommunityInvocationEvidenceInputV1 {
+            next_state_content_digest: hash(0x78),
+            ..*evidence.as_input()
+        })?
         .to_canonical_cbor();
         let mut stray = plan.items[at].clone();
         stray.digest = domain_digest(*b"CIV1", &bytes)?;
@@ -2346,6 +2363,40 @@ fn an_annotation_over_no_step_or_a_second_annotation_is_refused() -> TestResult 
     };
     annotate(&mut plan, &note)?;
     refuses_plan(&plan)
+}
+
+/// Two members that record `annotations` each, with one CAT1 over the first.
+fn annotated_pair(annotations: [usize; 2]) -> Fallible<Plan> {
+    let shapes = [
+        Shape {
+            annotations: annotations[0],
+            ..shape(0, 1, 0)
+        },
+        Shape {
+            annotations: annotations[1],
+            ..shape(1, 1, 0)
+        },
+    ];
+    let mut plan = base_of(&shapes, &[])?;
+    let note = note_of(&plan)?;
+    annotate(&mut plan, &note)?;
+    Ok(plan)
+}
+
+#[test]
+fn a_retained_count_that_is_not_the_cat1s_for_its_member_is_refused() -> TestResult {
+    refuses_plan(&annotated_pair([2, 0])?)?;
+    refuses_plan(&annotated_pair([1, 1])?)
+}
+
+#[test]
+fn a_retained_count_without_a_cat1_is_refused() -> TestResult {
+    refuses_plan(&base_of(&[annotated_shape()], &[])?)
+}
+
+#[test]
+fn only_the_annotated_member_retains_a_count() -> TestResult {
+    admitted_of(&annotated_pair([1, 0])?).map(|_| ())
 }
 
 #[test]
