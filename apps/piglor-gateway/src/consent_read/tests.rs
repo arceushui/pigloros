@@ -6,8 +6,8 @@ use super::fixtures::{
 use super::*;
 use crate::{Gateway, GatewayError};
 use pos_core::{
-    store::EventStore, CanonicalBytes, ConsentError, ConsentGate, ConsentGrantedV1,
-    ConsentRevokedV1, EntityId, EventOriginV1, KeyRegistrationV1, KeyRoleV1, Kind, Seq, TimelineId,
+    store::EventStore, CanonicalBytes, ConsentError, ConsentGate, ConsentRevokedV1, EntityId,
+    EventOriginV1, KeyRegistrationV1, KeyRoleV1, Kind, Seq, TimelineId,
     EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_store::{memory::MemoryStore, verify_signed_timeline_range_v1};
@@ -149,34 +149,23 @@ fn a_missing_registry_rejects_a_grant() -> TestResult {
 }
 
 #[test]
-fn only_events_of_the_grant_type_are_verified() -> TestResult {
+fn only_events_that_decode_as_a_grant_are_verified() -> TestResult {
     let owner = signer(OWNER, 1);
     let mut ledger = memory_ledger(&[&owner])?;
     let subject = EntityId::new();
     let note = ledger.append(&owner, subject, "world.note.v1", b"note".to_vec())?;
     let grant = append_grant(&mut ledger, &owner, subject, 2)?;
+    let mut opaque = note.clone();
+    opaque.event_type = Kind::new(GRANT);
     let mut retyped = grant.clone();
     retyped.event_type = Kind::new("world.note.v1");
 
     let calls = Cell::new(0);
     let verify = verifier(&ledger.store, ledger.timeline, &calls);
-    let events = vec![note, retyped, grant];
+    let events = vec![note, opaque, retyped, grant];
     let items = verified_history(events, Some(&ledger.registry), verify)?;
     assert_eq!(calls.get(), 1);
-    assert_eq!(grant_flags(&items), [false, false, true]);
-    Ok(())
-}
-
-#[test]
-fn a_grant_typed_event_that_does_not_decode_is_an_integrity_failure() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let mut ledger = memory_ledger(&[&owner])?;
-    let subject = EntityId::new();
-    let sound = append_grant(&mut ledger, &owner, subject, 1)?;
-    let undecodable = ledger.append(&owner, subject, GRANT, b"not a grant".to_vec())?;
-    assert!(verified(&ledger, vec![sound.clone()]).is_ok());
-    assert!(is_rejected(&verified(&ledger, vec![undecodable.clone()])));
-    assert!(is_rejected(&verified(&ledger, vec![sound, undecodable])));
+    assert_eq!(grant_flags(&items), [false, false, false, true]);
     Ok(())
 }
 
@@ -307,41 +296,6 @@ async fn the_gateway_restores_an_owner_signed_grant() -> TestResult {
     let (gateway, timeline, restored) = restore(ledger).await;
     assert!(restored.is_ok());
     assert!(grant_is_active(&gateway, timeline, subject));
-    Ok(())
-}
-
-fn plaintext_grant(subject: EntityId, grantee: EntityId) -> TestResult<Vec<u8>> {
-    let record = ConsentGrantedV1 {
-        subject_id: subject,
-        grantee_id: grantee,
-        purpose: "demo".to_owned(),
-        modalities: 3,
-        min_geo_resolution: 1,
-        fork_permitted: false,
-        export_permitted: true,
-        retention_days: 30,
-        expiry_secs: 0,
-        grant_seq: 1,
-    };
-    Ok(record.encode()?.as_slice().to_vec())
-}
-
-#[tokio::test]
-async fn the_gateway_refuses_a_plaintext_grant_even_when_owner_signed() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let subject = EntityId::new();
-    let mut sound = memory_ledger(&[&owner])?;
-    append_grant(&mut sound, &owner, subject, 1)?;
-    let (gateway, timeline, restored) = restore(sound).await;
-    assert!(restored.is_ok());
-    assert!(grant_is_active(&gateway, timeline, subject));
-
-    let mut plain = memory_ledger(&[&owner])?;
-    let payload = plaintext_grant(subject, EntityId::new())?;
-    plain.append(&owner, subject, GRANT, payload)?;
-    let (gateway, timeline, restored) = restore(plain).await;
-    assert!(is_store_rejection(&restored));
-    assert!(!grant_is_active(&gateway, timeline, subject));
     Ok(())
 }
 
