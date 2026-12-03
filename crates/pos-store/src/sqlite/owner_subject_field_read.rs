@@ -10,10 +10,13 @@
 //!    ([`require_no_erasure_fence_rows`]); a row that is present, unreadable
 //!    or malformed refuses with `ErasureFenced` before any Event is read or
 //!    any key is touched;
-//! 2. the latest committed `subject.data.v1` Event of the subject in Timeline
-//!    Order, without fallback (ADR-137 A3: one lookup per segment of the
-//!    stitched Fork chain, newest segment first, through
-//!    `idx_events_entity_type`, never a scan);
+//! 2. the latest committed `subject.data.v1` Event of the subject and the
+//!    requested field tag in Timeline Order, without fallback (the
+//!    one tag-aware lookup the owner append also uses, one query per
+//!    segment of the stitched Fork chain, newest segment first, through
+//!    `idx_events_entity_type`, never a scan); an Event of another field is
+//!    skipped, and a candidate that does not parse is handed on to
+//!    `deliver_latest`, which answers the payload-free `Integrity`;
 //! 3. the key registry, read inside the same transaction, then key
 //!    verification, decryption and validation by the consumer's
 //!    `deliver_latest`, against that held registry.
@@ -41,36 +44,23 @@ use std::any::Any;
 use std::convert::Infallible;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
-use pos_core::clock::Seq;
-use pos_core::error::CoreError;
 use pos_core::ids::TimelineId;
 use pos_core::{
     EntityId, Event, Hash, KeyIdentityV1, KeyRegistryErrorV1,
     KeyRegistryHistoricalDecryptionPortV1, KeyRegistryStateV1,
 };
-use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
 use pos_crypto::subject_field_read::{
     SubjectFieldOwnerReadErrorV1, SubjectFieldOwnerReadPortV1, SubjectFieldReadCallbackErrorV1,
     SubjectFieldReadResultV1, SubjectFieldSelectorV1,
 };
-use rusqlite::{params, OptionalExtension};
 
 use super::erasure_fence_rows::{require_no_erasure_fence_rows, ErasureFenceRefusalV1};
+use super::owner_subject_field_lookup::latest_subject_field_event;
 use super::{sqlite_load_key_registry, SqliteStore};
 use crate::owner_store_binding::{OwnerStoreBindingErrorV1, QualifiedSqliteStoreV1};
 use crate::subject_data_consumer::{
     deliver_latest, SubjectKeyringV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
 };
-
-/// The newest `subject.data.v1` Event of one subject within one Fork segment.
-///
-/// `INDEXED BY` makes a missing `idx_events_entity_type` an error, never a
-/// scan. The bound is the segment's logical length: a parent segment ends at
-/// its child's Fork point.
-const LATEST_IN_SEGMENT_SQL: &str = "SELECT seq FROM events INDEXED BY idx_events_entity_type
-     WHERE timeline_id = ?1 AND entity_id = ?2 AND event_type = ?3 AND seq <= ?4
-     ORDER BY seq DESC
-     LIMIT 1";
 
 /// A caught callback unwind payload, resumed after the transaction finished.
 type PanicPayload = Box<dyn Any + Send>;
@@ -214,15 +204,40 @@ fn read_in_transaction(
             | ErasureFenceRefusalV1::Malformed => ReadEndV1::Fenced,
         })
         .and_then(|()| {
-            latest_subject_data(conn, timeline_id, subject_id)
+            reader_latest(conn, keys, (timeline_id, subject_id))
                 .and_then(|latest| {
-                    sqlite_load_key_registry(conn).map(|registry| (latest, registry))
+                    sqlite_load_key_registry(conn)
+                        .map_err(drop)
+                        .map(|registry| (latest, registry))
                 })
-                .map_err(|_| ReadEndV1::Unavailable)
+                .map_err(|()| ReadEndV1::Unavailable)
         })
         .map_or_else(Ok, |(latest, registry)| {
             deliver_once(keys, registry.as_ref(), (subject_id, latest), deliver)
         })
+}
+
+/// The latest Event of the requested field, handed on even when its payload is corrupt.
+///
+/// A keyring reads only its own subject, so another subject's requester skips
+/// the lookup and always meets `Integrity` in `deliver_latest`, whatever the
+/// store holds (the context check comes first). An unparsable candidate is handed
+/// on too: `deliver_latest` answers it with the payload-free `Integrity`.
+fn reader_latest(
+    conn: &rusqlite::Connection,
+    keys: &SubjectKeyringV1,
+    (timeline_id, subject_id): (TimelineId, EntityId),
+) -> Result<Option<Event>, ()> {
+    if keys.reads_subject(subject_id) {
+        latest_subject_field_event(
+            conn,
+            (timeline_id, subject_id),
+            PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
+        )
+        .map(|latest| latest.map(|hit| hit.event))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Deliver the latest Event's outcome once, catching an unwind of the whole delivery step.
@@ -273,61 +288,6 @@ impl KeyRegistryHistoricalDecryptionPortV1 for HeldRegistryV1 {
         self.0
             .with_decryption_authorization(identity, private_material_digest, operation)
     }
-}
-
-/// The latest `subject.data.v1` Event of `subject` in the stitched Timeline.
-///
-/// Segments are visited newest first and the walk keeps the first hit, which
-/// is the latest in Timeline Order. The Event keeps its segment-local sequence,
-/// which the consumer does not read.
-fn latest_subject_data(
-    conn: &rusqlite::Connection,
-    timeline: TimelineId,
-    subject: EntityId,
-) -> Result<Option<Event>, CoreError> {
-    SqliteStore::fork_chain_on(conn, timeline).and_then(|chain| {
-        (0..chain.len()).rev().try_fold(None, |found, index| {
-            found.map_or_else(
-                || segment_latest(conn, &chain, index, subject),
-                |event| Ok(Some(event)),
-            )
-        })
-    })
-}
-
-/// The newest matching Event of one segment, found through the index.
-fn segment_latest(
-    conn: &rusqlite::Connection,
-    chain: &[(TimelineId, Seq)],
-    index: usize,
-    subject: EntityId,
-) -> Result<Option<Event>, CoreError> {
-    let member = chain[index].0;
-    SqliteStore::logical_segment_length_on(conn, chain, index, member)
-        .and_then(|length| {
-            conn.query_row(
-                LATEST_IN_SEGMENT_SQL,
-                params![
-                    member.to_string(),
-                    subject.to_string(),
-                    SUBJECT_DATA_EVENT_TYPE,
-                    i64::try_from(length).unwrap_or(i64::MAX)
-                ],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(SqliteStore::into_storage_error)
-        })
-        .and_then(|local| {
-            local
-                .map(|local| {
-                    let local = Seq::from_u64(u64::try_from(local).unwrap_or(0));
-                    SqliteStore::read_own_events_on(conn, member, local, Some(local))
-                        .map(|events| events.into_iter().next())
-                })
-                .transpose()
-        })
-        .map(Option::flatten)
 }
 
 #[cfg(test)]
