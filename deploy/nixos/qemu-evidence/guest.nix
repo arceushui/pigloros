@@ -237,6 +237,7 @@ in
   system.stateVersion = "26.05";
   # Part (b) activates loop, dm-verity and EROFS devices; load the modules
   # up front rather than on the first request.
+  boot.kernelParams = [ "audit=1" ];
   boot.kernelModules = [
     "loop"
     "dm_verity"
