@@ -374,7 +374,7 @@ impl SqliteStore {
             .and_then(|()| self.validate_subject_key_staging_schema())
     }
 
-    /// Validate the P3a table's exact shape without creating it.
+    /// Validate the staging table's exact shape without creating it.
     pub(super) fn validate_subject_key_staging_schema(&self) -> Result<(), CoreError> {
         SUBJECT_KEY_STAGING_SCHEMA_TABLES
             .iter()
