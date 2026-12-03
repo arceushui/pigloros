@@ -895,12 +895,15 @@ fn replace_registry(seed: &mut Seed, registry_of: RegistryOf) -> TestResult {
 fn assert_refused_as(
     world: &mut World,
     store: &mut QualifiedSqliteStoreV1,
-    refusal: Refusal,
+    (refusal, data_next): (Refusal, u64),
 ) -> TestResult {
     let first = weight_set("first");
     let request = write(world.timeline, &first, 1, None);
     assert_eq!(world.append(store, &request), Err(refusal));
-    assert_eq!((world.data_next(), count(store, DATA_EVENTS)?), (1, 0));
+    assert_eq!(
+        (world.data_next(), count(store, DATA_EVENTS)?),
+        (data_next, 0)
+    );
     Ok(())
 }
 
@@ -912,14 +915,14 @@ fn installed_with(registry_of: RegistryOf) -> TestResult<(World, QualifiedSqlite
     Ok((world, store))
 }
 
-fn refused_as(registry_of: RegistryOf, refusal: Refusal) -> TestResult {
+fn refused_as(registry_of: RegistryOf, expected: (Refusal, u64)) -> TestResult {
     let (mut world, mut store) = installed_with(registry_of)?;
-    assert_refused_as(&mut world, &mut store, refusal)?;
+    assert_refused_as(&mut world, &mut store, expected)?;
     closed(store)
 }
 
 fn refused_as_not_active(registry_of: RegistryOf) -> TestResult {
-    refused_as(registry_of, Refusal::KeyNotActive)
+    refused_as(registry_of, (Refusal::KeyNotActive, 1))
 }
 
 fn full_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
@@ -935,11 +938,11 @@ fn commits_with_registry(registry_of: RegistryOf) -> TestResult {
 }
 
 #[test]
-fn a_registry_without_this_epochs_exact_key_refuses_and_spends_no_counter() -> TestResult {
+fn a_registry_without_this_epochs_exact_keys_refuses_and_appends_nothing() -> TestResult {
     commits_with_registry(full_registry)?;
     refused_as_not_active(signing_only_registry)?;
     refused_as_not_active(other_root_registry)?;
-    refused_as(encryption_only_registry, Refusal::AppendRefused)
+    refused_as(encryption_only_registry, (Refusal::AppendRefused, 2))
 }
 
 #[test]
