@@ -310,6 +310,9 @@ impl MemoryCommunityDomainV1 {
     /// ```
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for a refused caller form, a
     /// locator count other than the roster's or its distinct initializers',
     /// or an installation of another domain; `EvidenceUnavailable` for every
@@ -322,6 +325,19 @@ impl MemoryCommunityDomainV1 {
     /// for a refused trust row; and the planner, graph, extractor and codec
     /// refusals.
     pub fn initialize(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        context: CommunityInitializationContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        call: CommunityInitializeCallV1<'_>,
+    ) -> Result<CommunityInitializationReceiptV1, Error> {
+        let _call = self.enter_context()?;
+        self.initialize_in_context(seal, context, lifecycle, metadata, call)
+    }
+
+    /// The call itself, inside the context's guard.
+    fn initialize_in_context(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
         context: CommunityInitializationContextV1<'_>,
