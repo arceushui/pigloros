@@ -118,13 +118,13 @@ impl MemoryCommunityDomainV1 {
     /// scope set and cover, a role held twice or missing, source scopes that are not
     /// the CSB1's members and the batch's CES1 scopes, and a retained CES1 whose
     /// catalogue row is of another class or digest. `EvidenceUnavailable` for a CAU1 or
-    /// a COA1 of another inventory generation, a retained CES1 nobody catalogued or no
-    /// committed Reserve of the Timeline admitted, and a Timeline without pass state.
-    /// `InvalidBinding` also for a retained CES1 whose claimed horizon is not its stored
-    /// one. `EvidenceExpired` for a retained CES1 whose stored horizon is below the
-    /// pass's. The facts, keys and scopes and the coordinates and
+    /// a COA1 of another inventory generation, a retained CES1 nobody catalogued, and a
+    /// Timeline without pass state. The facts, keys and scopes and the coordinates and
     /// `M_id` of the sealed records are checked before the evidence that moved or is
-    /// gone, which comes before the rest of their content. `StaleFrontier` (the
+    /// gone, which comes before the rest of their content. The retained CES1 horizons
+    /// are checked last: `EvidenceUnavailable` for a CES1 no committed Reserve of the
+    /// Timeline admitted, `InvalidBinding` for a claimed horizon other than the stored
+    /// one, `EvidenceExpired` for a stored horizon below the pass's. `StaleFrontier` (the
     /// extractor's) for a head that is not the CRI1's expected head, and the
     /// extractor's other refusals. The codec's refusal for a sealed CSB1, CPV1 or CAU1
     /// that is not a record.
@@ -168,8 +168,8 @@ impl MemoryCommunityDomainV1 {
     /// codec's refusal for bytes that are not the record), the counts, sealed evidence,
     /// cohort keys and source scopes, the sealed records' coordinates and `M_id`, the
     /// evidence that moved or is gone (the inventory generation, the catalogued retained
-    /// CES1s), then the rest of the sealed records' content. The CPE1's
-    /// `authority_request_digest` it derives is the extractor's.
+    /// CES1s), the rest of the sealed records' content, then the retained CES1 horizons.
+    /// The CPE1's `authority_request_digest` it derives is the extractor's.
     pub(super) fn check_publication(
         &self,
         (staged, minted): (&CommunityStagedReserveV1, &CommunityMintedObservationV1),
