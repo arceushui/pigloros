@@ -1801,6 +1801,53 @@ fn the_revision_keys_digest_takes_one_to_the_maximum_number_of_keys() {
     );
 }
 
+#[test]
+fn the_revision_keys_digest_refuses_a_repeated_key() {
+    let key = revision_key(GatewayRevisionKindV1::Preference, 1, 1);
+    assert_eq!(
+        local_erasure_gateway_revision_keys_v1(&[key, key]),
+        Err(ErasureErrorV1::ScopeInvalid)
+    );
+    assert!(local_erasure_gateway_revision_keys_v1(&[key]).is_ok());
+}
+
+#[test]
+fn the_revision_digests_match_their_hand_built_vectors() -> TestResult {
+    let domain_digest = |tag: &str, bytes: &[u8]| {
+        let mut input = tag.as_bytes().to_vec();
+        input.push(0);
+        input.extend_from_slice(bytes);
+        ErasureReferenceV1::from_digest(*blake3::hash(&input).as_bytes())
+    };
+    // The natural order puts the lower resource first; a revision-first
+    // order would put revision 1 first.
+    let keys = [
+        revision_key(GatewayRevisionKindV1::Preference, 9, 1),
+        revision_key(GatewayRevisionKindV1::Preference, 1, 2),
+    ];
+    let set = Cbor::default()
+        .array(2)
+        .array(3)
+        .uint(1)
+        .bytes(&[1; 16])
+        .uint(2)
+        .array(3)
+        .uint(1)
+        .bytes(&[9; 16])
+        .uint(1)
+        .0;
+    assert_eq!(
+        local_erasure_gateway_revision_keys_v1(&keys)?,
+        domain_digest("ELGRK1", &set)
+    );
+    let target = Cbor::default().array(2).bytes(&[1; 32]).bytes(&[2; 32]).0;
+    assert_eq!(
+        local_erasure_gateway_revisions_target_v1(reference(1), reference(2))?,
+        domain_digest("ELGRT1", &target)
+    );
+    Ok(())
+}
+
 /// The record `value` with field `index` replaced by the integer `code`.
 fn with_code(
     value: &Value,

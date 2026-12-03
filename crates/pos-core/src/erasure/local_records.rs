@@ -497,9 +497,9 @@ const GATEWAY_REVISION_KEYS_MAX_BYTES: usize = 256 * KIB;
 /// ELGR1.
 ///
 /// # Errors
-/// Returns [`ErasureErrorV1::ScopeInvalid`] for no key or for more keys than
-/// [`crate::GATEWAY_REVISION_ERASURE_MAX_V1`], otherwise the canonical
-/// encoding error.
+/// Returns [`ErasureErrorV1::ScopeInvalid`] for no key, for more keys than
+/// [`crate::GATEWAY_REVISION_ERASURE_MAX_V1`] or for a repeated key,
+/// otherwise the canonical encoding error.
 pub fn local_erasure_gateway_revision_keys_v1(
     keys: &[crate::GatewayRevisionKeyV1],
 ) -> Result<ErasureReferenceV1, ErasureErrorV1> {
@@ -508,27 +508,27 @@ pub fn local_erasure_gateway_revision_keys_v1(
         .map(|key| (key.kind().code(), key.resource_id(), key.revision().get()))
         .collect();
     rows.sort_unstable();
-    require((1..=crate::GATEWAY_REVISION_ERASURE_MAX_V1).contains(&rows.len()))
-        .and_then(|()| {
-            encode_limited(
-                &Value::Array(vec![
-                    text("ELGRK1"),
-                    Value::Array(
-                        rows.iter()
-                            .map(|(kind, resource, revision)| {
-                                Value::Array(vec![
-                                    uint(u64::from(*kind)),
-                                    bytes_value(resource),
-                                    uint(*revision),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ]),
-                GATEWAY_REVISION_KEYS_MAX_BYTES,
-            )
-        })
-        .map(|bytes| ErasureReferenceV1::from_digest(domain_digest("ELGRK1", &bytes)))
+    require(
+        (1..=crate::GATEWAY_REVISION_ERASURE_MAX_V1).contains(&rows.len())
+            && rows.windows(2).all(|pair| pair[0] < pair[1]),
+    )
+    .and_then(|()| {
+        encode_limited(
+            &Value::Array(
+                rows.iter()
+                    .map(|(kind, resource, revision)| {
+                        Value::Array(vec![
+                            uint(u64::from(*kind)),
+                            bytes_value(resource),
+                            uint(*revision),
+                        ])
+                    })
+                    .collect(),
+            ),
+            GATEWAY_REVISION_KEYS_MAX_BYTES,
+        )
+    })
+    .map(|bytes| ErasureReferenceV1::from_digest(domain_digest("ELGRK1", &bytes)))
 }
 
 /// `CA("ELXR1", [export_id, grantee_owner])`, the `export-recipient` target
