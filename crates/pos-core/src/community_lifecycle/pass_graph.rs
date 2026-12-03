@@ -83,6 +83,20 @@ impl CommunityProtectionSizesV1 {
     /// # Errors
     /// Returns `InvalidBinding` for a zero Timeline or generation.
     pub fn new(timeline: TimelineId, generation: [u8; 16]) -> Result<Self> {
+        Self::for_horizon(timeline, generation, WIDEST_HORIZON_MICROS)
+    }
+
+    /// Encode the templates of `(T, G)` for records whose horizon is
+    /// `horizon_micros`, so the sizes are exact for that horizon.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` for a zero Timeline or generation and the
+    /// header's error for an invalid horizon.
+    pub fn for_horizon(
+        timeline: TimelineId,
+        generation: [u8; 16],
+        horizon_micros: u64,
+    ) -> Result<Self> {
         let header = {
             CommunityArtifactHeaderV1::new(CommunityArtifactHeaderInputV1 {
                 timeline,
@@ -91,7 +105,7 @@ impl CommunityProtectionSizesV1 {
                 operation: CommunityArtifactOperationV1::Control([0xff; 16]),
                 record_kind: CommunityArtifactKindV1::StateContent,
                 scope_cover_digest: PLACEHOLDER,
-                evidence_not_after_micros: WIDEST_HORIZON_MICROS,
+                evidence_not_after_micros: horizon_micros,
             })
         };
         header.and_then(|content| {
