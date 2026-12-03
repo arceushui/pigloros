@@ -259,12 +259,16 @@ pub struct CommunityCommitInputV1 {
     pub bound_rows: u64,
     /// The scope rows of the nodes it mints, by ref digest (R11.4(3)).
     pub scope_rows: Vec<(Hash, Vec<CommunityScopeMemberV1>)>,
-    /// The registration addresses of the closure the Commit leaves
-    /// selected: the pass batch's closure index, which replaces T's.
+    /// The registration addresses of every registration a selected closure
+    /// has reached: the pass batch's closure index, which replaces T's.
     pub registration_closure: Vec<Hash>,
     /// The CMI1 `materialization_ref` of the first roster member's CSR1 in
     /// the head the Commit selects, which every later CAV1 names as its
     /// head ref.
+    ///
+    /// The pipeline must take it from the CMI1 of the first roster member's
+    /// CSR1, whether that record is new or retained: the writer does not
+    /// derive it.
     pub head_ref: CommunityMaterializationReferenceV1,
     /// The host Tick of the CST1 the Commit selects.
     ///
@@ -848,9 +852,7 @@ impl MemoryCommunityDomainV1 {
                 counts.annotations = counts.annotations.saturating_add(input.annotations);
             });
             for id in pending.keys {
-                if let Some(vault) = self.keys.get_mut(&id) {
-                    vault.close();
-                }
+                self.close_pass_metadata_key(id);
             }
             self.close_reserve_cohort_keys(key);
         })

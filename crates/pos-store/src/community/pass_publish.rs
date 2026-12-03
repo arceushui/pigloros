@@ -509,6 +509,11 @@ impl MemoryCommunityDomainV1 {
         let (admissions, cohort_keys) = self.retain_cohorts(prepared.observation);
         self.selection = Some((metadata_id, prepared.selection));
         self.inventory_generation += 1;
+        let registered: Vec<Hash> = admissions
+            .iter()
+            .map(|admission| admission.as_input().registration_address)
+            .collect();
+        let timeline = staged.key.0;
         self.reserve_publications.insert(
             staged.key,
             CommittedReserveV1 {
@@ -524,6 +529,9 @@ impl MemoryCommunityDomainV1 {
             },
         );
         self.publish_reserve(staged);
+        if let Some(state) = self.pass_states.get_mut(&timeline) {
+            state.registrations.extend(registered);
+        }
     }
 
     /// The pass is terminal: the cohort keys its Reserve published never

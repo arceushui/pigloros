@@ -10,8 +10,9 @@ use pos_core::community_lifecycle::{
     CommunityPassKeyV1, CommunityProducerBindingV1, CommunityRecordKindsV1,
     CommunityReservationInputV1, CommunityReservationV1,
 };
-use pos_core::{AuthorityTrustRootSealV1, ErasureArtifactClassV1, Hash, TimelineId};
+use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use ulid::Ulid;
+use zeroize::Zeroizing;
 
 use super::{
     build_commit_records, CommunityCommitFactsV1, CommunityCommitRecordNameV1,
@@ -64,13 +65,19 @@ fn row(byte: u8) -> CommunityDecisionRowV1 {
 
 /// Two protected records of one cohort.
 fn protected() -> Result<Vec<CommunityProtectedRecordV1>, Box<dyn std::error::Error>> {
+    protected_for(CommunityArtifactPurposeV1::ExecutionState)
+}
+
+fn protected_for(
+    purpose: CommunityArtifactPurposeV1,
+) -> Result<Vec<CommunityProtectedRecordV1>, Box<dyn std::error::Error>> {
     let mut protector = CommunityArtifactProtectorV1::provision(
         &SEAL,
         CommunityProtectionCohortV1 {
             parent_operation: CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(T, G, 5)?),
             timeline: T,
             generation: G,
-            purpose: CommunityArtifactPurposeV1::ExecutionState,
+            purpose,
             scope_set_digest: hash(40),
             scope_cover_digest: hash(41),
             evidence_not_after_micros: HORIZON,
@@ -100,18 +107,8 @@ fn protected() -> Result<Vec<CommunityProtectedRecordV1>, Box<dyn std::error::Er
         .collect()
 }
 
-/// Facts whose refs name `records`.
-fn facts(records: &[CommunityProtectedRecordV1]) -> Result<CommunityCommitFactsV1, Error> {
-    let mut refs: Vec<CommunityInventoryRefV1> = records
-        .iter()
-        .map(|record| CommunityInventoryRefV1 {
-            artifact_class: record.registration().fields().artifact_class,
-            artifact_digest: record.registration().fields().artifact_digest,
-            registration_address: record.registration().address(),
-            required: true,
-        })
-        .collect();
-    refs.sort_by_key(|entry| (entry.artifact_digest, entry.registration_address));
+/// The facts of the Commit.
+fn facts() -> Result<CommunityCommitFactsV1, Error> {
     Ok(CommunityCommitFactsV1 {
         store_incarnation: INCARNATION,
         reservation: reservation()?,
@@ -119,7 +116,6 @@ fn facts(records: &[CommunityProtectedRecordV1]) -> Result<CommunityCommitFactsV
         selected_head_digest: hash(71),
         dependency_bundle_digest: hash(72),
         inventory_generation: INVENTORY,
-        refs,
         decision_rows: vec![row(20), row(10), row(10)],
         current_view_digest: hash(73),
         recipient_identity_digest: hash(74),
@@ -174,9 +170,10 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> Hash {
 #[test]
 fn the_commit_equals_an_independent_rebuild() -> TestResult {
     let records = protected()?;
-    let facts = facts(&records)?;
+    let facts = facts()?;
     let built = build_commit_records(&SEAL, &facts, &records, &names())?;
-    let inventory = community_inventory_commit_digest_v1(T, G, INVENTORY, &facts.refs, &[])?;
+    let inventory =
+        community_inventory_commit_digest_v1(T, G, INVENTORY, &refs_of(&records, true), &[])?;
     let expected = CommitFields {
         pass_key: CommunityPassKeyV1::new(T, G, 5)?,
         reservation_digest: CommunityReservationV1::new(reservation()?)?.digest(),
@@ -205,7 +202,7 @@ fn the_commit_equals_an_independent_rebuild() -> TestResult {
 fn the_evidence_binds_the_commit_the_objects_and_the_rows() -> TestResult {
     let mut records = protected()?;
     records.sort_by_key(|record| std::cmp::Reverse(record.object_address()));
-    let facts = facts(&records)?;
+    let facts = facts()?;
     let built = build_commit_records(&SEAL, &facts, &records, &names())?;
     let decoded = CommunityAuthorityEvidenceV1::from_canonical_cbor(built.evidence())?;
     let input = decoded.as_input();
@@ -304,7 +301,7 @@ fn assert_materialization(
 #[test]
 fn each_record_has_an_admission_and_a_materialization() -> TestResult {
     let records = protected()?;
-    let facts = facts(&records)?;
+    let facts = facts()?;
     let built = build_commit_records(&SEAL, &facts, &records, &names())?;
     assert_eq!(built.admissions().len(), 2);
     assert_eq!(built.materializations().len(), 2);
@@ -333,51 +330,89 @@ fn each_record_has_an_admission_and_a_materialization() -> TestResult {
     Ok(())
 }
 
-/// Refs that are not exactly the records' registrations are refused before
-/// any record is derived: a missing or extra ref, and a wrong class,
-/// digest or address.
+/// The refs an independent derivation lists for `records`, each `required`
+/// as given.
+fn refs_of(records: &[CommunityProtectedRecordV1], required: bool) -> Vec<CommunityInventoryRefV1> {
+    let mut refs: Vec<CommunityInventoryRefV1> = records
+        .iter()
+        .map(|record| CommunityInventoryRefV1 {
+            artifact_class: record.registration().fields().artifact_class,
+            artifact_digest: record.registration().fields().artifact_digest,
+            registration_address: record.registration().address(),
+            required,
+        })
+        .collect();
+    refs.sort_by_key(|entry| {
+        (
+            entry.artifact_class,
+            entry.artifact_digest,
+            entry.registration_address,
+        )
+    });
+    refs
+}
+
+/// The inventory commitment lists each registration with the `required` its
+/// optionality derives: true for a required record and false for an optional
+/// one.
 #[test]
-fn refs_that_are_not_the_registrations_are_refused() -> TestResult {
-    let records = protected()?;
-    let names = names();
-    let mutations: [fn(&mut Vec<CommunityInventoryRefV1>); 5] = [
-        |refs| {
-            refs.pop();
-        },
-        |refs| refs[1].artifact_class = ErasureArtifactClassV1::CausalTrace,
-        |refs| refs[1].artifact_digest = hash(0xff),
-        |refs| refs[1].registration_address = hash(0xff),
-        |refs| {
-            let mut extra = refs[1];
-            extra.artifact_digest = hash(0xff);
-            extra.registration_address = hash(0xff);
-            refs.push(extra);
-        },
-    ];
-    for mutate in mutations {
-        let mut facts = facts(&records)?;
-        mutate(&mut facts.refs);
-        assert_eq!(
-            build_commit_records(&SEAL, &facts, &records, &names).err(),
-            Some(Error::InvalidBinding)
-        );
+fn the_inventory_derives_required_from_the_registrations() -> TestResult {
+    for (purpose, required) in [
+        (CommunityArtifactPurposeV1::ExecutionState, true),
+        (CommunityArtifactPurposeV1::PresentationTrace, false),
+    ] {
+        let records = protected_for(purpose)?;
+        let built = build_commit_records(&SEAL, &facts()?, &records, &names())?;
+        let expected = community_inventory_commit_digest_v1(
+            T,
+            G,
+            INVENTORY,
+            &refs_of(&records, required),
+            &[],
+        )?;
+        assert_eq!(built.inventory_commit_digest(), expected);
+        let other = community_inventory_commit_digest_v1(
+            T,
+            G,
+            INVENTORY,
+            &refs_of(&records, !required),
+            &[],
+        )?;
+        assert_ne!(built.inventory_commit_digest(), other);
     }
     Ok(())
 }
 
-/// Lists of different lengths, and refs that are not strictly sorted, are
-/// refused before any record is derived.
+/// A registration listed twice has no inventory commitment.
 #[test]
-fn a_misaligned_or_unsorted_input_is_refused() -> TestResult {
-    let records = protected()?;
+fn a_registration_listed_twice_is_refused() -> TestResult {
+    let mut records = protected()?;
+    let first = &records[0];
+    let twin = CommunityProtectedRecordV1::from_parts(
+        Zeroizing::new(first.object().to_vec()),
+        first.object_address(),
+        first.registration().clone(),
+        hash(43),
+        first.scope_cover_digest(),
+        first.evidence_not_after_micros(),
+    );
+    records.push(twin);
+    let [first_name, second_name] = names();
+    let [repeat, _] = names();
+    let names = [first_name, second_name, repeat];
     assert_eq!(
-        build_commit_records(&SEAL, &facts(&records)?, &records, &names()[..1]).err(),
+        build_commit_records(&SEAL, &facts()?, &records, &names).err(),
         Some(Error::InvalidBinding)
     );
-    let mut unsorted = facts(&records)?;
-    unsorted.refs.reverse();
+    Ok(())
+}
+
+/// Lists of different lengths are refused before any record is derived.
+#[test]
+fn a_misaligned_input_is_refused() -> TestResult {
+    let records = protected()?;
     assert_eq!(
-        build_commit_records(&SEAL, &unsorted, &records, &names()).err(),
+        build_commit_records(&SEAL, &facts()?, &records, &names()[..1]).err(),
         Some(Error::InvalidBinding)
     );
     Ok(())
@@ -388,7 +423,7 @@ fn a_misaligned_or_unsorted_input_is_refused() -> TestResult {
 #[test]
 fn a_name_that_cannot_materialize_is_refused() -> TestResult {
     let records = protected()?;
-    let facts = facts(&records)?;
+    let facts = facts()?;
     let producer = (CommunityRecordProducerV1::Request, hash(60));
     let cases = [
         (*b"CRR1", hash(82), 8, Error::InvalidBinding),
@@ -413,13 +448,13 @@ fn a_name_that_cannot_materialize_is_refused() -> TestResult {
 #[test]
 fn the_commit_refuses_a_broken_reservation_and_a_zero_link() -> TestResult {
     let records = protected()?;
-    let mut broken = facts(&records)?;
+    let mut broken = facts()?;
     broken.reservation.native_producer_ordinal = 0;
     assert_eq!(
         build_commit_records(&SEAL, &broken, &records, &names()).err(),
         Some(Error::InvalidBinding)
     );
-    let mut zero = facts(&records)?;
+    let mut zero = facts()?;
     zero.sealed_result_digest = Hash::zero();
     assert_eq!(
         build_commit_records(&SEAL, &zero, &records, &names()).err(),
@@ -432,7 +467,7 @@ fn the_commit_refuses_a_broken_reservation_and_a_zero_link() -> TestResult {
 #[test]
 fn the_evidence_needs_a_decision_row() -> TestResult {
     let records = protected()?;
-    let mut bare = facts(&records)?;
+    let mut bare = facts()?;
     bare.decision_rows.clear();
     assert_eq!(
         build_commit_records(&SEAL, &bare, &records, &names()).err(),
@@ -446,8 +481,8 @@ fn the_evidence_needs_a_decision_row() -> TestResult {
 #[test]
 fn the_admissions_follow_the_evidence() -> TestResult {
     let records = protected()?;
-    let first = build_commit_records(&SEAL, &facts(&records)?, &records, &names())?;
-    let mut other = facts(&records)?;
+    let first = build_commit_records(&SEAL, &facts()?, &records, &names())?;
+    let mut other = facts()?;
     other.current_view_digest = hash(99);
     let second = build_commit_records(&SEAL, &other, &records, &names())?;
     assert_ne!(first.evidence_digest(), second.evidence_digest());

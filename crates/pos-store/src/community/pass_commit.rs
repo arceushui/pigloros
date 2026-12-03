@@ -5,8 +5,8 @@
 //! candidate already fixed and derives the records in the one order
 //! their digests allow: the inventory commitment, then the CPC1, then the
 //! CAU1 over the CPC1's digest, then each COA1 over the CAU1's digest, and
-//! last each CMI1 over its COA1. The caller seals them under the pass
-//! metadata key with the rest of the Commit's records.
+//! last each CMI1 over its COA1. The COA1s are published with the ARD1
+//! batch, not as records of the Commit.
 
 use pos_core::community_lifecycle::{
     community_inventory_commit_digest_v1, CommunityArtifactAdmissionV1,
@@ -17,7 +17,7 @@ use pos_core::community_lifecycle::{
     CommunityMaterializationV1, CommunityObjectBindingV1, CommunityProducerBindingV1,
     CommunityReservationInputV1, CommunityReservationV1,
 };
-use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
+use pos_core::{ArtifactOptionalityV1, AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
 
 use super::pass_candidate::CommunityRecordProducerV1;
@@ -40,9 +40,6 @@ pub struct CommunityCommitFactsV1 {
     /// The inventory generation read before the Commit: the CAU1 and the
     /// COA1s carry it, and the Commit advances it by one.
     pub inventory_generation: u64,
-    /// One ref per ARD1 registration the Commit commits, sorted by class,
-    /// then digest, then address.
-    pub refs: Vec<CommunityInventoryRefV1>,
     /// The Reserve's execute and source decision rows and the Commit's fresh
     /// metadata `write` row.
     pub decision_rows: Vec<CommunityDecisionRowV1>,
@@ -164,12 +161,11 @@ impl CommunityCommitRecordsV1 {
 ///
 /// `records` and `names` are aligned by position: the candidate addresses a
 /// record by its position because two records can share a logical identity.
-/// `facts.refs` names exactly the registrations of `records`.
+/// The inventory refs derive from the records' registrations.
 ///
 /// # Errors
-/// Returns `InvalidBinding` for lists of different lengths, for refs that
-/// are not the records' registrations or are not strictly sorted, for a
-/// zero identity or link in the CPC1 or the CAU1, and for a name whose
+/// Returns `InvalidBinding` for lists of different lengths, for two records
+/// with one registration, for a zero identity or link in the CPC1 or the CAU1, and for a name whose
 /// family does not match its record or whose logical digest is zero.
 /// Returns `BoundsExceeded` for an inventory generation with no successor,
 /// for no decision row or more than 2,048 records or rows, and for a name
@@ -180,7 +176,7 @@ pub fn build_commit_records(
     records: &[CommunityProtectedRecordV1],
     names: &[CommunityCommitRecordNameV1],
 ) -> Result<CommunityCommitRecordsV1, Error> {
-    if records.len() != names.len() || !refs_name_records(&facts.refs, records) {
+    if records.len() != names.len() {
         return Err(Error::InvalidBinding);
     }
     let pass_key = facts.reservation.pass_key;
@@ -189,7 +185,7 @@ pub fn build_commit_records(
         coordinates.0,
         coordinates.1,
         facts.inventory_generation,
-        &facts.refs,
+        &inventory_refs(records),
         &[],
     )?;
     let (commit, commit_digest) = commit_record(facts, inventory_commit_digest)?;
@@ -225,21 +221,29 @@ pub fn build_commit_records(
     })
 }
 
-/// Whether `refs` name exactly the registrations of `records`: as many refs
-/// as records, and each record's class, digest and address among them.
-fn refs_name_records(
-    refs: &[CommunityInventoryRefV1],
-    records: &[CommunityProtectedRecordV1],
-) -> bool {
-    refs.len() == records.len()
-        && records.iter().all(|record| {
+/// One ref per record's registration with its derived `required`, sorted by
+/// class, then digest, then address.
+fn inventory_refs(records: &[CommunityProtectedRecordV1]) -> Vec<CommunityInventoryRefV1> {
+    let mut refs: Vec<CommunityInventoryRefV1> = records
+        .iter()
+        .map(|record| {
             let fields = record.registration().fields();
-            refs.iter().any(|entry| {
-                entry.artifact_class == fields.artifact_class
-                    && entry.artifact_digest == fields.artifact_digest
-                    && entry.registration_address == record.registration().address()
-            })
+            CommunityInventoryRefV1 {
+                artifact_class: fields.artifact_class,
+                artifact_digest: fields.artifact_digest,
+                registration_address: record.registration().address(),
+                required: fields.optionality == ArtifactOptionalityV1::Required,
+            }
         })
+        .collect();
+    refs.sort_by_key(|entry| {
+        (
+            entry.artifact_class,
+            entry.artifact_digest,
+            entry.registration_address,
+        )
+    });
+    refs
 }
 
 /// The CPC1 and `H(CPC1)`.

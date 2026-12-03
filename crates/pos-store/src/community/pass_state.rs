@@ -73,16 +73,18 @@ pub(super) struct CommunityPassStateV1 {
     pub(super) graph: CommunityGraphCountsV1,
     /// The logical digests of the CES1s in the selected closure (R11.3(3)).
     pub(super) closure: BTreeSet<Hash>,
-    /// The registration addresses of the selected closure, which the pass
-    /// extractor takes as its closure index.
+    /// The registration addresses of every registration a selected closure
+    /// has reached, and of each materialization a Reserve has published,
+    /// which the pass extractor takes as its closure index.
     ///
     /// It is a second set beside `closure` because the two answer different
     /// questions: the planner asks whether a CES1 is in the selected
     /// closure by its logical digest, and the extractor asks whether a
     /// retained record is registered by its registration address. A CES1
     /// digest does not determine an address, so neither set derives the
-    /// other. Initialization seeds it and each Commit replaces it with the
-    /// closure the pass batch leaves selected.
+    /// other. Initialization seeds it, a Reserve that publishes a
+    /// materialization adds its registrations, and each Commit replaces it
+    /// with the closure the pass batch leaves selected.
     pub(super) registrations: BTreeSet<Hash>,
     /// What a committed Observation CPN1 adds to the selected closure when
     /// its records are not in it yet; a missing entry adds nothing
