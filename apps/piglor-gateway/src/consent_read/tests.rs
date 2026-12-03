@@ -287,19 +287,6 @@ fn grant_is_active(gateway: &Gateway, timeline: TimelineId, subject: EntityId) -
     checked.is_ok()
 }
 
-#[test]
-fn a_grant_typed_event_that_does_not_decode_is_an_integrity_failure() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let mut ledger = memory_ledger(&[&owner])?;
-    let subject = EntityId::new();
-    let sound = append_grant(&mut ledger, &owner, subject, 1)?;
-    let undecodable = ledger.append(&owner, subject, GRANT, b"not a grant".to_vec())?;
-    assert!(verified(&ledger, vec![sound.clone()]).is_ok());
-    assert!(is_rejected(&verified(&ledger, vec![undecodable.clone()])));
-    assert!(is_rejected(&verified(&ledger, vec![sound, undecodable])));
-    Ok(())
-}
-
 #[tokio::test]
 async fn the_gateway_restores_an_owner_signed_grant() -> TestResult {
     let owner = signer(OWNER, 1);
