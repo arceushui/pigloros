@@ -107,13 +107,12 @@ impl SystemdTransientUnitTransport {
             && unit.sub_state().await.ok()? == "running";
         let checked = monotonic_ns();
         running
-            .then(|| {
-                Some(RunningObservation {
-                    started_at_ns: NonZeroU64::new(began)?,
-                    checked_at_ns: NonZeroU64::new(checked)?,
-                })
-            })
+            .then(|| NonZeroU64::new(began).zip(NonZeroU64::new(checked)))
             .flatten()
+            .map(|(started_at_ns, checked_at_ns)| RunningObservation {
+                started_at_ns,
+                checked_at_ns,
+            })
     }
 
     /// The control process of the unit's `ExecStopPost` helper while the unit is held in it.

@@ -320,7 +320,7 @@ fn verifier_rejects_a_substituted_exec_start() -> Result<(), Box<dyn Error>> {
     tolerant[0].2 = true;
     for substituted in [other_argument, other_path, tolerant, Vec::new()] {
         let mut readback = exact.clone();
-        readback[46] = SystemdTransientUnitReadback::new(
+        readback[47] = SystemdTransientUnitReadback::new(
             "ExecStart",
             SystemdTransientUnitReadbackValue::ExecCommands(substituted),
         );
@@ -391,7 +391,7 @@ fn verifier_rejects_a_substituted_work_mount() -> Result<(), Box<dyn Error>> {
         ],
     ] {
         let mut readback = exact.clone();
-        readback[45] = SystemdTransientUnitReadback::new(
+        readback[46] = SystemdTransientUnitReadback::new(
             "TemporaryFileSystem",
             SystemdTransientUnitReadbackValue::TemporaryFileSystem(substituted),
         );
@@ -401,7 +401,7 @@ fn verifier_rejects_a_substituted_work_mount() -> Result<(), Box<dyn Error>> {
         );
     }
     let mut mistyped = exact;
-    mistyped[45] = SystemdTransientUnitReadback::new(
+    mistyped[46] = SystemdTransientUnitReadback::new(
         "TemporaryFileSystem",
         SystemdTransientUnitReadbackValue::StringArray(vec!["/work".to_owned()]),
     );
@@ -545,7 +545,7 @@ fn verifier_rejects_reordered_missing_extra_and_request_readback_substitutions(
     let mut reordered = readback.clone();
     reordered.swap(1, 2);
     let mut syscall_request_as_readback = readback;
-    syscall_request_as_readback[28] = SystemdTransientUnitReadback::new(
+    syscall_request_as_readback[29] = SystemdTransientUnitReadback::new(
         "SystemCallFilter",
         SystemdTransientUnitReadbackValue::BoolStringArray((true, authority.requested_names)),
     );
@@ -556,17 +556,17 @@ fn verifier_rejects_reordered_missing_extra_and_request_readback_substitutions(
     );
     let mut nonzero_descriptor_store =
         exact_readback(&request, &authority.expected_effective_names);
-    nonzero_descriptor_store[43] = SystemdTransientUnitReadback::new(
+    nonzero_descriptor_store[44] = SystemdTransientUnitReadback::new(
         "FileDescriptorStoreMax",
         SystemdTransientUnitReadbackValue::U32(1),
     );
     let mut missing_descriptor = exact_readback(&request, &authority.expected_effective_names);
-    missing_descriptor[44] = SystemdTransientUnitReadback::new(
+    missing_descriptor[45] = SystemdTransientUnitReadback::new(
         "ExtraFileDescriptors",
         SystemdTransientUnitReadbackValue::StringArray(Vec::new()),
     );
     let mut extra_descriptor = exact_readback(&request, &authority.expected_effective_names);
-    extra_descriptor[44] = SystemdTransientUnitReadback::new(
+    extra_descriptor[45] = SystemdTransientUnitReadback::new(
         "ExtraFileDescriptors",
         SystemdTransientUnitReadbackValue::StringArray(vec![
             "piglor-host-service-v1".to_owned(),
@@ -575,7 +575,7 @@ fn verifier_rejects_reordered_missing_extra_and_request_readback_substitutions(
         ]),
     );
     let mut reordered_descriptor = exact_readback(&request, &authority.expected_effective_names);
-    reordered_descriptor[44] = SystemdTransientUnitReadback::new(
+    reordered_descriptor[45] = SystemdTransientUnitReadback::new(
         "ExtraFileDescriptors",
         SystemdTransientUnitReadbackValue::StringArray(vec![
             "piglor-release-v1".to_owned(),
@@ -613,7 +613,7 @@ fn verifier_rejects_the_wrong_address_family_or_allow_list_mode() -> Result<(), 
         (true, vec!["AF_INET".to_owned()]),
     ] {
         let mut readback = exact_readback(&request, &authority.expected_effective_names);
-        readback[29] = SystemdTransientUnitReadback::new(
+        readback[30] = SystemdTransientUnitReadback::new(
             "RestrictAddressFamilies",
             SystemdTransientUnitReadbackValue::BoolStringArray(value),
         );
@@ -781,7 +781,7 @@ fn verifier_rejects_any_substituted_or_mistyped_service_limit() -> Result<(), Bo
         );
     }
     let mut mistyped = exact_readback(&request, &authority.expected_effective_names);
-    mistyped[36] = SystemdTransientUnitReadback::new(
+    mistyped[37] = SystemdTransientUnitReadback::new(
         "MemoryMax",
         SystemdTransientUnitReadbackValue::U32(134_217_728),
     );
@@ -1135,7 +1135,7 @@ fn the_requested_configuration_is_the_submitted_values_with_descriptor_names_onl
         assert_eq!(*recorded.value(), expected, "{}", recorded.name());
     }
     assert_eq!(
-        configuration[44].value(),
+        configuration[45].value(),
         &crate::RequestedConfigurationValue::DescriptorNames(vec![
             "piglor-host-service-v1".to_owned(),
             "piglor-release-v1".to_owned(),
@@ -1293,7 +1293,7 @@ fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn
     assert_eq!(standard(&again), [Some(false); 3]);
     // The other descriptors are still duplicated for every submission.
     assert!(matches!(
-        again[44].value(),
+        again[45].value(),
         SystemdTransientUnitValue::ExtraFileDescriptors(descriptors) if descriptors.len() == 1
     ));
     Ok(())

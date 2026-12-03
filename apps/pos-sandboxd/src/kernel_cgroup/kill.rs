@@ -241,6 +241,15 @@ mod tests {
             UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
             Err(AttemptCgroupError::CgroupSourceMalformed { .. })
         ));
+        fs::remove_file(&procs)?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceOpen { .. })
+        ));
+        fs::remove_file(fixture.directory.join("cgroup.events"))?;
+        fs::remove_file(fixture.directory.join("cgroup.kill"))?;
+        fs::remove_dir(&fixture.directory)?;
+        assert!(UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)).is_err());
         Ok(())
     }
 
@@ -257,7 +266,7 @@ mod tests {
         let held = NonZeroU32::new(41).ok_or("zero")?;
         fs::write(
             fixture.directory.join("cgroup.procs"),
-            format!("41\n{}\n", child.id()),
+            format!("41\n999999999\n{}\n", child.id()),
         )?;
         UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
         assert_eq!(child.wait()?.signal(), Some(9));

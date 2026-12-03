@@ -921,17 +921,17 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
     assert_eq!(verified.unit_name(), &name);
     assert_eq!(verified.job().as_str(), JOB_PATH);
     assert_eq!(verified.unit_path(), UNIT_PATH);
-    assert_eq!(verified.requested_readback().len(), 50);
+    assert_eq!(verified.requested_readback().len(), 53);
     assert_eq!(verified.requested_readback()[0].name(), "Type");
     assert_eq!(
-        verified.requested_readback()[44].name(),
+        verified.requested_readback()[45].name(),
         "ExtraFileDescriptors"
     );
     // The descriptor names are read back under the descriptors' own names.
     for (index, name) in [
-        (47, "StandardInputFileDescriptor"),
-        (48, "StandardOutputFileDescriptor"),
-        (49, "StandardErrorFileDescriptor"),
+        (50, "StandardInputFileDescriptor"),
+        (51, "StandardOutputFileDescriptor"),
+        (52, "StandardErrorFileDescriptor"),
     ] {
         assert_eq!(verified.requested_readback()[index].name(), name);
         assert_eq!(

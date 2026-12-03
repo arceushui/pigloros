@@ -698,6 +698,10 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
         fixture.transport.control_pid(fixture.unit()).await,
         std::num::NonZeroU32::new(77)
     );
+    assert_eq!(
+        crate::UnitHost::control_pid(&fixture.transport, fixture.unit()).await,
+        std::num::NonZeroU32::new(77)
+    );
     fixture.set(|bus| bus.control_pid = 0)?;
     assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
     fixture.set(|bus| {
@@ -713,6 +717,9 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
     let (_server, client) = peer_connections(|server| server).await?;
     let unserved = SystemdTransientUnitTransport { connection: client };
     assert_eq!(unserved.control_pid(fixture.unit()).await, None);
+    fixture.set(|bus| bus.sub_state = "stop-post")?;
+    fixture.transport.connection.clone().close().await?;
+    assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
     Ok(())
 }
 
@@ -730,6 +737,12 @@ async fn a_running_unit_is_observed_at_the_release() -> TestResult {
     let (_, resources) = not_running
         .transport
         .release_resources(&not_running.started, &not_running.cgroup)
+        .await?;
+    assert_eq!(resources.running(), None);
+    let unreadable = Fixture::new(&[]).await?;
+    let (_, resources) = unreadable
+        .transport
+        .release_resources(&unreadable.started, &unreadable.cgroup)
         .await?;
     assert_eq!(resources.running(), None);
     Ok(())

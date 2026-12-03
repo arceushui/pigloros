@@ -7,7 +7,11 @@ use std::num::NonZeroU32;
 
 use rustix::fs::{openat2, Mode, OFlags};
 use rustix::io::Errno;
-use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+use rustix::process::pidfd_open;
+use rustix::process::pidfd_send_signal;
+use rustix::process::Pid;
+use rustix::process::PidfdFlags;
+use rustix::process::Signal;
 use rustix::time::{clock_gettime, ClockId};
 
 use super::{

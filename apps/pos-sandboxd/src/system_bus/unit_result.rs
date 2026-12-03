@@ -531,16 +531,18 @@ fn decode_service_snapshot(
     let control_pid = service
         .remove("ControlPID")
         .and_then(|value| u32::try_from(value).ok());
-    let stop_post = state
-        .held()
-        .then(|| {
-            Some(StopPostObservation {
-                control_pid: NonZeroU32::new(control_pid?)?,
-                active_exit_ns: NonZeroU64::new(state.exited_ns)?,
-                checked_at_ns: NonZeroU64::new(checked_ns)?,
-            })
-        })
-        .flatten();
+    let stop_post = control_pid
+        .and_then(NonZeroU32::new)
+        .zip(NonZeroU64::new(state.exited_ns))
+        .zip(NonZeroU64::new(checked_ns))
+        .filter(|_| state.held())
+        .map(
+            |((control_pid, active_exit_ns), checked_at_ns)| StopPostObservation {
+                control_pid,
+                active_exit_ns,
+                checked_at_ns,
+            },
+        );
     SystemdUnitResultObservation::decode(started, state, &result, code, status).map(|observation| {
         SystemdUnitResultObservation {
             stop_post,
