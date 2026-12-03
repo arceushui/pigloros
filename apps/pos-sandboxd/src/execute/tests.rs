@@ -2154,8 +2154,6 @@ async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
 
 #[tokio::test]
 async fn a_populated_read_that_crosses_the_cutoff_does_not_wait_again() -> TestResult {
-    use futures_util::FutureExt as _;
-
     let scenario = Scenario::new()?;
     let mut cgroup = scenario.host.bind_cgroup(&String::new()).await?;
     cgroup.remains_populated = true;
@@ -2163,9 +2161,11 @@ async fn a_populated_read_that_crosses_the_cutoff_does_not_wait_again() -> TestR
     cgroup.first_read_finishes_at = Some(cutoff);
 
     let unit = TransientServiceUnitName::from_attempt_id(ATTEMPT)?;
-    let empty = wait_cgroup_empty(&scenario.host, &unit, &mut cgroup, cutoff, false)
-        .now_or_never()
-        .ok_or("waited again after the cutoff")??;
+    let empty = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_cgroup_empty(&scenario.host, &unit, &mut cgroup, cutoff, false),
+    )
+    .await??;
     assert!(!empty);
     assert_eq!(cgroup.polls.load(Ordering::SeqCst), 1);
     Ok(())
@@ -2263,7 +2263,11 @@ async fn the_last_cgroup_poll_still_reads_the_control_process() -> TestResult {
     host.hold = NonZeroU32::new(7);
     host.faults.push(Fault::Straggler);
     let mut cgroup = host.bind_cgroup(&String::new()).await?;
-    let emptied = wait_cgroup_empty(&host, &unit, &mut cgroup, Instant::now(), true).await?;
+    let emptied = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_cgroup_empty(&host, &unit, &mut cgroup, Instant::now(), true),
+    )
+    .await??;
     assert!(!emptied);
     assert_eq!(host.cgroup_kills.load(Ordering::SeqCst), 1);
     Ok(())
