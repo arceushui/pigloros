@@ -1005,6 +1005,119 @@ async fn qualified_start_submits_and_records_the_exact_stop_post_properties(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+struct UnreleasedBarrier;
+
+#[cfg(target_os = "linux")]
+impl crate::LaunchBarrier for UnreleasedBarrier {
+    type Error = std::io::Error;
+    type Evidence = crate::ReleaseOutcome;
+
+    fn prepare(
+        &mut self,
+        _attempt: &crate::AdmittedAttempt,
+    ) -> Result<(crate::LauncherInvocation, OwnedFd), Self::Error> {
+        let invocation = crate::test_fixtures::invocation()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let release = StdOwnedFd::from(File::open("/dev/null")?);
+        Ok((invocation, OwnedFd::from(release)))
+    }
+
+    async fn release(
+        &mut self,
+        _attempt: &crate::ActiveAttempt,
+        _cgroup: crate::CgroupView<'_>,
+        _network: Option<&(dyn crate::NetworkReadback + Sync)>,
+    ) -> Result<(), Self::Error> {
+        Err(std::io::Error::other(
+            "release followed an unverified start",
+        ))
+    }
+
+    fn evidence(&mut self) -> Self::Evidence {
+        crate::ReleaseOutcome::new(None, None, None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn qualified_execution_keeps_an_unverified_start_without_releasing(
+) -> Result<(), Box<dyn Error>> {
+    use crate::test_fixtures::{authority, capture_store, checked_root, execution_limits, ATTEMPT};
+    use crate::{
+        AdmittedAttempt, AttemptCancel, CleanupBudget, ExecuteError, ExecuteJob, UnitState,
+    };
+    use pos_reference::sandbox_provider_protocol::SandboxExecutionMode;
+    use std::time::Duration;
+
+    let observed = Arc::new(Mutex::new(None));
+    let behavior = ManagerBehavior {
+        result: "failed".to_owned(),
+        ..ManagerBehavior::default()
+    };
+    let calls = Arc::clone(&behavior.control_calls);
+    let service = RecordingService::exact(expected_system_call_filter()?);
+    let (transport, _server) = transport(Arc::clone(&observed), behavior, service).await?;
+    let attempt = AdmittedAttempt::for_test(ATTEMPT, authority(), SandboxExecutionMode::AirGapped)?
+        .with_limits(execution_limits(10_000));
+    let unit = attempt.unit_name().as_str().to_owned();
+    let root = checked_root(&attempt);
+    let (_store, capture_store) = capture_store()?;
+    let job = ExecuteJob {
+        attempt,
+        mode: crate::ModePlan::AirGapped,
+        capture_store,
+        cancel: AttemptCancel::new().signal(),
+    };
+    let seconds = Duration::from_secs;
+    let budget = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+    let outcome = Box::pin(transport.execute_terminal_hold(
+        &mut UnreleasedBarrier,
+        &crate::FailClosedLocalNetwork,
+        job,
+        || Ok(root),
+        budget,
+    ))
+    .await;
+    let failure = outcome.err().ok_or("unverified start was accepted")?;
+    assert_eq!(failure.unit, UnitState::Killed);
+    let ExecuteError::Start(start) = failure.error else {
+        return Err("the execution did not retain the start failure".into());
+    };
+    assert_eq!(start.observed().job, Some(StartJobResult::Failed));
+    assert!(failure.started.is_none());
+    assert!(failure.cgroup.is_none());
+    let evidence = failure
+        .evidence
+        .ok_or("qualified failure lost its barrier outcome")?;
+    assert!(evidence.release().release().is_none());
+    assert!(evidence.terminal().is_none());
+    let call = observed
+        .lock()
+        .map_err(|error| error.to_string())?
+        .take()
+        .ok_or("manager did not receive the qualified submission")?;
+    assert_eq!(call.unit_name, unit);
+    assert!(call
+        .property_names
+        .ends_with(&["ExecStopPost".to_owned(), "TimeoutStopUSec".to_owned()]));
+    assert_eq!(
+        *calls.lock().map_err(|error| error.to_string())?,
+        [
+            ObservedControl::Kill {
+                name: unit.clone(),
+                whom: "all".to_owned(),
+                signal: 9,
+            },
+            ObservedControl::Stop {
+                name: unit,
+                mode: "replace".to_owned(),
+            },
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn generated_proxy_preserves_manager_rejection() -> Result<(), Box<dyn Error>> {
     let behavior = ManagerBehavior {

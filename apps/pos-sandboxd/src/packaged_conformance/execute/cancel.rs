@@ -58,11 +58,19 @@ fn check_cancelled(
     let result =
         SandboxProviderResult::from_canonical_cbor(execution.spy1_bytes()).map_err(refused)?;
     let cancelled = cancellation.response();
-    if cancelled.result != SandboxCancellationResult::CancelledAndCleaned
-        || cancelled.terminal_spy1_digest != result.result_digest()
-        || result.outcome != SandboxTerminalOutcome::Cancelled
-        || result.attempt_id != attempt_id
-    {
+    let observed = (
+        cancelled.result,
+        cancelled.terminal_spy1_digest,
+        result.outcome,
+        result.attempt_id,
+    );
+    let expected = (
+        SandboxCancellationResult::CancelledAndCleaned,
+        result.result_digest(),
+        SandboxTerminalOutcome::Cancelled,
+        attempt_id,
+    );
+    if observed != expected {
         return Err(refused(
             "the authenticated cancellation did not bind the cancelled attempt",
         ));

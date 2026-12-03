@@ -15,7 +15,7 @@ use pos_reference::sandbox_provider_protocol::{
     ServiceResultCode, TerminalCode, TerminationEvidence,
 };
 
-use super::{refused, ConformanceError, ExecuteAction};
+use super::{refused, ConformanceError, SignedCase};
 use crate::{KernelIdentity, ProviderNamespaces, TransientServiceUnitName};
 
 const RECORD_LIMIT: u64 = 64 * 1024;
@@ -25,7 +25,7 @@ pub(super) fn check(
     commitment: &GuestCommitment,
     execution: &GuestExecution,
     provider_pid: u32,
-    action: ExecuteAction,
+    action: SignedCase,
 ) -> Result<Vec<String>, ConformanceError> {
     let received = ReceivedResponse {
         grant: execution.agr1_bytes(),
@@ -65,7 +65,7 @@ pub(super) fn check(
 fn read_exchange(
     root: &Path,
     received: &ReceivedResponse<'_>,
-    action: ExecuteAction,
+    action: SignedCase,
 ) -> Result<(AdmissionGrant, ExportedRecords), ConformanceError> {
     let grant = AdmissionGrant::from_canonical_cbor(received.grant).map_err(refused)?;
     let result = result_for_case(received.result, action)?;
@@ -77,10 +77,10 @@ fn read_exchange(
 
 fn result_for_case(
     result: &[u8],
-    action: ExecuteAction,
+    action: SignedCase,
 ) -> Result<SandboxProviderResult, ConformanceError> {
     let result = SandboxProviderResult::from_canonical_cbor(result).map_err(refused)?;
-    if action == ExecuteAction::SignalAdapter && result.output.is_some() {
+    if action == SignedCase::SignalAdapter && result.output.is_some() {
         Err(refused("the signalled adapter returned signed output"))
     } else {
         Ok(result)
@@ -161,17 +161,17 @@ impl ExportedRecords {
     fn verify_evidence(
         &self,
         context: &AttemptEvidenceContext<'_>,
-        action: ExecuteAction,
+        action: SignedCase,
     ) -> Result<AttemptEvidence, ConformanceError> {
         let run = || -> Result<AttemptEvidence, SandboxProviderProtocolError> {
             let termination = TerminationEvidence::from_systemd_canonical_cbor(&self.tme2)?;
-            if action == ExecuteAction::Cancel && !released_cancellation(&termination) {
+            if action == SignedCase::Cancel && !released_cancellation(&termination) {
                 return Err(SandboxProviderProtocolError::InconsistentFields);
             }
-            if action == ExecuteAction::FailInput {
+            if action == SignedCase::FailInput {
                 verify_input_failure(&termination)?;
             }
-            if action == ExecuteAction::SignalAdapter && !released_signal(&termination) {
+            if action == SignedCase::SignalAdapter && !released_signal(&termination) {
                 return Err(SandboxProviderProtocolError::InconsistentFields);
             }
             AttemptEvidence::verify(
@@ -188,7 +188,7 @@ impl ExportedRecords {
     fn verify_response(
         &self,
         context: &AttemptEvidenceContext<'_>,
-        action: ExecuteAction,
+        action: SignedCase,
         negative_probe_evidence: [u8; 32],
         public: &ed25519_dalek::VerifyingKey,
     ) -> Result<(), ConformanceError> {
@@ -250,16 +250,33 @@ fn released_cancellation(termination: &TerminationEvidence) -> bool {
 
 fn released_signal(termination: &TerminationEvidence) -> bool {
     let fields = termination.fields();
-    fields.progress == AttemptProgressCode::Released
-        && fields.ending == Some(EndingCode::CgroupEmpty)
-        && fields.cancel_source.is_none()
-        && fields.cleanup.result == CleanupResult::Proved
-        && fields.output_transfer.is_none()
-        && fields.terminal_code == Some(TerminalCode::ProcessCrash)
+    let expected = (
+        AttemptProgressCode::Released,
+        Some(EndingCode::CgroupEmpty),
+        None,
+        CleanupResult::Proved,
+        None,
+        Some(TerminalCode::ProcessCrash),
+    );
+    let observed = (
+        fields.progress,
+        fields.ending,
+        fields.cancel_source,
+        fields.cleanup.result,
+        fields.output_transfer,
+        fields.terminal_code,
+    );
+    observed == expected
         && fields.service.is_some_and(|service| {
-            service.result == ServiceResultCode::Signal
-                && service.exec_main_code == MainExitCode::Killed
-                && i32::from(service.exec_main_status) == rustix::process::Signal::KILL.as_raw()
+            (
+                service.result,
+                service.exec_main_code,
+                i32::from(service.exec_main_status),
+            ) == (
+                ServiceResultCode::Signal,
+                MainExitCode::Killed,
+                rustix::process::Signal::KILL.as_raw(),
+            )
         })
 }
 
@@ -267,12 +284,21 @@ fn verify_input_failure(
     termination: &TerminationEvidence,
 ) -> Result<(), SandboxProviderProtocolError> {
     let fields = termination.fields();
-    if fields.progress == AttemptProgressCode::NotStarted
-        && fields.input.accepted_bytes == 0
-        && !fields.input.complete
-        && fields.cleanup.result == CleanupResult::NothingCommitted
-        && fields.terminal_code == Some(TerminalCode::ProtocolFailure)
-    {
+    let observed = (
+        fields.progress,
+        fields.input.accepted_bytes,
+        fields.input.complete,
+        fields.cleanup.result,
+        fields.terminal_code,
+    );
+    let expected = (
+        AttemptProgressCode::NotStarted,
+        0,
+        false,
+        CleanupResult::NothingCommitted,
+        Some(TerminalCode::ProtocolFailure),
+    );
+    if observed == expected {
         Ok(())
     } else {
         Err(SandboxProviderProtocolError::InconsistentFields)
@@ -325,7 +351,7 @@ mod tests {
             audit: wire.audit,
         };
         let (observed_grant, mut records) =
-            read_exchange(root.path(), &received, ExecuteAction::FailInput)?;
+            read_exchange(root.path(), &received, SignedCase::FailInput)?;
         assert_eq!(observed_grant.attempt_id, attempt);
         let namespaces = namespaces
             .namespaces()
@@ -348,7 +374,7 @@ mod tests {
         };
         records.verify_response(
             &context,
-            ExecuteAction::FailInput,
+            SignedCase::FailInput,
             grant.negative_probe_evidence(),
             &public,
         )?;
@@ -361,7 +387,7 @@ mod tests {
         assert!(records
             .verify_response(
                 &context,
-                ExecuteAction::FailInput,
+                SignedCase::FailInput,
                 grant.negative_probe_evidence(),
                 &public,
             )

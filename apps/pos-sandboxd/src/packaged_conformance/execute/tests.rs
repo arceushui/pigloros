@@ -4,7 +4,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
 use super::{
-    run_execute, unix_seconds, ExecuteAction, ExecuteCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE,
+    run_execute, unix_seconds, ExecuteAction, ExecuteCase, SignedCase, EVALUATION_FILE, INPUT_FILE,
+    SPX1_FILE,
 };
 use crate::packaged_conformance::ConformanceError;
 
@@ -35,7 +36,7 @@ fn the_case_reads_the_exported_files_and_the_provider_process() -> TestResult {
     assert_eq!(case.spx1, b"spx1 bytes");
     assert_eq!(case.input, b"input bytes");
     assert_eq!(case.main_pid.get(), 4242);
-    assert_eq!(case.action, ExecuteAction::Run);
+    assert_eq!(case.action, ExecuteAction::Signed(SignedCase::Run));
     assert_eq!(
         case.evaluation.to_canonical_cbor()?,
         pos_reference::selector_test_support::air_gapped_corpus()?.request
@@ -47,10 +48,13 @@ fn the_case_reads_the_exported_files_and_the_provider_process() -> TestResult {
 fn the_case_selects_only_explicit_qualification_options() -> TestResult {
     let directory = export()?;
     for (flag, action) in [
-        ("--cancel", ExecuteAction::Cancel),
-        ("--fail-input", ExecuteAction::FailInput),
+        ("--cancel", ExecuteAction::Signed(SignedCase::Cancel)),
+        ("--fail-input", ExecuteAction::Signed(SignedCase::FailInput)),
         ("--provider-death", ExecuteAction::ProviderDeath),
-        ("--signal-adapter", ExecuteAction::SignalAdapter),
+        (
+            "--signal-adapter",
+            ExecuteAction::Signed(SignedCase::SignalAdapter),
+        ),
     ] {
         let mut arguments = arguments(directory.path(), "4242");
         arguments.push(flag.into());

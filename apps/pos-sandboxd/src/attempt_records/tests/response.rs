@@ -407,6 +407,24 @@ fn a_qualified_completed_response_is_reissued_with_a_tme2_successor() -> TestRes
     assert!(original.runtime_timeout().is_none());
     assert!(original.fields().previous_termination_digest.is_none());
 
+    #[cfg(feature = "test-support")]
+    {
+        let root = tempfile::tempdir()?;
+        first.export_qualification(root.path())?;
+        let unit = crate::TransientServiceUnitName::from_attempt_id(ATTEMPT)?;
+        let directory = root.path().join(unit.attempt_component());
+        let ready = LauncherReady::from_canonical_cbor(&std::fs::read(directory.join("ready1"))?)?;
+        let release =
+            pos_reference::sandbox_provider_protocol::ExecutionRelease::from_canonical_cbor(
+                &std::fs::read(directory.join("release1"))?,
+            )?;
+        assert_eq!(ready.digest, release.fields().ready1_digest);
+        assert_eq!(
+            first.response().release,
+            Some(release.to_canonical_cbor()?.as_slice())
+        );
+    }
+
     let transfer = timed_out_transfer();
     let foreign_signer = KeyFileRuntimeSigner::from_signing_key(
         ed25519_dalek::SigningKey::from_bytes(&[7; 32]),

@@ -6,7 +6,9 @@ use crate::{
     AdmittedRuntimeKey, AttemptLimitEventSource, CgroupRoot, KeyFileRuntimeSigner, ObservedUnit,
     TransientServiceUnitName,
 };
-use pos_reference::sandbox_provider_protocol::{ExecutionReleaseFields, SandboxExecutionMode};
+use pos_reference::sandbox_provider_protocol::{
+    AttemptEvidenceProfile, ExecutionReleaseFields, SandboxExecutionMode,
+};
 use std::io::Write as _;
 use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
@@ -17,6 +19,7 @@ use tokio::sync::Notify;
 use zbus::{fdo, OwnedObjectPath};
 
 const UNIT: &str = "/org/freedesktop/systemd1/unit/capture";
+const ACTIVATED_MICROS: u64 = 1_234_567;
 pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
 
 #[derive(Default)]
@@ -102,6 +105,7 @@ impl Phase {
 struct Unit {
     phase: Phase,
     settled_invocation: [u8; 16],
+    activated_micros: u64,
 }
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
@@ -128,6 +132,11 @@ impl Unit {
     #[zbus(property, name = "ActiveExitTimestampMonotonic")]
     fn active_exit(&self) -> u64 {
         self.phase.active_exit().unwrap_or_default()
+    }
+
+    #[zbus(property, name = "ActiveEnterTimestampMonotonic")]
+    fn activated_at(&self) -> u64 {
+        self.activated_micros
     }
 }
 
@@ -284,8 +293,7 @@ fn cgroup_fixture(
         started.unit_name().clone(),
         OwnedObjectPath::try_from(UNIT)?,
         "/attempt".to_owned(),
-    )?
-    .invoked(INVOCATION))
+    )?)
 }
 
 fn released(observed: ObservedUnit) -> TestResult<ReleaseOutcome> {
@@ -441,6 +449,7 @@ pub(crate) async fn terminal_fixture(
         active_exit: runtime_timeout.then(|| Arc::new(AtomicU64::new(0))),
     };
     let unit = Unit {
+        activated_micros: ACTIVATED_MICROS,
         phase: phase.clone(),
         settled_invocation,
     };
@@ -470,7 +479,7 @@ pub(crate) async fn terminal_fixture(
     let started =
         SystemdVerifiedStart::for_test(TransientServiceUnitName::from_attempt_id(ATTEMPT)?, UNIT)?;
     let root = tempfile::tempdir()?;
-    let cgroup = cgroup_fixture(root.path(), pid, &started)?;
+    let cgroup = cgroup_fixture(root.path(), pid, &started)?.invoked(INVOCATION);
     let metadata = std::fs::metadata(format!("/proc/{pid}/exe"))?;
     let launcher = LauncherFacts {
         path: String::new(),
@@ -504,6 +513,56 @@ pub(crate) async fn terminal_fixture(
             unpinned,
         },
     })
+}
+
+#[tokio::test]
+async fn a_qualified_start_requires_a_running_witness_before_release() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        processes,
+        ..
+    } = terminal_fixture([0x22; 16], true).await?;
+    let started = started.with_profile_for_test(AttemptEvidenceProfile::SystemdTerminalHold);
+    let unbound_root = tempfile::tempdir()?;
+    let unbound = cgroup_fixture(unbound_root.path(), processes.helper.0.id(), &started)?;
+    assert!(matches!(
+        crate::UnitHost::release_evidence(&manager, &started, &unbound).await,
+        Err(crate::SystemdTransientUnitTransportError::InvocationIdMalformed)
+    ));
+    let before = crate::launcher::clock::monotonic_ns()?;
+    let (activated, resources) =
+        crate::UnitHost::release_evidence(&manager, &started, &cgroup).await?;
+    let after = crate::launcher::clock::monotonic_ns()?;
+    let running = resources.running().ok_or("missing running witness")?;
+    assert_eq!(activated, ACTIVATED_MICROS * 1_000);
+    assert_eq!(resources.activated_monotonic_ns(), activated);
+    assert!(before <= running.started_at.get());
+    assert!(running.started_at <= running.checked_at);
+    assert!(running.checked_at.get() <= after);
+    assert_eq!(
+        resources.baseline().cgroup_identity(),
+        resources.effective().cgroup_identity()
+    );
+    let exit = processes
+        .phase
+        .active_exit
+        .as_ref()
+        .ok_or("missing runtime phase")?;
+    exit.store(1, Ordering::Release);
+    assert!(matches!(
+        crate::UnitHost::release_evidence(&manager, &started, &cgroup).await,
+        Err(crate::SystemdTransientUnitTransportError::NoRunningTimeoutWitness)
+    ));
+    processes.phase.settled.store(true, Ordering::Release);
+    assert!(matches!(
+        crate::UnitHost::release_evidence(&manager, &started, &cgroup).await,
+        Err(crate::SystemdTransientUnitTransportError::RunningTimeout(
+            SystemdUnitResultError::InvocationMismatch
+        ))
+    ));
+    Ok(())
 }
 
 #[tokio::test]

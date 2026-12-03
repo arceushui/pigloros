@@ -74,10 +74,15 @@ struct ExecuteCase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExecuteAction {
+    Signed(SignedCase),
+    ProviderDeath,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SignedCase {
     Run,
     Cancel,
     FailInput,
-    ProviderDeath,
     SignalAdapter,
 }
 
@@ -108,11 +113,7 @@ fn parse_arguments(
     let [directory, main_pid, options @ ..] = arguments else {
         return Err(ConformanceError::ExecuteUsage);
     };
-    let action = match options {
-        [] => ExecuteAction::Run,
-        [flag] => ExecuteAction::from_flag(flag).ok_or(ConformanceError::ExecuteUsage)?,
-        _ => return Err(ConformanceError::ExecuteUsage),
-    };
+    let action = ExecuteAction::parse(options)?;
     let main_pid = main_pid
         .to_str()
         .and_then(|text| text.parse().ok())
@@ -121,17 +122,27 @@ fn parse_arguments(
 }
 
 impl ExecuteAction {
+    fn parse(options: &[OsString]) -> Result<Self, ConformanceError> {
+        match options {
+            [] => Ok(Self::Signed(SignedCase::Run)),
+            [flag] => Self::from_flag(flag).ok_or(ConformanceError::ExecuteUsage),
+            _ => Err(ConformanceError::ExecuteUsage),
+        }
+    }
+
     fn from_flag(flag: &OsString) -> Option<Self> {
         [
-            ("--cancel", Self::Cancel),
-            ("--fail-input", Self::FailInput),
+            ("--cancel", Self::Signed(SignedCase::Cancel)),
+            ("--fail-input", Self::Signed(SignedCase::FailInput)),
             ("--provider-death", Self::ProviderDeath),
-            ("--signal-adapter", Self::SignalAdapter),
+            ("--signal-adapter", Self::Signed(SignedCase::SignalAdapter)),
         ]
         .into_iter()
         .find_map(|(name, action)| (flag == name).then_some(action))
     }
+}
 
+impl SignedCase {
     const fn report_marker(self) -> Option<&'static str> {
         match self {
             Self::Cancel => Some("cancel\tcancelled-and-cleaned"),
@@ -159,7 +170,7 @@ pub(super) fn run_execute(
 ) -> Result<(), ConformanceError> {
     let case = ExecuteCase::from_arguments(arguments)?;
     if crate::QUALIFY_TERMINAL_EVIDENCE {
-        QualifiedExecute::admit(case)?.write_report(report)
+        QualifiedExecute::admit(&case)?.write_report(case, report)
     } else {
         run_historical(case, report)
     }
@@ -172,7 +183,7 @@ fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
 }
 
 fn run_historical(case: ExecuteCase, report: &mut impl Write) -> Result<(), ConformanceError> {
-    if case.action != ExecuteAction::Run {
+    if case.action != ExecuteAction::Signed(SignedCase::Run) {
         return Err(refused(
             "the selected case requires the qualified evidence profile",
         ));
@@ -200,14 +211,13 @@ fn run_historical(case: ExecuteCase, report: &mut impl Write) -> Result<(), Conf
 }
 
 struct QualifiedExecute {
-    case: ExecuteCase,
     admitted: AdmittedSelectorProvider,
     grant: GuestCommitment,
     client: GuestProviderClient,
 }
 
 impl QualifiedExecute {
-    fn admit(case: ExecuteCase) -> Result<Self, ConformanceError> {
+    fn admit(case: &ExecuteCase) -> Result<Self, ConformanceError> {
         let admitted = admit_provider()?;
         let grant = GuestProviderClient::commitment(
             &admitted,
@@ -216,45 +226,67 @@ impl QualifiedExecute {
             unix_seconds(),
         )
         .map_err(refused)?;
-        let client = if case.action == ExecuteAction::Cancel {
+        let client = if case.action == ExecuteAction::Signed(SignedCase::Cancel) {
             GuestProviderClient::for_admitted_provider_with_control(&admitted, case.main_pid)
         } else {
             GuestProviderClient::for_admitted_provider(&admitted, case.main_pid)
         }
         .map_err(refused)?;
         Ok(Self {
-            case,
             admitted,
             grant,
             client,
         })
     }
 
-    fn write_report(self, report: &mut impl Write) -> Result<(), ConformanceError> {
-        let pid = u32::try_from(self.case.main_pid.get()).map_err(refused)?;
+    fn write_report(
+        self,
+        case: ExecuteCase,
+        report: &mut impl Write,
+    ) -> Result<(), ConformanceError> {
+        let pid = u32::try_from(case.main_pid.get()).map_err(refused)?;
         let job = GuestExecuteJob {
-            evaluation: &self.case.evaluation,
-            spx1: &self.case.spx1,
+            evaluation: &case.evaluation,
+            spx1: &case.spx1,
         };
-        let mut input = Cursor::new(self.case.input);
-        if self.case.action == ExecuteAction::ProviderDeath {
-            let lines = provider_death::execute(
-                &self.client,
-                self.admitted.provider(),
-                &self.grant,
-                &job,
-                &mut input,
-                pid,
-            )?;
-            return lines.iter().try_for_each(|line| report_line(report, line));
+        let input = Cursor::new(case.input);
+        match case.action {
+            ExecuteAction::ProviderDeath => self.write_interruption(&job, input, pid, report),
+            ExecuteAction::Signed(action) => self.write_signed(&job, input, pid, action, report),
         }
+    }
 
-        let action = self.case.action;
+    fn write_interruption(
+        &self,
+        job: &GuestExecuteJob<'_>,
+        mut input: Cursor<Vec<u8>>,
+        pid: u32,
+        report: &mut impl Write,
+    ) -> Result<(), ConformanceError> {
+        let lines = provider_death::execute(
+            &self.client,
+            self.admitted.provider(),
+            &self.grant,
+            job,
+            &mut input,
+            pid,
+        )?;
+        lines.iter().try_for_each(|line| report_line(report, line))
+    }
+
+    fn write_signed(
+        &self,
+        job: &GuestExecuteJob<'_>,
+        input: Cursor<Vec<u8>>,
+        pid: u32,
+        action: SignedCase,
+        report: &mut impl Write,
+    ) -> Result<(), ConformanceError> {
         let mut execution = run_signed(
             &self.client,
             self.admitted.provider(),
             &self.grant,
-            &job,
+            job,
             input,
             action,
         )?;
@@ -275,18 +307,18 @@ fn run_signed(
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
     mut input: Cursor<Vec<u8>>,
-    action: ExecuteAction,
+    action: SignedCase,
 ) -> Result<GuestExecution, ConformanceError> {
     match action {
-        ExecuteAction::Cancel => cancel::execute(client, admitted, grant, job, &mut input),
-        ExecuteAction::FailInput => input_failure::execute(client, admitted, grant, job, input),
-        ExecuteAction::SignalAdapter => {
+        SignedCase::Cancel => cancel::execute(client, admitted, grant, job, &mut input),
+        SignedCase::FailInput => input_failure::execute(client, admitted, grant, job, input),
+        SignedCase::SignalAdapter => {
             released::execute(client, admitted, grant, job, &mut input, |process, _, _| {
                 process.signal_qualification_kill().map_err(refused)
             })
             .map(|(execution, (), _)| execution)
         }
-        ExecuteAction::Run => client
+        SignedCase::Run => client
             .execute_when_open(
                 admitted,
                 grant,
@@ -296,16 +328,13 @@ fn run_signed(
                 EXECUTE_WINDOW,
             )
             .map_err(refused),
-        ExecuteAction::ProviderDeath => {
-            Err(refused("provider death has no signed terminal response"))
-        }
     }
 }
 
 fn write_verified_report(
     execution: &mut GuestExecution,
     verified: Vec<String>,
-    action: ExecuteAction,
+    action: SignedCase,
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     execution

@@ -60,20 +60,24 @@ pub(super) fn wait_for_adapter(
 ) -> Result<MainProcess, ConformanceError> {
     let runtime = crate::packaged_conformance::runtime()?;
     runtime.block_on(async {
-        tokio::time::timeout(RELEASE_WINDOW, async {
-            let transport = SystemdTransientUnitTransport::connect_system()
-                .await
-                .map_err(refused)?;
-            loop {
-                if let Some(process) = adapter_is_main_process(&transport, unit).await {
-                    return Ok(process);
-                }
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .map_err(|_| refused("the released adapter did not appear in its attempt unit"))?
+        tokio::time::timeout(RELEASE_WINDOW, poll_for_adapter(unit))
+            .await
+            .map_err(|_| refused("the released adapter did not appear in its attempt unit"))?
     })
+}
+
+async fn poll_for_adapter(
+    unit: &TransientServiceUnitName,
+) -> Result<MainProcess, ConformanceError> {
+    let transport = SystemdTransientUnitTransport::connect_system()
+        .await
+        .map_err(refused)?;
+    loop {
+        if let Some(process) = adapter_is_main_process(&transport, unit).await {
+            return Ok(process);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 /// Bracket the retained process descriptor by reads of the same unit invocation.
@@ -81,16 +85,30 @@ async fn adapter_is_main_process(
     transport: &SystemdTransientUnitTransport,
     unit: &TransientServiceUnitName,
 ) -> Option<MainProcess> {
+    let identity = unit_identity(transport, unit).await?;
+    let process = MainProcess::open(identity.1).ok()?;
+    if !running_adapter(&process)? {
+        return None;
+    }
+    let latest = unit_identity(transport, unit).await;
+    latest
+        .filter(|current| *current == identity)
+        .map(|_| process)
+}
+
+async fn unit_identity(
+    transport: &SystemdTransientUnitTransport,
+    unit: &TransientServiceUnitName,
+) -> Option<([u8; 16], u32)> {
     let invocation = transport.invocation_id(unit).await.ok()?;
     let pid = transport.main_pid(unit).await.ok()?;
-    let process = MainProcess::open(pid).ok()?;
+    (invocation != [0; 16]).then_some((invocation, pid))
+}
+
+fn running_adapter(process: &MainProcess) -> Option<bool> {
     let executable = process.executable().ok()?;
     let image = crate::launcher::process_identity::descriptor_identity(executable)?;
     let adapter = process.adapter(ADAPTER_PATH).ok()?;
-    if image != adapter || invocation == [0; 16] || !process.catches_termination().ok()? {
-        return None;
-    }
-    let same_pid = transport.main_pid(unit).await.ok()? == pid;
-    let same_invocation = transport.invocation_id(unit).await.ok()? == invocation;
-    (same_pid && same_invocation).then_some(process)
+    let termination_handler = process.catches_termination().ok()?;
+    Some((image, termination_handler) == (adapter, true))
 }

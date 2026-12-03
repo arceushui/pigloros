@@ -92,33 +92,29 @@ struct RuntimeTarget {
 impl RuntimeTarget {
     fn anchor(pid: u32, expected_digest: [u8; 32]) -> Result<Self, ConformanceError> {
         let identity = observe_runtime()?;
-        if identity.pid != pid {
-            return Err(refused("the staged runtime unit has a different MainPID"));
-        }
+        identity.require_pid(pid)?;
         let process = MainProcess::open(pid).map_err(refused)?;
-        let mut executable = process.executable().map_err(refused)?;
-        let metadata = executable.metadata()?;
-        let mut digest = blake3::Hasher::new();
-        io::copy(&mut executable, &mut digest)?;
-        if digest.finalize().as_bytes() != &expected_digest || observe_runtime()? != identity {
-            return Err(refused(
-                "the runtime does not match its authenticated installation",
-            ));
-        }
-        Ok(Self {
+        let executable = installed_executable(&process, expected_digest)?;
+        let target = Self {
             process,
             identity,
-            executable: (metadata.dev(), metadata.ino()),
-        })
+            executable,
+        };
+        target.confirm_current().map(|()| target)
+    }
+
+    fn confirm_current(&self) -> Result<(), ConformanceError> {
+        let executable = self.process.executable().map_err(refused)?.metadata()?;
+        let identity = observe_runtime()?;
+        if ((executable.dev(), executable.ino()), &identity) == (self.executable, &self.identity) {
+            Ok(())
+        } else {
+            Err(refused("the staged runtime changed before interruption"))
+        }
     }
 
     fn interrupt(self, exchange_finished: &AtomicBool) -> Result<Instant, ConformanceError> {
-        let executable = self.process.executable().map_err(refused)?.metadata()?;
-        if self.executable != (executable.dev(), executable.ino())
-            || observe_runtime()? != self.identity
-        {
-            return Err(refused("the staged runtime changed before interruption"));
-        }
+        self.confirm_current()?;
         let interrupted_at = Instant::now();
         if exchange_finished.load(Ordering::Acquire) {
             return Err(refused(
@@ -130,11 +126,38 @@ impl RuntimeTarget {
     }
 }
 
+fn installed_executable(
+    process: &MainProcess,
+    expected_digest: [u8; 32],
+) -> Result<(u64, u64), ConformanceError> {
+    let mut executable = process.executable().map_err(refused)?;
+    let metadata = executable.metadata()?;
+    let mut digest = blake3::Hasher::new();
+    io::copy(&mut executable, &mut digest)?;
+    if digest.finalize().as_bytes() == &expected_digest {
+        Ok((metadata.dev(), metadata.ino()))
+    } else {
+        Err(refused(
+            "the runtime does not match its authenticated installation",
+        ))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct ManagerIdentity {
     path: OwnedObjectPath,
     pid: u32,
-    invocation: Vec<u8>,
+    invocation: [u8; 16],
+}
+
+impl ManagerIdentity {
+    fn require_pid(&self, pid: u32) -> Result<(), ConformanceError> {
+        if self.pid == pid {
+            Ok(())
+        } else {
+            Err(refused("the staged runtime unit has a different MainPID"))
+        }
+    }
 }
 
 fn observe_runtime() -> Result<ManagerIdentity, ConformanceError> {
@@ -151,37 +174,83 @@ async fn read_runtime() -> Result<ManagerIdentity, ConformanceError> {
         .map_err(refused)?;
     let connection = transport.connection();
     let manager = ManagerProxy::new(connection).await.map_err(refused)?;
-    let name = RUNTIME_UNIT.to_owned();
-    let path = manager.get_unit(name.clone()).await.map_err(refused)?;
-    let unit = UnitProxy::builder(connection)
-        .path(path.clone())
-        .cache_properties(CacheProperties::No)
-        .build()
+    let path = manager
+        .get_unit(RUNTIME_UNIT.to_owned())
         .await
         .map_err(refused)?;
-    let service = ServiceProxy::builder(connection)
-        .path(path.clone())
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(refused)?;
-    let invocation = unit.invocation_id().await.map_err(refused)?;
-    let pid = service.main_pid().await.map_err(refused)?;
-    if pid == 0
-        || invocation.len() != 16
-        || invocation == [0; 16]
-        || unit.active_state().await.map_err(refused)? != "active"
-        || service.main_pid().await.map_err(refused)? != pid
-        || unit.invocation_id().await.map_err(refused)? != invocation
-        || manager.get_unit(name).await.map_err(refused)? != path
-    {
-        return Err(refused(
-            "the staged runtime service is not the same active invocation",
-        ));
+    let proxies = RuntimeProxies::new(connection, &path).await?;
+    let identity = proxies.stable_identity(&manager, path).await;
+    identity
+}
+
+struct RuntimeProxies<'a> {
+    unit: UnitProxy<'a>,
+    service: ServiceProxy<'a>,
+}
+
+impl<'a> RuntimeProxies<'a> {
+    async fn new(
+        connection: &'a zbus::Connection,
+        path: &OwnedObjectPath,
+    ) -> Result<Self, ConformanceError> {
+        let unit = UnitProxy::builder(connection)
+            .path(path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(refused)?;
+        let service = ServiceProxy::builder(connection)
+            .path(path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(refused)?;
+        Ok(Self { unit, service })
     }
-    Ok(ManagerIdentity {
-        path,
-        pid,
-        invocation,
-    })
+
+    async fn sample(&self) -> Result<(u32, [u8; 16], String), ConformanceError> {
+        let invocation = self.unit.invocation_id().await.map_err(refused)?;
+        let invocation = invocation
+            .try_into()
+            .map_err(|_| refused("malformed runtime invocation ID"))?;
+        let pid = self.service.main_pid().await.map_err(refused)?;
+        let active = self.unit.active_state().await.map_err(refused)?;
+        Ok((pid, invocation, active))
+    }
+
+    async fn stable_identity(
+        &self,
+        manager: &ManagerProxy<'_>,
+        path: OwnedObjectPath,
+    ) -> Result<ManagerIdentity, ConformanceError> {
+        let first = self.sample().await?;
+        let last = self.sample().await?;
+        let current_path = manager
+            .get_unit(RUNTIME_UNIT.to_owned())
+            .await
+            .map_err(refused)?;
+        if (&first, &path) != (&last, &current_path) {
+            return Err(refused("the staged runtime service changed invocation"));
+        }
+        let (pid, invocation, active) = first;
+        require_active_invocation(pid, invocation, &active).map(|()| ManagerIdentity {
+            path,
+            pid,
+            invocation,
+        })
+    }
+}
+
+fn require_active_invocation(
+    pid: u32,
+    invocation: [u8; 16],
+    active: &str,
+) -> Result<(), ConformanceError> {
+    if pid != 0 && invocation != [0; 16] && active == "active" {
+        Ok(())
+    } else {
+        Err(refused(
+            "the staged runtime service has no active invocation",
+        ))
+    }
 }

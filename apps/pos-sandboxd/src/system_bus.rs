@@ -322,6 +322,12 @@ impl SystemdVerifiedStart {
             profile: AttemptEvidenceProfile::Historical,
         })
     }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) const fn with_profile_for_test(mut self, profile: AttemptEvidenceProfile) -> Self {
+        self.profile = profile;
+        self
+    }
 }
 
 impl crate::RequestedConfiguration for SystemdVerifiedStart {
@@ -525,6 +531,7 @@ impl SystemdTransientUnitTransport {
     #[cfg(any(
         test,
         all(
+            target_os = "linux",
             feature = "test-support",
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
