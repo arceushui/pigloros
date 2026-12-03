@@ -39,6 +39,7 @@ use crate::community::MemoryCommunityDomainV1;
 use crate::community::{
     CommunityAdministrativeOperationV1, CommunityAdministrativeRequestV1, CommunityDomainBindingV1,
     CommunityInitializationInstallationV1, CommunityInitializeFormV1, CommunityInitializerOwnerV1,
+    CommunityLifecycleAuthorityV1, CommunityMetadataAuthorityV1,
 };
 use crate::community_initialization_fixture::{
     hash, profile_until, target, trusted_store, Bootstrapped, Fallible, Roster, World, DATA_LEAF,
@@ -80,9 +81,48 @@ fn request(
     )?)
 }
 
+fn call_of<'a>(
+    profile: &CommunityDurableProfileV1<'_>,
+    operation: [u8; 16],
+    credential: &'a [u8],
+    member_leaves: &'a [Hash],
+) -> CommunityInitializeCallV1<'a> {
+    CommunityInitializeCallV1 {
+        credential,
+        form: form(profile, operation),
+        administrative_leaf: DATA_LEAF,
+        initializer_leaves: &[DATA_LEAF],
+        member_leaves,
+    }
+}
+
+fn context_of<'a>(
+    profile: &'a CommunityDurableProfileV1<'_>,
+    policy: &'a CommunityMetadataPolicyV1,
+    owner: &'a CommunityInitializerOwnerV1,
+) -> CommunityInitializationContextV1<'a> {
+    CommunityInitializationContextV1 {
+        installation: CommunityInitializationInstallationV1 {
+            store_incarnation: INCARNATION,
+            profile,
+            native_profile_digest: NATIVE_PROFILE,
+            installed_owner_catalogue_digest: hash(0x62),
+            installation_id: [0x63; 16],
+            state_limit_bytes: &STATE_LIMITS,
+        },
+        binding: CommunityDomainBindingV1 {
+            metadata_policy: policy,
+            installed_catalogue_digest: INSTALLED_CATALOGUE,
+            native_profile_digest: NATIVE_PROFILE,
+        },
+        initializer: owner,
+    }
+}
+
 struct Case {
     domain: Bootstrapped,
     state: Vec<u8>,
+    members: usize,
 }
 
 impl Case {
@@ -90,7 +130,40 @@ impl Case {
         Ok(Self {
             domain: Bootstrapped::new(&SEAL, roster, admit, true)?,
             state: roster.state.clone(),
+            members: 2,
         })
+    }
+
+    /// Run `run` with the installed composition and the call for `operation`.
+    fn with_call<T>(
+        &mut self,
+        profile: &CommunityDurableProfileV1<'_>,
+        operation: [u8; 16],
+        run: impl FnOnce(
+            &mut MemoryCommunityDomainV1,
+            CommunityInitializationContextV1<'_>,
+            &mut CommunityLifecycleAuthorityV1,
+            &mut CommunityMetadataAuthorityV1,
+            CommunityInitializeCallV1<'_>,
+        ) -> T,
+    ) -> Fallible<T> {
+        let credential = self.domain.world.credential(request(profile, operation)?)?;
+        let owner = CommunityInitializerOwnerV1::new(
+            &SEAL,
+            profile,
+            vec![Zeroizing::new(self.state.clone()); 2],
+        )?;
+        let policy = CommunityMetadataPolicyV1::new(*self.domain.policy.as_input())?;
+        let context = context_of(profile, &policy, &owner);
+        let member_leaves = vec![DATA_LEAF; self.members];
+        let world = &mut self.domain.world;
+        Ok(run(
+            &mut world.domain,
+            context,
+            &mut world.authority,
+            &mut self.domain.metadata,
+            call_of(profile, operation, &credential, &member_leaves),
+        ))
     }
 
     /// Run every step before the writer for `operation`.
@@ -99,62 +172,28 @@ impl Case {
         profile: &CommunityDurableProfileV1<'_>,
         operation: [u8; 16],
     ) -> Fallible<Result<PreparedV1, Error>> {
-        let credential = self.domain.world.credential(request(profile, operation)?)?;
-        let owner = CommunityInitializerOwnerV1::new(
-            &SEAL,
+        self.with_call(
             profile,
-            vec![Zeroizing::new(self.state.clone()); 2],
-        )?;
-        let policy = CommunityMetadataPolicyV1::new(*self.domain.policy.as_input())?;
-        let context = CommunityInitializationContextV1 {
-            installation: CommunityInitializationInstallationV1 {
-                store_incarnation: INCARNATION,
-                profile,
-                native_profile_digest: NATIVE_PROFILE,
-                installed_owner_catalogue_digest: hash(0x62),
-                installation_id: [0x63; 16],
-                state_limit_bytes: &STATE_LIMITS,
+            operation,
+            |domain, context, authority, metadata, call| {
+                domain.prepare(&SEAL, context, authority, metadata, call)
             },
-            binding: CommunityDomainBindingV1 {
-                metadata_policy: &policy,
-                installed_catalogue_digest: INSTALLED_CATALOGUE,
-                native_profile_digest: NATIVE_PROFILE,
-            },
-            initializer: &owner,
-        };
-        let world = &mut self.domain.world;
-        Ok(world.domain.prepare(
-            &SEAL,
-            context,
-            &mut world.authority,
-            &mut self.domain.metadata,
-            CommunityInitializeCallV1 {
-                credential: &credential,
-                form: form(profile, operation),
-                administrative_leaf: DATA_LEAF,
-                initializer_leaves: &[DATA_LEAF],
-                member_leaves: &[DATA_LEAF, DATA_LEAF],
-            },
-        ))
+        )
     }
 
-    /// Prepare `operation`, check the writer bound and commit it.
+    /// The full initialize of `operation` through the public entry.
     fn initialize(
         &mut self,
         profile: &CommunityDurableProfileV1<'_>,
         operation: [u8; 16],
     ) -> Fallible<Result<CommunityInitializationReceiptV1, Error>> {
-        Ok(match self.prepare(profile, operation)? {
-            Ok(PreparedV1::Original(receipt)) => Ok(receipt),
-            Ok(PreparedV1::Staged(staged, call)) => {
-                let world = &mut self.domain.world;
-                world
-                    .authority
-                    .check_writer_bound(call, &mut world.domain)
-                    .and_then(|()| world.domain.commit(*staged))
-            }
-            Err(error) => Err(error),
-        })
+        self.with_call(
+            profile,
+            operation,
+            |domain, context, authority, metadata, call| {
+                domain.initialize(&SEAL, context, authority, metadata, call)
+            },
+        )
     }
 
     fn retained(&mut self) -> Fallible<&mut CommittedInitializationV1> {
@@ -280,6 +319,7 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
         .ok_or("the pass state must be retained")?;
     assert_eq!(floors[0].selected_head, Some(state.head));
     assert_eq!(floors[0].highest_pass_ordinal, state.highest_pass_ordinal);
+    assert_eq!(state.committed_tick, 0);
 
     let intent = metadata_key.intent().as_input();
     assert!(intent.parent_operation == CommunityArtifactOperationV1::Initialization(OPERATION));
@@ -302,6 +342,64 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
         cohort.authority_request_digest
     );
     assert_eq!(domain.store.logical_head(target())?, pos_core::Seq::ZERO);
+    Ok(())
+}
+
+#[test]
+fn an_initialize_during_another_call_gives_15_before_the_shape() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+    case.members = 1;
+    let held = case.domain.world.domain.enter_context()?;
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::OperationActive)
+    );
+    drop(held);
+    Ok(())
+}
+
+#[test]
+fn an_initialize_releases_the_guard_after_an_error_and_after_success() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+    case.members = 1;
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::InvalidBinding)
+    );
+    assert!(case.domain.world.domain.enter_context().is_ok());
+    case.members = 2;
+    case.initialize(&profile, OPERATION)??;
+    assert!(case.domain.world.domain.enter_context().is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_latched_context_gives_an_initialize_17_before_the_shape() -> TestResult {
+    let roster = Roster::release_one()?;
+    let mut case = Case::new(&roster, true)?;
+    let rows = roster.rows()?;
+    let profile = profile_until(&rows, HORIZON, hash(1), case.domain.world.catalogue)?;
+    let held = case.domain.world.domain.enter_context()?;
+    held.latch();
+    case.members = 1;
+    assert_eq!(
+        case.initialize(&profile, OPERATION)?.err(),
+        Some(Error::ContextClosed)
+    );
+    drop(held);
+    for members in [1, 2] {
+        case.members = members;
+        assert_eq!(
+            case.initialize(&profile, OPERATION)?.err(),
+            Some(Error::ContextClosed)
+        );
+    }
     Ok(())
 }
 
@@ -624,6 +722,7 @@ impl Case {
         let mut case = Self {
             domain: Bootstrapped::new(&SEAL, roster, true, false)?,
             state: roster.state.clone(),
+            members: 2,
         };
         case.domain
             .world
@@ -867,6 +966,7 @@ fn a_second_pass_state_never_replaces_the_first() -> TestResult {
             scope_rows: BTreeMap::new(),
             generations: BTreeMap::new(),
             highest_pass_ordinal: 0,
+            committed_tick: 0,
             retained: BTreeMap::new(),
         },
     );

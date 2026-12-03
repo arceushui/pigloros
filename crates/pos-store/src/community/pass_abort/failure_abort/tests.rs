@@ -802,6 +802,56 @@ fn the_unreachable_reasons_give_12_and_change_nothing() -> TestResult {
     Ok(())
 }
 
+fn no_failures() -> Input<'static> {
+    input(Reason::AuthenticatedCancellation, &[])
+}
+
+#[test]
+fn a_failure_abort_during_another_call_gives_15_before_the_shape() -> TestResult {
+    let mut scene = Scene::new(false)?;
+    let held = scene.case.domain().enter_context()?;
+    assert_eq!(
+        scene.abort(no_failures())?.err(),
+        Some(Error::OperationActive)
+    );
+    drop(held);
+    Ok(())
+}
+
+#[test]
+fn a_failure_abort_releases_the_guard_after_an_error_and_after_success() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    assert_eq!(
+        scene.abort(no_failures())?.err(),
+        Some(Error::InvalidBinding)
+    );
+    assert!(scene.case.domain().enter_context().is_ok());
+    scene.trap_abort(MEMBER_ZERO, 0x71)??;
+    assert!(scene.case.domain().enter_context().is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_latched_context_gives_a_failure_abort_17_before_the_shape() -> TestResult {
+    let mut scene = Scene::new(false)?;
+    let held = scene.case.domain().enter_context()?;
+    held.latch();
+    assert_eq!(
+        scene.abort(no_failures())?.err(),
+        Some(Error::ContextClosed)
+    );
+    drop(held);
+    assert_eq!(
+        scene.abort(no_failures())?.err(),
+        Some(Error::ContextClosed)
+    );
+    assert_eq!(
+        scene.trap_abort(MEMBER_ZERO, 0x71)?.err(),
+        Some(Error::ContextClosed)
+    );
+    Ok(())
+}
+
 /// Step 1 refuses with 3 before any clock use: the reasons that are not a
 /// failure input, no failures, and a member that is not due.
 #[test]

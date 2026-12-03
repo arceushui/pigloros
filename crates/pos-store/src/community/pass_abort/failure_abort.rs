@@ -149,6 +149,9 @@ impl MemoryCommunityDomainV1 {
     /// `Expired` registry confirmation land (ADR-129 R15.3(3)).
     ///
     /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it, both before any
+    /// other refusal. After those:
     /// In the A5.5 order: `InvalidBinding` for the shape refusals, for a
     /// pass that is not Reserved with its call live, for scope bytes that do
     /// not match the pass and for a CDP1 other than the one the pass was
@@ -161,6 +164,19 @@ impl MemoryCommunityDomainV1 {
     /// after the metadata horizon; `StaleGeneration` and `StaleFrontier` for
     /// a moved generation or head; and the codec refusals.
     pub fn abort_pass_failure(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        context: CommunityQuarantineContextV1<'_>,
+        lifecycle: &mut CommunityLifecycleAuthorityV1,
+        metadata: &mut CommunityMetadataAuthorityV1,
+        call: CommunityPassAbortFailureCallV1<'_>,
+    ) -> Result<CommunityPassAbortReceiptV1, Error> {
+        let _call = self.enter_context()?;
+        self.abort_failure_in_context(seal, context, lifecycle, metadata, call)
+    }
+
+    /// The call itself, inside the context's guard.
+    fn abort_failure_in_context(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
         context: CommunityQuarantineContextV1<'_>,
