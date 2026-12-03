@@ -1,0 +1,33 @@
+{
+  "name": "export-too-large-members",
+  "operation_id": "createExport",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-71",
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "schema_version": 1,
+      "include": [
+        "events",
+        "revisions"
+      ],
+      "external_copy_acknowledged": true
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 409,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:resource-limit-exceeded",
+      "title": "Resource limit exceeded",
+      "status": 409,
+      "detail": "subject export exceeds its bound of 1023",
+      "instance": "/v1/me/exports",
+      "code": "resource-limit-exceeded",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

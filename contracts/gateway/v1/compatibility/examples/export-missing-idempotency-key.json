@@ -1,0 +1,32 @@
+{
+  "name": "export-missing-idempotency-key",
+  "operation_id": "createExport",
+  "request": {
+    "headers": {
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "schema_version": 1,
+      "include": [
+        "events",
+        "revisions"
+      ],
+      "external_copy_acknowledged": true
+    }
+  },
+  "request_valid": false,
+  "response": {
+    "status": 400,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:invalid-request",
+      "title": "Invalid request",
+      "status": 400,
+      "detail": "missing or malformed Idempotency-Key",
+      "instance": "/v1/me/exports",
+      "code": "invalid-request",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

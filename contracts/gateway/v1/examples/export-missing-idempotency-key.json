@@ -1,19 +1,18 @@
 {
-  "name": "draft-export-without-disclosure",
+  "name": "export-missing-idempotency-key",
   "operation_id": "createExport",
   "request": {
     "headers": {
-      "Idempotency-Key": "client-1-16",
-      "content-type": "application/json"
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
     },
     "body": {
-      "preview_id": "01JC0GATEWAYW90PREV1EW0001",
+      "schema_version": 1,
       "include": [
-        "repro-manifest",
         "events",
-        "trace"
+        "revisions"
       ],
-      "external_copy_acknowledged": false
+      "external_copy_acknowledged": true
     }
   },
   "request_valid": false,
@@ -23,8 +22,8 @@
       "type": "urn:pigloros:gateway:v1:problem:invalid-request",
       "title": "Invalid request",
       "status": 400,
-      "detail": "the external-copy disclosure is not acknowledged",
-      "instance": "/v1/exports",
+      "detail": "missing or malformed Idempotency-Key",
+      "instance": "/v1/me/exports",
       "code": "invalid-request",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false

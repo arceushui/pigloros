@@ -499,3 +499,100 @@ fn recording_rejects_truncations_trailers_versions_and_oversized_records() -> Te
     );
     Ok(())
 }
+
+fn recorded(bytes: &[u8], pair: [(&Invocation, u64); 2], horizon: u64) -> Result<(), Error> {
+    Recording::validate_recorded_coverage(bytes, pass()?, &pair, horizon)
+}
+
+#[test]
+fn recorded_coverage_accepts_any_consistent_reasons() -> TestResult {
+    let first = invocation(4, 6, 0)?;
+    let second = invocation(5, 7, 5)?;
+    let due = [binding(4, 6), binding(5, 7)];
+    assert!(recorded(&encode(&fixture()?)?, [(&first, 0), (&second, 0)], 19).is_ok());
+    for (retained, omissions) in [
+        (5, Reasons::none()),
+        (4, Reasons::none().with_reason(Reason::AnnotationBudget)),
+        (0, all_reasons()),
+    ] {
+        let members = [
+            Member {
+                invocation: &first,
+                retained_annotation_count: 0,
+                omissions: Reasons::none(),
+            },
+            Member {
+                invocation: &second,
+                retained_annotation_count: retained,
+                omissions,
+            },
+        ];
+        let encoded = Recording::new(input(&due, &members)?)?.to_canonical_cbor();
+        assert!(recorded(&encoded, [(&first, 0), (&second, retained)], 19).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn recorded_coverage_refuses_what_the_invocations_decide() -> TestResult {
+    let first = invocation(4, 6, 0)?;
+    let second = invocation(5, 7, 5)?;
+    let pair = [(&first, 0), (&second, 0)];
+    let other_pass = Value::Array(vec![
+        bytes(b"CPK1"),
+        uint(1),
+        bytes(&[1; 16]),
+        bytes(&[2; 16]),
+        uint(4),
+    ]);
+    let edits: [(usize, Value); 6] = [
+        (2, bytes(&encode(&other_pass)?)),
+        (3, Value::Array(vec![])),
+        (3, Value::Array(vec![bytes(&[9; 32]); 2])),
+        (4, Value::Array(vec![bytes(&[9; 32]); 2])),
+        (5, Value::Array(vec![])),
+        (6, uint(20)),
+    ];
+    for (index, replacement) in edits {
+        let mut value = fixture()?;
+        fields(&mut value)?[index] = replacement;
+        assert_eq!(
+            recorded(&encode(&value)?, pair, 19).err(),
+            Some(Error::InvalidBinding)
+        );
+    }
+    let mut plain = encode(&fixture()?)?;
+    plain.push(0);
+    assert_eq!(
+        recorded(&plain, pair, 19).err(),
+        Some(Error::InvalidEncoding)
+    );
+    assert_eq!(
+        recorded(&encode(&fixture()?)?, pair, 20).err(),
+        Some(Error::InvalidBinding)
+    );
+    Ok(())
+}
+
+#[test]
+fn recorded_coverage_refuses_a_wrong_count_or_inconsistent_reasons() -> TestResult {
+    let first = invocation(4, 6, 0)?;
+    let second = invocation(5, 7, 5)?;
+    let rows: [(usize, Value, u64); 6] = [
+        (0, bytes(&[9; 32]), 0),
+        (1, uint(4), 0),
+        (2, uint(6), 6),
+        (2, uint(5), 5),
+        (3, Value::Array(vec![]), 0),
+        (2, uint(0), 4),
+    ];
+    for (index, replacement, count) in rows {
+        let mut value = fixture()?;
+        fields(&mut coverage_rows(&mut value)?[1])?[index] = replacement;
+        assert_eq!(
+            recorded(&encode(&value)?, [(&first, 0), (&second, count)], 19).err(),
+            Some(Error::InvalidBinding)
+        );
+    }
+    Ok(())
+}

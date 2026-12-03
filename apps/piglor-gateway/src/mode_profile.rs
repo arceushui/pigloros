@@ -622,6 +622,15 @@ impl GatewayProducedUnderV1 {
         })
     }
 
+    /// The `ProducedUnderModeProfile` entry of the binding.
+    pub(crate) fn produced_under_entry(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mode_profile_id": self.id.as_str(),
+            "mode_profile_digest": self.digest_hex,
+            "binding_epoch": self.binding_epoch.get(),
+        })
+    }
+
     /// The disclosed digest and binding epoch a provenance digest binds.
     pub(crate) const fn provenance_fields(&self) -> (&str, u64) {
         (self.digest_hex.as_str(), self.binding_epoch.get())
