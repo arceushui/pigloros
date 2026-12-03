@@ -1203,6 +1203,19 @@ mod tests {
             "DROP TABLE consent_revocation_journal",
             "DROP INDEX consent_revocation_single_pending",
             "DROP INDEX idx_events_entity_type",
+            "DROP INDEX idx_events_entity_type;
+             CREATE INDEX idx_events_entity_type ON events(timeline_id, entity_id)",
+            "DROP TABLE subject_data_append_receipts",
+            "DROP TABLE subject_data_append_receipts;
+             CREATE TABLE subject_data_append_receipts (
+                 operation_key BLOB NOT NULL PRIMARY KEY)",
+            "DROP TABLE subject_key_staging",
+            "DROP TABLE subject_key_staging;
+             CREATE TABLE subject_key_staging (
+                 owner_id TEXT NOT NULL,
+                 epoch INTEGER NOT NULL,
+                 store_file_id BLOB NOT NULL,
+                 PRIMARY KEY (owner_id, epoch))",
         ] {
             let fixture = installed_repaired(repair)?;
             assert_eq!(
