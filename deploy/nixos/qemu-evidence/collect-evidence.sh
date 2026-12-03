@@ -248,7 +248,9 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
-    cp -a -- "${qualification}/${attempt}/." "$1/execute-bundle/"
+    # The 9p evidence share assigns host ownership. The verified record bytes
+    # are independent of that ownership.
+    cp -a --no-preserve=ownership -- "${qualification}/${attempt}/." "$1/execute-bundle/"
     rm -r -- "${qualification:?}/${attempt:?}"
   fi
   journalctl --sync

@@ -588,6 +588,32 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(lines[2], "LoadCredential\t")
         self.assertEqual(len(lines), len(checker.CREDENTIAL_PROPERTIES))
 
+    def test_the_bundle_is_copied_without_changing_ownership_on_the_share(self):
+        attempt = "8" * 32
+        source = self.base / "terminal-qualification" / attempt
+        source.mkdir(parents=True)
+        encoded = bytes((0x82, 0x00, 0xF6))
+        (source / "tme2").write_bytes(encoded)
+        case = self.base / "daemon" / "pre-release-input"
+        case.mkdir(parents=True)
+
+        self.shell.stub("systemctl", "echo 42")
+        self.shell.stub("journalctl", "true")
+        self.shell.stub("pos-sandboxd-conformance", f'printf "attempt\t{attempt}\n"')
+        cp = shutil.which("cp")
+        self.assertIsNotNone(cp)
+        self.shell.stub("cp", f"""
+if [[ " $* " != *" --no-preserve=ownership "* ]]; then
+  echo 'the 9p share rejected ownership preservation' >&2
+  exit 1
+fi
+exec "{cp}" "$@"
+""")
+        self.shell.out(f'cd "{self.base}"\nexecute_case daemon/pre-release-input . 0', COLLECTOR)
+        self.assertEqual((case / "execute-bundle" / "tme2").read_bytes(), encoded)
+        self.assertFalse(source.exists())
+        self.assertTrue((case / "attempt-journal").exists())
+
     def test_the_unit_runs_an_absolute_bash_because_a_unit_path_has_none(self):
         sysctl = self.base / "fb_tunnels"
         sysctl.write_text("0\n")
