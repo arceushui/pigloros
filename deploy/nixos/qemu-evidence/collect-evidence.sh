@@ -249,7 +249,7 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
     cp -a -- "${qualification}/${attempt}/." "$1/execute-bundle/"
-    rm -r -- "${qualification}/${attempt}"
+    rm -r -- "${qualification:?}/${attempt:?}"
   fi
   journalctl --sync
   # Diagnostics for an attempt that did not complete: everything the guest logged lately.

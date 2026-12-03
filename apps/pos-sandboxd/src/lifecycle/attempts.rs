@@ -624,7 +624,7 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
         }
     }
 
-    async fn execute_barrier<B>(
+    pub(crate) async fn execute_barrier<B>(
         &self,
         mut barrier: B,
         job: ExecuteJob,

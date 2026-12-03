@@ -54,3 +54,26 @@ pub(super) fn execute(
         )
         .map_err(refused)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withholding_input_after_admission_leaves_the_staged_stream_intact() -> io::Result<()> {
+        let authenticated = Cell::new(false);
+        let mut input = WithheldInput {
+            authenticated: &authenticated,
+            staged: Cursor::new(b"input".to_vec()),
+        };
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"input");
+        authenticated.set(true);
+        input.seek(SeekFrom::Start(0))?;
+        assert_eq!(input.read(&mut [0; 5])?, 0);
+        assert_eq!(input.staged.position(), 0);
+        Ok(())
+    }
+}

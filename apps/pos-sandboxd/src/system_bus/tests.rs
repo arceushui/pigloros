@@ -1061,24 +1061,29 @@ async fn qualified_execution_keeps_an_unverified_start_without_releasing(
     let attempt = AdmittedAttempt::for_test(ATTEMPT, authority(), SandboxExecutionMode::AirGapped)?
         .with_limits(execution_limits(10_000));
     let unit = attempt.unit_name().as_str().to_owned();
-    let root = checked_root(&attempt);
+    let admitted = attempt.clone();
     let (_store, capture_store) = capture_store()?;
-    let job = ExecuteJob {
+    let steps = crate::SystemdAttemptSteps::<_, ()>::new(
+        &transport,
+        &crate::FailClosedLocalNetwork,
+        Arc::clone(&capture_store),
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    );
+    let job = |attempt| ExecuteJob {
         attempt,
         mode: crate::ModePlan::AirGapped,
-        capture_store,
+        capture_store: Arc::clone(&capture_store),
         cancel: AttemptCancel::new().signal(),
     };
+    let recheck = || Ok(checked_root(&admitted));
     let seconds = Duration::from_secs;
     let budget = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
-    let outcome = Box::pin(transport.execute_terminal_hold(
-        &mut UnreleasedBarrier,
-        &crate::FailClosedLocalNetwork,
-        job,
-        || Ok(root),
-        budget,
-    ))
-    .await;
+    let outcome =
+        Box::pin(steps.execute_barrier(UnreleasedBarrier, job(attempt), &recheck, budget)).await;
+    let duplicate =
+        Box::pin(steps.execute_barrier(UnreleasedBarrier, job(admitted.clone()), &recheck, budget))
+            .await;
+    assert!(matches!(duplicate, Err(failure) if failure.unit == UnitState::NotStarted));
     let failure = outcome.err().ok_or("unverified start was accepted")?;
     assert_eq!(failure.unit, UnitState::Killed);
     let ExecuteError::Start(start) = failure.error else {

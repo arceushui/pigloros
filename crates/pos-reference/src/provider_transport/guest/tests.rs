@@ -717,6 +717,60 @@ fn serve_execution(fixture: &TransportAdmissionFixture) -> TestResult<Served> {
     })
 }
 
+struct GrantObservedInput<'a> {
+    observed: &'a std::cell::Cell<Option<[u8; 32]>>,
+    bytes_after_grant: usize,
+    input: std::io::Cursor<&'static [u8]>,
+}
+
+impl Read for GrantObservedInput<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.input.read(out)?;
+        if self.observed.get().is_some() {
+            self.bytes_after_grant += read;
+        }
+        Ok(read)
+    }
+}
+
+impl Seek for GrantObservedInput<'_> {
+    fn seek(&mut self, at: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.input.seek(at)
+    }
+}
+
+#[test]
+fn the_authenticated_grant_observer_runs_before_the_input_transfer() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let served = serve_execution(&fixture)?;
+    let observed = std::cell::Cell::new(None);
+    let mut input = GrantObservedInput {
+        observed: &observed,
+        bytes_after_grant: 0,
+        input: std::io::Cursor::new(b"input"),
+    };
+    let grant = GuestCommitment {
+        commitment: fixture.commitment.clone(),
+        watchdog: Duration::from_secs(5),
+    };
+    let job = GuestExecuteJob {
+        evaluation: &fixture.evaluation,
+        spx1: &fixture.spx1,
+    };
+    let clock = FakeClock::default();
+    let execution = served.client.execute_observing_grant(
+        &fixture.provider,
+        &grant,
+        &job,
+        &mut input,
+        (&clock, Duration::from_secs(5)),
+        |digest| assert!(observed.replace(Some(digest)).is_none()),
+    )?;
+    assert_eq!(observed.get(), Some(execution.agr1_digest()));
+    assert_eq!(input.bytes_after_grant, b"input".len());
+    join(served)
+}
+
 #[test]
 fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
@@ -872,6 +926,7 @@ fn a_client_for_the_admitted_provider_needs_the_socket_sic1_names() -> TestResul
     let (_, admitted, _) = crate::selector::installation::tests::root_selector_fixture()?;
     let own = NonZeroU64::new(u64::from(std::process::id())).ok_or("no process id")?;
     assert!(GuestProviderClient::for_admitted_provider(&admitted, own).is_err());
+    assert!(GuestProviderClient::for_admitted_provider_with_control(&admitted, own).is_err());
     Ok(())
 }
 

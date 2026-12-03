@@ -28,7 +28,7 @@ struct Manager {
     subscribed: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
-    unpinned: Arc<AtomicBool>,
+    unpin_calls: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -56,7 +56,7 @@ impl Manager {
 
     fn unref_unit(&self, name: &str) -> fdo::Result<()> {
         require_attempt(name)?;
-        self.unpinned.store(true, Ordering::Release);
+        self.unpin_calls.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -348,7 +348,7 @@ pub(crate) struct FixtureProcesses {
     phase: Phase,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
-    unpinned: Arc<AtomicBool>,
+    unpin_calls: Arc<AtomicUsize>,
 }
 
 impl FixtureProcesses {
@@ -405,7 +405,15 @@ impl FixtureProcesses {
     }
 
     pub(crate) fn unpinned(&self) -> bool {
-        self.unpinned.load(Ordering::Acquire)
+        self.unpin_calls() != 0
+    }
+
+    pub(crate) fn unpin_calls(&self) -> usize {
+        self.unpin_calls.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn settle_for_custody(&self) {
+        self.phase.settled.store(true, Ordering::Release);
     }
 
     pub(crate) async fn observe_fallback(&mut self, limit: Duration) -> std::io::Result<Instant> {
@@ -443,7 +451,7 @@ pub(crate) async fn terminal_fixture(
     let subscribed = Arc::clone(&peer.subscribed);
     let stopped = Arc::clone(&peer.stopped);
     let stop_calls = Arc::clone(&peer.stop_calls);
-    let unpinned = Arc::clone(&peer.unpinned);
+    let unpin_calls = Arc::clone(&peer.unpin_calls);
     let phase = Phase {
         settled: Arc::new(AtomicBool::new(false)),
         active_exit: runtime_timeout.then(|| Arc::new(AtomicU64::new(0))),
@@ -510,7 +518,7 @@ pub(crate) async fn terminal_fixture(
             phase,
             stopped,
             stop_calls,
-            unpinned,
+            unpin_calls,
         },
     })
 }
