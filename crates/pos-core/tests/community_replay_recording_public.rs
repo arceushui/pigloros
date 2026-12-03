@@ -538,8 +538,15 @@ fn recorded_coverage_refuses_what_the_invocations_decide() -> TestResult {
     let first = invocation(4, 6, 0)?;
     let second = invocation(5, 7, 5)?;
     let pair = [(&first, 0), (&second, 0)];
+    let other_pass = Value::Array(vec![
+        bytes(b"CPK1"),
+        uint(1),
+        bytes(&[1; 16]),
+        bytes(&[2; 16]),
+        uint(4),
+    ]);
     let edits: [(usize, Value); 6] = [
-        (2, bytes(&[9; 32])),
+        (2, bytes(&encode(&other_pass)?)),
         (3, Value::Array(vec![])),
         (3, Value::Array(vec![bytes(&[9; 32]); 2])),
         (4, Value::Array(vec![bytes(&[9; 32]); 2])),
