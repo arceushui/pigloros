@@ -1,0 +1,36 @@
+{
+  "name": "export-exact-retry",
+  "operation_id": "createExport",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-60",
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "schema_version": 1,
+      "include": [
+        "events",
+        "revisions"
+      ],
+      "external_copy_acknowledged": true
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 202,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+      "request_id": "01JC0GATEWAYW90EXP0RT00001",
+      "operation_id": "01JC0GATEWAYW90EXP0RT00001",
+      "state": "admitted",
+      "operation_url": "/v1/me/exports/01JC0GATEWAYW90EXP0RT00001",
+      "idempotency_key_digest": "4141414141414141414141414141414141414141414141414141414141414141",
+      "bound_inputs": {
+        "cut": "4242424242424242424242424242424242424242424242424242424242424242",
+        "consent": "4343434343434343434343434343434343434343434343434343434343434343",
+        "mode_profile": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f"
+      }
+    }
+  }
+}

@@ -52,7 +52,8 @@ pub use extractor::{
     prepare_community_artifact_batch_v1, prepare_community_pass_control_batch_v1,
     CommunityArtifactBatchFormV1, CommunityArtifactBatchInputV1, CommunityArtifactBatchV1,
     CommunityArtifactRecordInputV1, CommunityControlBatchInputV1, CommunityObservationBatchInputV1,
-    CommunityPassControlBatchInputV1, CommunityRetainedSourceV1,
+    CommunityPassBatchInputV1, CommunityPassControlBatchInputV1, CommunityRetainedRecordV1,
+    CommunityRetainedSourceV1,
 };
 #[cfg(target_os = "linux")]
 pub use initialize::{

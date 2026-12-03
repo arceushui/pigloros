@@ -38,6 +38,9 @@ code currently does.
 | **Recommendation** | `pos-runtime` | The option with the strongest Match Score. The Gateway reports a toss-up when the score margin is below 20,000 micro-units and insufficient evidence when no dimension matches. |
 | **Society Signal** | `plugins/society` | A `society.signal` Event that records a value for a social dimension. |
 | **Consent Timeline** | `apps/piglor-gateway` | The host-owned Timeline that records a Local Principal's consent grants and revocations. |
+| **Subject Export** | `apps/piglor-gateway` | A pinned export of the acting subject's own data, requested with `POST /v1/me/exports` and read member by member as canonical CBOR. It is not a sealed TRX1 publication. |
+| **Export Manifest** | `apps/piglor-gateway` | Member 0 of a Subject Export (class `repro-manifest`, unsigned): lists every data member with the published inputs an offline evaluator needs. |
+| **Exports Timeline** | `apps/piglor-gateway` | The host-owned Timeline `exports` that holds one `export.request.v1` claim Event per Subject Export. Clients cannot read or write it through Gateway routes. |
 | **Erasure Host Timeline** | `apps/piglor-gateway`, `pos-runtime` | The host-owned Timeline used by the local erasure authority. Clients cannot read or write it through Gateway routes. |
 | **Prediction Ledger** | `plugins/ledger`, `apps/piglor-ledger`, `apps/piglor-gateway` | A public log of registered predictions and their evaluation results. |
 

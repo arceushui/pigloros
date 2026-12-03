@@ -1,0 +1,26 @@
+{
+  "name": "export-unauthorized",
+  "operation_id": "getExport",
+  "request": {
+    "path": {
+      "export_id": "01JC0GATEWAYW90EXP0RT00001"
+    },
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 403,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:unauthorized",
+      "title": "Unauthorized",
+      "status": 403,
+      "detail": "the Principal holds no grant for this operation",
+      "instance": "/v1/me/exports/{export_id}",
+      "code": "unauthorized",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}
