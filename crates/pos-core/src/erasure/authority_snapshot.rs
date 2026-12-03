@@ -478,12 +478,22 @@ fn effect_parts(effect: LocalOwnerEffectV1, binding: &LocalOwnerResultBindingV1)
 const fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
     match effect {
         LocalOwnerEffectV1::KeyTombstone { .. } | LocalOwnerEffectV1::ExistingTombstone(_) => "",
+        LocalOwnerEffectV1::Negative(_) => "ELNEG1",
+        LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "ELXW1",
+        LocalOwnerEffectV1::ArtifactDisposition(_)
+        | LocalOwnerEffectV1::CacheGeneration(_)
+        | LocalOwnerEffectV1::GatewayRevisionErasure(_)
+        | LocalOwnerEffectV1::ReplicaPurge(_) => owner_record_tag(effect),
+    }
+}
+
+/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect.
+const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> &'static str {
+    match effect {
         LocalOwnerEffectV1::ArtifactDisposition(_) => "ELAD1",
         LocalOwnerEffectV1::CacheGeneration(_) => "ELCG1",
         LocalOwnerEffectV1::GatewayRevisionErasure(_) => "ELGR1",
-        LocalOwnerEffectV1::Negative(_) => "ELNEG1",
-        LocalOwnerEffectV1::ReplicaPurge(_) => "ELRP1",
-        LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "ELXW1",
+        _ => "ELRP1",
     }
 }
 
