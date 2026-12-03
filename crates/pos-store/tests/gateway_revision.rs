@@ -11,7 +11,7 @@ use pos_core::{
     GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
     GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1,
     GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionStateV1,
-    ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
+    ERASED_GATEWAY_REVISION_REQUEST_DIGEST, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use tempfile::tempdir;
@@ -543,4 +543,307 @@ fn sqlite_an_incompatible_revision_table_refuses_to_open() {
         ),
         "SQLite gateway_revisions table has an incompatible schema: columns or key constraints"
     );
+}
+
+const fn permit(key: GatewayRevisionKeyV1) -> pos_core::GatewayRevisionErasurePermitV1 {
+    GatewayRevisionErasureHostV1::new().authorize_erasure(key)
+}
+
+fn tombstone_of(
+    store: &mut dyn Store,
+    subject: EntityId,
+    resource: u8,
+    request: u8,
+) -> pos_core::GatewayRevisionTombstoneV1 {
+    let record = committed(ok(
+        store.commit_gateway_revision(draft(resource, None, subject, request, request))
+    ));
+    *record.tombstone()
+}
+
+/// A first revision of `subject` in its own resource, keyed by `index`.
+fn nth_draft(index: u32, subject: EntityId) -> GatewayRevisionDraftV1 {
+    let mut resource = [0xcd; 16];
+    resource[..4].copy_from_slice(&index.to_le_bytes());
+    let mut caller = [0; 32];
+    caller[..4].copy_from_slice(&index.to_le_bytes());
+    ok(GatewayRevisionDraftV1::try_new(
+        GatewayRevisionIdempotencyV1::new(PRINCIPAL, KIND, caller, [7; 32]),
+        resource,
+        None,
+        subject,
+        [8; 32],
+        vec![9],
+    ))
+}
+
+fn nth_key(index: u32) -> GatewayRevisionKeyV1 {
+    nth_draft(index, EntityId::new()).key()
+}
+
+fn limit() -> u32 {
+    ok(u32::try_from(GATEWAY_REVISION_ERASURE_MAX_V1))
+}
+
+fn fill(store: &mut dyn Store, subject: EntityId, count: u32) {
+    for index in 0..count {
+        committed(ok(store.commit_gateway_revision(nth_draft(index, subject))));
+    }
+}
+
+fn assert_refused_at_the_limit(name: &str, store: &mut dyn Store, subject: EntityId) {
+    let refused = nth_draft(limit(), subject);
+    let key = refused.key();
+    assert_eq!(
+        store.commit_gateway_revision(refused),
+        Err(GatewayRevisionErrorV1::SubjectRevisionLimit),
+        "{name}"
+    );
+    assert_eq!(ok(store.load_gateway_revision(key)), None, "{name}");
+    // A retry of an admitted request is answered, and a resource that
+    // already exists is a head conflict before it is a limit.
+    assert!(
+        matches!(
+            store.commit_gateway_revision(nth_draft(0, subject)),
+            Ok(GatewayRevisionCommitV1::Replayed(_))
+        ),
+        "{name}"
+    );
+    let existing = nth_draft(0, subject).resource_id();
+    let again = ok(GatewayRevisionDraftV1::try_new(
+        GatewayRevisionIdempotencyV1::new(PRINCIPAL, KIND, [0xee; 32], [7; 32]),
+        existing,
+        None,
+        subject,
+        [8; 32],
+        vec![9],
+    ));
+    assert_eq!(
+        store.commit_gateway_revision(again),
+        Err(GatewayRevisionErrorV1::ParentNotHead),
+        "{name}"
+    );
+}
+
+fn assert_erased_keys_still_count(name: &str, store: &mut dyn Store, subject: EntityId) {
+    assert!(erase(store, nth_draft(0, subject).key()).is_ok(), "{name}");
+    assert_eq!(
+        store.commit_gateway_revision(nth_draft(limit() + 1, subject)),
+        Err(GatewayRevisionErrorV1::SubjectRevisionLimit),
+        "{name}"
+    );
+    committed(ok(
+        store.commit_gateway_revision(nth_draft(limit() + 2, EntityId::new()))
+    ));
+}
+
+#[test]
+fn a_subject_holds_at_most_the_maximum_number_of_revision_keys() {
+    assert_eq!(limit(), 4_096);
+    let subject = EntityId::new();
+    for (name, mut store) in stores() {
+        fill(store.as_mut(), subject, limit());
+        assert_refused_at_the_limit(name, store.as_mut(), subject);
+        assert_erased_keys_still_count(name, store.as_mut(), subject);
+    }
+}
+
+/// Revisions of `subject` out of key order: Preference resource 2, then 1
+/// with a second revision, then an `OptionSpec`, then a foreign subject.
+fn seed_listing(store: &mut dyn Store, subject: EntityId) {
+    committed(ok(
+        store.commit_gateway_revision(draft(2, None, subject, 1, 1))
+    ));
+    committed(ok(
+        store.commit_gateway_revision(draft(1, None, subject, 2, 2))
+    ));
+    committed(ok(store.commit_gateway_revision(draft(
+        1,
+        Some(1),
+        subject,
+        3,
+        3,
+    ))));
+    committed(ok(store.commit_gateway_revision(draft_of(
+        GatewayRevisionIdempotencyV1::new(
+            PRINCIPAL,
+            GatewayRevisionKindV1::OptionSpec,
+            [4; 32],
+            [4; 32],
+        ),
+        1,
+        None,
+        subject,
+    ))));
+    committed(ok(store.commit_gateway_revision(draft(
+        9,
+        None,
+        EntityId::new(),
+        5,
+        5,
+    ))));
+}
+
+#[test]
+fn a_subjects_keys_are_listed_in_key_order_erased_ones_included_and_bounded() {
+    let subject = EntityId::new();
+    let option =
+        GatewayRevisionKeyV1::new(GatewayRevisionKindV1::OptionSpec, [1; 16], NonZeroU64::MIN);
+    let all = [key(1, 1), key(1, 2), key(2, 1), option];
+    for (name, mut store) in stores() {
+        seed_listing(store.as_mut(), subject);
+        assert!(erase(store.as_mut(), key(1, 1)).is_ok(), "{name}");
+        for (maximum, expected) in [(usize::MAX, 4), (4, 4), (3, 4), (2, 3), (0, 1)] {
+            assert_eq!(
+                ok(store.gateway_revisions_of_subject(subject, maximum)),
+                all[..expected].to_vec(),
+                "{name} {maximum}"
+            );
+        }
+        assert_eq!(
+            ok(store.gateway_revisions_of_subject(EntityId::new(), 9)),
+            Vec::new(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_batch_erasure_answers_each_permit_like_a_single_erasure() {
+    let subject = EntityId::new();
+    for (name, mut store) in stores() {
+        let first = tombstone_of(store.as_mut(), subject, 1, 1);
+        let second = tombstone_of(store.as_mut(), subject, 2, 2);
+        assert_eq!(erase(store.as_mut(), key(1, 1)), Ok(Some(first)), "{name}");
+        let permits = [key(1, 1), key(2, 1), key(5, 1), key(2, 1)].map(permit);
+        assert_eq!(
+            store.erase_gateway_revisions(permits.into()),
+            Ok(vec![Some(first), Some(second), None, Some(second)]),
+            "{name}"
+        );
+        assert_eq!(
+            ok(store.load_gateway_revision(key(2, 1))),
+            Some(GatewayRevisionStateV1::Erased(second)),
+            "{name}"
+        );
+        assert_eq!(
+            store.erase_gateway_revisions(Vec::new()),
+            Ok(Vec::new()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_batch_erasure_names_at_most_the_maximum_number_of_permits() {
+    for (name, mut store) in stores() {
+        let within = (0..limit()).map(|index| permit(nth_key(index))).collect();
+        assert_eq!(
+            store
+                .erase_gateway_revisions(within)
+                .map(|erased| erased.len()),
+            Ok(GATEWAY_REVISION_ERASURE_MAX_V1),
+            "{name}"
+        );
+        let beyond = (0..=limit()).map(|index| permit(nth_key(index))).collect();
+        assert_eq!(
+            store.erase_gateway_revisions(beyond),
+            Err(GatewayRevisionErrorV1::InvalidRecord),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn sqlite_a_batch_erasure_is_all_or_nothing() {
+    let directory = ok(tempdir());
+    let path = directory.path().join("batch.db");
+    let subject = EntityId::new();
+    let mut store = open_file(&path);
+    bind(&mut store);
+    tombstone_of(&mut store, subject, 1, 1);
+    tombstone_of(&mut store, subject, 2, 2);
+    execute(
+        &path,
+        "UPDATE gateway_revisions SET mode_profile_id = 'Not Canonical' WHERE content = x'0202'",
+    );
+    assert_eq!(
+        store.erase_gateway_revisions(vec![permit(key(1, 1)), permit(key(2, 1))]),
+        Err(GatewayRevisionErrorV1::InvalidRecord)
+    );
+    assert!(matches!(
+        ok(store.load_gateway_revision(key(1, 1))),
+        Some(GatewayRevisionStateV1::Present(_))
+    ));
+    execute(
+        &path,
+        "UPDATE gateway_revisions SET mode_profile_id = 'gateway-mode-local-v1';
+         CREATE TRIGGER deny_tombstone BEFORE INSERT ON gateway_revision_tombstones
+         BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+    );
+    assert_eq!(
+        store.erase_gateway_revisions(vec![permit(key(1, 1))]),
+        Err(GatewayRevisionErrorV1::Unavailable)
+    );
+    execute(&path, "DROP TABLE gateway_revision_tombstones");
+    assert_eq!(
+        store.gateway_revisions_of_subject(subject, 9),
+        Err(GatewayRevisionErrorV1::Unavailable)
+    );
+}
+
+const SUBJECT_INDEXES: [(&str, &str); 2] = [
+    ("idx_gateway_revisions_subject", "gateway_revisions"),
+    (
+        "idx_gateway_revision_tombstones_subject",
+        "gateway_revision_tombstones",
+    ),
+];
+
+fn index_count(path: &Path) -> i64 {
+    ok(ok(rusqlite::Connection::open(path)).query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_gateway_revision%_subject'",
+        [],
+        |row| row.get(0),
+    ))
+}
+
+fn open_message(path: &Path, read_only: bool) -> String {
+    let path = path.to_str().unwrap_or_default();
+    let opened = if read_only {
+        SqliteStore::open_read_only(path)
+    } else {
+        SqliteStore::open(path)
+    };
+    match opened {
+        Err(CoreError::Storage(message)) => message,
+        other => {
+            std::panic::resume_unwind(Box::new(format!("unexpected open: {:?}", other.map(drop))))
+        }
+    }
+}
+
+#[test]
+fn sqlite_the_subject_indexes_are_created_repaired_and_validated() {
+    let directory = ok(tempdir());
+    let path = directory.path().join("indexes.db");
+    drop(open_file(&path));
+    assert_eq!(index_count(&path), 2);
+    for (name, table) in SUBJECT_INDEXES {
+        let refusal = format!("SQLite index {name} is missing or has an incompatible schema");
+        execute(&path, &format!("DROP INDEX {name}"));
+        assert_eq!(open_message(&path, true), refusal);
+        drop(open_file(&path));
+        assert_eq!(index_count(&path), 2);
+        execute(
+            &path,
+            &format!("DROP INDEX {name}; CREATE INDEX {name} ON {table}(digest)"),
+        );
+        assert_eq!(open_message(&path, false), refusal);
+        execute(
+            &path,
+            &format!("DROP INDEX {name}; CREATE INDEX {name} ON {table}(subject)"),
+        );
+        drop(open_file(&path));
+    }
 }
