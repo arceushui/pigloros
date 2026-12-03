@@ -2706,6 +2706,7 @@ impl SqliteStore {
                 sqlite_schema_ddl(erasure_admissions::ERASURE_ADMISSIONS_SCHEMA_TABLES)
             ))
             .map_err(Self::into_storage_error)
+            .and_then(|()| self.prepare_gateway_revision_indexes())
             .and_then(|()| self.validate_authority_schema_and_state())
     }
 
