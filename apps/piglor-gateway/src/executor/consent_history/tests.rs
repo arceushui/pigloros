@@ -35,11 +35,13 @@ fn is_missing_timeline(result: &Read, timeline: TimelineId) -> bool {
     *found == timeline
 }
 
-fn is_command_rejected(result: &Read) -> bool {
-    let Err(StoreExecutorError::Store(CoreError::Storage(message))) = result else {
-        return false;
-    };
-    message == "erasure host command rejected"
+const fn is_containment_unavailable(result: &Read) -> bool {
+    matches!(
+        result,
+        Err(StoreExecutorError::Store(
+            CoreError::ErasureContainmentUnavailable
+        ))
+    )
 }
 
 async fn host_read(
@@ -112,7 +114,7 @@ async fn the_erasure_host_verifies_a_grant_of_the_registered_owner() -> TestResu
     };
     assert_eq!(grant_count(&items), 1);
     let unknown = host_read(OWNER, |_| TimelineId::new()).await?;
-    assert!(is_command_rejected(&unknown));
+    assert!(is_containment_unavailable(&unknown));
     Ok(())
 }
 
