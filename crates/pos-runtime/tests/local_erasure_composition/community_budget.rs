@@ -236,3 +236,45 @@ fn a_request_freezes_at_the_community_line() -> TestResult {
     );
     Ok(())
 }
+
+/// The frozen obligation set is readable through the test-support read: none
+/// before the request has a manifest, and after the freeze exactly the
+/// actor's bound community rows among the catalogued rows of this file.
+#[test]
+fn the_frozen_obligation_set_is_readable_after_the_freeze() -> TestResult {
+    let mut host = memory_host(budget_store(FIXTURE_TARGETS)?, &driver_case()?)?;
+    let request = request_of(1)?;
+    assert_eq!(
+        host.command_sender()?
+            .frozen_obligations_for_test(request)?,
+        None
+    );
+    submitted(&mut host, 1, ErasureScopeV1::PrivateSubjectData)?;
+    assert_eq!(
+        host.command_sender()?
+            .frozen_obligations_for_test(request)?,
+        None
+    );
+    driven_steps(&mut host, |step| *step == LocalErasureStepV1::Frozen)?;
+    let obligations = host
+        .command_sender()?
+        .frozen_obligations_for_test(request)?
+        .ok_or("no frozen obligations")?;
+    let digest_of = |seed| ErasureReferenceV1::from_digest(*row_digest(seed).as_bytes());
+    let universe = (1..=13).map(digest_of).collect::<Vec<_>>();
+    let frozen = obligations
+        .iter()
+        .filter(|obligation| {
+            obligation.category() == ErasureInventoryCategoryV1::Artifact
+                && obligation.target().artifact_class == ROW_CLASS
+                && universe.contains(&obligation.target().artifact_digest)
+        })
+        .map(|obligation| obligation.target().artifact_digest)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected = [1, 2, 3, 10, 11, 12]
+        .into_iter()
+        .map(digest_of)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(frozen, expected);
+    Ok(())
+}

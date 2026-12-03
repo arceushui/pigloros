@@ -67,6 +67,21 @@ impl ErasureCommandSenderV1<'_> {
             })
     }
 
+    /// The obligations frozen for `request`, in the obligation set's order,
+    /// `Ok(None)` before the request has a manifest. A read-only
+    /// `test-support` seam over the verified progress.
+    ///
+    /// # Errors
+    /// As [`Self::recorded_local_progress`].
+    #[cfg(feature = "test-support")]
+    pub fn frozen_obligations_for_test(
+        &mut self,
+        request: ErasureReferenceV1,
+    ) -> Result<Option<Vec<pos_core::ErasureObligationV1>>, ErasureHostErrorV1> {
+        self.recorded_local_progress(request)
+            .map(|progress| progress.map(|progress| progress.obligations))
+    }
+
     /// The verified progress of a request with a manifest.
     ///
     /// # Errors
