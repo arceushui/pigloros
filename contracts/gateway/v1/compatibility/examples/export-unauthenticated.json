@@ -1,0 +1,32 @@
+{
+  "name": "export-unauthenticated",
+  "operation_id": "createExport",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-63",
+      "content-type": "application/json"
+    },
+    "body": {
+      "schema_version": 1,
+      "include": [
+        "events",
+        "revisions"
+      ],
+      "external_copy_acknowledged": true
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 401,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:unauthenticated",
+      "title": "Unauthenticated",
+      "status": 401,
+      "detail": "authentication is unavailable",
+      "instance": "/v1/me/exports",
+      "code": "unauthenticated",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

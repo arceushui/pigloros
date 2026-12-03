@@ -2,7 +2,7 @@
   "claim_layer": "gateway-client-conformance",
   "case_id": "gateway-client-conformance-denied",
   "family": "denied",
-  "input_blake3_digest": "7c0d1ba1e1b585a20e4c7d47163195811b06305acdb7d22db8302f9402448080",
+  "input_blake3_digest": "2128a41765018d342abf24562da959c341f1f78242f0bb1e3580e3630b20d696",
   "status": "executed",
   "execution_result": {
     "evidence": "local-relaxation",

@@ -417,7 +417,7 @@ fn preview_not_found() -> Response {
 }
 
 /// The internal-failure arm (ADR-140 P29): nothing is described.
-fn preview_internal_failure() -> Response {
+pub(crate) fn preview_internal_failure() -> Response {
     ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR).into_response()
 }
 
@@ -455,7 +455,7 @@ fn quota_exceeded(left: Duration) -> Response {
 /// A store failure (ADR-140 P34): a host or store that cannot answer now is
 /// the Gateway's retryable `503`, which also marks a stale binding; every
 /// other store failure is the internal-failure arm.
-fn preview_store_failure(error: CoreError) -> Response {
+pub(crate) fn preview_store_failure(error: CoreError) -> Response {
     if matches!(
         error,
         CoreError::ErasureContainmentUnavailable | CoreError::ModeBindingStale

@@ -25,6 +25,10 @@ const REVISION_SEGMENT: &str = "{revision}";
 /// The route-table segment a path names a Decision Preview by: any non-empty segment. No
 /// capture fills it, as no fixture Gateway admits a preview before an EPF1 is installed (#305).
 const PREVIEW_SEGMENT: &str = "{preview}";
+/// The route-table segment a path names a subject export by: any non-empty segment.
+const EXPORT_SEGMENT: &str = "{export}";
+/// The route-table segment a path names an export member by: any non-empty segment.
+const MEMBER_SEGMENT: &str = "{member}";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,8 +197,8 @@ impl ExchangeV2 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RouteV2 {
     /// The path without its query; [`TIMELINE_SLOT`], [`ROOM_SLOT`], [`ERASURE_SLOT`] and
-    /// `{preview}` stand for one non-empty segment and `{revision}` for a positive decimal
-    /// segment.
+    /// `{preview}`, `{export}` and `{member}` stand for one non-empty segment and `{revision}`
+    /// for a positive decimal segment.
     path: &'static str,
     /// The capability an attempt must hold for the route.
     capability: &'static str,
@@ -204,7 +208,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 17] = [
+const ROUTES: [RouteV2; 20] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -258,6 +262,21 @@ const ROUTES: [RouteV2; 17] = [
     RouteV2 {
         path: "/v1/me/erasures/{erasure}",
         capability: "erasure.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/me/exports",
+        capability: "export.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/me/exports/{export}",
+        capability: "export.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/me/exports/{export}/members/{member}",
+        capability: "export.member.read",
         events: 0,
     },
     RouteV2 {
@@ -326,9 +345,13 @@ fn terminated_segments(path: &str) -> impl Iterator<Item = Option<&str>> {
 /// path only pairs with the end of the other.
 fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
     match pair {
-        (Some(TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | PREVIEW_SEGMENT), Some(segment)) => {
-            !segment.is_empty()
-        }
+        (
+            Some(
+                TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | PREVIEW_SEGMENT | EXPORT_SEGMENT
+                | MEMBER_SEGMENT,
+            ),
+            Some(segment),
+        ) => !segment.is_empty(),
         (Some(REVISION_SEGMENT), Some(segment)) => is_revision(segment),
         (template, segment) => template == segment,
     }
@@ -443,6 +466,8 @@ mod tests {
                         .replace(":room", ROOM_SLOT)
                         .replace(":erasure", ERASURE_SLOT)
                         .replace(":preview", PREVIEW_SEGMENT)
+                        .replace(":export", EXPORT_SEGMENT)
+                        .replace(":member", MEMBER_SEGMENT)
                         .replace(":revision", REVISION_SEGMENT),
                     capability.to_owned(),
                 ))
@@ -490,7 +515,7 @@ mod tests {
         assert_eq!(generator_capabilities(), capabilities);
         assert_eq!(
             ROUTES.map(RouteV2::events),
-            [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 2, 2, 0, 0, 0, 1]
+            [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1]
         );
     }
 
@@ -519,6 +544,8 @@ mod tests {
                 .replace(ROOM_SLOT, "r")
                 .replace(ERASURE_SLOT, "e")
                 .replace(PREVIEW_SEGMENT, "p")
+                .replace(EXPORT_SEGMENT, "x")
+                .replace(MEMBER_SEGMENT, "m")
                 .replace(REVISION_SEGMENT, "1");
             // A path ending in a slot names that route for any segment, so
             // its longer neighbour is a further segment.
@@ -540,6 +567,11 @@ mod tests {
             "/v1/scenario-rooms//revisions",
             "/v1/me/erasures/",
             "/v1/me/erasures/e/x",
+            "/v1/me/exports/",
+            "/v1/me/exports//members/1",
+            "/v1/me/exports/x/members/",
+            "/v1/me/exports/x/members/1/y",
+            "/v1/me/exports/x/y/1",
             "/v1/scenario-rooms/r/revisions/0",
             "/v1/scenario-rooms/r/revisions/01",
             "/v1/scenario-rooms/r/revisions/",
