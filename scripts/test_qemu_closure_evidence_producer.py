@@ -1861,7 +1861,7 @@ HARDENING_MOUNT_POINTS = {
     "ProtectKernelModules": (), "ProtectKernelLogs": ("dev", "proc"), "ProtectClock": (),
     "ProtectHostname": (), "ProtectProc": ("proc",), "ProcSubset": ("proc",),
     "RestrictNamespaces": (), "RestrictSuidSgid": (), "RestrictRealtime": (),
-    "LockPersonality": (), "SystemCallArchitectures": (), "UMask": (), "KillMode": (),
+    "LockPersonality": (), "SystemCallArchitectures": (), "SystemCallErrorNumber": (), "UMask": (), "KillMode": (),
     "SendSigKill": (), "StandardInput": (), "StandardOutput": (), "StandardError": (),
 }
 # The mount points that transient_unit.rs names as constants, by constant, as image paths.

@@ -55,6 +55,8 @@ pub enum SystemdHardeningProperty {
     LockPersonality,
     /// `SystemCallArchitectures: as = [native]`.
     SystemCallArchitectures,
+    /// `SystemCallErrorNumber: i = 1`.
+    SystemCallErrorNumber,
     /// `UMask: u = 0077`.
     UMask,
     /// `KillMode: s = control-group`.
@@ -81,6 +83,8 @@ pub enum SystemdHardeningValue {
     U64(u64),
     /// A D-Bus `u` value.
     U32(u32),
+    /// A D-Bus `i` value.
+    I32(i32),
     /// A D-Bus `as` value.
     StringArray(&'static [&'static str]),
 }
@@ -94,6 +98,7 @@ impl SystemdHardeningValue {
             Self::String(_) => "s",
             Self::U64(_) => "t",
             Self::U32(_) => "u",
+            Self::I32(_) => "i",
             Self::StringArray(_) => "as",
         }
     }
@@ -110,6 +115,9 @@ impl SystemdHardeningValue {
                 expected == *actual
             }
             (Self::U32(expected), SystemdHardeningReadbackValue::U32(actual)) => {
+                expected == *actual
+            }
+            (Self::I32(expected), SystemdHardeningReadbackValue::I32(actual)) => {
                 expected == *actual
             }
             (Self::StringArray(expected), SystemdHardeningReadbackValue::StringArray(actual)) => {
@@ -137,6 +145,8 @@ pub enum SystemdHardeningReadbackValue {
     U64(u64),
     /// A D-Bus `u` value.
     U32(u32),
+    /// A D-Bus `i` value.
+    I32(i32),
     /// A D-Bus `as` value.
     StringArray(Vec<String>),
 }
@@ -148,6 +158,7 @@ impl From<SystemdHardeningValue> for SystemdHardeningReadbackValue {
             SystemdHardeningValue::String(value) => Self::String(value.to_owned()),
             SystemdHardeningValue::U64(value) => Self::U64(value),
             SystemdHardeningValue::U32(value) => Self::U32(value),
+            SystemdHardeningValue::I32(value) => Self::I32(value),
             SystemdHardeningValue::StringArray(value) => {
                 Self::StringArray(value.iter().map(ToString::to_string).collect())
             }
@@ -204,6 +215,7 @@ impl SystemdHardeningProperty {
             Self::RestrictRealtime => "RestrictRealtime",
             Self::LockPersonality => "LockPersonality",
             Self::SystemCallArchitectures => "SystemCallArchitectures",
+            Self::SystemCallErrorNumber => "SystemCallErrorNumber",
             Self::UMask => "UMask",
             Self::KillMode
             | Self::SendSigKill
@@ -256,6 +268,7 @@ impl SystemdHardeningProperty {
             Self::ProcSubset => SystemdHardeningValue::String("pid"),
             Self::RestrictNamespaces => SystemdHardeningValue::U64(0x7e02_0080),
             Self::SystemCallArchitectures => SystemdHardeningValue::StringArray(&["native"]),
+            Self::SystemCallErrorNumber => SystemdHardeningValue::I32(1),
             Self::UMask => SystemdHardeningValue::U32(0o077),
             Self::KillMode
             | Self::SendSigKill
@@ -288,7 +301,7 @@ pub enum TransientUnitHardeningError {
 pub struct TransientUnitHardening;
 
 impl TransientUnitHardening {
-    const REQUESTED_PROPERTIES: [SystemdHardeningProperty; 32] = [
+    const REQUESTED_PROPERTIES: [SystemdHardeningProperty; 33] = [
         SystemdHardeningProperty::TypeExec,
         SystemdHardeningProperty::DynamicUser,
         SystemdHardeningProperty::NoNewPrivileges,
@@ -315,6 +328,7 @@ impl TransientUnitHardening {
         SystemdHardeningProperty::RestrictRealtime,
         SystemdHardeningProperty::LockPersonality,
         SystemdHardeningProperty::SystemCallArchitectures,
+        SystemdHardeningProperty::SystemCallErrorNumber,
         SystemdHardeningProperty::UMask,
         SystemdHardeningProperty::KillMode,
         SystemdHardeningProperty::SendSigKill,

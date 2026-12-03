@@ -75,6 +75,8 @@ pub enum DbusValue {
     DescriptorNames(Vec<String>),
     /// 10, `h`: one descriptor, which is never recorded (R10 §4.4).
     Descriptor,
+    /// 11, `i`.
+    I32(i32),
 }
 
 impl DbusValue {
@@ -92,6 +94,7 @@ impl DbusValue {
             Self::StringPairs(_) => 7,
             Self::Commands(_) => 8,
             Self::DescriptorNames(_) | Self::Descriptor => self.descriptor_code(),
+            Self::I32(_) => 11,
         }
     }
 
@@ -116,6 +119,7 @@ impl DbusValue {
             Self::String(value) => text_value(value),
             Self::U64(value) => uint_value(*value),
             Self::U32(value) => uint_value(u64::from(*value)),
+            Self::I32(value) => Value::Integer(i64::from(*value).into()),
             Self::StringArray(values) | Self::DescriptorNames(values) => texts_value(values),
             Self::Descriptor => Value::Null,
             Self::FlaggedStrings(flag, values) => {
@@ -199,9 +203,17 @@ impl DbusValue {
                 .map(Self::DescriptorNames),
             10 if payload == &Value::Null => Ok(Self::Descriptor),
             10 => Err(SandboxProviderProtocolError::InvalidEncoding),
+            11 => signed_int(payload).map(Self::I32),
             _ => Err(SandboxProviderProtocolError::FieldOutOfBounds),
         }
     }
+}
+
+fn signed_int(value: &Value) -> Result<i32> {
+    let Value::Integer(number) = value else {
+        return Err(SandboxProviderProtocolError::InvalidEncoding);
+    };
+    i32::try_from(*number).map_err(|_| SandboxProviderProtocolError::FieldOutOfBounds)
 }
 
 /// One recorded property: a systemd property name and its typed value.
@@ -441,6 +453,7 @@ fn static_hardening_requested_code(name: &str) -> Option<u8> {
         "CapabilityBoundingSet" | "AmbientCapabilities" | "RestrictNamespaces" => Some(2),
         "UMask" => Some(3),
         "SystemCallArchitectures" => Some(4),
+        "SystemCallErrorNumber" => Some(11),
         _ => None,
     }
 }

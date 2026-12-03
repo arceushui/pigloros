@@ -26,7 +26,7 @@ fn static_hardening_bundle_has_exact_names_values_signatures_and_dbus_roundtrips
 }
 
 const fn expected_static_hardening_properties(
-) -> [(&'static str, &'static str, SystemdHardeningValue); 32] {
+) -> [(&'static str, &'static str, SystemdHardeningValue); 33] {
     [
         ("Type", "s", SystemdHardeningValue::String("exec")),
         ("DynamicUser", "b", SystemdHardeningValue::Bool(true)),
@@ -82,6 +82,7 @@ const fn expected_static_hardening_properties(
             "as",
             SystemdHardeningValue::StringArray(&["native"]),
         ),
+        ("SystemCallErrorNumber", "i", SystemdHardeningValue::I32(1)),
         ("UMask", "u", SystemdHardeningValue::U32(0o077)),
         (
             "KillMode",
@@ -126,6 +127,20 @@ fn assert_dbus_roundtrip(value: SystemdHardeningValue) -> Result<(), Box<dyn Err
             assert_eq!(decoded, value);
             assert_eq!(consumed, encoded.len());
         }
+        other => assert_signed_and_array_roundtrip(other)?,
+    }
+    Ok(())
+}
+
+fn assert_signed_and_array_roundtrip(value: SystemdHardeningValue) -> Result<(), Box<dyn Error>> {
+    match value {
+        SystemdHardeningValue::I32(value) => {
+            assert_eq!(Variant::from(value).value_signature().to_string(), "i");
+            let encoded = to_bytes(Context::new(LE, 0), &value)?;
+            let (decoded, consumed): (i32, usize) = encoded.deserialize()?;
+            assert_eq!(decoded, value);
+            assert_eq!(consumed, encoded.len());
+        }
         SystemdHardeningValue::StringArray(value) => {
             let value = value.iter().map(ToString::to_string).collect::<Vec<_>>();
             assert_eq!(
@@ -137,6 +152,10 @@ fn assert_dbus_roundtrip(value: SystemdHardeningValue) -> Result<(), Box<dyn Err
             assert_eq!(decoded, value);
             assert_eq!(consumed, encoded.len());
         }
+        SystemdHardeningValue::Bool(_)
+        | SystemdHardeningValue::String(_)
+        | SystemdHardeningValue::U64(_)
+        | SystemdHardeningValue::U32(_) => {}
     }
     Ok(())
 }
@@ -198,7 +217,9 @@ fn substituted_readback_value(value: SystemdHardeningValue) -> SystemdHardeningR
         SystemdHardeningValue::Bool(_) => SystemdHardeningReadbackValue::Bool(false),
         SystemdHardeningValue::String(_) => SystemdHardeningReadbackValue::U64(0),
         SystemdHardeningValue::U64(_) => SystemdHardeningReadbackValue::U32(0),
-        SystemdHardeningValue::U32(_) => SystemdHardeningReadbackValue::String("0".to_owned()),
+        SystemdHardeningValue::U32(_) | SystemdHardeningValue::I32(_) => {
+            SystemdHardeningReadbackValue::String("0".to_owned())
+        }
         SystemdHardeningValue::StringArray(_) => {
             SystemdHardeningReadbackValue::StringArray(vec!["not-native".to_owned()])
         }

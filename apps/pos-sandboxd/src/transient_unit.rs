@@ -1049,7 +1049,7 @@ impl TransientUnitRequest {
                     )]),
                 ));
             }
-            if *property == SystemdHardeningProperty::SystemCallArchitectures {
+            if *property == SystemdHardeningProperty::SystemCallErrorNumber {
                 properties.push(SystemdTransientUnitProperty::new(
                     SystemdTransientUnitPropertyKind::Dynamic(
                         SystemdDynamicPropertyKind::SystemCallFilter,

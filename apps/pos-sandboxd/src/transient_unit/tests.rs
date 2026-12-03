@@ -21,7 +21,7 @@ const X86_64: &[u8] = include_bytes!(
     "../../../../crates/pos-conformance/vectors/systemd-provider-v260.2/systemd-v260.2-x86_64.scs1.cbor"
 );
 
-const EXPECTED_PROPERTY_NAMES: [&str; 50] = [
+const EXPECTED_PROPERTY_NAMES: [&str; 51] = [
     "Type",
     "RootDirectory",
     "BindReadOnlyPaths",
@@ -50,6 +50,7 @@ const EXPECTED_PROPERTY_NAMES: [&str; 50] = [
     "RestrictRealtime",
     "LockPersonality",
     "SystemCallArchitectures",
+    "SystemCallErrorNumber",
     "SystemCallFilter",
     "RestrictAddressFamilies",
     "UMask",
@@ -91,13 +92,13 @@ fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
     assert_eq!(properties[1].dbus_signature(), "s");
     assert_eq!(properties[0].dbus_signature(), "s");
     assert_eq!(properties[2].dbus_signature(), "a(ssbt)");
-    assert_eq!(properties[28].dbus_signature(), "(bas)");
     assert_eq!(properties[29].dbus_signature(), "(bas)");
-    for property in &properties[36..43] {
+    assert_eq!(properties[30].dbus_signature(), "(bas)");
+    for property in &properties[37..44] {
         assert_eq!(property.dbus_signature(), "t");
     }
-    assert_eq!(properties[43].dbus_signature(), "u");
-    assert_eq!(properties[44].dbus_signature(), "a(hs)");
+    assert_eq!(properties[44].dbus_signature(), "u");
+    assert_eq!(properties[45].dbus_signature(), "a(hs)");
 
     match properties[1].value() {
         SystemdTransientUnitValue::RootDirectory(value) => {
@@ -128,7 +129,7 @@ fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
         }
         _value => return Err("BindReadOnlyPaths must have an a(ssbt) value".into()),
     }
-    match properties[29].value() {
+    match properties[30].value() {
         SystemdTransientUnitValue::RestrictAddressFamilies(value) => {
             let encoded = to_bytes(Context::new(LE, 0), value)?;
             let (decoded, consumed): ((bool, Vec<String>), usize) = encoded.deserialize()?;
@@ -138,7 +139,7 @@ fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
         }
         _value => return Err("RestrictAddressFamilies must have a (bas) value".into()),
     }
-    match properties[28].value() {
+    match properties[29].value() {
         SystemdTransientUnitValue::SystemCallFilter(value) => {
             let encoded = to_bytes(Context::new(LE, 0), value)?;
             let (decoded, consumed): ((bool, Vec<String>), usize) = encoded.deserialize()?;
@@ -147,7 +148,7 @@ fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
         }
         _value => return Err("SystemCallFilter must have a (bas) value".into()),
     }
-    match properties[43].value() {
+    match properties[44].value() {
         SystemdTransientUnitValue::Numeric(
             SystemdTransientUnitNumericValue::FileDescriptorStoreMax(value),
         ) => {
@@ -159,7 +160,7 @@ fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
         }
         _value => return Err("FileDescriptorStoreMax must have a u value".into()),
     }
-    match properties[44].value() {
+    match properties[45].value() {
         SystemdTransientUnitValue::ExtraFileDescriptors(value) => {
             assert_eq!(
                 <Vec<(OwnedFd, String)> as Type>::SIGNATURE.to_string(),
@@ -184,8 +185,8 @@ fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
 fn work_mount_property_has_the_exact_dbus_encoding() -> Result<(), Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
     let properties = request.requested_properties();
-    assert_eq!(properties[45].dbus_signature(), "a(ss)");
-    match properties[45].value() {
+    assert_eq!(properties[46].dbus_signature(), "a(ss)");
+    match properties[46].value() {
         SystemdTransientUnitValue::TemporaryFileSystem(value) => {
             assert_eq!(
                 <Vec<(String, String)> as Type>::SIGNATURE.to_string(),
@@ -230,7 +231,7 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
 fn exec_start_has_its_dbus_signature_and_the_exact_launcher_command() -> Result<(), Box<dyn Error>>
 {
     let request = request(LaunchMode::AirGapped)?;
-    let property = &request.requested_properties()[46];
+    let property = &request.requested_properties()[47];
     assert_eq!(property.name(), "ExecStart");
     assert_eq!(property.dbus_signature(), "a(sasb)");
     let commands = exec_start(&request);
@@ -329,7 +330,7 @@ fn work_mount_is_sized_by_elm1_work_bytes_and_absent_at_zero() -> Result<(), Box
         let mut limits = complete_effective_limits();
         limits[9].value = work_bytes;
         let request = request_with_limits(LaunchMode::AirGapped, &limits)?;
-        match request.requested_properties()[45].value() {
+        match request.requested_properties()[46].value() {
             SystemdTransientUnitValue::TemporaryFileSystem(value) => assert_eq!(value, &expected),
             _value => return Err("TemporaryFileSystem must have an a(ss) value".into()),
         }
@@ -389,7 +390,7 @@ fn elm1_service_limit_values_have_exact_dbus_encoding() -> Result<(), Box<dyn Er
     let request = request(LaunchMode::AirGapped)?;
     let properties = request.requested_properties();
     for (property, expected) in
-        properties[36..43]
+        properties[37..44]
             .iter()
             .zip([134_217_728, 0, 16, 500_000, 5_000_000, 64, 4_096])
     {
@@ -413,7 +414,7 @@ fn non_local_modes_have_only_the_release_descriptor_and_no_network_families(
     for mode in [LaunchMode::AirGapped, LaunchMode::Replay, LaunchMode::Fork] {
         let request = request(mode)?;
         let properties = request.requested_properties();
-        match properties[29].value() {
+        match properties[30].value() {
             SystemdTransientUnitValue::RestrictAddressFamilies(value) => {
                 assert_eq!(value, &(true, Vec::new()));
                 let encoded = to_bytes(Context::new(LE, 0), value)?;
@@ -423,7 +424,7 @@ fn non_local_modes_have_only_the_release_descriptor_and_no_network_families(
             }
             _value => return Err("RestrictAddressFamilies must have a (bas) value".into()),
         }
-        match properties[44].value() {
+        match properties[45].value() {
             SystemdTransientUnitValue::ExtraFileDescriptors(value) => {
                 assert_eq!(value.len(), 1);
                 assert_eq!(value[0].1, "piglor-release-v1");
@@ -1233,7 +1234,7 @@ fn a_start_with_no_requested_properties_is_no_rqe1() -> Result<(), Box<dyn Error
 fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn Error>> {
     let mut request = request(LaunchMode::AirGapped)?;
     let standard = |properties: &[SystemdTransientUnitProperty]| {
-        properties[47..]
+        properties[48..]
             .iter()
             .map(|property| match property.value() {
                 SystemdTransientUnitValue::StandardDescriptor(descriptor) => {
@@ -1244,7 +1245,7 @@ fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn
             .collect::<Vec<_>>()
     };
     assert_eq!(standard(request.requested_properties()), [Some(true); 3]);
-    for property in &request.requested_properties()[47..] {
+    for property in &request.requested_properties()[48..] {
         assert_eq!(property.dbus_signature(), "h");
     }
     let submitted = request.requested_properties_for_submission()?;

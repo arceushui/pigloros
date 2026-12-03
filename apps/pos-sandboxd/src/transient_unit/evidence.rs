@@ -169,6 +169,7 @@ fn hardening_value(value: &SystemdHardeningReadbackValue) -> DbusValue {
         SystemdHardeningReadbackValue::String(value) => DbusValue::String(value.clone()),
         SystemdHardeningReadbackValue::U64(value) => DbusValue::U64(*value),
         SystemdHardeningReadbackValue::U32(value) => DbusValue::U32(*value),
+        SystemdHardeningReadbackValue::I32(value) => DbusValue::I32(*value),
         SystemdHardeningReadbackValue::StringArray(values) => {
             DbusValue::StringArray(values.clone())
         }

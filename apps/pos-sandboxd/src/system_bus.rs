@@ -1241,6 +1241,10 @@ async fn read_hardening(
             .system_call_architectures()
             .await
             .map(SystemdHardeningReadbackValue::StringArray),
+        SystemdHardeningProperty::SystemCallErrorNumber => service
+            .system_call_error_number()
+            .await
+            .map(SystemdHardeningReadbackValue::I32),
         SystemdHardeningProperty::UMask => service.u_mask().await.map(u32_readback),
         SystemdHardeningProperty::KillMode
         | SystemdHardeningProperty::SendSigKill
@@ -1360,6 +1364,7 @@ fn static_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
         SystemdHardeningValue::String(value) => Variant::from(value.to_owned()),
         SystemdHardeningValue::U64(value) => Variant::from(value),
         SystemdHardeningValue::U32(value) => Variant::from(value),
+        SystemdHardeningValue::I32(value) => Variant::from(value),
         SystemdHardeningValue::StringArray(value) => {
             Variant::from(value.iter().map(ToString::to_string).collect::<Vec<_>>())
         }

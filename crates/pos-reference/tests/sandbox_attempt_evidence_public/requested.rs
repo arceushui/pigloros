@@ -63,7 +63,7 @@ fn payload_for_dbus_code(code: u64) -> Value {
     match code {
         0 => Value::Bool(true),
         1 => text("value"),
-        2 | 3 => integer(1),
+        2 | 3 | 11 => integer(1),
         4 => Value::Array(Vec::new()),
         _ => Value::Null,
     }
@@ -388,7 +388,7 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
         |arguments: usize| Value::Array(vec![text("/l"), texts(arguments), Value::Bool(false)]);
     let repeated = |value: &Value, count: usize| Value::Array(vec![value.clone(); count]);
     for (name, value, accepted) in [
-        ("MemoryMax", dbus(11, integer(0)), false),
+        ("MemoryMax", dbus(12, integer(0)), false),
         ("RootDirectory", dbus(1, text(&longest)), true),
         (
             "RootDirectory",
@@ -399,6 +399,16 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
         ("UMask", dbus(3, integer(u64::from(u32::MAX) + 1)), false),
         ("MemoryMax", dbus(2, integer(u64::MAX)), true),
         ("SystemCallArchitectures", dbus(4, texts(512)), true),
+        (
+            "SystemCallErrorNumber",
+            dbus(11, Value::Integer((-1_i64).into())),
+            true,
+        ),
+        (
+            "SystemCallErrorNumber",
+            dbus(11, integer(u64::from(u32::MAX))),
+            false,
+        ),
         (
             "SystemCallFilter",
             dbus(5, Value::Array(vec![Value::Bool(false), texts(512)])),
@@ -440,6 +450,18 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
         };
         assert_eq!(decode(&requested_only(vec![entry(name, value)])?), expected);
     }
+    Ok(())
+}
+
+#[test]
+fn rqe1_signed_value_must_be_an_integer() -> TestResult {
+    assert_eq!(
+        decode(&requested_only(vec![entry(
+            "SystemCallErrorNumber",
+            dbus(11, text("1"))
+        )])?),
+        Err(ProtocolError::InvalidEncoding)
+    );
     Ok(())
 }
 
@@ -709,6 +731,7 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
         ("RestrictRealtime", 0),
         ("LockPersonality", 0),
         ("SystemCallArchitectures", 4),
+        ("SystemCallErrorNumber", 11),
         ("UMask", 3),
         ("KillMode", 1),
         ("SendSIGKILL", 0),

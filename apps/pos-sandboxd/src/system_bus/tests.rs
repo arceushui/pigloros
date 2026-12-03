@@ -33,7 +33,7 @@ const UNRELATED_UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/unrelated_2ese
 const CONTROL_GROUP_PATH: &str = "/system.slice/pigloros-attempt-test.service";
 const ROOT_DIRECTORY: &str = "/run/pigloros/attempt-381/root";
 const ROOT_IMAGE_POLICY: &str = "root=verity+signed";
-const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 50] = [
+const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 51] = [
     ("Type", "s"),
     ("RootDirectory", "s"),
     ("BindReadOnlyPaths", "a(ssbt)"),
@@ -62,6 +62,7 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 50] = [
     ("RestrictRealtime", "b"),
     ("LockPersonality", "b"),
     ("SystemCallArchitectures", "as"),
+    ("SystemCallErrorNumber", "i"),
     ("SystemCallFilter", "(bas)"),
     ("RestrictAddressFamilies", "(bas)"),
     ("UMask", "u"),
@@ -697,6 +698,11 @@ impl RecordingService {
     #[zbus(property, name = "SystemCallArchitectures")]
     fn system_call_architectures(&self) -> Vec<String> {
         self.fixed(vec!["native".to_owned()])
+    }
+
+    #[zbus(property, name = "SystemCallErrorNumber")]
+    fn system_call_error_number(&self) -> i32 {
+        self.fixed(1)
     }
 
     #[zbus(property, name = "SystemCallFilter")]
