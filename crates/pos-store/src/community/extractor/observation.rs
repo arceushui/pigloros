@@ -1017,10 +1017,24 @@ mod tests {
         assert!(!partitions(&[&ascending], 4));
         assert!(!partitions(&[&[leaf(1), leaf(1), leaf(2)]], 3));
         assert!(!partitions(&[&[leaf(2), leaf(1), leaf(3)]], 3));
+    }
 
-        let full = vec![leaf(9); MAX_COMMUNITY_DIRECT_INPUTS_V1];
-        let short = [leaf(250)];
+    /// A leaf whose digest orders by `index`, so any run of indices is distinct.
+    fn indexed(index: usize) -> Child {
+        let mut bytes = [0_u8; 32];
+        bytes[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        Child::Plain(*b"LEAF", Hash::from_bytes(bytes))
+    }
+
+    #[test]
+    fn only_the_last_chunk_may_be_short() {
+        let short = [indexed(0)];
+        let full: Vec<Child> = (1..=MAX_COMMUNITY_DIRECT_INPUTS_V1).map(indexed).collect();
         let total = MAX_COMMUNITY_DIRECT_INPUTS_V1 as u64 + 1;
+        let tail = [indexed(MAX_COMMUNITY_DIRECT_INPUTS_V1 + 1)];
+        assert!(partitions(&[&full, &tail], total));
+        let ordered: Vec<Child> = short.iter().chain(&full).cloned().collect();
+        assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(!partitions(&[&short, &full], total));
     }
 }
