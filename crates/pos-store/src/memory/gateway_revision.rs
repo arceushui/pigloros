@@ -31,6 +31,9 @@ type StoredRequestV1 = (GatewayRevisionKeyV1, [u8; 32]);
 pub(super) struct MemoryGatewayRevisionsV1 {
     states: BTreeMap<GatewayRevisionKeyV1, GatewayRevisionStateV1>,
     requests: BTreeMap<RequestIdentityV1, StoredRequestV1>,
+    /// How many keys each subject holds, stored and erased: a commit adds
+    /// one and an erasure none.
+    subject_counts: BTreeMap<EntityId, usize>,
 }
 
 impl MemoryGatewayRevisionsV1 {
@@ -51,6 +54,11 @@ impl MemoryGatewayRevisionsV1 {
             .iter()
             .filter(move |(_, state)| state.tombstone().subject() == subject)
             .map(|(key, _)| *key)
+    }
+
+    /// How many keys `subject` holds, stored and erased.
+    fn subject_count(&self, subject: EntityId) -> usize {
+        self.subject_counts.get(&subject).copied().unwrap_or(0)
     }
 
     /// Replace the stored revision `key` with its tombstone and clear the
@@ -88,10 +96,9 @@ impl MemoryGatewayRevisionsV1 {
         let parent = draft.parent_key().and_then(|key| self.states.get(&key));
         let head = self.head(draft.idempotency().kind(), draft.resource_id());
         admit_gateway_revision_v1(draft, parent, head)
-            .and_then(|()| {
-                ensure_gateway_revision_capacity_v1(self.subject_keys(draft.subject()).count())
-            })
+            .and_then(|()| ensure_gateway_revision_capacity_v1(self.subject_count(draft.subject())))
             .map(|()| {
+                *self.subject_counts.entry(draft.subject()).or_default() += 1;
                 let record = draft.to_record(mode);
                 let key = record.tombstone().key();
                 self.states
@@ -164,6 +171,69 @@ mod tests {
     use pos_core::{EntityId, GatewayRevisionErasureHostV1, GatewayRevisionIdempotencyV1};
 
     use super::*;
+
+    fn draft(resource: u8, request: u8, subject: EntityId) -> GatewayRevisionDraftV1 {
+        GatewayRevisionDraftV1::try_new(
+            GatewayRevisionIdempotencyV1::new(
+                [1; 16],
+                GatewayRevisionKindV1::Preference,
+                [request; 32],
+                [3; 32],
+            ),
+            [resource; 16],
+            None,
+            subject,
+            [5; 32],
+            vec![6],
+        )
+        .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error.to_string())))
+    }
+
+    #[test]
+    fn a_subjects_count_rises_on_a_fresh_commit_only() {
+        let mut store = MemoryStore::new();
+        let binding = pos_core::GatewayModeBindingRecordV1::new(
+            pos_core::GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [7; 32])
+                .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error.to_string()))),
+            NonZeroU64::MIN,
+        );
+        let (subject, other) = (EntityId::new(), EntityId::new());
+        let revisions = &mut store.gateway_revisions;
+        let identity = |request: u8| ([1; 16], GatewayRevisionKindV1::Preference, [request; 32]);
+        assert_eq!(revisions.subject_count(subject), 0);
+        assert!(revisions
+            .admit(identity(1), &draft(1, 1, subject), binding.clone())
+            .is_ok());
+        assert_eq!(revisions.subject_count(subject), 1);
+        let refused = revisions.admit(identity(2), &draft(1, 2, subject), binding.clone());
+        assert_eq!(refused, Err(GatewayRevisionErrorV1::ParentNotHead));
+        assert_eq!(revisions.subject_count(subject), 1);
+        assert!(revisions
+            .admit(identity(3), &draft(2, 3, subject), binding.clone())
+            .is_ok());
+        assert!(revisions
+            .admit(identity(4), &draft(3, 4, other), binding.clone())
+            .is_ok());
+        assert_eq!(
+            (
+                revisions.subject_count(subject),
+                revisions.subject_count(other)
+            ),
+            (2, 1)
+        );
+        let key = draft(1, 1, subject).key();
+        assert!(revisions.erase(key).is_some());
+        assert_eq!(revisions.subject_count(subject), 2);
+        revisions.subject_counts.insert(subject, 4_095);
+        assert!(revisions
+            .admit(identity(5), &draft(4, 5, subject), binding.clone())
+            .is_ok());
+        assert_eq!(
+            revisions.admit(identity(6), &draft(5, 6, subject), binding),
+            Err(GatewayRevisionErrorV1::SubjectRevisionLimit)
+        );
+        assert_eq!(revisions.subject_count(subject), 4_096);
+    }
 
     #[test]
     fn erasure_keeps_no_content_derived_bytes() {
