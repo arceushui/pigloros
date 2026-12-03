@@ -109,6 +109,7 @@ impl ConsentSeedingStoreV1 for SqliteStore {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::sync::Arc;
 

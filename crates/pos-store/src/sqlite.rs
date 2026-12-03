@@ -6100,13 +6100,7 @@ impl SqliteStore {
                     let (head_seq, prev_hash, inherited_prefix) = match store.conn.query_row(
                         "SELECT head_seq, chain_head, fork_seq FROM timelines WHERE id = ?1",
                         params![timeline.to_string()],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, Vec<u8>>(1)?,
-                                row.get::<_, Option<i64>>(2)?,
-                            ))
-                        },
+                        timeline_head_row,
                     ) {
                         Ok((n, bytes, fork_seq)) => {
                             let arr: [u8; 32] = bytes.try_into().map_err(|_| {
@@ -6149,7 +6143,7 @@ impl SqliteStore {
                         store
                             .conn
                             .execute_batch(begin_immediate_sql())
-                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                            .map_err(Self::into_storage_error)?;
                     }
                     let applied = store
                         .ensure_generic_fork_append_is_rejected(timeline)
@@ -6161,7 +6155,7 @@ impl SqliteStore {
                             Ok(()) => store
                                 .conn
                                 .execute_batch("COMMIT")
-                                .map_err(|e| CoreError::Storage(e.to_string()))?,
+                                .map_err(Self::into_storage_error)?,
                             Err(_) => match store.conn.execute_batch("ROLLBACK") {
                                 Ok(()) | Err(_) => {}
                             },
@@ -11823,6 +11817,10 @@ fn finish_immediate_transaction<T>(
             CoreError::StorageOutcomeUnknown(format!("{error}; rollback failed: {rollback_error}"))
         },
     )
+}
+
+fn timeline_head_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>, Option<i64>)> {
+    <(i64, Vec<u8>, Option<i64>)>::try_from(row)
 }
 
 fn read_authority_state(
