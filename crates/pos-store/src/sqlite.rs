@@ -11791,6 +11791,9 @@ const fn begin_immediate_sql() -> &'static str {
     "BEGIN IMMEDIATE"
 }
 
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod consent_revocation_signing;
+
 #[derive(Clone, Copy)]
 enum SqliteImmediateScopeV1 {
     Transaction,
