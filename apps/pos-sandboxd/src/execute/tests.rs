@@ -288,6 +288,29 @@ impl FakeHost {
         }
     }
 
+    /// A SIGKILL of every process (`all`) or of the main process only.
+    fn send_kill(&self, all: bool) -> impl Future<Output = Result<(), Injected>> + Send + use<> {
+        record(&self.log, "kill");
+        self.killed.store(true, Ordering::SeqCst);
+        let outcome = if self.faulty(Fault::Kill) {
+            Err(Injected)
+        } else {
+            if all {
+                self.end_tasks();
+            } else {
+                self.end_main();
+            }
+            Ok(())
+        };
+        let hang = self.faulty(Fault::HangKill);
+        let stdout = Arc::clone(&self.adapter_stdout);
+        async move {
+            output_read(&stdout).await;
+            hang_if(hang).await;
+            outcome
+        }
+    }
+
     /// The kill ended the main process; the unit's stop pass then ends the other processes when
     /// the unit asks for `SIGKILL`.
     fn end_main(&self) {
@@ -643,21 +666,14 @@ impl UnitHost for FakeHost {
         &self,
         _unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Injected>> + Send {
-        record(&self.log, "kill");
-        self.killed.store(true, Ordering::SeqCst);
-        let outcome = if self.faulty(Fault::Kill) {
-            Err(Injected)
-        } else {
-            self.end_main();
-            Ok(())
-        };
-        let hang = self.faulty(Fault::HangKill);
-        let stdout = Arc::clone(&self.adapter_stdout);
-        async move {
-            output_read(&stdout).await;
-            hang_if(hang).await;
-            outcome
-        }
+        self.send_kill(true)
+    }
+
+    fn kill_main(
+        &self,
+        _unit_name: TransientServiceUnitName,
+    ) -> impl Future<Output = Result<(), Injected>> + Send {
+        self.send_kill(false)
     }
 }
 
@@ -2240,6 +2256,24 @@ async fn the_watchdog_closes_a_silent_fd3_and_kills_the_unit() -> TestResult {
     ));
     assert!(execution.network.transcript_digests().is_empty());
     assert!(scenario.entries().ends_with(&names(&["release", "kill"])));
+    Ok(())
+}
+
+/// An unacknowledged Local watchdog kill cleans up around the stop-post helper.
+#[tokio::test]
+async fn an_unacknowledged_local_watchdog_kill_spares_the_stop_post_helper() -> TestResult {
+    let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
+    let mut scenario = Scenario::new()?;
+    scenario.host.adapter = AdapterScript::Silent;
+    scenario.host.hold = NonZeroU32::new(7);
+    scenario.host.faults.push(Fault::Kill);
+    let execution = scenario
+        .run_watched(SandboxExecutionMode::Local, mode, 150)
+        .await??;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
+    assert_eq!(scenario.cgroup_kills(), 1);
+    assert!(scenario.host.reaped.load(Ordering::SeqCst));
+    assert!(scenario.entries().contains(&"stop".to_owned()));
     Ok(())
 }
 

@@ -153,8 +153,14 @@ pub trait UnitHost {
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Send SIGKILL to the main process of the unit.
+    /// Send SIGKILL to every process of the unit.
     fn kill(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Send SIGKILL to the main process of the unit only, which spares a stop-post helper.
+    fn kill_main(
         &self,
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
@@ -1519,7 +1525,7 @@ where
         connector,
         store,
         bounds.deadline,
-        sigkill(host, unit, bounds.call),
+        sigkill_main(host, unit, bounds.call),
     );
     let ((served, expired), cancelled) =
         stop_on_cancel(host, unit, bounds, cancel.clone(), serving).await;
@@ -1738,12 +1744,22 @@ where
     }
 }
 
-/// SIGKILL the unit's main process, bounded by `call`; `true` when it was acknowledged.
+/// SIGKILL every process of the unit, bounded by `call`; `true` when it was acknowledged.
 async fn sigkill<H>(host: &H, unit: &TransientServiceUnitName, call: Duration) -> bool
 where
     H: UnitHost + Sync,
 {
     within(call, async { host.kill(unit.clone()).await.is_ok() })
+        .await
+        .unwrap_or(false)
+}
+
+/// SIGKILL the unit's main process, bounded by `call`; `true` when it was acknowledged.
+async fn sigkill_main<H>(host: &H, unit: &TransientServiceUnitName, call: Duration) -> bool
+where
+    H: UnitHost + Sync,
+{
+    within(call, async { host.kill_main(unit.clone()).await.is_ok() })
         .await
         .unwrap_or(false)
 }
@@ -1781,7 +1797,7 @@ async fn kill_attempt<H>(
 where
     H: UnitHost + Sync,
 {
-    let killed = sigkill(host, unit, call).await;
+    let killed = sigkill_main(host, unit, call).await;
     if !killed {
         let held = host.control_pid(unit).await;
         finish_kill(host, unit, Some(cgroup), held, call).await;

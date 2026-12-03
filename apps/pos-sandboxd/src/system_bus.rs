@@ -900,6 +900,13 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
+        Self::force_kill(self, unit_name)
+    }
+
+    fn kill_main(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
         Self::kill_main(self, unit_name)
     }
 

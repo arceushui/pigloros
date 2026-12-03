@@ -1551,6 +1551,7 @@ async fn the_execute_path_port_delegates_to_the_typed_transport() -> Result<(), 
     calls.lock().map_err(|error| error.to_string())?.clear();
     UnitHost::stop(&transport, name.clone()).await?;
     UnitHost::kill(&transport, name.clone()).await?;
+    UnitHost::kill_main(&transport, name.clone()).await?;
     // The handle an execution falls back on when it is dropped kills, then stops.
     UnitKiller::kill(UnitHost::killer(&transport), name.clone()).await;
     let stop = ObservedControl::Stop {
@@ -1564,7 +1565,7 @@ async fn the_execute_path_port_delegates_to_the_typed_transport() -> Result<(), 
     };
     assert_eq!(
         calls.lock().map_err(|error| error.to_string())?.as_slice(),
-        &[stop.clone(), kill("main"), kill("all"), stop]
+        &[stop.clone(), kill("all"), kill("main"), kill("all"), stop]
     );
     Ok(())
 }

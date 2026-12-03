@@ -281,15 +281,23 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Command;
 
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                self.0.kill().ok();
+                self.0.wait().ok();
+            }
+        }
+
         let mut fixture = Fixture::new()?;
-        let mut child = Command::new("sleep").arg("30").spawn()?;
+        let mut child = Reaped(Command::new("sleep").arg("30").spawn()?);
         let held = NonZeroU32::new(41).ok_or("zero")?;
         fs::write(
             fixture.directory.join("cgroup.procs"),
-            format!("41\n999999999\n4294967295\n{}\n", child.id()),
+            format!("41\n999999999\n4294967295\n{}\n", child.0.id()),
         )?;
         UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
-        assert_eq!(child.wait()?.signal(), Some(9));
+        assert_eq!(child.0.wait()?.signal(), Some(9));
         fs::write(fixture.directory.join("cgroup.procs"), b"")?;
         UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
         fs::write(fixture.directory.join("cgroup.procs"), b"x\n")?;

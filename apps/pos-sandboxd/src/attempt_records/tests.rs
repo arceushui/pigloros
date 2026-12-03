@@ -449,7 +449,7 @@ fn terminal(run: &Released) -> TestResult<TerminalResources> {
         Some((result, code, status)) => {
             let observation =
                 SystemdUnitResultObservation::for_test(&started, result, code, status)?;
-            Ok(if result == "timeout" && run.hold == HoldRead::Observed {
+            Ok(if run.hold == HoldRead::Observed {
                 observation.held_for_test(stop_post(run.terminal_at)?)
             } else {
                 observation
