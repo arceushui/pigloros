@@ -1,0 +1,25 @@
+{
+  "name": "projection-deleted",
+  "operation_id": "getProjection",
+  "request": {
+    "path": {
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
+    },
+    "headers": {},
+    "query": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 403,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:deleted",
+      "title": "Deleted",
+      "status": 403,
+      "detail": "erasure access is frozen at the Tick Boundary",
+      "instance": "/v1/timelines/{timeline_id}/projection",
+      "code": "deleted",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}
