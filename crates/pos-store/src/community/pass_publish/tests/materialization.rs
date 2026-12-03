@@ -601,7 +601,15 @@ fn publication_of(
     sources: &CommunityObservationSourcesV1,
     plan: Plan,
 ) -> Fallible<CommunityObservationPublicationV1> {
-    let (publication, catalogued) = built_publication(case, sources, plan)?;
+    catalogued_and_admitted(case, built_publication(case, sources, plan)?)
+}
+
+/// The publication of `built`, once its retained CES1s are catalogued and
+/// admitted over T.
+fn catalogued_and_admitted(
+    case: &mut Case<'_>,
+    (publication, catalogued): Built,
+) -> Fallible<CommunityObservationPublicationV1> {
     let domain = &mut case.domain.world.domain;
     domain
         .store
