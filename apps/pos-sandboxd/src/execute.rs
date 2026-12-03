@@ -86,6 +86,10 @@ const MAX_TERMINATION_CALL: Duration = Duration::from_secs(10);
 
 /// How often the attempt cgroup is polled for emptiness.
 const CGROUP_EMPTY_POLL: Duration = Duration::from_millis(10);
+/// How long the manager has to answer the read of the stop-post control process once a kill went
+/// unacknowledged. It guards a hung manager, not a slow one: a read that gave up early would let
+/// the cleanup kill the helper that holds the cgroup for the terminal capture.
+const HELD_READ_BOUND: Duration = Duration::from_secs(30);
 /// The time past its deadline that the last poll of the cgroup is given to read the stop-post
 /// control process, so a cgroup down to that helper alone is still judged empty.
 const HELD_READ_GRACE: Duration = Duration::from_millis(100);
@@ -1580,7 +1584,7 @@ where
         Some(killed) => {
             // SIGKILL ran during the join.
             if !killed {
-                let held = held_process(host, unit, Instant::now() + bounds.call).await;
+                let held = held_process(host, unit, Instant::now() + HELD_READ_BOUND).await;
                 finish_kill(host, unit, Some(cgroup), held, bounds.call).await;
             }
             Finish::Watchdog { killed }
@@ -1815,7 +1819,7 @@ where
 {
     let killed = sigkill_main(host, unit, call).await;
     if !killed {
-        let held = held_process(host, unit, Instant::now() + call).await;
+        let held = held_process(host, unit, Instant::now() + HELD_READ_BOUND).await;
         finish_kill(host, unit, Some(cgroup), held, call).await;
     }
     killed

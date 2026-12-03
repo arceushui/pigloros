@@ -107,6 +107,8 @@ enum Fault {
     HangKill,
     HangStop,
     HangControlPid,
+    /// The control process read answers, but only after a while.
+    SlowControlPid,
     /// A kill or stop is acknowledged, but the unit's tasks linger.
     Lingering,
     /// A task keeps the attempt cgroup populated after the adapter is done, until a kill or stop.
@@ -665,9 +667,13 @@ impl UnitHost for FakeHost {
         _unit_name: &TransientServiceUnitName,
     ) -> impl Future<Output = Option<NonZeroU32>> + Send {
         let hang = self.faulty(Fault::HangControlPid);
+        let slow = self.faulty(Fault::SlowControlPid);
         let hold = self.hold;
         async move {
             tokio::task::yield_now().await;
+            if slow {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
             hang_if(hang).await;
             hold
         }
@@ -2270,6 +2276,26 @@ async fn the_last_cgroup_poll_still_reads_the_control_process() -> TestResult {
     .await??;
     assert!(!emptied);
     assert_eq!(host.cgroup_kills.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// A manager slower than the termination call still answers, so the helper is spared.
+#[tokio::test]
+async fn a_slow_manager_does_not_cost_the_stop_post_helper() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.faults.extend([Fault::Kill, Fault::SlowControlPid]);
+    let mut cgroup = host.bind_cgroup(&String::new()).await?;
+    let call = Duration::from_millis(50);
+    let killed = tokio::time::timeout(
+        Duration::from_secs(5),
+        kill_attempt(&host, &unit, &mut cgroup, call),
+    )
+    .await?;
+    assert!(!killed);
+    assert!(host.reaped.load(Ordering::SeqCst));
     Ok(())
 }
 
