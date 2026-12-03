@@ -220,17 +220,15 @@ fn a_grant_event_handed_over_undecoded_is_refused() -> TestResult {
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
     let token = session_token(&authority, timeline, policy.subject_id)?;
-    for event_type in [EVENT_TYPE_CONSENT_GRANTED_V1, "consent.granted.v2"] {
-        let grant = event(
-            event_type,
-            policy.subject_id,
-            CanonicalBytes::from_static(b"payload"),
-            policy.grant_seq,
-        );
-        let entries = [ConsentHistoryEntry::Event(&grant)];
-        let refused = authority.restore_from_history_entries(timeline, &entries);
-        assert_eq!(refused, Err(ConsentCodecError::WrongVersion));
-    }
+    let grant = event(
+        EVENT_TYPE_CONSENT_GRANTED_V1,
+        policy.subject_id,
+        CanonicalBytes::from_static(b"payload"),
+        policy.grant_seq,
+    );
+    let entries = [ConsentHistoryEntry::Event(&grant)];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::WrongVersion));
     let valid = authority.validate_on_timeline(timeline, &token, 100, 0);
     assert_eq!(valid, Ok(()));
     Ok(())

@@ -1633,7 +1633,7 @@ mod tests {
         assert!(is_consent_event_type(&Kind::new(
             EVENT_TYPE_CONSENT_REVOKED_V1
         )));
-        assert!(is_consent_event_type(&Kind::new("consent.granted.v2")));
+        assert!(is_consent_event_type(&Kind::new("consent.unlisted")));
         assert!(!is_consent_event_type(&Kind::new("world.observation.v1")));
     }
 
