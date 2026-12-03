@@ -50,7 +50,10 @@ fn opens(case: &Case<'_>, id: [u8; 16], sealed: &SealedMetadataV1) -> Fallible<b
 }
 
 /// A Commit of the published pass that binds no row and selects `head`.
-fn commit(case: &Case<'_>, head: u8) -> Result<CommunityCommitInputV1, Box<dyn std::error::Error>> {
+pub(super) fn commit(
+    case: &Case<'_>,
+    head: u8,
+) -> Result<CommunityCommitInputV1, Box<dyn std::error::Error>> {
     let state = case
         .domain
         .world
