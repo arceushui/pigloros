@@ -156,8 +156,6 @@ mod consent_revocation_checks;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_journal;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub mod consent_revocation_signing;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_types;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_writers;
@@ -11789,6 +11787,9 @@ fn begin_immediate_sql() -> &'static str {
 const fn begin_immediate_sql() -> &'static str {
     "BEGIN IMMEDIATE"
 }
+
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod consent_revocation_signing;
 
 #[derive(Clone, Copy)]
 enum SqliteImmediateScopeV1 {
