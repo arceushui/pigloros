@@ -50,7 +50,8 @@ use pos_core::community_lifecycle::{
     CommunityTypedInputRefV1,
 };
 use pos_core::{
-    ArtifactChildEdgeV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1, Hash, TimelineId,
+    ArtifactChildEdgeV1, ArtifactOptionalityV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1,
+    Hash, TimelineId,
 };
 use zeroize::Zeroizing;
 
@@ -189,10 +190,11 @@ impl CommunityArtifactBatchV1 {
         self.graph_root_digest
     }
 
-    /// The registration addresses of the closure a pass batch leaves
-    /// selected, sorted; empty for any other batch. It is the input index
-    /// plus every record the CGR1 roots reach, batch or retained, so a reused
-    /// Observation CPN1 and its CES1s join it. These are registration
+    /// The registration addresses a pass batch leaves indexed, sorted; empty
+    /// for any other batch. It is the input index, which also holds every
+    /// materialization a Reserve published, plus every record the CGR1 roots
+    /// reach, batch or retained, so a reused Observation CPN1 and its CES1s
+    /// join it. These are registration
     /// addresses, not the CES1 logical digests the planner state keys by.
     #[must_use]
     pub fn closure_index(&self) -> &[Hash] {
@@ -203,8 +205,35 @@ impl CommunityArtifactBatchV1 {
     /// derived it, sorted by class, then digest and address.
     #[must_use]
     pub fn inventory_refs(&self) -> Vec<CommunityInventoryRefV1> {
-        super::pass_commit::inventory_refs(&self.records)
+        inventory_refs(&self.records)
     }
+}
+
+/// One ref per record's registration with its derived `required`, sorted by
+/// class, then digest, then address.
+pub(super) fn inventory_refs(
+    records: &[CommunityProtectedRecordV1],
+) -> Vec<CommunityInventoryRefV1> {
+    let mut refs: Vec<CommunityInventoryRefV1> = records
+        .iter()
+        .map(|record| {
+            let fields = record.registration().fields();
+            CommunityInventoryRefV1 {
+                artifact_class: fields.artifact_class,
+                artifact_digest: fields.artifact_digest,
+                registration_address: record.registration().address(),
+                required: fields.optionality == ArtifactOptionalityV1::Required,
+            }
+        })
+        .collect();
+    refs.sort_by_key(|entry| {
+        (
+            entry.artifact_class,
+            entry.artifact_digest,
+            entry.registration_address,
+        )
+    });
+    refs
 }
 
 /// A logical record a COW1's ARD1 must list as a child.

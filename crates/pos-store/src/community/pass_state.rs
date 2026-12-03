@@ -84,7 +84,7 @@ pub(super) struct CommunityPassStateV1 {
     /// digest does not determine an address, so neither set derives the
     /// other. Initialization seeds it, a Reserve that publishes a
     /// materialization adds its registrations, and each Commit replaces it
-    /// with the closure the pass batch leaves selected.
+    /// with the pass batch's closure index.
     pub(super) registrations: BTreeSet<Hash>,
     /// What a committed Observation CPN1 adds to the selected closure when
     /// its records are not in it yet; a missing entry adds nothing

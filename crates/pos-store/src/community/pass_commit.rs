@@ -12,14 +12,14 @@ use pos_core::community_lifecycle::{
     community_inventory_commit_digest_v1, CommunityArtifactAdmissionV1,
     CommunityArtifactOperationV1, CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1,
     CommunityClockBoundV1, CommunityCommitInputV1 as CommitFields, CommunityCommitV1,
-    CommunityDecisionRowV1, CommunityInventoryRefV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMaterializationInputV1, CommunityMaterializationReferenceV1,
-    CommunityMaterializationV1, CommunityObjectBindingV1, CommunityProducerBindingV1,
-    CommunityReservationInputV1, CommunityReservationV1,
+    CommunityDecisionRowV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationInputV1,
+    CommunityMaterializationReferenceV1, CommunityMaterializationV1, CommunityObjectBindingV1,
+    CommunityProducerBindingV1, CommunityReservationInputV1, CommunityReservationV1,
 };
-use pos_core::{ArtifactOptionalityV1, AuthorityTrustRootSealV1, Hash, TimelineId};
+use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
 
+use super::extractor::inventory_refs;
 use super::pass_candidate::CommunityRecordProducerV1;
 use super::private_hash::private_digest;
 use super::protection::CommunityProtectedRecordV1;
@@ -219,33 +219,6 @@ pub fn build_commit_records(
         admissions,
         materializations,
     })
-}
-
-/// One ref per record's registration with its derived `required`, sorted by
-/// class, then digest, then address.
-pub(super) fn inventory_refs(
-    records: &[CommunityProtectedRecordV1],
-) -> Vec<CommunityInventoryRefV1> {
-    let mut refs: Vec<CommunityInventoryRefV1> = records
-        .iter()
-        .map(|record| {
-            let fields = record.registration().fields();
-            CommunityInventoryRefV1 {
-                artifact_class: fields.artifact_class,
-                artifact_digest: fields.artifact_digest,
-                registration_address: record.registration().address(),
-                required: fields.optionality == ArtifactOptionalityV1::Required,
-            }
-        })
-        .collect();
-    refs.sort_by_key(|entry| {
-        (
-            entry.artifact_class,
-            entry.artifact_digest,
-            entry.registration_address,
-        )
-    });
-    refs
 }
 
 /// The CPC1 and `H(CPC1)`.
