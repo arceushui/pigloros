@@ -49,6 +49,10 @@ fn every_journal_refusal_has_one_fixed_text() {
             "consent revocation outcome indeterminate",
         ),
         (
+            Journal::SigningIdentityUnavailable,
+            "consent revocation signing identity unavailable",
+        ),
+        (
             Journal::AdmittedFork,
             "consent revocation names an admitted fork",
         ),
