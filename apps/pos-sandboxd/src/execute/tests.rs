@@ -284,6 +284,7 @@ impl FakeHost {
     fn end_tasks(&self) {
         if !self.faulty(Fault::Lingering) {
             self.host_ended.store(true, Ordering::SeqCst);
+            self.stop_pass.store(true, Ordering::SeqCst);
         }
     }
 
@@ -387,10 +388,10 @@ impl FakeCgroup {
         let finished = polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst);
         let child_left =
             self.remaining == Remaining::Child && !self.stop_pass.load(Ordering::SeqCst);
-        let main_ended = self.main_ended.load(Ordering::SeqCst) && !child_left;
-        (finished && !self.remains_populated)
+        let ended = (finished && !self.remains_populated)
             || self.host_ended.load(Ordering::SeqCst)
-            || main_ended
+            || self.main_ended.load(Ordering::SeqCst);
+        ended && !child_left
     }
 
     /// Whether a task other than the held helper remains.
@@ -2185,21 +2186,24 @@ async fn the_watchdog_reaps_every_process_but_the_stop_post_helper() -> TestResu
     Ok(())
 }
 
-/// An unacknowledged kill cleans up around the stop-post helper.
 /// The kill signals the main process only: a child that survives it is ended by the unit's own
-/// stop pass, so nothing is left to reap when no helper holds the unit.
+/// stop pass, which the unit's `KillSignal` of `SIGKILL` makes immediate. With no helper holding
+/// the unit nothing is reaped, so the cgroup is empty afterwards only because of that pass.
 #[tokio::test]
 async fn the_units_stop_pass_ends_the_children_of_a_killed_main_process() -> TestResult {
     let mut scenario = Scenario::new()?;
+    scenario.host.empty_after = usize::MAX;
     scenario.host.faults.push(Fault::Child);
     let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
-    let execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
+    let mut execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
     assert_eq!(scenario.host.observed().kill_signal, Some(9));
     assert_eq!(scenario.cgroup_kills(), 0);
+    assert!(execution.cgroup.is_empty_except(None)?);
     Ok(())
 }
 
+/// An unacknowledged kill cleans up around the stop-post helper.
 #[tokio::test]
 async fn an_unacknowledged_kill_spares_the_stop_post_helper() -> TestResult {
     let scenario = Scenario::new()?;

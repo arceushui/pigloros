@@ -29,8 +29,8 @@ typed systemd D-Bus. `kill_main` signals the main process only and is the
 deadline and protocol-failure kill: the stop-post helper that holds the unit
 for the terminal capture is the control process and survives it, and the
 unit's `KillSignal=SIGKILL` stop pass kills every other process at once.
-`force_kill` signals every process of the unit and is the drop-guard and
-cancellation killer. Stop uses `replace` mode so a queued start job cannot
+`force_kill` signals every process of the unit and is the drop-guard killer;
+cancellation requests a stop instead. Stop uses `replace` mode so a queued start job cannot
 block cleanup; start retains `fail` mode. A completed stop job or acknowledged
 SIGKILL is not proof that the unit or cgroup is absent. The separate cgroup
 observer can verify process emptiness, but not complete cleanup. The bounded

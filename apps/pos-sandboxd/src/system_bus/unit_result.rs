@@ -133,10 +133,11 @@ pub enum SystemdUnitOutcome {
     /// `success` after `SIGHUP`, `SIGINT`, `SIGPIPE` or `SIGTERM`, which
     /// systemd counts as a clean exit for a non-oneshot service.
     ///
-    /// A `SIGTERM` here cannot be told apart from a stop the daemon itself
-    /// requested, such as a cancel or a shutdown. Callers must not read it as
-    /// the payload ending on its own, and must apply their own cancel
-    /// precedence first (R9: a revocation cancel yields SPY1 `Cancelled`).
+    /// The unit's `KillSignal` is `SIGKILL`, so a stop the daemon requests, such
+    /// as a cancel, a shutdown or the runtime limit, kills the main process and
+    /// reads back as a `signal` result, not as this outcome. Callers still apply
+    /// their own cancel precedence first (R9: a revocation cancel yields SPY1
+    /// `Cancelled`).
     CleanSignal { signal: u8 },
     /// `exit-code` with a nonzero main exit status.
     ExitCode { status: u8 },

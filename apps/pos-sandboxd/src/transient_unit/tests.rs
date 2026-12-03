@@ -760,10 +760,10 @@ fn verifier_rejects_any_substituted_or_mistyped_service_limit() -> Result<(), Bo
     let mut missing = exact_readback(&request, &authority.expected_effective_names);
     missing.remove(33);
     let mut extra = exact_readback(&request, &authority.expected_effective_names);
-    let duplicated = extra[37].clone();
+    let duplicated = extra[38].clone();
     extra.insert(34, duplicated);
     let mut reordered = exact_readback(&request, &authority.expected_effective_names);
-    reordered.swap(34, 35);
+    reordered.swap(38, 39);
     for readback in [missing, extra, reordered] {
         assert_eq!(
             request.verify_readback(&readback),
@@ -1328,7 +1328,7 @@ fn the_verifier_rejects_any_other_stdio_readback() -> Result<(), Box<dyn Error>>
             );
         }
     }
-    for index in 48..51 {
+    for index in 51..54 {
         let name = exact[index].name().to_owned();
         let mut named = exact.clone();
         named[index] = SystemdTransientUnitReadback::new(
