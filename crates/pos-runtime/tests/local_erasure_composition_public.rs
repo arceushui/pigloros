@@ -3121,16 +3121,16 @@ fn a_signed_private_freeze_commits_the_subject_closure() -> TestResult {
     )
 }
 
-/// Store one Preference revision of `subject` by row, as a Gateway commit
-/// leaves it; a populated store takes no mode binding.
-fn store_revision(store: &LocalStore, subject: EntityId) -> TestResult {
+/// Store revision `revision` of the one Preference of `subject` by row, as a
+/// Gateway commit leaves it; a populated store takes no mode binding.
+fn store_revision(store: &LocalStore, subject: EntityId, revision: i64) -> TestResult {
     rusqlite::Connection::open(&store.path)?.execute(
         "INSERT INTO gateway_revisions
          (kind, resource_id, revision, subject, digest, principal_id, mode_profile_id,
           mode_profile_digest, binding_epoch, content)
-         VALUES (1, ?1, 1, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
+         VALUES (1, ?1, ?2, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
                  zeroblob(32), 1, x'00')",
-        [subject.inner().to_bytes()],
+        rusqlite::params![subject.inner().to_bytes(), revision],
     )?;
     Ok(())
 }
@@ -3155,8 +3155,8 @@ fn revision_cell() -> TestResult<Cell> {
 #[test]
 fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> TestResult {
     let owned = OwnedStore::new()?;
-    store_revision(&owned.store, actor())?;
-    store_revision(&owned.store, other_actor())?;
+    store_revision(&owned.store, actor(), 1)?;
+    store_revision(&owned.store, other_actor(), 1)?;
     let (host, signed) = signed_freeze(
         &owned.store,
         1,
@@ -3181,7 +3181,7 @@ fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> 
 #[test]
 fn a_consented_freeze_has_no_revision_target_for_an_actor_with_revisions() -> TestResult {
     let owned = OwnedStore::new()?;
-    store_revision(&owned.store, actor())?;
+    store_revision(&owned.store, actor(), 1)?;
     let (host, signed) = signed_freeze(
         &owned.store,
         2,
@@ -6397,6 +6397,21 @@ impl Attempted {
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
             }
+            "gateway-revision" => {
+                let keys = pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(
+                    &self.store.sqlite()?,
+                    actor(),
+                    4_096,
+                )?;
+                let record = pos_core::LocalErasureGatewayRevisionsV1 {
+                    request: self.request,
+                    subject: local_erasure_subject_v1(principal_ref()?, actor())?,
+                    key_count: keys.len() as u64,
+                    keys_digest: pos_core::local_erasure_gateway_revision_keys_v1(&keys)?,
+                };
+                assert_eq!(elo1.effect_digest, record.reference()?);
+                assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
+            }
             "local-replica" => {
                 let record = LocalErasureReplicaPurgeV1 {
                     request: self.request,
@@ -6449,12 +6464,28 @@ fn every_owner_class_commits_its_effect_and_elo1_at_the_host_seam() -> TestResul
             ),
         });
     }
-    expected.sort_by_key(|command| match command.destruction.category {
-        ErasureInventoryCategoryV1::Key => 0,
-        ErasureInventoryCategoryV1::Artifact => 1,
-        ErasureInventoryCategoryV1::Backup => 2,
-        ErasureInventoryCategoryV1::Replica => 3,
-    });
+    // Keys, then the artifact owners (the revision erasure first, the cache
+    // signal last), then the backup and the local replica.
+    let mut ranked = Vec::new();
+    for command in expected {
+        let category = match command.destruction.category {
+            ErasureInventoryCategoryV1::Key => 0,
+            ErasureInventoryCategoryV1::Artifact => 1,
+            ErasureInventoryCategoryV1::Backup => 2,
+            ErasureInventoryCategoryV1::Replica => 3,
+        };
+        let tier = match class_of(command.destruction.owner)? {
+            "gateway-revision" => 0,
+            "client-cache-signal" => 2,
+            _ => 1,
+        };
+        ranked.push(((category, tier), command));
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let expected = ranked
+        .into_iter()
+        .map(|(_, command)| command)
+        .collect::<Vec<_>>();
     assert_eq!(
         host.command_sender()?.dispatched_owner_commands(request)?,
         expected
@@ -6488,6 +6519,209 @@ fn every_owner_class_commits_its_effect_and_elo1_at_the_host_seam() -> TestResul
     for result in &results {
         attempted.assert_effect(result)?;
     }
+    Ok(())
+}
+
+/// The Gateway revisions of the fixture actor (two) and another actor (one),
+/// and the store frozen for the actor with the revision cell.
+fn revisions_attempted() -> TestResult<Attempted> {
+    let owned = OwnedStore::new()?;
+    store_revision(&owned.store, actor(), 1)?;
+    store_revision(&owned.store, actor(), 2)?;
+    store_revision(&owned.store, other_actor(), 1)?;
+    executor_attempted(owned, vec![revision_cell()?])
+}
+
+/// The state of every revision key `subject` holds.
+fn revision_states(
+    store: &LocalStore,
+    subject: EntityId,
+) -> TestResult<Vec<pos_core::GatewayRevisionStateV1>> {
+    let sqlite = store.sqlite()?;
+    let mut states = Vec::new();
+    for key in
+        pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(&sqlite, subject, 4_096)?
+    {
+        states.push(
+            pos_core::GatewayRevisionPortV1::load_gateway_revision(&sqlite, key)?
+                .ok_or("a listed revision has no state")?,
+        );
+    }
+    Ok(states)
+}
+
+#[test]
+fn the_gateway_revision_owner_erases_the_subjects_revisions_before_the_cache_signal() -> TestResult
+{
+    let attempted = revisions_attempted()?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let mut outbox = Vec::new();
+    for command in host.command_sender()?.dispatched_owner_commands(request)? {
+        outbox.push(class_of(command.destruction.owner)?);
+    }
+    assert_eq!(
+        outbox,
+        [
+            "key-registry",
+            "gateway-revision",
+            "timeline-payload",
+            "client-cache-signal",
+            "local-backup-inventory",
+            "local-replica",
+        ]
+    );
+    let results = LocalErasureExecutorV1::replay(&mut host, request).map_err(fail)?;
+    let mut classes = Vec::new();
+    for result in &results {
+        classes.push(class_of(result.command().destruction.owner)?);
+    }
+    let position = |class: &str| classes.iter().position(|candidate| *candidate == class);
+    assert_eq!(position("key-registry"), Some(0));
+    assert!(position("gateway-revision") < position("client-cache-signal"));
+    assert_eq!(classes.last(), Some(&"local-replica"));
+    let mut expected = expected_outcomes(None).to_vec();
+    expected.push(("gateway-revision", None));
+    expected.sort_unstable_by_key(|(class, _)| *class);
+    assert_eq!(outcomes(&results)?, expected);
+    for result in &results {
+        attempted.assert_effect(result)?;
+    }
+    let states = revision_states(&attempted.store, actor())?;
+    assert_eq!(states.len(), 2);
+    assert!(states
+        .iter()
+        .all(|state| matches!(state, pos_core::GatewayRevisionStateV1::Erased(_))));
+    assert!(revision_states(&attempted.store, other_actor())?
+        .iter()
+        .all(|state| matches!(state, pos_core::GatewayRevisionStateV1::Present(_))));
+    // A replay finds the revisions erased and commits the same owner results.
+    assert_eq!(
+        LocalErasureExecutorV1::replay(&mut host, request).map_err(fail)?,
+        results
+    );
+    Ok(())
+}
+
+#[test]
+fn the_cache_signal_waits_for_the_revision_erasure() -> TestResult {
+    let attempted = revisions_attempted()?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let commands = host.command_sender()?.dispatched_owner_commands(request)?;
+    let mut revision = None;
+    let mut cache = None;
+    for command in commands {
+        match class_of(command.destruction.owner)? {
+            "gateway-revision" => revision = Some(command),
+            "client-cache-signal" => cache = Some(command),
+            _ => {}
+        }
+    }
+    let (revision, cache) = revision.zip(cache).ok_or("no revision or cache command")?;
+    assert_eq!(
+        executor().execute(&cache, &mut host),
+        Err(ErasureErrorV1::PolicyConflict)
+    );
+    assert_eq!(
+        host.command_sender()?
+            .erase_gateway_revisions_for_erasure(&cache)
+            .map(drop),
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    let erased = executor().execute(&revision, &mut host).map_err(fail)?;
+    assert_eq!(erased.error(), None);
+    assert!(executor().execute(&cache, &mut host).is_ok());
+    Ok(())
+}
+
+/// The `gateway-revision` command of `request`'s outbox.
+fn revision_command(
+    host: &mut ErasureExecutionHostV1,
+    request: ErasureReferenceV1,
+) -> TestResult<ErasureOwnerCommandV1> {
+    for command in host.command_sender()?.dispatched_owner_commands(request)? {
+        if class_of(command.destruction.owner)? == "gateway-revision" {
+            return Ok(command);
+        }
+    }
+    Err("no gateway-revision command".into())
+}
+
+#[test]
+fn a_revision_store_that_cannot_answer_commits_no_owner_result() -> TestResult {
+    let attempted = revisions_attempted()?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let command = revision_command(&mut host, request)?;
+    rusqlite::Connection::open(&attempted.store.path)?
+        .execute("DROP TABLE gateway_revisions", [])?;
+    for _ in 0..2 {
+        assert_eq!(
+            executor().execute(&command, &mut host),
+            Err(ErasureErrorV1::ProvenanceMissing)
+        );
+    }
+    assert_eq!(
+        lifecycle(&mut host, request)?,
+        ErasureLifecycleV1::AwaitingAcknowledgements
+    );
+    Ok(())
+}
+
+#[test]
+fn a_subject_with_more_revisions_than_the_bound_is_a_permanent_negative() -> TestResult {
+    let attempted = revisions_attempted()?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let command = revision_command(&mut host, request)?;
+    rusqlite::Connection::open(&attempted.store.path)?.execute(
+        "INSERT INTO gateway_revisions
+         (kind, resource_id, revision, subject, digest, principal_id, mode_profile_id,
+          mode_profile_digest, binding_epoch, content)
+         WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i + 1 FROM n WHERE i < 4101)
+         SELECT 1, ?1, i, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
+                zeroblob(32), 1, x'00' FROM n",
+        [actor().inner().to_bytes()],
+    )?;
+    let result = executor().execute(&command, &mut host).map_err(fail)?;
+    assert_eq!(result.error(), Some(ErasureErrorV1::ArtifactDeletionFailed));
+    attempted.assert_effect(&result)?;
+    // Nothing was erased.
+    assert!(revision_states(&attempted.store, actor())?
+        .iter()
+        .all(|state| matches!(state, pos_core::GatewayRevisionStateV1::Present(_))));
+    Ok(())
+}
+
+#[test]
+fn the_signer_refuses_a_positive_revision_result_while_one_revision_is_present() -> TestResult {
+    let attempted = revisions_attempted()?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let command = revision_command(&mut host, request)?;
+    let erased = executor().execute(&command, &mut host).map_err(fail)?;
+    assert_eq!(erased.error(), None);
+    let signer = signer_of(erasure_signer(), 1);
+    let sign = |host: &mut ErasureExecutionHostV1| {
+        signer.sign(
+            host,
+            LocalErasureSigningRequestV1::OwnerResult {
+                owner_result: erased.owner_result(),
+            },
+        )
+    };
+    assert!(sign(&mut attempted.host()?).is_ok());
+    // One revision is present again beside the same key set.
+    rusqlite::Connection::open(&attempted.store.path)?.execute(
+        "DELETE FROM gateway_revision_tombstones WHERE subject = ?1 AND revision = 2",
+        [actor().inner().to_bytes()],
+    )?;
+    store_revision(&attempted.store, actor(), 2)?;
+    assert_eq!(
+        sign(&mut attempted.host()?),
+        Err(ErasureHostErrorV1::AuthorizationDenied)
+    );
     Ok(())
 }
 
@@ -7494,6 +7728,7 @@ fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
         let positive = positives.contains(&(row.target, row.transition.owner));
         let expected = match (class, positive) {
             ("key-registry", true) => ErasureReplayClaimV1::UnverifiableArtifactsMissing,
+            ("gateway-revision", true) => ErasureReplayClaimV1::StructuralOnly,
             ("client-cache-signal" | "artifact-store" | "managed-report", true) => {
                 ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews
             }
@@ -7502,7 +7737,10 @@ fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
         assert_eq!(row.transition.from, ErasureReplayClaimV1::Exact, "{class}");
         assert_eq!(row.transition.to, expected, "{class}");
         weakest = weakest.weakened_to(expected);
-        let disclosure = if matches!(class, "local-backup-inventory" | "timeline-payload") {
+        let disclosure = if matches!(
+            class,
+            "local-backup-inventory" | "timeline-payload" | "gateway-revision"
+        ) {
             pos_core::LocalErasureDisclosureV1 {
                 ack_class: class.to_owned(),
                 policy: LOCAL_ERASURE_POLICY_REFERENCE_V1,
@@ -7514,6 +7752,22 @@ fn assert_evaluated_rows(receipt: &ErasureReceiptV1) -> TestResult {
         assert_eq!(row.retained_disclosure, disclosure, "{class}");
     }
     assert_eq!(receipt.replay_claim(), weakest);
+    Ok(())
+}
+
+#[test]
+fn a_driven_lifecycle_erases_the_revisions_and_retains_their_structure() -> TestResult {
+    let store = driver_store()?;
+    store_revision(&store, actor(), 1)?;
+    store_revision(&store, actor(), 2)?;
+    let (receipt, _) = straight_run(&store)?;
+    assert_evaluated_rows(&receipt)?;
+    assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::PartialFailure);
+    let states = revision_states(&store, actor())?;
+    assert_eq!(states.len(), 2);
+    assert!(states
+        .iter()
+        .all(|state| matches!(state, pos_core::GatewayRevisionStateV1::Erased(_))));
     Ok(())
 }
 
