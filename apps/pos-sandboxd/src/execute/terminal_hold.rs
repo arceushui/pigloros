@@ -239,14 +239,18 @@ impl SystemdTransientUnitTransport {
                     network_removal: None,
                 })
             }
-            Err(error) => Err(ExecuteFailure {
-                network_removal: None,
-                error: ExecuteError::TerminalCapture(Box::new(error)),
-                unit: unit_state,
-                cgroup: Some(cgroup),
-                evidence: Some(resources),
-                started: Some(started),
-            }),
+            Err(error) => {
+                #[cfg(feature = "test-support")]
+                crate::report(&format!("terminal-capture diagnostic: {error}"));
+                Err(ExecuteFailure {
+                    network_removal: None,
+                    error: ExecuteError::TerminalCapture(Box::new(error)),
+                    unit: unit_state,
+                    cgroup: Some(cgroup),
+                    evidence: Some(resources),
+                    started: Some(started),
+                })
+            }
         }
     }
 
