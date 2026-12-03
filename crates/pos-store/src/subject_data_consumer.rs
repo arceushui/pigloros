@@ -162,6 +162,11 @@ struct UnlockedEpoch {
 }
 
 impl SubjectKeyringV1 {
+    /// Whether this keyring is the one that may read `subject`.
+    pub(crate) fn reads_subject(&self, subject: EntityId) -> bool {
+        self.subject == subject
+    }
+
     /// Create a keyring with every epoch locked.
     ///
     /// # Errors
@@ -500,7 +505,7 @@ pub(crate) fn deliver_latest<S: KeyRegistryHistoricalDecryptionPortV1>(
 ) -> Result<(), SubjectFieldReadCallbackErrorV1> {
     // The requester's context is checked before any Event or key state, so
     // another subject's keyring learns neither existence nor destruction.
-    if subject_id != keys.subject {
+    if !keys.reads_subject(subject_id) {
         return deliver(Err(SubjectFieldReadError::Integrity));
     }
     let Some(event) = latest else {
