@@ -34,6 +34,8 @@ use crate::{
 const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
 /// How often an unsettled unit's result is read again.
 const SETTLE_POLL: Duration = Duration::from_millis(10);
+/// How long the manager has to answer the reads of the held unit's control process.
+const CONTROL_PID_READ_BOUND: Duration = Duration::from_secs(2);
 
 type TransportResult<T> = Result<T, SystemdTransientUnitTransportError>;
 
@@ -108,6 +110,22 @@ impl SystemdTransientUnitTransport {
 
     /// The control process of the unit's `ExecStopPost` helper while the unit is held in it.
     pub(crate) async fn control_pid(&self, unit: &TransientServiceUnitName) -> Option<NonZeroU32> {
+        self.control_pid_within(unit, CONTROL_PID_READ_BOUND).await
+    }
+
+    /// The control process read, unreadable when the manager does not answer within `bound`.
+    async fn control_pid_within(
+        &self,
+        unit: &TransientServiceUnitName,
+        bound: Duration,
+    ) -> Option<NonZeroU32> {
+        tokio::time::timeout(bound, self.read_control_pid(unit))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn read_control_pid(&self, unit: &TransientServiceUnitName) -> Option<NonZeroU32> {
         let manager = ManagerProxy::new(&self.connection).await;
         let path = unit_path(manager, unit.as_str().to_owned()).await?;
         let state = UnitProxy::builder(&self.connection)

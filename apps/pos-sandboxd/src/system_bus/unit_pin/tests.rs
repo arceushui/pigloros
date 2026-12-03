@@ -732,9 +732,6 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
         unreadable.transport.control_pid(unreadable.unit()).await,
         None
     );
-    let (_server, client) = peer_connections(|server| server).await?;
-    let unserved = SystemdTransientUnitTransport { connection: client };
-    assert_eq!(unserved.control_pid(fixture.unit()).await, None);
     fixture.set(|bus| {
         bus.control_pid = 77;
         bus.sub_state = "stop-post";
@@ -745,6 +742,23 @@ async fn the_control_process_is_read_only_while_the_unit_is_held() -> TestResult
         bus.unreadable = Unreadable::ControlPid;
     })?;
     assert_eq!(fixture.transport.control_pid(fixture.unit()).await, None);
+    Ok(())
+}
+
+/// A manager that never answers leaves the control process unreadable once the bound passes.
+#[tokio::test]
+async fn a_silent_manager_leaves_the_control_process_unreadable() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
+    let (_server, client) = peer_connections(|server| server).await?;
+    let unserved = SystemdTransientUnitTransport { connection: client };
+    let started = Instant::now();
+    assert_eq!(
+        unserved
+            .control_pid_within(fixture.unit(), Duration::from_millis(50))
+            .await,
+        None
+    );
+    assert!(started.elapsed() >= Duration::from_millis(50));
     Ok(())
 }
 
