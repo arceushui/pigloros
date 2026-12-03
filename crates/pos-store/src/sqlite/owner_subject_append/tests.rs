@@ -1305,6 +1305,55 @@ fn append_sealed(
     ))
 }
 
+/// Append with a signing digest the registry does not hold; returns the outcome
+/// and how many times the encryption and signing callbacks ran.
+fn append_with_unregistered_signing_digest(
+    world: &World,
+    store: &mut QualifiedSqliteStoreV1,
+) -> TestResult<(Outcome, (u32, u32))> {
+    let registry = read_owner_key_registry(store)?.ok_or("registry")?;
+    let mut authority = owner_authority(world, registry);
+    authority.authorization.signing_material_digest = pos_core::Hash::from_bytes([0x77; 32]);
+    let operation = SubjectDataOperationIdV1 {
+        operation_key: [1; 32],
+        request_mac: [2; 32],
+    };
+    let request =
+        OwnerSubjectAppendRequestV1::bind((world.timeline, SUBJECT), TAG, None, operation)?;
+    let calls = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
+    let mut prepare_payload = |input: &TimelineEventEnvelopeInputV1| {
+        calls.0.set(calls.0.get() + 1);
+        sealed_payload(input, (SUBJECT, TAG))
+    };
+    let mut sign = |authorized: &mut KeyRegistryStateV1,
+                    envelope: &TimelineEventEnvelopeV1,
+                    payload: &CanonicalBytes| {
+        calls.1.set(calls.1.get() + 1);
+        real_sign(&world.owner.0, authorized, envelope, payload)
+    };
+    let outcome = append_owner_subject_data(
+        store,
+        &request,
+        &authority,
+        OwnerAppendCallbacksV1 {
+            prepare_payload: &mut prepare_payload,
+            sign: &mut sign,
+        },
+    );
+    Ok((outcome, (calls.0.get(), calls.1.get())))
+}
+
+#[test]
+fn a_signing_digest_the_registry_does_not_hold_refuses_before_any_crypto_callback() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    let (outcome, calls) = append_with_unregistered_signing_digest(&world, &mut store)?;
+    assert_eq!(outcome.err(), Some(Refusal::AppendRefused));
+    assert_eq!(calls, (0, 0));
+    assert_eq!(count(&mut store, DATA_EVENTS)?, 0);
+    closed(store)
+}
+
 fn seed_with_first() -> TestResult<(Seed, Event)> {
     let mut seed = seed()?;
     let timeline = seed.timeline;

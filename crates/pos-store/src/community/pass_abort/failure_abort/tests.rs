@@ -136,8 +136,17 @@ fn scope_bytes(
 /// The failure cohort key `Reserve` provisions: parent the pass, the failure
 /// horizon and the kinds a CFO1 and its proof need.
 fn cohort_key(horizon: u64, kinds: CommunityRecordKindsV1) -> Fallible<VaultKeyV1> {
+    cohort_key_under(COHORT_ID, horizon, kinds)
+}
+
+/// [`cohort_key`] under the protection ID `id`.
+fn cohort_key_under(
+    id: [u8; 16],
+    horizon: u64,
+    kinds: CommunityRecordKindsV1,
+) -> Fallible<VaultKeyV1> {
     Ok(VaultKeyV1::provision(CommunityKeyIntentInputV1 {
-        protection_operation_id: COHORT_ID,
+        protection_operation_id: id,
         parent_operation: CommunityArtifactOperationV1::Pass(pass_key()?),
         timeline: target(),
         generation: GENERATION,
@@ -355,6 +364,23 @@ fn refused(member: Hash, host_failure: Host) -> Observed<'static> {
         guest_error: None,
         control_operation_id: None,
     }
+}
+
+/// The failure Abort closes every cohort key its Reserve published,
+/// besides the metadata and failure cohort keys: the fixture has no
+/// published Reserve, so a spare open key is retained as the Reserve's.
+#[test]
+fn a_trap_closes_the_cohort_keys_of_its_reserve() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    let spare = [0x73; 16];
+    let key = cohort_key_under(spare, scene.horizon, cohort_kinds())?;
+    let domain = scene.case.domain_mut();
+    domain.keys.insert(spare, key);
+    domain.retain_reserve_cohort_keys_for_test((target(), OPERATION), vec![spare]);
+    assert!(scene.case.key_seals_under(spare)?);
+    scene.trap_abort(MEMBER_ZERO, 0x71)??;
+    assert!(!scene.case.key_seals_under(spare)?);
+    Ok(())
 }
 
 /// I200: a reason-1 trap commits one transaction. The pass is Aborted and
