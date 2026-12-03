@@ -1,0 +1,87 @@
+{
+  "name": "projection-at-seq",
+  "operation_id": "getProjection",
+  "request": {
+    "path": {
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
+    },
+    "headers": {},
+    "query": {
+      "at_seq": 3
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:projection",
+      "id": "6FFDPG8WFNNFDV2SX5Z8HQK76P",
+      "generation": 0,
+      "provenance": {
+        "digest": "0303030303030303030303030303030303030303030303030303030303030303",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "partial",
+        "withheld": [
+          {
+            "member": "/entries/1/value",
+            "reason": "unauthorized"
+          }
+        ]
+      },
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P",
+      "at_seq": 3,
+      "fold_cursor": 3,
+      "entries": [
+        {
+          "owner": "world",
+          "entity_id": "01JC0GATEWAYF1XTVREB0DY000",
+          "state_schema_id": "world.body.v1",
+          "state_digest": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "value": {
+            "body_entity_id": "01JC0GATEWAYF1XTVREB0DY000",
+            "tick": 3,
+            "step_index": 0,
+            "pos_x": 1.0,
+            "pos_y": 2.0,
+            "pos_z": 3.0,
+            "orient_w": 1.0,
+            "orient_x": 0.0,
+            "orient_y": 0.0,
+            "orient_z": 0.0,
+            "vel_lin_x": 0.0,
+            "vel_lin_y": 0.0,
+            "vel_lin_z": 0.0,
+            "vel_ang_x": 0.0,
+            "vel_ang_y": 0.0,
+            "vel_ang_z": 0.0,
+            "sensor_kind": 0,
+            "observation_id": "01JC0GATEWAYW90EV3NT000003",
+            "observation_seq": 3,
+            "causation_id": null
+          }
+        },
+        {
+          "owner": "world",
+          "entity_id": "01JC0GATEWAYW90B0DY0000001",
+          "state_schema_id": "world.body.v1",
+          "state_digest": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e"
+        }
+      ],
+      "next_cursor": null
+    }
+  }
+}
