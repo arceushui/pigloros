@@ -1232,19 +1232,14 @@ fn retained_facts(
     facts.iter().all(|fact| *fact)
 }
 
-/// The retained members are distinct from the invoked ones and from each
-/// other in binding and root, and each root is a node of this store in the
-/// selected closure.
+/// The retained members have distinct roots, each a node of this store in
+/// the selected closure. Their binding digests are distinct because the
+/// roster check ranks every digest and covers every index once.
 fn check_retained(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> {
-    let mut bindings: BTreeSet<Hash> = (input.members.iter())
-        .map(|member| member.binding.digest())
-        .collect();
     let mut roots = BTreeSet::new();
     let mut sound = true;
     for member in input.retained {
-        let new_binding = bindings.insert(member.head.member_binding_digest);
-        let new_root = roots.insert(member.root);
-        sound &= new_binding && new_root && retained_facts(input, member);
+        sound &= roots.insert(member.root) && retained_facts(input, member);
     }
     if sound {
         Ok(())
@@ -1257,6 +1252,26 @@ fn check_retained(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error
 /// and the retained ones, together exactly the roster, each indexed by the
 /// rank of its binding digest.
 fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> {
+    if roster_fits(input) && roster_covered(input) && ranked_by_digest(input) {
+        Ok(())
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// The members are present and as many as the bounded roster.
+fn roster_fits(input: &CommunityPassCandidateInputV1<'_>) -> bool {
+    let size = input.members.len() + input.retained.len();
+    let facts = [
+        !input.members.is_empty(),
+        size == input.roster_size,
+        size <= COMMUNITY_MAXIMUM_ROSTER_V1,
+    ];
+    facts.iter().all(|fact| *fact)
+}
+
+/// The invoked indices ascend and, with the retained ones, are the roster.
+fn roster_covered(input: &CommunityPassCandidateInputV1<'_>) -> bool {
     let invoked: Vec<usize> = input
         .members
         .iter()
@@ -1268,18 +1283,7 @@ fn check_roster(input: &CommunityPassCandidateInputV1<'_>) -> Result<(), Error> 
         .chain(input.retained.iter().map(|member| member.roster_index))
         .collect();
     covered.sort_unstable();
-    let facts = [
-        !input.members.is_empty(),
-        input.roster_size <= COMMUNITY_MAXIMUM_ROSTER_V1,
-        invoked.is_sorted(),
-        covered.iter().copied().eq(0..input.roster_size),
-        ranked_by_digest(input),
-    ];
-    if facts.iter().all(|fact| *fact) {
-        Ok(())
-    } else {
-        Err(Error::InvalidBinding)
-    }
+    invoked.is_sorted() && covered.iter().copied().eq(0..input.roster_size)
 }
 
 /// Every member's index is the number of roster binding digests below its
@@ -1639,9 +1643,11 @@ impl CommunityPassCandidateV1 {
     /// Returns `InvalidBinding` for:
     /// - a roster that the invoked and retained members do not cover
     ///   exactly, or a roster index at or above the roster maximum;
-    /// - a retained member whose binding repeats another member's, whose
-    ///   digests are zero, or whose root is of another store or absent from
-    ///   the selected closure;
+    /// - invoked members out of ascending index order, or a member whose
+    ///   index is not the rank of its binding digest among the roster's;
+    /// - a retained member whose digests are zero, whose root repeats
+    ///   another's, or whose root is of another store or absent from the
+    ///   selected closure;
     /// - horizons out of order: the recording horizon above the outcome
     ///   horizon, or the outcome horizon above the generation horizon;
     /// - a closure of another Timeline or generation, a prepared invocation
