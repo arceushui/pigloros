@@ -13,7 +13,6 @@ use pos_crypto::{
         consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
     },
     key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
-    signing::generate_keypair,
     subject_ciphertext::SubjectCiphertextV1,
     subject_key::{
         SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
@@ -26,7 +25,8 @@ pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) const OWNER: &str = "piglor-owner";
 
-/// One signing identity with its private material.
+/// One signing identity with its private material, derived from its identity
+/// so that every call for one identity yields the same key.
 pub(crate) struct Signer {
     pub(crate) identity: KeyIdentityV1,
     material: SigningKeyMaterial,
@@ -37,10 +37,14 @@ pub(crate) fn signer(owner: &'static str, epoch: u64) -> Signer {
 }
 
 pub(crate) fn signer_with_role(owner: &'static str, role: KeyRoleV1, epoch: u64) -> Signer {
-    let (secret, _) = generate_keypair();
+    let mut hasher = blake3::Hasher::new_derive_key("pigloros gateway consent fixture signer");
+    hasher.update(owner.as_bytes());
+    hasher.update(format!("{role:?}").as_bytes());
+    hasher.update(&epoch.to_le_bytes());
+    let seed: [u8; 32] = hasher.finalize().into();
     Signer {
         identity: KeyIdentityV1::new(owner, role, epoch),
-        material: SigningKeyMaterial::new(secret),
+        material: SigningKeyMaterial::new(ed25519_dalek::SigningKey::from_bytes(&seed)),
     }
 }
 

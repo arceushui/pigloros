@@ -1677,8 +1677,7 @@ pub mod owner_seed {
 
     use super::*;
     use pos_core::{
-        store::EventStore, ErasureContainmentGateV1, KeyRegistryStateV1, SeqRange,
-        EVENT_TYPE_CONSENT_GRANTED_V1,
+        store::EventStore, ErasureContainmentGateV1, SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
     };
     use pos_store::sqlite::SqliteStore;
 
@@ -1735,7 +1734,7 @@ pub mod owner_seed {
     }
 
     fn ledger_over(mut store: SqliteStore, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
-        let mut registry = KeyRegistryStateV1::new();
+        let mut registry = store.load_key_registry()?.unwrap_or_default();
         registry.register_key(owner.registration())?;
         store.save_key_registry(&registry)?;
         Ok(Ledger {
