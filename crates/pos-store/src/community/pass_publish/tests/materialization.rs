@@ -6,19 +6,20 @@ use std::time::Duration;
 
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, community_event_source_authority_digest_v1, ArtifactRefV1,
-    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
-    CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
-    CommunityDecisionRowV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
-    CommunityDurableProfileV1, CommunityEventSourceV1, CommunityKeyIntentInputV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMaterializationInputV1,
-    CommunityMaterializationV1, CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1,
-    CommunityObjectBindingV1, CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1,
-    CommunityPassGraphTermsV1, CommunityProducerBindingV1, CommunityProfileMemberV1,
-    CommunityProfileRetentionV1, CommunityProtectionSizesV1, CommunityRecordKindsV1,
-    CommunityReducerBindingV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
-    CommunityScopeCoverageRowV1, CommunityScopeCoverageRowsV1, CommunityScopeMemberV1,
-    CommunityScopeMembersV1, CommunitySharedCountsV1, CommunitySourceCatalogueV1,
-    CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
+    CommunityArtifactAdmissionInputV1, CommunityArtifactAdmissionV1, CommunityArtifactKindV1,
+    CommunityArtifactOperationV1, CommunityArtifactPurposeV1, CommunityAuthorityEvidenceInputV1,
+    CommunityAuthorityEvidenceV1, CommunityClockBoundV1, CommunityDecisionRowV1,
+    CommunityDurableBackendV1, CommunityDurableProfileInputV1, CommunityDurableProfileV1,
+    CommunityEventSourceV1, CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMaterializationInputV1, CommunityMaterializationV1, CommunityMemberSlotsV1,
+    CommunityMetadataEnvelopeV1, CommunityObjectBindingV1, CommunityOriginalProvenanceInputV1,
+    CommunityOriginalProvenanceV1, CommunityPassGraphTermsV1, CommunityProducerBindingV1,
+    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityProtectionSizesV1,
+    CommunityRecordKindsV1, CommunityReducerBindingV1, CommunityScopeBindingInputV1,
+    CommunityScopeBindingV1, CommunityScopeCoverageRowV1, CommunityScopeCoverageRowsV1,
+    CommunityScopeMemberV1, CommunityScopeMembersV1, CommunitySharedCountsV1,
+    CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
+    CommunityTypedInputRefsV1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -29,10 +30,9 @@ use pos_core::{
 use zeroize::Zeroizing;
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
-use super::super::super::observation::scope_digest;
+use super::super::super::observation::{scope_digest, CommunityObservationCutV1};
 use super::super::super::pass_writer::{
-    CommunityMintedObservationV1, CommunityObservationCutV1, CommunityReserveInputV1,
-    CommunityStagedReserveV1,
+    CommunityMintedObservationV1, CommunityReserveInputV1, CommunityStagedReserveV1,
 };
 use super::super::super::private_hash::scope_set_digest;
 use super::super::super::sealer::SealedMetadataV1;
@@ -41,6 +41,7 @@ use super::super::materialization::{
     check_counted, check_evidence, key_is_bound, names_record, proof_identity, BindingV1,
     KeyBindingsV1, SealedV1,
 };
+use super::super::CommittedReserveV1;
 use super::abort::{abort, seals};
 use super::{
     hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, CBQ1, FAILURE,
@@ -464,6 +465,7 @@ fn retained_of(
         },
         owner_reference: fields.owner_reference,
         source_scope_binding_digest: fields.source_scope_binding_digest,
+        evidence_not_after_micros: HORIZON,
     };
     Ok((retained, catalogue_row_of(&record)?))
 }
@@ -599,10 +601,62 @@ fn publication_of(
     sources: &CommunityObservationSourcesV1,
     plan: Plan,
 ) -> Fallible<CommunityObservationPublicationV1> {
-    let (publication, catalogued) = built_publication(case, sources, plan)?;
-    let store = &mut case.domain.world.domain.store;
-    store.bind_erasure_rows_for_test(target(), catalogued);
+    catalogued_and_admitted(case, built_publication(case, sources, plan)?)
+}
+
+/// The publication of `built`, once its retained CES1s are catalogued and
+/// admitted over T.
+fn catalogued_and_admitted(
+    case: &mut Case<'_>,
+    (publication, catalogued): Built,
+) -> Fallible<CommunityObservationPublicationV1> {
+    let domain = &mut case.domain.world.domain;
+    domain
+        .store
+        .bind_erasure_rows_for_test(target(), catalogued);
+    admit_retained(domain, &publication.retained_sources, None)?;
     Ok(publication)
+}
+
+/// The earlier Reserve whose admissions hold the retained CES1s.
+const HELD: [u8; 16] = [0x32; 16];
+
+/// The admissions a committed earlier Reserve of T stored for `retained`, each at
+/// `horizon` or, without one, at the CES1's own horizon.
+fn admit_retained(
+    domain: &mut MemoryCommunityDomainV1,
+    retained: &[CommunityRetainedSourceV1],
+    horizon: Option<u64>,
+) -> TestResult {
+    if retained.is_empty() {
+        return Ok(());
+    }
+    let admissions = retained
+        .iter()
+        .map(|source| {
+            CommunityArtifactAdmissionV1::new(CommunityArtifactAdmissionInputV1 {
+                protected_object_address: source.digest,
+                artifact_digest: source.edge.artifact_digest,
+                registration_address: source.edge.registration_address,
+                owner_binding_digest: COB,
+                scope_cover_digest: source.source_scope_binding_digest,
+                evidence_not_after_micros: horizon.unwrap_or(source.evidence_not_after_micros),
+                admission_inventory_generation: 0,
+                authority_evidence_digest: COB,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    domain.reserve_publications.insert(
+        (target(), HELD),
+        CommittedReserveV1 {
+            metadata_key: HELD,
+            evidence_not_after_micros: HORIZON,
+            records: Vec::new(),
+            admissions,
+            cohort_keys: Vec::new(),
+        },
+    );
+    Ok(())
 }
 
 /// A publication and the catalogue rows of its retained CES1s.
@@ -1496,6 +1550,46 @@ fn a_cut_with_events_publishes_its_cohort_keys_and_the_quoted_count() -> TestRes
         // The failure cohort key joins the materialization's keys.
         assert_eq!(domain.keys.len() as u64, before.0 as u64 + 1 + keys);
         assert_eq!(registered(domain)?, held + rows_published);
+    }
+    Ok(())
+}
+
+/// A retained CES1 is reused only when the horizon its earlier Reserve stored
+/// reaches the pass's and is the one the publication claims.
+#[test]
+fn a_retained_ces_must_reach_the_pass_horizon_its_reserve_stored() -> TestResult {
+    let cases = [
+        (Some(0), 0, Ok(())),
+        (Some(1), 1, Err(Error::EvidenceExpired)),
+        (Some(1), 0, Err(Error::InvalidBinding)),
+        (Some(0), 1, Err(Error::InvalidBinding)),
+        (None, 0, Err(Error::EvidenceUnavailable)),
+    ];
+    for (index, (stored_shortfall, claimed_shortfall, verdict)) in cases.into_iter().enumerate() {
+        let roster = Roster::release_one()?;
+        let rows = roster.rows()?;
+        let mut case = Case::new(&roster, &rows)?;
+        append_events(&mut case, 2)?;
+        let (staged, mut observation, _) = minted_over(&mut case, &rows, (None, true))?;
+        let horizon = staged.record.reserved.generation_horizon_micros;
+        observation.retained_sources[0].evidence_not_after_micros = horizon - claimed_shortfall;
+        let publication = publication(&case.profile, &case.policy);
+        let domain = &mut case.domain.world.domain;
+        domain.reserve_publications.remove(&(target(), HELD));
+        if let Some(shortfall) = stored_shortfall {
+            let stored = horizon - shortfall;
+            admit_retained(domain, &observation.retained_sources, Some(stored))?;
+        }
+        let before = (snapshot(domain), registered(domain)?);
+        let published = domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation));
+        assert_eq!(published, verdict, "case {index}");
+        if verdict.is_err() {
+            assert_eq!(
+                (snapshot(domain), registered(domain)?),
+                before,
+                "case {index}"
+            );
+        }
     }
     Ok(())
 }
