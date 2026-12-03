@@ -296,6 +296,17 @@ impl GatewayOperationV1 {
     /// subject's erasures. Its own resource, so a grant of either erasure
     /// operation never authorizes the other.
     pub const READ_ERASURE: Self = Self::new("erasure.read", "erasure.status", "read", "read");
+    /// `POST /v1/me/exports`: admit one Subject Export of the acting
+    /// subject's data.
+    pub const CREATE_EXPORT: Self = Self::new("export.create", "export", "create", "operation");
+    /// `GET /v1/me/exports/{export_id}`: observe one of the acting subject's
+    /// exports. Its own resource, so a grant of one export operation never
+    /// authorizes another.
+    pub const READ_EXPORT: Self = Self::new("export.read", "export.status", "read", "read");
+    /// `GET /v1/me/exports/{export_id}/members/{member_index}`: receive the
+    /// bytes of one export member.
+    pub const READ_EXPORT_MEMBER: Self =
+        Self::new("export.member.read", "export.member", "read", "read");
     /// `POST /v1/timelines`: create a root Timeline.
     pub const CREATE_TIMELINE: Self =
         Self::new("timeline.create", "timeline", "create", "operation");
@@ -369,6 +380,9 @@ impl GatewayOperationV1 {
         Self::READ_DECISION_PREVIEW,
         Self::READ_ERASURE,
         Self::REQUEST_ERASURE,
+        Self::CREATE_EXPORT,
+        Self::READ_EXPORT_MEMBER,
+        Self::READ_EXPORT,
         Self::NETWORK,
         Self::CREATE_PREDICTION,
         Self::CREATE_OPTION_SPEC,

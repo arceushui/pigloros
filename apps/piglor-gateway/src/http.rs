@@ -1,10 +1,11 @@
 use crate::{
     decision_preview::route,
     operation::{
-        AppendSignalOperation, CreateDecisionPreviewOperation, CreateOptionSpecOperation,
-        CreatePredictionOperation, CreatePreferenceOperation, CreateScenarioRoomOperation,
-        CreateTimelineOperation, DeriveScenarioRoomOperation, OperationAuthority,
-        ReadDecisionPreviewOperation, ReadErasureOperation, ReadOptionSpecOperation,
+        AppendSignalOperation, CreateDecisionPreviewOperation, CreateExportOperation,
+        CreateOptionSpecOperation, CreatePredictionOperation, CreatePreferenceOperation,
+        CreateScenarioRoomOperation, CreateTimelineOperation, DeriveScenarioRoomOperation,
+        OperationAuthority, ReadDecisionPreviewOperation, ReadErasureOperation,
+        ReadExportMemberOperation, ReadExportOperation, ReadOptionSpecOperation,
         ReadPreferenceOperation, ReadScenarioRoomOperation, ReadSessionOperation,
         RequestErasureOperation, RevokeConsentOperation,
     },
@@ -12,6 +13,7 @@ use crate::{
         method_not_allowed, not_routed, problem_instance, ContractJson, ContractPath,
         ProblemCodeV1, ProblemV1,
     },
+    subject_export::route as export_route,
     ActionRequest, CreateTimelineRequest, EventView, EventsQuery, Gateway, GatewayAuthorityDenial,
     GatewayError, GenerationBoundEventPage, LedgerWriteMode, SignalRequest, MAX_EVENTS_PER_POLL,
     MAX_EVENTS_RESPONSE_BYTES, MAX_HTTP_BODY_BYTES,
@@ -172,6 +174,12 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
         .route("/v1/me/consent-revocations", post(post_consent_revocation))
         .route("/v1/me/erasures", post(post_erasure))
         .route("/v1/me/erasures/{erasure_id}", get(get_erasure))
+        .route("/v1/me/exports", post(post_export))
+        .route("/v1/me/exports/{export_id}", get(get_export))
+        .route(
+            "/v1/me/exports/{export_id}/members/{member_index}",
+            get(get_export_member),
+        )
         .route("/v1/preferences", post(post_preference))
         .route(
             "/v1/preferences/{preference_id}/revisions/{revision}",
@@ -228,6 +236,9 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/me/consent-revocations"),
     ("POST", "/v1/me/erasures"),
     ("GET", "/v1/me/erasures/{erasure_id}"),
+    ("POST", "/v1/me/exports"),
+    ("GET", "/v1/me/exports/{export_id}"),
+    ("GET", "/v1/me/exports/{export_id}/members/{member_index}"),
     ("POST", "/v1/preferences"),
     (
         "GET",
@@ -796,6 +807,34 @@ async fn get_erasure(
     crate::erasure::read(&state.gateway, authority, &erasure_id).await
 }
 
+async fn post_export(
+    State(state): State<AppState>,
+    authority: OperationAuthority<CreateExportOperation>,
+    IdempotencyKey(key): IdempotencyKey,
+    ContractJson(body): ContractJson<serde_json::Value>,
+) -> Response {
+    export_route::create_export_route(&state.gateway, authority, key, &body).await
+}
+
+async fn get_export(
+    State(state): State<AppState>,
+    ContractPath(export_id): ContractPath<String>,
+    RawQuery(raw_query): RawQuery,
+    authority: OperationAuthority<ReadExportOperation>,
+) -> Response {
+    export_route::read_export_route(&state.gateway, authority, &export_id, raw_query.as_deref())
+        .await
+}
+
+async fn get_export_member(
+    State(state): State<AppState>,
+    ContractPath((export_id, member_index)): ContractPath<(String, String)>,
+    authority: OperationAuthority<ReadExportMemberOperation>,
+) -> Response {
+    export_route::read_export_member_route(&state.gateway, authority, &export_id, &member_index)
+        .await
+}
+
 async fn post_preference(
     State(state): State<AppState>,
     authority: OperationAuthority<CreatePreferenceOperation>,
@@ -1112,7 +1151,8 @@ const fn bound_problem(error: &GatewayError) -> ProblemShape {
             StatusCode::INSUFFICIENT_STORAGE,
             false,
         ),
-        GatewayError::CompatibilityReadTruncated { .. } => {
+        GatewayError::CompatibilityReadTruncated { .. }
+        | GatewayError::ExportBuildTooLarge { .. } => {
             (Code::ResourceLimitExceeded, StatusCode::CONFLICT, false)
         }
         _ => (Code::InvalidRequest, StatusCode::BAD_REQUEST, false),
@@ -1318,6 +1358,8 @@ mod tests {
                                 .replace("{room_id}", &timeline)
                                 .replace("{erasure_id}", &timeline)
                                 .replace("{preview_id}", &timeline)
+                                .replace("{export_id}", &timeline)
+                                .replace("{member_index}", "1")
                                 .replace("{revision}", "1")
                         ))
                         .header("content-type", "application/json")

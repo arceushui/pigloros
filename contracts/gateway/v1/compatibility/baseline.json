@@ -3400,6 +3400,587 @@
           }
         }
       }
+    },
+    "/v1/me/exports": {
+      "post": {
+        "operationId": "createExport",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "export"
+        ],
+        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns, the Fork descendants of those Timelines whatever their owner, and its revisions. The export is pinned at creation: the claim records the Timelines with their heads and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events` and `revisions`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in one store command, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. An `include` of `revisions` is `409 incompatible-profile` while the store cannot enumerate revisions. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it. It names the subject whose data is exported. Without it the request is `401 unauthenticated`."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateExportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Admitted, or the original admission of an exact retry (the same bytes). The receipt never claims that anything was exported.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdmissionReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` (body, `include`, `external_copy_acknowledged` not `true`, key) or `unsupported-version` (`schema_version`).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`: the host has no Local Principal, or the request names no actor.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency-conflict`; `incompatible-profile` (`include` names `revisions`, which this store cannot enumerate yet); or `resource-limit-exceeded` (`export_members`, `export_bytes`, `export_read_bytes` or `export_mode_profiles`; not retryable).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`resource-limit-exceeded`: the request body exceeds the Gateway body bound.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`invalid-request`: the request body is not `application/json`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: another export build holds the store-wide build slot (`export_builds_in_flight`), or the store executor is saturated. Retryable with `Retry-After`: the Principal used its per-minute claims (`exports_per_minute`) until the window closes, or the caller or the host reached its denial-record bound. Permanent and not retryable: the store holds `exports_per_store` exports.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its erasure store, or its mode binding is stale.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`temporarily-unavailable` (retryable): the build passed its two-second budget; nothing was appended.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/me/exports/{export_id}": {
+      "get": {
+        "operationId": "getExport",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "export"
+        ],
+        "description": "Observe one page of one of the acting subject's own exports under the `export.read` grant. The operation is consent-exempt. A malformed `export_id` or `cursor` is `400` before the authority decision, a cursor of another export is `400` after it. An unknown `export_id` and an export of another Principal or actor answer the same `404`; it never enumerates. The members are rebuilt from the pinned cut on every read: each has a `state` (`none`, `redacted-views`, `structural-only` or `evidence-missing`) and a `replay_claim`, and `replay_claim` of the export is the weakest required member's, so an erasure shows as a weaker state on a later read and a `degraded` export never claims `exact`. A member without evidence has no `digest` and is withheld as `deleted`. Member 0 is the manifest. `cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`; a cursor of an older redaction generation is `409 append-conflict` and a `next_index` at or beyond `member_count` is `400`. The page holds at most `page_items` members and stops before a 65th withheld entry. The body is a managed representation: copies outside PiglorOS cannot be recalled.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExportId"
+          },
+          {
+            "$ref": "#/components/parameters/PageCursor"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it. Only its own exports are found. Without it the read is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of the export.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Export"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request`: `export_id` is not a canonical ULID, the `cursor` is malformed or names another export, or its `next_index` is at or beyond `member_count`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`: the host has no Local Principal, or the request names no actor.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized` or `revoked` (the Principal's grant).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: an unknown export, another subject's or another Principal's; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`append-conflict`: the cursor names an older redaction generation.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded` (retryable): another export build holds the store-wide build slot or the store executor is saturated, without `Retry-After`; the caller or the host reached its denial-record bound, with `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`temporarily-unavailable` (retryable): the rebuild passed its two-second budget.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/me/exports/{export_id}/members/{member_index}": {
+      "get": {
+        "operationId": "getExportMember",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "export"
+        ],
+        "description": "Receive the bytes of one member of one of the acting subject's own exports under the `export.member.read` grant. The `200` body is the member's canonical CBOR (`application/cbor`), whose BLAKE3 digest under the domain the README states is the `digest` the current page lists for that index; index 0 is the manifest. A malformed `export_id` or `member_index` is `400` before the authority decision. An unknown export, another caller's export and an index at or beyond `member_count` answer the same `404`. The consent the export was created under is re-checked: a consent the store no longer holds is `403 consent-invalid` and a revoked one `403 revoked`. A member without evidence has no bytes: `403 deleted`. The body is bounded by `export_member_bytes`, not by `response_body_bytes`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExportId"
+          },
+          {
+            "$ref": "#/components/parameters/MemberIndex"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it. Only its own exports are found. Without it the read is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The canonical CBOR bytes of the member.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/cbor": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/cbor"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request`: `export_id` is not a canonical ULID, or `member_index` is not a canonical decimal of 0 to 1023.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`: the host has no Local Principal, or the request names no actor.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `revoked` or `consent-invalid` (the consent the export was created under), or `deleted` (the member's evidence is erased or frozen).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: an unknown export, another caller's, or an index at or beyond `member_count`; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded` (retryable): another export build holds the store-wide build slot or the store executor is saturated, without `Retry-After`; the caller or the host reached its denial-record bound, with `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`temporarily-unavailable` (retryable): the build passed its two-second budget.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6079,6 +6660,355 @@
             "maximum": 9007199254740991
           }
         }
+      },
+      "CreateExportRequest": {
+        "$id": "urn:pigloros:gateway:v1:schema:create-export-request",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "include",
+          "external_copy_acknowledged"
+        ],
+        "properties": {
+          "schema_version": {
+            "const": 1,
+            "description": "The schema version of the request; any other number is `400 unsupported-version`, and a value that is not a number is `400 invalid-request`."
+          },
+          "include": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "events",
+                "revisions"
+              ]
+            }
+          },
+          "external_copy_acknowledged": {
+            "const": true,
+            "description": "The subject acknowledges that an authorized copy outside PiglorOS cannot be recalled."
+          }
+        }
+      },
+      "Export": {
+        "$id": "urn:pigloros:gateway:v1:schema:export",
+        "type": "object",
+        "description": "A pinned, content-addressed export of the acting subject's own data, paged by `next_cursor`. The members are the manifest (index 0, class `repro-manifest`), the `events` member of each Timeline the subject owns (Fork descendants included; another entity's Events and subject-controlled Event types are withheld rows that keep only their sequence) and the `revisions` members of its revisions. Each member has a `state` and a `replay_claim`; the export's `replay_claim` is the weakest required member's, so an erased Timeline or revision weakens it on a later read and a `degraded` export never claims `exact`. The manifest is unsigned. It lists every data member with the published inputs an offline evaluator needs; the evaluator matches its artifacts to rows by `ref`. The `digest` of a member is the BLAKE3 digest of its bytes under the domain the README states, and a member without evidence has none. An export never discloses a payload byte the served reads would not disclose to the same actor, and never another subject's data. `produced_under_mode_profiles` lists the GMP1 binding epochs of the exported commits; a commit written while the store was unbound, and a revision erased before the export, contribute none. It does not claim that external copies vanished.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "exported"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "repro_manifest": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "degraded"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "replay_claim": {
+                  "not": {
+                    "const": "exact"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "include",
+          "state",
+          "repro_manifest",
+          "member_count",
+          "members",
+          "next_cursor",
+          "replay_claim",
+          "external_copy_disclosure",
+          "produced_under_mode_profiles"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:export"
+          },
+          "include": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 6,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "events",
+                "revisions",
+                "projections",
+                "trace",
+                "calibration",
+                "ensemble"
+              ]
+            },
+            "description": "The data classes the request included."
+          },
+          "state": {
+            "allOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:lifecycle-state"
+              }
+            ],
+            "enum": [
+              "admitted",
+              "exported",
+              "failed",
+              "degraded"
+            ]
+          },
+          "repro_manifest": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "digest",
+                  "byte_size",
+                  "signature",
+                  "replay_claim"
+                ],
+                "properties": {
+                  "digest": {
+                    "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                  },
+                  "byte_size": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 262144
+                  },
+                  "signature": {
+                    "enum": [
+                      "signed",
+                      "unsigned"
+                    ]
+                  },
+                  "replay_claim": {
+                    "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "member_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024,
+            "description": "The manifest and the data members of the pinned cut."
+          },
+          "members": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "index",
+                "class",
+                "ref",
+                "media_type",
+                "digest",
+                "byte_size",
+                "state",
+                "replay_claim",
+                "optionality"
+              ],
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1023,
+                  "description": "The member's index in the pinned cut; the `member_index` of `getExportMember`."
+                },
+                "class": {
+                  "enum": [
+                    "repro-manifest",
+                    "events",
+                    "revisions",
+                    "projections",
+                    "trace",
+                    "calibration",
+                    "ensemble"
+                  ],
+                  "description": "The served classes are `repro-manifest`, `events` and `revisions`; the others are reserved."
+                },
+                "ref": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:digest",
+                  "description": "The member's stable identity, which never changes whatever happens to its bytes."
+                },
+                "media_type": {
+                  "enum": [
+                    "application/cbor",
+                    "application/json"
+                  ]
+                },
+                "digest": {
+                  "oneOf": [
+                    {
+                      "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The content address of the bytes served now; null exactly when `state` is `evidence-missing`."
+                },
+                "byte_size": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 8388608
+                },
+                "state": {
+                  "enum": [
+                    "none",
+                    "redacted-views",
+                    "structural-only",
+                    "evidence-missing"
+                  ]
+                },
+                "replay_claim": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
+                },
+                "optionality": {
+                  "enum": [
+                    "required",
+                    "optional"
+                  ]
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "state": {
+                        "const": "evidence-missing"
+                      }
+                    },
+                    "required": [
+                      "state"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "digest": {
+                        "type": "null"
+                      },
+                      "byte_size": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "digest": {
+                        "type": "string"
+                      },
+                      "byte_size": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "next_cursor": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:page-cursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replay_claim": {
+            "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
+          },
+          "external_copy_disclosure": {
+            "const": "copies-outside-pigloros-cannot-be-recalled"
+          },
+          "produced_under_mode_profiles": {
+            "type": "array",
+            "uniqueItems": true,
+            "maxItems": 64,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:produced-under-mode-profile"
+            },
+            "description": "Every GMP1 binding epoch that covers an exported commit, sorted by `binding_epoch`. The source deployment's produced-under modes travel here; an importing store records them under its own importing epoch and does not re-assert them."
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "PageCursor": {
+        "$id": "urn:pigloros:gateway:v1:schema:page-cursor",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "pattern": "^[!-~]+$",
+        "description": "An opaque resumable cursor. Clients pass it back unchanged. A cursor of another resource is `400 invalid-request`; each operation states when its cursor is stale."
+      },
+      "ProducedUnderModeProfile": {
+        "$id": "urn:pigloros:gateway:v1:schema:produced-under-mode-profile",
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One GMP1 binding epoch that covers an exported commit.",
+        "required": [
+          "mode_profile_id",
+          "mode_profile_digest",
+          "binding_epoch"
+        ],
+        "properties": {
+          "mode_profile_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:gateway-mode-profile-id"
+          },
+          "mode_profile_digest": {
+            "$ref": "urn:pigloros:gateway:v1:schema:digest"
+          },
+          "binding_epoch": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "The store binding epoch: 1 at bind, incremented on every rotation and migration."
+          }
+        }
       }
     },
     "parameters": {
@@ -6147,6 +7077,34 @@
         "schema": {
           "$ref": "#/components/schemas/Ulid"
         }
+      },
+      "ExportId": {
+        "name": "export_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Ulid"
+        }
+      },
+      "MemberIndex": {
+        "name": "member_index",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1023
+        },
+        "description": "The member's index in the export's pinned cut; member 0 is the manifest."
+      },
+      "PageCursor": {
+        "name": "cursor",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "$ref": "#/components/schemas/PageCursor"
+        },
+        "description": "Continuation from the previous page's cursor."
       }
     },
     "responses": {
@@ -6794,6 +7752,151 @@
       "enforced_by": {
         "runtime": {
           "code": "append-conflict",
+          "status": 409
+        }
+      }
+    },
+    "cursor_length": {
+      "value": 512,
+      "unit": "characters",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "served",
+      "direction": "both",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PageCursor/maxLength"
+        ]
+      }
+    },
+    "export_members": {
+      "value": 1024,
+      "unit": "items",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P15): the manifest and the data members of one export",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/Export/properties/member_count/maximum"
+        ]
+      }
+    },
+    "export_member_bytes": {
+      "value": 8388608,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P15): one export member, at most `export_bytes`",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/Export/properties/members/items/properties/byte_size/maximum"
+        ]
+      }
+    },
+    "repro_manifest_bytes": {
+      "value": 262144,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P15): one EXM1 export manifest",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/Export/properties/repro_manifest/oneOf/0/properties/byte_size/maximum"
+        ]
+      }
+    },
+    "export_mode_profiles": {
+      "value": 64,
+      "unit": "items",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "Gateway export mode-profile schema",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/Export/properties/produced_under_mode_profiles/maxItems"
+        ]
+      }
+    },
+    "export_builds_in_flight": {
+      "value": 1,
+      "unit": "operations",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P33): store-wide single-flight export builds of createExport, getExport and getExportMember; an exact createExport retry builds nothing and takes no slot",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "exports_per_minute": {
+      "value": 8,
+      "unit": "admissions",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P33): new export claims in a fixed one-minute window, counted after the append; exact retries and refused requests are not counted",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "exports_per_store": {
+      "value": 1024,
+      "unit": "exports",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P23): one claim Event per export on the host exports Timeline, bounded for its scan",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "export_read_bytes": {
+      "value": 8388608,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P15): bytes one export build reads, every Event kept or withheld counted as stored payload + type + 64 and every revision as content + 64",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 409
+        }
+      }
+    },
+    "export_bytes": {
+      "value": 8388608,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "new",
+      "source": "#1402 (ADR-142 P15, D10): the data-member bytes of one export, counted by the build itself, sized to one build within its 2-second budget",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
           "status": 409
         }
       }

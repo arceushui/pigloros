@@ -44,6 +44,9 @@ The path without its query names one route; any other path is outside the gramma
 | revoke | `POST /v1/me/consent-revocations` | `consent.revoke` |
 | erasures | `POST /v1/me/erasures` | `erasure.request` |
 | erasure | `GET /v1/me/erasures/:erasure` | `erasure.read` |
+| exports | `POST /v1/me/exports` | `export.create` |
+| export | `GET /v1/me/exports/:export` | `export.read` |
+| export-member | `GET /v1/me/exports/:export/members/:member` | `export.member.read` |
 | rooms | `POST /v1/scenario-rooms` | `scenario-room.create` |
 | revisions | `POST /v1/scenario-rooms/:room/revisions` | `scenario-room.derive` |
 | revision | `GET /v1/scenario-rooms/:room/revisions/:revision` | `scenario-room.read` |
@@ -236,7 +239,9 @@ are 0.
   grant, a request is the `403` `unauthorized` problem (#305); a simulated action
   (`POST /v1/decision-previews/:preview/actions`) on the `open` Gateway is the `401`
   `unauthenticated` problem and on `authorized`, which holds no `world.action.v1.submit` grant,
-  the `403` `unauthorized` problem (#306).
+  the `403` `unauthorized` problem (#306); on `authorized`, which holds no export grant, a
+  subject export request, a status read and a member read are each the `403` `unauthorized`
+  problem and an export request without the actor header is the `401` `unauthenticated` problem.
 - **malformed** (`malformed-payload`): `cursor` with `from_seq` and `limit=101` are the `400`
   `invalid-request` problem; a Timeline ID that is not a ULID is `400` `invalid-request`;
   integer action `params` are the `422` `admission-rejected` problem, and nothing is committed;
@@ -251,6 +256,9 @@ are 0.
   `profile_id` exercises the same refusal before the decision instead; on `authorized-rooms` a
   simulated action naming another capability is `400` `invalid-request`, before the authority
   decision (#306), for the same reason in place of the missing key.
+  On `authorized` a subject export request whose `external_copy_acknowledged` is false is `400`
+  `invalid-request`, as are an export ID that is not a ULID and a member index that is not a
+  canonical decimal of 0 to 1023, each before the authority decision.
 - **resource-exhaustion** (`resource-limit`): 64 root Timelines are created and the 65th is the
   `429` `resource-limit-exceeded` problem; on `authorized-erasure-held` another erasure request
   of the subject is the retryable `429` `resource-limit-exceeded` problem.
