@@ -1,0 +1,27 @@
+{
+  "name": "projection-above-head",
+  "operation_id": "getProjection",
+  "request": {
+    "path": {
+      "timeline_id": "6FFDPG8WFNNFDV2SX5Z8HQK76P"
+    },
+    "headers": {},
+    "query": {
+      "at_seq": 9
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 404,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:not-found-or-unavailable",
+      "title": "Not found or unavailable",
+      "status": 404,
+      "detail": "resource not found",
+      "instance": "/v1/timelines/{timeline_id}/projection",
+      "code": "not-found-or-unavailable",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}
