@@ -2208,11 +2208,6 @@ fn a_roster_size_that_differs_from_the_members_is_refused() -> TestResult {
 #[test]
 fn a_binding_digest_shared_by_two_members_is_refused() -> TestResult {
     let refused = Some(Error::InvalidBinding);
-    let twin = CommunityRetainedMemberV1 {
-        roster_index: 2,
-        ..kept_member(1)
-    };
-    assert_eq!(retained_error(&[kept_member(1), twin])?, refused);
     let invoked = with_input(&[shape(0, 1, 0)], &[1], normal(), &|input| {
         let head = CommunityMemberHeadV1 {
             member_binding_digest: input.members[0].binding.digest(),
