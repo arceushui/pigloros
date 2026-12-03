@@ -26,6 +26,8 @@ mod observation;
 mod pass_abort;
 #[cfg(target_os = "linux")]
 mod pass_candidate;
+#[cfg(target_os = "linux")]
+mod pass_commit;
 mod pass_install;
 mod pass_planner;
 #[cfg(target_os = "linux")]
@@ -104,6 +106,11 @@ pub use pass_candidate::{
     CommunityPassMemberInputV1, CommunityPassNodeSlotV1, CommunityPassPriorV1,
     CommunityPassProgressV1, CommunityPassWorkerOutputV1, CommunityRecordKeyV1,
     CommunityRecordProducerV1, CommunityRetainedMemberV1,
+};
+#[cfg(target_os = "linux")]
+pub use pass_commit::{
+    build_commit_records, CommunityCommitFactsV1, CommunityCommitRecordNameV1,
+    CommunityCommitRecordsV1,
 };
 pub use pass_install::{
     community_reservation_horizons_v1, community_reuse_horizon_v1,
