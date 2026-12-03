@@ -285,7 +285,7 @@ pub struct CommunityPassDomainV1 {
     pub observation_graph: CommunityPassGraphTermsV1,
     /// The store keys a minted materialization provisions: its metadata
     /// key, one CES1 cohort per owning Timeline with a new CES1 and its
-    /// union cohort when distinct (R11.1(4)); zero when reused.
+    /// union cohort, always counted; zero when reused.
     pub observation_keys: u64,
     /// The ARD1 rows a minted materialization binds to T: its new CES1s,
     /// COV1, Observation and `InputIndex` CPN1s, CIB1s and CPE1 (ADR-129

@@ -129,15 +129,18 @@ impl CommunityObservationProtectedV1 {
     pub fn objects(&self) -> Vec<CommunityObjectBindingV1> {
         self.records
             .iter()
-            .map(|record| {
-                let registration = record.protected.registration();
-                CommunityObjectBindingV1 {
-                    object_address: record.protected.object_address(),
-                    artifact_digest: registration.fields().artifact_digest,
-                    registration_address: registration.address(),
-                }
-            })
+            .map(|record| object_binding(&record.protected))
             .collect()
+    }
+}
+
+/// The COW1 object of one protected record, as the CAU1 binds it.
+const fn object_binding(protected: &CommunityProtectedRecordV1) -> CommunityObjectBindingV1 {
+    let registration = protected.registration();
+    CommunityObjectBindingV1 {
+        object_address: protected.object_address(),
+        artifact_digest: registration.fields().artifact_digest,
+        registration_address: registration.address(),
     }
 }
 
@@ -561,6 +564,12 @@ impl CommunityStagedRecordV1 {
     pub fn materialization(&self) -> &[u8] {
         &self.materialization
     }
+
+    /// Its COA1 and canonical CMI1, which the Reserve retains and seals.
+    #[must_use]
+    pub fn into_parts(self) -> (CommunityArtifactAdmissionV1, Zeroizing<Vec<u8>>) {
+        (self.admission, self.materialization)
+    }
 }
 
 /// Step 3's output: the records the Reserve commit publishes, with their
@@ -569,11 +578,38 @@ pub struct CommunityStagedObservationV1 {
     records: Vec<CommunityStagedRecordV1>,
 }
 
+#[cfg(test)]
+impl CommunityStagedObservationV1 {
+    /// A batch of `records` assembled by a test.
+    pub(in crate::community) const fn from_records(records: Vec<CommunityStagedRecordV1>) -> Self {
+        Self { records }
+    }
+}
+
 impl CommunityStagedObservationV1 {
     /// The staged records.
     #[must_use]
     pub fn records(&self) -> &[CommunityStagedRecordV1] {
         &self.records
+    }
+
+    /// The staged records, in step 2's order, consumed.
+    #[must_use]
+    pub fn into_records(self) -> Vec<CommunityStagedRecordV1> {
+        self.records
+    }
+
+    /// The COW1 objects of the staged records in the CAU1's order: what
+    /// [`CommunityObservationProtectedV1::objects`] gave, sorted.
+    #[must_use]
+    pub fn objects(&self) -> Vec<CommunityObjectBindingV1> {
+        let mut objects: Vec<_> = self
+            .records
+            .iter()
+            .map(|record| object_binding(&record.protected))
+            .collect();
+        objects.sort();
+        objects
     }
 
     /// The COW1 and ARD1 of every record: the extractor's batch.
