@@ -76,6 +76,19 @@ impl MemoryCommunityDomainV1 {
     pub fn enter_context(&self) -> Result<ContextCallV1, Error> {
         self.context.enter()
     }
+
+    /// Run `call` as one lifecycle call, holding the context for its
+    /// duration.
+    ///
+    /// # Errors
+    /// The entry refusals of `enter_context`, otherwise `call`'s result.
+    pub(super) fn in_context<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let _held = self.enter_context()?;
+        call(self)
+    }
 }
 
 #[cfg(test)]
