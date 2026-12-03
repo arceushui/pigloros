@@ -334,8 +334,8 @@ fn each_record_has_an_admission_and_a_materialization() -> TestResult {
 }
 
 /// Refs that are not exactly the records' registrations are refused before
-/// any record is derived: a missing ref, and a wrong class, digest or
-/// address.
+/// any record is derived: a missing or extra ref, and a wrong class,
+/// digest or address.
 #[test]
 fn refs_that_are_not_the_registrations_are_refused() -> TestResult {
     let records = protected()?;
