@@ -106,7 +106,8 @@ operations = ["session.read", "timeline.create", "timeline.events.read", "timeli
 ```
 
 The grantable operations are `consent.revoke`, `session.read`, `timeline.create`,
-`timeline.events.read`, `timeline.signals.append`, `ledger.predictions.create`,
+`timeline.events.read`, `timeline.projection.read`, `timeline.signals.append`,
+`ledger.predictions.create`,
 `world.action.v1.submit`, `preference.create`, `preference.read`, `option-spec.create`,
 `option-spec.read`, `scenario-room.create`, `scenario-room.derive`, `scenario-room.read`,
 `decision-preview.create` and `decision-preview.read`, plus the Principal network
