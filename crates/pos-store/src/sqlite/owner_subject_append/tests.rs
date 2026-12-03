@@ -879,6 +879,12 @@ fn other_root_registry(seed: &Seed) -> TestResult<KeyRegistryStateV1> {
     Ok(registry)
 }
 
+fn encryption_only_registry(_: &Seed) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = KeyRegistryStateV1::new();
+    register_encryption(&mut registry)?;
+    Ok(registry)
+}
+
 fn replace_registry(seed: &mut Seed, registry_of: RegistryOf) -> TestResult {
     let registry = registry_of(seed)?;
     seed.store.conn.execute_batch("DELETE FROM key_registry")?;
@@ -924,7 +930,8 @@ fn commits_with_registry(registry_of: RegistryOf) -> TestResult {
 fn a_registry_without_this_epochs_exact_key_refuses_and_spends_no_counter() -> TestResult {
     commits_with_registry(full_registry)?;
     refused_as_not_active(signing_only_registry)?;
-    refused_as_not_active(other_root_registry)
+    refused_as_not_active(other_root_registry)?;
+    refused_as_not_active(encryption_only_registry)
 }
 
 #[test]
