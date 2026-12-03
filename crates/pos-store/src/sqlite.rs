@@ -102,7 +102,7 @@ use pos_core::{
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerMemberLeafV1, ManifestOwnerPolicyCopiesV1,
     ManifestOwnerScopeMembersV1, ManifestOwnerTimelineAdmissionV1, ManifestSlotAdmissionReceiptV1,
-    ManifestSlotBindingV1, OwnerConsentV2PermitV1, OwnerIdV1, PersistedAuthorityV1, PluginId,
+    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PluginId,
     PreparedArtifactRegistrationBatchV1, PreparedArtifactRegistrationRecordV1,
     PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
     PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
@@ -208,6 +208,9 @@ pub mod owner_subject_append;
 mod owner_subject_field_lookup;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_subject_field_read;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod owner_subject_seed;
 mod pipeline_admission;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux
 // builds expose no Plugin admission surface.
@@ -2701,6 +2704,7 @@ impl SqliteStore {
                 sqlite_schema_ddl(erasure_admissions::ERASURE_ADMISSIONS_SCHEMA_TABLES)
             ))
             .map_err(Self::into_storage_error)
+            .and_then(|()| self.prepare_gateway_revision_indexes())
             .and_then(|()| self.validate_authority_schema_and_state())
     }
 
@@ -6101,10 +6105,7 @@ impl EventStore for SqliteStore {
         self.consent_permits.bind_gateway(permit)
     }
 
-    fn bind_owner_consent_v2_permit(
-        &mut self,
-        permit: OwnerConsentV2PermitV1,
-    ) -> Result<(), CoreError> {
+    fn bind_owner_consent_permit(&mut self, permit: OwnerConsentPermitV1) -> Result<(), CoreError> {
         self.consent_permits.bind_owner(permit)
     }
 
@@ -6335,62 +6336,6 @@ impl EventStore for SqliteStore {
             ),
         };
         committed
-    }
-
-    fn append_prepared_subject_encrypted_timeline_signed(
-        &mut self,
-        timeline: TimelineId,
-        expected_registry: &KeyRegistryStateV1,
-        draft: EventDraft,
-        authorization: pos_core::PreparedSubjectAppendAuthorizationV1,
-        prepare_payload: &mut dyn FnMut(
-            &pos_core::TimelineEventEnvelopeInputV1,
-        ) -> Result<CanonicalBytes, CoreError>,
-        sign: &mut dyn FnMut(
-            &mut KeyRegistryStateV1,
-            &pos_core::TimelineEventEnvelopeV1,
-            &CanonicalBytes,
-        ) -> Result<pos_core::Signature, CoreError>,
-    ) -> Result<Event, CoreError> {
-        // `BEGIN IMMEDIATE` is the registry serialization boundary: another
-        // connection cannot rotate or destroy either identity until this
-        // transaction commits or rolls back. Callbacks run while it is held
-        // and must return errors rather than panic; an unwinding panic would
-        // leave this connection inside the open transaction.
-        self.conn
-            .execute_batch(begin_immediate_sql())
-            .map_err(Self::into_storage_error)?;
-        let result = self
-            .load_key_registry()
-            .and_then(|registry| {
-                registry.ok_or_else(|| {
-                    CoreError::Storage("durable key registry is unavailable".to_owned())
-                })
-            })
-            .and_then(|mut registry| {
-                if registry != *expected_registry {
-                    return Err(CoreError::Storage(
-                        "durable key registry changed during prepared append".to_owned(),
-                    ));
-                }
-                crate::prepare_subject_encrypted_timeline_event(
-                    &*self,
-                    self.hasher.as_ref(),
-                    timeline,
-                    &mut registry,
-                    &draft,
-                    &authorization,
-                    crate::PreparedAppendCallbacks {
-                        prepare_payload,
-                        sign,
-                    },
-                )
-            })
-            .and_then(|event| {
-                self.append_committed(timeline, std::slice::from_ref(&event))
-                    .map(|()| event)
-            });
-        finish_immediate_transaction(&self.conn, result)
     }
 
     fn begin_key_registry_destruction(
@@ -11789,6 +11734,9 @@ fn begin_immediate_sql() -> &'static str {
 const fn begin_immediate_sql() -> &'static str {
     "BEGIN IMMEDIATE"
 }
+
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod consent_revocation_signing;
 
 #[derive(Clone, Copy)]
 enum SqliteImmediateScopeV1 {
@@ -28313,56 +28261,6 @@ pub(super) mod key_registry_coverage {
         );
         FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(false));
         assert!(result.is_err());
-        assert!(store.read_own(timeline.id(), SeqRange::all())?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn prepared_append_rejects_a_failed_transaction_begin_before_callbacks(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let (registry, identity, material_digest) = registered_state()?;
-        let mut store = open_store()?;
-        let timeline = store.create_timeline("failed-prepared-begin")?;
-        store.save_key_registry(&registry)?;
-        let payload_calls = std::cell::Cell::new(0_usize);
-        let sign_calls = std::cell::Cell::new(0_usize);
-        let mut prepare_payload = |_: &pos_core::TimelineEventEnvelopeInputV1| {
-            payload_calls.set(payload_calls.get() + 1);
-            Err::<CanonicalBytes, _>(CoreError::Storage("callback must not run".to_owned()))
-        };
-        let mut sign = |_: &mut KeyRegistryStateV1,
-                        _: &pos_core::TimelineEventEnvelopeV1,
-                        _: &CanonicalBytes| {
-            sign_calls.set(sign_calls.get() + 1);
-            Err::<pos_core::Signature, _>(CoreError::Storage("callback must not run".to_owned()))
-        };
-        FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(true));
-        let result = store.append_prepared_subject_encrypted_timeline_signed(
-            timeline.id(),
-            &registry,
-            EventDraft::new(
-                EntityId::new(),
-                Kind::new("timeline.failed-prepared-begin"),
-                CanonicalBytes::from_static(b"ignored"),
-            ),
-            pos_core::PreparedSubjectAppendAuthorizationV1 {
-                encryption_identity: pos_core::KeyIdentityV1::new(
-                    "subject-owner",
-                    pos_core::KeyRoleV1::SubjectDataEncryption,
-                    1,
-                ),
-                encryption_material_digest: Hash::from_bytes([5; 32]),
-                signing_identity: identity,
-                signing_material_digest: material_digest,
-                signing_public_key: pos_core::PublicKey::from_bytes([4; 32]),
-            },
-            &mut prepare_payload,
-            &mut sign,
-        );
-        FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(false));
-        assert!(matches!(result, Err(CoreError::Storage(_))));
-        assert_eq!((payload_calls.get(), sign_calls.get()), (0, 0));
         assert!(store.read_own(timeline.id(), SeqRange::all())?.is_empty());
         Ok(())
     }

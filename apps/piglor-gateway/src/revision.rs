@@ -15,6 +15,9 @@
 //!   as for an unknown revision. An erased revision answers `410 deleted` to
 //!   its subject only, from a payload-free tombstone.
 //!
+//! A subject holds at most 4,096 revisions, erased ones included; a create
+//! that would pass it is a permanent `429 resource-limit-exceeded`.
+//!
 //! The subject is the acting entity of the request, which the Local
 //! Principal's grant must cover; a request never names another subject. A
 //! request names its `schema_version`; any version other than 1 is
@@ -613,13 +616,30 @@ pub(crate) fn store_failure(error: GatewayRevisionErrorV1) -> Response {
         GatewayRevisionErrorV1::InvalidRecord => {
             ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR).into_response()
         }
-        GatewayRevisionErrorV1::Unavailable => ProblemV1::new(
+        GatewayRevisionErrorV1::SubjectRevisionLimit | GatewayRevisionErrorV1::Unavailable => {
+            capacity_failure(error)
+        }
+    }
+}
+
+/// The public answer to a revision store that has no room or no answer:
+/// the permanent subject limit, or a retryable outage.
+fn capacity_failure(error: GatewayRevisionErrorV1) -> Response {
+    if error == GatewayRevisionErrorV1::SubjectRevisionLimit {
+        ProblemV1::new(
+            ProblemCodeV1::ResourceLimitExceeded,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the subject reached its revision limit",
+        )
+        .into_response()
+    } else {
+        ProblemV1::new(
             ProblemCodeV1::TemporarilyUnavailable,
             StatusCode::SERVICE_UNAVAILABLE,
             "the revision store is unavailable",
         )
         .retryable()
-        .into_response(),
+        .into_response()
     }
 }
 

@@ -7,7 +7,7 @@ use pos_core::{
     AppendDedupKey, AppendDedupScope, AppendIdentity, AppendOrDuplicateOutcome, CanonicalBytes,
     CoreError, EntityId, ErasureContainmentGateV1, ErasureInventoryPersistencePortV1, EventDraft,
     EventId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, Kind, PreparedSubjectAppendAuthorizationV1, SeqRange, WallTime,
+    KeyRegistryStateV1, KeyRoleV1, Kind, SeqRange, WallTime,
 };
 use pos_crypto::{
     key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
@@ -249,34 +249,12 @@ fn signed_history_contract(destination: &mut impl EventStore) -> TestResult {
     assert_refused(destination.append_timeline_signed_authorized(
         timeline,
         &registry,
-        plaintext.clone(),
+        plaintext,
         signer,
         material.material_digest(),
         material.public_verification_key(),
         &mut forbidden_sign,
     ));
-    let payload_calls = std::cell::Cell::new(0);
-    let mut forbidden_payload = |_: &pos_core::TimelineEventEnvelopeInputV1| {
-        payload_calls.set(payload_calls.get() + 1);
-        Err(CoreError::SignatureVerificationFailed)
-    };
-    assert_refused(
-        destination.append_prepared_subject_encrypted_timeline_signed(
-            timeline,
-            &registry,
-            plaintext,
-            PreparedSubjectAppendAuthorizationV1 {
-                encryption_identity: subject_identity,
-                encryption_material_digest: Hash::from_bytes([71; 32]),
-                signing_identity: signer,
-                signing_material_digest: material.material_digest(),
-                signing_public_key: material.public_verification_key(),
-            },
-            &mut forbidden_payload,
-            &mut forbidden_sign,
-        ),
-    );
-    assert_eq!(payload_calls.get(), 0);
     assert_eq!(sign_calls.get(), 0);
     assert_eq!(
         destination.read(timeline, SeqRange::all())?,

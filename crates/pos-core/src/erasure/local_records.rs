@@ -6,7 +6,8 @@
 //! maps, floats, indefinite items, unknown, missing or trailing fields, and
 //! values outside the record's rules are refused.
 //!
-//! The owner-effect records ELAD1, ELCG1 and ELNEG1 are ADR-136 §4a's; ELRP1,
+//! The owner-effect records ELAD1, ELCG1 and ELNEG1 are ADR-136 §4a's; ELGR1,
+//! the revision erasure, and ELRP1,
 //! the positive local-replica purge, is a NEW tag by owner decision Q3 on
 //! #1412, and ELXW1, the recipient-export withdrawal, is ADR-138's. An ELO1
 //! owner result binds exactly one of them, or a key tombstone's deletion
@@ -473,6 +474,61 @@ pub fn local_erasure_timeline_payload_v1(
     timeline: TimelineId,
 ) -> Result<ErasureReferenceV1, ErasureErrorV1> {
     tagged("ELTP1", vec![bytes_value(&timeline.inner().to_bytes())])
+}
+
+/// `CA("ELGRT1", [store_identity, subject])`, the `gateway-revision` target
+/// artifact of one subject's Preference and `OptionSpec` revisions. `subject`
+/// is the 32-byte [`local_erasure_subject_v1`] digest.
+///
+/// # Errors
+/// Returns the canonical encoding error.
+pub fn local_erasure_gateway_revisions_target_v1(
+    store_identity: ErasureReferenceV1,
+    subject: ErasureReferenceV1,
+) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+    tagged("ELGRT1", vec![digest(store_identity), digest(subject)])
+}
+
+/// The most bytes the encoded key set of one subject's revisions may take.
+const GATEWAY_REVISION_KEYS_MAX_BYTES: usize = 256 * KIB;
+
+/// `CA("ELGRK1", [[kind_code, resource_id, revision], ...])` over `keys`
+/// sorted by kind code, resource ID and revision: the `keys_digest` of an
+/// ELGR1.
+///
+/// # Errors
+/// Returns [`ErasureErrorV1::ScopeInvalid`] for no key, for more keys than
+/// [`crate::GATEWAY_REVISION_ERASURE_MAX_V1`] or for a repeated key,
+/// otherwise the canonical encoding error.
+pub fn local_erasure_gateway_revision_keys_v1(
+    keys: &[crate::GatewayRevisionKeyV1],
+) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+    let mut rows: Vec<(u8, [u8; 16], u64)> = keys
+        .iter()
+        .map(|key| (key.kind().code(), key.resource_id(), key.revision().get()))
+        .collect();
+    rows.sort_unstable();
+    require(
+        (1..=crate::GATEWAY_REVISION_ERASURE_MAX_V1).contains(&rows.len())
+            && rows.windows(2).all(|pair| pair[0] < pair[1]),
+    )
+    .and_then(|()| {
+        encode_limited(
+            &Value::Array(
+                rows.iter()
+                    .map(|(kind, resource, revision)| {
+                        Value::Array(vec![
+                            uint(u64::from(*kind)),
+                            bytes_value(resource),
+                            uint(*revision),
+                        ])
+                    })
+                    .collect(),
+            ),
+            GATEWAY_REVISION_KEYS_MAX_BYTES,
+        )
+    })
+    .map(|bytes| ErasureReferenceV1::from_digest(domain_digest("ELGRK1", &bytes)))
 }
 
 /// `CA("ELXR1", [export_id, grantee_owner])`, the `export-recipient` target
@@ -1461,6 +1517,56 @@ impl LocalRecordV1 for LocalErasureReplicaPurgeV1 {
 }
 
 local_record_api!(LocalErasureReplicaPurgeV1);
+
+/// ELGR1, the durable owner effect of one subject's revision erasure.
+///
+/// `["ELGR1", 1, request, subject, key_count, keys_digest]`, at most 1 KiB.
+/// `subject` is the [`local_erasure_subject_v1`] digest, `key_count` the
+/// number of revision keys of the subject, 1 to
+/// [`crate::GATEWAY_REVISION_ERASURE_MAX_V1`], all tombstones once the effect
+/// commits, and `keys_digest` is [`local_erasure_gateway_revision_keys_v1`]
+/// over them. It carries no content-derived byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalErasureGatewayRevisionsV1 {
+    /// The ERQ1 request.
+    pub request: ErasureReferenceV1,
+    /// The minimized subject.
+    pub subject: ErasureReferenceV1,
+    /// The number of revision keys of the subject.
+    pub key_count: u64,
+    /// The digest of the subject's sorted revision keys.
+    pub keys_digest: ErasureReferenceV1,
+}
+
+impl LocalRecordV1 for LocalErasureGatewayRevisionsV1 {
+    const TAG: &'static str = "ELGR1";
+    const MAX_BYTES: usize = KIB;
+
+    fn fields(&self) -> Vec<Value> {
+        vec![
+            digest(self.request),
+            digest(self.subject),
+            uint(self.key_count),
+            digest(self.keys_digest),
+        ]
+    }
+
+    fn read(record: &Value) -> Result<Self, ErasureErrorV1> {
+        let [_, _, request, subject, key_count, keys_digest] = open::<6>(record, Self::TAG)?;
+        Ok(Self {
+            request: bytes32(request)?,
+            subject: bytes32(subject)?,
+            key_count: unsigned(key_count)?,
+            keys_digest: bytes32(keys_digest)?,
+        })
+    }
+
+    fn validate(&self) -> Result<(), ErasureErrorV1> {
+        require((1..=crate::GATEWAY_REVISION_ERASURE_MAX_V1 as u64).contains(&self.key_count))
+    }
+}
+
+local_record_api!(LocalErasureGatewayRevisionsV1);
 
 /// ELXW1, the durable disposition of one recipient-export withdrawal
 /// (ADR-138 §5).
