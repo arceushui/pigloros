@@ -149,6 +149,8 @@ struct FakeHost {
     reaped: Arc<AtomicBool>,
     /// The main process was killed.
     main_ended: Arc<AtomicBool>,
+    /// A kill of every process also ended the stop-post helper.
+    helper_ended: Arc<AtomicBool>,
     /// The unit's stop pass killed every process but the main one.
     stop_pass: Arc<AtomicBool>,
     /// What the stdio adapter observed.
@@ -192,6 +194,7 @@ impl FakeHost {
             hold: None,
             reaped: Arc::default(),
             main_ended: Arc::default(),
+            helper_ended: Arc::default(),
             stop_pass: Arc::default(),
             stdio_report: Arc::default(),
             released: Arc::default(),
@@ -290,12 +293,13 @@ impl FakeHost {
 
     /// A SIGKILL of every process (`all`) or of the main process only.
     fn send_kill(&self, all: bool) -> impl Future<Output = Result<(), Injected>> + Send + use<> {
-        record(&self.log, "kill");
+        record(&self.log, if all { "kill" } else { "kill_main" });
         self.killed.store(true, Ordering::SeqCst);
         let outcome = if self.faulty(Fault::Kill) {
             Err(Injected)
         } else {
             if all {
+                self.helper_ended.store(true, Ordering::SeqCst);
                 self.end_tasks();
             } else {
                 self.end_main();
@@ -2136,7 +2140,8 @@ async fn expired(
 async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
     let (scenario, execution) = expired(&[Fault::CgroupRemainsPopulated]).await?;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(scenario.entries().contains(&"kill".to_owned()));
+    assert!(scenario.entries().contains(&"kill_main".to_owned()));
+    assert!(!scenario.entries().contains(&"kill".to_owned()));
     Ok(())
 }
 
@@ -2176,7 +2181,10 @@ async fn the_watchdog_kills_an_attempt_that_never_empties() -> TestResult {
     let (scenario, execution) = expired(&[]).await?;
     assert!(started.elapsed() >= Duration::from_millis(100));
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(scenario.entries().ends_with(&names(&["release", "kill"])));
+    assert!(scenario
+        .entries()
+        .ends_with(&names(&["release", "kill_main"])));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
     assert_eq!(scenario.cgroup_kills(), 0);
     Ok(())
 }
@@ -2230,6 +2238,8 @@ async fn an_unacknowledged_kill_spares_the_stop_post_helper() -> TestResult {
     let mut cgroup = host.bind_cgroup(&String::new()).await?;
     assert!(!kill_attempt(&host, &unit, &mut cgroup, Duration::from_secs(1)).await);
     assert!(host.reaped.load(Ordering::SeqCst));
+    assert!(!host.helper_ended.load(Ordering::SeqCst));
+    assert!(recorded(&host.log).contains(&"kill_main".to_owned()));
     assert!(recorded(&host.log).contains(&"stop".to_owned()));
     Ok(())
 }
@@ -2255,7 +2265,23 @@ async fn the_watchdog_closes_a_silent_fd3_and_kills_the_unit() -> TestResult {
         NetworkEvidence::Local(served) if served.watchdog_expired
     ));
     assert!(execution.network.transcript_digests().is_empty());
-    assert!(scenario.entries().ends_with(&names(&["release", "kill"])));
+    assert!(scenario
+        .entries()
+        .ends_with(&names(&["release", "kill_main"])));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
+    Ok(())
+}
+
+/// The kill of every process ends the stop-post helper too.
+#[tokio::test]
+async fn the_kill_of_every_process_ends_the_stop_post_helper() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    assert!(kill_everything(&host, &unit, None, Duration::from_secs(1)).await);
+    assert!(host.helper_ended.load(Ordering::SeqCst));
+    assert!(!recorded(&host.log).contains(&"kill_main".to_owned()));
     Ok(())
 }
 
@@ -2273,6 +2299,8 @@ async fn an_unacknowledged_local_watchdog_kill_spares_the_stop_post_helper() -> 
     assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
     assert_eq!(scenario.cgroup_kills(), 1);
     assert!(scenario.host.reaped.load(Ordering::SeqCst));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
+    assert!(scenario.entries().contains(&"kill_main".to_owned()));
     assert!(scenario.entries().contains(&"stop".to_owned()));
     Ok(())
 }
@@ -2353,7 +2381,10 @@ async fn a_protocol_violation_on_fd3_kills_the_unit_and_keeps_the_evidence() -> 
         Some(LocalNetworkTermination::ProtocolFailure)
     );
     assert!(execution.network.transcript_digests().is_empty());
-    assert!(scenario.entries().ends_with(&names(&["release", "kill"])));
+    assert!(scenario
+        .entries()
+        .ends_with(&names(&["release", "kill_main"])));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
     assert_eq!(scenario.cgroup_kills(), 0);
     Ok(())
 }

@@ -318,7 +318,7 @@ struct Released {
     /// The ledger the output is charged to, one byte per captured byte;
     /// `None` for an uncharged output.
     output_ledger: Option<crate::StagingLedger>,
-    /// Whether a timeout result carries the stop-post observation of a runtime timeout.
+    /// Whether the stop-post observation of the held unit is readable.
     hold: HoldRead,
     /// The terminal cgroup counters could not be read: systemd had removed the cgroup (the
     /// `RuntimeMaxUSec` stop, a payload exit status of 200..=255), or a source was unreadable.
