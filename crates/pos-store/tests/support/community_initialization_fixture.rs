@@ -661,6 +661,9 @@ pub enum Revocation {
     None,
     /// PRV1 revokes the release digest.
     Artifact,
+    /// PRV1 revokes the release digest effective from Tick 5, so with `origin`
+    /// (evaluated at Tick 0) it is adopted but not yet in force.
+    ArtifactFromTick5,
     /// PRV1 revokes the publisher key epoch 1.
     PublisherKey,
     /// The operator-signed TPS1 alone denies the release digest.
@@ -719,7 +722,11 @@ fn revoked_harness(revocation: Revocation, origin: bool) -> Fallible<(Harness, M
     let mut harness = Harness::new()?;
     let (utc, tick) = if origin { (0, 0) } else { (51, 6) };
     let base = Spec {
-        revocation_tick: if origin { 0 } else { Spec::default().tick },
+        revocation_tick: if origin && revocation != Revocation::ArtifactFromTick5 {
+            0
+        } else {
+            Spec::default().tick
+        },
         ..Spec::default()
     };
     let genesis = if origin {
@@ -731,7 +738,7 @@ fn revoked_harness(revocation: Revocation, origin: bool) -> Fallible<(Harness, M
     let release = release_one().release_digest()?;
     let adopted = match revocation {
         Revocation::None => None,
-        Revocation::Artifact => Some((
+        Revocation::Artifact | Revocation::ArtifactFromTick5 => Some((
             Spec {
                 epochs: 2,
                 revoked_artifacts: vec![release],
