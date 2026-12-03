@@ -21,10 +21,11 @@ use pos_core::community_lifecycle::{
     CommunityNativeNodeReferenceV1 as Reference, CommunityNativeNodeReferencesV1,
     CommunityNativeNodeV1, CommunityPassFrontierV1, CommunityPassKeyV1,
     CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1, CommunityRecordKindsV1,
-    CommunityReservationInputV1, CommunitySelectedHeadInputV1, CommunitySelectedHeadV1,
-    CommunitySourceClosureInputV1, CommunitySourceClosureV1, CommunityStateProducerV1,
-    CommunityStateRevisionInputV1, CommunityStateRevisionV1, CommunityTypedInputRefV1 as Typed,
-    CommunityTypedInputRefsV1, MeteringV1, TimelinePositionV1,
+    CommunityReplayMemberBindingV1, CommunityReplayMemberV1, CommunityReplayRecordingInputV1,
+    CommunityReplayRecordingV1, CommunityReservationInputV1, CommunitySelectedHeadInputV1,
+    CommunitySelectedHeadV1, CommunitySourceClosureInputV1, CommunitySourceClosureV1,
+    CommunityStateProducerV1, CommunityStateRevisionInputV1, CommunityStateRevisionV1,
+    CommunityTypedInputRefV1 as Typed, CommunityTypedInputRefsV1, MeteringV1, TimelinePositionV1,
 };
 use pos_core::{
     ArtifactChildEdgeV1, ArtifactRegistrationV1, AuthorityTrustRootSealV1, ErasureArtifactClassV1,
@@ -1342,9 +1343,21 @@ fn forge_revision(plan: &mut Plan, from: &[u8], to: &[u8]) -> TestResult {
 
 /// The CIV1 with bytes changed, and the node that names it.
 fn forge_evidence(plan: &mut Plan, from: &[u8], to: &[u8]) -> TestResult {
+    let old = plan.items[plan.at(*b"CIV1")?].digest;
     let new = plan.patch(*b"CIV1", from, to)?;
-    plan.edit_node(NodeKind::Measurement, &Edit::Content(new))
-        .map(|_| ())
+    plan.edit_node(NodeKind::Measurement, &Edit::Content(new))?;
+    follow_recording(plan, old.as_bytes(), new.as_bytes())?;
+    follow_recording(plan, from, to)
+}
+
+/// The CRR1 repeats a change of the CIV1 wherever it holds the changed bytes.
+fn follow_recording(plan: &mut Plan, was: &[u8], now: &[u8]) -> TestResult {
+    let recording = &plan.items[plan.at(*b"CRR1")?].bytes;
+    let present = recording.windows(was.len()).any(|window| window == was);
+    if present {
+        plan.patch(*b"CRR1", was, now)?;
+    }
+    Ok(())
 }
 
 /// The CSH1 with one fact changed, and the CGR1 naming it.
@@ -1526,8 +1539,12 @@ fn annotate(plan: &mut Plan, note: &Note) -> TestResult {
 }
 
 /// The base pass with its member's one annotation, as the CAT1 retains it.
+fn annotatable() -> Fallible<Plan> {
+    base_of(&[annotated_shape()], &[])
+}
+
 fn annotated() -> Fallible<Plan> {
-    let mut plan = base_of(&[annotated_shape()], &[])?;
+    let mut plan = annotatable()?;
     let note = note_of(&plan)?;
     annotate(&mut plan, &note)?;
     Ok(plan)
@@ -2344,7 +2361,7 @@ fn an_annotation_must_name_its_step_member_slot_and_pass() -> TestResult {
         |note| note.horizon = TRACE_HORIZON - 1,
     ];
     for change in broken {
-        let mut plan = base()?;
+        let mut plan = annotatable()?;
         let mut note = note_of(&plan)?;
         change(&mut note);
         annotate(&mut plan, &note)?;
@@ -2355,7 +2372,7 @@ fn an_annotation_must_name_its_step_member_slot_and_pass() -> TestResult {
 
 #[test]
 fn an_annotation_over_no_step_or_a_second_annotation_is_refused() -> TestResult {
-    let mut plan = base()?;
+    let mut plan = annotatable()?;
     let note = Note {
         inputs: Some(vec![native(0)]),
         ..note_of(&plan)?
@@ -2371,17 +2388,27 @@ fn an_annotation_over_no_step_or_a_second_annotation_is_refused() -> TestResult 
     refuses_plan(&plan)
 }
 
-/// Two members, `own` annotations on the one the CAT1 covers and `other` on the other.
-fn annotated_pair(own: usize, other: usize) -> Fallible<Plan> {
+/// The member of the two-member pass whose step the CAT1 covers.
+fn covered_member() -> Fallible<Hash> {
     let probe = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
-    let covered = note_of(&probe)?.member;
-    let shapes: Vec<Shape> = (probe.members.iter())
+    Ok(note_of(&probe)?.member)
+}
+
+/// The two members with `own` annotations on `covered` and `other` on the other.
+fn pair_shapes(covered: Hash, (own, other): (usize, usize)) -> Fallible<Vec<Shape>> {
+    let probe = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
+    Ok((probe.members.iter())
         .zip(0..)
         .map(|(member, index)| Shape {
             annotations: if *member == covered { own } else { other },
             ..shape(index, 1, 0)
         })
-        .collect();
+        .collect())
+}
+
+/// Two members, `own` annotations on the one the CAT1 covers and `other` on the other.
+fn annotated_pair(own: usize, other: usize) -> Fallible<Plan> {
+    let shapes = pair_shapes(covered_member()?, (own, other))?;
     let mut plan = base_of(&shapes, &[])?;
     let note = note_of(&plan)?;
     annotate(&mut plan, &note)?;
@@ -2510,7 +2537,13 @@ fn name_in_annotation(plan: &mut Plan, extra: Reference) -> TestResult {
 
 #[test]
 fn an_input_index_node_only_an_annotation_names_is_refused() -> TestResult {
-    let mut plan = grouped()?;
+    let mut plan = base_of(
+        &[Shape {
+            annotations: 1,
+            ..shape(0, 0, 260)
+        }],
+        &[],
+    )?;
     let twin = group_twin(&mut plan)?;
     name_in_annotation(&mut plan, twin)?;
     refuses_plan(&plan)
@@ -2635,10 +2668,42 @@ fn strand_second_member(plan: &mut Plan) -> TestResult {
     )
 }
 
+/// The CRR1 of the members whose CIV1 is still in the batch.
+fn recorded_again(plan: &mut Plan) -> TestResult {
+    let mut kept = Vec::new();
+    for item in (plan.items.iter()).filter(|item| item.magic == *b"CIV1" && !item.omit) {
+        kept.push(CommunityInvocationEvidenceV1::from_canonical_cbor(
+            &item.bytes,
+        )?);
+    }
+    let due: Vec<CommunityReplayMemberBindingV1> = (kept.iter())
+        .map(|evidence| CommunityReplayMemberBindingV1 {
+            member_binding_digest: evidence.as_input().member_binding_digest,
+            negotiated_tuple_digest: evidence.as_input().negotiated_tuple_digest,
+        })
+        .collect();
+    let rows: Vec<CommunityReplayMemberV1<'_>> = (kept.iter())
+        .map(|evidence| CommunityReplayMemberV1 {
+            invocation: evidence,
+            retained_annotation_count: 0,
+            omissions: CommunityAnnotationOmissionsV1::none(),
+        })
+        .collect();
+    let bytes = CommunityReplayRecordingV1::new(CommunityReplayRecordingInputV1 {
+        pass_key: plan.facts.pass_key,
+        due_roster: &due,
+        members: &rows,
+        evidence_not_after_micros: RECORDING_HORIZON,
+    })?
+    .to_canonical_cbor();
+    plan.swap(*b"CRR1", bytes.to_vec()).map(|_| ())
+}
+
 #[test]
 fn a_revision_over_a_node_that_is_no_step_is_refused() -> TestResult {
     let mut plan = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
     strand_second_member(&mut plan)?;
+    recorded_again(&mut plan)?;
     refuses_plan(&plan)
 }
 
