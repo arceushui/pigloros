@@ -201,6 +201,8 @@ mod local_replica_residual;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_consent_append;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod owner_store_adapters;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub(crate) mod owner_store_binding;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod owner_subject_append;

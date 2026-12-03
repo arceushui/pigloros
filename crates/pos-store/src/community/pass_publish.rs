@@ -28,18 +28,24 @@
 //! The Reserve's own CAU1 and CAV1 (R8.1(6)) are not built here: they need
 //! the `run_pass` authority decisions, which no code evaluates yet.
 //!
+//! A Reserve that mints a materialization publishes it here too: see
+//! [`CommunityObservationPublicationV1`]. Its extractor-verified ARD1 batch is
+//! the one fallible mutating step, so a refusal still leaves nothing changed.
+//!
 //! The writer compares the inventory generation and the CSI1 the call read,
 //! as initialization's writer does, then commits keys, records, selection
 //! and pass state together; a refusal before that leaves the domain
 //! unchanged.
 
+use std::collections::BTreeSet;
+
 use pos_core::community_lifecycle::{
-    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
-    CommunityCopyHolderV1, CommunityCopyInventoryInputV1, CommunityCopyInventoryV1,
-    CommunityCopyStateV1, CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMemberSlotsV1, CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1,
-    CommunityMetadataScopeV1, CommunityRecordKindsV1, CommunityReservationRequestV1,
-    CommunityReservationV1, CommunityScopeMembersV1,
+    CommunityArtifactAdmissionV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
+    CommunityArtifactPurposeV1, CommunityCopyHolderV1, CommunityCopyInventoryInputV1,
+    CommunityCopyInventoryV1, CommunityCopyStateV1, CommunityKeyIntentInputV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1, CommunityMetadataSchemaV1,
+    CommunityMetadataScopeInputV1, CommunityMetadataScopeV1, CommunityRecordKindsV1,
+    CommunityReservationRequestV1, CommunityReservationV1, CommunityScopeMembersV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
@@ -52,6 +58,11 @@ use super::protection::{CommunityArtifactProtectorV1, CommunityProtectionCohortV
 use super::quarantine::CommunityQuarantineContextV1;
 use super::sealer::SealedMetadataV1;
 use super::vault::{fresh_identity, VaultKeyV1};
+
+mod materialization;
+
+pub use materialization::CommunityObservationPublicationV1;
+use materialization::{MetadataRecordV1, PreparedObservationV1};
 
 /// Preferred CBOR encoding of the empty scope-member array.
 const EMPTY_SCOPE_ROWS: [u8; 1] = [0x80];
@@ -99,8 +110,14 @@ pub(super) struct CommittedReserveV1 {
     /// is expired at or after it (R13.2(4)).
     evidence_not_after_micros: u64,
     /// The sealed CRI1, the CPR1, the metadata key's CCI1 and the failure
-    /// cohort key's CCI1, in that order.
+    /// cohort key's CCI1, then, for a minted materialization, its CSB1,
+    /// CPV1 and CAU1, each CMI1 and each cohort key's CCI1.
     records: Vec<SealedMetadataV1>,
+    /// The COA1 of each record of the minted materialization, if any.
+    admissions: Vec<CommunityArtifactAdmissionV1>,
+    /// The protection IDs of the minted materialization's cohort keys, which
+    /// the pass's Abort closes; none for a Reserve that reuses.
+    cohort_keys: Vec<[u8; 16]>,
 }
 
 /// A key and its CCI1 key-vault copy descriptor.
@@ -119,6 +136,24 @@ struct PreparedReserveV1 {
     read_selection: Hash,
     /// The inventory generation the call read (G5).
     inventory_generation: u64,
+    /// The minted materialization's batch, keys and records, if any.
+    observation: Option<PreparedObservationV1>,
+}
+
+impl PreparedReserveV1 {
+    /// The protection ID of every key the Reserve provisions: the metadata
+    /// key's, the failure cohort key's and the materialization's cohort
+    /// keys'.
+    fn key_ids(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
+        [&self.metadata, &self.failure]
+            .into_iter()
+            .map(key_id)
+            .chain(
+                self.observation
+                    .iter()
+                    .flat_map(PreparedObservationV1::key_ids),
+            )
+    }
 }
 
 impl MemoryCommunityDomainV1 {
@@ -130,27 +165,46 @@ impl MemoryCommunityDomainV1 {
     ///
     /// ```compile_fail,E0061
     /// use pos_store::community::{
-    ///     CommunityReservePublicationV1, CommunityStagedReserveV1, MemoryCommunityDomainV1,
+    ///     CommunityObservationPublicationV1, CommunityReservePublicationV1,
+    ///     CommunityStagedReserveV1, MemoryCommunityDomainV1,
     /// };
     /// fn forge(
     ///     domain: &mut MemoryCommunityDomainV1,
     ///     staged: CommunityStagedReserveV1,
     ///     publication: CommunityReservePublicationV1<'_>,
+    ///     observation: Option<CommunityObservationPublicationV1>,
     /// ) {
-    ///     let _ = domain.publish_reserved_pass(staged, publication);
+    ///     let _ = domain.publish_reserved_pass(staged, publication, observation);
     /// }
     /// ```
     ///
     /// # Errors
     /// Returns `InvalidBinding` for a CDP1 other than the one the pass was
-    /// reserved under and for a key or record the codecs refuse,
+    /// reserved under and for a key or Reserve record the codecs refuse,
     /// `EvidenceUnavailable` for a missing selection, key policy or pass
     /// state and for an inventory generation or CSI1 that moved since the
     /// call read them, `StaleGeneration` and `ContextClosed` as
     /// [`community_reserve_selection_v1`] gives them, `Conflict` for a key ID
     /// already in the vault and, as the apply's checks give them, `Conflict`
     /// and `PassUnresolved`, and `CapacityExhausted` when a key cannot seal.
-    /// The domain is unchanged.
+    /// A Reserve that mints carries exactly one `observation` and one that
+    /// reuses none (`InvalidBinding` otherwise). `InvalidBinding` also covers a
+    /// publication that is not the token's or the Reserve's (its count, horizon,
+    /// Observation CPN1 or `M_id`), a sealed CSB1, CPV1 or CAU1 that is not the
+    /// batch's (including the installed profile, the pass quote, the coverage rows and
+    /// the typed refs), a COA1 that does not name the CAU1, a CMI1 that does not bind
+    /// the batch, a cohort key that is not scoped to the materialization or bound as
+    /// its role requires, a role held twice or missing, source scopes that are not the
+    /// CSB1's members and the batch's CES1 scopes, and a retained CES1 whose catalogue
+    /// row is another class or digest. `EvidenceUnavailable` also covers a CAU1 or a
+    /// COA1 of another inventory generation, a retained CES1 nobody catalogued and a
+    /// Timeline without pass state; the first two are checked after the publication's
+    /// facts, keys, scopes, coordinates and `M_id` and before the rest of its content.
+    /// A sealed CSB1, CPV1 or CAU1 that is not a record is refused with the codec's
+    /// error (`InvalidEncoding`, or `BoundsExceeded` for oversized bytes).
+    /// `StaleFrontier` is the extractor's, for a head that is not the CRI1's expected
+    /// head, and the extractor's other refusals pass through. `Conflict` also covers a
+    /// registration the catalogue already holds. The domain is unchanged.
     ///
     /// The order matters: the CSI1 successor is built first, so a token
     /// staged before another Reserve published has stale ordinals and is
@@ -164,11 +218,23 @@ impl MemoryCommunityDomainV1 {
         seal: &'static AuthorityTrustRootSealV1,
         staged: CommunityStagedReserveV1,
         publication: CommunityReservePublicationV1<'_>,
+        observation: Option<CommunityObservationPublicationV1>,
     ) -> Result<(), Error> {
-        let prepared = self.prepare_reserve_records(seal, &staged, publication)?;
-        self.check_reserve_publication(&staged, &prepared)?;
+        let prepared = self.prepare_reserve_records(seal, &staged, publication, observation)?;
+        self.admit_reserve_publication(&staged, &prepared)?;
         self.commit_reserve_publication(staged, prepared);
         Ok(())
+    }
+
+    /// The apply's checks, then the materialization's batch commit, the one
+    /// fallible mutating step.
+    fn admit_reserve_publication(
+        &mut self,
+        staged: &CommunityStagedReserveV1,
+        prepared: &PreparedReserveV1,
+    ) -> Result<(), Error> {
+        self.check_reserve_publication(staged, prepared)?;
+        self.commit_observation_batch(prepared)
     }
 
     /// The original CRI1 and CPR1 of the Reserve of `(timeline,
@@ -216,6 +282,22 @@ impl MemoryCommunityDomainV1 {
         Ok(original)
     }
 
+    /// The COA1 of each record of the materialization the Reserve of
+    /// `(timeline, reservation_operation_id)` minted, in the order of its
+    /// CMI1s: empty for a Reserve that reused an observation or that nobody
+    /// published. The Commit's authority evidence reads them.
+    #[must_use]
+    pub fn reserve_admissions(
+        &self,
+        timeline: TimelineId,
+        reservation_operation_id: [u8; 16],
+    ) -> &[CommunityArtifactAdmissionV1] {
+        self.reserve_publications
+            .get(&(timeline, reservation_operation_id))
+            .map(|committed| committed.admissions.as_slice())
+            .unwrap_or_default()
+    }
+
     /// The sealed records of a committed Reserve and the pass metadata key
     /// that seals them.
     fn reserve_vault(
@@ -234,60 +316,120 @@ impl MemoryCommunityDomainV1 {
 
     /// Provision both keys and seal every record, leaving the domain
     /// untouched: the CDP1 must be the Reserve's (3), the CSI1 successor is
-    /// built from the one the call reads, and every record is sealed under
-    /// the metadata key.
+    /// built from the one the call reads, the materialization a minting
+    /// Reserve carries is verified, and every record is sealed under the
+    /// metadata key.
     fn prepare_reserve_records(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
         staged: &CommunityStagedReserveV1,
         publication: CommunityReservePublicationV1<'_>,
+        observation: Option<CommunityObservationPublicationV1>,
     ) -> Result<PreparedReserveV1, Error> {
+        let (anchor, read_selection, successor) = self.reserve_successor(staged, publication)?;
+        let observed =
+            self.prepare_observation(seal, staged, (publication.context.profile, observation))?;
+        let (mut metadata, failure) = self.reserve_keys(seal, staged, &publication)?;
+        let inputs = SealInputsV1 {
+            anchor,
+            horizon: metadata_horizon(&publication),
+            successor: &successor,
+            observation: observed
+                .as_ref()
+                .map(|observed| observed.records.as_slice()),
+        };
+        let (records, selection) = self.seal_reserve(staged, (&mut metadata, &failure), &inputs)?;
+        Ok(PreparedReserveV1 {
+            metadata: metadata.key,
+            failure: failure.key,
+            records,
+            selection,
+            read_selection,
+            inventory_generation: self.inventory_generation,
+            observation: observed,
+        })
+    }
+
+    /// The CMA1 anchor, the address of the CSI1 the call read and the
+    /// successor CSI1, once the CDP1 is the Reserve's (3).
+    fn reserve_successor(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        publication: CommunityReservePublicationV1<'_>,
+    ) -> Result<SuccessorV1, Error> {
         let reservation = staged.record.reserved.reservation;
         if publication.context.profile.digest() != reservation.profile_digest {
             return Err(Error::InvalidBinding);
         }
         let (anchor, current, read_selection) = self.read_selection(publication.context)?;
-        let successor = community_reserve_selection_v1(
+        community_reserve_selection_v1(
             &current,
             staged.key.0,
             reservation.pass_key.generation(),
             staged.native_ordinal,
             staged.pass_ordinal,
-        )?;
+        )
+        .map(|successor| (anchor, read_selection, successor))
+    }
+
+    /// The pass metadata key and the failure cohort key, under the installed
+    /// horizons.
+    fn reserve_keys(
+        &self,
+        seal: &'static AuthorityTrustRootSealV1,
+        staged: &CommunityStagedReserveV1,
+        publication: &CommunityReservePublicationV1<'_>,
+    ) -> Result<(KeyedV1, KeyedV1), Error> {
         let policy = self.pass_horizons.ok_or(Error::EvidenceUnavailable)?;
-        let horizon = metadata_horizon(&publication);
-        let mut metadata = provision_metadata_key(staged, &publication)?;
-        let failure = provision_failure_key(seal, staged, policy)?;
-        let scope = reserve_scope(self.store_incarnation, anchor, &metadata.key, horizon)?;
+        provision_keys(seal, staged, publication, policy)
+    }
+
+    /// Seal the CRI1, the CPR1, both keys' CCI1s, the materialization's
+    /// records and the successor CSI1 under the metadata key, in that order;
+    /// the CSI1 is returned apart from the rest.
+    fn seal_reserve(
+        &self,
+        staged: &CommunityStagedReserveV1,
+        (metadata, failure): (&mut KeyedV1, &KeyedV1),
+        inputs: &SealInputsV1<'_>,
+    ) -> Result<(Vec<SealedMetadataV1>, SealedMetadataV1), Error> {
+        reserve_scope(
+            self.store_incarnation,
+            inputs.anchor,
+            &metadata.key,
+            inputs.horizon,
+        )
+        .and_then(|scope| Self::seal_reserve_records(staged, (metadata, failure), (inputs, &scope)))
+    }
+
+    /// The reserve's records sealed under the metadata key within `scope`.
+    fn seal_reserve_records(
+        staged: &CommunityStagedReserveV1,
+        (metadata, failure): (&mut KeyedV1, &KeyedV1),
+        (inputs, scope): (&SealInputsV1<'_>, &CommunityMetadataScopeV1<'_>),
+    ) -> Result<(Vec<SealedMetadataV1>, SealedMetadataV1), Error> {
         let [request, pass] = reserve_plaintexts(staged)?;
         let copies = [
             metadata.copy.to_canonical_cbor(),
             failure.copy.to_canonical_cbor(),
         ];
-        let mut sealed = seal_records(
-            &mut metadata.key,
-            &scope,
-            &[
-                (CommunityMetadataSchemaV1::Cri1, request.as_slice()),
-                (CommunityMetadataSchemaV1::Cpr1, pass.as_slice()),
-                (CommunityMetadataSchemaV1::Cci1, copies[0].as_slice()),
-                (CommunityMetadataSchemaV1::Cci1, copies[1].as_slice()),
-                (CommunityMetadataSchemaV1::Csi1, successor.as_slice()),
+        let plaintexts = reserve_records(
+            [
+                request.as_slice(),
+                pass.as_slice(),
+                copies[0].as_slice(),
+                copies[1].as_slice(),
             ],
-        )?;
-        let selection = sealed.pop().ok_or(Error::EvidenceUnavailable)?;
-        Ok(PreparedReserveV1 {
-            metadata: metadata.key,
-            failure: failure.key,
-            records: sealed,
-            selection,
-            read_selection,
-            inventory_generation: self.inventory_generation,
+            inputs,
+        );
+        seal_records(&mut metadata.key, scope, &plaintexts).and_then(|mut sealed| {
+            let selection = sealed.pop().ok_or(Error::EvidenceUnavailable)?;
+            Ok((sealed, selection))
         })
     }
 
     /// The writer's compares before anything is published: the apply's own
-    /// refusals, two fresh key IDs (`Conflict`), and the inventory generation
+    /// refusals, every key ID fresh (`Conflict`), and the inventory generation
     /// and CSI1 the call read still being current (G5).
     ///
     /// The G5 compare cannot fire through [`Self::publish_reserved_pass`],
@@ -318,17 +460,39 @@ impl MemoryCommunityDomainV1 {
         Ok(())
     }
 
-    /// The two keys' protection IDs differ and neither is in the vault
-    /// already: a reused host-allocated ID would overwrite a live key, and
-    /// with it an earlier pass's records (`Conflict`).
+    /// Every key's protection ID, the two keys' and the materialization's
+    /// cohort keys', is distinct and none is in the vault already: a reused
+    /// host-allocated ID would overwrite a live key, and with it an earlier
+    /// pass's records (`Conflict`).
     fn check_fresh_keys(&self, prepared: &PreparedReserveV1) -> Result<(), Error> {
-        let ids = [&prepared.metadata, &prepared.failure]
-            .map(|key| key.intent().as_input().protection_operation_id);
-        if ids[0] == ids[1] || ids.iter().any(|id| self.keys.contains_key(id)) {
+        let ids: Vec<[u8; 16]> = prepared.key_ids().collect();
+        let distinct: BTreeSet<[u8; 16]> = ids.iter().copied().collect();
+        if distinct.len() != ids.len() || ids.iter().any(|id| self.keys.contains_key(id)) {
             Err(Error::Conflict)
         } else {
             Ok(())
         }
+    }
+
+    /// Retain the materialization's cohort keys open in the vault and give
+    /// back its COA1s and the keys' protection IDs (none for a Reserve that
+    /// reuses).
+    fn retain_cohorts(
+        &mut self,
+        observation: Option<PreparedObservationV1>,
+    ) -> (Vec<CommunityArtifactAdmissionV1>, Vec<[u8; 16]>) {
+        observation.map_or_else(Default::default, |observation| {
+            let ids = observation
+                .cohorts
+                .into_iter()
+                .map(|cohort| {
+                    let id = key_id(&cohort);
+                    self.keys.insert(id, cohort);
+                    id
+                })
+                .collect();
+            (observation.admissions, ids)
+        })
     }
 
     /// The atomic commit: the keys stay open, the successor CSI1 is the
@@ -339,14 +503,10 @@ impl MemoryCommunityDomainV1 {
         staged: CommunityStagedReserveV1,
         prepared: PreparedReserveV1,
     ) {
-        let metadata_id = prepared
-            .metadata
-            .intent()
-            .as_input()
-            .protection_operation_id;
-        let failure_id = prepared.failure.intent().as_input().protection_operation_id;
+        let (metadata_id, failure_id) = (key_id(&prepared.metadata), key_id(&prepared.failure));
         self.keys.insert(metadata_id, prepared.metadata);
         self.keys.insert(failure_id, prepared.failure);
+        let (admissions, cohort_keys) = self.retain_cohorts(prepared.observation);
         self.selection = Some((metadata_id, prepared.selection));
         self.inventory_generation += 1;
         self.reserve_publications.insert(
@@ -359,10 +519,50 @@ impl MemoryCommunityDomainV1 {
                     .reservation
                     .evidence_not_after_micros,
                 records: prepared.records,
+                admissions,
+                cohort_keys,
             },
         );
         self.publish_reserve(staged);
     }
+
+    /// The pass is terminal: the cohort keys its Reserve published never
+    /// encrypt again.
+    pub(super) fn close_reserve_cohort_keys(&mut self, key: (TimelineId, [u8; 16])) {
+        let cohorts = self
+            .reserve_publications
+            .get(&key)
+            .map(|committed| committed.cohort_keys.as_slice())
+            .unwrap_or_default();
+        for (_, vault) in self.keys.iter_mut().filter(|(id, _)| cohorts.contains(id)) {
+            vault.close();
+        }
+    }
+
+    /// Retain `cohort_keys` as the cohort keys of the Reserve `key`, which a
+    /// fixture without a published Reserve has none of. Test seam.
+    #[cfg(test)]
+    pub(super) fn retain_reserve_cohort_keys_for_test(
+        &mut self,
+        key: (TimelineId, [u8; 16]),
+        cohort_keys: Vec<[u8; 16]>,
+    ) {
+        self.reserve_publications.insert(
+            key,
+            CommittedReserveV1 {
+                metadata_key: [0; 16],
+                evidence_not_after_micros: 0,
+                records: Vec::new(),
+                admissions: Vec::new(),
+                cohort_keys,
+            },
+        );
+    }
+}
+
+/// The protection ID of `key`.
+const fn key_id(key: &VaultKeyV1) -> [u8; 16] {
+    key.intent().as_input().protection_operation_id
 }
 
 /// The Reserve's original evidence is not expired at `sample_micros`: its
@@ -386,6 +586,55 @@ const fn metadata_horizon(publication: &CommunityReservePublicationV1<'_>) -> u6
         .metadata_policy
         .as_input()
         .metadata_not_after_micros
+}
+
+/// The CMA1 anchor, the CSI1 address the call read and the successor CSI1.
+type SuccessorV1 = ((TimelineId, [u8; 16]), Hash, Zeroizing<Vec<u8>>);
+
+/// What a Reserve's sealed records are built from beyond the staged pass.
+struct SealInputsV1<'a> {
+    /// The CMA1 anchor `(T, G)`.
+    anchor: (TimelineId, [u8; 16]),
+    /// The metadata horizon.
+    horizon: u64,
+    /// The successor CSI1 plaintext.
+    successor: &'a [u8],
+    /// The materialization's metadata plaintexts, if the Reserve mints.
+    observation: Option<&'a [MetadataRecordV1]>,
+}
+
+/// The Reserve's metadata records in sealing order: the CRI1, the CPR1, both
+/// keys' CCI1s, the materialization's records and the successor CSI1.
+fn reserve_records<'a>(
+    [request, pass, metadata_copy, failure_copy]: [&'a [u8]; 4],
+    inputs: &'a SealInputsV1<'a>,
+) -> Vec<(CommunityMetadataSchemaV1, &'a [u8])> {
+    let mut plaintexts: Vec<(CommunityMetadataSchemaV1, &[u8])> = vec![
+        (CommunityMetadataSchemaV1::Cri1, request),
+        (CommunityMetadataSchemaV1::Cpr1, pass),
+        (CommunityMetadataSchemaV1::Cci1, metadata_copy),
+        (CommunityMetadataSchemaV1::Cci1, failure_copy),
+    ];
+    plaintexts.extend(
+        inputs
+            .observation
+            .unwrap_or(&[])
+            .iter()
+            .map(|(schema, plaintext)| (*schema, plaintext.as_slice())),
+    );
+    plaintexts.push((CommunityMetadataSchemaV1::Csi1, inputs.successor));
+    plaintexts
+}
+
+/// The pass metadata key and the failure cohort key, each with its CCI1.
+fn provision_keys(
+    seal: &'static AuthorityTrustRootSealV1,
+    staged: &CommunityStagedReserveV1,
+    publication: &CommunityReservePublicationV1<'_>,
+    policy: CommunityHorizonPolicyV1,
+) -> Result<(KeyedV1, KeyedV1), Error> {
+    let metadata = provision_metadata_key(staged, publication)?;
+    provision_failure_key(seal, staged, policy).map(|failure| (metadata, failure))
 }
 
 /// The pass metadata key and its CCI1 (R11.1(4), R15.1(2)).
