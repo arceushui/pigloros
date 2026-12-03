@@ -3176,7 +3176,7 @@ fn a_cmi1_producer_is_the_batchs_identity_and_node() -> TestResult {
 
 /// The protection IDs of the cohort keys a minting Reserve over a cut with Events
 /// published.
-fn published_key_ids(
+pub(super) fn published_key_ids(
     case: &mut Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
 ) -> Fallible<Vec<[u8; 16]>> {

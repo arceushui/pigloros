@@ -1,28 +1,26 @@
 //! A Reserve that publishes its records, then a Commit of that pass: the
-//! Commit leaves T's selected view at the head it selects and closes both
-//! keys the Reserve provisioned.
+//! Commit leaves T's selected view at the head it selects and closes the
+//! pass metadata key, the failure cohort key and every cohort key the
+//! Reserve published.
 
 use pos_core::community_lifecycle::{
-    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
-    CommunityKeyIntentInputV1, CommunityMaterializationReferenceV1, CommunityMemberSlotsV1,
-    CommunityMetadataSchemaV1, CommunityPassFrontierV1, CommunityRecordKindsV1,
-    CommunitySharedCountsV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
+    CommunityMetadataSchemaV1, CommunityPassFrontierV1, CommunitySharedCountsV1,
 };
-use pos_core::{ErasureArtifactClassV1, Hash};
+use pos_core::ErasureArtifactClassV1;
 
-use super::abort::seals;
+use super::materialization::published_key_ids;
 use super::{
     publication, target, Case, Fallible, Roster, TestResult, FAILURE, HORIZON, METADATA, OPERATION,
     SEAL,
 };
 use crate::community::pass_writer::CommunityCommitInputV1;
-use crate::community::private_hash::scope_set_digest;
 use crate::community::sealer::SealedMetadataV1;
-use crate::community::vault::VaultKeyV1;
 use crate::community_initialization_fixture::hash;
 
-/// One record sealed under the key `id` with the Reserve's cover.
-fn probe(case: &mut Case<'_>, id: [u8; 16]) -> Fallible<SealedMetadataV1> {
+/// One record sealed under the key `id` with the Reserve's cover, or the
+/// key's refusal.
+fn try_seal(case: &mut Case<'_>, id: [u8; 16]) -> Fallible<Result<SealedMetadataV1, Error>> {
     let domain = &mut case.domain.world.domain;
     let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
     let scope = super::super::reserve_scope(
@@ -35,7 +33,12 @@ fn probe(case: &mut Case<'_>, id: [u8; 16]) -> Fallible<SealedMetadataV1> {
         &scope,
         CommunityMetadataSchemaV1::Cab1,
         b"probe",
-    )?)
+    ))
+}
+
+/// One record sealed under the open key `id`.
+fn probe(case: &mut Case<'_>, id: [u8; 16]) -> Fallible<SealedMetadataV1> {
+    Ok(try_seal(case, id)??)
 }
 
 /// Whether the key `id` still opens `sealed`.
@@ -95,8 +98,6 @@ fn a_commit_closes_both_keys_and_moves_the_selected_view() -> TestResult {
         .world
         .domain
         .publish_reserved_pass(&SEAL, staged, publication, None)?;
-    assert!(seals(&mut case, METADATA)?);
-    assert!(seals(&mut case, FAILURE)?);
     let sealed = [probe(&mut case, METADATA)?, probe(&mut case, FAILURE)?];
 
     let input = commit(&case, 0x77)?;
@@ -104,8 +105,12 @@ fn a_commit_closes_both_keys_and_moves_the_selected_view() -> TestResult {
     let staged = domain.stage_commit(input)?;
     domain.apply_commit(&SEAL, staged)?;
 
-    assert!(!seals(&mut case, METADATA)?);
-    assert!(!seals(&mut case, FAILURE)?);
+    for id in [METADATA, FAILURE] {
+        assert_eq!(
+            try_seal(&mut case, id)?.err(),
+            Some(Error::CapacityExhausted)
+        );
+    }
     assert!(opens(&case, METADATA, &sealed[0])?);
     assert!(opens(&case, FAILURE, &sealed[1])?);
     let domain = &case.domain.world.domain;
@@ -118,42 +123,27 @@ fn a_commit_closes_both_keys_and_moves_the_selected_view() -> TestResult {
     Ok(())
 }
 
-/// The cohort keys the Reserve published close with the Commit too.
+/// The cohort keys of a Reserve that minted a materialization close with
+/// the Commit, and still open what they sealed.
 #[test]
-fn a_commit_closes_the_cohort_keys_of_its_reserve() -> TestResult {
+fn a_commit_closes_the_cohort_keys_of_the_minted_materialization() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let staged = case.stage(OPERATION)?;
-    let pass_key = staged.record.reserved.reservation.pass_key;
-    let publication = publication(&case.profile, &case.policy);
-    let spare = [0x73; 16];
-    let key = VaultKeyV1::provision(CommunityKeyIntentInputV1 {
-        protection_operation_id: spare,
-        parent_operation: CommunityArtifactOperationV1::Pass(pass_key),
-        timeline: target(),
-        generation: pass_key.generation(),
-        purpose: CommunityArtifactPurposeV1::LifecycleControl,
-        scope_set_digest: scope_set_digest(&[0x80]),
-        evidence_not_after_micros: HORIZON,
-        allowed_record_kinds: CommunityRecordKindsV1::empty()
-            .with(CommunityArtifactKindV1::LifecycleControl),
-        member_slots: CommunityMemberSlotsV1::empty(),
-        material_fingerprint: Hash::zero(),
-        authority_request_digest: hash(0x45),
-    })?;
-    let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
-    domain.keys.insert(spare, key);
-    domain.retain_reserve_cohort_keys_for_test((target(), OPERATION), vec![spare]);
-    assert!(seals(&mut case, spare)?);
-    let sealed = probe(&mut case, spare)?;
+    let ids = published_key_ids(&mut case, &rows)?;
+    assert_eq!(ids.len(), 2);
+    let sealed = [probe(&mut case, ids[0])?, probe(&mut case, ids[1])?];
 
     let input = commit(&case, 0x77)?;
     let domain = &mut case.domain.world.domain;
     let staged = domain.stage_commit(input)?;
     domain.apply_commit(&SEAL, staged)?;
-    assert!(!seals(&mut case, spare)?);
-    assert!(opens(&case, spare, &sealed)?);
+    for (id, sealed) in ids.iter().zip(&sealed) {
+        assert_eq!(
+            try_seal(&mut case, *id)?.err(),
+            Some(Error::CapacityExhausted)
+        );
+        assert!(opens(&case, *id, sealed)?);
+    }
     Ok(())
 }

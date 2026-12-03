@@ -807,9 +807,9 @@ impl MemoryCommunityDomainV1 {
     /// batch's). The counters, selected graph, head and closure advance, the
     /// materialization's records are in the closure and each Annotation CPN1
     /// is one more control operation. T's selected view, which a CAV1 reads,
-    /// moves with the head, and the pass's metadata key and failure cohort
-    /// key close for encryption: the pipeline seals the Commit's records
-    /// before it applies.
+    /// moves with the head, and the pass's metadata key, its failure cohort
+    /// key and the cohort keys its Reserve published close for encryption:
+    /// the pipeline seals the Commit's records before it applies.
     ///
     /// # Errors
     /// Returns the [`Self::stage_commit`] refusals again: the entry must
