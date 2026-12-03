@@ -276,9 +276,11 @@ impl UnitState {
             && self.invocation_id == after.invocation_id
     }
 
-    /// Require a settled state before querying the service result.
+    /// Require a settled state, or the terminal hold that follows the main exit, before
+    /// querying the service result: the manager has recorded the result by then.
     fn require_settled(self) -> Result<Self, SystemdUnitResultError> {
-        if !SETTLED_STATES.contains(&self.active_state.as_str()) {
+        let held = self.active_state == "deactivating" && self.sub_state == "stop-post";
+        if !held && !SETTLED_STATES.contains(&self.active_state.as_str()) {
             return Err(SystemdUnitResultError::NotSettled {
                 active_state: self.active_state,
             });
@@ -1023,9 +1025,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_unit_held_in_stop_post_supplies_its_recorded_result() -> TestResult {
+        let unit = UnitFixture::new(vec![("deactivating".to_owned(), INVOCATION.to_vec())])
+            .with_sub_state("stop-post");
+        let observed =
+            read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await??;
+        assert_eq!(observed.active_state(), "deactivating");
+        assert_eq!(observed.invocation_id(), INVOCATION);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_deactivating_unit_cannot_supply_a_settled_result() -> TestResult {
         for (state, sub_state) in [
-            ("deactivating", "stop-post"),
             ("deactivating", "final-sigterm"),
             ("deactivating", "final-sigkill"),
             ("deactivating", "final-watchdog"),

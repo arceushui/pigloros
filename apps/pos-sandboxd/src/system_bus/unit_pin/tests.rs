@@ -602,8 +602,8 @@ async fn an_exited_unit_is_measured_read_and_then_unpinned() -> TestResult {
 }
 
 #[tokio::test]
-async fn stop_post_is_retried_before_reading_the_service_result() -> TestResult {
-    let fixture = Fixture::new(&["deactivating", "inactive"]).await?;
+async fn a_unit_held_in_stop_post_is_read_at_once() -> TestResult {
+    let fixture = Fixture::new(&["deactivating"]).await?;
     fixture.set(|bus| bus.sub_state = "stop-post")?;
     let terminal = fixture.conclude(Some(&fixture.started)).await;
     assert!(terminal.service().is_ok());
