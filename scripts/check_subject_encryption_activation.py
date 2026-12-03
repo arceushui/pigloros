@@ -28,7 +28,7 @@ from check_trusted_clock_port_impls import SKIPPED_PARTS, strip_comments
 # owner permit and the lease generation) stay out: ungated code must name them.
 # Constructing a `GatewayConsentLeaseV1` is `acquire_gateway_consent_lease`
 # (and the root guard below, its only caller); minting an
-# `OwnerConsentV2PermitV1` is `mint_owner_consent_v2_permit`. The `Leased`
+# `OwnerConsentPermitV1` is `mint_owner_consent_permit`. The `Leased`
 # origin is not defined yet: add it to TYPES when it lands.
 TYPES = (
     "SubjectEncryptorLock",
