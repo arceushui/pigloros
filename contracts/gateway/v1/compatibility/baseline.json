@@ -3400,6 +3400,210 @@
           }
         }
       }
+    },
+    "/v1/timelines/{timeline_id}/projection": {
+      "get": {
+        "operationId": "getProjection",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "projection"
+        ],
+        "description": "Observe the Projection of a root Timeline at a Projection Cut: the fold of the committed prefix up to `at_seq`, computed on demand by a fresh World reducer, in entity order, with a resumable cursor. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`400` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, a cursor of another Timeline, or a cursor whose cut differs from `at_seq`); the Principal decision for `timeline.projection.read` (`401`, `403`, `429` once the denial-record bound is reached, `503`); then one `404` for a host Timeline, an unknown Timeline, a Fork and an `at_seq` above the Logical Head; `403 deleted` for an erased Timeline; `409 resource-limit-exceeded` when the prefix exceeds the fold budget (`projection_fold_bytes`), which no retry changes; `504` when the fold exceeds its time budget; then the page. No partial page is ever answered. A World value is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise it is withheld as `unauthorized` in `availability`. Every Timeline the Gateway can write folds to an empty page, because no route appends a World observation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TimelineId"
+          },
+          {
+            "name": "at_seq",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "description": "The Projection Cut to read: the last committed sequence folded. The Timeline's Logical Head when absent and no cursor is given; the cursor's cut when a cursor is given, in which case a different `at_seq` is `400`. A cut above the Logical Head is `404`."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100
+            }
+          },
+          {
+            "$ref": "#/components/parameters/PageCursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One Projection page. Entries are by entity ID, ascending; `fold_cursor` equals `at_seq`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectionView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request`: a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, a cursor of another Timeline, a cursor and an `at_seq` that disagree, or an unknown or repeated query parameter.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `revoked` or `deleted`: the grant `timeline.projection.read`, or the Timeline was erased.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: a host Timeline, an unknown Timeline, a Fork, or an `at_seq` above the Logical Head. Every case answers alike.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`resource-limit-exceeded`: the committed prefix holds more payload and type bytes than one fold reads (`projection_fold_bytes`). Not retryable: a prefix only grows, so every later cut of the Timeline is refused too.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`. Retryable: the store executor is saturated, or the caller or the host reached its denial-record bound (then with `Retry-After`).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: the host cannot vouch for its revocation state, record the denial evidence or reach its store.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`temporarily-unavailable`: the fold exceeded its time budget of five seconds. Retryable.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6079,6 +6283,101 @@
             "maximum": 9007199254740991
           }
         }
+      },
+      "ProjectionView": {
+        "$id": "urn:pigloros:gateway:v1:schema:projection",
+        "type": "object",
+        "description": "One page of the Projection of a root Timeline at a Projection Cut. `id` and `timeline_id` are the Timeline and `generation` is 0: Forks and their generations are not served. `at_seq` and `fold_cursor` are the cut, the last committed sequence folded. `entries` are the World bodies of the cut by entity ID, ascending; `state_digest` is the BLAKE3 of the last observation projected for the entity, and `provenance.digest` binds the Timeline, the cut and every entity of the cut, so it does not depend on the page or the filter. A page stops early, with a `next_cursor`, before a 65th withheld member (`withheld_members`) and before it would exceed `response_body_bytes`. `mode_profile` is the binding current when the page is computed.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "timeline_id",
+          "at_seq",
+          "fold_cursor",
+          "entries",
+          "next_cursor"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:projection"
+          },
+          "timeline_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "at_seq": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "fold_cursor": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The Projection Cut: the last sequence folded.",
+            "maximum": 9007199254740991
+          },
+          "entries": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "owner",
+                "entity_id",
+                "state_schema_id",
+                "state_digest"
+              ],
+              "properties": {
+                "owner": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                },
+                "entity_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                },
+                "state_schema_id": {
+                  "type": "string",
+                  "maxLength": 256,
+                  "pattern": "^[a-z][a-z0-9_.:-]*$"
+                },
+                "state_digest": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                },
+                "value": {
+                  "description": "The State's fields as a JSON object; absent when withheld as `unauthorized`. World values are JSON numbers, and unsigned integers that may exceed 2^53 (README exception)."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:page-cursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "PageCursor": {
+        "$id": "urn:pigloros:gateway:v1:schema:page-cursor",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "pattern": "^[!-~]+$",
+        "description": "An opaque resumable cursor. Clients pass it back unchanged. A cursor of another resource is `400 invalid-request`; each operation states when its cursor is stale."
       }
     },
     "parameters": {
@@ -6147,6 +6446,15 @@
         "schema": {
           "$ref": "#/components/schemas/Ulid"
         }
+      },
+      "PageCursor": {
+        "name": "cursor",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "$ref": "#/components/schemas/PageCursor"
+        },
+        "description": "Continuation from the previous page's cursor."
       }
     },
     "responses": {
@@ -6794,6 +7102,35 @@
       "enforced_by": {
         "runtime": {
           "code": "append-conflict",
+          "status": 409
+        }
+      }
+    },
+    "cursor_length": {
+      "value": 512,
+      "unit": "characters",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "served",
+      "direction": "both",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PageCursor/maxLength"
+        ]
+      }
+    },
+    "projection_fold_bytes": {
+      "value": 16777216,
+      "unit": "bytes",
+      "scope": "per-phase",
+      "origin": "new",
+      "source": "Gateway v1 Projection fold budget: payload and type bytes one getProjection fold reads; a Timeline refused at one cut is refused at every later cut",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
           "status": 409
         }
       }
