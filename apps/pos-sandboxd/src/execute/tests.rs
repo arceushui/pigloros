@@ -667,6 +667,7 @@ impl UnitHost for FakeHost {
         let hang = self.faulty(Fault::HangControlPid);
         let hold = self.hold;
         async move {
+            tokio::task::yield_now().await;
             hang_if(hang).await;
             hold
         }
@@ -2250,6 +2251,21 @@ async fn a_silent_host_leaves_the_control_process_unreadable() -> TestResult {
         held_process(&host, &unit, Instant::now() + Duration::from_secs(1)).await,
         NonZeroU32::new(7)
     );
+    Ok(())
+}
+
+/// The last poll of the cgroup reads the control process even when the deadline has passed.
+#[tokio::test]
+async fn the_last_cgroup_poll_still_reads_the_control_process() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.faults.push(Fault::Straggler);
+    let mut cgroup = host.bind_cgroup(&String::new()).await?;
+    let emptied = wait_cgroup_empty(&host, &unit, &mut cgroup, Instant::now(), true).await?;
+    assert!(!emptied);
+    assert_eq!(host.cgroup_kills.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

@@ -86,6 +86,9 @@ const MAX_TERMINATION_CALL: Duration = Duration::from_secs(10);
 
 /// How often the attempt cgroup is polled for emptiness.
 const CGROUP_EMPTY_POLL: Duration = Duration::from_millis(10);
+/// The time past its deadline that the last poll of the cgroup is given to read the stop-post
+/// control process, so a cgroup down to that helper alone is still judged empty.
+const HELD_READ_GRACE: Duration = Duration::from_millis(100);
 
 /// How long after the watchdog deadline `D` the broker escalates (ADR-069 R9
 /// §4.6.5, `G`): systemd's `RuntimeMaxUSec` stops the unit at `D`, so a kill
@@ -1712,7 +1715,7 @@ where
     H: UnitHost + Sync,
 {
     loop {
-        let held = held_process(host, unit, deadline).await;
+        let held = held_process(host, unit, deadline + HELD_READ_GRACE).await;
         if cgroup
             .is_empty_except(held)
             .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?

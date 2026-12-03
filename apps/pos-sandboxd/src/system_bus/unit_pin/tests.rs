@@ -768,11 +768,13 @@ async fn a_silent_manager_fails_the_release_of_the_pin() -> TestResult {
     let unit = TransientServiceUnitName::from_attempt_id([1; 16])?;
     let (_server, client) = peer_connections(|server| server).await?;
     let unserved = SystemdTransientUnitTransport { connection: client };
+    let started = Instant::now();
     let released = tokio::time::timeout(
         Duration::from_secs(5),
         unserved.unpin_within(&unit, Duration::from_millis(50)),
     )
     .await?;
+    assert!(started.elapsed() >= Duration::from_millis(50));
     assert!(matches!(
         released,
         Err(SystemdTransientUnitTransportError::UnitUnref(_))
