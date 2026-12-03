@@ -3128,7 +3128,7 @@ fn store_revision(store: &LocalStore, subject: EntityId) -> TestResult {
         "INSERT INTO gateway_revisions
          (kind, resource_id, revision, subject, digest, principal_id, mode_profile_id,
           mode_profile_digest, binding_epoch, content)
-         VALUES (1, zeroblob(16), 1, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
+         VALUES (1, ?1, 1, ?1, zeroblob(32), zeroblob(16), 'gateway-mode-local-v1',
                  zeroblob(32), 1, x'00')",
         [subject.inner().to_bytes()],
     )?;
@@ -4232,10 +4232,11 @@ use pos_core::{
 };
 
 /// Every acknowledgement class of the compiled ELP1, with its category code.
-const ALL_CLASSES: [(u64, &str); 8] = [
+const ALL_CLASSES: [(u64, &str); 9] = [
     (0, "artifact-store"),
     (0, "client-cache-signal"),
     (0, "export-recipient"),
+    (0, "gateway-revision"),
     (0, "managed-report"),
     (0, "timeline-payload"),
     (1, "key-registry"),
@@ -5409,7 +5410,7 @@ fn an_owner_the_pinned_bundle_does_not_name_acknowledges_nothing() -> TestResult
     // The bundle names no `local-backup-inventory` owner, so the attempt
     // commits but its dispatch is refused, and that owner's result is never
     // admitted.
-    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES[..7])?)?;
+    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES[..8])?)?;
     let request = attempted.request;
     let acknowledgements = attempted.owner_results(
         &[

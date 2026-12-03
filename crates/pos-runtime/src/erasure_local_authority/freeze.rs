@@ -1125,6 +1125,36 @@ mod tests {
     }
 
     #[test]
+    fn the_revision_target_takes_one_of_the_4096_targets() {
+        let store = target(
+            TimelineReplay,
+            ErasureReferenceV1::from_digest([0x04; 32]),
+            NO_COMPONENT,
+        );
+        let revisions = target(
+            Export,
+            ErasureReferenceV1::from_digest([0x07; 32]),
+            NO_COMPONENT,
+        );
+        let head_cells = vec![
+            (store, Artifact, "client-cache-signal"),
+            (store, Replica, "local-replica"),
+            (revisions, Artifact, "gateway-revision"),
+        ];
+        // The store and revision targets leave 4,094 key targets.
+        let mut closure = ClosureV1::new();
+        assert_eq!(extend_bounded(&mut closure, head_cells.clone()), Ok(()));
+        assert_eq!(extend_bounded(&mut closure, key_cells(4_094)), Ok(()));
+        assert_eq!(closure.len(), 4_096);
+        let mut over = ClosureV1::new();
+        assert_eq!(extend_bounded(&mut over, head_cells), Ok(()));
+        assert_eq!(
+            extend_bounded(&mut over, key_cells(4_095)),
+            Err(ShortfallV1::Refused)
+        );
+    }
+
+    #[test]
     fn an_unclassified_cell_and_an_over_cap_scope_are_refused() {
         let mut closure = ClosureV1::new();
         assert_eq!(
