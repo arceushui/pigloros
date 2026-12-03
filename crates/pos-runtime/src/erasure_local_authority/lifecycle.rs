@@ -89,12 +89,16 @@ fn class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
         "export-recipient" | "local-replica" => {
             Some((ArtifactTransitionRuleV1::PreserveExact, false))
         }
-        "gateway-revision" => Some((ArtifactTransitionRuleV1::RetainStructure, true)),
         "timeline-payload" | "local-backup-inventory" => {
             Some((ArtifactTransitionRuleV1::PreserveExact, true))
         }
-        _ => None,
+        other => revision_class_rule(other),
     }
+}
+
+/// The rule of the `gateway-revision` class, `None` for any other class.
+fn revision_class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
+    (ack_class == "gateway-revision").then_some((ArtifactTransitionRuleV1::RetainStructure, true))
 }
 
 /// Whether attempt `ordinal` is due (owner decision Q10 on #1431): attempt
