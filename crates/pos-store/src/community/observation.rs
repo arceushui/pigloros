@@ -57,6 +57,8 @@ use super::private_hash::scope_set_digest;
 use super::store_domain::CommunityStoreDomainV1;
 
 mod evidence;
+#[cfg(target_os = "linux")]
+pub(super) use evidence::holds_reads;
 mod staging;
 pub use evidence::{
     CommunityObservationAuthorityInputV1, CommunityObservationAuthorityV1,
@@ -639,7 +641,7 @@ impl Shared<'_> {
 }
 
 /// `H("ScopeSet", preferred array of the sorted, distinct rows)` (§3).
-fn scope_digest(members: &[CommunityScopeMemberV1]) -> Result<Hash, Error> {
+pub(super) fn scope_digest(members: &[CommunityScopeMemberV1]) -> Result<Hash, Error> {
     CommunityScopeMembersV1::from_members(&distinct_members(members))
         .to_canonical_cbor()
         .map(|rows| scope_set_digest(&rows))
@@ -803,7 +805,7 @@ impl CommunityObservationSourcesV1 {
             CommunityObservationQuoteV1 {
                 observation: self.observation_row(&records),
                 graph,
-                keys: self.cohort_keys(&fresh),
+                keys: Self::cohort_keys(&fresh),
                 erasure_rows: graph.registrations + 1,
                 scope: self.scope_rows(),
             }
@@ -906,26 +908,21 @@ impl CommunityObservationSourcesV1 {
             .plus(sizes.record(self.observation_value.len() as u64, 0))
             .plus(sizes.record(records.observation_node.len() as u64, observation_children))
             .plus(CommunityPassGraphTermsV1 {
-                keys: self.cohort_keys(fresh) - 1,
+                keys: Self::cohort_keys(fresh) - 1,
                 ..CommunityPassGraphTermsV1::default()
             })
     }
 
-    /// The materialization's store keys (R11.1(4)): its metadata key, one
-    /// CES1 cohort per owning Timeline with a new CES1, and the union
-    /// cohort unless it equals the one CES1 cohort's set.
-    fn cohort_keys(&self, fresh: &[&MintedSource]) -> u64 {
+    /// The materialization's store keys: its metadata key, one CES1 cohort per
+    /// owning Timeline with a new CES1, and always the union cohort, whose cover
+    /// is the CSB1 while a CES1's is its own source scope, so it is never a CES1
+    /// cohort.
+    fn cohort_keys(fresh: &[&MintedSource]) -> u64 {
         let cohorts: BTreeSet<_> = fresh
             .iter()
             .map(|source| source.member.source_timeline.inner().to_bytes())
             .collect();
-        let rows: BTreeSet<_> = self
-            .sources
-            .iter()
-            .map(|source| source.member.source_timeline.inner().to_bytes())
-            .collect();
-        let union = u64::from(!(rows.len() == 1 && cohorts.len() == 1));
-        1 + cohorts.len() as u64 + union
+        2 + cohorts.len() as u64
     }
 
     /// The materialization's scope rows: the distinct rows of its CPE1 rows
