@@ -8093,6 +8093,28 @@ mod tests {
         {
             pos_core::GatewayRevisionPortV1::erase_gateway_revision(&mut self.inner, permit)
         }
+
+        fn gateway_revisions_of_subject(
+            &self,
+            subject: pos_core::EntityId,
+            maximum: usize,
+        ) -> Result<Vec<pos_core::GatewayRevisionKeyV1>, pos_core::GatewayRevisionErrorV1> {
+            pos_core::GatewayRevisionPortV1::gateway_revisions_of_subject(
+                &self.inner,
+                subject,
+                maximum,
+            )
+        }
+
+        fn erase_gateway_revisions(
+            &mut self,
+            permits: Vec<pos_core::GatewayRevisionErasurePermitV1>,
+        ) -> Result<
+            Vec<Option<pos_core::GatewayRevisionTombstoneV1>>,
+            pos_core::GatewayRevisionErrorV1,
+        > {
+            pos_core::GatewayRevisionPortV1::erase_gateway_revisions(&mut self.inner, permits)
+        }
     }
 
     impl ForkAdmissionAuthorityBootstrapPortV1 for FaultStoreV1 {

@@ -8206,6 +8206,21 @@
           "status": 409
         }
       }
+    },
+    "gateway_revisions_per_subject": {
+      "value": 4096,
+      "unit": "revisions",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "One subject's (the acting entity's) Preference and OptionSpec revision keys, erased ones included: the most one erasure can name in one transaction",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
     }
   },
   "problem_types": [

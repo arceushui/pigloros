@@ -163,6 +163,11 @@ Principal's grant must cover, and the operations need the grants `preference.cre
   otherwise). A stored revision never changes. Identical content is never deduplicated: an exact
   retry under the same `Idempotency-Key` returns the original revision (`200`), the same key with
   another request is `409 idempotency-conflict`.
+- **Limit.** A subject holds at most `gateway_revisions_per_subject` (4,096) revision keys over
+  its whole life, Preferences and OptionSpecs together and erased ones included, because one
+  erasure names every key of the subject. A create from a subject that holds that many is a
+  permanent `429 resource-limit-exceeded` (`retryable: false`) after the other checks; an exact
+  retry of an admitted request is still answered.
 - **Erasure.** Erasing a revision also rewrites the request digest its idempotency record kept,
   which is derived from the content, to a constant, so no byte derived from the erased values
   survives. A retry from the subject under that `Idempotency-Key`, with any request, then answers
