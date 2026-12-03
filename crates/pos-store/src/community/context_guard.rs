@@ -82,6 +82,7 @@ impl MemoryCommunityDomainV1 {
     ///
     /// # Errors
     /// The entry refusals of `enter_context`, otherwise `call`'s result.
+    #[cfg(target_os = "linux")]
     pub(super) fn in_context<T>(
         &mut self,
         call: impl FnOnce(&mut Self) -> Result<T, Error>,
