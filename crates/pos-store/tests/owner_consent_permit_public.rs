@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use pos_core::owner_consent_v2_permit::mint_owner_consent_v2_permit;
+use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
     AppendDedupScope, ConsentAuthority, ConsentRevokedV1, CoreError, EntityId,
-    ErasureContainmentGateV1, EventDraft, EventStore, Kind, OwnerConsentV2PermitV1,
+    ErasureContainmentGateV1, EventDraft, EventStore, Kind, OwnerConsentPermitV1,
     EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_store::memory::MemoryStore;
@@ -29,18 +29,15 @@ fn stores() -> Result<[Box<dyn EventStore>; 2], CoreError> {
     ])
 }
 
-fn two_permits() -> Result<(OwnerConsentV2PermitV1, OwnerConsentV2PermitV1), CoreError> {
-    Ok((
-        mint_owner_consent_v2_permit()?,
-        mint_owner_consent_v2_permit()?,
-    ))
+fn two_permits() -> Result<(OwnerConsentPermitV1, OwnerConsentPermitV1), CoreError> {
+    Ok((mint_owner_consent_permit()?, mint_owner_consent_permit()?))
 }
 
 #[test]
 fn each_mint_is_a_fresh_permit() -> TestResult {
     let (first, second) = two_permits()?;
     assert_ne!(first, second);
-    assert_eq!(format!("{first:?}"), "OwnerConsentV2PermitV1(..)");
+    assert_eq!(format!("{first:?}"), "OwnerConsentPermitV1(..)");
     Ok(())
 }
 
@@ -48,13 +45,13 @@ fn each_mint_is_a_fresh_permit() -> TestResult {
 fn the_owner_permit_binds_once_and_refuses_a_different_one() -> TestResult {
     for mut store in stores()? {
         let (permit, other) = two_permits()?;
-        store.bind_owner_consent_v2_permit(permit)?;
-        store.bind_owner_consent_v2_permit(permit)?;
+        store.bind_owner_consent_permit(permit)?;
+        store.bind_owner_consent_permit(permit)?;
         refused(
-            store.bind_owner_consent_v2_permit(other),
+            store.bind_owner_consent_permit(other),
             "owner consent permit is already bound",
         );
-        store.bind_owner_consent_v2_permit(permit)?;
+        store.bind_owner_consent_permit(permit)?;
     }
     Ok(())
 }
@@ -77,7 +74,7 @@ fn the_gateway_permit_binds_once_and_refuses_a_different_one() -> TestResult {
 fn a_store_never_binds_both_permits() -> TestResult {
     let both = "a store binds the Gateway or the owner consent permit, not both";
     for mut store in stores()? {
-        store.bind_owner_consent_v2_permit(mint_owner_consent_v2_permit()?)?;
+        store.bind_owner_consent_permit(mint_owner_consent_permit()?)?;
         refused(
             store.bind_consent_authority(ConsentAuthority::new().append_permit()),
             both,
@@ -87,7 +84,7 @@ fn a_store_never_binds_both_permits() -> TestResult {
         let gateway = ConsentAuthority::new().append_permit();
         store.bind_consent_authority(gateway)?;
         refused(
-            store.bind_owner_consent_v2_permit(mint_owner_consent_v2_permit()?),
+            store.bind_owner_consent_permit(mint_owner_consent_permit()?),
             both,
         );
         store.bind_consent_authority(gateway)?;
@@ -98,7 +95,7 @@ fn a_store_never_binds_both_permits() -> TestResult {
 #[test]
 fn an_owner_bound_store_refuses_gateway_consent_appends() -> TestResult {
     for mut store in stores()? {
-        store.bind_owner_consent_v2_permit(mint_owner_consent_v2_permit()?)?;
+        store.bind_owner_consent_permit(mint_owner_consent_permit()?)?;
         let timeline = store.create_timeline("owner-bound")?;
         // Appends pass the erasure gate first; an open one lets this reach the permit check.
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;

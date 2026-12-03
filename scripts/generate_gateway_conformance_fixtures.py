@@ -771,7 +771,7 @@ ERASURE_INSTANCE = f"{ERASURES_PATH}/{{erasure_id}}"
 UNKNOWN_ERASURE = "01JC0GATEWAYW90ERASVRE0001"
 # The compiled Local erasure policy (ELP1) every Local erasure request pins (ADR-136 §4): the
 # digest pos-runtime pins as LOCAL_ERASURE_POLICY_REFERENCE_V1 and recomputes in its tests.
-LOCAL_ERASURE_POLICY = "e12e33dfd34dade0faf2ce530a187226eaae154bf195c3ad9e30404f86b0b83d"
+LOCAL_ERASURE_POLICY = "bf1837a0675958795df9e4bfd1dd9726254818331c1fb6b1fae664dbc1195018"
 RETAINED_CLASSES = ["public-record", "aggregate", "structural-audit-metadata"]
 
 

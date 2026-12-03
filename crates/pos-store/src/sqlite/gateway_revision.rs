@@ -16,21 +16,49 @@
 //! in the write-ahead log. Its completion
 //! evidence and erasure-inventory registration belong to the subject erasure
 //! workflow (#309).
+//!
+//! A `subject` index on the revision table and on the tombstone table serves
+//! the enumeration of one subject's keys and the per-subject limit, which a
+//! fresh commit checks inside its own transaction.
 
 use pos_core::{
-    admit_gateway_revision_v1, gateway_revision_mode_v1, replay_gateway_revision_v1, EntityId,
-    GatewayModeBindingRecordV1, GatewayModeProfileRefV1, GatewayRevisionCommitV1,
-    GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1,
-    GatewayRevisionKeyV1, GatewayRevisionPortV1, GatewayRevisionRecordV1, GatewayRevisionStateV1,
-    GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
+    admit_gateway_revision_v1, ensure_gateway_revision_capacity_v1,
+    gateway_revision_erasure_keys_v1, gateway_revision_mode_v1, replay_gateway_revision_v1,
+    CoreError, EntityId, GatewayModeBindingRecordV1, GatewayModeProfileRefV1,
+    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1,
+    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionPortV1,
+    GatewayRevisionRecordV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1,
+    ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::num::NonZeroU64;
 
 use super::{
     gateway_mode_binding::{read_binding, sql_integer, SqlEpochV1},
-    SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
+    normalize_schema_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
+
+/// One subject index: its name, its table and its idempotent `CREATE`
+/// statement.
+struct SubjectIndexV1 {
+    name: &'static str,
+    create: &'static str,
+}
+
+/// The `subject` index of each revision table, which the enumeration and the
+/// per-subject limit read.
+const GATEWAY_REVISION_SUBJECT_INDEXES: [SubjectIndexV1; 2] = [
+    SubjectIndexV1 {
+        name: "idx_gateway_revisions_subject",
+        create: "CREATE INDEX IF NOT EXISTS idx_gateway_revisions_subject
+    ON gateway_revisions(subject)",
+    },
+    SubjectIndexV1 {
+        name: "idx_gateway_revision_tombstones_subject",
+        create: "CREATE INDEX IF NOT EXISTS idx_gateway_revision_tombstones_subject
+    ON gateway_revision_tombstones(subject)",
+    },
+];
 
 /// The three revision tables, created and validated exactly.
 pub(super) const GATEWAY_REVISION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
@@ -407,6 +435,35 @@ fn insert_record(
     .map(drop)
 }
 
+/// The number of revision keys of `subject`, stored and erased.
+fn subject_key_count(conn: &Connection, subject: EntityId) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM gateway_revisions WHERE subject = ?1)
+              + (SELECT COUNT(*) FROM gateway_revision_tombstones WHERE subject = ?1)",
+        params![subject.inner().to_bytes()],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+/// Record `draft` as a new revision of a subject that is below its limit.
+fn insert_within_limit(
+    conn: &Connection,
+    draft: &GatewayRevisionDraftV1,
+    mode: GatewayModeBindingRecordV1,
+) -> RevisionStep<GatewayRevisionCommitV1> {
+    subject_key_count(conn, draft.subject()).and_then(|count| {
+        match ensure_gateway_revision_capacity_v1(count) {
+            Ok(()) => {
+                let record = draft.to_record(mode);
+                insert_record(conn, draft, &record)
+                    .map(|()| Ok(GatewayRevisionCommitV1::Committed(record)))
+            }
+            Err(error) => Ok(Err(error)),
+        }
+    })
+}
+
 /// Admit a fresh request under the persisted binding and record it.
 fn admit(
     conn: &Connection,
@@ -425,11 +482,7 @@ fn admit(
                         match parent.and_then(|parent| {
                             admit_gateway_revision_v1(draft, parent.as_ref(), head)
                         }) {
-                            Ok(()) => {
-                                let record = draft.to_record(mode);
-                                insert_record(conn, draft, &record)
-                                    .map(|()| Ok(GatewayRevisionCommitV1::Committed(record)))
-                            }
+                            Ok(()) => insert_within_limit(conn, draft, mode),
                             Err(error) => Ok(Err(error)),
                         }
                     })
@@ -498,6 +551,59 @@ fn erase_in_transaction(
     })
 }
 
+/// Erase every revision of `keys` in the open transaction, in order.
+fn erase_all_in_transaction(
+    conn: &Connection,
+    keys: &[GatewayRevisionKeyV1],
+) -> RevisionStep<Vec<Option<GatewayRevisionTombstoneV1>>> {
+    let mut erased = Vec::with_capacity(keys.len());
+    for key in keys {
+        match erase_in_transaction(conn, *key)? {
+            Ok(tombstone) => erased.push(tombstone),
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+    Ok(Ok(erased))
+}
+
+/// The revision family of a stored kind code; the table's `CHECK` admits
+/// only the two codes.
+const fn kind_of(code: u8) -> GatewayRevisionKindV1 {
+    if code == GatewayRevisionKindV1::Preference.code() {
+        GatewayRevisionKindV1::Preference
+    } else {
+        GatewayRevisionKindV1::OptionSpec
+    }
+}
+
+/// The key of one stored row: kind code, resource ID and revision.
+const fn key_of((kind, resource_id, revision): (u8, [u8; 16], SqlEpochV1)) -> GatewayRevisionKeyV1 {
+    GatewayRevisionKeyV1::new(kind_of(kind), resource_id, revision.0)
+}
+
+/// The keys of the revisions of `subject`, stored and erased, in key order,
+/// at most `limit` of them.
+fn read_subject_keys(
+    conn: &Connection,
+    subject: EntityId,
+    limit: usize,
+) -> rusqlite::Result<Vec<GatewayRevisionKeyV1>> {
+    let mut statement = conn.prepare(
+        "SELECT kind, resource_id, revision FROM gateway_revisions WHERE subject = ?1
+         UNION ALL
+         SELECT kind, resource_id, revision FROM gateway_revision_tombstones WHERE subject = ?1
+         ORDER BY 1, 2, 3 LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![
+            subject.inner().to_bytes(),
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ],
+        |row| <(u8, [u8; 16], SqlEpochV1)>::try_from(row),
+    )?;
+    rows.map(|row| row.map(key_of)).collect()
+}
+
 /// Commit a successful step, roll back any other.
 ///
 /// A `COMMIT` that fails, for example on a deferred constraint, leaves the
@@ -525,13 +631,84 @@ fn revision_transaction<T>(
     settle(step)
 }
 
+/// The refusal for a subject index that is missing or has other text.
+fn incompatible_index(index: &SubjectIndexV1) -> CoreError {
+    CoreError::Storage(format!(
+        "SQLite index {} is missing or has an incompatible schema",
+        index.name
+    ))
+}
+
 impl SqliteStore {
-    pub(super) fn validate_gateway_revision_schema(
-        &self,
-    ) -> Result<(), pos_core::error::CoreError> {
+    fn validate_gateway_revision_tables(&self) -> Result<(), CoreError> {
         GATEWAY_REVISION_SCHEMA_TABLES
             .iter()
             .try_for_each(|table| self.validate_sqlite_schema_table(table))
+    }
+
+    fn validate_gateway_revision_index(&self, index: &SubjectIndexV1) -> Result<(), CoreError> {
+        self.conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![index.name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Self::into_storage_error)
+            .and_then(|sql| {
+                let expected = normalize_schema_sql(index.create).replacen("ifnotexists", "", 1);
+                sql.is_some_and(|sql| normalize_schema_sql(&sql) == expected)
+                    .then_some(())
+                    .ok_or_else(|| incompatible_index(index))
+            })
+    }
+
+    /// Validate the revision tables, then create the subject indexes.
+    pub(super) fn prepare_gateway_revision_indexes(&self) -> Result<(), CoreError> {
+        self.validate_gateway_revision_tables().and_then(|()| {
+            self.conn
+                .execute_batch(
+                    &GATEWAY_REVISION_SUBJECT_INDEXES
+                        .iter()
+                        .map(|index| index.create)
+                        .collect::<Vec<_>>()
+                        .join(";\n"),
+                )
+                .map_err(Self::into_storage_error)
+        })
+    }
+
+    pub(super) fn validate_gateway_revision_schema(&self) -> Result<(), CoreError> {
+        self.validate_gateway_revision_tables().and_then(|()| {
+            GATEWAY_REVISION_SUBJECT_INDEXES
+                .iter()
+                .try_for_each(|index| self.validate_gateway_revision_index(index))
+        })
+    }
+
+    /// Erase `keys` in one `BEGIN IMMEDIATE` transaction under
+    /// `secure_delete`, then restore the connection's setting and truncate
+    /// the write-ahead log.
+    fn erase_revision_keys(
+        &self,
+        keys: &[GatewayRevisionKeyV1],
+    ) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1> {
+        let previous = self
+            .conn
+            .query_row("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0);
+        let erased = revision_transaction(&self.conn, "PRAGMA secure_delete=ON", |conn| {
+            erase_all_in_transaction(conn, keys)
+        });
+        drop(
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())),
+        );
+        drop(
+            self.conn
+                .execute_batch(&format!("PRAGMA secure_delete={previous}")),
+        );
+        erased
     }
 }
 
@@ -553,26 +730,28 @@ impl GatewayRevisionPortV1 for SqliteStore {
         settle(read_state(&self.conn, key))
     }
 
+    fn gateway_revisions_of_subject(
+        &self,
+        subject: EntityId,
+        maximum: usize,
+    ) -> Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1> {
+        read_subject_keys(&self.conn, subject, maximum.saturating_add(1))
+            .map_err(|_| GatewayRevisionErrorV1::Unavailable)
+    }
+
     fn erase_gateway_revision(
         &mut self,
         permit: GatewayRevisionErasurePermitV1,
     ) -> Result<Option<GatewayRevisionTombstoneV1>, GatewayRevisionErrorV1> {
-        let previous = self
-            .conn
-            .query_row("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0);
-        let erased = revision_transaction(&self.conn, "PRAGMA secure_delete=ON", |conn| {
-            erase_in_transaction(conn, permit.key())
-        });
-        drop(
-            self.conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())),
-        );
-        drop(
-            self.conn
-                .execute_batch(&format!("PRAGMA secure_delete={previous}")),
-        );
-        erased
+        self.erase_revision_keys(&[permit.key()])
+            .map(|mut erased| erased.pop().flatten())
+    }
+
+    fn erase_gateway_revisions(
+        &mut self,
+        permits: Vec<GatewayRevisionErasurePermitV1>,
+    ) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1> {
+        gateway_revision_erasure_keys_v1(&permits).and_then(|keys| self.erase_revision_keys(&keys))
     }
 }
 

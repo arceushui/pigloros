@@ -163,6 +163,11 @@ Principal's grant must cover, and the operations need the grants `preference.cre
   otherwise). A stored revision never changes. Identical content is never deduplicated: an exact
   retry under the same `Idempotency-Key` returns the original revision (`200`), the same key with
   another request is `409 idempotency-conflict`.
+- **Limit.** A subject holds at most `gateway_revisions_per_subject` (4,096) revision keys over
+  its whole life, Preferences and OptionSpecs together and erased ones included, because one
+  erasure names every key of the subject. A create from a subject that holds that many is a
+  permanent `429 resource-limit-exceeded` (`retryable: false`) after the other checks; an exact
+  retry of an admitted request is still answered.
 - **Erasure.** Erasing a revision also rewrites the request digest its idempotency record kept,
   which is derived from the content, to a constant, so no byte derived from the erased values
   survives. A retry from the subject under that `Idempotency-Key`, with any request, then answers
@@ -412,6 +417,10 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   three are always retained, and a request for one is `400 erasure-scope-retained`, answered
   after the authority decision. A subject whose closure exceeds `erasure_closure_targets` is
   `400 erasure-scope-too-large`.
+  A `private-subject-data` request also deletes the actor's Preference and OptionSpec
+  revisions; a tombstone with the subject and the content digest is kept. Revisions committed
+  after the receipt of the attempt in which the `gateway-revision` obligation was positive are
+  new subject data outside that request.
 - **Admission.** A malformed body, a body whose `impact_acknowledged` is not `true` and a
   missing `Idempotency-Key` are `400 invalid-request` before the decision. The `erasure_id` is
   derived from the Principal, the actor and the key, so the `202` admission receipt's

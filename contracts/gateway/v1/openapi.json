@@ -1741,7 +1741,7 @@
             }
           },
           "429": {
-            "description": "`resource-limit-exceeded` (retryable): the caller or the host reached its denial-record bound for the current window.",
+            "description": "`resource-limit-exceeded`. Retryable with `Retry-After`: the caller or the host reached its denial-record bound for the current window. Permanent and not retryable: the subject already holds `gateway_revisions_per_subject` revisions, erased ones included.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2115,7 +2115,7 @@
             }
           },
           "429": {
-            "description": "`resource-limit-exceeded` (retryable): the caller or the host reached its denial-record bound for the current window.",
+            "description": "`resource-limit-exceeded`. Retryable with `Retry-After`: the caller or the host reached its denial-record bound for the current window. Permanent and not retryable: the subject already holds `gateway_revisions_per_subject` revisions, erased ones included.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9661,6 +9661,21 @@
         "runtime": {
           "code": "resource-limit-exceeded",
           "status": 409
+        }
+      }
+    },
+    "gateway_revisions_per_subject": {
+      "value": 4096,
+      "unit": "revisions",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "One subject's (the acting entity's) Preference and OptionSpec revision keys, erased ones included: the most one erasure can name in one transaction",
+      "surface": "served",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
         }
       }
     }
