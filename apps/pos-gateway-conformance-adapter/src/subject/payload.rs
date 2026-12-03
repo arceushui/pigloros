@@ -204,7 +204,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 16] = [
+const ROUTES: [RouteV2; 17] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -223,6 +223,11 @@ const ROUTES: [RouteV2; 16] = [
     RouteV2 {
         path: "/v1/timelines/{timeline}/events",
         capability: "timeline.events.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/timelines/{timeline}/projection",
+        capability: "timeline.projection.read",
         events: 0,
     },
     RouteV2 {
@@ -485,7 +490,7 @@ mod tests {
         assert_eq!(generator_capabilities(), capabilities);
         assert_eq!(
             ROUTES.map(RouteV2::events),
-            [0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 2, 2, 0, 0, 0, 1]
+            [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 2, 2, 0, 0, 0, 1]
         );
     }
 
