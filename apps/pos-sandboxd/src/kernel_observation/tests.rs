@@ -557,6 +557,14 @@ fn the_providers_own_process_directory_is_trusted_only_on_procfs() -> TestResult
         ProviderNamespaces::observe_at("/proc/self"),
         ProviderNamespaces::observe()
     );
+    #[cfg(feature = "test-support")]
+    {
+        assert_eq!(
+            ProviderNamespaces::observe_process(own_pid())?,
+            ProviderNamespaces::observe()?,
+        );
+        assert!(ProviderNamespaces::observe_process(u32::MAX).is_err());
+    }
     Ok(())
 }
 

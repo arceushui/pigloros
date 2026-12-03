@@ -1,6 +1,6 @@
 //! The execute mode of the #444 evidence driver (feature `test-support`).
 //!
-//! `pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID` is the
+//! `pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID [CASE_FLAG]` is the
 //! selector's side of one SPX1 exchange with the composed `provider-runtime`
 //! that systemd runs as the staged binary. It reads what the stager exported
 //! (the SPX1 request, the EVR1 evaluation and the EAI1 input), admits the
@@ -34,14 +34,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pos_reference::evaluator_protocol::EvaluationRequest;
 use pos_reference::provider_transport::guest::{
-    GuestExecuteJob, GuestInstantClock, GuestProviderClient,
+    GuestCommitment, GuestExecuteJob, GuestExecution, GuestInstantClock, GuestProviderClient,
 };
-use pos_reference::selector::installation::authority::AuthenticatedSelectorBootstrap;
+use pos_reference::selector::installation::authority::{
+    AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
+};
 use pos_reference::selector::installation::InstalledSelectorState;
 
 use super::{report_line, ConformanceError};
 
+mod cancel;
+mod input_failure;
+mod provider_death;
 mod qualified;
+mod released;
 
 /// The file the stager writes the SPX1 request to, and this mode reads.
 pub(super) const SPX1_FILE: &str = "spx1";
@@ -63,10 +69,20 @@ struct ExecuteCase {
     evaluation: EvaluationRequest,
     input: Vec<u8>,
     main_pid: NonZeroU64,
+    action: ExecuteAction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecuteAction {
+    Run,
+    Cancel,
+    FailInput,
+    ProviderDeath,
+    SignalAdapter,
 }
 
 impl ExecuteCase {
-    /// Read `EXPORT_DIRECTORY MAIN_PID`.
+    /// Read the export directory, runtime PID, and optional qualification case.
     ///
     /// # Errors
     /// [`ConformanceError::ExecuteUsage`] for another number of arguments or
@@ -74,21 +90,54 @@ impl ExecuteCase {
     /// when a file cannot be read, and [`ConformanceError::Execute`] when the
     /// evaluation does not decode.
     fn from_arguments(arguments: &[OsString]) -> Result<Self, ConformanceError> {
-        let [directory, main_pid] = arguments else {
-            return Err(ConformanceError::ExecuteUsage);
-        };
-        let main_pid: NonZeroU64 = main_pid
-            .to_str()
-            .and_then(|text| text.parse().ok())
-            .ok_or(ConformanceError::ExecuteUsage)?;
-        let directory = Path::new(directory);
+        let (directory, main_pid, action) = parse_arguments(arguments)?;
         let evaluation = fs::read(directory.join(EVALUATION_FILE))?;
         Ok(Self {
             spx1: fs::read(directory.join(SPX1_FILE))?,
             evaluation: EvaluationRequest::from_canonical_cbor(&evaluation).map_err(refused)?,
             input: fs::read(directory.join(INPUT_FILE))?,
             main_pid,
+            action,
         })
+    }
+}
+
+fn parse_arguments(
+    arguments: &[OsString],
+) -> Result<(&Path, NonZeroU64, ExecuteAction), ConformanceError> {
+    let [directory, main_pid, options @ ..] = arguments else {
+        return Err(ConformanceError::ExecuteUsage);
+    };
+    let action = match options {
+        [] => ExecuteAction::Run,
+        [flag] => ExecuteAction::from_flag(flag).ok_or(ConformanceError::ExecuteUsage)?,
+        _ => return Err(ConformanceError::ExecuteUsage),
+    };
+    let main_pid = main_pid
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .ok_or(ConformanceError::ExecuteUsage)?;
+    Ok((Path::new(directory), main_pid, action))
+}
+
+impl ExecuteAction {
+    fn from_flag(flag: &OsString) -> Option<Self> {
+        [
+            ("--cancel", Self::Cancel),
+            ("--fail-input", Self::FailInput),
+            ("--provider-death", Self::ProviderDeath),
+            ("--signal-adapter", Self::SignalAdapter),
+        ]
+        .into_iter()
+        .find_map(|(name, action)| (flag == name).then_some(action))
+    }
+
+    const fn report_marker(self) -> Option<&'static str> {
+        match self {
+            Self::Cancel => Some("cancel\tcancelled-and-cleaned"),
+            Self::SignalAdapter => Some("signal\tadapter-killed"),
+            _ => None,
+        }
     }
 }
 
@@ -109,36 +158,31 @@ pub(super) fn run_execute(
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     let case = ExecuteCase::from_arguments(arguments)?;
-    let admitted = InstalledSelectorState::open()
+    if crate::QUALIFY_TERMINAL_EVIDENCE {
+        QualifiedExecute::admit(case)?.write_report(report)
+    } else {
+        run_historical(case, report)
+    }
+}
+
+fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
+    Ok(InstalledSelectorState::open()
         .and_then(InstalledSelectorState::authenticate_bootstrap)
-        .and_then(AuthenticatedSelectorBootstrap::admit_provider)?;
+        .and_then(AuthenticatedSelectorBootstrap::admit_provider)?)
+}
+
+fn run_historical(case: ExecuteCase, report: &mut impl Write) -> Result<(), ConformanceError> {
+    if case.action != ExecuteAction::Run {
+        return Err(refused(
+            "the selected case requires the qualified evidence profile",
+        ));
+    }
+    let admitted = admit_provider()?;
     let grant =
         GuestProviderClient::commitment(&admitted, &case.evaluation, CASE_ORDINAL, unix_seconds())
             .map_err(refused)?;
     let client =
         GuestProviderClient::for_admitted_provider(&admitted, case.main_pid).map_err(refused)?;
-    if crate::QUALIFY_TERMINAL_EVIDENCE {
-        let mut execution = client
-            .execute_when_open(
-                admitted.provider(),
-                &grant,
-                &GuestExecuteJob {
-                    evaluation: &case.evaluation,
-                    spx1: &case.spx1,
-                },
-                &mut Cursor::new(case.input),
-                &GuestInstantClock::start(),
-                EXECUTE_WINDOW,
-            )
-            .map_err(refused)?;
-        let pid = u32::try_from(case.main_pid.get()).map_err(refused)?;
-        let verified = qualified::check(admitted.provider(), &grant, &execution, pid)?;
-        let report_lines = execution.report().map_err(refused)?;
-        for line in report_lines.into_iter().chain(verified) {
-            report_line(report, &line)?;
-        }
-        return report_line(report, "bundle\tverified");
-    }
     client
         .execute_report(
             admitted.provider(),
@@ -153,6 +197,125 @@ pub(super) fn run_execute(
         )
         .iter()
         .try_for_each(|line| report_line(report, line))
+}
+
+struct QualifiedExecute {
+    case: ExecuteCase,
+    admitted: AdmittedSelectorProvider,
+    grant: GuestCommitment,
+    client: GuestProviderClient,
+}
+
+impl QualifiedExecute {
+    fn admit(case: ExecuteCase) -> Result<Self, ConformanceError> {
+        let admitted = admit_provider()?;
+        let grant = GuestProviderClient::commitment(
+            &admitted,
+            &case.evaluation,
+            CASE_ORDINAL,
+            unix_seconds(),
+        )
+        .map_err(refused)?;
+        let client = if case.action == ExecuteAction::Cancel {
+            GuestProviderClient::for_admitted_provider_with_control(&admitted, case.main_pid)
+        } else {
+            GuestProviderClient::for_admitted_provider(&admitted, case.main_pid)
+        }
+        .map_err(refused)?;
+        Ok(Self {
+            case,
+            admitted,
+            grant,
+            client,
+        })
+    }
+
+    fn write_report(self, report: &mut impl Write) -> Result<(), ConformanceError> {
+        let pid = u32::try_from(self.case.main_pid.get()).map_err(refused)?;
+        let job = GuestExecuteJob {
+            evaluation: &self.case.evaluation,
+            spx1: &self.case.spx1,
+        };
+        let mut input = Cursor::new(self.case.input);
+        if self.case.action == ExecuteAction::ProviderDeath {
+            let lines = provider_death::execute(
+                &self.client,
+                self.admitted.provider(),
+                &self.grant,
+                &job,
+                &mut input,
+                pid,
+            )?;
+            return lines.iter().try_for_each(|line| report_line(report, line));
+        }
+
+        let action = self.case.action;
+        let mut execution = run_signed(
+            &self.client,
+            self.admitted.provider(),
+            &self.grant,
+            &job,
+            input,
+            action,
+        )?;
+        let verified = qualified::check(
+            self.admitted.provider(),
+            &self.grant,
+            &execution,
+            pid,
+            action,
+        )?;
+        write_verified_report(&mut execution, verified, action, report)
+    }
+}
+
+fn run_signed(
+    client: &GuestProviderClient,
+    admitted: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+    grant: &GuestCommitment,
+    job: &GuestExecuteJob<'_>,
+    mut input: Cursor<Vec<u8>>,
+    action: ExecuteAction,
+) -> Result<GuestExecution, ConformanceError> {
+    match action {
+        ExecuteAction::Cancel => cancel::execute(client, admitted, grant, job, &mut input),
+        ExecuteAction::FailInput => input_failure::execute(client, admitted, grant, job, input),
+        ExecuteAction::SignalAdapter => {
+            released::execute(client, admitted, grant, job, &mut input, |process, _, _| {
+                process.signal_qualification_kill().map_err(refused)
+            })
+            .map(|(execution, (), _)| execution)
+        }
+        ExecuteAction::Run => client
+            .execute_when_open(
+                admitted,
+                grant,
+                job,
+                &mut input,
+                &GuestInstantClock::start(),
+                EXECUTE_WINDOW,
+            )
+            .map_err(refused),
+        ExecuteAction::ProviderDeath => {
+            Err(refused("provider death has no signed terminal response"))
+        }
+    }
+}
+
+fn write_verified_report(
+    execution: &mut GuestExecution,
+    verified: Vec<String>,
+    action: ExecuteAction,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    execution
+        .report()
+        .map_err(refused)?
+        .into_iter()
+        .chain(verified)
+        .chain(action.report_marker().map(str::to_owned))
+        .chain(["bundle\tverified".to_owned()])
+        .try_for_each(|line| report_line(report, &line))
 }
 
 /// The seconds since the Unix epoch on the system clock, or zero before it.

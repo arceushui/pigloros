@@ -212,7 +212,8 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
     files.update(case_files())
     files.update(executable_files(architecture))
     files.update(network_files())
-    for name in ("start", "nonzero-exit", "signal", "straggler", "runtime-timeout"):
+    for name in ("start", "nonzero-exit", "signal", "straggler", "runtime-timeout", "cancelled",
+                 "pre-release-input", "provider-death"):
         files.update(daemon_files(name))
     for pid, exe, environ in (
         ("310", DAEMON, b"LANG=C.UTF-8\0NOTIFY_SOCKET=/run/systemd/notify\0"),
@@ -603,8 +604,45 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         if case == "runtime-timeout":
             raw["tme2"] = encode_tme2_fixture()
         else:
+            if case == "signal":
+                report += "signal\tadapter-killed\n"
             result = [5, 2, 9] if case == "signal" else [4, 1, 70]
             raw["tme2"] = encode_tme2_fixture({(13,): result, (28,): None})
+    if case == "cancelled":
+        report = (report.replace("outcome\tCompleted", "outcome\tCancelled")
+                  .replace("events\t11,12", "events\t11,12,1")
+                  .replace(f"output\t6\t{D1}\n", f"raw\tsau1\t2\t{D1}\n"))
+        report += "cancel\tcancelled-and-cleaned\n"
+        raw["sau1-2"] = b"sau1-2"
+        raw["tme2"] = encode_tme2_fixture({(13,): [0, 1, 0], (14,): 5, (26,): 1, (28,): None})
+    if case == "pre-release-input":
+        report = (report.replace("outcome\tCompleted", "outcome\tUnavailableAfterAdmission")
+                  .replace("events\t11,12", "events\t10")
+                  .replace("ready1\tpresent", "ready1\tabsent")
+                  .replace("release1\tpresent", "release1\tabsent")
+                  .replace(f"raw\tsau1\t1\t{D3}\n", "")
+                  .replace(f"output\t6\t{D1}\n", ""))
+        journal = ""
+        for absent in ("ready1", "release1", "sau1-1"):
+            del raw[absent]
+        raw["tme2"] = encode_tme2_fixture({(6,): 0, (11,): None, (13,): None, (28,): None})
+    runtime_log = RUNTIME_LOG
+    recovery = {}
+    if case == "provider-death":
+        report = f"execute\tprovider-died\nattempt\t0123456789abcdef0123456789abcdef\nagr1\t{D1}\n"
+        journal = ""
+        raw.clear()
+        runtime_log = (
+            f"[ 109.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Main process exited, code=killed, status=9/KILL\n"
+            f"[ 109.1] {HOST} systemd[1]: piglor-sandbox-runtime.service: Failed with result 'signal'.\n"
+            + RUNTIME_LOG
+        )
+        recovery = {
+            f"{base}/recovery-status": "0\n",
+            f"{base}/recovery-state": "MainPID=820\nActiveState=active\nSubState=running\nResult=success\n",
+            **{f"{base}/{name}": "" for name in ("recovery-unit", "recovery-cgroup",
+                                                "recovery-mounts", "recovery-attempt-files", "recovery-stderr")},
+        }
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
@@ -617,7 +655,7 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         f"{base}/fb-tunnels-sysctl": "1\n",
         f"{base}/runtime-properties": RUNTIME_PROPERTIES, f"{base}/runtime-exe": PROVIDER_BINARY + "\n",
         f"{base}/runtime-credentials": RUNTIME_CREDENTIALS,
-        f"{base}/runtime-tree": RUNTIME_TREE, f"{base}/runtime-log": RUNTIME_LOG,
+        f"{base}/runtime-tree": RUNTIME_TREE, f"{base}/runtime-log": runtime_log,
         f"{base}/execute-report": report + "".join(
             f"bundle-record\t{name}\t{hashlib.sha256(content).hexdigest()}\n" for name, content in raw.items()),
         f"{base}/execute-stderr": "",
@@ -626,10 +664,14 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         f"{base}/exchange-journal": "", f"{base}/executable-diagnostics": "",
         f"{base}/leftover-mounts": "",
         f"{base}/leftover-umount-failures": "",
+        **recovery,
     }
 
 
 def write(root: pathlib.Path, files: dict[str, bytes | str]) -> None:
+    recovery = "guest/daemon/provider-death"
+    if f"{recovery}/recovery-status" in files:
+        (root / recovery / "execute-bundle").mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1648,6 +1690,39 @@ class EvidenceTests(unittest.TestCase):
         for record, error in cases:
             with self.subTest(error=error), self.assertRaisesRegex(checker.EvidenceError, error):
                 self.verdict(change=lambda files, record=record: substitute(files, record))
+
+    def test_signal_requires_a_report_from_the_exact_pidfd_observer(self):
+        path = "guest/daemon/signal/execute-report"
+        with self.assertRaisesRegex(checker.EvidenceError, "no matching pidfd signal result"):
+            self.verdict(change=lambda files: files.update({
+                path: files[path].replace("signal\tadapter-killed\n", ""),
+            }))
+
+    def test_the_cancelled_fixture_requires_its_authenticated_cancel_result(self):
+        path = "guest/daemon/cancelled/execute-report"
+        verdict = self.verdict()["provider_runtime"]["cancelled"]["execution"]
+        self.assertEqual(verdict, {"outcome": "Cancelled", "events": "11,12,1"})
+        with self.assertRaisesRegex(checker.EvidenceError, "no matching authenticated cancel result"):
+            self.verdict(change=lambda files: files.update({
+                path: files[path].replace("cancel\tcancelled-and-cleaned\n", ""),
+            }))
+
+    def test_a_manager_start_line_contradicts_a_pre_release_input_failure(self):
+        base = "guest/daemon/pre-release-input"
+        unit = "pigloros-attempt-0123456789abcdef0123456789abcdef.service"
+        journal = f"[ 109.0] {HOST} systemd[1]: Started {unit}.\n"
+        with self.assertRaisesRegex(checker.EvidenceError, "failure started an attempt unit"):
+            self.verdict(change=lambda files: files.update({f"{base}/attempt-journal": journal}))
+
+    def test_provider_death_requires_restart_and_clean_removal(self):
+        base = "guest/daemon/provider-death"
+        execution = self.verdict()["provider_runtime"]["provider-death"]["execution"]
+        self.assertEqual(execution, {"outcome": "ProviderDied", "restarted_pid": 820})
+        for record in ("recovery-unit", "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"):
+            with self.subTest(record=record), self.assertRaisesRegex(checker.EvidenceError, record):
+                self.verdict(change=lambda files: files.update({f"{base}/{record}": "present\n"}))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not restart and reach READY"):
+            self.verdict(change=lambda files: files.update({f"{base}/recovery-status": "1\n"}))
 
     def test_a_leaked_mount_or_a_failed_detach_fails_closed(self):
         base = "guest/daemon/start"

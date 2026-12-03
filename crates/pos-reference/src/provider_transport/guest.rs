@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use super::{
     process_start_time_ticks, provider_transport, require_root_owned_endpoint,
     AuthenticatedProviderExecution, AuthenticatedProviderTerminal, PostAdmissionProviderFailure,
-    ProviderControlError, ProviderControlRefusal, ProviderTransport, ProviderTransportError,
-    SelectedProviderEndpoint, UnfencedProviderRequest, ROOT_UID,
+    ProviderControlError, ProviderControlRefusal, ProviderRequestAdmission, ProviderTransport,
+    ProviderTransportError, SelectedProviderEndpoint, UnfencedProviderRequest, ROOT_UID,
 };
 use crate::evaluator_protocol::EvaluationRequest;
 use crate::root_selector::selected_image_and_launch;
@@ -70,18 +70,40 @@ impl GuestProviderClient {
         Self::for_provider_process(admitted.selected_provider_sockets().0, main_pid)
     }
 
+    /// Bind both SIC1 endpoints to the admitted provider process.
+    ///
+    /// # Errors
+    /// Fails closed when either endpoint or the process identity cannot be verified.
+    pub fn for_admitted_provider_with_control(
+        admitted: &AdmittedSelectorProvider,
+        main_pid: NonZeroU64,
+    ) -> Result<Self, SelectorBoundaryError> {
+        Self::bound_to_endpoints(
+            admitted.selected_provider_sockets(),
+            ROOT_UID,
+            require_root_owned_endpoint,
+            main_pid,
+        )
+    }
+
     fn bound_to_process<'a>(
         execute_socket: &'a Path,
         owner: u32,
         validate: impl Fn(&'a Path) -> Result<&'a Path, SelectorBoundaryError>,
         main_pid: NonZeroU64,
     ) -> Result<Self, SelectorBoundaryError> {
+        Self::bound_to_endpoints((execute_socket, execute_socket), owner, validate, main_pid)
+    }
+
+    fn bound_to_endpoints<'a>(
+        sockets: (&'a Path, &'a Path),
+        owner: u32,
+        validate: impl Fn(&'a Path) -> Result<&'a Path, SelectorBoundaryError>,
+        main_pid: NonZeroU64,
+    ) -> Result<Self, SelectorBoundaryError> {
         process_start_time_ticks(main_pid).and_then(|ticks| {
             SelectedProviderEndpoint::from_paths_with_validation(
-                execute_socket,
-                execute_socket,
-                owner,
-                validate,
+                sockets.0, sockets.1, owner, validate,
             )
             .map(|(execute, control)| {
                 Self(provider_transport(execute, control).expecting(main_pid.get(), ticks))
@@ -102,15 +124,34 @@ impl GuestProviderClient {
         input: &mut (impl Read + Seek),
         watchdog: Duration,
     ) -> Result<GuestTerminal, GuestExecuteError> {
+        self.execute_staged(
+            admitted,
+            commitment,
+            &GuestExecuteJob { evaluation, spx1 },
+            input,
+            watchdog,
+            &mut UnfencedProviderRequest,
+        )
+    }
+
+    fn execute_staged(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        commitment: &SelectorGrantCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        watchdog: Duration,
+        admission: &mut impl ProviderRequestAdmission,
+    ) -> Result<GuestTerminal, GuestExecuteError> {
         self.0
             .execute_staged(
                 admitted,
                 commitment,
-                evaluation,
-                spx1,
+                job.evaluation,
+                job.spx1,
                 input,
                 watchdog,
-                &mut UnfencedProviderRequest,
+                admission,
             )
             .map(GuestTerminal::from)
             .map_err(GuestExecuteError::from)
@@ -173,20 +214,39 @@ impl GuestProviderClient {
         clock: &impl GuestClock,
         window: Duration,
     ) -> Result<GuestExecution, GuestWaitError> {
+        self.execute_observing_grant(admitted, grant, job, input, (clock, window), |_| {})
+    }
+
+    /// Execute as in [`Self::execute_when_open`] and notify `granted` after
+    /// authenticating AGR1, before sending EAI1. The notification must return
+    /// promptly so the exchange can proceed while an observer waits for release.
+    ///
+    /// # Errors
+    /// As [`Self::execute_when_open`].
+    pub fn execute_observing_grant(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        wait: (&impl GuestClock, Duration),
+        granted: impl FnMut([u8; 32]),
+    ) -> Result<GuestExecution, GuestWaitError> {
+        let mut observer = GrantObserver(granted);
         until_open(
             || {
-                self.execute(
+                self.execute_staged(
                     admitted,
                     &grant.commitment,
-                    job.evaluation,
-                    job.spx1,
+                    job,
                     &mut *input,
                     grant.watchdog,
+                    &mut observer,
                 )
                 .map(classify)
             },
-            clock,
-            window,
+            wait.0,
+            wait.1,
         )
     }
 
@@ -263,6 +323,20 @@ impl GuestProviderClient {
         self.0
             .reconcile(admitted, request, bytes, accepted, timeout)
             .map_err(GuestControlError::from)
+    }
+}
+
+struct GrantObserver<F>(F);
+
+impl<F: FnMut([u8; 32])> ProviderRequestAdmission for GrantObserver<F> {
+    fn begin(&mut self) -> Result<(), ProviderTransportError> {
+        Ok(())
+    }
+
+    fn entered(&mut self) {}
+
+    fn granted(&mut self, digest: [u8; 32]) {
+        self.0(digest);
     }
 }
 

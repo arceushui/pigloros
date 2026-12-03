@@ -346,7 +346,9 @@ impl<I> AttemptLifecycle<I> {
 fn export_qualification(response: RetainedResponse) -> Result<RetainedResponse, ResponseFault> {
     if crate::QUALIFY_TERMINAL_EVIDENCE {
         response
-            .export_qualification()
+            .export_qualification(std::path::Path::new(
+                crate::TERMINAL_QUALIFICATION_DIRECTORY,
+            ))
             .map_err(ResponseFault::QualificationArtifact)?;
     }
     Ok(response)

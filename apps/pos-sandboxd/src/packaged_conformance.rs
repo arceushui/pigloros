@@ -85,8 +85,11 @@ pub enum ConformanceError {
          SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY [ADAPTER_ARGUMENT...]"
     )]
     StageUsage,
-    /// The execute arguments are not `execute EXPORT_DIRECTORY MAIN_PID`.
-    #[error("usage: pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID")]
+    /// The execute arguments do not select a valid fixture and provider process.
+    #[error(
+        "usage: pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID \
+         [--cancel|--fail-input|--provider-death|--signal-adapter]"
+    )]
     ExecuteUsage,
     /// The selector's side of the exchange could not be set up.
     #[error("the provider exchange could not be set up: {0}")]

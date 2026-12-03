@@ -588,28 +588,6 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(lines[2], "LoadCredential\t")
         self.assertEqual(len(lines), len(checker.CREDENTIAL_PROPERTIES))
 
-    def test_the_signal_fixture_requires_exactly_one_released_adapter(self):
-        unit = "pigloros-attempt-" + "a" * 32 + ".service"
-        self.shell.stub("seq", "echo 1")
-        self.shell.stub("sleep", "true")
-        for listed, exe, expected in (
-            (unit, "/mounted/root/adapter", True),
-            (unit, "/mounted/root/.pigloros/release-launcher", False),
-            (unit + "\n" + unit, "/mounted/root/adapter", False),
-            ("pigloros-attempt-similar.service", "/mounted/root/adapter", False),
-        ):
-            with self.subTest(listed=listed, executable=exe):
-                self.shell.stub("systemctl", (
-                    f'case "$1" in list-units) printf "%s\\n" "{listed}";; '
-                    'show) echo 42;; kill) echo "$*";; esac'))
-                self.shell.stub("readlink", f'[[ $1 == /proc/42/exe ]] && echo "{exe}"')
-                result = self.shell.run('signal_fixture_payload "$$"', COLLECTOR)
-                self.assertEqual(result.returncode == 0, expected, result.stderr)
-                self.assertEqual(
-                    result.stdout,
-                    f"kill --kill-whom=main --signal=SIGKILL {unit}\n" if expected else "",
-                )
-
     def test_the_unit_runs_an_absolute_bash_because_a_unit_path_has_none(self):
         sysctl = self.base / "fb_tunnels"
         sysctl.write_text("0\n")

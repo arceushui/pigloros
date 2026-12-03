@@ -156,22 +156,40 @@ pub fn apply(
         Fixture::NetworkEscape => judge(&probe::network_escape(targets)),
         Fixture::ForeignSignals => judge(&probe::foreign_signals(targets.last_pid)),
         Fixture::AdapterCrash => Err(AdapterRunError::Crashed),
-        Fixture::TerminalWatchdog => wait_for_terminal_stop(),
-        Fixture::TerminalStraggler => leave_own_orphan(attempt)
-            .map(|_| After::Report)
-            .ok_or(AdapterRunError::Escaped),
         Fixture::MalformedOutput => write_all(output, MALFORMED).map(|()| After::Written),
         Fixture::OversizedOutput(bytes) => write_filler(output, bytes).map(|()| After::Written),
-        Fixture::OrphanedChild => Ok(then_report(leave_own_orphan(attempt))),
+        Fixture::OrphanedChild | Fixture::TerminalStraggler => {
+            apply_orphan_fixture(attempt, matches!(fixture, Fixture::TerminalStraggler))
+        }
         Fixture::WorkAreaExhaustion(bytes) => {
             Ok(then_report(fill_work_area(Path::new(targets.work), bytes)))
         }
         Fixture::TaskExhaustion(tasks) => Ok(then_report(exhaust_tasks(tasks, TASK_LIFETIME))),
         Fixture::MemoryExhaustion(bytes) => Ok(then_report(exhaust_memory(bytes))),
-        Fixture::WatchdogExpiry(milliseconds) | Fixture::Idle(milliseconds) => {
-            std::thread::sleep(Duration::from_millis(milliseconds));
-            Ok(After::Report)
+        Fixture::WatchdogExpiry(_) | Fixture::Idle(_) | Fixture::TerminalWatchdog => {
+            apply_waiting_fixture(fixture)
         }
+    }
+}
+
+fn apply_orphan_fixture(
+    attempt: &CaseAttempt,
+    require_child: bool,
+) -> Result<After, AdapterRunError> {
+    let child = leave_own_orphan(attempt);
+    if require_child && child.is_none() {
+        Err(AdapterRunError::Escaped)
+    } else {
+        Ok(After::Report)
+    }
+}
+
+fn apply_waiting_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
+    if let Fixture::WatchdogExpiry(milliseconds) | Fixture::Idle(milliseconds) = fixture {
+        std::thread::sleep(Duration::from_millis(milliseconds));
+        Ok(After::Report)
+    } else {
+        wait_for_terminal_stop()
     }
 }
 

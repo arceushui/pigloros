@@ -521,8 +521,14 @@ impl SystemdTransientUnitTransport {
         Self::from_connection(connection).await
     }
 
-    /// The retained connection, for fault-injection tests.
-    #[cfg(test)]
+    /// The retained Unix connection, for fault injection and qualification.
+    #[cfg(any(
+        test,
+        all(
+            feature = "test-support",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     pub(crate) const fn connection(&self) -> &Connection {
         &self.connection
     }

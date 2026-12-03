@@ -1,7 +1,7 @@
 //! Kernel observations and escalation for one manager-bound attempt cgroup.
 
 use std::fs::{File, Metadata};
-use std::io::ErrorKind;
+use std::io::Read;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 use rustix::fs::{fstatfs, openat2, Mode, OFlags, ResolveFlags, CWD};
@@ -301,18 +301,24 @@ fn probe_retained_events(events: &File) -> std::io::Result<()> {
 
 /// Read the retained events file from its start, at most one byte past the limit.
 fn read_retained_events(events: &File) -> std::io::Result<Vec<u8>> {
-    let mut raw = vec![0; MAX_EVENTS_BYTES + 1];
-    let mut offset = 0;
-    while offset < raw.len() {
-        match events.read_at(&mut raw[offset..], offset as u64) {
-            Ok(0) => break,
-            Ok(read) => offset += read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    raw.truncate(offset);
+    let mut raw = Vec::new();
+    RetainedEvents { events, offset: 0 }
+        .take((MAX_EVENTS_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
     Ok(raw)
+}
+
+struct RetainedEvents<'a> {
+    events: &'a File,
+    offset: u64,
+}
+
+impl Read for RetainedEvents<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.events.read_at(buffer, self.offset)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
 }
 
 /// Whether `error` is kernfs's answer for a node that was removed: `ENODEV`.

@@ -9,12 +9,13 @@ use sha2::{Digest as _, Sha256};
 use pos_reference::provider_transport::guest::{GuestCommitment, GuestExecution};
 use pos_reference::sandbox_provider_protocol::{
     AdmissionGrant, AdmittedSandboxProvider, AttemptEvidence, AttemptEvidenceContext,
-    AttemptEvidenceProfile, AttemptResponse, KernelObservationEvidence, LauncherReady,
+    AttemptEvidenceProfile, AttemptProgressCode, AttemptResponse, CancelSource, CleanupResult,
+    EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode,
     RequestedConfigurationEvidence, SandboxProviderProtocolError, SandboxProviderResult,
-    TerminationEvidence,
+    ServiceResultCode, TerminalCode, TerminationEvidence,
 };
 
-use super::{refused, ConformanceError};
+use super::{refused, ConformanceError, ExecuteAction};
 use crate::{KernelIdentity, ProviderNamespaces, TransientServiceUnitName};
 
 const RECORD_LIMIT: u64 = 64 * 1024;
@@ -24,20 +25,17 @@ pub(super) fn check(
     commitment: &GuestCommitment,
     execution: &GuestExecution,
     provider_pid: u32,
+    action: ExecuteAction,
 ) -> Result<Vec<String>, ConformanceError> {
-    let grant = AdmissionGrant::from_canonical_cbor(execution.agr1_bytes()).map_err(refused)?;
-    let result =
-        SandboxProviderResult::from_canonical_cbor(execution.spy1_bytes()).map_err(refused)?;
-    let directory = evidence_directory(grant.attempt_id)?;
-    let records = ExportedRecords::read(&directory, result.operational_events.len())?;
-    records.check_wire(execution)?;
-
-    let ready = records
-        .ready
-        .as_deref()
-        .map(LauncherReady::from_canonical_cbor)
-        .transpose()
-        .map_err(refused)?;
+    let received = ReceivedResponse {
+        grant: execution.agr1_bytes(),
+        receipt: execution.spr1_bytes(),
+        result: execution.spy1_bytes(),
+        audit: execution.sau1_frames(),
+    };
+    let root = Path::new(crate::TERMINAL_QUALIFICATION_DIRECTORY);
+    let (grant, records) = read_exchange(root, &received, action)?;
+    let ready = records.launcher_ready()?;
     let namespaces = ProviderNamespaces::observe_process(provider_pid).map_err(refused)?;
     let namespaces = namespaces
         .namespaces()
@@ -55,20 +53,50 @@ pub(super) fn check(
         provider_namespaces: &namespaces,
         planned_endpoints: &[],
     };
-    let evidence = records.verify_evidence(&context)?;
-    evidence
-        .verify_response(
-            &records.response(),
-            admitted.host_profile().negative_probe_evidence,
-            admitted.runtime_attestation_key(),
-        )
-        .map_err(refused)?;
+    records.verify_response(
+        &context,
+        action,
+        admitted.host_profile().negative_probe_evidence,
+        admitted.runtime_attestation_key(),
+    )?;
     Ok(records.hash_report())
 }
 
-fn evidence_directory(attempt_id: [u8; 16]) -> Result<PathBuf, ConformanceError> {
+fn read_exchange(
+    root: &Path,
+    received: &ReceivedResponse<'_>,
+    action: ExecuteAction,
+) -> Result<(AdmissionGrant, ExportedRecords), ConformanceError> {
+    let grant = AdmissionGrant::from_canonical_cbor(received.grant).map_err(refused)?;
+    let result = result_for_case(received.result, action)?;
+    let directory = evidence_directory(root, grant.attempt_id)?;
+    let records = ExportedRecords::read(&directory, result.operational_events.len())?;
+    records.check_wire(received)?;
+    Ok((grant, records))
+}
+
+fn result_for_case(
+    result: &[u8],
+    action: ExecuteAction,
+) -> Result<SandboxProviderResult, ConformanceError> {
+    let result = SandboxProviderResult::from_canonical_cbor(result).map_err(refused)?;
+    if action == ExecuteAction::SignalAdapter && result.output.is_some() {
+        Err(refused("the signalled adapter returned signed output"))
+    } else {
+        Ok(result)
+    }
+}
+
+fn evidence_directory(root: &Path, attempt_id: [u8; 16]) -> Result<PathBuf, ConformanceError> {
     let unit = TransientServiceUnitName::from_attempt_id(attempt_id).map_err(refused)?;
-    Ok(Path::new(crate::TERMINAL_QUALIFICATION_DIRECTORY).join(unit.attempt_component()))
+    Ok(root.join(unit.attempt_component()))
+}
+
+struct ReceivedResponse<'a> {
+    grant: &'a [u8],
+    receipt: &'a [u8],
+    result: &'a [u8],
+    audit: &'a [Vec<u8>],
 }
 
 struct ExportedRecords {
@@ -100,12 +128,20 @@ impl ExportedRecords {
         })
     }
 
-    fn check_wire(&self, execution: &GuestExecution) -> Result<(), ConformanceError> {
-        let observed = (
-            execution.agr1_bytes(),
-            execution.spr1_bytes(),
-            execution.spy1_bytes(),
-            execution.sau1_frames(),
+    fn launcher_ready(&self) -> Result<Option<LauncherReady>, ConformanceError> {
+        self.ready
+            .as_deref()
+            .map(LauncherReady::from_canonical_cbor)
+            .transpose()
+            .map_err(refused)
+    }
+
+    fn check_wire(&self, observed: &ReceivedResponse<'_>) -> Result<(), ConformanceError> {
+        let received = (
+            observed.grant,
+            observed.receipt,
+            observed.result,
+            observed.audit,
         );
         let exported = (
             self.agr1.as_slice(),
@@ -113,7 +149,7 @@ impl ExportedRecords {
             self.spy1.as_slice(),
             self.audit.as_slice(),
         );
-        if observed == exported {
+        if received == exported {
             Ok(())
         } else {
             Err(refused(
@@ -125,17 +161,40 @@ impl ExportedRecords {
     fn verify_evidence(
         &self,
         context: &AttemptEvidenceContext<'_>,
+        action: ExecuteAction,
     ) -> Result<AttemptEvidence, ConformanceError> {
         let run = || -> Result<AttemptEvidence, SandboxProviderProtocolError> {
+            let termination = TerminationEvidence::from_systemd_canonical_cbor(&self.tme2)?;
+            if action == ExecuteAction::Cancel && !released_cancellation(&termination) {
+                return Err(SandboxProviderProtocolError::InconsistentFields);
+            }
+            if action == ExecuteAction::FailInput {
+                verify_input_failure(&termination)?;
+            }
+            if action == ExecuteAction::SignalAdapter && !released_signal(&termination) {
+                return Err(SandboxProviderProtocolError::InconsistentFields);
+            }
             AttemptEvidence::verify(
                 RequestedConfigurationEvidence::from_systemd_canonical_cbor(&self.rqe1)?,
                 KernelObservationEvidence::from_canonical_cbor(&self.koe1)?,
-                TerminationEvidence::from_systemd_canonical_cbor(&self.tme2)?,
+                termination,
                 None,
                 context,
             )
         };
         run().map_err(refused)
+    }
+
+    fn verify_response(
+        &self,
+        context: &AttemptEvidenceContext<'_>,
+        action: ExecuteAction,
+        negative_probe_evidence: [u8; 32],
+        public: &ed25519_dalek::VerifyingKey,
+    ) -> Result<(), ConformanceError> {
+        self.verify_evidence(context, action)?
+            .verify_response(&self.response(), negative_probe_evidence, public)
+            .map_err(refused)
     }
 
     fn hash_report(&self) -> Vec<String> {
@@ -172,6 +231,54 @@ impl ExportedRecords {
     }
 }
 
+fn released_cancellation(termination: &TerminationEvidence) -> bool {
+    let fields = termination.fields();
+    (
+        fields.progress,
+        fields.ending,
+        fields.cancel_source,
+        fields.cleanup.result,
+        fields.terminal_code,
+    ) == (
+        AttemptProgressCode::Released,
+        Some(EndingCode::Cancelled),
+        Some(CancelSource::CancelRequest),
+        CleanupResult::Proved,
+        Some(TerminalCode::Cancelled),
+    )
+}
+
+fn released_signal(termination: &TerminationEvidence) -> bool {
+    let fields = termination.fields();
+    fields.progress == AttemptProgressCode::Released
+        && fields.ending == Some(EndingCode::CgroupEmpty)
+        && fields.cancel_source.is_none()
+        && fields.cleanup.result == CleanupResult::Proved
+        && fields.output_transfer.is_none()
+        && fields.terminal_code == Some(TerminalCode::ProcessCrash)
+        && fields.service.is_some_and(|service| {
+            service.result == ServiceResultCode::Signal
+                && service.exec_main_code == MainExitCode::Killed
+                && i32::from(service.exec_main_status) == rustix::process::Signal::KILL.as_raw()
+        })
+}
+
+fn verify_input_failure(
+    termination: &TerminationEvidence,
+) -> Result<(), SandboxProviderProtocolError> {
+    let fields = termination.fields();
+    if fields.progress == AttemptProgressCode::NotStarted
+        && fields.input.accepted_bytes == 0
+        && !fields.input.complete
+        && fields.cleanup.result == CleanupResult::NothingCommitted
+        && fields.terminal_code == Some(TerminalCode::ProtocolFailure)
+    {
+        Ok(())
+    } else {
+        Err(SandboxProviderProtocolError::InconsistentFields)
+    }
+}
+
 fn hash_line(name: &str, bytes: &[u8]) -> String {
     let digest = crate::lower_hex(&Sha256::digest(bytes));
     format!("bundle-record\t{name}\t{digest}")
@@ -193,5 +300,91 @@ fn optional_record(directory: &Path, name: &str) -> io::Result<Option<Vec<u8>>> 
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use pos_reference::sandbox_provider_protocol::SandboxExecutionMode;
+
+    #[test]
+    fn the_signed_input_failure_bundle_is_bound_to_the_received_response(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (retained, namespaces, public) =
+            crate::RetainedResponse::qualified_input_failure_for_test()?;
+        let root = tempfile::tempdir()?;
+        retained.export_qualification(root.path())?;
+        let attempt = retained.records().termination().fields().attempt_id;
+        let wire = retained.response();
+        let received = ReceivedResponse {
+            grant: wire.grant,
+            receipt: wire.receipt,
+            result: wire.result,
+            audit: wire.audit,
+        };
+        let (observed_grant, mut records) =
+            read_exchange(root.path(), &received, ExecuteAction::FailInput)?;
+        assert_eq!(observed_grant.attempt_id, attempt);
+        let namespaces = namespaces
+            .namespaces()
+            .identities()
+            .map(KernelIdentity::namespace);
+        let grant = retained.grant();
+        let (architecture, limits) = grant.evidence_authority().ok_or("missing authority")?;
+        let ready = records.launcher_ready()?;
+        let context = AttemptEvidenceContext {
+            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+            attempt_id: attempt,
+            agr1_digest: grant.digest(),
+            elm1_digest: grant.effective_limits_digest(),
+            limits,
+            mode: SandboxExecutionMode::AirGapped,
+            architecture,
+            ready: ready.as_ref(),
+            provider_namespaces: &namespaces,
+            planned_endpoints: &[],
+        };
+        records.verify_response(
+            &context,
+            ExecuteAction::FailInput,
+            grant.negative_probe_evidence(),
+            &public,
+        )?;
+        assert_eq!(records.hash_report().len(), 6 + wire.audit.len());
+
+        records.spy1.push(0);
+        assert!(records.check_wire(&received).is_err());
+        records.spy1.pop();
+        records.tme2.push(0);
+        assert!(records
+            .verify_response(
+                &context,
+                ExecuteAction::FailInput,
+                grant.negative_probe_evidence(),
+                &public,
+            )
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_bundle_reader_rejects_missing_and_oversized_mandatory_records() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        assert!(ExportedRecords::read(path, 0).is_err());
+        let ready = path.join("ready1");
+        std::fs::write(&ready, b"READY1")?;
+        assert_eq!(
+            optional_record(path, "ready1")?.as_deref(),
+            Some(b"READY1".as_slice())
+        );
+        File::options()
+            .write(true)
+            .open(&ready)?
+            .set_len(RECORD_LIMIT + 1)?;
+        assert!(optional_record(path, "ready1").is_err());
+        Ok(())
     }
 }

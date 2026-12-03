@@ -6,10 +6,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::response::RetainedResponse;
-use crate::{TransientServiceUnitName, TERMINAL_QUALIFICATION_DIRECTORY};
+use crate::TransientServiceUnitName;
 
 impl RetainedResponse {
-    pub(crate) fn export_qualification(&self) -> io::Result<()> {
+    pub(crate) fn export_qualification(&self, root: &Path) -> io::Result<()> {
         let records = self.records();
         let qualification = records
             .qualification
@@ -18,7 +18,7 @@ impl RetainedResponse {
         let attempt_id = records.termination().fields().attempt_id;
         let unit = TransientServiceUnitName::from_attempt_id(attempt_id)
             .map_err(|_| io::ErrorKind::InvalidData)?;
-        let directory = Path::new(TERMINAL_QUALIFICATION_DIRECTORY).join(unit.attempt_component());
+        let directory = root.join(unit.attempt_component());
         DirBuilder::new().mode(0o700).create(&directory)?;
         let wire = self.response();
         for (name, bytes) in [

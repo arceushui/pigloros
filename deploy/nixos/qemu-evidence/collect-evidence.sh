@@ -231,44 +231,20 @@ start_runtime() { # BINARY
 # SPR1 ordinals, digests); the attempt unit's lines come from PID 1's journal, the only source
 # of the unit's Result as systemd reports it ("Deactivated successfully" is Result=success).
 # Their absence is judged by the checker, never here.
-signal_fixture_payload() { # SELECTOR_PID
-  local listing unit pid executable
-  for _ in $(seq 2400); do
-    kill -0 "$1" 2>/dev/null || return 1
-    listing="$(systemctl list-units --type=service --state=running --no-legend --plain --full 'pigloros-attempt-*.service')"
-    if [[ -n ${listing} && ${listing} != *$'\n'* ]]; then
-      read -r unit _ <<<"${listing}"
-      if [[ ${unit} =~ ^pigloros-attempt-[0-9a-f]{32}[.]service$ ]]; then
-        pid="$(systemctl show --property=MainPID --value "${unit}")"
-        if [[ ${pid} =~ ^[1-9][0-9]+$ ]] && executable="$(readlink "/proc/${pid}/exe")" \
-          && [[ ${executable} == */adapter ]]; then
-          systemctl kill --kill-whom=main --signal=SIGKILL "${unit}"
-          return
-        fi
-      fi
-    fi
-    sleep 0.1
-  done
-  return 1
-}
-
-execute_case() { # DIR EXPORT_DIRECTORY
-  local main_pid attempt selector signal_worker status=0
+execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
+  local main_pid attempt status=0
   local qualification="${TERMINAL_QUALIFICATION_ROOT}"
   install -d -m 0700 "${qualification}" "$1/execute-bundle"
   main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
-  if [[ $1 == daemon/signal ]]; then
-    timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
-      >"$1/execute-report" 2>"$1/execute-stderr" &
-    selector=$!
-    signal_fixture_payload "${selector}" &
-    signal_worker=$!
-    wait "${selector}" || status=$?
-    wait "${signal_worker}" || status=1
-  else
-    timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
-      >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
-  fi
+  local execute_arguments=(execute "$2" "${main_pid}")
+  case $1 in
+    daemon/signal) execute_arguments+=(--signal-adapter) ;;
+    daemon/cancelled) execute_arguments+=(--cancel) ;;
+    daemon/pre-release-input) execute_arguments+=(--fail-input) ;;
+    daemon/provider-death) execute_arguments+=(--provider-death) ;;
+  esac
+  timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
+    >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
@@ -286,8 +262,34 @@ execute_case() { # DIR EXPORT_DIRECTORY
     systemctl show 'pigloros-attempt-*.service' --all \
       --property=Id,User,DynamicUser,ExecMainStatus,ExecMainCode,Result,ActiveState || true
   } >"$1/executable-diagnostics" 2>&1
-  journalctl --boot --no-pager --output=short-monotonic _PID=1 \
+  journalctl --boot --since="@$3" --no-pager --output=short-monotonic _PID=1 \
     | { grep -F 'pigloros-attempt-' || true; } >"$1/attempt-journal"
+}
+
+recover_fixture_runtime() { # DIR BINARY
+  local attempt status=0 name
+  attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
+  : >"$1/recovery-unit"
+  : >"$1/recovery-cgroup"
+  : >"$1/recovery-mounts"
+  : >"$1/recovery-attempt-files"
+  start_runtime "$2" 2>"$1/recovery-stderr" || status=$?
+  printf '%s\n' "${status}" >"$1/recovery-status"
+  systemctl show "${RUNTIME_UNIT}.service" --property=MainPID,ActiveState,SubState,Result \
+    >"$1/recovery-state"
+  if [[ ${attempt} =~ ^[0-9a-f]{32}$ ]]; then
+    name="pigloros-attempt-${attempt}.service"
+    systemctl list-units --all --type=service --no-legend --plain --full "${name}" >"$1/recovery-unit"
+    if [[ -e /sys/fs/cgroup/system.slice/${name} ]]; then
+      stat --format='%i' "/sys/fs/cgroup/system.slice/${name}" >"$1/recovery-cgroup"
+    fi
+    findmnt --raw --noheadings --output TARGET,FSTYPE \
+      | awk -v root="${RUNTIME_ROOT}/sandbox/attempts/${attempt}" \
+        '$1 == root || index($1, root "/") == 1' >"$1/recovery-mounts"
+    if [[ -e ${RUNTIME_ROOT}/sandbox/attempts/${attempt} ]]; then
+      find "${RUNTIME_ROOT}/sandbox/attempts/${attempt}" -printf '%p\n' >"$1/recovery-attempt-files"
+    fi
+  fi
 }
 
 # The directory of the stager export, removed on every way out of the script (a failing command
@@ -302,7 +304,7 @@ trap remove_exports EXIT
 
 daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
   local dir="daemon/$1" image="$2" certificate="$3" description="$4"
-  local fifo="${STAGE_FIFO}" control line binary pid status=0 start=0 stop=0
+  local fifo="${STAGE_FIFO}" control line binary pid started_since status=0 start=0 stop=0
   shift 4
   mkdir -p "${dir}"
   # The fallback-tunnel sysctl the runtime starts under: it refuses step 7 below 1.
@@ -332,6 +334,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     binary="${line#*$'\t'}"
     # The installed copy is byte for byte the launcher the guest built.
     sha256sum "${binary}" >"${dir}/provider-sha256"
+    started_since="$(date +%s.%6N)"
     start_runtime "${binary}" 2>"${dir}/start-stderr" || start=$?
     # A start failure (timeout, notify protocol, exec) may not be printed by
     # systemd-run (not verified), so record the unit's state and journal right
@@ -339,7 +342,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     systemctl show "${RUNTIME_UNIT}.service" --property=ActiveState,SubState,Result,ExecMainStatus \
       >"${dir}/start-state"
     journalctl --sync
-    journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
+    journalctl --boot --since="@${started_since}" --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
       >"${dir}/start-journal"
     systemctl show "${RUNTIME_UNIT}.service" \
       --property=Id,ActiveState,SubState,MainPID,Type,NotifyAccess,ExitType,KillMode,Restart,CollectMode,UMask,StandardInput,TimeoutStartUSec,RuntimeMaxUSec,Environment,EnvironmentFiles,PassEnvironment,Sockets,OpenFile,ExtraFileDescriptors,ExecStart \
@@ -349,11 +352,14 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     runtime_credentials >"${dir}/runtime-credentials"
     readlink "/proc/$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")/exe" >"${dir}/runtime-exe" || true
     find "${RUNTIME_ROOT}" -printf '%P\t%y\t%m\n' | sort >"${dir}/runtime-tree"
-    execute_case "${dir}" "${exports}"
+    execute_case "${dir}" "${exports}" "${started_since}"
+    if [[ ${dir} == daemon/provider-death ]]; then
+      recover_fixture_runtime "${dir}" "${binary}"
+    fi
     systemctl stop "${RUNTIME_UNIT}.service" || stop=$?
     # PID 1's stop lines may not have reached the journal yet.
     journalctl --sync
-    journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" >"${dir}/runtime-log"
+    journalctl --boot --since="@${started_since}" --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" >"${dir}/runtime-log"
   fi
   printf '%s\n' "${start}" >"${dir}/start-status"
   printf '%s\n' "${stop}" >"${dir}/stop-status"
@@ -584,11 +590,14 @@ journalctl --boot --no-pager --output=short-monotonic --unit=systemd-mountfsd.se
 # provider binary, READY, then stopped.
 mkdir daemon
 positive_description="$(cat "${images}/positive.description")"
+daemon_case pre-release-input "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
 daemon_case start "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
 daemon_case nonzero-exit "${images}/positive.raw" "${images}/positive.der" "${positive_description}" adapter-crash
-daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" idle 90000
+daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 daemon_case straggler "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-straggler
 daemon_case runtime-timeout "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
+daemon_case cancelled "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
+daemon_case provider-death "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 
 # ADR-069 R14: the init namespace and its fallback tunnel devices, then the
 # unit namespace under each value of the fallback-tunnel sysctl. The modules

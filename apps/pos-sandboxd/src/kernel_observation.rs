@@ -1035,6 +1035,42 @@ impl MainProcess {
     pub fn adapter(&self, adapter_path: &str) -> Result<FdIdentity, KernelObservationError> {
         adapter_of(&self.anchor, adapter_path, &alive)
     }
+
+    /// Observe the termination-aware guest fixture after it has installed its handler.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn catches_termination(&self) -> std::io::Result<bool> {
+        use std::io::Error;
+
+        let pidfd = self.anchor.pidfd.as_fd();
+        alive(pidfd).map_err(Error::other)?;
+        let mut status = String::new();
+        let count = openat(self.anchor.procdir.as_fd(), "status", READ, Mode::empty())
+            .map(File::from)?
+            .take(16_385)
+            .read_to_string(&mut status)?;
+        alive(pidfd).map_err(Error::other)?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))
+            .filter(|_| count <= 16_384)
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .map(|mask| mask & 0x4000 != 0)
+            .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+    }
+
+    /// Signal a verified qualification process through its retained pidfd.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn signal_qualification_kill(&self) -> std::io::Result<()> {
+        alive(self.anchor.pidfd.as_fd()).map_err(std::io::Error::other)?;
+        rustix::process::pidfd_send_signal(&self.anchor.pidfd, rustix::process::Signal::KILL)
+            .map_err(Into::into)
+    }
 }
 
 /// The mount ID and capacity of a held `/work` handle.

@@ -1,9 +1,14 @@
 //! The signed terminal response, authenticated by the shared full-response
 //! verifier (R9 §6 rules 5, 6, 8 and 10; Redmine #443 journal 22723, 8b).
 
+use std::time::Duration;
+
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidence, CancelSource, SandboxAuditRecord, SandboxProviderResult,
-    SandboxTerminalOutcome, TerminalCode, TransferRecord,
+    AttemptEvidence, AttemptEvidenceProfile, AttemptProgressCode, CancelSource, DbusProperty,
+    DbusValue, LauncherReady, LauncherReadyFields, RequestedConfigurationEvidence,
+    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus, SandboxArchitecture,
+    SandboxAuditRecord, SandboxExecutionMode, SandboxProviderProtocolError, SandboxProviderResult,
+    SandboxTerminalOutcome, TerminalCode, TerminationEvidence, TransferRecord,
 };
 
 use super::{
@@ -11,8 +16,10 @@ use super::{
     terminal, Released, SignedGrant, TestResult, ATTEMPT, CLEANED_AT, KEY_ID,
 };
 use crate::{
-    AdmittedRuntimeKey, AttemptProgress, EndedAttempt, EvidenceFault, ExecuteError,
-    KeyFileRuntimeSigner, ResponseFault, RetainedResponse, RuntimeSignerError, UnitState,
+    AdmittedRuntimeKey, AttemptEnding, AttemptProgress, CleanupBudget, EndedAttempt, EvidenceFault,
+    ExecuteError, IssuedGrant, KernelObservation, KeyFileRuntimeSigner, NetworkEvidence,
+    ObservedUnit, ProviderNamespaces, ReleaseOutcome, RequestedConfiguration, ResponseFault,
+    RetainedResponse, RuntimeSignerError, UnitState,
 };
 
 /// The negative-probe digest `IssuedGrant::fixture` admits (HCP1 ordinal 7).
@@ -243,6 +250,193 @@ pub(super) const fn timed_out_transfer() -> TransferRecord {
         accepted_bytes: 10,
         complete: false,
     }
+}
+
+struct QualifiedStart;
+
+impl RequestedConfiguration for QualifiedStart {
+    fn requested_configuration_evidence(
+        &self,
+        attempt_id: [u8; 16],
+        agr1_digest: [u8; 32],
+    ) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
+        let property = |name: &str, value| DbusProperty {
+            name: name.to_owned(),
+            value,
+        };
+        let launcher = "/.pigloros/release-launcher";
+        let requested = vec![
+            property("Type", DbusValue::String("exec".to_owned())),
+            property(
+                "ExecStopPost",
+                DbusValue::Commands(vec![(
+                    launcher.to_owned(),
+                    vec![launcher.to_owned(), "terminal-hold".to_owned()],
+                    true,
+                )]),
+            ),
+            property("TimeoutStopUSec", DbusValue::U64(60_000_000)),
+        ];
+        let mut readback = requested.clone();
+        readback.push(property(
+            "RootImagePolicy",
+            DbusValue::String("root=verity".to_owned()),
+        ));
+        readback.sort_by(|left, right| {
+            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
+        });
+        RequestedConfigurationEvidence::new_systemd(&RequestedConfigurationEvidenceFields {
+            attempt_id,
+            agr1_digest,
+            status: RequestedConfigurationStatus::Verified,
+            requested: Some(requested),
+            readback: Some(readback),
+        })
+    }
+}
+
+fn qualified_release(
+    observation: &KernelObservation,
+    signed: &SignedGrant,
+) -> TestResult<ReleaseOutcome> {
+    let ready = LauncherReady::new(LauncherReadyFields {
+        attempt_id: ATTEMPT,
+        nonce: [0x61; 32],
+        launch_instance_id: observation.invocation_id(),
+        launcher_digest: [0xb1; 32],
+        launcher_identity: observation.launcher(),
+        sim1_digest: signed.grant.authority.sim1_digest,
+        adapter_digest: [0x02; 32],
+        adapter_identity: observation.adapter(),
+        launch_parameter_digest: [0x05; 32],
+        expected_fdl1_digest: observation.observed_fdl1_digest(),
+        observed_fdl1_digest: observation.observed_fdl1_digest(),
+    })?;
+    let agr1 = signed.grant.grant_digest();
+    let requested = QualifiedStart.requested_configuration_evidence(ATTEMPT, agr1)?;
+    let koe1 =
+        crate::observation_evidence(ATTEMPT, agr1, ready.digest, requested.digest(), observation)?;
+    let release = super::signed_release(&signed.grant, ready.digest, koe1.digest())?;
+    Ok(ReleaseOutcome::new(
+        Some(ready.digest),
+        Some((ObservedUnit::new(observation), koe1)),
+        Some(release),
+    )
+    .with_ready(Some(ready)))
+}
+
+fn completed_qualified() -> TestResult<(EndedAttempt<QualifiedStart>, ProviderNamespaces)> {
+    let limits = super::limits();
+    let authority = super::qualified_authority(&limits);
+    let mode = SandboxExecutionMode::AirGapped;
+    let authority_fixture = IssuedGrant::fixture(super::AGR1, limits.clone(), mode)
+        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+    let signed = super::signed_grant_under(authority_fixture.effective_limits_digest())?;
+    let grant = IssuedGrant::fixture(signed.grant.grant_digest(), limits.clone(), mode)
+        .with_bytes(&signed.bytes)
+        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+    let mut admission = crate::AttemptAdmission::new(grant, Some(input(true)));
+    admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
+    let work = (302, 4_096);
+    let run = Released {
+        work_after: Some(work),
+        ..Released::default()
+    };
+    let observation = super::observation(Some(work));
+    let namespaces = ProviderNamespaces::for_test(*observation.provider_namespaces());
+    let mut evidence = evidence(
+        qualified_release(&observation, &signed)?,
+        super::quiet(),
+        terminal(&run)?,
+    )?;
+    let seconds = Duration::from_secs;
+    let budget = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+    evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
+    let progress = AttemptProgress::Executed {
+        started: QualifiedStart,
+        ending: AttemptEnding::CgroupEmpty,
+        network: NetworkEvidence::None,
+        evidence,
+        adapter: super::adapter(&run)?,
+    };
+    let cleanup = crate::CompletedAttemptCleanup::for_test(
+        crate::PlannedAttemptIntent::new(ATTEMPT, signed.grant.grant_digest())?,
+        Some(crate::AttemptCgroupEmptyBasis::Events),
+    );
+    let ended = EndedAttempt::for_test(
+        ATTEMPT,
+        admission,
+        None,
+        progress,
+        (Ok(Some(cleanup)), Some(CLEANED_AT)),
+    );
+    Ok((ended, namespaces))
+}
+
+#[test]
+fn a_qualified_released_response_refuses_another_providers_namespaces() -> TestResult {
+    let (ended, _) = completed_qualified()?;
+    let observation = super::observation(None);
+    let foreign = ProviderNamespaces::for_test(*observation.namespaces());
+    let public = signing_key().verifying_key();
+    let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
+    assert!(matches!(
+        ended.signed_response(&signer(), admitted, Some(foreign)),
+        Err(ResponseFault::Evidence(EvidenceFault::Record(
+            SandboxProviderProtocolError::InconsistentFields
+        )))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_qualified_completed_response_is_reissued_with_a_tme2_successor() -> TestResult {
+    let (ended, namespaces) = completed_qualified()?;
+    let public = signing_key().verifying_key();
+    let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
+    let first = ended.signed_response(&signer(), admitted, Some(namespaces))?;
+    let (result, events) = verified(&first)?;
+    assert_eq!(result.outcome, SandboxTerminalOutcome::Completed);
+    assert_eq!(events, [11, 12]);
+    assert_eq!(result.output.map(|output| output.byte_length), Some(70));
+    assert!(!first.output().0.is_empty());
+    let original = TerminationEvidence::from_systemd_canonical_cbor(
+        first.records().termination().canonical_bytes(),
+    )?;
+    assert_eq!(original.fields().progress, AttemptProgressCode::Released);
+    assert!(original.runtime_timeout().is_none());
+    assert!(original.fields().previous_termination_digest.is_none());
+
+    let transfer = timed_out_transfer();
+    let foreign_signer = KeyFileRuntimeSigner::from_signing_key(
+        ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        KEY_ID.to_owned(),
+    );
+    assert!(matches!(
+        first.successor(Some(transfer), &foreign_signer, admitted),
+        Err(ResponseFault::Sign(RuntimeSignerError::Unverified))
+    ));
+    let successor = first.successor(Some(transfer), &signer(), admitted)?;
+    let (result, events) = verified(&successor)?;
+    assert_eq!(
+        result.outcome,
+        SandboxTerminalOutcome::UnavailableAfterAdmission
+    );
+    assert_eq!(events, [11, 12, 10]);
+    assert!(result.output.is_none());
+    assert!(successor.output().0.is_empty());
+    let reissued = TerminationEvidence::from_systemd_canonical_cbor(
+        successor.records().termination().canonical_bytes(),
+    )?;
+    let mut expected = original.fields().clone();
+    expected.previous_termination_digest = Some(original.digest());
+    expected.output_transfer = Some(transfer);
+    expected.terminal_code = Some(TerminalCode::ProtocolFailure);
+    assert_eq!(reissued.fields(), &expected);
+    assert_eq!(reissued.runtime_timeout(), original.runtime_timeout());
+    assert_eq!(successor.response().audit[..2], first.response().audit[..]);
+    assert_eq!(successor.response().release, first.response().release);
+    Ok(())
 }
 
 /// R9 §4.7: the successor copies the stored TME1 but for its output

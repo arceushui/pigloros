@@ -162,7 +162,11 @@ fn signed_grant_under(elm1_digest: [u8; 32]) -> TestResult<SignedGrant> {
 }
 
 /// The `ReleaseV1` the test key signs for `grant`, bound to `koe1`.
-fn signed_release(grant: &AdmissionGrant, koe1: [u8; 32]) -> TestResult<ExecutionRelease> {
+fn signed_release(
+    grant: &AdmissionGrant,
+    ready1_digest: [u8; 32],
+    koe1: [u8; 32],
+) -> TestResult<ExecutionRelease> {
     let public = signing_key().verifying_key();
     let admitted = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
     Ok(crate::issue_release(
@@ -171,7 +175,7 @@ fn signed_release(grant: &AdmissionGrant, koe1: [u8; 32]) -> TestResult<Executio
         ExecutionReleaseFields {
             attempt_id: ATTEMPT,
             nonce: [0x61; 32],
-            ready1_digest: READY1,
+            ready1_digest,
             trs1_digest: grant.authority.trs1_digest,
             rvs1_digest: grant.authority.rvs1_digest,
             apt1_digest: grant.authority.apt1_digest,
@@ -386,7 +390,7 @@ fn release_of(
         crate::observation_evidence(ATTEMPT, agr1, READY1, requested.digest(), &observation)?;
     let release = grant
         .filter(|_| send)
-        .map(|signed| signed_release(&signed.grant, koe1.digest()))
+        .map(|signed| signed_release(&signed.grant, READY1, koe1.digest()))
         .transpose()?;
     Ok(ReleaseOutcome::new(
         Some(READY1),
@@ -951,62 +955,117 @@ fn missing_evidence_and_failed_cleanup_are_code_2() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_qualified_input_failure_signs_only_with_the_admitted_evidence_context() -> TestResult {
-    use pos_reference::sandbox_provider_protocol::{
-        AttemptEvidenceProfile, EffectiveLimitRecord, SandboxArchitecture, TerminationEvidence,
-    };
-
-    let mode = SandboxExecutionMode::AirGapped;
-    let caps = limits();
-    let authority = EffectiveLimitRecord {
-        limits: &caps,
+fn qualified_authority(
+    limits: &[SandboxLimit],
+) -> pos_reference::sandbox_provider_protocol::EffectiveLimitRecord<'_> {
+    pos_reference::sandbox_provider_protocol::EffectiveLimitRecord {
+        limits,
         broker_caps_digest: [0x61; 32],
         apt1_digest: [0x47; 32],
         lps1_digest: [0x45; 32],
         execution_profile_digest: [0x44; 32],
         fixture_digest: [0x43; 32],
         runtime_attestation_key_id: KEY_ID,
-    };
-    let qualified = IssuedGrant::fixture(AGR1, caps.clone(), mode)
-        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
-    let grant = signed_grant_under(qualified.effective_limits_digest())?;
-    let signed = IssuedGrant::fixture(grant.grant.grant_digest(), caps.clone(), mode)
-        .with_bytes(&grant.bytes);
-    let public = signing_key().verifying_key();
-    let key = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
-    let observed = KernelObservation::fixture(INVOCATION);
-    let namespaces = crate::ProviderNamespaces::for_test(*observed.provider_namespaces());
-    let end = |grant| {
-        let mut admission = AttemptAdmission::new(grant, Some(input(false)));
-        admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
-        EndedAttempt::<SystemdVerifiedStart>::for_test(
-            ATTEMPT,
-            admission,
-            None,
-            AttemptProgress::InputFailed,
-            (Ok(None), Some(CLEANED_AT)),
-        )
-    };
+    }
+}
 
-    assert!(matches!(
-        end(signed.clone()).signed_response(&signer(), key, Some(namespaces)),
-        Err(crate::ResponseFault::Evidence(
-            EvidenceFault::Unrepresentable
-        ))
-    ));
-    let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
-    let response = end(verified).signed_response(&signer(), key, Some(namespaces))?;
-    let record = TerminationEvidence::from_systemd_canonical_cbor(
-        response.records().termination().canonical_bytes(),
-    )?;
+impl crate::RetainedResponse {
+    /// Produce the signed qualified response after input closes without any bytes.
+    pub(crate) fn qualified_input_failure_for_test(
+    ) -> TestResult<(Self, crate::ProviderNamespaces, ed25519_dalek::VerifyingKey)> {
+        use pos_reference::sandbox_provider_protocol::{
+            AttemptEvidenceProfile, SandboxArchitecture,
+        };
+
+        let mode = SandboxExecutionMode::AirGapped;
+        let caps = limits();
+        let authority = qualified_authority(&caps);
+        let qualified = IssuedGrant::fixture(AGR1, caps.clone(), mode)
+            .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+        let grant = signed_grant_under(qualified.effective_limits_digest())?;
+        let signed = IssuedGrant::fixture(grant.grant.grant_digest(), caps.clone(), mode)
+            .with_bytes(&grant.bytes);
+        let public = signing_key().verifying_key();
+        let key = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
+        let observed = KernelObservation::fixture(INVOCATION);
+        let namespaces = crate::ProviderNamespaces::for_test(*observed.provider_namespaces());
+        let end = |grant| {
+            let transfer = TransferRecord {
+                accepted_bytes: 0,
+                ..input(false)
+            };
+            let mut admission = AttemptAdmission::new(grant, Some(transfer));
+            admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
+            EndedAttempt::<SystemdVerifiedStart>::for_test(
+                ATTEMPT,
+                admission,
+                None,
+                AttemptProgress::InputFailed,
+                (Ok(None), Some(CLEANED_AT)),
+            )
+        };
+
+        assert!(matches!(
+            end(signed.clone()).signed_response(&signer(), key, Some(namespaces)),
+            Err(crate::ResponseFault::Evidence(
+                EvidenceFault::Unrepresentable
+            ))
+        ));
+        let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+        let response = end(verified).signed_response(&signer(), key, Some(namespaces))?;
+        Ok((response, namespaces, public))
+    }
+}
+
+#[test]
+fn a_qualified_input_failure_signs_only_with_the_admitted_evidence_context() -> TestResult {
+    let (response, _, _) = crate::RetainedResponse::qualified_input_failure_for_test()?;
+    let record =
+        pos_reference::sandbox_provider_protocol::TerminationEvidence::from_systemd_canonical_cbor(
+            response.records().termination().canonical_bytes(),
+        )?;
     assert_eq!(record.fields().progress, AttemptProgressCode::NotStarted);
     assert_eq!(
         record.fields().terminal_code,
         Some(TerminalCode::ProtocolFailure)
     );
-    assert!(!response.response().audit.is_empty());
-    assert!(response.response().release.is_none());
+    let wire = response.response();
+    assert!(!wire.audit.is_empty());
+    assert!(wire.release.is_none());
+
+    #[cfg(feature = "test-support")]
+    {
+        let temp = tempfile::tempdir()?;
+        response.export_qualification(temp.path())?;
+        let unit = crate::TransientServiceUnitName::from_attempt_id(ATTEMPT)?;
+        let directory = temp.path().join(unit.attempt_component());
+        let records = response.records();
+        let fixed = [
+            ("agr1", wire.grant),
+            ("rqe1", records.requested().canonical_bytes()),
+            ("koe1", records.observed().canonical_bytes()),
+            ("tme2", records.termination().canonical_bytes()),
+            ("spr1", wire.receipt),
+            ("spy1", wire.result),
+        ];
+        assert_eq!(
+            std::fs::read_dir(&directory)?.count(),
+            fixed.len() + wire.audit.len()
+        );
+        for (name, bytes) in fixed {
+            assert_eq!(std::fs::read(directory.join(name))?, bytes);
+        }
+        for (index, bytes) in wire.audit.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(directory.join(format!("sau1-{index}")))?,
+                *bytes
+            );
+        }
+        assert!(matches!(
+            response.export_qualification(temp.path()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+    }
     Ok(())
 }
 
