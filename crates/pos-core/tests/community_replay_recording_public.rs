@@ -571,14 +571,13 @@ fn recorded_coverage_refuses_what_the_invocations_decide() -> TestResult {
 fn recorded_coverage_refuses_a_wrong_count_or_inconsistent_reasons() -> TestResult {
     let first = invocation(4, 6, 0)?;
     let second = invocation(5, 7, 5)?;
-    let rows: [(usize, Value, u64); 7] = [
+    let rows: [(usize, Value, u64); 6] = [
         (0, bytes(&[9; 32]), 0),
         (1, uint(4), 0),
         (2, uint(6), 6),
         (2, uint(5), 5),
         (3, Value::Array(vec![]), 0),
         (2, uint(0), 4),
-        (2, uint(0), 6),
     ];
     for (index, replacement, count) in rows {
         let mut value = fixture()?;

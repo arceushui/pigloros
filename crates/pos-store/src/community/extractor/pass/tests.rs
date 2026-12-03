@@ -528,12 +528,16 @@ fn plain_item(magic: [u8; 4], kind: Kind, bytes: &[u8], digest: Hash, children: 
     }
 }
 
-fn annotation_plan(shapes: &[Shape]) -> CommunityAnnotationPlanV1 {
+/// The plan keeps each member's annotations in the candidate's order, which is the binding-digest
+/// order and not the order of `shapes`.
+fn annotation_plan(shapes: &[Shape], parts: &Parts<'_>) -> CommunityAnnotationPlanV1 {
+    let mut ranked: Vec<usize> = (0..shapes.len()).collect();
+    ranked.sort_by_key(|at| parts.bindings[*at].digest());
     CommunityAnnotationPlanV1 {
         records: None,
         omissions: vec![CommunityAnnotationOmissionsV1::none(); shapes.len()],
-        retained: (shapes.iter())
-            .map(|shape| (0..shape.annotations).collect())
+        retained: (ranked.iter())
+            .map(|at| (0..shapes[*at].annotations).collect())
             .collect(),
     }
 }
@@ -616,7 +620,7 @@ fn items_of(
     candidate: &CommunityPassCandidateV1,
     shapes: &[Shape],
 ) -> Fallible<Vec<Item>> {
-    let recording = candidate.replay_recording(&annotation_plan(shapes))?;
+    let recording = candidate.replay_recording(&annotation_plan(shapes, parts))?;
     let mut items: Vec<Item> = (parts.closures.iter().zip(&parts.prepared))
         .flat_map(|(closure, prepared)| prepared_items(closure, prepared))
         .collect();
@@ -1430,9 +1434,11 @@ fn note_of(plan: &Plan) -> Fallible<Note> {
         .map(|(_, reference)| reference.node_ordinal)
         .ok_or("no step")?
         + 3;
+    let record = &plan.items[plan.at(*b"CPI1")?];
+    let covered = CommunityInvocationStepV1::from_canonical_cbor(&record.bytes)?;
     Ok(Note {
-        member: plan.members[0],
-        step_digest: plan.items[plan.at(*b"CPI1")?].digest,
+        member: covered.as_input().member_binding_digest,
+        step_digest: record.digest,
         ordinal,
         inputs: None,
         pass_key: plan.facts.pass_key,
@@ -2365,18 +2371,17 @@ fn an_annotation_over_no_step_or_a_second_annotation_is_refused() -> TestResult 
     refuses_plan(&plan)
 }
 
-/// Two members that record `annotations` each, with one CAT1 over the first.
-fn annotated_pair(annotations: [usize; 2]) -> Fallible<Plan> {
-    let shapes = [
-        Shape {
-            annotations: annotations[0],
-            ..shape(0, 1, 0)
-        },
-        Shape {
-            annotations: annotations[1],
-            ..shape(1, 1, 0)
-        },
-    ];
+/// Two members, `own` annotations on the one the CAT1 covers and `other` on the other.
+fn annotated_pair(own: usize, other: usize) -> Fallible<Plan> {
+    let probe = base_of(&[shape(0, 1, 0), shape(1, 1, 0)], &[])?;
+    let covered = note_of(&probe)?.member;
+    let shapes: Vec<Shape> = (probe.members.iter())
+        .zip(0..)
+        .map(|(member, index)| Shape {
+            annotations: if *member == covered { own } else { other },
+            ..shape(index, 1, 0)
+        })
+        .collect();
     let mut plan = base_of(&shapes, &[])?;
     let note = note_of(&plan)?;
     annotate(&mut plan, &note)?;
@@ -2385,8 +2390,8 @@ fn annotated_pair(annotations: [usize; 2]) -> Fallible<Plan> {
 
 #[test]
 fn a_retained_count_that_is_not_the_cat1s_for_its_member_is_refused() -> TestResult {
-    refuses_plan(&annotated_pair([2, 0])?)?;
-    refuses_plan(&annotated_pair([1, 1])?)
+    refuses_plan(&annotated_pair(2, 0)?)?;
+    refuses_plan(&annotated_pair(1, 1)?)
 }
 
 #[test]
@@ -2396,7 +2401,7 @@ fn a_retained_count_without_a_cat1_is_refused() -> TestResult {
 
 #[test]
 fn only_the_annotated_member_retains_a_count() -> TestResult {
-    admitted_of(&annotated_pair([1, 0])?).map(|_| ())
+    admitted_of(&annotated_pair(1, 0)?).map(|_| ())
 }
 
 #[test]
