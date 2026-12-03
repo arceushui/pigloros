@@ -2270,7 +2270,15 @@ impl Gateway {
             usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
         );
         let items = self.store.read_consent_history(timeline, bounds).await?;
-        let entries = consent_read::history_entries(&items)?;
+        self.restore_history_items(timeline, &items)
+    }
+
+    fn restore_history_items(
+        &self,
+        timeline: TimelineId,
+        items: &[consent_read::ConsentHistoryItem],
+    ) -> Result<(), GatewayError> {
+        let entries = consent_read::history_entries(items)?;
         self.consent_authority
             .restore_from_history_entries(timeline, &entries)
             .map_err(GatewayError::ConsentCodec)

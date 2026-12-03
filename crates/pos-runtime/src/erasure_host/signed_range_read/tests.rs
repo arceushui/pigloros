@@ -2,7 +2,7 @@ use super::*;
 use crate::ErasureExecutionHostV1;
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, ErasureReferenceV1, EventDraft,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, TimelineEventEnvelopeV1,
+    Hash, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, TimelineEventEnvelopeV1,
     TimelineEventVerificationV1,
 };
 use pos_crypto::{
@@ -22,22 +22,30 @@ struct Fixture {
     key: PublicKey,
 }
 
-fn fixture() -> TestResult<Fixture> {
-    let (secret, _) = generate_keypair();
-    let material = SigningKeyMaterial::new(secret);
-    let identity = KeyIdentityV1::new("range-owner", KeyRoleV1::TimelineIntegritySigning, 1);
-    let key = material.public_verification_key();
-    let digest = material.material_digest();
+fn registered_store(
+    identity: KeyIdentityV1,
+    digest: Hash,
+    key: PublicKey,
+) -> TestResult<(MemoryStore, KeyRegistryStateV1)> {
     let mut registry = KeyRegistryStateV1::new();
     registry.register_key(KeyRegistrationV1::new(identity, digest, Some(key)))?;
     let mut store = MemoryStore::new();
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.save_key_registry(&registry)?;
+    Ok((store, registry))
+}
+
+fn signed_event(
+    store: &mut MemoryStore,
+    registry: &KeyRegistryStateV1,
+    material: &SigningKeyMaterial,
+    identity: KeyIdentityV1,
+) -> TestResult<(TimelineId, Event)> {
     let timeline = store.create_timeline("signed-range")?.id();
     let mut sign = |authorized: &mut KeyRegistryStateV1,
                     envelope: &TimelineEventEnvelopeV1,
                     payload: &CanonicalBytes| {
-        sign_timeline_event_for_registered_role(authorized, &material, envelope, payload)
+        sign_timeline_event_for_registered_role(authorized, material, envelope, payload)
             .map_err(|error| CoreError::Storage(error.to_string()))
     };
     let draft = EventDraft::new(
@@ -46,10 +54,33 @@ fn fixture() -> TestResult<Fixture> {
         CanonicalBytes::from_static(b"payload"),
     );
     let event = store.append_timeline_signed_authorized(
-        timeline, &registry, draft, identity, digest, key, &mut sign,
+        timeline,
+        registry,
+        draft,
+        identity,
+        material.material_digest(),
+        material.public_verification_key(),
+        &mut sign,
     )?;
+    Ok((timeline, event))
+}
+
+fn host_of(store: MemoryStore) -> TestResult<ErasureExecutionHostV1> {
     let store = store.detach_fixture_gate_for_host()?;
-    let host = ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)?;
+    Ok(ErasureExecutionHostV1::recover_verified_empty(
+        Box::new(store),
+        4,
+    )?)
+}
+
+fn fixture() -> TestResult<Fixture> {
+    let (secret, _) = generate_keypair();
+    let material = SigningKeyMaterial::new(secret);
+    let identity = KeyIdentityV1::new("range-owner", KeyRoleV1::TimelineIntegritySigning, 1);
+    let key = material.public_verification_key();
+    let (mut store, registry) = registered_store(identity, material.material_digest(), key)?;
+    let (timeline, event) = signed_event(&mut store, &registry, &material, identity)?;
+    let host = host_of(store)?;
     Ok(Fixture {
         host,
         timeline,

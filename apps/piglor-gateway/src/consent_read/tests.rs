@@ -329,22 +329,86 @@ async fn the_gateway_restores_nothing_from_an_unregistered_signer() -> TestResul
     Ok(())
 }
 
+fn owner_ledger() -> TestResult<(Signer, MemoryLedger)> {
+    let owner = signer(OWNER, 1);
+    let ledger = memory_ledger(&[&owner])?;
+    Ok((owner, ledger))
+}
+
+fn append_notes(
+    ledger: &mut MemoryLedger,
+    owner: &Signer,
+    subject: EntityId,
+    count: usize,
+) -> TestResult {
+    for _ in 0..count {
+        ledger.append(owner, subject, "world.note.v1", b"first".to_vec())?;
+    }
+    Ok(())
+}
+
+fn append_policy_grant(
+    ledger: &mut MemoryLedger,
+    owner: &Signer,
+    event_subject: EntityId,
+    policy: ConsentGrantPolicyV1,
+) -> TestResult {
+    let payload = grant_payload(policy)?;
+    ledger.append(owner, event_subject, GRANT, payload)?;
+    Ok(())
+}
+
+type Restored = (Gateway, TimelineId, Result<(), GatewayError>);
+
+async fn restore_with_grant(
+    subject: EntityId,
+    named: EntityId,
+    grant_seq: u64,
+    notes: usize,
+) -> TestResult<Restored> {
+    let (owner, mut ledger) = owner_ledger()?;
+    append_notes(&mut ledger, &owner, subject, notes)?;
+    let grant = policy(named, EntityId::new(), grant_seq);
+    append_policy_grant(&mut ledger, &owner, subject, grant)?;
+    let restored = restore(ledger).await;
+    Ok(restored)
+}
+
+fn append_revocation(
+    ledger: &mut MemoryLedger,
+    owner: &Signer,
+    revocation: &ConsentRevokedV1,
+) -> TestResult {
+    let encoded = revocation.encode()?.as_slice().to_vec();
+    let subject = revocation.subject_id;
+    ledger.append(owner, subject, EVENT_TYPE_CONSENT_REVOKED_V1, encoded)?;
+    Ok(())
+}
+
+async fn restore_revoked(subject: EntityId, grantee: EntityId) -> TestResult<Restored> {
+    let (owner, mut ledger) = owner_ledger()?;
+    let grant = policy(subject, grantee, 1);
+    append_policy_grant(&mut ledger, &owner, subject, grant)?;
+    let revocation = ConsentRevokedV1 {
+        subject_id: subject,
+        grantee_id: grantee,
+        grant_seq: 1,
+        fence_seq: 2,
+    };
+    append_revocation(&mut ledger, &owner, &revocation)?;
+    let restored = restore(ledger).await;
+    Ok(restored)
+}
+
 #[tokio::test]
 async fn the_gateway_refuses_a_grant_for_another_subject_than_its_event() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let mut ledger = memory_ledger(&[&owner])?;
     let (subject, named) = (EntityId::new(), EntityId::new());
-    let payload = grant_payload(policy(named, EntityId::new(), 1))?;
-    ledger.append(&owner, subject, GRANT, payload)?;
-    let (gateway, timeline, restored) = restore(ledger).await;
+    let (gateway, timeline, restored) = restore_with_grant(subject, named, 1, 0).await?;
     assert!(is_coordinate_mismatch(&restored));
     assert!(!grant_is_active(&gateway, timeline, named));
     assert!(!grant_is_active(&gateway, timeline, subject));
 
-    let mut matching = memory_ledger(&[&owner])?;
-    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
-    matching.append(&owner, subject, GRANT, payload)?;
-    let (gateway, timeline, restored) = restore(matching).await;
+    let (gateway, timeline, restored) = restore_with_grant(subject, subject, 1, 0).await?;
     assert!(restored.is_ok());
     assert!(grant_is_active(&gateway, timeline, subject));
     Ok(())
@@ -352,21 +416,12 @@ async fn the_gateway_refuses_a_grant_for_another_subject_than_its_event() -> Tes
 
 #[tokio::test]
 async fn the_gateway_refuses_a_grant_for_another_sequence_than_its_event() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let mut ledger = memory_ledger(&[&owner])?;
     let subject = EntityId::new();
-    ledger.append(&owner, subject, "world.note.v1", b"first".to_vec())?;
-    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
-    ledger.append(&owner, subject, GRANT, payload)?;
-    let (gateway, timeline, restored) = restore(ledger).await;
+    let (gateway, timeline, restored) = restore_with_grant(subject, subject, 1, 1).await?;
     assert!(is_coordinate_mismatch(&restored));
     assert!(!grant_is_active(&gateway, timeline, subject));
 
-    let mut aligned = memory_ledger(&[&owner])?;
-    aligned.append(&owner, subject, "world.note.v1", b"first".to_vec())?;
-    let payload = grant_payload(policy(subject, EntityId::new(), 2))?;
-    aligned.append(&owner, subject, GRANT, payload)?;
-    let (gateway, timeline, restored) = restore(aligned).await;
+    let (gateway, timeline, restored) = restore_with_grant(subject, subject, 2, 1).await?;
     assert!(restored.is_ok());
     assert!(grant_is_active(&gateway, timeline, subject));
     Ok(())
@@ -374,20 +429,8 @@ async fn the_gateway_refuses_a_grant_for_another_sequence_than_its_event() -> Te
 
 #[tokio::test]
 async fn a_revocation_after_a_verified_grant_fences_it() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let mut ledger = memory_ledger(&[&owner])?;
-    let (subject, grantee) = (EntityId::new(), EntityId::new());
-    let payload = grant_payload(policy(subject, grantee, 1))?;
-    ledger.append(&owner, subject, GRANT, payload)?;
-    let revocation = ConsentRevokedV1 {
-        subject_id: subject,
-        grantee_id: grantee,
-        grant_seq: 1,
-        fence_seq: 2,
-    };
-    let encoded = revocation.encode()?.as_slice().to_vec();
-    ledger.append(&owner, subject, EVENT_TYPE_CONSENT_REVOKED_V1, encoded)?;
-    let (gateway, timeline, restored) = restore(ledger).await;
+    let subject = EntityId::new();
+    let (gateway, timeline, restored) = restore_revoked(subject, EntityId::new()).await?;
     assert!(restored.is_ok());
     let kind = Kind::new("world.observation.v1");
     let authority = &gateway.consent_authority;

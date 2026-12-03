@@ -16,7 +16,7 @@ use pos_crypto::{
     subject_ciphertext::SubjectCiphertextV1,
     subject_key::{
         SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
-        SubjectRootKeyV1,
+        SubjectRootKeyV1, SubjectSubkeyV1,
     },
 };
 use pos_store::consent_seed::ConsentSeedingStoreV1;
@@ -66,16 +66,32 @@ pub(crate) struct Ledger<S> {
     pub(crate) timeline: TimelineId,
 }
 
+fn registry_of<S: ConsentSeedingStoreV1>(
+    store: &S,
+    signers: &[&Signer],
+) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = store.load_key_registry()?.unwrap_or_default();
+    for signer in signers {
+        registry.register_key(signer.registration())?;
+    }
+    Ok(registry)
+}
+
+fn bind_registry<S: ConsentSeedingStoreV1>(
+    store: &mut S,
+    registry: &KeyRegistryStateV1,
+) -> TestResult {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    store.save_key_registry(registry)?;
+    Ok(())
+}
+
 pub(crate) fn new_ledger<S: ConsentSeedingStoreV1>(
     mut store: S,
     signers: &[&Signer],
 ) -> TestResult<Ledger<S>> {
-    let mut registry = KeyRegistryStateV1::new();
-    for signer in signers {
-        registry.register_key(signer.registration())?;
-    }
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    store.save_key_registry(&registry)?;
+    let registry = registry_of(&store, signers)?;
+    bind_registry(&mut store, &registry)?;
     let timeline = store.create_timeline("consent")?.id();
     Ok(Ledger {
         store,
@@ -141,13 +157,11 @@ pub(crate) const fn policy(
     }
 }
 
-/// The exact payload of an encrypted grant naming `policy`.
-pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>> {
-    let purpose = consent_purpose_plaintext("demo")?;
+fn grant_subkey(subject_id: EntityId) -> TestResult<SubjectSubkeyV1> {
     let root = SubjectRootKeyV1::from_bytes([7; 32]);
     let wrap = SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
-            subject_id: policy.subject_id,
+            subject_id,
             epoch: 1,
             rp_id: "localhost".to_owned(),
             credential_id: vec![9; 16],
@@ -159,8 +173,11 @@ pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>>
         &root,
         &SubjectPrfOutputV1::from_bytes([8; 32]),
     )?;
-    let subkey = wrap.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?;
-    let context = TimelineEventEnvelopeInputV1 {
+    Ok(wrap.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?)
+}
+
+fn grant_context(policy: &ConsentGrantPolicyV1) -> TimelineEventEnvelopeInputV1 {
+    TimelineEventEnvelopeInputV1 {
         identity: KeyIdentityV1::new(OWNER, KeyRoleV1::TimelineIntegritySigning, 1),
         origin_timeline_id: TimelineId::new(),
         event_id: EventId::new(),
@@ -171,10 +188,25 @@ pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>>
         wall_time: WallTime::from_micros(1),
         causation_id: None,
         correlation_id: None,
-    };
-    let header = consent_policy_public_header(&policy)?;
-    let ciphertext =
-        SubjectCiphertextV1::encrypt(&subkey, 1, &context, &header, "purpose", &purpose)?;
+    }
+}
+
+fn grant_ciphertext(
+    subkey: &SubjectSubkeyV1,
+    policy: &ConsentGrantPolicyV1,
+) -> TestResult<SubjectCiphertextV1> {
+    let purpose = consent_purpose_plaintext("demo")?;
+    let header = consent_policy_public_header(policy)?;
+    let context = grant_context(policy);
+    Ok(SubjectCiphertextV1::encrypt(
+        subkey, 1, &context, &header, "purpose", &purpose,
+    )?)
+}
+
+/// The exact payload of an encrypted grant naming `policy`.
+pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>> {
+    let subkey = grant_subkey(policy.subject_id)?;
+    let ciphertext = grant_ciphertext(&subkey, &policy)?;
     let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
     Ok(grant.as_bytes().to_vec())
 }
