@@ -140,15 +140,20 @@ fn node() -> CommunityNativeNodeReferenceV1 {
 /// Names for the two records: the first produced by a node, the second by
 /// the request.
 fn names() -> [CommunityCommitRecordNameV1; 2] {
+    names_of([*b"CSC1", *b"CPN1"])
+}
+
+/// Names for the two records with the given families.
+fn names_of(magics: [[u8; 4]; 2]) -> [CommunityCommitRecordNameV1; 2] {
     [
         CommunityCommitRecordNameV1::new(
-            *b"CSC1",
+            magics[0],
             hash(81),
             8,
             (CommunityRecordProducerV1::Node(node()), hash(60)),
         ),
         CommunityCommitRecordNameV1::new(
-            *b"CPN1",
+            magics[1],
             hash(82),
             8,
             (CommunityRecordProducerV1::Request, hash(60)),
@@ -357,12 +362,20 @@ fn refs_of(records: &[CommunityProtectedRecordV1], required: bool) -> Vec<Commun
 /// one.
 #[test]
 fn the_inventory_derives_required_from_the_registrations() -> TestResult {
-    for (purpose, required) in [
-        (CommunityArtifactPurposeV1::ExecutionState, true),
-        (CommunityArtifactPurposeV1::PresentationTrace, false),
+    for (purpose, required, magics) in [
+        (
+            CommunityArtifactPurposeV1::ExecutionState,
+            true,
+            [*b"CSC1", *b"CPN1"],
+        ),
+        (
+            CommunityArtifactPurposeV1::PresentationTrace,
+            false,
+            [*b"CAT1", *b"GCA1"],
+        ),
     ] {
         let records = protected_for(purpose)?;
-        let built = build_commit_records(&SEAL, &facts()?, &records, &names())?;
+        let built = build_commit_records(&SEAL, &facts()?, &records, &names_of(magics))?;
         let expected = community_inventory_commit_digest_v1(
             T,
             G,
