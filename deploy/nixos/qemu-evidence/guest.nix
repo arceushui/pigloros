@@ -240,7 +240,9 @@ in
   boot.kernelParams = [
     "audit=1"
     "audit_backlog_limit=8192"
+    "log_buf_len=64M"
   ];
+  services.journald.audit = false;
   boot.kernelModules = [
     "loop"
     "dm_verity"
