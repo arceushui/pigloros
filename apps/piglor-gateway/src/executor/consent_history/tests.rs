@@ -1,10 +1,14 @@
 use super::*;
-use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, TestResult, OWNER};
+use crate::consent_read::fixtures::{
+    grant_payload, new_ledger, policy, signer, Ledger, Signer, TestResult, OWNER,
+};
 use crate::executor::{expire_command, Command, StoreExecutor};
 use pos_core::{
     ConsentAuthority, EntityId, ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
+use pos_store::{
+    consent_seed::ConsentSeedingStoreV1, memory::MemoryStore, sqlite::SqliteStore, StoreConfig,
+};
 
 type Read = Result<Vec<ConsentHistoryItem>, StoreExecutorError>;
 
@@ -59,49 +63,75 @@ async fn host_read(
     Ok(read)
 }
 
-fn sqlite_host(
-    owner: &'static str,
-) -> TestResult<(ErasureExecutionHostV1, TimelineId, tempfile::TempDir)> {
+fn seed_grant<S: ConsentSeedingStoreV1>(ledger: &mut Ledger<S>, writer: &Signer) -> TestResult {
+    let subject = EntityId::new();
+    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
+    ledger.append(writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
+    Ok(())
+}
+
+fn sqlite_target() -> TestResult<(tempfile::TempDir, String)> {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("consent.sqlite");
     let utf8 = file.to_str().ok_or("temporary path is not UTF-8")?;
     let path = utf8.to_owned();
+    Ok((directory, path))
+}
+
+fn sqlite_timeline(path: &str, owner: &'static str) -> TestResult<TimelineId> {
     let writer = signer(owner, 1);
-    let mut ledger = new_ledger(SqliteStore::open(&path)?, &[&writer])?;
-    let subject = EntityId::new();
-    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
-    ledger.append(&writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
-    let timeline = ledger.timeline;
-    drop(ledger);
+    let mut ledger = new_ledger(SqliteStore::open(path)?, &[&writer])?;
+    seed_grant(&mut ledger, &writer)?;
+    Ok(ledger.timeline)
+}
+
+fn sqlite_host(
+    owner: &'static str,
+) -> TestResult<(ErasureExecutionHostV1, TimelineId, tempfile::TempDir)> {
+    let (directory, path) = sqlite_target()?;
+    let timeline = sqlite_timeline(&path, owner)?;
     let limits = ErasureRecoveryLimitsV1::compiled_maximum();
     let host = ErasureExecutionHostV1::open_verified_empty(StoreConfig::Sqlite { path }, limits)?;
     Ok((host, timeline, directory))
 }
 
+fn memory_grant_ledger() -> TestResult<Ledger<MemoryStore>> {
+    let owner = signer(OWNER, 1);
+    let mut ledger = new_ledger(MemoryStore::new(), &[&owner])?;
+    seed_grant(&mut ledger, &owner)?;
+    Ok(ledger)
+}
+
+fn variant_executor(gateway_store: bool, store: MemoryStore) -> StoreExecutor {
+    if gateway_store {
+        let permit = ConsentAuthority::new().append_permit();
+        StoreExecutor::new_with_geo_location_admission(store, permit)
+    } else {
+        StoreExecutor::new(Box::new(store))
+    }
+}
+
+fn is_one_grant(read: Read) -> bool {
+    matches!(read, Ok(items) if grant_count(&items) == 1)
+}
+
+async fn check_variant(gateway_store: bool) -> TestResult {
+    let ledger = memory_grant_ledger()?;
+    let timeline = ledger.timeline;
+    let executor = variant_executor(gateway_store, ledger.store);
+    let read = executor.read_consent_history(timeline, bounds()).await;
+    assert!(is_one_grant(read));
+    let missing = TimelineId::new();
+    let unknown = executor.read_consent_history(missing, bounds()).await;
+    assert!(is_missing_timeline(&unknown, missing));
+    drop(executor);
+    Ok(())
+}
+
 #[tokio::test]
 async fn every_test_store_variant_verifies_a_grant_and_propagates_read_errors() -> TestResult {
     for gateway_store in [false, true] {
-        let owner = signer(OWNER, 1);
-        let mut ledger = new_ledger(MemoryStore::new(), &[&owner])?;
-        let subject = EntityId::new();
-        let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
-        ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
-        let timeline = ledger.timeline;
-        let executor = if gateway_store {
-            let permit = ConsentAuthority::new().append_permit();
-            StoreExecutor::new_with_geo_location_admission(ledger.store, permit)
-        } else {
-            StoreExecutor::new(Box::new(ledger.store))
-        };
-        let read = executor.read_consent_history(timeline, bounds()).await;
-        let Ok(items) = read else {
-            return Err("the history read failed".into());
-        };
-        assert_eq!(grant_count(&items), 1);
-        let missing = TimelineId::new();
-        let unknown = executor.read_consent_history(missing, bounds()).await;
-        assert!(is_missing_timeline(&unknown, missing));
-        drop(executor);
+        check_variant(gateway_store).await?;
     }
     Ok(())
 }
@@ -130,11 +160,11 @@ async fn the_erasure_host_rejects_a_grant_of_another_signer() -> TestResult {
 #[test]
 fn an_expired_consent_history_read_reports_the_deadline() {
     let (reply, result) = oneshot::channel();
-    expire_command(Command::ReadConsentHistory {
+    expire_command(Command::Action(Box::new(ConsentHistoryCommand {
         timeline: TimelineId::new(),
         bounds: bounds(),
         reply,
-    });
+    })));
     assert!(matches!(
         result.blocking_recv(),
         Ok(Err(StoreExecutorError::DeadlineExceeded))

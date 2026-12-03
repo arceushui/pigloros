@@ -60,7 +60,7 @@ mod action_admission;
 mod consent_history;
 
 use action_admission::GatewayActionAdmission;
-use consent_history::execute_consent_history_read;
+use consent_history::ConsentHistoryCommand;
 
 pub(crate) const QUEUE_CAPACITY: usize = 64;
 pub(crate) const RESERVED_WRITE_CAPACITY: usize = 8;
@@ -475,11 +475,6 @@ enum Command {
         expected_generation: Option<ErasureReferenceV1>,
         reply: oneshot::Sender<Result<ProtectedReadPage, StoreExecutorError>>,
     },
-    ReadConsentHistory {
-        timeline: TimelineId,
-        bounds: EventReadBounds,
-        reply: oneshot::Sender<Result<Vec<ConsentHistoryItem>, StoreExecutorError>>,
-    },
     Append {
         timeline: TimelineId,
         drafts: Vec<EventDraft>,
@@ -553,7 +548,6 @@ impl Command {
         match self {
             Self::RootCount { .. }
             | Self::Read { .. }
-            | Self::ReadConsentHistory { .. }
             | Self::ProtectedLogicalHead { .. }
             | Self::ErasureStatus { .. } => true,
             #[cfg(test)]
@@ -1825,11 +1819,13 @@ impl StoreExecutor {
         timeline: TimelineId,
         bounds: EventReadBounds,
     ) -> Result<Vec<ConsentHistoryItem>, StoreExecutorError> {
-        submit!(self, |reply| Command::ReadConsentHistory {
-            timeline,
-            bounds,
-            reply
-        })
+        submit!(self, |reply| Command::Action(Box::new(
+            ConsentHistoryCommand {
+                timeline,
+                bounds,
+                reply
+            }
+        )))
     }
     pub(crate) async fn append(
         &self,
@@ -3159,9 +3155,6 @@ fn expire_command_impl(command: Command) {
         Command::Read { reply, .. } => {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
         }
-        Command::ReadConsentHistory { reply, .. } => {
-            drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
-        }
         Command::Append { reply, .. } => {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
         }
@@ -3338,11 +3331,6 @@ fn execute_command_impl(state: &mut ExecutorState, command: Command) -> CommandE
             expected_generation,
             reply,
         } => execute_read_page_command(state, timeline, range, bounds, expected_generation, reply),
-        Command::ReadConsentHistory {
-            timeline,
-            bounds,
-            reply,
-        } => execute_consent_history_read(state, timeline, bounds, reply),
         Command::Append {
             timeline,
             drafts,

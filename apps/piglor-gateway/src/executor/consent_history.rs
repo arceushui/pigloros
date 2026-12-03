@@ -2,6 +2,7 @@
 
 use super::{
     host_error_to_core, send_store_result, ExecutorState, ExecutorStore, StoreExecutorError,
+    WorkerCommandV1,
 };
 use crate::consent_read::{verified_history, ConsentHistoryItem};
 use pos_core::{
@@ -20,20 +21,32 @@ use pos_store::verify_signed_timeline_range_v1;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
-pub(super) fn execute_consent_history_read(
-    state: &mut ExecutorState,
-    timeline: TimelineId,
-    bounds: EventReadBounds,
-    reply: oneshot::Sender<Result<Vec<ConsentHistoryItem>, StoreExecutorError>>,
-) {
-    let history = match &mut state.store {
-        ExecutorStore::Host(host, _) => host_history(host, timeline, bounds),
-        #[cfg(test)]
-        ExecutorStore::Generic(store) => store_history(store.as_mut(), timeline, bounds),
-        #[cfg(test)]
-        ExecutorStore::Gateway(store) => store_history(store.event_store(), timeline, bounds),
-    };
-    send_store_result(reply, history);
+pub(super) struct ConsentHistoryCommand {
+    pub(super) timeline: TimelineId,
+    pub(super) bounds: EventReadBounds,
+    pub(super) reply: oneshot::Sender<Result<Vec<ConsentHistoryItem>, StoreExecutorError>>,
+}
+
+impl WorkerCommandV1 for ConsentHistoryCommand {
+    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
+        let Self {
+            timeline,
+            bounds,
+            reply,
+        } = *self;
+        let history = match &mut state.store {
+            ExecutorStore::Host(host, _) => host_history(host, timeline, bounds),
+            #[cfg(test)]
+            ExecutorStore::Generic(store) => store_history(store.as_mut(), timeline, bounds),
+            #[cfg(test)]
+            ExecutorStore::Gateway(store) => store_history(store.event_store(), timeline, bounds),
+        };
+        send_store_result(reply, history);
+    }
+
+    fn expire_unrun(self: Box<Self>) {
+        drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
+    }
 }
 
 const HISTORY_RANGE: SeqRange = SeqRange::from_seq(Seq::from_u64(1));
