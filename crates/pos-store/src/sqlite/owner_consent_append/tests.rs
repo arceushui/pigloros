@@ -268,15 +268,29 @@ fn fresh_nonces() -> TestResult<VolatileSubjectNonceLedgerV1> {
     ))
 }
 
+fn mac_key_in(state: &std::path::Path) -> TestResult<SubjectAppendMacKeyV1> {
+    write_mac_key(state)?;
+    Ok(SubjectAppendMacKeyV1::load_or_create(state)?)
+}
+
+fn keyring_and_nonces(
+    owner: &Identity,
+) -> TestResult<(SubjectKeyringV1, VolatileSubjectNonceLedgerV1)> {
+    Ok((unlocked_keyring(owner)?, fresh_nonces()?))
+}
+
 fn writer_state(owner: &Identity) -> TestResult<(tempfile::TempDir, Writer)> {
     let state = private_directory()?;
-    write_mac_key(state.path())?;
-    let writer = Writer {
-        keys: unlocked_keyring(owner)?,
-        nonces: fresh_nonces()?,
-        mac_key: SubjectAppendMacKeyV1::load_or_create(state.path())?,
-    };
-    Ok((state, writer))
+    let mac_key = mac_key_in(state.path())?;
+    let (keys, nonces) = keyring_and_nonces(owner)?;
+    Ok((
+        state,
+        Writer {
+            keys,
+            nonces,
+            mac_key,
+        },
+    ))
 }
 
 fn world_with(owner_name: &'static str, with_subject_key: bool) -> TestResult<World> {
