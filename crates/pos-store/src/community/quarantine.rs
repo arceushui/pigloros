@@ -551,8 +551,7 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: CommunitySetReasonCallV1<'_>,
     ) -> Result<CommunityQuarantineReceiptV1, Error> {
-        let _call = self.enter_context()?;
-        self.set_reason_in_context(seal, context, lifecycle, metadata, call)
+        self.in_context(|this| this.set_reason_in_context(seal, context, lifecycle, metadata, call))
     }
 
     /// The call itself, inside the context's guard.
