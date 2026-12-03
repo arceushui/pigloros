@@ -65,6 +65,21 @@ pub struct CommunityCommitRecordNameV1 {
 }
 
 impl CommunityCommitRecordNameV1 {
+    /// The name of a record bound to `producer` as it stands.
+    pub(super) const fn bound(
+        magic: [u8; 4],
+        logical_digest: Hash,
+        length: u64,
+        producer: CommunityProducerBindingV1,
+    ) -> Self {
+        Self {
+            magic,
+            logical_digest,
+            length,
+            producer,
+        }
+    }
+
     /// The name of a record with the given magic, logical digest and
     /// plaintext length. A record that a native node produced is bound to
     /// that node, and every other record to the pass's closed request
@@ -76,17 +91,17 @@ impl CommunityCommitRecordNameV1 {
         length: u64,
         (producer, request_digest): (CommunityRecordProducerV1, Hash),
     ) -> Self {
-        Self {
+        Self::bound(
             magic,
             logical_digest,
             length,
-            producer: match producer {
+            match producer {
                 CommunityRecordProducerV1::Node(node) => CommunityProducerBindingV1::Native(node),
                 CommunityRecordProducerV1::Request => {
                     CommunityProducerBindingV1::Control(request_digest)
                 }
             },
-        }
+        )
     }
 }
 
@@ -149,24 +164,30 @@ impl CommunityCommitRecordsV1 {
 ///
 /// `records` and `names` are aligned by position: the candidate addresses a
 /// record by its position because two records can share a logical identity.
+/// `facts.refs` names exactly the registrations of `records`.
 ///
 /// # Errors
-/// Returns `InvalidBinding` for lists of different lengths and for refs that
-/// are not strictly ordered, and the codec refusals of the CPC1, the CAU1 and
-/// the CMI1s: a zero identity, no decision row, or more than 2,048 records.
+/// Returns `InvalidBinding` for lists of different lengths, for refs that
+/// are not the records' registrations, for a
+/// zero identity or link in the CPC1 or the CAU1, and for a name whose
+/// family does not match its record or whose logical digest is zero.
+/// Returns `BoundsExceeded` for an inventory generation with no successor,
+/// for no decision row or more than 2,048 records or rows, and for a name
+/// whose length is zero.
 pub fn build_commit_records(
     seal: &'static AuthorityTrustRootSealV1,
     facts: &CommunityCommitFactsV1,
     records: &[CommunityProtectedRecordV1],
     names: &[CommunityCommitRecordNameV1],
 ) -> Result<CommunityCommitRecordsV1, Error> {
-    if records.len() != names.len() {
+    if records.len() != names.len() || !refs_name_records(&facts.refs, records) {
         return Err(Error::InvalidBinding);
     }
     let pass_key = facts.reservation.pass_key;
+    let coordinates = (pass_key.timeline(), pass_key.generation());
     let inventory_commit_digest = community_inventory_commit_digest_v1(
-        pass_key.timeline(),
-        pass_key.generation(),
+        coordinates.0,
+        coordinates.1,
         facts.inventory_generation,
         &facts.refs,
         &[],
@@ -174,23 +195,25 @@ pub fn build_commit_records(
     let (commit, commit_digest) = commit_record(facts, inventory_commit_digest)?;
     let evidence = evidence_record(facts, records, commit_digest)?;
     let evidence_digest = evidence.digest();
-    let admissions = records
-        .iter()
-        .map(|record| record.admission(seal, facts.inventory_generation, evidence_digest))
-        .collect::<Result<Vec<_>, Error>>()?;
-    let materializations = records
+    let (admissions, materializations): (Vec<_>, Vec<_>) = records
         .iter()
         .zip(names)
-        .zip(&admissions)
-        .map(|((record, name), admission)| {
-            materialization(
-                facts.store_incarnation,
-                (pass_key.timeline(), pass_key.generation()),
-                name,
-                (record, admission.digest()),
-            )
+        .map(|(record, name)| {
+            record
+                .admission(seal, facts.inventory_generation, evidence_digest)
+                .and_then(|admission| {
+                    materialize(
+                        facts.store_incarnation,
+                        coordinates,
+                        name,
+                        (record, admission.digest()),
+                    )
+                    .map(|materialization| (admission, materialization))
+                })
         })
-        .collect::<Result<Vec<_>, Error>>()?;
+        .collect::<Result<Vec<_>, Error>>()?
+        .into_iter()
+        .unzip();
     Ok(CommunityCommitRecordsV1 {
         commit,
         commit_digest,
@@ -200,6 +223,23 @@ pub fn build_commit_records(
         admissions,
         materializations,
     })
+}
+
+/// Whether `refs` name exactly the registrations of `records`: as many refs
+/// as records, and each record's class, digest and address among them.
+fn refs_name_records(
+    refs: &[CommunityInventoryRefV1],
+    records: &[CommunityProtectedRecordV1],
+) -> bool {
+    refs.len() == records.len()
+        && records.iter().all(|record| {
+            let fields = record.registration().fields();
+            refs.iter().any(|entry| {
+                entry.artifact_class == fields.artifact_class
+                    && entry.artifact_digest == fields.artifact_digest
+                    && entry.registration_address == record.registration().address()
+            })
+        })
 }
 
 /// The CPC1 and `H(CPC1)`.
@@ -241,13 +281,7 @@ fn evidence_record(
             registration_address: record.registration().address(),
         })
         .collect();
-    object_bindings.sort_unstable_by_key(|row| {
-        (
-            row.object_address,
-            row.artifact_digest,
-            row.registration_address,
-        )
-    });
+    object_bindings.sort_unstable();
     let mut decision_rows = facts.decision_rows.clone();
     decision_rows.sort_unstable();
     decision_rows.dedup();
@@ -269,7 +303,7 @@ fn evidence_record(
 
 /// The CMI1 of one registered record: its producer, its own scope cover and
 /// horizon, and its COA1's address.
-fn materialization(
+pub(super) fn materialize(
     store_incarnation: [u8; 16],
     (timeline, generation): (TimelineId, [u8; 16]),
     name: &CommunityCommitRecordNameV1,

@@ -2,15 +2,15 @@
 //! records.
 
 use pos_core::community_lifecycle::{
-    community_inventory_commit_digest_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
-    CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
-    CommunityCommitInputV1 as CommitFields, CommunityCommitV1, CommunityDecisionRowV1,
-    CommunityInventoryRefV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1,
-    CommunityMemberSlotsV1, CommunityNativeNodeReferenceV1, CommunityPassKeyV1,
-    CommunityProducerBindingV1, CommunityRecordKindsV1, CommunityReservationInputV1,
-    CommunityReservationV1,
+    community_inventory_commit_digest_v1, CommunityArtifactAdmissionV1, CommunityArtifactKindV1,
+    CommunityArtifactOperationV1, CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1,
+    CommunityClockBoundV1, CommunityCommitInputV1 as CommitFields, CommunityCommitV1,
+    CommunityDecisionRowV1, CommunityInventoryRefV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMaterializationV1, CommunityMemberSlotsV1, CommunityNativeNodeReferenceV1,
+    CommunityPassKeyV1, CommunityProducerBindingV1, CommunityRecordKindsV1,
+    CommunityReservationInputV1, CommunityReservationV1,
 };
-use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
+use pos_core::{AuthorityTrustRootSealV1, ErasureArtifactClassV1, Hash, TimelineId};
 use ulid::Ulid;
 
 use super::{
@@ -29,6 +29,7 @@ const T: TimelineId = TimelineId::from_ulid(Ulid::from_bytes([1; 16]));
 const G: [u8; 16] = [2; 16];
 const INCARNATION: [u8; 16] = [3; 16];
 const HORIZON: u64 = 5_000_000;
+const GENERATION_HORIZON: u64 = 6_000_000;
 const OUTCOME: u64 = 4_000_000;
 const INVENTORY: u64 = 7;
 
@@ -127,7 +128,7 @@ fn facts(records: &[CommunityProtectedRecordV1]) -> Result<CommunityCommitFactsV
             reservation_sample_micros: 100,
             decision_bound_micros: 200,
         },
-        generation_horizon_micros: HORIZON,
+        generation_horizon_micros: GENERATION_HORIZON,
     })
 }
 
@@ -151,7 +152,7 @@ fn names() -> [CommunityCommitRecordNameV1; 2] {
             (CommunityRecordProducerV1::Node(node()), hash(60)),
         ),
         CommunityCommitRecordNameV1::new(
-            *b"CRR1",
+            *b"CPN1",
             hash(82),
             8,
             (CommunityRecordProducerV1::Request, hash(60)),
@@ -196,16 +197,20 @@ fn the_commit_equals_an_independent_rebuild() -> TestResult {
     Ok(())
 }
 
-/// The CAU1 is the Commit's own: its input identity is `H(CPC1)`, it has one
-/// sorted object triple per record and the decision rows sorted without the
-/// repeat.
+/// The CAU1 is the Commit's own: every field is the fact it was given, its
+/// input identity is `H(CPC1)`, it has one object triple per record in
+/// ascending order whatever the order of the records, and the decision rows
+/// are sorted without the repeat.
 #[test]
 fn the_evidence_binds_the_commit_the_objects_and_the_rows() -> TestResult {
-    let records = protected()?;
+    let mut records = protected()?;
+    records.sort_by_key(|record| std::cmp::Reverse(record.object_address()));
     let facts = facts(&records)?;
     let built = build_commit_records(&SEAL, &facts, &records, &names())?;
     let decoded = CommunityAuthorityEvidenceV1::from_canonical_cbor(built.evidence())?;
     let input = decoded.as_input();
+    assert_eq!(input.store_incarnation, INCARNATION);
+    assert!(input.timeline == T && input.generation == G);
     assert_eq!(input.input_identity, built.commit_digest());
     assert!(
         input.operation == CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(T, G, 5)?)
@@ -213,7 +218,8 @@ fn the_evidence_binds_the_commit_the_objects_and_the_rows() -> TestResult {
     assert_eq!(input.inventory_generation, INVENTORY);
     assert_eq!(input.current_premise_digest, hash(73));
     assert_eq!(input.recipient_identity_digest, hash(74));
-    assert_eq!(input.evidence_not_after_micros, HORIZON);
+    assert!(input.clock_bound == facts.clock_bound);
+    assert_eq!(input.evidence_not_after_micros, GENERATION_HORIZON);
     assert!(input.decision_rows == vec![row(10), row(20)]);
     let mut triples: Vec<_> = records
         .iter()
@@ -226,6 +232,7 @@ fn the_evidence_binds_the_commit_the_objects_and_the_rows() -> TestResult {
         })
         .collect();
     triples.sort();
+    assert_ne!(triples[0].0, records[0].object_address());
     let bound: Vec<_> = input
         .object_bindings
         .iter()
@@ -242,6 +249,56 @@ fn the_evidence_binds_the_commit_the_objects_and_the_rows() -> TestResult {
     Ok(())
 }
 
+/// A COA1 carries every binding of its record and the CAU1.
+fn assert_admission(
+    admission: &CommunityArtifactAdmissionV1,
+    record: &CommunityProtectedRecordV1,
+    evidence_digest: Hash,
+) {
+    let fields = admission.as_input();
+    let pass = record.registration().fields();
+    assert_eq!(fields.protected_object_address, record.object_address());
+    assert_eq!(fields.artifact_digest, pass.artifact_digest);
+    assert_eq!(fields.registration_address, record.registration().address());
+    assert_eq!(fields.owner_binding_digest, hash(43));
+    assert_eq!(fields.scope_cover_digest, hash(41));
+    assert_eq!(fields.evidence_not_after_micros, HORIZON);
+    assert_eq!(fields.admission_inventory_generation, INVENTORY);
+    assert_eq!(fields.authority_evidence_digest, evidence_digest);
+}
+
+/// A CMI1 carries the record's name, producer and registration and its
+/// COA1's address.
+fn assert_materialization(
+    bytes: &[u8],
+    record: &CommunityProtectedRecordV1,
+    expected: (CommunityProducerBindingV1, [u8; 4], Hash),
+    attestation: Hash,
+) -> TestResult {
+    let decoded = CommunityMaterializationV1::from_canonical_cbor(bytes)?;
+    let fields = decoded.as_input();
+    let pass = record.registration().fields();
+    assert_eq!(fields.store_incarnation, INCARNATION);
+    assert!(fields.timeline == T && fields.generation == G);
+    assert_eq!(fields.record_magic, expected.1);
+    assert_eq!(fields.logical_record_digest, expected.2);
+    assert_eq!(fields.plaintext_length, 8);
+    assert!(fields.producer == expected.0);
+    assert_eq!(fields.scope_binding_digest, hash(41));
+    assert_eq!(fields.evidence_not_after_micros, HORIZON);
+    let reference = &fields.materialization;
+    assert_eq!(reference.owner_reference, pass.owner_reference);
+    assert_eq!(reference.artifact_class, pass.artifact_class);
+    assert_eq!(reference.object_address, record.object_address());
+    assert_eq!(reference.artifact_digest, pass.artifact_digest);
+    assert_eq!(
+        reference.registration_address,
+        record.registration().address()
+    );
+    assert_eq!(reference.attestation_address, attestation);
+    Ok(())
+}
+
 /// Each record has a COA1 over the CAU1's digest and a CMI1 that names its
 /// COA1, its own scope cover and horizon, and its producer.
 #[test]
@@ -251,59 +308,90 @@ fn each_record_has_an_admission_and_a_materialization() -> TestResult {
     let built = build_commit_records(&SEAL, &facts, &records, &names())?;
     assert_eq!(built.admissions().len(), 2);
     assert_eq!(built.materializations().len(), 2);
-    let producers = [
-        CommunityProducerBindingV1::Native(node()),
-        CommunityProducerBindingV1::Control(hash(60)),
+    let expected = [
+        (
+            CommunityProducerBindingV1::Native(node()),
+            *b"CSC1",
+            hash(81),
+        ),
+        (
+            CommunityProducerBindingV1::Control(hash(60)),
+            *b"CPN1",
+            hash(82),
+        ),
     ];
-    let magics = [*b"CSC1", *b"CRR1"];
     for (index, record) in records.iter().enumerate() {
-        let admission = built.admissions()[index].as_input();
-        assert_eq!(
-            admission.registration_address,
-            record.registration().address()
-        );
-        assert_eq!(admission.admission_inventory_generation, INVENTORY);
-        assert_eq!(admission.authority_evidence_digest, built.evidence_digest());
-        let cmi =
-            CommunityMaterializationV1::from_canonical_cbor(&built.materializations()[index])?;
-        let fields = cmi.as_input();
-        assert_eq!(fields.record_magic, magics[index]);
-        assert_eq!(
-            fields.logical_record_digest,
-            hash(81 + u8::try_from(index)?)
-        );
-        assert_eq!(fields.plaintext_length, 8);
-        assert_eq!(
-            fields.materialization.object_address,
-            record.object_address()
-        );
-        assert_eq!(
-            fields.materialization.attestation_address,
-            built.admissions()[index].digest()
-        );
-        assert!(fields.producer == producers[index]);
-        assert_eq!(fields.scope_binding_digest, hash(41));
-        assert_eq!(fields.evidence_not_after_micros, HORIZON);
+        let admission = &built.admissions()[index];
+        assert_admission(admission, record, built.evidence_digest());
+        assert_materialization(
+            &built.materializations()[index],
+            record,
+            expected[index],
+            admission.digest(),
+        )?;
     }
     Ok(())
 }
 
-/// Lists of different lengths and refs out of order are refused before any
-/// record is derived.
+/// Refs that are not exactly the records' registrations are refused before
+/// any record is derived: a missing ref, and a wrong class, digest or
+/// address.
 #[test]
-fn a_misaligned_or_unordered_input_is_refused() -> TestResult {
+fn refs_that_are_not_the_registrations_are_refused() -> TestResult {
     let records = protected()?;
     let names = names();
+    let mutations: [fn(&mut Vec<CommunityInventoryRefV1>); 4] = [
+        |refs| {
+            refs.pop();
+        },
+        |refs| refs[0].artifact_class = ErasureArtifactClassV1::CausalTrace,
+        |refs| refs[0].artifact_digest = hash(90),
+        |refs| refs[0].registration_address = hash(91),
+    ];
+    for mutate in mutations {
+        let mut facts = facts(&records)?;
+        mutate(&mut facts.refs);
+        assert_eq!(
+            build_commit_records(&SEAL, &facts, &records, &names).err(),
+            Some(Error::InvalidBinding)
+        );
+    }
+    Ok(())
+}
+
+/// Lists of different lengths are refused before any record is derived.
+#[test]
+fn a_misaligned_input_is_refused() -> TestResult {
+    let records = protected()?;
     assert_eq!(
-        build_commit_records(&SEAL, &facts(&records)?, &records, &names[..1]).err(),
+        build_commit_records(&SEAL, &facts(&records)?, &records, &names()[..1]).err(),
         Some(Error::InvalidBinding)
     );
-    let mut unordered = facts(&records)?;
-    unordered.refs.reverse();
-    assert_eq!(
-        build_commit_records(&SEAL, &unordered, &records, &names).err(),
-        Some(Error::InvalidBinding)
-    );
+    Ok(())
+}
+
+/// A name whose family is not its record's class, or whose digest or length
+/// is zero, has no CMI1.
+#[test]
+fn a_name_that_cannot_materialize_is_refused() -> TestResult {
+    let records = protected()?;
+    let facts = facts(&records)?;
+    let producer = (CommunityRecordProducerV1::Request, hash(60));
+    let cases = [
+        (*b"CRR1", hash(82), 8, Error::InvalidBinding),
+        (*b"CPN1", Hash::zero(), 8, Error::InvalidBinding),
+        (*b"CPN1", hash(82), 0, Error::BoundsExceeded),
+    ];
+    for (magic, digest, length, expected) in cases {
+        let names = [
+            names().into_iter().next().ok_or("name")?,
+            CommunityCommitRecordNameV1::new(magic, digest, length, producer),
+        ];
+        assert_eq!(
+            build_commit_records(&SEAL, &facts, &records, &names).err(),
+            Some(expected)
+        );
+    }
     Ok(())
 }
 
