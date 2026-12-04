@@ -200,7 +200,8 @@ EXECUTE_CASES = {
     "nonzero-exit": ("UnavailableAfterAdmission", "8", "Failed with result 'exit-code'."),
     "signal": ("UnavailableAfterAdmission", "8", "Failed with result 'signal'."),
     "straggler": ("Completed", None, "Deactivated successfully."),
-    "cancelled": ("Cancelled", "1", "Deactivated successfully."),
+    # KillSignal=SIGKILL makes systemd report a daemon-requested stop as signal.
+    "cancelled": ("Cancelled", "1", "Failed with result 'signal'."),
     "runtime-timeout": ("UnavailableAfterAdmission", "6", "Failed with result 'timeout'."),
 }
 DAEMON_CASES = (*EXECUTE_CASES, "provider-death")

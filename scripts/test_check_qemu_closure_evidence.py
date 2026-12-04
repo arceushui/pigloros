@@ -620,6 +620,7 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
                   .replace("events\t11,12", "events\t11,12,1")
                   .replace(f"output\t6\t{D1}\n", f"raw\tsau1\t2\t{D1}\n"))
         report += "cancel\tcancelled-and-cleaned\n"
+        journal = journal.replace("Deactivated successfully.", "Failed with result 'signal'.")
         raw["sau1-2"] = b"sau1-2"
         raw["tme2"] = encode_tme2_fixture({(13,): [0, 1, 0], (14,): 5, (26,): 1, (28,): None})
     if case == "pre-release-input":
@@ -1734,6 +1735,16 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.EvidenceError, "no matching authenticated cancel result"):
             self.verdict(change=lambda files: files.update({
                 path: files[path].replace("cancel\tcancelled-and-cleaned\n", ""),
+            }))
+
+    def test_the_cancelled_fixture_requires_systemds_sigkill_result(self):
+        path = "guest/daemon/cancelled/attempt-journal"
+        self.assertEqual(
+            self.verdict()["provider_runtime"]["cancelled"]["execution"]["outcome"], "Cancelled")
+        with self.assertRaisesRegex(checker.EvidenceError, "no Failed with result 'signal' line"):
+            self.verdict(change=lambda files: files.update({
+                path: files[path].replace(
+                    "Failed with result 'signal'.", "Deactivated successfully.")
             }))
 
     def test_a_manager_start_line_contradicts_a_pre_release_input_failure(self):
