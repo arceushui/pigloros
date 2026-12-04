@@ -651,15 +651,15 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         runtime_log = (
             f"[ 109.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Main process exited, code=killed, status=9/KILL\n"
             f"[ 109.1] {HOST} systemd[1]: piglor-sandbox-runtime.service: Failed with result 'signal'.\n"
-            f"[ 110.0] {HOST} piglor-sandbox-runtime[820]: retired held attempt unit "
-            "pigloros-attempt-0123456789abcdef0123456789abcdef.service\n"
             + RUNTIME_LOG
         )
         recovery = {
             f"{base}/recovery-status": "0\n",
             f"{base}/recovery-state": "MainPID=820\nActiveState=active\nSubState=running\nResult=success\n",
             **{f"{base}/{name}": "" for name in ("recovery-unit", "recovery-cgroup",
-                                                "recovery-mounts", "recovery-attempt-files", "recovery-stderr")},
+                                                "recovery-mounts", "recovery-attempt-files")},
+            f"{base}/recovery-stderr": "retired held attempt unit "
+            "pigloros-attempt-0123456789abcdef0123456789abcdef.service\nrecovered\n",
         }
     if case == "straggler":
         recovery = {f"{base}/straggler-processes": ""}
@@ -1780,11 +1780,8 @@ class EvidenceTests(unittest.TestCase):
         for record in ("recovery-unit", "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"):
             with self.subTest(record=record), self.assertRaisesRegex(checker.EvidenceError, record):
                 self.verdict(change=lambda files: files.update({f"{base}/{record}": "present\n"}))
-        log = f"{base}/runtime-log"
         with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring"):
-            self.verdict(change=lambda files: files.update({
-                log: re.sub(r"^.*retired held attempt unit.*\n", "", files[log], flags=re.M)
-            }))
+            self.verdict(change=lambda files: files.update({f"{base}/recovery-stderr": "recovered\n"}))
         with self.assertRaisesRegex(checker.EvidenceError, "did not restart and reach READY"):
             self.verdict(change=lambda files: files.update({f"{base}/recovery-status": "1\n"}))
 

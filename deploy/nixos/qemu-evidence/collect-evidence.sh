@@ -305,7 +305,7 @@ recover_fixture_runtime() { # DIR BINARY
   : >"$1/recovery-cgroup"
   : >"$1/recovery-mounts"
   : >"$1/recovery-attempt-files"
-  pos-sandboxd-conformance recover-endpoints 2>"$1/recovery-stderr" || status=$?
+  pos-sandboxd-conformance recover-endpoints "${attempt}" 2>"$1/recovery-stderr" || status=$?
   if [[ $status == 0 ]]; then
     start_runtime "$2" 2>>"$1/recovery-stderr" || status=$?
   fi

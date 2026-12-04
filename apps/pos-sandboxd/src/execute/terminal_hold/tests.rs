@@ -22,7 +22,7 @@ use std::sync::{
 
 const LIMIT: Duration = Duration::from_secs(10);
 const GRACE: Duration = Duration::from_secs(6);
-const PAUSED_LIMIT: Duration = Duration::from_mins(2);
+const READ_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum Finish {
@@ -1007,9 +1007,7 @@ async fn a_settled_timeout_binds_the_original_running_witness_and_stop_post_capt
     Ok(())
 }
 
-// Virtual time advances whenever the runtime is idle, including while a blocking kernel read is
-// still in flight, so the 26 s margin and PAUSED_LIMIT bound that read on the real clock too.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_enforcement(
 ) -> TestResult {
     let TerminalFixture {
@@ -1027,7 +1025,7 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
         .await?
         .ok_or("the manager did not supply a running witness")?;
     let release_witness = running;
-    let enforcement = Instant::now() + Duration::from_secs(26);
+    let enforcement = Instant::now() + Duration::from_secs(1);
     let cancel = AttemptCancel::new();
     let (_proxy_failure, proxy_failed) = tokio::sync::watch::channel(false);
     let (_kill_failure, kill_failed) = tokio::sync::watch::channel(false);
@@ -1051,9 +1049,9 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
         call: Duration::from_secs(1),
         running: Some(release_witness),
     };
-    let start_stop_post = async { processes.finish_after_main_kill(PAUSED_LIMIT).await };
+    let start_stop_post = async { processes.finish_after_main_kill(READ_LIMIT).await };
     let release_control_pid = async {
-        control_pid_gate.wait_until_entered(PAUSED_LIMIT).await?;
+        control_pid_gate.wait_until_entered(READ_LIMIT).await?;
         tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
         control_pid_gate.release();
         Ok::<_, std::io::Error>(())
@@ -1170,26 +1168,14 @@ async fn a_failed_local_proxy_forfeits_capture_and_kills_the_unit() -> TestResul
 }
 
 #[tokio::test]
-async fn a_stalled_adapter_channel_read_fails_the_settlement_at_its_deadline() -> TestResult {
+async fn a_silent_adapter_channel_cannot_hold_the_settlement() -> TestResult {
     let run = Box::pin(run_supervisor(Finish::AdapterReadStalls, INVOCATION)).await?;
     assert!(run.completed_at < run.started_at + LIMIT);
-    assert!(run.cgroup_killed);
-    assert!(!run.unpinned);
-    let Err(failure) = run.execution else {
-        return Err("a stalled adapter read cannot produce terminal evidence".into());
-    };
-    let ExecuteError::TerminalCapture(error) = failure.error else {
-        return Err("the owner did not fail the settlement".into());
-    };
-    assert!(matches!(
-        error.downcast_ref::<TerminalCaptureError>(),
-        Some(TerminalCaptureError::Deadline)
-    ));
-    assert!(failure
-        .evidence
-        .ok_or("release evidence was lost")?
-        .terminal()
-        .is_none());
+    assert!(!run.cgroup_killed);
+    assert!(run.unpinned);
+    let execution = run.execution?;
+    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    assert!(execution.evidence.terminal().is_some());
     Ok(())
 }
 

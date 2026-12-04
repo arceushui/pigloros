@@ -1010,13 +1010,20 @@ async fn qualified_start_submits_and_records_the_exact_stop_post_properties(
         .take()
         .ok_or("manager did not observe StartTransientUnit")?;
     assert_eq!(call.property_names.len(), EXPECTED_PROPERTY_SHAPE.len());
-    let terminal_properties_start = EXPECTED_PROPERTY_SHAPE.len() - 2;
+    let terminal_properties_start = EXPECTED_PROPERTY_SHAPE.len() - 5;
     assert_eq!(
-        &call.property_names[terminal_properties_start..],
-        ["ExecStopPost", "TimeoutStopUSec"]
+        &call.property_names[terminal_properties_start - 1..],
+        [
+            "ExecStart",
+            "ExecStopPost",
+            "TimeoutStopUSec",
+            "StandardInputFileDescriptor",
+            "StandardOutputFileDescriptor",
+            "StandardErrorFileDescriptor",
+        ]
     );
     assert_eq!(
-        &call.property_signatures[terminal_properties_start..],
+        &call.property_signatures[terminal_properties_start..terminal_properties_start + 2],
         ["a(sasb)", "t"]
     );
     let rqe1 = started.requested_configuration_evidence([0x42; 16], [0x61; 32])?;
@@ -1133,9 +1140,13 @@ async fn qualified_execution_keeps_an_unverified_start_without_releasing(
         .take()
         .ok_or("manager did not receive the qualified submission")?;
     assert_eq!(call.unit_name, unit);
-    assert!(call
-        .property_names
-        .ends_with(&["ExecStopPost".to_owned(), "TimeoutStopUSec".to_owned()]));
+    assert!(call.property_names.ends_with(&[
+        "ExecStopPost".to_owned(),
+        "TimeoutStopUSec".to_owned(),
+        "StandardInputFileDescriptor".to_owned(),
+        "StandardOutputFileDescriptor".to_owned(),
+        "StandardErrorFileDescriptor".to_owned(),
+    ]));
     assert_eq!(
         *calls.lock().map_err(|error| error.to_string())?,
         [

@@ -1643,10 +1643,8 @@ def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: 
     )
     if killed is None:
         raise EvidenceError("systemd did not report the provider's SIGKILL exit")
-    retired = re.search(
-        rf"^\[[^\]]+\] \S+ \S+: retired held attempt unit {re.escape(unit)}$", log[killed.end():], re.M)
-    if retired is None:
-        raise EvidenceError("the recovered provider did not record retiring the held attempt unit")
+    if f"retired held attempt unit {unit}" not in evidence.text(f"{base}/recovery-stderr").splitlines():
+        raise EvidenceError("the restart recovery did not record retiring the held attempt unit")
     state = properties(evidence, f"{base}/recovery-state")
     restarted = state.get("MainPID", "")
     if (evidence.line(f"{base}/recovery-status") != "0" or not restarted.isdigit()

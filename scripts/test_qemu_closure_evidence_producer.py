@@ -484,7 +484,7 @@ class ProducerShellTests(unittest.TestCase):
         ]), COLLECTOR)
 
         steps = calls.read_text().splitlines()
-        cleanup = steps.index("pos-sandboxd-conformance recover-endpoints")
+        cleanup = steps.index("pos-sandboxd-conformance recover-endpoints 01010101010101010101010101018000")
         restart = next(index for index, step in enumerate(steps) if step.startswith("systemd-run "))
         self.assertLess(cleanup, restart, steps)
         self.assertEqual((case / "recovery-status").read_text(), "0\n")
@@ -510,7 +510,7 @@ class ProducerShellTests(unittest.TestCase):
         ]), COLLECTOR)
 
         self.assertEqual(calls.read_text().splitlines(),
-                         ["pos-sandboxd-conformance recover-endpoints"])
+                         ["pos-sandboxd-conformance recover-endpoints 01010101010101010101010101018000"])
         self.assertEqual((case / "recovery-status").read_text(), "18\n")
 
     def test_daemon_case_records_what_the_checker_judges_in_order(self):

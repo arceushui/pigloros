@@ -246,10 +246,7 @@ fn the_first_argument_selects_the_mode() {
     for (first, mode) in [
         ("stage", Some(Mode::Synchronous(SynchronousMode::Stage))),
         ("execute", Some(Mode::Synchronous(SynchronousMode::Execute))),
-        (
-            "recover-endpoints",
-            Some(Mode::Synchronous(SynchronousMode::RecoverEndpoints)),
-        ),
+        ("recover-endpoints", Some(Mode::RecoverEndpoints)),
         ("terminal-i13", Some(Mode::TerminalI13)),
         ("image.raw", None),
         ("Stage", None),
