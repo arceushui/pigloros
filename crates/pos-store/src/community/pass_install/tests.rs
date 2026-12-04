@@ -386,6 +386,8 @@ fn a_reinstallation_is_refused_while_a_pass_is_unresolved() -> Fallible<()> {
         reserved: crate::community::CommunityReservedPassV1 {
             reservation,
             cbq1_digest: hash(6),
+            csb1_digest: hash(0x86),
+            cpv1_digest: hash(0x87),
             quote_maxima: [1, 2, 3],
             trace_rows: 2,
             members: Vec::new(),

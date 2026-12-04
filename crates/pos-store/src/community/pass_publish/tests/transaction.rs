@@ -30,7 +30,9 @@ use pos_core::{ErasureArtifactClassV1, Hash, Seq, TimelineId};
 use super::super::super::pass_commit::{
     build_commit_records, CommunityCommitFactsV1, CommunityCommitRecordsV1,
 };
-use super::super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassStatusV1};
+use super::super::super::pass_record::{
+    CommunityPassMemberDigestsV1, CommunityPassStatusV1, CommunityReservedPassV1,
+};
 use super::super::super::pass_transaction::{community_commit_selection_v1, minted_state_ref};
 use super::super::super::private_hash::private_digest;
 use super::super::super::protection::{
@@ -444,15 +446,12 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
     let operation = CommunityArtifactOperationV1::Pass(reservation.pass_key);
 
     let parts = sealed_parts(spec, (&reservation, incarnation), profile_digest, &members)?;
-    let (view, batch, copies) = domain_parts(
-        domain,
-        (generation, operation, members.len()),
-        (parts.root.1, parts.quote.1, parts.sealed.1),
-    )?;
+    let (view, batch, copies) =
+        domain_parts(domain, (generation, operation, members.len()), &parts)?;
     let mut presented = Presented {
         quote: parts.quote.0,
-        scope: parts.scope,
-        provenance: parts.provenance,
+        scope: parts.scope.0,
+        provenance: parts.provenance.0,
         sealed: parts.sealed.0,
         bundle: parts.bundle,
         root: parts.root.0,
@@ -486,8 +485,8 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
 /// The encodings a Commit presents that do not depend on the domain.
 struct SealedParts {
     quote: Encoded,
-    scope: Vec<u8>,
-    provenance: Vec<u8>,
+    scope: Encoded,
+    provenance: Encoded,
     progress: Vec<Vec<u8>>,
     host: Vec<u8>,
     head: Vec<u8>,
@@ -563,17 +562,17 @@ type DomainParts = (
 fn domain_parts(
     domain: &mut MemoryCommunityDomainV1,
     (generation, operation, members): ([u8; 16], CommunityArtifactOperationV1, usize),
-    (root_digest, quote_digest, sealed_digest): (Hash, Hash, Hash),
+    parts: &SealedParts,
 ) -> Fallible<DomainParts> {
     let view = current_view(domain, generation)?;
     let batch = CommunityArtifactBatchV1::assembled_for_test(
         (target(), generation),
         records(generation, operation, members)?,
-        Some(root_digest),
+        Some(parts.root.1),
         vec![hash(0x78)],
     );
     let copies = copy_rows(operation, generation)?;
-    seal_pass_record(domain, quote_digest, sealed_digest)?;
+    seal_pass_record(domain, parts)?;
     Ok((view, batch, copies))
 }
 
@@ -585,7 +584,7 @@ fn documents(
     spec: &Spec,
     (incarnation, generation, operation): ([u8; 16], [u8; 16], CommunityArtifactOperationV1),
     profile_digest: Hash,
-) -> Fallible<(Encoded, Vec<u8>, Vec<u8>)> {
+) -> Fallible<(Encoded, Encoded, Encoded)> {
     let quote = CommunityBudgetQuoteV1::new(CommunityBudgetQuoteInputV1 {
         timeline: target(),
         generation,
@@ -624,8 +623,8 @@ fn documents(
     })?;
     Ok((
         (quote.to_canonical_cbor().to_vec(), quote.digest()),
-        scope.to_canonical_cbor().to_vec(),
-        provenance.to_canonical_cbor().to_vec(),
+        (scope.to_canonical_cbor().to_vec(), scope.digest()),
+        (provenance.to_canonical_cbor().to_vec(), provenance.digest()),
     ))
 }
 
@@ -789,18 +788,17 @@ fn default_effects() -> CommunityCommitEffectsV1 {
     }
 }
 
-/// Latch the pass Sealed over the quote and sealed result.
-fn seal_pass_record(
-    domain: &mut MemoryCommunityDomainV1,
-    quote_digest: Hash,
-    sealed_digest: Hash,
-) -> TestResult {
+/// Latch the pass Sealed over the presented quote, scope binding, provenance
+/// and sealed result, as the Reserve and Seal leave it.
+fn seal_pass_record(domain: &mut MemoryCommunityDomainV1, parts: &SealedParts) -> TestResult {
     let record = domain
         .pass_records
         .get_mut(&(target(), OPERATION))
         .ok_or("record")?;
-    record.reserved.cbq1_digest = quote_digest;
-    record.sealed_result_digest = Some(sealed_digest);
+    record.reserved.cbq1_digest = parts.quote.1;
+    record.reserved.csb1_digest = parts.scope.1;
+    record.reserved.cpv1_digest = parts.provenance.1;
+    record.sealed_result_digest = Some(parts.sealed.1);
     record.status = CommunityPassStatusV1::Sealed;
     Ok(())
 }
@@ -1230,6 +1228,33 @@ fn presented_records_that_do_not_agree_are_refused() -> TestResult {
         .reserved
         .cbq1_digest = hash(0x98);
     assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+
+    let presented = build(&mut case, &standard)?;
+    assert_eq!(refused(&case, &presented), None);
+    set_record_digest(&mut case, |reserved| &mut reserved.csb1_digest)?;
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+
+    let presented = build(&mut case, &standard)?;
+    assert_eq!(refused(&case, &presented), None);
+    set_record_digest(&mut case, |reserved| &mut reserved.cpv1_digest)?;
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+    Ok(())
+}
+
+/// Change one digest of the pass record, leaving every presented record
+/// untouched.
+fn set_record_digest(
+    case: &mut Case<'_>,
+    field: fn(&mut CommunityReservedPassV1) -> &mut Hash,
+) -> TestResult {
+    let record = case
+        .domain
+        .world
+        .domain
+        .pass_records
+        .get_mut(&(target(), OPERATION))
+        .ok_or("record")?;
+    *field(&mut record.reserved) = hash(0x98);
     Ok(())
 }
 
