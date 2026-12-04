@@ -798,7 +798,7 @@ fn the_commit_set_adds_only_the_pass_keys_to_the_live_key_demand() -> TestResult
     let mut port = scoped_port();
     let due = plan_due(&port, installation(&profile), fixture.view())?;
     let run = |port: &Port| due.quote(port, &steps, reused);
-    port.live_keys = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - 5;
+    port.live_keys = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - 6;
     let keys = run(&port)?.demand().keys();
     assert_eq!(
         keys,

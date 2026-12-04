@@ -304,10 +304,10 @@ pub struct CommunityPassDemandV1 {
     failure_reserve: u64,
 }
 
-/// The pass's own store keys: the metadata key, the `ExecutionState` `H_g`
-/// cohort, the CED1/CEB1 `H_r` cohort (ADR-129 revision 13, R13.2(3)) and
-/// the Measurement cohort, counted apart before Reserve (R11.1(3), (6)).
-const PASS_STATE_KEYS: u64 = 4;
+/// The pass's own store keys: the metadata key, the failure cohort, the
+/// `ExecutionState` `H_g` cohort, the CED1/CEB1 `H_r` cohort and the
+/// Measurement cohort, counted apart before Reserve.
+const PASS_STATE_KEYS: u64 = 5;
 
 /// The pass's per-pass objects outside its members: CED1 and CEB1.
 const PASS_STATE_OBJECTS: u64 = 2;
