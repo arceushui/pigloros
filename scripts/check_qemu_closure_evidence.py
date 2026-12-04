@@ -104,6 +104,7 @@ PROVENANCE_FILES = (
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key",
     "deploy/sysctl.d/60-piglor-sandbox.conf",
+    "crates/pos-conformance/tests/vectors/provider-cases-v1.json",
 )
 COLLECTOR_PROGRAM = "bin/piglor-qemu-evidence"
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -167,7 +168,7 @@ GUEST_FILES = {
     "detect-virt-container", "container-markers", "proc-cmdline", "kernel-config",
     "kernel-log", "proc-keys", "builtin-trusted-keys", "verity-d", "mountfsd-units",
     "mountfsd-service-properties", "mountfsd-socket-properties", "manager-environment",
-    "pid1-namespaces", "cases", "network", "daemon",
+    "pid1-namespaces", "cases", "network", "daemon", "provider-cases",
 }
 DRIVER_CASES = ("positive", "tampered", "wrong-key", "verity-d")
 MOUNTED_CASES = ("positive", "tampered")
