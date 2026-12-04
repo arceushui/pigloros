@@ -53,7 +53,7 @@ async fn host_read(
     timeline_of: fn(TimelineId) -> TimelineId,
 ) -> TestResult<Read> {
     let (host, timeline, _directory) = sqlite_host(owner)?;
-    let permit = ConsentAuthority::new().serving_append_permit()?;
+    let permit = ConsentAuthority::new_with_permit().1;
     let executor = StoreExecutor::new_with_erasure_host(host, permit)?;
     let read = executor
         .read_consent_history(timeline_of(timeline), bounds())
