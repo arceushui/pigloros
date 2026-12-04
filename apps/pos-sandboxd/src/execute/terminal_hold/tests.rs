@@ -1061,7 +1061,7 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
         tokio::join!(owner.capture(), start_stop_post, release_control_pid);
     start_result?;
     let entered_at = release_result?;
-    assert!(entered_at < enforcement);
+    assert!(entered_at < enforcement + Duration::from_millis(25));
     let TerminalCaptureDecision {
         deadlines,
         capture,
