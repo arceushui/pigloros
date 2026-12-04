@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use pos_core::community_lifecycle::{
     community_prepared_input_set_digest_v1, CommunityGenerationIdsV1, CommunityGraphCountsV1,
-    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1, CommunityPassGraphTermsV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
+    CommunityNativeNodeReferenceV1, CommunityPassFrontierV1, CommunityPassGraphTermsV1,
     CommunityPassKeyV1, CommunityProfileRetentionV1, CommunityQuarantineReasonEvidenceV1,
     CommunityQuarantineReasonV1, CommunityReservationInputV1, CommunityReservationRequestInputV1,
     CommunityReservationRequestV1, CommunityScopeMemberV1, CommunitySelectionInputV1,
@@ -18,8 +19,8 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::store::EventStore;
 use pos_core::{
-    AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureContainmentGateV1, EventDraft, Hash,
-    Kind, Seq, TimelineId, TimelineMeta,
+    AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureArtifactClassV1,
+    ErasureContainmentGateV1, EventDraft, Hash, Kind, Seq, TimelineId, TimelineMeta,
 };
 use ulid::Ulid;
 
@@ -218,6 +219,7 @@ fn pass_state() -> CommunityPassStateV1 {
             artifact_bytes: 6,
         },
         closure: std::iter::once(hash(1)).collect(),
+        registrations: std::collections::BTreeSet::new(),
         observations: BTreeMap::new(),
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::new(),
@@ -433,7 +435,20 @@ fn commit_input() -> CommunityCommitInputV1 {
         observation: Some(reference()),
         bound_rows: 20,
         scope_rows: vec![(hash(70), vec![scope_row()])],
+        registration_closure: vec![hash(80), hash(81)],
+        head_ref: head_ref(),
         host_tick: 9,
+    }
+}
+
+fn head_ref() -> CommunityMaterializationReferenceV1 {
+    CommunityMaterializationReferenceV1 {
+        owner_reference: hash(90),
+        artifact_class: ErasureArtifactClassV1::TimelineReplay,
+        object_address: hash(91),
+        artifact_digest: hash(92),
+        registration_address: hash(93),
+        attestation_address: hash(94),
     }
 }
 
@@ -739,11 +754,28 @@ fn a_commit_replaces_the_entry_and_advances_the_state() -> TestResult {
     let staged = domain.stage_reserve(input()?)?;
     domain.apply_reserve(&SEAL, staged)?;
 
+    domain
+        .pass_states
+        .get_mut(&id(1))
+        .ok_or("state")?
+        .registrations
+        .insert(hash(79));
     let staged = domain.stage_commit(commit_input())?;
     // Staging changes nothing.
     assert_eq!(pending(&domain), Some((40, 20)));
+    assert_eq!(domain.registration_closure(id(1)), vec![hash(79)]);
+    assert!(domain.agreed_view(id(1)).is_none());
     domain.apply_commit(&SEAL, staged)?;
     assert_eq!(pending(&domain), None);
+    assert_eq!(domain.registration_closure(id(1)), vec![hash(80), hash(81)]);
+    let view = domain.agreed_view(id(1)).ok_or("selected view")?;
+    let pass_key = domain
+        .pass_reservation(id(1), OPERATION)
+        .ok_or("reservation")?
+        .pass_key;
+    assert_eq!(view.head_digest, hash(31));
+    assert!(view.head_ref == head_ref());
+    assert!(view.frontier == CommunityPassFrontierV1::Committed(pass_key));
     assert_eq!(domain.control_operations(id(1), GENERATION), 1 + 3);
     assert_eq!(domain.retained_pass_outcomes(id(1), GENERATION), 1);
     let expected = sum(sum(counts(100), counts(10)), counts(1000));

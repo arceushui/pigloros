@@ -1546,10 +1546,30 @@ fn a_cut_with_events_publishes_its_cohort_keys_and_the_quoted_count() -> TestRes
         let publication = publication(&case.profile, &case.policy);
         let domain = &mut case.domain.world.domain;
         let (before, held) = (snapshot(domain), registered(domain)?);
+        let key = staged.key;
+        let seeded = domain.pass_states[&key.0].registrations.clone();
         domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation))?;
         // The failure cohort key joins the materialization's keys.
         assert_eq!(domain.keys.len() as u64, before.0 as u64 + 1 + keys);
         assert_eq!(registered(domain)?, held + rows_published);
+        let published: Vec<Hash> = domain.reserve_publications[&key]
+            .admissions
+            .iter()
+            .map(|admission| admission.as_input().registration_address)
+            .collect();
+        assert!(!published.is_empty());
+        let known = &domain.pass_states[&key.0].registrations;
+        assert!(seeded.is_subset(known));
+        assert!(published.iter().all(|address| known.contains(address)));
+        assert_eq!(known.len(), seeded.len() + published.len());
+        // An Abort keeps the observation for a later pass to retain.
+        case.domain
+            .world
+            .domain
+            .end_live_call(&SEAL, target(), OPERATION);
+        abort(&mut case)??;
+        let kept = case.domain.world.domain.registration_closure(key.0);
+        assert!(published.iter().all(|address| kept.contains(address)));
     }
     Ok(())
 }
@@ -3184,7 +3204,7 @@ fn a_cmi1_producer_is_the_batchs_identity_and_node() -> TestResult {
 
 /// The protection IDs of the cohort keys a minting Reserve over a cut with Events
 /// published.
-fn published_key_ids(
+pub(super) fn published_key_ids(
     case: &mut Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
 ) -> Fallible<Vec<[u8; 16]>> {

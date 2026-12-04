@@ -166,7 +166,7 @@ fn rejects_outer_header_substitution_and_wrong_types() -> TestResult {
 fn rejects_wrong_nested_use_event_type_and_schema() -> TestResult {
     for (index, value) in [
         (6, Value::Integer(1.into())),
-        (10, Value::Text("consent.granted.v2".into())),
+        (10, Value::Text("consent.unknown.v1".into())),
         (11, Value::Integer(2.into())),
     ] {
         let mut values = inner()?;
