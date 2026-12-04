@@ -738,6 +738,17 @@ impl MemoryCommunityDomainV1 {
         }
     }
 
+    /// The pass committed: its metadata key takes only the `Disposed` CCI1s
+    /// of the adoption.
+    pub(in crate::community) fn close_pass_metadata_key_for_disposal(
+        &mut self,
+        protection_id: [u8; 16],
+    ) {
+        if let Some(vault) = self.keys.get_mut(&protection_id) {
+            vault.close_for_disposal();
+        }
+    }
+
     /// The pass is terminal: its metadata key never encrypts again.
     pub(in crate::community) fn close_pass_metadata_key(&mut self, protection_id: [u8; 16]) {
         if let Some(vault) = self.keys.get_mut(&protection_id) {

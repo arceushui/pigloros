@@ -8,6 +8,8 @@
 //! (ADR-133). Nothing here exposes raw keys, material,
 //! records, State or the backing store.
 
+#[cfg(target_os = "linux")]
+mod adoption;
 mod attestation;
 mod context_guard;
 #[cfg(target_os = "linux")]
@@ -49,6 +51,8 @@ mod sealer;
 mod store_domain;
 mod vault;
 
+#[cfg(target_os = "linux")]
+pub use adoption::{CommunityAdoptedMemberV1, CommunityAdoptionV1};
 pub use context_guard::ContextCallV1;
 pub use extractor::{
     prepare_community_artifact_batch_v1, prepare_community_pass_control_batch_v1,
