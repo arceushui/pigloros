@@ -24,8 +24,8 @@ use pos_core::{
     store::{EventStore, PurgeOutcome},
     AuthorityCommitOutcomeV1, AuthorityMutationPermitV1, AuthorityPersistenceBindingV1,
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, CapabilityGrantV1,
-    CapabilityRevocationV1, ConsentAuthority, ConsentGrantedV1, CoreError,
-    ErasureContainmentGateV1, Hash, PersistedAuthorityV1, PipelineAdmissionBasisV1,
+    CapabilityRevocationV1, ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantedV1,
+    CoreError, ErasureContainmentGateV1, Hash, PersistedAuthorityV1, PipelineAdmissionBasisV1,
     PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
     PipelineOutcomeV1, Timeline,
 };
@@ -1176,7 +1176,7 @@ fn public_branch_guards_reject_protected_history_and_invalid_capabilities() {
         ))
     ));
 
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let protected_token = authority.record_grant_on_timeline(protected_timeline.id(), &grant(true));
     let mut missing_timeline_store = gated_memory_store();
     assert!(matches!(
@@ -1221,7 +1221,7 @@ fn public_branch_guards_reject_protected_history_and_invalid_capabilities() {
 
 #[test]
 fn protected_result_export_and_faulted_projection_fail_closed() {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let directory = tempfile::tempdir().test_ok();
     let store_config = StoreConfig::Sqlite {
         path: directory
@@ -1267,7 +1267,7 @@ fn protected_result_export_and_faulted_projection_fail_closed() {
         )))
     ));
 
-    let fault_authority = ConsentAuthority::new();
+    let fault_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let mut faulted = boundary_experiment("protected-projection-fault", BoundaryDriver::Fails)
         .with_consent_authority(fault_authority.clone())
         .start()
@@ -1304,7 +1304,7 @@ fn protected_result_export_succeeds_with_a_durable_authority() {
             .to_string_lossy()
             .into_owned(),
     };
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let experiment = hosted_experiment(ExperimentConfig {
         name: "protected-result-export-success".to_owned(),
         stop: StopCondition::MaxTicks(1),
@@ -1351,7 +1351,7 @@ fn protected_session_fork_succeeds_from_a_durable_timeline() {
             .to_string_lossy()
             .into_owned(),
     };
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let experiment =
         host.forkable_experiment_with_store("protected-session-fork", vec![], vec![], store_config);
     let session = experiment
@@ -1381,7 +1381,7 @@ fn protected_session_fork_succeeds_from_a_durable_timeline() {
 
 #[test]
 fn public_branch_with_token_and_durable_session_boundaries_are_reachable() {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let mut store = gated_memory_store();
     let timeline = store.create_timeline("public-branch-success").test_ok();
     let token = authority.record_grant_on_timeline(
@@ -1424,7 +1424,7 @@ fn durable_session_reads_appends_empty_boundaries_and_revocations() {
     let plugin = InterventionPlugin {
         id: PluginId::new(),
     };
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let subject = EntityId::new();
     let mut experiment = hosted_experiment(ExperimentConfig {
         name: "durable-session-boundaries".to_owned(),
@@ -1599,7 +1599,7 @@ fn live_boundaries_are_atomic_byte_stable_and_provider_free_on_replay() {
         ],
     );
     let adapter = SharedMemoryAdapter::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let mut session = adapter
         .gate_experiment(experiment.with_consent_authority(authority.clone()))
         .start_with_store(Box::new(adapter.clone()))
@@ -1737,7 +1737,7 @@ fn append_fault_commits_neither_pair_nor_tick_and_fresh_session_recovers() {
     let accepted_response = accepted_response_bytes(0, CONFIDENCE);
     let adapter = SharedMemoryAdapter::new();
     adapter.fail_next_append();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let (experiment, failed_calls, failed_tick) = host.experiment(
         "agent-provider-replay-fault",
         vec![response_attempt(&accepted_response)],

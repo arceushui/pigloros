@@ -825,25 +825,13 @@ pub struct ConsentAuthority {
 
 static NEXT_CONSENT_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
 
-impl Default for ConsentAuthority {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ConsentAuthority {
-    /// Create a host-owned authority with private capability session state.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_origin(ConsentAuthorityOriginV1::Unshared)
-    }
-
     /// Create a host-owned authority with an explicit origin.
     ///
     /// A `Leased` origin needs a lease generation, which only test-support
     /// builds can construct.
     #[must_use]
-    pub fn with_origin(origin: ConsentAuthorityOriginV1) -> Self {
+    pub fn new(origin: ConsentAuthorityOriginV1) -> Self {
         Self {
             authority_id: NEXT_CONSENT_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed),
             active: Arc::new(Mutex::new(HashMap::new())),
@@ -1748,7 +1736,7 @@ mod tests {
 
     #[test]
     fn location_validation_requires_a_subject_session() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         assert_eq!(
             authority.validate_location_subject_on_timeline(
                 TimelineId::new(),
@@ -1762,7 +1750,7 @@ mod tests {
 
     #[test]
     fn location_validation_matches_timeline_and_subject() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let grant = sample_granted();
         let timeline = TimelineId::new();
         let _token = authority.record_grant_on_timeline(timeline, &grant);
@@ -2236,7 +2224,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn token_from_grant_starts_with_max_fence_seq() {
         let g = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (_, token) = record_test_grant(&authority, &g);
         assert!(token.is_valid_at(u64::MAX - 1));
         assert!(!token.is_valid_at(u64::MAX));
@@ -2254,7 +2242,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn token_policy_accessors_and_success_boundaries_preserve_grant() {
         let timeline = TimelineId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut grant = sample_granted();
         grant.modalities = MODALITY_PERSONA;
         grant.min_geo_resolution = 0;
@@ -2326,7 +2314,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn token_is_valid_before_fence_seq() {
         let g = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (_, token) = record_test_grant(&authority, &g);
         assert!(token.is_valid_at(0));
         assert!(token.is_valid_at(u64::MAX - 1));
@@ -2336,7 +2324,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn token_is_invalid_at_or_after_fence_seq() {
         let g = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (_, mut token) = record_test_grant(&authority, &g);
         let mut revocation = sample_revoked(&g);
         revocation.fence_seq = 100;
@@ -2350,7 +2338,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn matching_revocation_only_tightens_a_token_fence() {
         let grant = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (_, mut token) = record_test_grant(&authority, &grant);
         let revocation = sample_revoked(&grant);
         assert!(token.invalidate_with(&revocation).is_ok());
@@ -2367,7 +2355,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn nonmatching_revocation_is_not_applied() {
         let grant = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (_, mut token) = record_test_grant(&authority, &grant);
         let mut revocation = sample_revoked(&grant);
         revocation.grant_seq += 1;
@@ -2382,7 +2370,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn revocation_must_match_every_token_identity_component() {
         let grant = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (_, mut token) = record_test_grant(&authority, &grant);
 
         let mut wrong_subject = sample_revoked(&grant);
@@ -2403,7 +2391,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn host_authority_revalidates_its_exact_session_at_expiry_and_revocation_fences() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut grant = sample_granted();
         grant.expiry_secs = 20;
         let (timeline, token) = record_test_grant(&authority, &grant);
@@ -2418,7 +2406,8 @@ mod tests {
             Err(ConsentError::Expired)
         );
         assert_eq!(
-            ConsentAuthority::new().validate_on_timeline(timeline, &token, 1, 19),
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+                .validate_on_timeline(timeline, &token, 1, 19),
             Err(ConsentError::NoConsent)
         );
 
@@ -2452,7 +2441,7 @@ mod tests {
 
     #[test]
     fn host_authority_rejects_a_matching_token_at_its_fence() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let grant = sample_granted();
         let (timeline, token) = record_test_grant(&authority, &grant);
         authority.fence_timeline_at(timeline, 5).test_ok();
@@ -2465,7 +2454,7 @@ mod tests {
 
     #[test]
     fn host_authority_rejects_a_same_key_token_with_changed_authority_state() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let grant = sample_granted();
         let (timeline, token) = record_test_grant(&authority, &grant);
         let mut changed = token;
@@ -2480,7 +2469,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn host_authority_rejects_a_changed_token_even_when_the_active_token_is_unfenced() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let grant = sample_granted();
         let (timeline, token) = record_test_grant(&authority, &grant);
         let mut revocation = sample_revoked(&grant);
@@ -2499,10 +2488,11 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn default_authority_fails_closed_for_an_unrecorded_foreign_session() {
         let grant = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (timeline, token) = record_test_grant(&authority, &grant);
         assert_eq!(
-            ConsentAuthority::default().validate_on_timeline(timeline, &token, 0, 0),
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+                .validate_on_timeline(timeline, &token, 0, 0),
             Err(ConsentError::NoConsent)
         );
     }
@@ -2535,7 +2525,7 @@ mod tests {
 
     fn test_gate(fence_seq: u64) -> TestGate {
         let g = sample_granted();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (_, token) = record_test_grant(&authority, &g);
         TestGate { token, fence_seq }
     }
@@ -2630,7 +2620,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn timeline_bound_authority_rejects_wrong_subject_timeline_and_session() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let token = authority.record_grant_on_timeline(timeline, &grant);
@@ -2691,7 +2681,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn revocation_reservation_blocks_protected_append_until_commit() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let token = authority.record_grant_on_timeline(timeline, &grant);
@@ -2735,7 +2725,7 @@ mod tests {
     fn cancelled_revocation_future_restores_the_capability_fence() {
         use std::future::Future as _;
 
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let token = authority.record_grant_on_timeline(timeline, &grant);
@@ -2787,7 +2777,7 @@ mod tests {
             }
         }
 
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let grant_payload = grant.encode().test_ok();
@@ -2847,7 +2837,7 @@ mod tests {
             Err(ConsentError::Revoked)
         );
         assert_eq!(
-            ConsentAuthority::new()
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
                 .restore_from_history(
                     timeline,
                     &[event(
@@ -2884,15 +2874,16 @@ mod tests {
         }
 
         let grant = sample_granted();
-        let result = ConsentAuthority::new().restore_from_history(
-            TimelineId::new(),
-            &[event(
-                "consent.granted.v2",
-                grant.encode().test_ok(),
-                grant.subject_id,
-                grant.grant_seq,
-            )],
-        );
+        let result = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+            .restore_from_history(
+                TimelineId::new(),
+                &[event(
+                    "consent.granted.v2",
+                    grant.encode().test_ok(),
+                    grant.subject_id,
+                    grant.grant_seq,
+                )],
+            );
         assert_eq!(result.test_err(), ConsentCodecError::WrongVersion);
     }
 
@@ -2919,7 +2910,7 @@ mod tests {
 
         let grant = sample_granted();
         let timeline = TimelineId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = authority.record_grant_on_timeline(timeline, &grant);
         let mut revocation = sample_revoked(&grant);
         revocation.grant_seq = revocation.grant_seq.saturating_add(1);
@@ -2964,7 +2955,7 @@ mod tests {
         let grant = sample_granted();
         let grant_payload = grant.encode().test_ok();
         assert_eq!(
-            ConsentAuthority::new()
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
                 .restore_from_history(
                     timeline,
                     &[event(
@@ -2978,7 +2969,7 @@ mod tests {
             ConsentCodecError::HistoryCoordinateMismatch
         );
 
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let existing_timeline = TimelineId::new();
         let existing_grant = sample_granted();
         let existing_token = authority.record_grant_on_timeline(existing_timeline, &existing_grant);
@@ -3019,7 +3010,7 @@ mod tests {
 
         let revocation = sample_revoked(&grant);
         assert_eq!(
-            ConsentAuthority::new()
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
                 .restore_from_history(
                     timeline,
                     &[event(
@@ -3037,7 +3028,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn consent_gate_enforces_known_event_modalities() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let mut grant = sample_granted();
         grant.modalities = MODALITY_LOCATION;
@@ -3067,7 +3058,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn public_authorization_never_borrows_a_sensitive_grant() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let _token = authority.record_grant_on_timeline(timeline, &grant);
@@ -3117,7 +3108,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn consent_token_enforces_durable_policy_flags() {
         let timeline = TimelineId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut denied_grant = sample_granted();
         denied_grant.modalities = MODALITY_EXPORT;
         let denied_token = authority.record_grant_on_timeline(timeline, &denied_grant);
@@ -3244,7 +3235,7 @@ mod tests {
             }
         }
 
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let mut grant = sample_granted();
         grant.modalities = MODALITY_LOCATION;
@@ -3284,7 +3275,7 @@ mod tests {
             ConsentGate::authorize_projection(&authority, timeline, EntityId::new(), 0, 0, &token,),
             Err(ConsentError::NoConsent)
         );
-        let other_authority = ConsentAuthority::new();
+        let other_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let other_token = other_authority.record_grant_on_timeline(timeline, &grant);
         assert_eq!(
             ConsentGate::with_token_fence(&authority, timeline, &other_token, 0, 0, &mut || {},),
@@ -3301,7 +3292,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn authority_reservation_error_seams_fail_closed() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let _token = authority.record_grant_on_timeline(timeline, &grant);
@@ -3332,7 +3323,7 @@ mod tests {
         let reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok();
-        let other_authority = ConsentAuthority::new();
+        let other_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         assert_eq!(
             other_authority.commit_revocation(reservation),
             Err(ConsentError::NoConsent)
@@ -3356,7 +3347,7 @@ mod tests {
 
     #[test]
     fn abort_durable_reports_when_the_reservation_was_already_rolled_back() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let _token = authority.record_grant_on_timeline(timeline, &grant);
@@ -3372,7 +3363,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn consent_gate_rejects_an_expired_grant_at_check_time() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let mut grant = sample_granted();
         grant.expiry_secs = 10;
@@ -3411,7 +3402,8 @@ mod tests {
         let events = vec![event; MAX_CONSENT_HISTORY_EVENTS + 1];
 
         assert_eq!(
-            ConsentAuthority::new().restore_from_history(TimelineId::new(), &events),
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+                .restore_from_history(TimelineId::new(), &events),
             Err(ConsentCodecError::HistoryTooLong {
                 count: MAX_CONSENT_HISTORY_EVENTS + 1,
             })
@@ -3438,7 +3430,8 @@ mod tests {
         let events = vec![event; MAX_CONSENT_HISTORY_EVENTS];
 
         assert_eq!(
-            ConsentAuthority::new().restore_from_history(TimelineId::new(), &events),
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+                .restore_from_history(TimelineId::new(), &events),
             Ok(())
         );
     }
@@ -3493,7 +3486,7 @@ mod tests {
             }
         }
 
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let token = authority.record_grant_on_timeline(timeline, &grant);
@@ -3558,7 +3551,7 @@ mod tests {
 
     #[test]
     fn authority_fence_seams_invalidate_matching_capabilities() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let first = sample_granted();
         let mut second = sample_granted();
@@ -3584,7 +3577,7 @@ mod tests {
 
     #[test]
     fn revocation_fence_scopes_subject_before_durable_append() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let first = sample_granted();
         let mut second = sample_granted();
@@ -3628,7 +3621,7 @@ mod tests {
             }
         }
 
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = sample_granted();
         let token = authority.record_grant_on_timeline(timeline, &grant);
@@ -3661,7 +3654,7 @@ mod tests {
 
     #[test]
     fn public_timeline_fence_invalidates_all_active_subjects() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let first = sample_granted();
         let mut second = sample_granted();

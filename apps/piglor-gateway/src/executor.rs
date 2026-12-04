@@ -3521,7 +3521,7 @@ fn execute_read_page_command(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod read_page_coverage_tests {
     use super::*;
-    use pos_core::{ConsentAuthority, ErasureContainmentGateV1};
+    use pos_core::{ConsentAuthority, ConsentAuthorityOriginV1, ErasureContainmentGateV1};
     use pos_store::memory::MemoryStore;
 
     fn page_range() -> SeqRange {
@@ -3546,7 +3546,9 @@ mod read_page_coverage_tests {
                     .is_ok());
                 StoreExecutor::new_with_geo_location_admission(
                     store,
-                    crate::serving_permit(&ConsentAuthority::new()),
+                    crate::serving_permit(&ConsentAuthority::new(
+                        ConsentAuthorityOriginV1::Unshared,
+                    )),
                 )
             } else {
                 StoreExecutor::new(Box::new(store))
@@ -4223,8 +4225,9 @@ mod tests {
             EventStore, SeqRange,
         },
         timeline::Timeline,
-        CanonicalBytes, ConsentAuthority, ConsentGate, ConsentGrantedV1, ConsentRevokedV1,
-        CoreError, EntityId, Kind, OwnTracksIngressRateKeyV1, ProposedAction, TimelineId,
+        CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentGate, ConsentGrantedV1,
+        ConsentRevokedV1, CoreError, EntityId, Kind, OwnTracksIngressRateKeyV1, ProposedAction,
+        TimelineId,
     };
     use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
     use pos_store::memory::MemoryStore;
@@ -4541,7 +4544,7 @@ mod tests {
             .create_timeline("lost-revocation-session")
             .test_ok()?
             .id();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let grant = ConsentGrantedV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
@@ -5398,7 +5401,9 @@ mod tests {
                     expiry_secs: 0,
                     grant_seq: 1,
                 },
-                permit: crate::serving_permit(&pos_core::ConsentAuthority::new()),
+                permit: crate::serving_permit(&pos_core::ConsentAuthority::new(
+                    pos_core::ConsentAuthorityOriginV1::Unshared,
+                )),
                 maximum: 1,
                 reply,
             },
@@ -5406,7 +5411,8 @@ mod tests {
         );
 
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        let authority = pos_core::ConsentAuthority::new();
+        let authority =
+            pos_core::ConsentAuthority::new(pos_core::ConsentAuthorityOriginV1::Unshared);
         let timeline = TimelineId::new();
         let grant = ConsentGrantedV1 {
             subject_id: EntityId::new(),
@@ -5457,7 +5463,7 @@ mod tests {
             .test_ok()
             .test_value()
             .id();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         store
             .bind_consent_authority(crate::serving_permit(&authority))
             .test_ok()
@@ -7866,7 +7872,7 @@ mod tests {
         let executor = super::StoreExecutor::new_with_owntracks_erasure_host(
             host,
             [0; 32],
-            crate::serving_permit(&ConsentAuthority::new()),
+            crate::serving_permit(&ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)),
         )?;
         let preparation = executor
             .prepare_owntracks_ingress([1; 32], [2; 32], CanonicalBytes::from_static(b"payload"))
@@ -8158,7 +8164,9 @@ mod fork_admission_submission_tests {
         )?;
         let hosted = StoreExecutor::new_with_erasure_host(
             host,
-            crate::serving_permit(&pos_core::ConsentAuthority::new()),
+            crate::serving_permit(&pos_core::ConsentAuthority::new(
+                pos_core::ConsentAuthorityOriginV1::Unshared,
+            )),
         )?;
         let generic = StoreExecutor::new(Box::new(pos_store::memory::MemoryStore::new()));
         for executor in [hosted, generic] {

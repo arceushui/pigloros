@@ -1823,7 +1823,8 @@ mod tests {
             Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
             CanonicalBytes::from_static(b"grant"),
         );
-        let authority = pos_core::ConsentAuthority::new();
+        let authority =
+            pos_core::ConsentAuthority::new(pos_core::ConsentAuthorityOriginV1::Unshared);
         let permit = authority.serving_append_permit().test_ok();
         let missing = store
             .append_consent_bounded(timeline.id(), &[draft], permit, 1)
@@ -1832,7 +1833,7 @@ mod tests {
 
         store.bind_consent_authority(permit).test_ok();
         store.bind_consent_authority(permit).test_ok();
-        let foreign = pos_core::ConsentAuthority::new()
+        let foreign = pos_core::ConsentAuthority::new(pos_core::ConsentAuthorityOriginV1::Unshared)
             .serving_append_permit()
             .test_ok();
         assert!(store.bind_consent_authority(foreign).is_err());

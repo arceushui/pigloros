@@ -68,10 +68,10 @@ use pos_core::{
     AuthorityPersistenceHostV1, AuthorityPersistencePortV1, AuthorityPersistenceStateV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, AuthorityTrustRootSealV1, AuthorityViewV1,
     CanonicalBytes, CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1,
-    CapabilityScopeV1, ConsentAuthority, ConsentGrantRefDraftV1, ConsentGrantRefV1,
-    ConsentGrantStatusV1, ConsentGrantedV1, ConsentRevokedV1, EntityId, Event, EventDraft,
-    EventReadBounds, Hash, Kind, PersistedAuthorityV1, PrincipalRefV1, Seq, SeqRange, TimelineId,
-    WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    CapabilityScopeV1, ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantRefDraftV1,
+    ConsentGrantRefV1, ConsentGrantStatusV1, ConsentGrantedV1, ConsentRevokedV1, EntityId, Event,
+    EventDraft, EventReadBounds, Hash, Kind, PersistedAuthorityV1, PrincipalRefV1, Seq, SeqRange,
+    TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
     MAX_CAPABILITY_CONSENT_REFERENCES, MAX_CONSENT_HISTORY_EVENTS,
 };
 use pos_local_erasure_loader::local_principal::{
@@ -613,7 +613,7 @@ fn append_consents(
     timeline: TimelineId,
     records: &[ConsentGrantedV1],
 ) -> Result<(), LocalPrincipalErrorV1> {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let drafts = records
         .iter()
         .map(|record| {

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pos_core::{
-    AppendDedupScope, CanonicalBytes, ConsentAppendPermit, ConsentAuthority, ConsentGrantedV1,
-    ConsentLeaseGenerationV1, ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1,
-    EventDraft, EventStore, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
-    Seq, Signature, TimelineEventEnvelopeV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    AppendDedupScope, CanonicalBytes, ConsentAppendPermit, ConsentAuthority,
+    ConsentAuthorityOriginV1, ConsentGrantedV1, ConsentLeaseGenerationV1, ConsentRevokedV1,
+    CoreError, EntityId, ErasureContainmentGateV1, EventDraft, EventStore, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, Seq, Signature,
+    TimelineEventEnvelopeV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
     EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
@@ -164,7 +165,8 @@ impl World {
     }
 
     fn bind(store: &mut SqliteStore) -> Result<ConsentAppendPermit, Failure> {
-        let permit = ConsentAuthority::new().serving_append_permit()?;
+        let permit =
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         store.bind_consent_authority(permit)?;
         Ok(permit)
@@ -879,7 +881,8 @@ fn only_the_bound_permit_appends() -> TestResult {
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
     let mut append = world.append_request(&request, operation_id, fence)?;
-    append.permit = ConsentAuthority::new().serving_append_permit()?;
+    append.permit =
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
     assert_eq!(world.append_as(&append, world.g1), Err(LEASED));
     let unbound = World::new()?;
     let mut foreign = world.append_request(&request, operation_id, fence)?;

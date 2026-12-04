@@ -6426,7 +6426,7 @@ mod tests {
     use pos_core::trusted_clock::ScriptedGuardMonotonicSourceV1;
     use pos_core::{
         geo_admission::GeoLocationAdmissionInputV1, AppendDedupKey, CanonicalBytes,
-        ConsentAuthority, ConsentGrantedV1, ConsentRevokedV1, EntityId,
+        ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantedV1, ConsentRevokedV1, EntityId,
         ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementProvenanceInputV1,
         ErasureAdministrativeResolutionActionV1, ErasureAdministrativeResolutionInputV1,
         ErasureApplicabilityDecisionV1, ErasureArtifactClassV1,
@@ -10871,7 +10871,9 @@ mod tests {
         ));
         assert_eq!(closed.status(), ErasureHostStatusV1::Closed);
         assert_eq!(
-            closed.bind_consent_authority(serving_permit(&ConsentAuthority::new())),
+            closed.bind_consent_authority(serving_permit(&ConsentAuthority::new(
+                ConsentAuthorityOriginV1::Unshared
+            ))),
             Err(ErasureHostErrorV1::RecoveryUnavailable)
         );
 
@@ -11673,7 +11675,7 @@ mod tests {
 
     #[test]
     fn gateway_store_operations_share_the_recovered_host_generation() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut host = ErasureExecutionHostV1::recover_verified_empty(
             Box::new(MemoryStore::new().without_erasure_gate()),
             4,
@@ -12269,7 +12271,7 @@ mod tests {
             AppendDedupScope::from_keyed_hash([42; 32]),
         );
         let cleanup_scope = AppendDedupScope::from_keyed_hash([43; 32]);
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         {
             let mut sender = host
                 .command_sender()

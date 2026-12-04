@@ -14,7 +14,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn permit_at(generation: u64) -> Result<ConsentAppendPermit, Box<dyn std::error::Error>> {
     let generation = ConsentLeaseGenerationV1::new(generation).ok_or("zero generation")?;
     Ok(
-        ConsentAuthority::with_origin(ConsentAuthorityOriginV1::Leased(generation))
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(generation))
             .serving_append_permit()?,
     )
 }
@@ -108,7 +108,8 @@ fn a_missing_generation_row_refuses() -> TestResult {
 #[test]
 fn an_unshared_permit_appends_without_a_lease_row() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
-    let permit = ConsentAuthority::new().serving_append_permit()?;
+    let permit =
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
     store.bind_consent_authority(permit)?;
     let timeline = store.create_timeline("write-fence-unshared")?.id();
     let committed = append(&mut store, timeline, permit)?;

@@ -3267,11 +3267,11 @@ mod tests {
 
     use pos_core::{
         ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-        ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentCapabilityToken,
-        ConsentGrantedV1, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
-        ErasureReplayClaimV1, Event, EventDraft, EventId, Hash, Kind, RegisteredArtifactV1,
-        ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq, Timeline,
-        TimelineExport, TimelineId, TimelineMeta, TimelineMode, WallTime,
+        ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
+        ConsentCapabilityToken, ConsentGrantedV1, ErasureArtifactClassV1, ErasureContainmentGateV1,
+        ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventId, Hash, Kind,
+        RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq,
+        Timeline, TimelineExport, TimelineId, TimelineMeta, TimelineMode, WallTime,
     };
     use pos_crypto::recipient_export::encrypt_timeline_export_v1;
     use rand::{rngs::StdRng, SeedableRng};
@@ -3351,7 +3351,7 @@ mod tests {
                 CanonicalBytes::from_static(b"recipient-publication"),
             )],
         )?;
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         store.bind_consent_authority(authority.serving_append_permit()?)?;
         let token = authority.record_grant_on_timeline(
             timeline.id(),

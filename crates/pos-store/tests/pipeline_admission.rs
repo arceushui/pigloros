@@ -13,9 +13,9 @@ use pos_core::{
     AppendDedupScope, AppendIdentity, AuthorityGranteeV1, AuthorityPersistenceHostV1,
     AuthorityPersistencePortV1, AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentGrantedV1,
-    ConsentRevokedV1, CoreError, CounterfactualDependencyReadPortV1, DelegateClassV1,
-    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
+    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentGrantedV1, ConsentRevokedV1, CoreError, CounterfactualDependencyReadPortV1,
+    DelegateClassV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
     DependencyPageRequestV1, DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, Event,
     EventDraft, EventNodeBindingV1, EventStore, FactualCutV1, FactualDriverStepV1,
     FactualFoldBindingV1, FactualFoldSourceV1, FactualHeadV1, FactualIngressEventV1,
@@ -3069,7 +3069,7 @@ fn bound_seqs(declaration: &FactualTickDependenciesV1) -> Vec<u64> {
 /// the seam requires each Event's entity to be its subject and its payload
 /// well formed.
 fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64) {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
     let subject = entity(50);
     let grant = ConsentGrantedV1 {

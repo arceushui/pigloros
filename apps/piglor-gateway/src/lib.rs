@@ -99,10 +99,10 @@ use pos_core::{
     is_subject_controlled_event_type,
     store::{AppendDedupScope, EventReadBounds, PurgeOutcome, SeqRange},
     timeline::Timeline,
-    ActionRejected, Capability, ConsentAuthority, ConsentCapabilityToken, ConsentCodecError,
-    ConsentError, ConsentGrantedV1, ConsentRevokedV1, CoreError, ErasureGate, ErasureReferenceV1,
-    FactualDependencyErrorV1, PipelineCommitReceiptV1, PipelineOutcomeV1, Plugin, PluginId,
-    ProposedAction,
+    ActionRejected, Capability, ConsentAuthority, ConsentAuthorityOriginV1, ConsentCapabilityToken,
+    ConsentCodecError, ConsentError, ConsentGrantedV1, ConsentRevokedV1, CoreError, ErasureGate,
+    ErasureReferenceV1, FactualDependencyErrorV1, PipelineCommitReceiptV1, PipelineOutcomeV1,
+    Plugin, PluginId, ProposedAction,
 };
 #[cfg(test)]
 use pos_core::{geo_admission::GeoLocationAdmissionStore, store::EventStore};
@@ -1426,7 +1426,7 @@ pub(crate) fn gateway_with_erasure_host_and_authorization(
     authorization: GatewayAuthorization,
 ) -> Result<Gateway, GatewayError> {
     let gate = host.containment_gate();
-    let consent_authority = ConsentAuthority::new();
+    let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let store = executor::StoreExecutor::new_with_erasure_host(
         host,
         consent_authority.serving_append_permit()?,
@@ -2317,7 +2317,7 @@ impl Gateway {
         let mut store = store;
         let gate = Self::bind_test_erasure_gate(store.as_mut());
         let (bus, _) = broadcast::channel(EVENT_BUS_CAPACITY);
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
@@ -2351,7 +2351,7 @@ impl Gateway {
         gate: Arc<ErasureContainmentGateV1>,
     ) -> Result<Self, GatewayError> {
         store.bind_erasure_gate(Arc::clone(&gate))?;
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self::from_host_components(
             executor::StoreExecutor::new_with_consent_authority(
                 store,
@@ -2399,7 +2399,7 @@ impl Gateway {
         protection: GatewayProtection,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let store = executor::StoreExecutor::new_with_erasure_host(
             host,
             consent_authority.serving_append_permit()?,
@@ -2440,7 +2440,7 @@ impl Gateway {
         mode: &mode_profile::GatewayModeBindingV1,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let permit = consent_authority.serving_append_permit()?;
         let (store, authorization) = mode
             .bind_host_authorization(&mut host, authorization)
@@ -2473,7 +2473,7 @@ impl Gateway {
         authorization: Option<GatewayAuthorization>,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let store = executor::StoreExecutor::new_with_owntracks_erasure_host(
             host,
             owner_key.0,
@@ -2500,7 +2500,7 @@ impl Gateway {
         authorization: Option<GatewayAuthorization>,
     ) -> Result<(Self, executor::ForkAdmissionSubmitterV1), GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (store, submitter) = executor::StoreExecutor::new_with_fork_admission_host(
             host,
             owntracks_owner_key.map(|key| key.0),
@@ -2531,7 +2531,7 @@ impl Gateway {
         let mut store = store;
         let gate = Self::bind_test_erasure_gate(store.as_mut());
         let (bus, _) = broadcast::channel(EVENT_BUS_CAPACITY);
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
@@ -2573,7 +2573,7 @@ impl Gateway {
         #[cfg(test)]
         drop(store.bind_erasure_gate(Arc::clone(&test_gate)));
         let (bus, _) = broadcast::channel(EVENT_BUS_CAPACITY);
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         #[cfg(test)]
         let action_registry = gateway_action_registry_with_authority_and_erasure_gate(
             bodies,
@@ -2615,7 +2615,7 @@ impl Gateway {
         let mut store = store;
         let gate = Self::bind_test_erasure_gate(&mut store);
         let (bus, _) = broadcast::channel(EVENT_BUS_CAPACITY);
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self {
             store: executor::StoreExecutor::new_with_geo_location_admission(
                 store,
@@ -2652,7 +2652,7 @@ impl Gateway {
         let mut store = store;
         let gate = Self::bind_test_erasure_gate(&mut store);
         let (bus, _) = broadcast::channel(EVENT_BUS_CAPACITY);
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self {
             store: executor::StoreExecutor::new_with_owntracks_ingress(
                 store,
@@ -2689,7 +2689,7 @@ impl Gateway {
         gate: Arc<ErasureContainmentGateV1>,
     ) -> Result<Self, GatewayError> {
         store.bind_erasure_gate(Arc::clone(&gate))?;
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Ok(Self {
             store: executor::StoreExecutor::new_with_owntracks_ingress(
                 store,
@@ -2726,7 +2726,7 @@ impl Gateway {
         let mut store = store;
         let gate = Self::bind_test_erasure_gate(&mut store);
         let (bus, _) = broadcast::channel(EVENT_BUS_CAPACITY);
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self {
             store: executor::StoreExecutor::new_with_owntracks_ingress(
                 store,
@@ -3784,7 +3784,7 @@ impl Gateway {
     #[cfg(test)]
     fn with_bus_capacity(mut store: Box<dyn EventStore>, capacity: usize) -> Self {
         let gate = Self::bind_test_erasure_gate(store.as_mut());
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
@@ -3818,7 +3818,7 @@ impl Gateway {
             bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
             limits: GatewayLimits::LOCAL_DEFAULT,
             owntracks_enabled: false,
-            consent_authority: ConsentAuthority::new(),
+            consent_authority: ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
             consent_history_locks: new_consent_history_locks(),
             pending_consent_cleanup: new_pending_consent_cleanup(),
             action_registry: gateway_action_registry(),
@@ -3835,7 +3835,7 @@ impl Gateway {
     #[cfg(test)]
     fn with_limits(mut store: Box<dyn EventStore>, limits: GatewayLimits) -> Self {
         let gate = Self::bind_test_erasure_gate(store.as_mut());
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
@@ -4568,8 +4568,10 @@ mod tests {
             pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
         )
         .test_ok();
-        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new()))
-            .test_ok();
+        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new(
+            ConsentAuthorityOriginV1::Unshared,
+        )))
+        .test_ok();
         assert!(matches!(
             Gateway::unprotected_for_harness(host),
             Err(GatewayError::Store(CoreError::Storage(_)))
@@ -4584,8 +4586,10 @@ mod tests {
             &mut host,
             crate::mode_profile::GatewayModeProfileIdV1::Local,
         );
-        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new()))
-            .test_ok();
+        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new(
+            ConsentAuthorityOriginV1::Unshared,
+        )))
+        .test_ok();
         assert!(matches!(
             Gateway::new_with_erasure_host_and_authorization(
                 host,
@@ -4601,8 +4605,10 @@ mod tests {
             pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
         )
         .test_ok();
-        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new()))
-            .test_ok();
+        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new(
+            ConsentAuthorityOriginV1::Unshared,
+        )))
+        .test_ok();
         assert!(matches!(
             Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([0; 32]), None),
             Err(GatewayError::Store(CoreError::Storage(_)))
@@ -4803,7 +4809,9 @@ mod tests {
             Gateway::from_host_components(
                 executor::StoreExecutor::new_with_consent_authority(
                     open_store(StoreConfig::Memory).test_ok(),
-                    crate::serving_permit(&ConsentAuthority::new()),
+                    crate::serving_permit(&ConsentAuthority::new(
+                        ConsentAuthorityOriginV1::Unshared
+                    )),
                 ),
                 broadcast::channel(EVENT_BUS_CAPACITY).0,
                 GatewayLimits::LOCAL_DEFAULT,
@@ -4811,7 +4819,7 @@ mod tests {
                 Err(pos_runtime::RuntimeError::UnknownEventType(
                     "world.unowned".to_owned(),
                 )),
-                ConsentAuthority::new(),
+                ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
                 GatewayProtection::Unprotected,
             ),
             Err(GatewayError::ActionRegistry(
@@ -7965,7 +7973,7 @@ mod tests {
             bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
             limits: GatewayLimits::LOCAL_DEFAULT,
             owntracks_enabled: false,
-            consent_authority: ConsentAuthority::new(),
+            consent_authority: ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
             consent_history_locks: new_consent_history_locks(),
             pending_consent_cleanup: new_pending_consent_cleanup(),
             action_registry: gateway_action_registry(),
@@ -7989,7 +7997,7 @@ mod tests {
             bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
             limits: GatewayLimits::LOCAL_DEFAULT,
             owntracks_enabled: false,
-            consent_authority: ConsentAuthority::new(),
+            consent_authority: ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
             consent_history_locks: new_consent_history_locks(),
             pending_consent_cleanup: new_pending_consent_cleanup(),
             action_registry: gateway_action_registry(),
@@ -8030,7 +8038,7 @@ mod tests {
             CanonicalBytes::from_static(b"blocked"),
             Kind::new("world.action.v1.submit"),
         );
-        let consent_authority = ConsentAuthority::new();
+        let consent_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let missing = Gateway {
             store: executor::StoreExecutor::new_with_consent_authority(
                 open_store(StoreConfig::Memory).test_ok(),
@@ -8086,7 +8094,7 @@ mod tests {
             bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
             limits: GatewayLimits::LOCAL_DEFAULT,
             owntracks_enabled: false,
-            consent_authority: ConsentAuthority::new(),
+            consent_authority: ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
             consent_history_locks: new_consent_history_locks(),
             pending_consent_cleanup: new_pending_consent_cleanup(),
             action_registry: gateway_action_registry(),

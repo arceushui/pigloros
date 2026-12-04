@@ -3278,7 +3278,9 @@ osf_link = \"https://osf.io/example\"\n";
                     bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
                     limits: crate::GatewayLimits::LOCAL_DEFAULT,
                     owntracks_enabled: false,
-                    consent_authority: pos_core::ConsentAuthority::new(),
+                    consent_authority: pos_core::ConsentAuthority::new(
+                        pos_core::ConsentAuthorityOriginV1::Unshared,
+                    ),
                     consent_history_locks: crate::new_consent_history_locks(),
                     pending_consent_cleanup: crate::new_pending_consent_cleanup(),
                     action_registry: crate::gateway_action_registry(),

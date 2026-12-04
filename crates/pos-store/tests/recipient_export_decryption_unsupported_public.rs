@@ -4,9 +4,9 @@
 
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, ConsentAuthority, ConsentGrantedV1, CoreError, EntityId,
-    ErasureArtifactClassV1, ErasureReferenceV1, ErasureReplayClaimV1, RecipientKeyDescriptorV1,
-    RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
+    ArtifactTransitionRuleV1, ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantedV1,
+    CoreError, EntityId, ErasureArtifactClassV1, ErasureReferenceV1, ErasureReplayClaimV1,
+    RecipientKeyDescriptorV1, RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
 };
 use pos_store::sqlite::{
     RecipientExportDecryptionErrorV1, RecipientExportPublicationErrorV1, RecipientExportRequestV1,
@@ -53,7 +53,7 @@ fn recipient_export_publication_public_contract_fails_closed_without_linux_custo
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut store = SqliteStore::open_in_memory()?;
     let owner = RecipientKeyOwnerV1;
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let subject = EntityId::new();
     let grantee = EntityId::new();

@@ -12,9 +12,9 @@ use pos_core::{
     store::SeqRange,
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, AuthorityErrorV1, Capability, ConsentAuthority,
-    ConsentCapabilityToken, ConsentGrantedV1, ErasureArtifactClassV1, ErasureContainmentGateV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, Plugin, RegisteredArtifactV1, ReplayClaimEvaluatorV1,
-    MODALITY_PERSONA,
+    ConsentAuthorityOriginV1, ConsentCapabilityToken, ConsentGrantedV1, ErasureArtifactClassV1,
+    ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Plugin,
+    RegisteredArtifactV1, ReplayClaimEvaluatorV1, MODALITY_PERSONA,
 };
 use pos_plugin_eval::{
     compute_report_from_events, EvalDerivationConfigV1, EvalDerivationDriver, EvalDiagnosticsV1,
@@ -262,7 +262,7 @@ fn persona_sources_are_derived_by_eval_in_a_later_pass_exactly_once() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("persona-eval").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = persona_token(&authority, timeline, entity);
         let diagnostics = EvalDiagnosticsV1::default();
         let mut registry = persona_and_eval(&authority, entity, &diagnostics);
@@ -316,7 +316,7 @@ fn a_legacy_persona_emitted_eval_timeline_folds_and_reports_unchanged() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("legacy").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         store
             .append(
                 timeline,
@@ -383,7 +383,7 @@ fn restart_discard_and_fork_never_derive_a_source_twice_or_skip_one() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("restart").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         store
             .append(
                 timeline,
@@ -434,7 +434,7 @@ fn a_capped_pass_derives_the_earliest_sources_and_leaves_the_rest() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("capped").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = store
             .append(
                 timeline,
@@ -479,7 +479,7 @@ fn a_source_behind_another_subjects_consent_is_not_observed() {
         let timeline = store.create_timeline("consent-gated").test_ok().id();
         let subject = EntityId::new();
         let other = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         store
             .append(
                 timeline,
@@ -552,7 +552,7 @@ fn an_injected_orphan_outcome_is_quarantined_without_blocking_the_pass() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("orphan").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = store
             .append(
                 timeline,
@@ -640,7 +640,7 @@ fn persona_cannot_emit_eval_records_and_nothing_commits() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("persona-intruder").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = persona_token(&authority, timeline, entity);
         let diagnostics = EvalDiagnosticsV1::default();
         let mut registry = gated_registry(&authority);
@@ -675,7 +675,7 @@ fn persona_cannot_emit_eval_records_and_nothing_commits() {
 
 #[test]
 fn the_derivation_mapping_enters_evals_pinned_configuration_identity() {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let eval = EvalPlugin::new();
     let identity = |max_drafts: u32| {
         let mut registry = gated_registry(&authority);

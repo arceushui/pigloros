@@ -3558,7 +3558,7 @@ fn publish_export_as(
             CanonicalBytes::from_static(b"encrypted-recipient-export"),
         )],
     )?;
-    let consent = pos_core::ConsentAuthority::new();
+    let consent = pos_core::ConsentAuthority::new(pos_core::ConsentAuthorityOriginV1::Unshared);
     sqlite.bind_consent_authority(consent.serving_append_permit()?)?;
     let token = consent.record_grant_on_timeline(
         timeline,
