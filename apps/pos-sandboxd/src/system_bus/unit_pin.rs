@@ -13,23 +13,32 @@
 
 use std::fs::File;
 use std::future::Future;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use tokio::time::Instant;
 use zbus::proxy::CacheProperties;
-use zbus_systemd::systemd1::{ManagerProxy, UnitProxy};
+use zbus::OwnedObjectPath;
+use zbus_systemd::systemd1::{ManagerProxy, ServiceProxy, UnitProxy};
 
+use super::unit_result::monotonic_ns;
 use super::{
     SystemdTransientUnitTransport, SystemdTransientUnitTransportError, SystemdUnitResultError,
     SystemdUnitResultObservation, SystemdVerifiedStart, TransientServiceUnitName,
 };
 use crate::{
-    BoundAttemptCgroup, ReleaseResources, TerminalResources, TerminalServiceError, WorkUsage,
+    BoundAttemptCgroup, ReleaseResources, RunningObservation, TerminalResources,
+    TerminalServiceError, WorkUsage,
 };
 
 const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
 /// How often an unsettled unit's result is read again.
 const SETTLE_POLL: Duration = Duration::from_millis(10);
+/// How long the manager has to answer the reads of the held unit's control process; a caller
+/// under a shorter bound cuts the read off first.
+const CONTROL_PID_READ_BOUND: Duration = Duration::from_secs(2);
+/// How long the manager has to answer the release of the unit's reference.
+const UNPIN_BOUND: Duration = Duration::from_secs(1);
 
 type TransportResult<T> = Result<T, SystemdTransientUnitTransportError>;
 
@@ -69,6 +78,21 @@ impl SystemdTransientUnitTransport {
         unpin_with(ManagerProxy::new(&self.connection).await, unit).await
     }
 
+    /// Release the unit's reference, which fails when the manager does not answer within `bound`.
+    async fn unpin_within(
+        &self,
+        unit: &TransientServiceUnitName,
+        bound: Duration,
+    ) -> TransportResult<()> {
+        tokio::time::timeout(bound, self.unpin(unit))
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(SystemdTransientUnitTransportError::UnitUnref(
+                    zbus::Error::Failure("the manager did not answer".to_owned()),
+                ))
+            })
+    }
+
     /// The unit's activation time, then the bound cgroup's baseline counters
     /// and effective kernel limits.
     pub(crate) async fn release_resources(
@@ -82,12 +106,57 @@ impl SystemdTransientUnitTransport {
             .build()
             .await;
         let activated = activated_with(unit).await?;
+        let running = self.observe_running(started).await;
         let baseline = cgroup.capture_limit_events()?;
         let effective = cgroup.read_effective_limits()?;
         Ok((
             activated,
-            ReleaseResources::new(activated, baseline, effective),
+            ReleaseResources::new(activated, baseline, effective, running),
         ))
+    }
+
+    /// The unit's `active` and `running` state with the monotonic times around the reads.
+    async fn observe_running(&self, started: &SystemdVerifiedStart) -> Option<RunningObservation> {
+        let began = monotonic_ns();
+        let unit = UnitProxy::builder(&self.connection)
+            .path(started.unit_path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await;
+        running_observation(unit, began).await
+    }
+
+    /// The control process of the unit's `ExecStopPost` helper while the unit is held in it.
+    pub(crate) async fn control_pid(&self, unit: &TransientServiceUnitName) -> Option<NonZeroU32> {
+        self.control_pid_within(unit, CONTROL_PID_READ_BOUND).await
+    }
+
+    /// The control process read, unreadable when the manager does not answer within `bound`.
+    async fn control_pid_within(
+        &self,
+        unit: &TransientServiceUnitName,
+        bound: Duration,
+    ) -> Option<NonZeroU32> {
+        tokio::time::timeout(bound, self.read_control_pid(unit))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn read_control_pid(&self, unit: &TransientServiceUnitName) -> Option<NonZeroU32> {
+        let manager = ManagerProxy::new(&self.connection).await;
+        let path = unit_path(manager, unit.as_str().to_owned()).await?;
+        let state = UnitProxy::builder(&self.connection)
+            .path(path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await;
+        let service = ServiceProxy::builder(&self.connection)
+            .path(path)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await;
+        held_control_pid(state, service).await
     }
 
     /// The terminal evidence of the exited `unit`, before teardown: its
@@ -106,13 +175,24 @@ impl SystemdTransientUnitTransport {
         work: Option<File>,
         settle_by: Instant,
     ) -> TerminalResources {
-        let terminal = cgroup.capture_limit_events();
+        let held = self.control_pid(unit).await;
+        let mut work = work;
+        let mut work_after = None;
         // The `/work` handle is consumed by `work-after` and closed here,
         // before the result read, the unpin and the later `StopUnit`
         // (ADR-069 R15 §3.6 item 3, N9).
-        let work_after = work.map(|work| WorkUsage::observe(&work));
+        let mut read_work = || work.take().map(|work| WorkUsage::observe(&work));
+        let terminal = held.map_or_else(
+            || cgroup.capture_limit_events(),
+            |control_pid| {
+                cgroup
+                    .capture_terminal_events(control_pid, || work_after = read_work())
+                    .map(|(snapshot, ())| snapshot)
+            },
+        );
+        let work_after = work_after.or_else(read_work);
         let service = self.settled_result(started, settle_by).await;
-        let unpinned = self.unpin(unit).await;
+        let unpinned = self.unpin_within(unit, UNPIN_BOUND).await;
         TerminalResources::new(terminal, work_after, service, unpinned)
     }
 
@@ -231,6 +311,64 @@ async fn activated_with(unit: zbus::Result<UnitProxy<'_>>) -> TransportResult<u6
         .checked_mul(NANOSECONDS_PER_MICROSECOND)
         .filter(|&nanoseconds| nanoseconds != 0)
         .ok_or(SystemdTransientUnitTransportError::ActivationUnset)
+}
+
+/// The object path of `name`, when the manager is available and has the unit loaded.
+async fn unit_path(
+    manager: zbus::Result<ManagerProxy<'_>>,
+    name: String,
+) -> Option<OwnedObjectPath> {
+    match manager {
+        Ok(manager) => manager.get_unit(name).await.ok(),
+        Err(_) => None,
+    }
+}
+
+/// The `active` and `running` observation of `unit`, begun at `began`.
+async fn running_observation(
+    unit: zbus::Result<UnitProxy<'_>>,
+    began: u64,
+) -> Option<RunningObservation> {
+    let Ok(unit) = unit else {
+        return None;
+    };
+    let running = matches!(
+        (
+            unit.active_state().await.as_deref(),
+            unit.sub_state().await.as_deref()
+        ),
+        (Ok("active"), Ok("running"))
+    );
+    let checked = monotonic_ns();
+    running
+        .then(|| NonZeroU64::new(began).zip(NonZeroU64::new(checked)))
+        .flatten()
+        .map(|(started_at_ns, checked_at_ns)| RunningObservation {
+            started_at_ns,
+            checked_at_ns,
+        })
+}
+
+/// The control process of a unit held in `stop-post`.
+async fn held_control_pid(
+    state: zbus::Result<UnitProxy<'_>>,
+    service: zbus::Result<ServiceProxy<'_>>,
+) -> Option<NonZeroU32> {
+    let (Ok(state), Ok(service)) = (state, service) else {
+        return None;
+    };
+    let held = matches!(
+        (
+            state.active_state().await.as_deref(),
+            state.sub_state().await.as_deref()
+        ),
+        (Ok("deactivating"), Ok("stop-post"))
+    );
+    if !held {
+        return None;
+    }
+    let read = service.control_pid().await;
+    read.ok().and_then(NonZeroU32::new)
 }
 
 #[cfg(test)]

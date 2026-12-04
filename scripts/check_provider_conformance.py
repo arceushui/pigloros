@@ -33,7 +33,8 @@ CASES_DIRECTORY must exist and holds one plain directory per single-execute
 case, named by its id, with only these plain files:
 
 - `execute-report`, the lines of the execute mode;
-- `execute-stderr` and `execute-status`, the guest's own diagnostics (not
+- `execute-stderr`, `execute-status` and `runtime-output` (the runtime
+  process's own stdout and stderr), the guest's own diagnostics (not
   judged and not read: only that each is a plain file is checked);
 - `timings`, lines `NAME<TAB>SECONDS`;
 - `leftovers`, the cleanup evidence: exactly the one row `clean` when nothing
@@ -71,7 +72,8 @@ HEX = re.compile(r"^[0-9a-f]+$")
 IDENTIFIER = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 SECONDS = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 LEAK_KINDS = ("mount", "umount-failure", "unit", "cgroup")
-CASE_FILES = ("execute-report", "execute-stderr", "execute-status", "timings", "leftovers")
+CASE_FILES = ("execute-report", "execute-stderr", "execute-status", "timings", "leftovers",
+              "runtime-output")
 
 SINGLE_EXECUTE = "single-execute"
 # The runners this checker cannot judge today, with the slice that adds each.
@@ -430,7 +432,7 @@ def _read_case(root_fd: int, case_id: str) -> dict[str, list[str] | None]:
         for name in ("execute-report", "timings", "leftovers"):
             text = read_evidence(case_fd, name)
             files[name] = None if text is None else split_lines(text, name)
-        for name in ("execute-stderr", "execute-status"):
+        for name in ("execute-stderr", "execute-status", "runtime-output"):
             check_plain_file(case_fd, name)
         return files
     except OSError as error:

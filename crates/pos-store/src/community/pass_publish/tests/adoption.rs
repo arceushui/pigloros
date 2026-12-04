@@ -28,14 +28,20 @@ fn member(roster_index: usize, byte: u8) -> CommunityAdoptedMemberV1 {
     }
 }
 
-/// A committed pass: Reserve published, then Commit applied.
-fn committed(case: &mut Case<'_>) -> TestResult {
+/// A Reserve published for the pass.
+fn published(case: &mut Case<'_>) -> TestResult {
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
     case.domain
         .world
         .domain
         .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    Ok(())
+}
+
+/// A committed pass: Reserve published, then Commit applied.
+fn committed(case: &mut Case<'_>) -> TestResult {
+    published(case)?;
     let input = commit(case, 0x77)?;
     let domain = &mut case.domain.world.domain;
     let staged = domain.stage_commit(input)?;
@@ -153,12 +159,7 @@ fn an_adoption_needs_a_committed_pass() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let staged = case.stage(OPERATION)?;
-    let publication = publication(&case.profile, &case.policy);
-    case.domain
-        .world
-        .domain
-        .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    published(&mut case)?;
     let domain = &case.domain.world.domain;
     assert_eq!(adopt(domain, Vec::new()).err(), Some(Error::InvalidBinding));
     assert_eq!(
