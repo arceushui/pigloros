@@ -90,6 +90,19 @@ fn a_missing_row_quarantines() -> TestResult {
 }
 
 #[test]
+fn an_unreadable_generation_quarantines() -> TestResult {
+    let store = store_at(3)?;
+    store.conn.execute("DROP TABLE gateway_consent_lease", [])?;
+    let authority = leased(3)?;
+    assert_eq!(
+        probe(&store, &authority).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
 fn a_quarantined_authority_never_reaches_the_store() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
