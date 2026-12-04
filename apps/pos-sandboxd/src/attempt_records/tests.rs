@@ -3,6 +3,7 @@
 //! (ADR-069 R9 §4.6, R10 §4.8; Redmine #443 journal 22723).
 
 use std::error::Error;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use pos_reference::sandbox_provider_protocol::{
     AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, AttemptProgressCode, BarrierFailure,
@@ -18,9 +19,9 @@ use crate::{
     AttemptLimitEventSnapshot, AttemptProgress, CompletedAttemptCleanup, EffectiveCgroupLimits,
     EndedAttempt, ExecuteError, ImageActivationError, IssuedGrant, KernelObservation,
     NetworkEvidence, ObservedUnit, OutputReservationRefused, PlannedAttemptIntent, ReleaseOutcome,
-    ReleaseResources, ResourceEvidence, ServedProxy, SystemdUnitResultObservation,
-    SystemdVerifiedStart, TerminalResources, TerminalServiceError, TransientServiceUnitName,
-    UnitState, WorkUsage,
+    ReleaseResources, ResourceEvidence, RunningObservation, ServedProxy, StopPostObservation,
+    SystemdUnitResultObservation, SystemdVerifiedStart, TerminalResources, TerminalServiceError,
+    TransientServiceUnitName, UnitState, WorkUsage,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -283,6 +284,13 @@ pub(super) fn retain_pending(
     )?)
 }
 
+/// Whether the terminal read saw the unit held in its stop-post helper.
+#[derive(Clone, Copy, PartialEq)]
+enum HoldRead {
+    Observed,
+    Missing,
+}
+
 /// What one released attempt observed; the default is a Completed run.
 struct Released {
     baseline: [Vec<u8>; 4],
@@ -310,6 +318,8 @@ struct Released {
     /// The ledger the output is charged to, one byte per captured byte;
     /// `None` for an uncharged output.
     output_ledger: Option<crate::StagingLedger>,
+    /// Whether the stop-post observation of the held unit is readable.
+    hold: HoldRead,
     /// The terminal cgroup counters could not be read: systemd had removed the cgroup (the
     /// `RuntimeMaxUSec` stop, a payload exit status of 200..=255), or a source was unreadable.
     terminal_unreadable: bool,
@@ -336,6 +346,7 @@ impl Default for Released {
             cleaned_at: Some(CLEANED_AT),
             grant: None,
             output_ledger: None,
+            hold: HoldRead::Observed,
             terminal_unreadable: false,
         }
     }
@@ -412,18 +423,39 @@ fn evidence_of(
         ACTIVATED,
         AttemptLimitEventSnapshot::for_test(baseline_cgroup, baseline, (1_000, 1))?,
         EffectiveCgroupLimits::for_test(CGROUP)?,
+        Some(RunningObservation {
+            started_at_ns: NonZeroU64::new(ACTIVATED + 1).ok_or("zero")?,
+            checked_at_ns: NonZeroU64::new(ACTIVATED + 2).ok_or("zero")?,
+        }),
     );
     let mut evidence = ResourceEvidence::new(Some(resources), release);
     evidence.conclude(Some((INVOCATION, unit_cgroup)), terminal);
     Ok(evidence)
 }
 
+/// The stop-post observation of a unit that left `running` at the terminal read.
+fn stop_post(terminal_at: (i64, i64)) -> TestResult<StopPostObservation> {
+    let seconds = u64::try_from(terminal_at.0).unwrap_or_default();
+    let exit = (seconds * 1_000_000_000 + u64::try_from(terminal_at.1).unwrap_or_default()).max(1);
+    Ok(StopPostObservation {
+        control_pid: NonZeroU32::new(77).ok_or("zero")?,
+        active_exit_ns: NonZeroU64::new(exit).ok_or("zero")?,
+        checked_at_ns: NonZeroU64::new(exit + 1).ok_or("zero")?,
+    })
+}
+
 fn terminal(run: &Released) -> TestResult<TerminalResources> {
     let started = verified_start()?;
     let service = match run.service {
-        Some((result, code, status)) => Ok(SystemdUnitResultObservation::for_test(
-            &started, result, code, status,
-        )?),
+        Some((result, code, status)) => {
+            let observation =
+                SystemdUnitResultObservation::for_test(&started, result, code, status)?;
+            Ok(if run.hold == HoldRead::Observed {
+                observation.held_for_test(stop_post(run.terminal_at)?)
+            } else {
+                observation
+            })
+        }
         None => Err(TerminalServiceError::Unstarted),
     };
     Ok(TerminalResources::new(
@@ -765,6 +797,19 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         cleaned_at: Some(D + 2 * WATCHDOG_GRACE_NS),
         ..Released::default()
     };
+    let unproven = Released {
+        hold: HoldRead::Missing,
+        ..timeout(at(D + WATCHDOG_GRACE_NS)?, AttemptEnding::WatchdogKilled)
+    };
+    assert!(matches!(
+        unproven.ended()?.records(),
+        Err(EvidenceFault::Record(_))
+    ));
+    let early = timeout(at(D - WATCHDOG_GRACE_NS - 1)?, AttemptEnding::CgroupEmpty);
+    assert!(matches!(
+        early.ended()?.records(),
+        Err(EvidenceFault::Record(_))
+    ));
     let cases = [
         (
             timeout(at(D - WATCHDOG_GRACE_NS)?, AttemptEnding::CgroupEmpty),
@@ -773,10 +818,6 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         (
             timeout(at(D + WATCHDOG_GRACE_NS)?, AttemptEnding::WatchdogKilled),
             Some(TerminalCode::Watchdog),
-        ),
-        (
-            timeout(at(D - WATCHDOG_GRACE_NS - 1)?, AttemptEnding::CgroupEmpty),
-            Some(TerminalCode::CleanupFailed),
         ),
         (
             Released {
@@ -1280,6 +1321,7 @@ fn evidence_at(baseline_at: (i64, i64)) -> TestResult<ReleaseResources> {
         ACTIVATED,
         AttemptLimitEventSnapshot::for_test(CGROUP, quiet(), baseline_at)?,
         EffectiveCgroupLimits::for_test(CGROUP)?,
+        None,
     ))
 }
 

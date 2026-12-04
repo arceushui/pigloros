@@ -63,7 +63,7 @@ fn payload_for_dbus_code(code: u64) -> Value {
     match code {
         0 => Value::Bool(true),
         1 => text("value"),
-        2 | 3 => integer(1),
+        2 | 3 | 11 => integer(1),
         4 => Value::Array(Vec::new()),
         _ => Value::Null,
     }
@@ -98,6 +98,7 @@ fn every_code() -> TestResult<(Vec<Value>, Vec<Value>)> {
             "SystemCallArchitectures",
             dbus(4, Value::Array(vec![text("native")])),
         ),
+        entry("SystemCallErrorNumber", dbus(11, integer(1))),
         entry(
             "SystemCallFilter",
             dbus(
@@ -219,7 +220,7 @@ fn rqe1_every_value_code_round_trips() -> TestResult {
         .map(|property| property.value.code())
         .collect::<Vec<_>>();
     codes.sort_unstable();
-    assert_eq!(codes, (0..=10).collect::<Vec<_>>());
+    assert_eq!(codes, (0..=11).collect::<Vec<_>>());
     let values = requested
         .into_iter()
         .map(|property| property.value)
@@ -245,6 +246,7 @@ fn rqe1_every_value_code_round_trips() -> TestResult {
         )]),
         DbusValue::DescriptorNames(strings(&["release"])),
         DbusValue::Descriptor,
+        DbusValue::I32(1),
     ] {
         assert!(values.contains(&expected), "{expected:?} did not decode");
     }
@@ -388,7 +390,7 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
         |arguments: usize| Value::Array(vec![text("/l"), texts(arguments), Value::Bool(false)]);
     let repeated = |value: &Value, count: usize| Value::Array(vec![value.clone(); count]);
     for (name, value, accepted) in [
-        ("MemoryMax", dbus(11, integer(0)), false),
+        ("MemoryMax", dbus(12, integer(0)), false),
         ("RootDirectory", dbus(1, text(&longest)), true),
         (
             "RootDirectory",
@@ -399,6 +401,16 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
         ("UMask", dbus(3, integer(u64::from(u32::MAX) + 1)), false),
         ("MemoryMax", dbus(2, integer(u64::MAX)), true),
         ("SystemCallArchitectures", dbus(4, texts(512)), true),
+        (
+            "SystemCallErrorNumber",
+            dbus(11, Value::Integer((-1_i64).into())),
+            true,
+        ),
+        (
+            "SystemCallErrorNumber",
+            dbus(11, integer(u64::from(u32::MAX))),
+            false,
+        ),
         (
             "SystemCallFilter",
             dbus(5, Value::Array(vec![Value::Bool(false), texts(512)])),
@@ -440,6 +452,18 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
         };
         assert_eq!(decode(&requested_only(vec![entry(name, value)])?), expected);
     }
+    Ok(())
+}
+
+#[test]
+fn rqe1_signed_value_must_be_an_integer() -> TestResult {
+    assert_eq!(
+        decode(&requested_only(vec![entry(
+            "SystemCallErrorNumber",
+            dbus(11, text("1"))
+        )])?),
+        Err(ProtocolError::InvalidEncoding)
+    );
     Ok(())
 }
 
@@ -709,8 +733,10 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
         ("RestrictRealtime", 0),
         ("LockPersonality", 0),
         ("SystemCallArchitectures", 4),
+        ("SystemCallErrorNumber", 11),
         ("UMask", 3),
         ("KillMode", 1),
+        ("KillSignal", 11),
         ("SendSIGKILL", 0),
         ("StandardInput", 1),
         ("StandardOutput", 1),
@@ -763,7 +789,15 @@ pub(super) fn with_terminal_hold(
         .flatten()
     {
         let path = "/.pigloros/release-launcher";
+        properties.retain(|property| {
+            !matches!(
+                property.name.as_str(),
+                "SystemCallErrorNumber" | "KillSignal"
+            )
+        });
         properties.extend([
+            property("SystemCallErrorNumber", DbusValue::I32(1)),
+            property("KillSignal", DbusValue::I32(9)),
             property("Type", DbusValue::String(service_type.to_owned())),
             property(
                 "ExecStopPost",
@@ -829,7 +863,12 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
     };
     for request in [fields, mismatch, unavailable] {
         RequestedConfigurationEvidence::new_systemd(&request)?;
-        for name in ["ExecStopPost", "TimeoutStopUSec"] {
+        for name in [
+            "ExecStopPost",
+            "TimeoutStopUSec",
+            "SystemCallErrorNumber",
+            "KillSignal",
+        ] {
             let mut missing = request.clone();
             missing
                 .requested
@@ -844,6 +883,10 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
         for (name, value) in [
             ("ExecStopPost", DbusValue::Commands(Vec::new())),
             ("TimeoutStopUSec", DbusValue::U64(59_999_999)),
+            ("SystemCallErrorNumber", DbusValue::I32(2)),
+            ("SystemCallErrorNumber", DbusValue::U64(1)),
+            ("KillSignal", DbusValue::I32(15)),
+            ("KillSignal", DbusValue::U64(9)),
         ] {
             let mut changed = request.clone();
             changed
@@ -857,6 +900,23 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
                 Err(ProtocolError::InconsistentFields)
             );
         }
+    }
+
+    for (name, value) in [
+        ("SystemCallErrorNumber", DbusValue::I32(2)),
+        ("KillSignal", DbusValue::I32(15)),
+    ] {
+        let mut changed = with_terminal_hold(&vector_a_fields(), "exec");
+        changed
+            .readback
+            .as_mut()
+            .and_then(|list| list.iter_mut().find(|property| property.name == name))
+            .ok_or("readback property")?
+            .value = value;
+        assert_eq!(
+            RequestedConfigurationEvidence::new_systemd(&changed),
+            Err(ProtocolError::InconsistentFields)
+        );
     }
 
     let not_requested = RequestedConfigurationEvidence::from_canonical_cbor(&unhex(RQE1_B)?)?;
