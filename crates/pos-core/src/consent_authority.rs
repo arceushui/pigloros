@@ -5,8 +5,8 @@
 //! `Leased` and carries the [`ConsentLeaseGenerationV1`] that the Gateway
 //! consent lease committed; a store then binds only a leased permit. The
 //! authority has the terminal state [`ConsentAuthorityStateV1::Quarantined`],
-//! which nothing resets, and a quarantined authority mints no permit through
-//! `serving_append_permit` (the unchecked `append_permit` still does).
+//! which nothing resets, and a quarantined authority mints no permit:
+//! `serving_append_permit` is the only way to obtain one.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -18,15 +18,16 @@ use crate::consent::{ConsentAppendPermit, ConsentAuthority};
 /// A non-zero lease generation, the `G` of ADR-137 L5.
 ///
 /// The intended source is a held Gateway consent lease, whose constructor
-/// lives in a test-support-gated `pos-store` module until activation
-/// (ADR-137 G2). This is not enforced yet: [`ConsentLeaseGenerationV1::new`]
-/// and `ConsentAuthority::with_origin` are public, so a `Leased` origin can
-/// be forged without a lease until the activation work closes them.
+/// lives in a test-support-gated `pos-store` module until activation. The
+/// constructors here are test-support gated too, so outside test-support
+/// builds no code can name a generation and a `Leased` origin cannot be
+/// forged.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConsentLeaseGenerationV1(NonZeroU64);
 
 impl ConsentLeaseGenerationV1 {
     /// The generation `value`, or `None` for zero.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn new(value: u64) -> Option<Self> {
         match NonZeroU64::new(value) {
@@ -36,6 +37,7 @@ impl ConsentLeaseGenerationV1 {
     }
 
     /// The generation `value`, which is never zero.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn from_non_zero(value: NonZeroU64) -> Self {
         Self(value)
@@ -154,7 +156,7 @@ impl ConsentAuthority {
     /// # Errors
     /// Returns [`ConsentAuthorityErrorV1::Quarantined`] once quarantined.
     pub fn serving_append_permit(&self) -> Result<ConsentAppendPermit, ConsentAuthorityErrorV1> {
-        self.require_serving().map(|()| self.append_permit())
+        self.require_serving().map(|()| self.mint_append_permit())
     }
 }
 
@@ -189,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_authority_is_unshared_and_serving() {
+    fn a_new_authority_is_unshared_and_serving() {
         let authority = ConsentAuthority::new();
         assert_eq!(authority.origin(), ConsentAuthorityOriginV1::Unshared);
         assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
@@ -200,10 +202,10 @@ mod tests {
         let origin = leased(3);
         let authority = ConsentAuthority::with_origin(origin);
         assert_eq!(authority.origin(), origin);
-        assert_eq!(authority.append_permit().origin(), origin);
+        assert_eq!(authority.mint_append_permit().origin(), origin);
         assert_ne!(
-            authority.append_permit(),
-            ConsentAuthority::new().append_permit()
+            authority.mint_append_permit(),
+            ConsentAuthority::new().mint_append_permit()
         );
     }
 

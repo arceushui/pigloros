@@ -186,7 +186,7 @@ fn assert_generic_consent_admission_is_closed(store: &mut dyn EventStore) {
                 Kind::new("ordinary.event"),
                 CanonicalBytes::from_static(b"not-consent"),
             )],
-            ConsentAuthority::new().append_permit(),
+            ConsentAuthority::new().serving_append_permit().test_ok(),
             10,
         )
         .is_err());
@@ -201,9 +201,9 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
         .test_ok();
     let authority = ConsentAuthority::new();
     store
-        .bind_consent_authority(authority.append_permit())
+        .bind_consent_authority(authority.serving_append_permit().test_ok())
         .test_ok();
-    let permit = authority.append_permit();
+    let permit = authority.serving_append_permit().test_ok();
     assert_eq!(
         store.protected_logical_head(timeline.id()).test_ok(),
         Seq::from_u64(0)
@@ -226,7 +226,7 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
         Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
         grant.encode().test_ok(),
     );
-    let foreign_permit = ConsentAuthority::new().append_permit();
+    let foreign_permit = ConsentAuthority::new().serving_append_permit().test_ok();
     assert!(store
         .append_consent_bounded(
             timeline.id(),

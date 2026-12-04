@@ -181,3 +181,9 @@ fn the_quarantine_refusal_is_a_temporary_unavailability() {
         GatewayError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined).into_response();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[test]
+fn a_quarantined_validation_is_a_temporary_unavailability() {
+    let response = GatewayError::Consent(pos_core::ConsentError::Quarantined).into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

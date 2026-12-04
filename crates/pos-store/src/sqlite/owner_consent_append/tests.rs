@@ -693,7 +693,7 @@ fn the_permit_gate_refuses_an_unbound_a_foreign_and_a_gateway_bound_store() -> T
     closed(unbound)?;
     // A store that binds the Gateway permit instead refuses every grant.
     let mut gateway = world.open_unbound()?;
-    let consent_permit = ConsentAuthority::new().append_permit();
+    let consent_permit = ConsentAuthority::new().serving_append_permit()?;
     gateway.guarded(|binding| binding.store().bind_consent_authority(consent_permit))??;
     assert_eq!(
         append(&mut world, &mut gateway, &grant(0)),
