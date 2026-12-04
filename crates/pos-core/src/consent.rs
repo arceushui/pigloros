@@ -873,8 +873,9 @@ impl ConsentAuthority {
 
     /// Mint the opaque permit required by the dedicated consent append port.
     ///
-    /// Only [`Self::serving_append_permit`] calls this, so a quarantined
-    /// authority never mints one.
+    /// Only [`Self::serving_append_permit`] and [`Self::new_with_permit`] call
+    /// this; the first refuses a quarantined authority and the second mints from
+    /// a fresh serving one, so a quarantined authority never mints one.
     pub(crate) const fn mint_append_permit(&self) -> ConsentAppendPermit {
         ConsentAppendPermit {
             authority_id: self.authority_id,
