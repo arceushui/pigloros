@@ -23,16 +23,17 @@ use super::super::pass_record::CommunityPassMemberDigestsV1;
 /// The host codes a reason-1 failure can carry (R15.3(2) step 1): the
 /// invocation and guest-output failures of one prepared invocation. Code 9
 /// and 17 cannot occur in V1 and code 18 closes the context instead.
-const REASON_ONE_CODES: [u8; 11] = [6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 19];
+pub(in crate::community) const REASON_ONE_CODES: [u8; 11] =
+    [6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 19];
 
 /// The host codes of a reason-2 launch refusal after Reserve. Code 2 is a
 /// trust write the interlock holds back; code 1 is confirmed at the
 /// authority step.
-const REASON_TWO_CODES: [u8; 6] = [0, 1, 3, 4, 5, 20];
+pub(in crate::community) const REASON_TWO_CODES: [u8; 6] = [0, 1, 3, 4, 5, 20];
 
 /// The host code of `GuestDeclaredFailure`, the only one that carries a
 /// guest error.
-const GUEST_DECLARED_FAILURE: u8 = 10;
+pub(in crate::community) const GUEST_DECLARED_FAILURE: u8 = 10;
 
 /// One observed failure of a due member (R15.3(1)).
 #[derive(Clone, Copy)]
