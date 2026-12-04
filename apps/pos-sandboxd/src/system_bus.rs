@@ -28,7 +28,8 @@ use pos_reference::sandbox_provider_protocol::{LaunchFailure, StartJobResult};
 const START_JOB_MODE: &str = "fail";
 // A stop must displace a conflicting queued start job for the same attempt unit.
 const STOP_JOB_MODE: &str = "replace";
-const KILL_WHOM: &str = "all";
+const KILL_ALL: &str = "all";
+const KILL_MAIN: &str = "main";
 const SIGKILL: i32 = 9;
 const UNIT_PREFIX: &str = "pigloros-attempt-";
 const UNIT_SUFFIX: &str = ".service";
@@ -42,8 +43,8 @@ mod unit_absence;
 pub use unit_absence::SystemdAttemptUnitAbsenceObservation;
 mod unit_result;
 pub use unit_result::{
-    SystemdMainExit, SystemdServiceResult, SystemdUnitOutcome, SystemdUnitResultError,
-    SystemdUnitResultObservation,
+    StopPostObservation, SystemdMainExit, SystemdServiceResult, SystemdUnitOutcome,
+    SystemdUnitResultError, SystemdUnitResultObservation,
 };
 #[cfg(target_os = "linux")]
 mod unit_pin;
@@ -585,7 +586,31 @@ impl SystemdTransientUnitTransport {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> Result<(), SystemdTransientUnitTransportError> {
-        force_kill_with_proxy(ManagerProxy::new(&self.connection).await, unit_name).await
+        force_kill_with_proxy(
+            ManagerProxy::new(&self.connection).await,
+            unit_name,
+            KILL_ALL,
+        )
+        .await
+    }
+
+    /// Send SIGKILL to the main process of one attempt unit only.
+    ///
+    /// The stop-post helper that holds the unit for the terminal capture is its control
+    /// process, never its main process, so it survives this kill.
+    ///
+    /// # Errors
+    /// Rejects a proxy or manager-call failure without claiming termination.
+    pub async fn kill_main(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> Result<(), SystemdTransientUnitTransportError> {
+        force_kill_with_proxy(
+            ManagerProxy::new(&self.connection).await,
+            unit_name,
+            KILL_MAIN,
+        )
+        .await
     }
 
     /// Bind the exact verified attempt unit to its kernel cgroup before termination.
@@ -877,6 +902,20 @@ impl crate::UnitHost for SystemdTransientUnitTransport {
     ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
         Self::force_kill(self, unit_name)
     }
+
+    fn kill_main(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> impl Future<Output = Result<(), SystemdTransientUnitTransportError>> + Send {
+        Self::kill_main(self, unit_name)
+    }
+
+    fn control_pid(
+        &self,
+        unit_name: &TransientServiceUnitName,
+    ) -> impl Future<Output = Option<std::num::NonZeroU32>> + Send {
+        Self::control_pid(self, unit_name)
+    }
 }
 
 async fn stop_job_with_proxy(
@@ -928,10 +967,11 @@ async fn submit_stop_job(
 async fn force_kill_with_proxy(
     proxy: Result<ManagerProxy<'_>, zbus::Error>,
     unit_name: TransientServiceUnitName,
+    whom: &str,
 ) -> Result<(), SystemdTransientUnitTransportError> {
     let proxy = proxy.map_err(SystemdTransientUnitTransportError::Proxy)?;
     let result = proxy
-        .kill_unit(unit_name.as_str().to_owned(), KILL_WHOM.to_owned(), SIGKILL)
+        .kill_unit(unit_name.as_str().to_owned(), whom.to_owned(), SIGKILL)
         .await
         .map_err(SystemdTransientUnitTransportError::KillCall);
     result
@@ -1129,9 +1169,7 @@ async fn read_tail_property(
     }
 }
 
-/// The command and the standard descriptors, recorded under each
-/// descriptor's own name (ADR-069 R10 §4.3); `StandardErrorFileDescriptor`
-/// is the final kind.
+/// The start commands, then the stop timeout and the standard descriptors.
 async fn read_last_property(
     service: &ServiceProxy<'_>,
     kind: SystemdDynamicPropertyKind,
@@ -1140,6 +1178,26 @@ async fn read_last_property(
         SystemdDynamicPropertyKind::ExecStart => service.exec_start().await.map(|commands| {
             SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
         }),
+        SystemdDynamicPropertyKind::ExecStopPost => {
+            service.exec_stop_post().await.map(|commands| {
+                SystemdTransientUnitReadbackValue::ExecCommands(exec_start_commands(commands))
+            })
+        }
+        later => read_final_property(service, later).await,
+    }
+}
+
+/// The stop timeout and the standard descriptors; `StandardErrorFileDescriptor` is the final
+/// kind.
+async fn read_final_property(
+    service: &ServiceProxy<'_>,
+    kind: SystemdDynamicPropertyKind,
+) -> Result<SystemdTransientUnitReadbackValue, zbus::Error> {
+    match kind {
+        SystemdDynamicPropertyKind::TimeoutStopUSec => service
+            .timeout_stop_u_sec()
+            .await
+            .map(SystemdTransientUnitReadbackValue::U64),
         SystemdDynamicPropertyKind::StandardInputFileDescriptor => service
             .standard_input_file_descriptor_name()
             .await
@@ -1237,16 +1295,38 @@ async fn read_hardening(
         SystemdHardeningProperty::LockPersonality => {
             service.lock_personality().await.map(bool_readback)
         }
+        SystemdHardeningProperty::SystemCallArchitectures
+        | SystemdHardeningProperty::SystemCallErrorNumber
+        | SystemdHardeningProperty::UMask
+        | SystemdHardeningProperty::KillMode
+        | SystemdHardeningProperty::KillSignal
+        | SystemdHardeningProperty::SendSigKill
+        | SystemdHardeningProperty::StandardInput
+        | SystemdHardeningProperty::StandardOutput
+        | SystemdHardeningProperty::StandardError => read_tail_hardening(service, property).await,
+    }
+}
+
+/// The system-call, `UMask`, kill and standard-stream properties.
+async fn read_tail_hardening(
+    service: &ServiceProxy<'_>,
+    property: SystemdHardeningProperty,
+) -> Result<SystemdHardeningReadbackValue, zbus::Error> {
+    match property {
         SystemdHardeningProperty::SystemCallArchitectures => service
             .system_call_architectures()
             .await
             .map(SystemdHardeningReadbackValue::StringArray),
+        SystemdHardeningProperty::SystemCallErrorNumber => service
+            .system_call_error_number()
+            .await
+            .map(SystemdHardeningReadbackValue::I32),
         SystemdHardeningProperty::UMask => service.u_mask().await.map(u32_readback),
-        SystemdHardeningProperty::KillMode
-        | SystemdHardeningProperty::SendSigKill
-        | SystemdHardeningProperty::StandardInput
-        | SystemdHardeningProperty::StandardOutput
-        | SystemdHardeningProperty::StandardError => read_kill_and_stdio(service, property).await,
+        SystemdHardeningProperty::KillSignal => service
+            .kill_signal()
+            .await
+            .map(SystemdHardeningReadbackValue::I32),
+        _ => read_kill_and_stdio(service, property).await,
     }
 }
 
@@ -1358,11 +1438,19 @@ fn static_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
     match value {
         SystemdHardeningValue::Bool(value) => Variant::from(value),
         SystemdHardeningValue::String(value) => Variant::from(value.to_owned()),
-        SystemdHardeningValue::U64(value) => Variant::from(value),
-        SystemdHardeningValue::U32(value) => Variant::from(value),
         SystemdHardeningValue::StringArray(value) => {
             Variant::from(value.iter().map(ToString::to_string).collect::<Vec<_>>())
         }
+        integer => integer_dbus_value(integer),
+    }
+}
+
+fn integer_dbus_value(value: SystemdHardeningValue) -> Variant<'static> {
+    match value {
+        SystemdHardeningValue::U64(value) => Variant::from(value),
+        SystemdHardeningValue::U32(value) => Variant::from(value),
+        SystemdHardeningValue::I32(value) => Variant::from(value),
+        other => static_dbus_value(other),
     }
 }
 

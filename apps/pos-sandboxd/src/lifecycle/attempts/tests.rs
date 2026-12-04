@@ -2562,6 +2562,7 @@ mod cases {
                 5,
                 fixture.bound.capture_limit_events()?,
                 fixture.bound.read_effective_limits()?,
+                None,
             );
             let executed: Result<_, ExecuteFailure<(), ReleaseResources>> = Ok(AttemptExecution {
                 network_removal: Some(crate::NetworkRemovalFailure::new("the kernel refused")),
