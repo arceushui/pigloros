@@ -13,28 +13,36 @@
 //! The writer's checks run in one order: the writer's time against the
 //! decision bound (the context latches), against the metadata owner result's
 //! expiry, then the generation, the selected head, the inventory generation
-//! and CSI1 address the staging read (a change latches the context), and
-//! last the rows the batch binds against the pending entry.
+//! and CSI1 address that the staging read (a change latches the context),
+//! and last the rows the batch binds against the pending entry.
 //!
 //! The commit seals the Commit's metadata records under the pass metadata
 //! key, publishes the batch, applies the writer's Commit, swaps in the
 //! successor CSI1, advances the inventory generation once and retains the
-//! receipt. A seal or publication refusal is an uncertain finish: the
-//! context latches and the call gives `ContextClosed`.
+//! sealed records, the admissions and the receipt. A seal or publication
+//! refusal is an uncertain finish: the context latches and the call gives
+//! `ContextClosed`.
+//!
+//! The effects the caller presents are cross-checked against the records the
+//! transaction parsed: the graph counts against the dependency bundle, the
+//! host Tick against the host progress and the head ref against the first
+//! state revision the Commit mints.
 //!
 //! The decisions, the clock and the batch's extractor run belong to the
 //! caller: it presents the metadata decision's outcome, the writer's time
 //! and the verified batch.
 
 use pos_core::community_lifecycle::{
-    CommunityBudgetQuoteV1, CommunityClockBoundV1, CommunityCopyInventoryV1,
-    CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityDependencyBundleV1,
-    CommunityGraphCountsV1, CommunityGraphRootV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMaterializationReferenceV1, CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1,
-    CommunityMetadataScopeV1, CommunityNativeNodeReferenceV1, CommunityOriginalProvenanceV1,
-    CommunityPassKeyV1, CommunityScopeBindingV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
-    CommunitySealedResultV1, CommunitySelectionInputV1, CommunitySelectionV1,
-    CommunitySharedCountsV1, CommunityTimelineFloorsV1,
+    CommunityArtifactAdmissionV1, CommunityBudgetQuoteV1, CommunityClockBoundV1,
+    CommunityCopyInventoryV1, CommunityCurrentViewV1, CommunityDecisionRowV1,
+    CommunityDependencyBundleV1, CommunityGraphCountsV1, CommunityGraphRootV1,
+    CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMaterializationReferenceV1, CommunityMaterializationV1, CommunityMetadataSchemaV1,
+    CommunityMetadataScopeInputV1, CommunityMetadataScopeV1, CommunityNativeNodeReferenceV1,
+    CommunityOriginalProvenanceV1, CommunityPassKeyV1, CommunityScopeBindingV1,
+    CommunityScopeMemberV1, CommunityScopeMembersV1, CommunitySealedResultV1,
+    CommunitySelectedHeadV1, CommunitySelectionInputV1, CommunitySelectionV1,
+    CommunitySharedCountsV1, CommunityTimelineFloorV1, CommunityTimelineFloorsV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
@@ -88,8 +96,10 @@ pub struct CommunityCommitMetadataV1 {
 /// The authority the Commit's evidence names.
 #[derive(Clone)]
 pub struct CommunityCommitAuthorityV1 {
-    /// The execute and source decision rows of the Reserve.
-    pub decision_rows: Vec<CommunityDecisionRowV1>,
+    /// The execute decision rows of the Reserve.
+    pub execute_rows: Vec<CommunityDecisionRowV1>,
+    /// The source decision rows of the Reserve.
+    pub source_rows: Vec<CommunityDecisionRowV1>,
     /// The metadata `write` decision, or `None` when it was refused.
     pub metadata: Option<CommunityCommitMetadataV1>,
     /// The admitted recipient identity digest.
@@ -183,13 +193,14 @@ impl CommunityPassCommitReceiptV1 {
 pub(super) struct CommittedPassCommitV1 {
     /// The protection ID of the pass metadata key that sealed the records.
     pub(super) metadata_key: [u8; 16],
+    /// The records sealed before the successor CSI1, with their schemas, in
+    /// order.
+    pub(super) records: Vec<(CommunityMetadataSchemaV1, SealedMetadataV1)>,
     /// The sealed CPC1.
     pub(super) sealed: SealedMetadataV1,
-    /// The canonical CPC1.
-    pub(super) commit: Zeroizing<Vec<u8>>,
-    /// `H(CPC1)`.
-    pub(super) commit_digest: Hash,
-    /// The leaf grants of the Reserve's decision rows, ascending.
+    /// The CPC1, its digest, the COA1s and the CMI1s.
+    pub(super) commit: CommunityCommitRecordsV1,
+    /// The leaf grants of the Reserve's execute rows, ascending.
     pub(super) leaf_grants: Vec<Hash>,
     /// `H_r`: the original evidence is expired at or after it.
     pub(super) evidence_not_after_micros: u64,
@@ -202,14 +213,13 @@ pub struct CommunityStagedPassCommitV1<'a> {
     batch: &'a CommunityArtifactBatchV1,
     /// The records sealed before the successor CSI1, in order.
     leading: Vec<(CommunityMetadataSchemaV1, Zeroizing<Vec<u8>>)>,
-    commit: Zeroizing<Vec<u8>>,
-    commit_digest: Hash,
+    records: CommunityCommitRecordsV1,
     input: CommunityCommitInputV1,
     scope: CommunityMetadataScopeV1<'static>,
     metadata_key: [u8; 16],
-    /// The CSI1 address the staging read.
+    /// The CSI1 address that the staging read.
     read_selection: Hash,
-    /// The inventory generation the staging read.
+    /// The inventory generation that the staging read.
     inventory_generation: u64,
     generation: [u8; 16],
     predecessor_head: Hash,
@@ -226,11 +236,12 @@ impl MemoryCommunityDomainV1 {
     /// Returns `InvalidBinding` for a pass that is not this call's live
     /// Sealed pass, a presented sealed result that is not the latched one,
     /// presented records that do not re-derive from the pass record or from
-    /// each other, a batch of another Timeline or generation or one that
-    /// does not carry the presented execution root, a view that is not the
-    /// domain's current one, and the Commit builder's refusals.
-    /// `EvidenceUnavailable` for a refused metadata decision, a missing pass
-    /// metadata key and an unreadable selection.
+    /// each other, effects that do not match the records, a batch of another
+    /// Timeline or generation or one that does not carry the presented
+    /// execution root, a view that is not the domain's current one, and the
+    /// Commit builder's refusals. `EvidenceUnavailable` for a refused
+    /// metadata decision and for an unreadable selection or one sealed under
+    /// a key the domain no longer holds.
     pub fn stage_pass_commit<'a>(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -238,8 +249,8 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<CommunityStagedPassCommitV1<'a>, Error> {
         let (record, result) = self.live_sealed_pass(call)?;
         let metadata = call.authority.metadata.ok_or(Error::EvidenceUnavailable)?;
-        check_rederived(record, &result, call)?;
-        self.stage_commit_records(seal, record, (&result, metadata), call)
+        let rederived = check_rederived(record, &result, call)?;
+        self.stage_commit_records(seal, (record, &rederived), (&result, metadata), call)
     }
 
     /// The pass is this call's live Sealed pass and the presented sealed
@@ -269,7 +280,7 @@ impl MemoryCommunityDomainV1 {
     fn stage_commit_records<'a>(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
-        record: &CommunityPassRecordV1,
+        (record, rederived): (&CommunityPassRecordV1, &CommunityRederivedV1),
         (result, metadata): (&CommunitySealedResultV1<'_>, CommunityCommitMetadataV1),
         call: &CommunityPassCommitCallV1<'a>,
     ) -> Result<CommunityStagedPassCommitV1<'a>, Error> {
@@ -280,10 +291,8 @@ impl MemoryCommunityDomainV1 {
         if call.batch.coordinates() != (pass_key.timeline(), pass_key.generation()) {
             return Err(Error::InvalidBinding);
         }
-        if !self.keys.contains_key(&reserved.metadata_key) {
-            return Err(Error::EvidenceUnavailable);
-        }
-        let mut decision_rows = call.authority.decision_rows.clone();
+        let mut decision_rows = call.authority.execute_rows.clone();
+        decision_rows.extend_from_slice(&call.authority.source_rows);
         decision_rows.push(metadata.row);
         let records = build_commit_records(
             seal,
@@ -303,7 +312,8 @@ impl MemoryCommunityDomainV1 {
             call.batch.records(),
             call.names,
         )?;
-        let scope = CommunityMetadataScopeV1::new(CommunityMetadataScopeInputV1 {
+        check_effects(call, rederived, &records)?;
+        CommunityMetadataScopeV1::new(CommunityMetadataScopeInputV1 {
             store_incarnation: self.store_incarnation,
             metadata_anchor_timeline: anchor.0,
             metadata_anchor_generation: anchor.1,
@@ -315,14 +325,13 @@ impl MemoryCommunityDomainV1 {
                 .metadata_policy
                 .as_input()
                 .metadata_not_after_micros,
-        })?;
-        Ok(CommunityStagedPassCommitV1 {
+        })
+        .map(|scope| CommunityStagedPassCommitV1 {
             key: (call.timeline, call.reservation_operation_id),
             context: call.context,
             batch: call.batch,
             leading: leading_records(call, &records),
-            commit: Zeroizing::new(records.commit().to_vec()),
-            commit_digest: records.commit_digest(),
+            records,
             input: commit_input(call, result.as_input().candidate_head_digest),
             scope,
             metadata_key: reserved.metadata_key,
@@ -333,7 +342,7 @@ impl MemoryCommunityDomainV1 {
             decision_bound_micros: call.authority.clock_bound.decision_bound_micros,
             metadata_expires_at_micros: metadata.expires_at_micros,
             evidence_not_after_micros: reserved.reservation.evidence_not_after_micros,
-            leaf_grants: leaf_grants(&call.authority.decision_rows),
+            leaf_grants: leaf_grants(&call.authority.execute_rows),
         })
     }
 
@@ -364,18 +373,20 @@ impl MemoryCommunityDomainV1 {
 
     /// Run the writer's checks and commit a staged Commit atomically.
     ///
+    /// `held` must be a call that holds this domain's context, and
     /// `writer_time_micros` is the call's trusted time at the writer.
     ///
     /// # Errors
-    /// Returns, in this order, `ContextClosed` for a writer time at or after
-    /// the decision bound, `EvidenceUnavailable` for one at or after the
-    /// metadata owner result's expiry, `StaleGeneration` and `StaleFrontier`
-    /// for a moved generation or selected head, `ContextClosed` for an
-    /// inventory generation or CSI1 that moved since the staging, and
-    /// `InvalidBinding` for a batch that binds more rows than the pass's
-    /// pending entry. The context also latches, and the call gives
-    /// `ContextClosed`, when the records cannot be sealed or published; no
-    /// pass state changes then.
+    /// Returns `OperationActive` for a `held` call of another context. Then,
+    /// in this order, `ContextClosed` for a writer time at or after the
+    /// decision bound, `EvidenceUnavailable` for one at or after the metadata
+    /// owner result's expiry, for an unreadable selection and for one with no
+    /// floor for T, `StaleGeneration` and `StaleFrontier` for a moved
+    /// generation or selected head, `ContextClosed` for an inventory
+    /// generation or CSI1 that moved since the staging, and `InvalidBinding`
+    /// for a batch that binds more rows than the pass's pending entry. The
+    /// context also latches, and the call gives `ContextClosed`, when the
+    /// records cannot be sealed or published; no pass state changes then.
     pub fn commit_staged_pass(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -383,6 +394,9 @@ impl MemoryCommunityDomainV1 {
         staged: CommunityStagedPassCommitV1<'_>,
         writer_time_micros: u64,
     ) -> Result<CommunityPassCommitReceiptV1, Error> {
+        if !held.holds(&self.context) {
+            return Err(Error::OperationActive);
+        }
         let (successor, token) = self.fence_pass_commit(held, &staged, writer_time_micros)?;
         self.publish_pass_commit(seal, staged, (&successor, token))
             .map_err(|_| {
@@ -428,47 +442,81 @@ impl MemoryCommunityDomainV1 {
 
     /// Seal the Commit's records in order, publish the batch and apply the
     /// writer's Commit, then swap in the successor CSI1.
+    ///
+    /// The staged entry is the one the fence just checked, so the apply
+    /// cannot refuse once the batch is published.
     fn publish_pass_commit(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
         staged: CommunityStagedPassCommitV1<'_>,
         (successor, token): (&[u8], CommunityStagedCommitV1),
     ) -> Result<CommunityPassCommitReceiptV1, Error> {
-        let vault = self
-            .keys
-            .get_mut(&staged.metadata_key)
-            .ok_or(Error::EvidenceUnavailable)?;
-        for (schema, plaintext) in &staged.leading {
-            vault.seal(&staged.scope, *schema, plaintext)?;
-        }
-        let selection = vault.seal(&staged.scope, CommunityMetadataSchemaV1::Csi1, successor)?;
-        let commit = vault.seal(
-            &staged.scope,
-            CommunityMetadataSchemaV1::Cpc1,
-            &staged.commit,
-        )?;
+        let sealed = self.seal_commit_set(&staged, successor)?;
         self.store.commit_community_artifact_batch(staged.batch)?;
-        self.apply_commit(seal, token)?;
-        self.selection = Some((staged.metadata_key, selection));
+        self.apply_commit(seal, token)
+            .map(|()| self.retain_commit(staged, sealed))
+    }
+
+    /// Seal the R16.2 record set in order under the pass metadata key.
+    fn seal_commit_set(
+        &mut self,
+        staged: &CommunityStagedPassCommitV1<'_>,
+        successor: &[u8],
+    ) -> Result<CommunitySealedCommitV1, Error> {
+        self.keys
+            .get_mut(&staged.metadata_key)
+            .ok_or(Error::EvidenceUnavailable)
+            .and_then(|vault| {
+                let scope = &staged.scope;
+                staged
+                    .leading
+                    .iter()
+                    .map(|(schema, plaintext)| {
+                        vault
+                            .seal(scope, *schema, plaintext)
+                            .map(|sealed| (*schema, sealed))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+                    .and_then(|records| {
+                        vault
+                            .seal(scope, CommunityMetadataSchemaV1::Csi1, successor)
+                            .and_then(|selection| {
+                                vault
+                                    .seal(
+                                        scope,
+                                        CommunityMetadataSchemaV1::Cpc1,
+                                        staged.records.commit(),
+                                    )
+                                    .map(|commit| CommunitySealedCommitV1 {
+                                        records,
+                                        selection,
+                                        commit,
+                                    })
+                            })
+                    })
+            })
+    }
+
+    /// Swap in the successor CSI1, advance the inventory generation and
+    /// retain the Commit.
+    fn retain_commit(
+        &mut self,
+        staged: CommunityStagedPassCommitV1<'_>,
+        sealed: CommunitySealedCommitV1,
+    ) -> CommunityPassCommitReceiptV1 {
+        self.selection = Some((staged.metadata_key, sealed.selection));
         self.inventory_generation += 1;
-        let receipt = CommunityPassCommitReceiptV1 {
-            timeline: staged.key.0,
-            reservation_operation_id: staged.key.1,
-            commit_digest: staged.commit_digest,
-            commit: staged.commit.clone(),
+        let original = CommittedPassCommitV1 {
+            metadata_key: staged.metadata_key,
+            records: sealed.records,
+            sealed: sealed.commit,
+            commit: staged.records,
+            leaf_grants: staged.leaf_grants,
+            evidence_not_after_micros: staged.evidence_not_after_micros,
         };
-        self.pass_commits.insert(
-            staged.key,
-            CommittedPassCommitV1 {
-                metadata_key: staged.metadata_key,
-                sealed: commit,
-                commit: staged.commit,
-                commit_digest: staged.commit_digest,
-                leaf_grants: staged.leaf_grants,
-                evidence_not_after_micros: staged.evidence_not_after_micros,
-            },
-        );
-        Ok(receipt)
+        let receipt = receipt_of(staged.key, &original);
+        self.pass_commits.insert(staged.key, original);
+        receipt
     }
 
     /// The original receipt of the Commit of `(timeline,
@@ -487,9 +535,10 @@ impl MemoryCommunityDomainV1 {
         reservation_operation_id: [u8; 16],
         sample_micros: u64,
     ) -> Result<CommunityPassCommitReceiptV1, Error> {
+        let key = (timeline, reservation_operation_id);
         let original = self
             .pass_commits
-            .get(&(timeline, reservation_operation_id))
+            .get(&key)
             .ok_or(Error::EvidenceUnavailable)?;
         let vault = self
             .keys
@@ -499,19 +548,60 @@ impl MemoryCommunityDomainV1 {
             return Err(Error::EvidenceExpired);
         }
         let opened = vault.open(&original.sealed)?;
-        if opened.as_slice() == original.commit.as_slice() {
-            Ok(CommunityPassCommitReceiptV1 {
-                timeline,
-                reservation_operation_id,
-                commit_digest: original.commit_digest,
-                commit: original.commit.clone(),
-            })
+        if opened.as_slice() == original.commit.commit() {
+            Ok(receipt_of(key, original))
         } else {
             Err(Error::EvidenceUnavailable)
         }
     }
 
-    /// The leaf grants of the Reserve's decision rows of the committed pass,
+    /// The records the Commit of `(timeline, reservation_operation_id)`
+    /// sealed before the successor CSI1, opened under the pass metadata key:
+    /// each schema with its plaintext, in sealing order.
+    ///
+    /// # Errors
+    /// Returns `EvidenceUnavailable` for a pass with no retained Commit, a
+    /// missing key and a record that no longer opens.
+    pub fn commit_records(
+        &self,
+        timeline: TimelineId,
+        reservation_operation_id: [u8; 16],
+    ) -> Result<CommunityOpenedRecordsV1, Error> {
+        self.pass_commits
+            .get(&(timeline, reservation_operation_id))
+            .ok_or(Error::EvidenceUnavailable)
+            .and_then(|original| {
+                self.keys
+                    .get(&original.metadata_key)
+                    .ok_or(Error::EvidenceUnavailable)
+                    .and_then(|vault| {
+                        original
+                            .records
+                            .iter()
+                            .map(|(schema, sealed)| {
+                                vault.open(sealed).map(|plaintext| (*schema, plaintext))
+                            })
+                            .collect()
+                    })
+            })
+    }
+
+    /// The COA1s the Commit of `(timeline, reservation_operation_id)`
+    /// minted, in the order of its CMI1s: empty for a pass with no retained
+    /// Commit.
+    #[must_use]
+    pub fn commit_admissions(
+        &self,
+        timeline: TimelineId,
+        reservation_operation_id: [u8; 16],
+    ) -> &[CommunityArtifactAdmissionV1] {
+        self.pass_commits
+            .get(&(timeline, reservation_operation_id))
+            .map(|original| original.commit.admissions())
+            .unwrap_or_default()
+    }
+
+    /// The leaf grants of the Reserve's execute rows of the committed pass,
     /// ascending: the original principal's grants.
     #[must_use]
     pub fn commit_leaf_grants(
@@ -525,20 +615,50 @@ impl MemoryCommunityDomainV1 {
     }
 }
 
+/// A record schema with its opened plaintext.
+pub type CommunityOpenedRecordsV1 = Vec<(CommunityMetadataSchemaV1, Zeroizing<Vec<u8>>)>;
+
+/// The sealed records of one Commit.
+struct CommunitySealedCommitV1 {
+    records: Vec<(CommunityMetadataSchemaV1, SealedMetadataV1)>,
+    selection: SealedMetadataV1,
+    commit: SealedMetadataV1,
+}
+
+/// The receipt of a retained Commit.
+fn receipt_of(
+    key: (TimelineId, [u8; 16]),
+    original: &CommittedPassCommitV1,
+) -> CommunityPassCommitReceiptV1 {
+    CommunityPassCommitReceiptV1 {
+        timeline: key.0,
+        reservation_operation_id: key.1,
+        commit_digest: original.commit.commit_digest(),
+        commit: Zeroizing::new(original.commit.commit().to_vec()),
+    }
+}
+
 /// Map any refusal of a presented record to `InvalidBinding`.
 fn invalid<T>(result: Result<T, Error>) -> Result<T, Error> {
     result.map_err(|_| Error::InvalidBinding)
 }
 
+/// What the presented records name that the effects must equal.
+struct CommunityRederivedV1 {
+    graph: CommunityGraphCountsV1,
+    host_tick: u64,
+}
+
 /// The presented records agree with the pass record and with each other: the
 /// bundle and the head the sealed result names, the quote the record holds,
-/// the provenance's budget and scope, and the execution root the batch and
-/// the bundle carry.
+/// the provenance's budget and scope, the execution root the batch and the
+/// bundle carry, and the progress records the sealed result and the head
+/// name.
 fn check_rederived(
     record: &CommunityPassRecordV1,
     result: &CommunitySealedResultV1<'_>,
     call: &CommunityPassCommitCallV1<'_>,
-) -> Result<(), Error> {
+) -> Result<CommunityRederivedV1, Error> {
     let plaintexts = call.plaintexts;
     let bundle = invalid(CommunityDependencyBundleV1::from_canonical_cbor(
         plaintexts.dependency_bundle,
@@ -558,6 +678,7 @@ fn check_rederived(
     ))?
     .digest();
     let sealed = result.as_input();
+    let (progress, host_tick) = progress_facts(record, result, plaintexts)?;
     let facts = [
         sealed.dependency_bundle_digest == bundle.digest(),
         sealed.candidate_head_digest == head_digest(plaintexts.selected_head),
@@ -567,6 +688,61 @@ fn check_rederived(
         bundle.as_input().graph_root_digest == root,
         call.batch.graph_root_digest() == Some(root),
     ];
+    if facts.iter().chain(progress.iter()).all(|fact| *fact) {
+        Ok(CommunityRederivedV1 {
+            graph: bundle.as_input().graph_counts,
+            host_tick,
+        })
+    } else {
+        Err(Error::InvalidBinding)
+    }
+}
+
+/// The facts of the progress records and the host Tick of the CST1: the CST1
+/// and the selected head name T and G, the head names the CST1 it commits to,
+/// and each CMS1 is the digest the sealed result lists, in order.
+fn progress_facts(
+    record: &CommunityPassRecordV1,
+    result: &CommunitySealedResultV1<'_>,
+    plaintexts: CommunityCommitPlaintextsV1<'_>,
+) -> Result<([bool; 4], u64), Error> {
+    let pass_key = record.reserved.reservation.pass_key;
+    let host = invalid(CommunityHostProgressV1::from_canonical_cbor(
+        plaintexts.host_progress,
+    ))?;
+    let selected = invalid(CommunitySelectedHeadV1::from_canonical_cbor(
+        plaintexts.selected_head,
+    ))?;
+    let selected = selected.as_input();
+    let coordinates = (pass_key.timeline(), pass_key.generation());
+    let facts = [
+        (host.timeline(), host.generation()) == coordinates,
+        (selected.timeline, selected.generation) == coordinates,
+        selected.host_progress_digest == host.digest(),
+        result
+            .as_input()
+            .new_member_progress_digests
+            .iter()
+            .eq(plaintexts
+                .member_progress
+                .iter()
+                .map(|progress| progress_digest(progress))),
+    ];
+    Ok((facts, host.host_tick().unwrap_or(0)))
+}
+
+/// The effects the caller presents are the ones the parsed records name.
+fn check_effects(
+    call: &CommunityPassCommitCallV1<'_>,
+    rederived: &CommunityRederivedV1,
+    records: &CommunityCommitRecordsV1,
+) -> Result<(), Error> {
+    let effects = &call.effects;
+    let facts = [
+        effects.graph == rederived.graph,
+        effects.host_tick == rederived.host_tick,
+        first_state_head_ref(records) == Some(effects.head_ref),
+    ];
     if facts.iter().all(|fact| *fact) {
         Ok(())
     } else {
@@ -574,9 +750,28 @@ fn check_rederived(
     }
 }
 
+/// The materialization reference of the first state revision the Commit
+/// mints.
+pub(super) fn first_state_head_ref(
+    records: &CommunityCommitRecordsV1,
+) -> Option<CommunityMaterializationReferenceV1> {
+    records
+        .materializations()
+        .iter()
+        .filter_map(|bytes| CommunityMaterializationV1::from_canonical_cbor(bytes).ok())
+        .map(|materialization| *materialization.as_input())
+        .find(|input| input.record_magic == *b"CSR1")
+        .map(|input| input.materialization)
+}
+
 /// `H(CSH1)`.
 fn head_digest(selected_head: &[u8]) -> Hash {
     private_digest(b"PiglorOS.Community.CSH1.v1", &[selected_head])
+}
+
+/// `H(CMS1)`.
+fn progress_digest(progress: &[u8]) -> Hash {
+    private_digest(b"PiglorOS.Community.CMS1.v1", &[progress])
 }
 
 /// The records the Commit seals before the successor CSI1, in order: the
@@ -669,7 +864,7 @@ fn commit_input(
     }
 }
 
-/// The leaf grants of `rows`, ascending and without repeats.
+/// The leaf grants of the execute `rows`, ascending and without repeats.
 fn leaf_grants(rows: &[CommunityDecisionRowV1]) -> Vec<Hash> {
     let mut grants: Vec<Hash> = rows.iter().map(|row| row.leaf_grant_id).collect();
     grants.sort_unstable();
@@ -690,15 +885,38 @@ fn leaf_grants(rows: &[CommunityDecisionRowV1]) -> Vec<Hash> {
 pub(super) fn community_commit_selection_v1(
     current: &[u8],
     timeline: TimelineId,
-    (generation, expected_head, head): ([u8; 16], Hash, Hash),
+    selection: ([u8; 16], Hash, Hash),
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let selection = CommunitySelectionV1::from_canonical_cbor(current)
-        .map_err(|_| Error::EvidenceUnavailable)?;
-    let fields = selection.as_input();
-    let mut floors = fields
-        .timeline_floors
-        .iter()
-        .collect::<Result<Vec<_>, Error>>()?;
+    CommunitySelectionV1::from_canonical_cbor(current)
+        .map_err(|_| Error::EvidenceUnavailable)
+        .and_then(|current| {
+            let fields = current.as_input();
+            fields
+                .timeline_floors
+                .iter()
+                .collect::<Result<Vec<_>, Error>>()
+                .and_then(|mut floors| {
+                    select_head(&mut floors, timeline, selection).and_then(|()| {
+                        CommunitySelectionV1::new(CommunitySelectionInputV1 {
+                            store_incarnation: fields.store_incarnation,
+                            installed_catalogue_digest: fields.installed_catalogue_digest,
+                            native_profile_digest: fields.native_profile_digest,
+                            highest_native_producer_ordinal: fields.highest_native_producer_ordinal,
+                            timeline_floors: CommunityTimelineFloorsV1::from_floors(&floors),
+                            metadata_not_after_micros: fields.metadata_not_after_micros,
+                        })
+                        .map(|successor| successor.to_canonical_cbor())
+                    })
+                })
+        })
+}
+
+/// Point T's floor at `head` after checking its generation and head.
+fn select_head(
+    floors: &mut [CommunityTimelineFloorV1<'_>],
+    timeline: TimelineId,
+    (generation, expected_head, head): ([u8; 16], Hash, Hash),
+) -> Result<(), Error> {
     let floor = floors
         .iter_mut()
         .find(|floor| floor.timeline == timeline)
@@ -710,13 +928,5 @@ pub(super) fn community_commit_selection_v1(
         return Err(Error::StaleFrontier);
     }
     floor.selected_head = Some(head);
-    CommunitySelectionV1::new(CommunitySelectionInputV1 {
-        store_incarnation: fields.store_incarnation,
-        installed_catalogue_digest: fields.installed_catalogue_digest,
-        native_profile_digest: fields.native_profile_digest,
-        highest_native_producer_ordinal: fields.highest_native_producer_ordinal,
-        timeline_floors: CommunityTimelineFloorsV1::from_floors(&floors),
-        metadata_not_after_micros: fields.metadata_not_after_micros,
-    })
-    .map(|successor| successor.to_canonical_cbor())
+    Ok(())
 }

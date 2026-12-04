@@ -4,25 +4,31 @@
 
 use pos_core::community_lifecycle::{
     CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
-    CommunityBudgetQuoteInputV1, CommunityBudgetQuoteV1, CommunityClockBoundV1,
-    CommunityClockLatchV1, CommunityCommitV1, CommunityCopyHolderV1, CommunityCopyInventoryInputV1,
-    CommunityCopyInventoryV1, CommunityCopyStateV1, CommunityCurrentViewInputV1,
-    CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityDependencyBundleInputV1,
-    CommunityDependencyBundleV1, CommunityDigestListV1 as Digests, CommunityDueMemberBudgetV1,
-    CommunityEvidenceRootsV1, CommunityGraphCountsV1, CommunityGraphRootInputV1,
-    CommunityGraphRootV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
-    CommunityMemberSlotsV1, CommunityNativeNodeReferenceV1, CommunityNativeNodeReferencesV1,
-    CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassFrontierV1,
+    CommunityBudgetQuoteInputV1, CommunityBudgetQuoteV1, CommunityCarriedEventsV1,
+    CommunityClockBoundV1, CommunityClockLatchV1, CommunityCommitV1, CommunityCopyHolderV1,
+    CommunityCopyInventoryInputV1, CommunityCopyInventoryV1, CommunityCopyStateV1,
+    CommunityCurrentViewInputV1, CommunityCurrentViewV1, CommunityDecisionRowV1,
+    CommunityDependencyBundleInputV1, CommunityDependencyBundleV1,
+    CommunityDigestListV1 as Digests, CommunityDueMemberBudgetV1, CommunityEvidenceRootsV1,
+    CommunityGraphCountsV1, CommunityGraphRootInputV1, CommunityGraphRootV1,
+    CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMaterializationReferenceV1, CommunityMaterializationV1, CommunityMemberHeadV1,
+    CommunityMemberHeadsV1, CommunityMemberProgressInputV1, CommunityMemberProgressV1,
+    CommunityMemberSlotsV1, CommunityMetadataSchemaV1 as Schema, CommunityNativeNodeReferenceV1,
+    CommunityNativeNodeReferencesV1, CommunityOriginalProvenanceInputV1,
+    CommunityOriginalProvenanceV1, CommunityPassFrontierV1, CommunityProgressReferenceV1,
     CommunityRecordKindsV1, CommunityReservationV1, CommunityScopeBindingInputV1,
     CommunityScopeBindingV1, CommunityScopeCoverageRowsV1, CommunityScopeMembersV1,
-    CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySelectionInputV1,
-    CommunitySelectionV1, CommunitySharedCountsV1, CommunityTimelineFloorsV1,
+    CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySelectedHeadInputV1,
+    CommunitySelectedHeadV1, CommunitySelectionInputV1, CommunitySelectionV1,
+    CommunitySharedCountsV1, CommunityTimelineFloorV1, CommunityTimelineFloorsV1,
     CommunityTrustViewRowV1, CommunityTypedInputRefsV1,
 };
-use pos_core::{ErasureArtifactClassV1, Hash};
-use zeroize::Zeroizing;
+use pos_core::{ErasureArtifactClassV1, Hash, Seq, TimelineId};
 
+use super::super::super::pass_commit::{build_commit_records, CommunityCommitFactsV1};
 use super::super::super::pass_record::CommunityPassStatusV1;
+use super::super::super::pass_transaction::{community_commit_selection_v1, first_state_head_ref};
 use super::super::super::private_hash::private_digest;
 use super::super::super::protection::{
     CommunityArtifactProtectorV1, CommunityProtectedRecordV1, CommunityProtectionCohortV1,
@@ -36,15 +42,14 @@ use super::{
 use crate::community::{
     CommunityArtifactBatchV1, CommunityCommitAuthorityV1, CommunityCommitEffectsV1,
     CommunityCommitMetadataV1, CommunityCommitPlaintextsV1, CommunityCommitRecordNameV1,
-    CommunityPassCommitCallV1, CommunityQuarantineContextV1, CommunityRecordProducerV1,
+    CommunityPassCommitCallV1, CommunityPassCommitReceiptV1, CommunityQuarantineContextV1,
+    CommunityRecordProducerV1,
 };
 use crate::community_initialization_fixture::hash;
 
 static STEPS: [Hash; 1] = [hash(0x71)];
 static REVISIONS: [Hash; 1] = [hash(0x72)];
-static PROGRESS_DIGESTS: [Hash; 1] = [hash(0x73)];
 static REQUIRED: [Hash; 1] = [hash(0x74)];
-static PROGRESS: [&[u8]; 1] = [b"member-progress"];
 
 /// The writer's time, before the decision bound and the owner result's expiry.
 const NOW: u64 = 150;
@@ -80,6 +85,44 @@ fn head_digest(bytes: &[u8]) -> Hash {
     private_digest(b"PiglorOS.Community.CSH1.v1", &[bytes])
 }
 
+fn progress_digest(bytes: &[u8]) -> Hash {
+    private_digest(b"PiglorOS.Community.CMS1.v1", &[bytes])
+}
+
+fn other_timeline() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([0x77; 16]))
+}
+
+fn leak(bytes: Vec<u8>) -> &'static [u8] {
+    Box::leak(bytes.into_boxed_slice())
+}
+
+/// What a fixture varies from the consistent Commit.
+#[derive(Clone, Copy)]
+struct Spec {
+    host_timeline: TimelineId,
+    head_timeline: TimelineId,
+    head_host_digest: Option<Hash>,
+    listed_progress: Option<Hash>,
+    budget_identity: Option<Hash>,
+    provenance_scope: Option<Hash>,
+    bundle_root: Option<Hash>,
+}
+
+impl Spec {
+    fn standard() -> Self {
+        Self {
+            host_timeline: target(),
+            head_timeline: target(),
+            head_host_digest: None,
+            listed_progress: None,
+            budget_identity: None,
+            provenance_scope: None,
+            bundle_root: None,
+        }
+    }
+}
+
 /// Everything a Commit presents, built over a published Reserve that is then
 /// latched Sealed.
 struct Presented {
@@ -89,6 +132,7 @@ struct Presented {
     sealed: Vec<u8>,
     bundle: Vec<u8>,
     root: Vec<u8>,
+    progress: &'static [&'static [u8]],
     host: Vec<u8>,
     head: Vec<u8>,
     batch: CommunityArtifactBatchV1,
@@ -100,7 +144,6 @@ struct Presented {
     sealed_digest: Hash,
     evidence_horizon: u64,
     generation: [u8; 16],
-    incarnation: [u8; 16],
     operation: CommunityArtifactOperationV1,
 }
 
@@ -120,7 +163,7 @@ impl Presented {
                 sealed_result: &self.sealed,
                 dependency_bundle: &self.bundle,
                 graph_root: &self.root,
-                member_progress: &PROGRESS,
+                member_progress: self.progress,
                 host_progress: &self.host,
                 selected_head: &self.head,
             },
@@ -129,7 +172,8 @@ impl Presented {
             view: &self.view,
             copies: &self.copies,
             authority: CommunityCommitAuthorityV1 {
-                decision_rows: vec![row(20), row(10), row(10)],
+                execute_rows: vec![row(40), row(20), row(20)],
+                source_rows: vec![row(10)],
                 metadata: self.metadata,
                 recipient_identity_digest: hash(74),
                 clock_bound: CommunityClockBoundV1 {
@@ -143,7 +187,7 @@ impl Presented {
     }
 }
 
-fn head_ref() -> CommunityMaterializationReferenceV1 {
+fn placeholder_head_ref() -> CommunityMaterializationReferenceV1 {
     CommunityMaterializationReferenceV1 {
         owner_reference: hash(0x71),
         artifact_class: ErasureArtifactClassV1::TimelineReplay,
@@ -195,8 +239,8 @@ fn records(
         .collect()
 }
 
-/// The names of the batch's two records: the first produced by a node, the
-/// second by the request.
+/// The names of the batch's two records: the first state revision produced
+/// by a node, the second by the request.
 fn names(incarnation: [u8; 16]) -> [CommunityCommitRecordNameV1; 2] {
     let node = CommunityNativeNodeReferenceV1 {
         store_incarnation: incarnation,
@@ -206,7 +250,7 @@ fn names(incarnation: [u8; 16]) -> [CommunityCommitRecordNameV1; 2] {
     };
     [
         CommunityCommitRecordNameV1::new(
-            *b"CSC1",
+            *b"CSR1",
             hash(81),
             8,
             (CommunityRecordProducerV1::Node(node), hash(60)),
@@ -220,8 +264,7 @@ fn names(incarnation: [u8; 16]) -> [CommunityCommitRecordNameV1; 2] {
     ]
 }
 
-/// A batch of two fresh records of the pass, of `generation`, carrying
-/// `root` and the closure index.
+/// A batch of two fresh records of the pass in `generation`.
 fn fresh_batch(
     presented: &Presented,
     generation: [u8; 16],
@@ -235,7 +278,51 @@ fn fresh_batch(
     ))
 }
 
-/// Publish the Reserve and present a Commit over it, with the pass Sealed.
+fn progress_bytes(state_revision: Hash) -> Fallible<Vec<u8>> {
+    Ok(
+        CommunityMemberProgressV1::new(CommunityMemberProgressInputV1 {
+            member_binding_digest: hash(100),
+            state_revision_digest: state_revision,
+            last_step_simulation_time: Some(40),
+            forwarded_cursor: Seq::from_u64(3),
+            carried_events: CommunityCarriedEventsV1::from_events(&[]),
+            step_chain: CommunityProgressReferenceV1::None,
+            history_input: CommunityProgressReferenceV1::None,
+        })?
+        .to_canonical_cbor()
+        .to_vec(),
+    )
+}
+
+fn host_bytes(timeline: TimelineId, generation: [u8; 16]) -> Fallible<(Vec<u8>, Hash)> {
+    let host = CommunityHostProgressV1::new(timeline, generation, Some(4), Some(40))?;
+    Ok((host.to_canonical_cbor(), host.digest()))
+}
+
+fn head_bytes(
+    (timeline, generation): (TimelineId, [u8; 16]),
+    (frontier, member_progress, host_progress_digest): (CommunityPassFrontierV1, Hash, Hash),
+    profile_digest: Hash,
+) -> Fallible<Vec<u8>> {
+    let members = [CommunityMemberHeadV1 {
+        member_binding_digest: hash(100),
+        member_progress_digest: member_progress,
+    }];
+    Ok(CommunitySelectedHeadV1::new(CommunitySelectedHeadInputV1 {
+        timeline,
+        generation,
+        frontier,
+        member_heads: CommunityMemberHeadsV1::from_members(&members),
+        event_logical_head: Seq::from_u64(1),
+        profile_digest,
+        host_progress_digest,
+    })?
+    .to_canonical_cbor()
+    .to_vec())
+}
+
+/// Publish the Reserve and present a consistent Commit over it, with the
+/// pass Sealed.
 fn ready(case: &mut Case<'_>) -> Fallible<Presented> {
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
@@ -243,11 +330,51 @@ fn ready(case: &mut Case<'_>) -> Fallible<Presented> {
         .world
         .domain
         .publish_reserved_pass(&SEAL, staged, publication, None)?;
-    presented(case)
+    build(case, Spec::standard())
+}
+
+/// The head ref the Commit's first state revision gets, as the builder
+/// derives it.
+fn head_ref_of(
+    case: &Case<'_>,
+    presented: &Presented,
+) -> Fallible<CommunityMaterializationReferenceV1> {
+    let domain = &case.domain.world.domain;
+    let reserved = &domain
+        .pass_record(target(), OPERATION)
+        .ok_or("record")?
+        .reserved;
+    let call = presented.call(publication(&case.profile, &case.policy).context);
+    let mut rows = call.authority.execute_rows.clone();
+    rows.extend_from_slice(&call.authority.source_rows);
+    rows.push(call.authority.metadata.ok_or("metadata")?.row);
+    let records = build_commit_records(
+        &SEAL,
+        &CommunityCommitFactsV1 {
+            store_incarnation: domain.store_incarnation,
+            reservation: reserved.reservation,
+            sealed_result_digest: presented.sealed_digest,
+            selected_head_digest: head_digest(&presented.head),
+            dependency_bundle_digest: CommunitySealedResultV1::from_canonical_cbor(
+                &presented.sealed,
+            )?
+            .as_input()
+            .dependency_bundle_digest,
+            inventory_generation: domain.inventory_generation,
+            decision_rows: rows,
+            current_view_digest: presented.view.digest(),
+            recipient_identity_digest: call.authority.recipient_identity_digest,
+            clock_bound: call.authority.clock_bound,
+            generation_horizon_micros: reserved.generation_horizon_micros,
+        },
+        presented.batch.records(),
+        &presented.names,
+    )?;
+    first_state_head_ref(&records).ok_or_else(|| "no state revision".into())
 }
 
 #[allow(clippy::too_many_lines)]
-fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
+fn build(case: &mut Case<'_>, spec: Spec) -> Fallible<Presented> {
     let profile_digest = case.profile.digest();
     let domain = &mut case.domain.world.domain;
     let reservation = domain
@@ -290,13 +417,32 @@ fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
         generation,
         operation,
         input_identity: hash(0x91),
-        scope_binding_digest: scope.digest(),
+        scope_binding_digest: spec.provenance_scope.unwrap_or_else(|| scope.digest()),
         source_root_refs: CommunityTypedInputRefsV1::from_references(&[]),
         rule_bundle_digest: hash(92),
-        budget_identity: quote.digest(),
+        budget_identity: spec.budget_identity.unwrap_or_else(|| quote.digest()),
         evidence_not_after_micros: HORIZON,
     })?;
-    let head = b"selected-head".to_vec();
+
+    let progress = progress_bytes(hash(0x55))?;
+    let listed = [spec
+        .listed_progress
+        .unwrap_or_else(|| progress_digest(&progress))];
+    let (host, host_digest) = host_bytes(spec.host_timeline, generation)?;
+    let frontier = if spec.head_timeline == target() {
+        CommunityPassFrontierV1::Committed(pass_key)
+    } else {
+        CommunityPassFrontierV1::Initial
+    };
+    let head = head_bytes(
+        (spec.head_timeline, generation),
+        (
+            frontier,
+            progress_digest(&progress),
+            spec.head_host_digest.unwrap_or(host_digest),
+        ),
+        reservation.profile_digest,
+    )?;
     let roots = [CommunityNativeNodeReferenceV1 {
         store_incarnation: incarnation,
         producer_ordinal: reservation.native_producer_ordinal,
@@ -316,7 +462,7 @@ fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
     let bundle = CommunityDependencyBundleV1::new(CommunityDependencyBundleInputV1 {
         pass_key,
         native_producer_ordinal: reservation.native_producer_ordinal,
-        graph_root_digest: root.digest(),
+        graph_root_digest: spec.bundle_root.unwrap_or_else(|| root.digest()),
         factual_binding: None,
         required_node_digests: Digests::from_digests(&REQUIRED),
         optional_evidence_roots: CommunityEvidenceRootsV1 {
@@ -334,7 +480,7 @@ fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
         event_draft_vector_digest: hash(0x60),
         event_draft_manifest_digest: hash(0x61),
         new_revision_digests: Digests::from_digests(&REVISIONS),
-        new_member_progress_digests: Digests::from_digests(&PROGRESS_DIGESTS),
+        new_member_progress_digests: Digests::from_digests(&listed),
         candidate_head_digest: head_digest(&head),
         dependency_bundle_digest: bundle.digest(),
         annotation_manifest_digest: None,
@@ -374,7 +520,6 @@ fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
         Some(root.digest()),
         vec![hash(0x78)],
     );
-    let names = names(incarnation);
     let copies = vec![CommunityCopyInventoryV1::new(
         CommunityCopyInventoryInputV1 {
             copy_id: [7; 16],
@@ -392,15 +537,14 @@ fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
             deadline_micros: HORIZON,
         },
     )?];
-    let state = domain.pass_states.get(&target()).ok_or("state")?;
     let effects = CommunityCommitEffectsV1 {
-        graph: state.graph,
+        graph: graph_counts(),
         additions: CommunitySharedCountsV1::default(),
         annotations: 0,
         closure: Vec::new(),
         observation: None,
         scope_rows: Vec::new(),
-        head_ref: head_ref(),
+        head_ref: placeholder_head_ref(),
         host_tick: 4,
     };
 
@@ -411,17 +555,18 @@ fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
     record.reserved.cbq1_digest = quote.digest();
     record.sealed_result_digest = Some(sealed.digest());
     record.status = CommunityPassStatusV1::Sealed;
-    Ok(Presented {
+    let mut presented = Presented {
         quote: quote.to_canonical_cbor().to_vec(),
         scope: scope.to_canonical_cbor().to_vec(),
         provenance: provenance.to_canonical_cbor().to_vec(),
         sealed: sealed.to_canonical_cbor().to_vec(),
         bundle: bundle.to_canonical_cbor().to_vec(),
         root: root.to_canonical_cbor().to_vec(),
-        host: b"host-progress".to_vec(),
+        progress: Box::leak(vec![leak(progress)].into_boxed_slice()),
+        host,
         head,
         batch,
-        names,
+        names: names(incarnation),
         view,
         copies,
         metadata: Some(CommunityCommitMetadataV1 {
@@ -432,9 +577,10 @@ fn presented(case: &mut Case<'_>) -> Fallible<Presented> {
         sealed_digest: sealed.digest(),
         evidence_horizon: reservation.evidence_not_after_micros,
         generation,
-        incarnation,
         operation,
-    })
+    };
+    presented.effects.head_ref = head_ref_of(case, &presented)?;
+    Ok(presented)
 }
 
 /// Stage `presented` against the case.
@@ -452,7 +598,7 @@ fn commit_at(
     case: &mut Case<'_>,
     presented: &Presented,
     time: u64,
-) -> Fallible<Result<crate::community::CommunityPassCommitReceiptV1, Error>> {
+) -> Fallible<Result<CommunityPassCommitReceiptV1, Error>> {
     let context = publication(&case.profile, &case.policy).context;
     let staged = case
         .domain
@@ -465,15 +611,15 @@ fn commit_at(
 }
 
 /// Everything a refused Commit must leave alone.
-fn snapshot(
-    domain: &MemoryCommunityDomainV1,
-) -> (
+type Snapshot = (
     u64,
     Option<Hash>,
     Option<CommunityPassStatusV1>,
     usize,
     usize,
-) {
+);
+
+fn snapshot(domain: &MemoryCommunityDomainV1) -> Snapshot {
     (
         domain.inventory_generation,
         domain.selection.as_ref().map(|(_, sealed)| sealed.address),
@@ -483,12 +629,12 @@ fn snapshot(
     )
 }
 
-/// The selection the domain holds, with T's floor rewritten and sealed
-/// again under the pass metadata key.
+/// Rewrite T's floor in the selection the domain holds and seal it again
+/// under the pass metadata key.
 fn rewrite_selection(
     domain: &mut MemoryCommunityDomainV1,
     context: CommunityQuarantineContextV1<'_>,
-    rewrite: impl FnOnce(&mut pos_core::community_lifecycle::CommunityTimelineFloorV1<'_>),
+    rewrite: impl FnOnce(&mut CommunityTimelineFloorV1<'_>),
 ) -> TestResult {
     let (anchor, current, _) = domain.read_selection(context)?;
     let selection = CommunitySelectionV1::from_canonical_cbor(&current)?;
@@ -511,19 +657,73 @@ fn rewrite_selection(
         timeline_floors: CommunityTimelineFloorsV1::from_floors(&floors),
         metadata_not_after_micros: fields.metadata_not_after_micros,
     })?;
-    let generation = anchor.1;
     let scope = super::super::reserve_scope(
         domain.store_incarnation,
-        (anchor.0, generation),
+        (anchor.0, anchor.1),
         domain.keys.get(&METADATA).ok_or("key")?,
         HORIZON,
     )?;
     let sealed = domain.keys.get_mut(&METADATA).ok_or("key")?.seal(
         &scope,
-        pos_core::community_lifecycle::CommunityMetadataSchemaV1::Csi1,
+        Schema::Csi1,
         &successor.to_canonical_cbor(),
     )?;
     domain.selection = Some((METADATA, sealed));
+    Ok(())
+}
+
+fn refused(case: &Case<'_>, presented: &Presented) -> Option<Error> {
+    stage(case, presented).err()
+}
+
+/// The records the Commit sealed, in the order of the R16.2 set.
+fn assert_sealed_records(domain: &MemoryCommunityDomainV1, presented: &Presented) -> TestResult {
+    let records = domain.commit_records(target(), OPERATION)?;
+    let schemas: Vec<Schema> = records.iter().map(|(schema, _)| *schema).collect();
+    assert!(
+        schemas
+            == [
+                Schema::Cbq1,
+                Schema::Csb1,
+                Schema::Cpv1,
+                Schema::Cps1,
+                Schema::Cpd1,
+                Schema::Cgr1,
+                Schema::Cms1,
+                Schema::Cst1,
+                Schema::Csh1,
+                Schema::Cav1,
+                Schema::Cau1,
+                Schema::Cmi1,
+                Schema::Cmi1,
+                Schema::Cci1,
+            ]
+    );
+    let leading: [&[u8]; 9] = [
+        &presented.quote,
+        &presented.scope,
+        &presented.provenance,
+        &presented.sealed,
+        &presented.bundle,
+        &presented.root,
+        presented.progress[0],
+        &presented.host,
+        &presented.head,
+    ];
+    for ((_, plaintext), expected) in records.iter().zip(leading) {
+        assert_eq!(plaintext.as_slice(), expected);
+    }
+    assert_eq!(
+        records[9].1.as_slice(),
+        presented.view.to_canonical_cbor().as_slice()
+    );
+    assert_eq!(
+        records[13].1.as_slice(),
+        presented.copies[0].to_canonical_cbor().as_slice()
+    );
+    let materialization = CommunityMaterializationV1::from_canonical_cbor(&records[11].1)?;
+    assert_eq!(materialization.as_input().record_magic, *b"CSR1");
+    assert!(materialization.as_input().materialization == presented.effects.head_ref);
     Ok(())
 }
 
@@ -563,19 +763,16 @@ fn a_commit_seals_its_records_in_order_and_applies_atomically() -> TestResult {
     assert_eq!(domain.committed_host_tick(target()), 4);
     assert!(domain.pending_reservations.is_empty());
 
+    assert_sealed_records(domain, &presented)?;
+    assert_eq!(domain.commit_admissions(target(), OPERATION).len(), 2);
+    assert!(domain.commit_admissions(target(), [0x31; 16]).is_empty());
+
+    let vault = domain.keys.get(&METADATA).ok_or("key")?;
     let retained = domain
         .pass_commits
         .get(&(target(), OPERATION))
         .ok_or("retained")?;
-    assert_eq!(
-        domain
-            .keys
-            .get(&METADATA)
-            .ok_or("key")?
-            .open(&retained.sealed)?
-            .as_slice(),
-        receipt.commit()
-    );
+    assert_eq!(vault.open(&retained.sealed)?.as_slice(), receipt.commit());
     let (_, selection, _) =
         domain.read_selection(publication(&case.profile, &case.policy).context)?;
     let (generation, head) = current_floor(&selection, target())?;
@@ -589,7 +786,7 @@ fn a_commit_seals_its_records_in_order_and_applies_atomically() -> TestResult {
     );
     assert_eq!(
         domain.commit_leaf_grants(target(), OPERATION),
-        Some([hash(12), hash(22)].as_slice())
+        Some([hash(22), hash(42)].as_slice())
     );
     assert_eq!(domain.original_commit(target(), OPERATION, 10)?, receipt);
     Ok(())
@@ -614,7 +811,7 @@ fn a_pass_that_is_not_live_and_sealed_is_refused() -> TestResult {
             .get_mut(&key)
             .ok_or("record")?
             .status = status;
-        assert_eq!(stage(&case, &presented).err(), Some(Error::InvalidBinding));
+        assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     }
     let record = case
         .domain
@@ -625,7 +822,7 @@ fn a_pass_that_is_not_live_and_sealed_is_refused() -> TestResult {
         .ok_or("record")?;
     record.status = CommunityPassStatusV1::Sealed;
     record.live = false;
-    assert_eq!(stage(&case, &presented).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     let record = case
         .domain
         .world
@@ -635,7 +832,7 @@ fn a_pass_that_is_not_live_and_sealed_is_refused() -> TestResult {
         .ok_or("record")?;
     record.live = true;
     record.sealed_result_digest = Some(hash(0x99));
-    assert_eq!(stage(&case, &presented).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     case.domain
         .world
         .domain
@@ -645,41 +842,20 @@ fn a_pass_that_is_not_live_and_sealed_is_refused() -> TestResult {
         .sealed_result_digest = Some(presented.sealed_digest);
     stage(&case, &presented)?;
 
-    let mut other = ready_clone(&presented)?;
-    other.sealed = b"not a sealed result".to_vec();
-    assert_eq!(stage(&case, &other).err(), Some(Error::InvalidBinding));
     case.domain.world.domain.pass_records.remove(&key);
-    assert_eq!(stage(&case, &presented).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     Ok(())
 }
 
-/// A second presentation over the same bytes with a fresh batch of records.
-fn ready_clone(presented: &Presented) -> Fallible<Presented> {
-    Ok(Presented {
-        quote: presented.quote.clone(),
-        scope: presented.scope.clone(),
-        provenance: presented.provenance.clone(),
-        sealed: presented.sealed.clone(),
-        bundle: presented.bundle.clone(),
-        root: presented.root.clone(),
-        host: presented.host.clone(),
-        head: presented.head.clone(),
-        batch: fresh_batch(
-            presented,
-            presented.generation,
-            (presented.batch.graph_root_digest(), vec![hash(0x78)]),
-        )?,
-        names: names(presented.incarnation),
-        view: presented.view.clone(),
-        copies: Vec::new(),
-        metadata: presented.metadata,
-        effects: presented.effects.clone(),
-        sealed_digest: presented.sealed_digest,
-        evidence_horizon: presented.evidence_horizon,
-        generation: presented.generation,
-        incarnation: presented.incarnation,
-        operation: presented.operation,
-    })
+#[test]
+fn a_presented_sealed_result_that_does_not_decode_is_refused() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut presented = ready(&mut case)?;
+    presented.sealed = b"not a sealed result".to_vec();
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+    Ok(())
 }
 
 #[test]
@@ -689,90 +865,147 @@ fn a_refused_metadata_decision_is_refused_after_the_pass_checks() -> TestResult 
     let mut case = Case::new(&roster, &rows)?;
     let mut presented = ready(&mut case)?;
     presented.metadata = None;
-    assert_eq!(
-        stage(&case, &presented).err(),
-        Some(Error::EvidenceUnavailable)
-    );
+    assert_eq!(refused(&case, &presented), Some(Error::EvidenceUnavailable));
     Ok(())
 }
 
 #[test]
-fn presented_records_that_do_not_rederive_are_refused() -> TestResult {
+fn presented_records_that_do_not_decode_are_refused() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let presented = ready(&mut case)?;
-
-    let fields: [fn(&mut Presented); 5] = [
+    let corruptions: [fn(&mut Presented); 7] = [
         |presented| presented.bundle = b"junk".to_vec(),
         |presented| presented.provenance = b"junk".to_vec(),
         |presented| presented.scope = b"junk".to_vec(),
         |presented| presented.quote = b"junk".to_vec(),
         |presented| presented.root = b"junk".to_vec(),
+        |presented| presented.host = b"junk".to_vec(),
+        |presented| presented.head = b"junk".to_vec(),
     ];
-    for corrupt in fields {
-        let mut broken = ready_clone(&presented)?;
-        corrupt(&mut broken);
-        assert_eq!(stage(&case, &broken).err(), Some(Error::InvalidBinding));
+    for corrupt in corruptions {
+        let mut presented = ready_again(&mut case)?;
+        corrupt(&mut presented);
+        assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+    }
+    Ok(())
+}
+
+/// A fresh consistent presentation over the case's published Reserve.
+fn ready_again(case: &mut Case<'_>) -> Fallible<Presented> {
+    build(case, Spec::standard())
+}
+
+#[test]
+fn presented_records_that_do_not_agree_are_refused() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    ready(&mut case)?;
+
+    let standard = Spec::standard();
+    let specs = [
+        Spec {
+            budget_identity: Some(hash(0x98)),
+            ..standard
+        },
+        Spec {
+            provenance_scope: Some(hash(0x97)),
+            ..standard
+        },
+        Spec {
+            bundle_root: Some(hash(0x96)),
+            ..standard
+        },
+        Spec {
+            host_timeline: other_timeline(),
+            head_host_digest: Some(
+                CommunityHostProgressV1::new(
+                    other_timeline(),
+                    pass_generation(&case)?,
+                    Some(4),
+                    Some(40),
+                )?
+                .digest(),
+            ),
+            ..standard
+        },
+        Spec {
+            head_timeline: other_timeline(),
+            ..standard
+        },
+        Spec {
+            head_host_digest: Some(hash(0x95)),
+            ..standard
+        },
+        Spec {
+            listed_progress: Some(hash(0x94)),
+            ..standard
+        },
+    ];
+    for (index, spec) in specs.into_iter().enumerate() {
+        let presented = build(&mut case, spec)?;
+        assert_eq!(
+            refused(&case, &presented),
+            Some(Error::InvalidBinding),
+            "spec {index}"
+        );
     }
 
-    let mut moved_head = ready_clone(&presented)?;
-    moved_head.head = b"another head".to_vec();
-    assert_eq!(stage(&case, &moved_head).err(), Some(Error::InvalidBinding));
-
-    let mut other_bundle = ready_clone(&presented)?;
-    other_bundle.bundle = other_dependency_bundle(&case)?;
-    assert_eq!(
-        stage(&case, &other_bundle).err(),
-        Some(Error::InvalidBinding)
-    );
-
-    let mut other_root = ready_clone(&presented)?;
-    other_root.batch = fresh_batch(
+    let mut presented = build(&mut case, standard)?;
+    presented.batch = fresh_batch(
         &presented,
         presented.generation,
         (Some(hash(0x99)), Vec::new()),
     )?;
-    assert_eq!(stage(&case, &other_root).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
 
-    let record = case
-        .domain
+    let presented = build(&mut case, standard)?;
+    case.domain
         .world
         .domain
         .pass_records
         .get_mut(&(target(), OPERATION))
-        .ok_or("record")?;
-    record.reserved.cbq1_digest = hash(0x98);
-    assert_eq!(stage(&case, &presented).err(), Some(Error::InvalidBinding));
+        .ok_or("record")?
+        .reserved
+        .cbq1_digest = hash(0x98);
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     Ok(())
 }
 
-/// A valid CPD1 other than the presented one.
-fn other_dependency_bundle(case: &Case<'_>) -> Fallible<Vec<u8>> {
-    let reservation = case
+fn pass_generation(case: &Case<'_>) -> Fallible<[u8; 16]> {
+    Ok(case
         .domain
         .world
         .domain
-        .pass_reservation(target(), OPERATION)
-        .ok_or("record")?;
-    Ok(
-        CommunityDependencyBundleV1::new(CommunityDependencyBundleInputV1 {
-            pass_key: reservation.pass_key,
-            native_producer_ordinal: reservation.native_producer_ordinal,
-            graph_root_digest: hash(0x66),
-            factual_binding: None,
-            required_node_digests: Digests::from_digests(&REQUIRED),
-            optional_evidence_roots: CommunityEvidenceRootsV1 {
-                presentation_trace: None,
-                replay_recording: Some(hash(0x63)),
-            },
-            shared_counts: CommunitySharedCountsV1::default(),
-            graph_counts: graph_counts(),
-            evidence_not_after_micros: reservation.evidence_not_after_micros,
-        })?
-        .to_canonical_cbor()
-        .to_vec(),
-    )
+        .pass_record(target(), OPERATION)
+        .ok_or("record")?
+        .reserved
+        .reservation
+        .pass_key
+        .generation())
+}
+
+#[test]
+fn the_effects_must_match_the_records() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let presented = ready(&mut case)?;
+    stage(&case, &presented)?;
+
+    let mut graph = build(&mut case, Spec::standard())?;
+    graph.effects.graph.edges += 1;
+    assert_eq!(refused(&case, &graph), Some(Error::InvalidBinding));
+
+    let mut tick = build(&mut case, Spec::standard())?;
+    tick.effects.host_tick += 1;
+    assert_eq!(refused(&case, &tick), Some(Error::InvalidBinding));
+
+    let mut head = build(&mut case, Spec::standard())?;
+    head.effects.head_ref = placeholder_head_ref();
+    assert_eq!(refused(&case, &head), Some(Error::InvalidBinding));
+    Ok(())
 }
 
 #[test]
@@ -782,9 +1015,19 @@ fn the_view_and_the_batch_must_be_the_domains() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let input = presented.view.as_input().clone();
+    let committed_frontier = CommunityPassFrontierV1::Committed(
+        case.domain
+            .world
+            .domain
+            .pass_record(target(), OPERATION)
+            .ok_or("record")?
+            .reserved
+            .reservation
+            .pass_key,
+    );
     let views = [
         CommunityCurrentViewInputV1 {
-            timeline: pass_other_timeline(),
+            timeline: other_timeline(),
             ..input.clone()
         },
         CommunityCurrentViewInputV1 {
@@ -796,51 +1039,39 @@ fn the_view_and_the_batch_must_be_the_domains() -> TestResult {
             ..input.clone()
         },
         CommunityCurrentViewInputV1 {
-            frontier: CommunityPassFrontierV1::Committed(
-                case.domain
-                    .world
-                    .domain
-                    .pass_reservation(target(), OPERATION)
-                    .ok_or("record")?
-                    .pass_key,
-            ),
+            frontier: committed_frontier,
             ..input.clone()
         },
         CommunityCurrentViewInputV1 {
-            selected_head: Some(head_ref()),
+            selected_head: Some(placeholder_head_ref()),
             ..input
         },
     ];
     for view in views {
-        let mut broken = ready_clone(&presented)?;
-        broken.view = CommunityCurrentViewV1::new(view)?;
-        assert_eq!(stage(&case, &broken).err(), Some(Error::InvalidBinding));
+        let mut presented = build(&mut case, Spec::standard())?;
+        presented.view = CommunityCurrentViewV1::new(view)?;
+        assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     }
 
-    let mut foreign = ready_clone(&presented)?;
+    let mut foreign = build(&mut case, Spec::standard())?;
     foreign.batch = fresh_batch(
-        &presented,
+        &foreign,
         [0x45; 16],
-        (presented.batch.graph_root_digest(), Vec::new()),
+        (foreign.batch.graph_root_digest(), Vec::new()),
     )?;
-    assert_eq!(stage(&case, &foreign).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &foreign), Some(Error::InvalidBinding));
 
-    let mut short = ready_clone(&presented)?;
-    let mut one = records(presented.generation, presented.operation)?;
+    let mut short = build(&mut case, Spec::standard())?;
+    let mut one = records(short.generation, short.operation)?;
     one.truncate(1);
     short.batch = CommunityArtifactBatchV1::assembled_for_test(
-        (target(), presented.generation),
+        (target(), short.generation),
         one,
-        presented.batch.graph_root_digest(),
+        short.batch.graph_root_digest(),
         Vec::new(),
     );
-    assert_eq!(stage(&case, &short).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &short), Some(Error::InvalidBinding));
     Ok(())
-}
-
-/// A Timeline other than T.
-fn pass_other_timeline() -> pos_core::TimelineId {
-    pos_core::TimelineId::from_ulid(ulid::Ulid::from_bytes([0x77; 16]))
 }
 
 #[test]
@@ -857,10 +1088,7 @@ fn a_domain_without_its_reads_refuses_to_stage() -> TestResult {
         .selected_views
         .remove(&target())
         .ok_or("view")?;
-    assert_eq!(
-        stage(&case, &presented).err(),
-        Some(Error::EvidenceUnavailable)
-    );
+    assert_eq!(refused(&case, &presented), Some(Error::EvidenceUnavailable));
     case.domain
         .world
         .domain
@@ -874,17 +1102,11 @@ fn a_domain_without_its_reads_refuses_to_stage() -> TestResult {
         .keys
         .remove(&METADATA)
         .ok_or("key")?;
-    assert_eq!(
-        stage(&case, &presented).err(),
-        Some(Error::EvidenceUnavailable)
-    );
+    assert_eq!(refused(&case, &presented), Some(Error::EvidenceUnavailable));
     case.domain.world.domain.keys.insert(METADATA, key);
 
     let bootstrap = case.domain.world.domain.bootstrap.take();
-    assert_eq!(
-        stage(&case, &presented).err(),
-        Some(Error::EvidenceUnavailable)
-    );
+    assert_eq!(refused(&case, &presented), Some(Error::EvidenceUnavailable));
     case.domain.world.domain.bootstrap = bootstrap;
     stage(&case, &presented)?;
     Ok(())
@@ -895,11 +1117,10 @@ fn the_commit_builder_refuses_names_that_do_not_match_the_batch() -> TestResult 
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let presented = ready(&mut case)?;
-    let mut broken = ready_clone(&presented)?;
-    broken.names = [
+    let mut presented = ready(&mut case)?;
+    presented.names = [
         CommunityCommitRecordNameV1::new(
-            *b"CSC1",
+            *b"CSR1",
             Hash::zero(),
             8,
             (CommunityRecordProducerV1::Request, hash(60)),
@@ -911,7 +1132,7 @@ fn the_commit_builder_refuses_names_that_do_not_match_the_batch() -> TestResult 
             (CommunityRecordProducerV1::Request, hash(60)),
         ),
     ];
-    assert_eq!(stage(&case, &broken).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     Ok(())
 }
 
@@ -920,20 +1141,23 @@ fn the_writer_checks_run_in_their_order() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let presented = ready(&mut case)?;
+    let mut presented = ready(&mut case)?;
     let before = snapshot(&case.domain.world.domain);
 
     // The owner result expired before the writer: 12, no latch.
-    let mut expiring = ready_clone(&presented)?;
-    expiring.metadata = Some(CommunityCommitMetadataV1 {
+    presented.metadata = Some(CommunityCommitMetadataV1 {
         row: row(30),
         expires_at_micros: 190,
     });
     assert_eq!(
-        commit_at(&mut case, &expiring, 190)?.err(),
+        commit_at(&mut case, &presented, 190)?.err(),
         Some(Error::EvidenceUnavailable)
     );
     assert!(case.domain.world.domain.enter_context().is_ok());
+    presented.metadata = Some(CommunityCommitMetadataV1 {
+        row: row(30),
+        expires_at_micros: EXPIRES,
+    });
 
     // A stale generation: 5.
     let context = publication(&case.profile, &case.policy).context;
@@ -944,14 +1168,7 @@ fn the_writer_checks_run_in_their_order() -> TestResult {
         commit_at(&mut case, &presented, NOW)?.err(),
         Some(Error::StaleGeneration)
     );
-    let generation = case
-        .domain
-        .world
-        .domain
-        .pass_states
-        .get(&target())
-        .ok_or("state")?
-        .generation;
+    let generation = pass_generation(&case)?;
     let context = publication(&case.profile, &case.policy).context;
     rewrite_selection(&mut case.domain.world.domain, context, |floor| {
         floor.active_generation = Some(generation);
@@ -1081,7 +1298,8 @@ fn a_seal_or_publication_refusal_is_an_uncertain_finish() -> TestResult {
         Some(Error::ContextClosed)
     );
 
-    // The key is gone between the checks and the commit.
+    // The key is gone between the staging and the writer: the selection
+    // cannot be read, which latches nothing.
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let context = publication(&case.profile, &case.policy).context;
@@ -1095,8 +1313,10 @@ fn a_seal_or_publication_refusal_is_an_uncertain_finish() -> TestResult {
     let held = domain.enter_context()?;
     assert_eq!(
         domain.commit_staged_pass(&SEAL, &held, staged, NOW).err(),
-        Some(Error::ContextClosed)
+        Some(Error::EvidenceUnavailable)
     );
+    drop(held);
+    assert!(domain.enter_context().is_ok());
 
     // A registration is already catalogued.
     let mut case = Case::new(&roster, &rows)?;
@@ -1116,13 +1336,44 @@ fn a_seal_or_publication_refusal_is_an_uncertain_finish() -> TestResult {
 }
 
 #[test]
+fn a_call_that_holds_another_context_cannot_commit() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let presented = ready(&mut case)?;
+    let other = Case::new(&roster, &rows)?;
+    let foreign = other.domain.world.domain.enter_context()?;
+
+    let context = publication(&case.profile, &case.policy).context;
+    let staged = case
+        .domain
+        .world
+        .domain
+        .stage_pass_commit(&SEAL, &presented.call(context))?;
+    let before = snapshot(&case.domain.world.domain);
+    assert_eq!(
+        case.domain
+            .world
+            .domain
+            .commit_staged_pass(&SEAL, &foreign, staged, NOW)
+            .err(),
+        Some(Error::OperationActive)
+    );
+    assert_eq!(snapshot(&case.domain.world.domain), before);
+    assert!(case.domain.world.domain.enter_context().is_ok());
+    drop(foreign);
+    assert!(other.domain.world.domain.enter_context().is_ok());
+    Ok(())
+}
+
+#[test]
 fn a_committed_pass_cannot_commit_again() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     commit_at(&mut case, &presented, NOW)??;
-    assert_eq!(stage(&case, &presented).err(), Some(Error::InvalidBinding));
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
     Ok(())
 }
 
@@ -1149,6 +1400,10 @@ fn a_discovery_reads_the_retained_receipt_in_the_evidence_order() -> TestResult 
         Some(Error::EvidenceUnavailable)
     );
     assert!(domain.commit_leaf_grants(target(), [0x31; 16]).is_none());
+    assert_eq!(
+        domain.commit_records(target(), [0x31; 16]).err(),
+        Some(Error::EvidenceUnavailable)
+    );
 
     let retained = domain
         .pass_commits
@@ -1172,9 +1427,13 @@ fn a_discovery_reads_the_retained_receipt_in_the_evidence_order() -> TestResult 
         .envelope
         .iter_mut()
         .for_each(|byte| *byte ^= 1);
-    retained.commit = Zeroizing::new(b"another commit".to_vec());
+    retained.records[0]
+        .1
+        .envelope
+        .iter_mut()
+        .for_each(|byte| *byte ^= 1);
     assert_eq!(
-        domain.original_commit(target(), OPERATION, 0).err(),
+        domain.commit_records(target(), OPERATION).err(),
         Some(Error::EvidenceUnavailable)
     );
     let key = domain.keys.remove(&METADATA).ok_or("key")?;
@@ -1182,7 +1441,39 @@ fn a_discovery_reads_the_retained_receipt_in_the_evidence_order() -> TestResult 
         domain.original_commit(target(), OPERATION, horizon).err(),
         Some(Error::EvidenceUnavailable)
     );
+    assert_eq!(
+        domain.commit_records(target(), OPERATION).err(),
+        Some(Error::EvidenceUnavailable)
+    );
     domain.keys.insert(METADATA, key);
+    Ok(())
+}
+
+#[test]
+fn a_retained_commit_that_no_longer_matches_is_unavailable() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let presented = ready(&mut case)?;
+    commit_at(&mut case, &presented, NOW)??;
+    let domain = &mut case.domain.world.domain;
+    let other = domain
+        .pass_commits
+        .get(&(target(), OPERATION))
+        .ok_or("retained")?
+        .sealed
+        .address;
+    let retained = domain
+        .pass_commits
+        .get_mut(&(target(), OPERATION))
+        .ok_or("retained")?;
+    let swapped = retained.records.remove(0).1;
+    assert_ne!(swapped.address, other);
+    retained.sealed = swapped;
+    assert_eq!(
+        domain.original_commit(target(), OPERATION, 0).err(),
+        Some(Error::EvidenceUnavailable)
+    );
     Ok(())
 }
 
@@ -1195,29 +1486,25 @@ fn the_successor_selection_names_the_floor_and_the_head() -> TestResult {
     let domain = &case.domain.world.domain;
     let (_, current, _) = domain.read_selection(context)?;
     let (generation, head) = current_floor(&current, target())?;
-    let successor = super::super::super::pass_transaction::community_commit_selection_v1;
 
-    let moved = successor(&current, target(), (generation, head, hash(0x50)))?;
+    let moved = community_commit_selection_v1(&current, target(), (generation, head, hash(0x50)))?;
     assert_eq!(current_floor(&moved, target())?, (generation, hash(0x50)));
     assert_eq!(
-        successor(b"junk", target(), (generation, head, hash(0x50))).err(),
+        community_commit_selection_v1(b"junk", target(), (generation, head, hash(0x50))).err(),
         Some(Error::EvidenceUnavailable)
     );
     assert_eq!(
-        successor(
-            &current,
-            pass_other_timeline(),
-            (generation, head, hash(0x50))
-        )
-        .err(),
+        community_commit_selection_v1(&current, other_timeline(), (generation, head, hash(0x50)))
+            .err(),
         Some(Error::EvidenceUnavailable)
     );
     assert_eq!(
-        successor(&current, target(), ([0x48; 16], head, hash(0x50))).err(),
+        community_commit_selection_v1(&current, target(), ([0x48; 16], head, hash(0x50))).err(),
         Some(Error::StaleGeneration)
     );
     assert_eq!(
-        successor(&current, target(), (generation, hash(0x49), hash(0x50))).err(),
+        community_commit_selection_v1(&current, target(), (generation, hash(0x49), hash(0x50)))
+            .err(),
         Some(Error::StaleFrontier)
     );
     Ok(())

@@ -61,6 +61,14 @@ impl ContextCallV1 {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl ContextCallV1 {
+    /// Whether this call holds `guard`.
+    pub(super) fn holds(&self, guard: &Arc<ContextGuardV1>) -> bool {
+        Arc::ptr_eq(&self.guard, guard)
+    }
+}
+
 impl Drop for ContextCallV1 {
     fn drop(&mut self) {
         self.guard.active.store(false, Ordering::SeqCst);

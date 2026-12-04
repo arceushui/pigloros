@@ -250,8 +250,9 @@ pub struct MemoryCommunityDomainV1 {
     /// retry key (ADR-129 R15.3(2) step 4).
     #[cfg(target_os = "linux")]
     pub(super) pass_aborts: BTreeMap<(TimelineId, [u8; 16]), CommittedPassAbortV1>,
-    /// Every committed pass by `(T, reservation operation ID)`: its receipt
-    /// and the sealed CPC1 a discovery reads.
+    /// Every committed pass by `(T, reservation operation ID)`: the sealed
+    /// records, the CPC1 bytes and digest, the COA1s and the sealed CPC1 a
+    /// discovery reads.
     #[cfg(target_os = "linux")]
     pub(super) pass_commits: BTreeMap<(TimelineId, [u8; 16]), CommittedPassCommitV1>,
     /// The `(T, M_id)` entries of every committed observation

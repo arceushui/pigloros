@@ -146,8 +146,8 @@ pub use pass_seal::{
 #[cfg(target_os = "linux")]
 pub use pass_transaction::{
     CommunityCommitAuthorityV1, CommunityCommitEffectsV1, CommunityCommitMetadataV1,
-    CommunityCommitPlaintextsV1, CommunityPassCommitCallV1, CommunityPassCommitReceiptV1,
-    CommunityStagedPassCommitV1,
+    CommunityCommitPlaintextsV1, CommunityOpenedRecordsV1, CommunityPassCommitCallV1,
+    CommunityPassCommitReceiptV1, CommunityStagedPassCommitV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_writer::{
