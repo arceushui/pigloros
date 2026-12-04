@@ -2,6 +2,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::num::NonZeroU32;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 use rustix::fs::{fstatfs, openat2, Mode, OFlags, ResolveFlags, CWD};
@@ -509,16 +510,22 @@ impl BoundAttemptCgroup {
 impl crate::UnitCgroup for BoundAttemptCgroup {
     type Error = AttemptCgroupError;
 
-    fn is_empty(&mut self) -> Result<bool, AttemptCgroupError> {
-        match self.observe_empty() {
-            Ok(_observation) => Ok(true),
-            Err(AttemptCgroupError::StillPopulated) => Ok(false),
-            Err(error) => Err(error),
+    fn is_empty_except(&mut self, held: Option<NonZeroU32>) -> Result<bool, AttemptCgroupError> {
+        match held {
+            Some(held) => self.is_empty_except_process(held),
+            None => match self.observe_empty() {
+                Ok(_observation) => Ok(true),
+                Err(AttemptCgroupError::StillPopulated) => Ok(false),
+                Err(error) => Err(error),
+            },
         }
     }
 
-    fn kill_all(&mut self) -> Result<(), AttemptCgroupError> {
-        Self::kill_all(self)
+    fn kill_except(&mut self, held: Option<NonZeroU32>) -> Result<(), AttemptCgroupError> {
+        held.map_or_else(
+            || Self::kill_all(self),
+            |held| self.kill_other_processes(held),
+        )
     }
 
     fn identity(&self) -> (u64, u64) {

@@ -48,6 +48,7 @@
 use std::error::Error;
 use std::future::Future;
 use std::io;
+use std::num::NonZeroU32;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,6 +86,9 @@ const MAX_TERMINATION_CALL: Duration = Duration::from_secs(10);
 
 /// How often the attempt cgroup is polled for emptiness.
 const CGROUP_EMPTY_POLL: Duration = Duration::from_millis(10);
+/// The time past its deadline that the last poll of the cgroup is given to read the stop-post
+/// control process, so a cgroup down to that helper alone is still judged empty.
+const HELD_READ_GRACE: Duration = Duration::from_millis(100);
 
 /// How long after the watchdog deadline `D` the broker escalates (ADR-069 R9
 /// §4.6.5, `G`): systemd's `RuntimeMaxUSec` stops the unit at `D`, so a kill
@@ -157,6 +161,18 @@ pub trait UnitHost {
         &self,
         unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Send SIGKILL to the main process of the unit only, which spares a stop-post helper.
+    fn kill_main(
+        &self,
+        unit_name: TransientServiceUnitName,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// The control process of the unit's stop-post helper while the unit is held in it.
+    fn control_pid(
+        &self,
+        unit_name: &TransientServiceUnitName,
+    ) -> impl Future<Output = Option<NonZeroU32>> + Send;
 }
 
 /// A `'static` handle that kills one unit, used when an execution is dropped.
@@ -171,17 +187,18 @@ pub trait UnitCgroup {
     /// The cgroup's failure type.
     type Error: Error + Send + Sync + 'static;
 
-    /// Whether no process remains in the attempt cgroup.
+    /// Whether no process remains in the attempt cgroup other than `held`, the unit's stop-post
+    /// control process.
     ///
     /// # Errors
     /// Fails if the cgroup cannot be read.
-    fn is_empty(&mut self) -> Result<bool, Self::Error>;
+    fn is_empty_except(&mut self, held: Option<NonZeroU32>) -> Result<bool, Self::Error>;
 
-    /// Kill every process of the attempt cgroup.
+    /// Kill every process of the attempt cgroup other than `held`.
     ///
     /// # Errors
     /// Fails if the kill cannot be issued.
-    fn kill_all(&mut self) -> Result<(), Self::Error>;
+    fn kill_except(&mut self, held: Option<NonZeroU32>) -> Result<(), Self::Error>;
 
     /// The device and inode of the cgroup directory bound to the unit.
     ///
@@ -926,7 +943,7 @@ where
     let supervision = async {
         let supervised = supervise(host, &unit, &mut cgroup, bound, store, bounds, cancel).await;
         let ending = supervised.as_ref().ok().map(|(_, ending)| *ending);
-        let empty = observed_empty(&mut cgroup, ending, bounds.call).await;
+        let empty = observed_empty(host, &unit, &mut cgroup, ending, bounds.call).await;
         ended.send_replace(Some(empty));
         supervised
     };
@@ -1511,7 +1528,7 @@ where
         connector,
         store,
         bounds.deadline,
-        sigkill(host, unit, bounds.call),
+        sigkill_main(host, unit, bounds.call),
     );
     let ((served, expired), cancelled) =
         stop_on_cancel(host, unit, bounds, cancel.clone(), serving).await;
@@ -1561,12 +1578,12 @@ where
     let finish = match expired {
         watchdog if cancelled => return Ok(Supervised::Cancelled { watchdog }),
         Some(killed) => {
-            // SIGKILL ran during the join; the rest follows in the usual order.
-            finish_kill(host, unit, Some(cgroup), bounds.call).await;
+            // SIGKILL ran during the join.
+            finish_unacknowledged_kill(host, unit, Some(cgroup), killed, bounds.call).await;
             Finish::Watchdog { killed }
         }
         None if protocol_failure => Finish::ProtocolFailure {
-            killed: kill_everything(host, unit, Some(cgroup), bounds.call).await,
+            killed: kill_attempt(host, unit, cgroup, bounds.call).await,
         },
         None => return observe_unless_cancelled(host, unit, cgroup, bounds, cancel).await,
     };
@@ -1585,7 +1602,12 @@ async fn observe_unless_cancelled<H>(
 where
     H: UnitHost + Sync,
 {
-    match unless(cancel, wait_cgroup_empty(cgroup, bounds.deadline)).await {
+    match unless(
+        cancel,
+        wait_cgroup_empty(host, unit, cgroup, bounds.deadline, false),
+    )
+    .await
+    {
         None => {
             request_stop(host, unit, bounds.call).await;
             Ok(Supervised::Cancelled { watchdog: None })
@@ -1611,7 +1633,7 @@ where
         return Finish::Empty;
     }
     Finish::Watchdog {
-        killed: kill_everything(host, unit, Some(cgroup), bounds.call).await,
+        killed: kill_attempt(host, unit, cgroup, bounds.call).await,
     }
 }
 
@@ -1622,9 +1644,15 @@ where
 /// requested stop (5) the cgroup is observed again until it is empty, at most
 /// for one termination call. An unacknowledged kill (2, 4 and 7) or a failed
 /// supervision (`None`) is never observed: its capture aborts.
-async fn observed_empty<C>(cgroup: &mut C, ending: Option<Supervised>, call: Duration) -> bool
+async fn observed_empty<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    cgroup: &mut H::Cgroup,
+    ending: Option<Supervised>,
+    call: Duration,
+) -> bool
 where
-    C: UnitCgroup,
+    H: UnitHost + Sync,
 {
     match ending.map(Supervised::ending) {
         Some(AttemptEnding::CgroupEmpty) => true,
@@ -1634,7 +1662,7 @@ where
             | AttemptEnding::Cancelled {
                 watchdog: None | Some(true),
             },
-        ) => wait_cgroup_empty(cgroup, Instant::now() + call)
+        ) => wait_cgroup_empty(host, unit, cgroup, Instant::now() + call, true)
             .await
             .unwrap_or(false),
         None
@@ -1658,18 +1686,47 @@ where
     within(call, async { host.stop(unit.clone()).await.ok() }).await;
 }
 
-/// Poll until the cgroup is observed empty (`true`) or `deadline` passes (`false`).
-async fn wait_cgroup_empty<C>(cgroup: &mut C, deadline: Instant) -> Result<bool, ExecuteError>
+/// The stop-post control process of the held unit; unreadable when the host does not answer by
+/// `deadline`.
+async fn held_process<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    deadline: Instant,
+) -> Option<NonZeroU32>
 where
-    C: UnitCgroup,
+    H: UnitHost + Sync,
+{
+    until(deadline, host.control_pid(unit)).await.flatten()
+}
+
+/// Kill every process of the cgroup but the held one, when reaping and a helper holds the unit.
+fn reap_except<C: UnitCgroup>(cgroup: &mut C, held: Option<NonZeroU32>, reap: bool) {
+    if reap && held.is_some() {
+        cgroup.kill_except(held).ok();
+    }
+}
+
+/// Poll until the cgroup holds nothing but the unit's stop-post control process (`true`) or
+/// `deadline` passes (`false`). With `reap`, every other process is killed meanwhile.
+async fn wait_cgroup_empty<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    cgroup: &mut H::Cgroup,
+    deadline: Instant,
+    reap: bool,
+) -> Result<bool, ExecuteError>
+where
+    H: UnitHost + Sync,
 {
     loop {
+        let held = held_process(host, unit, deadline + HELD_READ_GRACE).await;
         if cgroup
-            .is_empty()
+            .is_empty_except(held)
             .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?
         {
             return Ok(true);
         }
+        reap_except(cgroup, held, reap);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(false);
@@ -1705,7 +1762,7 @@ where
     }
 }
 
-/// SIGKILL the unit, bounded by `call`; `true` when it was acknowledged.
+/// SIGKILL every process of the unit, bounded by `call`; `true` when it was acknowledged.
 async fn sigkill<H>(host: &H, unit: &TransientServiceUnitName, call: Duration) -> bool
 where
     H: UnitHost + Sync,
@@ -1715,21 +1772,69 @@ where
         .unwrap_or(false)
 }
 
+/// SIGKILL the unit's main process, bounded by `call`; `true` when it was acknowledged.
+async fn sigkill_main<H>(host: &H, unit: &TransientServiceUnitName, call: Duration) -> bool
+where
+    H: UnitHost + Sync,
+{
+    within(call, async { host.kill_main(unit.clone()).await.is_ok() })
+        .await
+        .unwrap_or(false)
+}
+
 /// After SIGKILL: kill the cgroup when bound (a synchronous write that returns
-/// promptly, so a stalled manager cannot delay it), then stop the job, which
-/// replaces a queued start and is best effort because the kill covers it.
+/// promptly, so a stalled manager cannot delay it), sparing the stop-post helper `held`, then
+/// stop the job, which replaces a queued start and is best effort because the kill covers it.
 async fn finish_kill<H>(
     host: &H,
     unit: &TransientServiceUnitName,
     cgroup: Option<&mut H::Cgroup>,
+    held: Option<NonZeroU32>,
     call: Duration,
 ) where
     H: UnitHost + Sync,
 {
     if let Some(cgroup) = cgroup {
-        cgroup.kill_all().ok();
+        cgroup.kill_except(held).ok();
     }
     request_stop(host, unit, call).await;
+}
+
+/// SIGKILL the unit's main process at the watchdog or a protocol failure. The stop-post helper
+/// that keeps the cgroup for the terminal capture is the control process, so it survives. The
+/// unit's `KillSignal=SIGKILL` stop pass kills every other process the moment the main one ends,
+/// before the helper starts, and the wait that follows reaps anything that pass missed. The unit
+/// is stopped only when the kill was not acknowledged, and the cleanup then spares whatever
+/// helper holds the unit by reading it again.
+async fn kill_attempt<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    cgroup: &mut H::Cgroup,
+    call: Duration,
+) -> bool
+where
+    H: UnitHost + Sync,
+{
+    let killed = sigkill_main(host, unit, call).await;
+    finish_unacknowledged_kill(host, unit, Some(cgroup), killed, call).await;
+    killed
+}
+
+/// Clean up after a kill that was not acknowledged, sparing the stop-post helper that holds
+/// the unit.
+async fn finish_unacknowledged_kill<H>(
+    host: &H,
+    unit: &TransientServiceUnitName,
+    cgroup: Option<&mut H::Cgroup>,
+    killed: bool,
+    call: Duration,
+) where
+    H: UnitHost + Sync,
+{
+    if !killed {
+        let held = held_process(host, unit, Instant::now() + call).await;
+        finish_kill(host, unit, cgroup, held, call).await;
+    }
 }
 
 /// SIGKILL the unit, kill its cgroup when bound, then stop its job, each host
@@ -1744,7 +1849,7 @@ where
     H: UnitHost + Sync,
 {
     let killed = sigkill(host, unit, call).await;
-    finish_kill(host, unit, cgroup, call).await;
+    finish_kill(host, unit, cgroup, None, call).await;
     killed
 }
 
