@@ -450,8 +450,8 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
         domain_parts(domain, (generation, operation, members.len()), &parts)?;
     let mut presented = Presented {
         quote: parts.quote.0,
-        scope: parts.scope,
-        provenance: parts.provenance,
+        scope: parts.scope.0,
+        provenance: parts.provenance.0,
         sealed: parts.sealed.0,
         bundle: parts.bundle,
         root: parts.root.0,
@@ -485,8 +485,8 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
 /// The encodings a Commit presents that do not depend on the domain.
 struct SealedParts {
     quote: Encoded,
-    scope: Vec<u8>,
-    provenance: Vec<u8>,
+    scope: Encoded,
+    provenance: Encoded,
     progress: Vec<Vec<u8>>,
     host: Vec<u8>,
     head: Vec<u8>,
@@ -584,7 +584,7 @@ fn documents(
     spec: &Spec,
     (incarnation, generation, operation): ([u8; 16], [u8; 16], CommunityArtifactOperationV1),
     profile_digest: Hash,
-) -> Fallible<(Encoded, Vec<u8>, Vec<u8>)> {
+) -> Fallible<(Encoded, Encoded, Encoded)> {
     let quote = CommunityBudgetQuoteV1::new(CommunityBudgetQuoteInputV1 {
         timeline: target(),
         generation,
@@ -623,8 +623,8 @@ fn documents(
     })?;
     Ok((
         (quote.to_canonical_cbor().to_vec(), quote.digest()),
-        scope.to_canonical_cbor().to_vec(),
-        provenance.to_canonical_cbor().to_vec(),
+        (scope.to_canonical_cbor().to_vec(), scope.digest()),
+        (provenance.to_canonical_cbor().to_vec(), provenance.digest()),
     ))
 }
 
@@ -796,10 +796,8 @@ fn seal_pass_record(domain: &mut MemoryCommunityDomainV1, parts: &SealedParts) -
         .get_mut(&(target(), OPERATION))
         .ok_or("record")?;
     record.reserved.cbq1_digest = parts.quote.1;
-    record.reserved.csb1_digest =
-        CommunityScopeBindingV1::from_canonical_cbor(&parts.scope)?.digest();
-    record.reserved.cpv1_digest =
-        CommunityOriginalProvenanceV1::from_canonical_cbor(&parts.provenance)?.digest();
+    record.reserved.csb1_digest = parts.scope.1;
+    record.reserved.cpv1_digest = parts.provenance.1;
     record.sealed_result_digest = Some(parts.sealed.1);
     record.status = CommunityPassStatusV1::Sealed;
     Ok(())
