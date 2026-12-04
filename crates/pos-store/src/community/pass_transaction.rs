@@ -392,14 +392,15 @@ impl MemoryCommunityDomainV1 {
     /// # Errors
     /// Returns `ContextClosed` once this domain's context has latched and
     /// `OperationActive` for a `held` call of another context. Then, in this
-    /// order, `ContextClosed` for a writer time at or after the decision bound, `EvidenceUnavailable` for one at or after the metadata
-    /// owner result's expiry, for an unreadable selection and for one with no
-    /// floor for T, `StaleGeneration` and `StaleFrontier` for a moved
-    /// generation or selected head, `ContextClosed` for an inventory
-    /// generation or CSI1 that moved since the staging, and `InvalidBinding`
-    /// for a batch that binds more rows than the pass's pending entry. The
-    /// context also latches, and the call gives `ContextClosed`, when the
-    /// records cannot be sealed or published; no pass state changes then.
+    /// order, `ContextClosed` for a writer time at or after the decision
+    /// bound, `EvidenceUnavailable` for one at or after the metadata owner
+    /// result's expiry, for an unreadable selection and for one with no floor
+    /// for T, `StaleGeneration` and `StaleFrontier` for a moved generation or
+    /// selected head, `ContextClosed` for an inventory generation or CSI1
+    /// that moved since the staging, and `InvalidBinding` for a batch that
+    /// binds more rows than the pass's pending entry. The context also
+    /// latches, and the call gives `ContextClosed`, when the records cannot
+    /// be sealed or published; no pass state changes then.
     pub fn commit_staged_pass(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
