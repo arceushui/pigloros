@@ -431,6 +431,7 @@ impl PreparedLocalOwnerEffectV1 {
 /// effect digest and object of one owner effect, with an ELNEG1 checked
 /// against `binding`.
 fn effect_parts(effect: LocalOwnerEffectV1, binding: &LocalOwnerResultBindingV1) -> EffectPartsV1 {
+    let tag = effect_tag(&effect);
     match effect {
         LocalOwnerEffectV1::KeyTombstone {
             request,
@@ -451,7 +452,7 @@ fn effect_parts(effect: LocalOwnerEffectV1, binding: &LocalOwnerResultBindingV1)
             None,
             None,
             None,
-            negative_bound_by(&record, binding).and_then(|()| record_effect(record, "ELNEG1")),
+            negative_bound_by(&record, binding).and_then(|()| record_effect(record, tag)),
         ),
         LocalOwnerEffectV1::RecipientExportWithdrawal(record) => {
             let withdrawal = LocalErasureRecipientExportWithdrawalV1::from_canonical_cbor(&record)
@@ -460,21 +461,43 @@ fn effect_parts(effect: LocalOwnerEffectV1, binding: &LocalOwnerResultBindingV1)
                 None,
                 None,
                 withdrawal.as_ref().ok().copied(),
-                withdrawal.and_then(|_| record_effect(record, "ELXW1")),
+                withdrawal.and_then(|_| record_effect(record, tag)),
             )
         }
-        LocalOwnerEffectV1::ArtifactDisposition(record) => {
-            (None, None, None, record_effect(record, "ELAD1"))
+        LocalOwnerEffectV1::ArtifactDisposition(record)
+        | LocalOwnerEffectV1::CacheGeneration(record)
+        | LocalOwnerEffectV1::GatewayRevisionErasure(record)
+        | LocalOwnerEffectV1::ReplicaPurge(record) => {
+            (None, None, None, record_effect(record, tag))
         }
-        LocalOwnerEffectV1::CacheGeneration(record) => {
-            (None, None, None, record_effect(record, "ELCG1"))
-        }
-        LocalOwnerEffectV1::GatewayRevisionErasure(record) => {
-            (None, None, None, record_effect(record, "ELGR1"))
-        }
-        LocalOwnerEffectV1::ReplicaPurge(record) => {
-            (None, None, None, record_effect(record, "ELRP1"))
-        }
+    }
+}
+
+/// The tag of the record `effect` commits beside its ELO1; a tombstone
+/// commits none.
+const fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
+    match effect {
+        LocalOwnerEffectV1::KeyTombstone { .. } | LocalOwnerEffectV1::ExistingTombstone(_) => "",
+        LocalOwnerEffectV1::Negative(_) => "ELNEG1",
+        LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "ELXW1",
+        LocalOwnerEffectV1::ArtifactDisposition(_)
+        | LocalOwnerEffectV1::CacheGeneration(_)
+        | LocalOwnerEffectV1::GatewayRevisionErasure(_)
+        | LocalOwnerEffectV1::ReplicaPurge(_) => owner_record_tag(effect),
+    }
+}
+
+/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect.
+const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> &'static str {
+    match effect {
+        LocalOwnerEffectV1::ArtifactDisposition(_) => "ELAD1",
+        LocalOwnerEffectV1::CacheGeneration(_) => "ELCG1",
+        LocalOwnerEffectV1::GatewayRevisionErasure(_) => "ELGR1",
+        LocalOwnerEffectV1::ReplicaPurge(_) => "ELRP1",
+        LocalOwnerEffectV1::KeyTombstone { .. }
+        | LocalOwnerEffectV1::ExistingTombstone(_)
+        | LocalOwnerEffectV1::Negative(_)
+        | LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "",
     }
 }
 
@@ -561,6 +584,20 @@ mod tests {
             Value::Text(tag.to_owned()),
             Value::Bytes(payload),
         ]))
+    }
+
+    #[test]
+    fn only_the_record_bearing_effects_have_an_owner_record_tag() {
+        for (effect, tag) in [
+            (LocalOwnerEffectV1::ArtifactDisposition(vec![]), "ELAD1"),
+            (LocalOwnerEffectV1::CacheGeneration(vec![]), "ELCG1"),
+            (LocalOwnerEffectV1::GatewayRevisionErasure(vec![]), "ELGR1"),
+            (LocalOwnerEffectV1::ReplicaPurge(vec![]), "ELRP1"),
+            (LocalOwnerEffectV1::Negative(vec![]), ""),
+            (LocalOwnerEffectV1::RecipientExportWithdrawal(vec![]), ""),
+        ] {
+            assert_eq!(owner_record_tag(&effect), tag);
+        }
     }
 
     /// A canonical ELNEG1 and the negative binding that carries it.
