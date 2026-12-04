@@ -74,6 +74,7 @@ import pathlib
 import re
 import struct
 import sys
+from typing import NamedTuple
 
 
 PINNED_NIXPKGS_REV = "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0"
@@ -194,15 +195,21 @@ NETWORK_PROBE_FILES = {"netns", "links", "addrs", "routes4", "routes6"}
 # is later work. These rows are the ones R11 5.2 lists, and `Result` after the stop is read
 # from the journal, because the unit is collected (CollectMode=inactive-or-failed) once it
 # stops.
+class ExecuteCase(NamedTuple):
+    expected_outcome: str
+    terminal_code: str | None
+    journal_result: str | None
+
+
 EXECUTE_CASES = {
-    "pre-release-input": ("UnavailableAfterAdmission", "10", None),
-    "start": ("Completed", None, "Deactivated successfully."),
-    "nonzero-exit": ("UnavailableAfterAdmission", "8", "Failed with result 'exit-code'."),
-    "signal": ("UnavailableAfterAdmission", "8", "Failed with result 'signal'."),
-    "straggler": ("Completed", None, "Deactivated successfully."),
+    "pre-release-input": ExecuteCase("UnavailableAfterAdmission", "10", None),
+    "start": ExecuteCase("Completed", None, "Deactivated successfully."),
+    "nonzero-exit": ExecuteCase("UnavailableAfterAdmission", "8", "Failed with result 'exit-code'."),
+    "signal": ExecuteCase("UnavailableAfterAdmission", "8", "Failed with result 'signal'."),
+    "straggler": ExecuteCase("Completed", None, "Deactivated successfully."),
     # KillSignal=SIGKILL makes systemd report a daemon-requested stop as signal.
-    "cancelled": ("Cancelled", "1", "Failed with result 'signal'."),
-    "runtime-timeout": ("UnavailableAfterAdmission", "6", "Failed with result 'timeout'."),
+    "cancelled": ExecuteCase("Cancelled", "1", "Failed with result 'signal'."),
+    "runtime-timeout": ExecuteCase("UnavailableAfterAdmission", "6", "Failed with result 'timeout'."),
 }
 DAEMON_CASES = (*EXECUTE_CASES, "provider-death")
 DAEMON_RECOVERY_FILES = {"recovery-status", "recovery-state", "recovery-stderr", "recovery-unit",
@@ -1472,9 +1479,20 @@ def execute_observations(report: list[str]) -> dict[tuple[str, ...], list[str]]:
     return seen
 
 
+def has_one_nonzero_digest(values: list[str]) -> bool:
+    return (
+        len(values) == 1
+        and HEX_DIGEST.fullmatch(values[0]) is not None
+        and values[0] != "0" * 64
+    )
+
+
 def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     """Bind the case's signed selector outcome and the manager's result to one attempt."""
-    expected_outcome, terminal_code, journal_result = EXECUTE_CASES[name]
+    execute_case = EXECUTE_CASES[name]
+    expected_outcome = execute_case.expected_outcome
+    terminal_code = execute_case.terminal_code
+    journal_result = execute_case.journal_result
     released = journal_result is not None
     if terminal_code is None:
         expected_events = RELEASED_EVENTS
@@ -1505,7 +1523,7 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     for key in EXECUTE_DIGESTS + tuple(("raw", raw) for raw in EXECUTE_RAW):
         key = (key,) if isinstance(key, str) else key
         value = seen.get(key, [""])
-        if len(value) != 1 or not HEX_DIGEST.fullmatch(value[0]) or value[0] == "0" * 64:
+        if not has_one_nonzero_digest(value):
             raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
     sau1_keys = [key for key in seen if key[:2] == ("raw", "sau1")]
     if not sau1_keys:
@@ -1514,7 +1532,7 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
         raise EvidenceError(f"the {name} execute report needs one raw SAU1 record per event in order")
     for key in sau1_keys:
         value = seen[key]
-        if len(value) != 1 or not HEX_DIGEST.fullmatch(value[0]) or value[0] == "0" * 64:
+        if not has_one_nonzero_digest(value):
             raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
     output = seen.get(("output",))
     if terminal_code is None and (output is None or output[0] == "0"):
