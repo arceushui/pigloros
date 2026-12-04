@@ -5,9 +5,9 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use super::{
-    instant_at_monotonic, release_unit, with_removal, AttemptEnding, AttemptExecution, Bound,
-    CancelSignal, ExecuteError, ExecuteFailure, ExecuteJob, Failure, LaunchBarrier,
-    NetworkEvidence, PrepareUnit, ReleasedUnit, SubmissionGuard, UnitHost as _, UnitState,
+    release_unit, with_removal, AttemptEnding, AttemptExecution, Bound, CancelSignal, ExecuteError,
+    ExecuteFailure, ExecuteJob, Failure, LaunchBarrier, NetworkEvidence, PrepareUnit, ReleasedUnit,
+    SubmissionGuard, UnitHost as _, UnitState,
 };
 use crate::network_removal::RemovalReport;
 use crate::terminal_capture::{
@@ -18,7 +18,7 @@ use crate::{
     AdapterIo, AdmittedAttempt, BoundAttemptCgroup, CheckedRoot, CleanupBudget,
     ImageActivationError, LocalNetworkPort, ReleaseOutcome, ResourceEvidence,
     RunningTimeoutWitness, SystemdServiceResult, SystemdTransientUnitTransport,
-    SystemdUnitResultError, SystemdVerifiedStart, TerminalResources,
+    SystemdVerifiedStart, TerminalResources,
 };
 use pos_reference::sandbox_provider_protocol::{
     AttemptEvidenceProfile, LocalNetworkTermination, NetworkEndpointConnector, RuntimeTimeoutProof,
@@ -26,19 +26,18 @@ use pos_reference::sandbox_provider_protocol::{
 };
 
 const WITNESS_POLL: Duration = Duration::from_millis(10);
-const WITNESS_REFRESH: Duration = Duration::from_secs(25);
-const WITNESS_CALL: Duration = Duration::from_millis(100);
 
 pub(super) struct TerminalOwner<'a> {
     pub(super) manager: &'a SystemdTransientUnitTransport,
     pub(super) started: &'a SystemdVerifiedStart,
-    pub(super) cgroup: &'a BoundAttemptCgroup,
+    pub(super) cgroup: &'a mut BoundAttemptCgroup,
     pub(super) attempt: &'a AdmittedAttempt,
     pub(super) release: &'a ReleaseOutcome,
     pub(super) cancel: CancelSignal,
     pub(super) proxy_failed: tokio::sync::watch::Receiver<bool>,
     pub(super) cleanup_budget: CleanupBudget,
     pub(super) enforcement: Instant,
+    pub(super) call: Duration,
     pub(super) running: Option<RunningTimeoutWitness>,
 }
 
@@ -46,6 +45,7 @@ pub(super) struct TerminalCaptureDecision {
     pub(super) deadlines: TerminalDeadlines,
     pub(super) capture: Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError>,
     pub(super) running: Option<RunningTimeoutWitness>,
+    pub(super) watchdog_kill: Option<bool>,
 }
 
 struct TerminalRunWitness {
@@ -54,7 +54,6 @@ struct TerminalRunWitness {
 }
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-type Refresh = Result<Option<RunningTimeoutWitness>, TerminalCaptureError>;
 
 type SystemdExecution =
     AttemptExecution<SystemdVerifiedStart, BoundAttemptCgroup, ResourceEvidence>;
@@ -77,6 +76,7 @@ struct SettledTerminalHold {
     network: NetworkEvidence,
     adapter: AdapterIo,
     main_process_kill: MainProcessKill,
+    watchdog_kill: Option<bool>,
 }
 
 struct TerminalNetworkControl {
@@ -89,19 +89,26 @@ struct TerminalNetworkControl {
 #[derive(Clone, Copy)]
 enum MainProcessKill {
     NotRequested,
-    Acknowledged,
-    Unacknowledged,
+    ProtocolFailure { acknowledged: bool },
 }
 
 impl MainProcessKill {
-    const fn ending(self, cancelled: bool) -> AttemptEnding {
+    const fn ending(self, cancelled: bool, watchdog_kill: Option<bool>) -> AttemptEnding {
         if cancelled {
-            return AttemptEnding::Cancelled { watchdog: None };
+            return AttemptEnding::Cancelled {
+                watchdog: watchdog_kill,
+            };
         }
         match self {
-            Self::NotRequested => AttemptEnding::CgroupEmpty,
-            Self::Acknowledged => AttemptEnding::ProtocolFailureKilled,
-            Self::Unacknowledged => AttemptEnding::ProtocolFailureKillFailed,
+            Self::NotRequested => match watchdog_kill {
+                Some(true) => AttemptEnding::WatchdogKilled,
+                Some(false) => AttemptEnding::WatchdogKillFailed,
+                None => AttemptEnding::CgroupEmpty,
+            },
+            Self::ProtocolFailure { acknowledged: true } => AttemptEnding::ProtocolFailureKilled,
+            Self::ProtocolFailure {
+                acknowledged: false,
+            } => AttemptEnding::ProtocolFailureKillFailed,
         }
     }
 }
@@ -207,7 +214,7 @@ impl SystemdTransientUnitTransport {
         let ReleasedUnit {
             active,
             started,
-            cgroup,
+            mut cgroup,
             evidence,
             bound,
             store,
@@ -230,18 +237,19 @@ impl SystemdTransientUnitTransport {
         let owner = TerminalOwner {
             manager: self,
             started: &started,
-            cgroup: &cgroup,
+            cgroup: &mut cgroup,
             attempt: active.admitted(),
             release: &release,
             cancel: cancel.clone(),
             proxy_failed,
             cleanup_budget,
             enforcement: bounds.deadline,
+            call: bounds.call,
             running: evidence.runtime_timeout(),
         };
         let decision = owner.capture().await;
         let (deadlines, outcome, unit_state) = self
-            .finish_terminal_capture(&started, &cgroup, &mut workers, decision, bounds.call)
+            .finish_terminal_capture(&started, &mut cgroup, &mut workers, decision, bounds.call)
             .await;
         let mut resources = ResourceEvidence::new(Some(evidence), release);
         resources.record_terminal_deadlines(deadlines.cleanup());
@@ -254,7 +262,9 @@ impl SystemdTransientUnitTransport {
                     attempt_id: active.attempt_id(),
                     started,
                     cgroup,
-                    ending: settled.main_process_kill.ending(cancel.is_requested()),
+                    ending: settled
+                        .main_process_kill
+                        .ending(cancel.is_requested(), settled.watchdog_kill),
                     network: settled.network,
                     evidence: resources,
                     adapter: settled.adapter,
@@ -279,34 +289,82 @@ impl SystemdTransientUnitTransport {
     async fn finish_terminal_capture(
         &self,
         started: &SystemdVerifiedStart,
-        cgroup: &BoundAttemptCgroup,
+        cgroup: &mut BoundAttemptCgroup,
         workers: &mut TerminalWorkers,
         decision: TerminalCaptureDecision,
         call: Duration,
     ) -> (TerminalDeadlines, TerminalHoldOutcome, UnitState) {
-        let deadlines = decision.deadlines;
+        let TerminalCaptureDecision {
+            deadlines,
+            capture,
+            running,
+            watchdog_kill,
+        } = decision;
         let mut unit_state = UnitState::KillFailed;
-        let outcome = match decision.capture {
+        let outcome = match capture {
             Ok((capture, capture_cutoff)) => {
                 let settle_by = deadlines.handoff_cutoff(capture.retired_at, capture_cutoff);
                 let empty = prove_empty(cgroup, settle_by).await;
-                workers.ended.send_replace(Some(empty.is_ok()));
-                match empty {
-                    Ok(()) => {
-                        self.settle_terminal_hold(
-                            started,
-                            TerminalRunWitness {
-                                invocation_id: cgroup.invocation_id(),
-                                running_timeout: decision.running,
-                            },
-                            capture,
-                            settle_by,
-                            &mut workers.network,
-                            &mut workers.adapter,
-                        )
-                        .await
+                if let Err(error) = empty {
+                    workers.ended.send_replace(Some(false));
+                    Err(error)
+                } else {
+                    let network = match by(settle_by, &mut workers.network).await {
+                        Err(error) => Err(error),
+                        Ok(Err(error)) => Err(TerminalCaptureError::Observer(error)),
+                        Ok(Ok(Err(error))) => Err(error.into()),
+                        Ok(Ok(Ok(network))) => Ok(network),
+                    };
+                    match network {
+                        Err(error) => {
+                            workers.ended.send_replace(Some(false));
+                            Err(error)
+                        }
+                        Ok(network) => {
+                            let failed_protocol_kill = matches!(
+                                network.main_process_kill,
+                                MainProcessKill::ProtocolFailure {
+                                    acknowledged: false,
+                                }
+                            );
+                            let fallback = if failed_protocol_kill {
+                                by(
+                                    settle_by,
+                                    super::finish_unacknowledged_kill(
+                                        self,
+                                        started.unit_name(),
+                                        Some(cgroup),
+                                        false,
+                                        call,
+                                    ),
+                                )
+                                .await
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(error) = fallback {
+                                workers.ended.send_replace(Some(false));
+                                Err(error)
+                            } else {
+                                workers.ended.send_replace(Some(
+                                    !failed_protocol_kill && watchdog_kill != Some(false),
+                                ));
+                                self.settle_terminal_hold(
+                                    started,
+                                    TerminalRunWitness {
+                                        invocation_id: cgroup.invocation_id(),
+                                        running_timeout: running,
+                                    },
+                                    capture,
+                                    settle_by,
+                                    network,
+                                    watchdog_kill,
+                                    &mut workers.adapter,
+                                )
+                                .await
+                            }
+                        }
                     }
-                    Err(error) => Err(error),
                 }
             }
             Err(error) => {
@@ -331,13 +389,13 @@ impl SystemdTransientUnitTransport {
         witness: TerminalRunWitness,
         capture: RetiredTerminalSnapshot,
         settle_by: Instant,
-        network: &mut tokio::task::JoinHandle<Result<TerminalNetworkResult, crate::ServeError>>,
+        network: TerminalNetworkResult,
+        watchdog_kill: Option<bool>,
         adapter: &mut tokio::task::JoinHandle<AdapterIo>,
     ) -> TerminalHoldOutcome {
         let unit = witness.invocation_id.map(|id| (started, id));
         let service = self.settled_result(unit, settle_by.into());
-        let (network, adapter, service) =
-            by(settle_by, async { tokio::join!(network, adapter, service) }).await?;
+        let (adapter, service) = by(settle_by, async { tokio::join!(adapter, service) }).await?;
         let service = service?;
         if (service.result(), service.main_exit())
             != (capture.stop_post.result, capture.stop_post.main_exit)
@@ -353,13 +411,13 @@ impl SystemdTransientUnitTransport {
             Ok(()),
         )
         .with_timeout_proof(proof);
-        let network = network.map_err(TerminalCaptureError::Observer)??;
         let adapter = adapter.map_err(TerminalCaptureError::Observer)?;
         Ok(SettledTerminalHold {
             terminal: resources,
             network: network.evidence,
             adapter,
             main_process_kill: network.main_process_kill,
+            watchdog_kill,
         })
     }
 }
@@ -431,9 +489,13 @@ async fn terminal_network<C: NetworkEndpointConnector + Send + 'static>(
             () = control.cancel.clone().requested() => MainProcessKill::NotRequested,
             result = by(kill_by, control.manager.kill_main(control.unit.clone())) => {
                 if matches!(result, Ok(Ok(()))) {
-                    MainProcessKill::Acknowledged
+                    MainProcessKill::ProtocolFailure {
+                        acknowledged: true,
+                    }
                 } else {
-                    MainProcessKill::Unacknowledged
+                    MainProcessKill::ProtocolFailure {
+                        acknowledged: false,
+                    }
                 }
             }
         }
@@ -447,19 +509,24 @@ async fn terminal_network<C: NetworkEndpointConnector + Send + 'static>(
 }
 
 impl TerminalOwner<'_> {
-    pub(super) async fn capture(self) -> TerminalCaptureDecision {
+    pub(super) async fn capture(mut self) -> TerminalCaptureDecision {
         let mut schedule = None;
-        let mut running = self.running;
-        let helper = self.await_sole_helper(&mut schedule, &mut running).await;
+        let mut watchdog_kill = None;
+        let helper = self
+            .await_sole_helper(&mut schedule, &mut watchdog_kill)
+            .await;
         let deadlines = *schedule.get_or_insert_with(|| self.anchor());
         let capture = match helper {
             Ok(helper) => {
                 let cutoff = deadlines.capture_cutoff(Instant::now());
                 let capture = match cutoff {
-                    Some(cutoff) => self
-                        .capture_exclusively(helper, cutoff)
-                        .await
-                        .map(|capture| (capture, cutoff)),
+                    Some(cutoff) => match helper.capture(cutoff).await {
+                        Ok(snapshot) => snapshot
+                            .retire(cutoff)
+                            .await
+                            .map(|capture| (capture, cutoff)),
+                        Err(error) => Err(error),
+                    },
                     None => Err(TerminalCaptureError::Deadline),
                 };
                 capture
@@ -469,7 +536,8 @@ impl TerminalOwner<'_> {
         TerminalCaptureDecision {
             deadlines,
             capture,
-            running,
+            running: self.running,
+            watchdog_kill,
         }
     }
 
@@ -481,85 +549,97 @@ impl TerminalOwner<'_> {
         )
     }
 
-    async fn await_sole_helper<'a>(
-        &'a self,
+    async fn await_sole_helper(
+        &mut self,
         schedule: &mut Option<TerminalDeadlines>,
-        running: &mut Option<RunningTimeoutWitness>,
-    ) -> Result<VerifiedTerminalHelper<'a>, TerminalCaptureError> {
+        watchdog_kill: &mut Option<bool>,
+    ) -> Result<VerifiedTerminalHelper, TerminalCaptureError> {
+        enum Event {
+            Deadline,
+            ProxyFailed,
+            Cancel,
+            StopFinished,
+            Helper(Box<Result<Option<VerifiedTerminalHelper>, TerminalCaptureError>>),
+        }
+
         let mut stop_requested = false;
         let mut pending_stop = None;
-        let mut pending_refresh: Option<Pending<'_, Refresh>> = None;
-        let start = self
-            .running
-            .and_then(|witness| instant_at_monotonic(witness.started_at.get()))
-            .unwrap_or_else(Instant::now)
-            + WITNESS_REFRESH;
-        let mut refresh = tokio::time::interval_at(start.into(), WITNESS_REFRESH);
-        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watchdog_enforced = false;
         loop {
-            let cutoff = match *schedule {
-                Some(deadlines) => deadlines
-                    .helper_cutoff()
-                    .ok_or(TerminalCaptureError::Deadline)?,
-                None => self.enforcement,
+            let helper_cutoff = schedule.and_then(TerminalDeadlines::helper_cutoff);
+            let cutoff = match (watchdog_enforced, helper_cutoff) {
+                (false, Some(helper)) => self.enforcement.min(helper),
+                (false, None) if schedule.is_none() => self.enforcement,
+                (_, None) => return Err(TerminalCaptureError::Deadline),
+                (true, Some(helper)) => helper,
             };
-            let try_helper = self.find_sole_helper(cutoff);
-            tokio::select! {
+            let event = tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(cutoff.into()) => {
-                    if schedule.is_some() {
+                () = tokio::time::sleep_until(cutoff.into()) => Event::Deadline,
+                () = proxy_failed(self.proxy_failed.clone()) => Event::ProxyFailed,
+                () = self.cancel.clone().requested(), if !stop_requested => Event::Cancel,
+                () = poll_pending(&mut pending_stop) => Event::StopFinished,
+                helper = self.find_sole_helper(cutoff) => Event::Helper(Box::new(helper)),
+            };
+            match event {
+                Event::Deadline => {
+                    if watchdog_enforced || cutoff != self.enforcement {
                         return Err(TerminalCaptureError::Deadline);
                     }
-                    *schedule = Some(self.anchor());
+                    self.enforce_watchdog(schedule, watchdog_kill).await?;
+                    watchdog_enforced = true;
                 }
-                () = proxy_failed(self.proxy_failed.clone()) => return Err(TerminalCaptureError::ProxyFailed),
-                () = self.cancel.clone().requested(), if !stop_requested => {
+                Event::ProxyFailed => return Err(TerminalCaptureError::ProxyFailed),
+                Event::Cancel => {
                     stop_requested = true;
                     pending_stop = self.request_payload_stop(schedule)?;
                 }
-                () = poll_pending(&mut pending_stop) => pending_stop = None,
-                _ = refresh.tick(), if !stop_requested && pending_refresh.is_none() => {
-                    pending_refresh = Some(Box::pin(self.refresh_running(cutoff)));
-                }
-                refreshed = poll_pending(&mut pending_refresh) => {
-                    pending_refresh = None;
-                    let witness = refreshed?;
-                    if let Some(witness) = witness {
-                        *running = Some(witness);
+                Event::StopFinished => pending_stop = None,
+                Event::Helper(helper) => match *helper {
+                    Err(TerminalCaptureError::Deadline)
+                        if !watchdog_enforced && cutoff == self.enforcement =>
+                    {
+                        self.enforce_watchdog(schedule, watchdog_kill).await?;
+                        watchdog_enforced = true;
                     }
-                }
-                helper = try_helper => {
-                    let helper = helper?;
-                    if let Some(helper) = helper {
-                        return Ok(helper);
-                    }
-                }
+                    Err(fault) => return Err(fault),
+                    Ok(Some(helper)) => return Ok(helper),
+                    Ok(None) => {}
+                },
             }
         }
     }
 
-    async fn refresh_running(&self, cutoff: Instant) -> Refresh {
-        let Some(invocation) = self.cgroup.invocation_id() else {
-            return Err(TerminalCaptureError::ReleasedInvocation);
-        };
-        let refresh_by = cutoff.min(Instant::now() + WITNESS_CALL);
-        let read = by(
-            refresh_by,
-            self.manager
-                .read_running_timeout_witness(self.started, invocation),
+    async fn enforce_watchdog(
+        &mut self,
+        schedule: &mut Option<TerminalDeadlines>,
+        watchdog_kill: &mut Option<bool>,
+    ) -> Result<(), TerminalCaptureError> {
+        schedule.get_or_insert_with(|| self.anchor());
+        let release = self
+            .release
+            .released_observation()
+            .ok_or(TerminalCaptureError::ReleasedInvocation)?;
+        if release.main_has_exited()? {
+            return Ok(());
+        }
+        let killed = super::sigkill_main(self.manager, self.attempt.unit_name(), self.call).await;
+        *watchdog_kill = Some(killed);
+        super::finish_unacknowledged_kill(
+            self.manager,
+            self.attempt.unit_name(),
+            Some(self.cgroup),
+            killed,
+            self.call,
         )
         .await;
-        match read {
-            Ok(Ok(witness)) => Ok(witness),
-            Ok(Err(error @ SystemdUnitResultError::InvocationMismatch)) => Err(error.into()),
-            _ => Ok(None),
-        }
+        Ok(())
     }
 
     async fn find_sole_helper(
         &self,
         cutoff: Instant,
-    ) -> Result<Option<VerifiedTerminalHelper<'_>>, TerminalCaptureError> {
+    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
         let helper = self
             .manager
             .terminal_helper(
@@ -576,10 +656,10 @@ impl TerminalOwner<'_> {
         Ok(helper)
     }
 
-    fn request_payload_stop<'a>(
-        &'a self,
+    fn request_payload_stop(
+        &self,
         schedule: &mut Option<TerminalDeadlines>,
-    ) -> Result<Option<Pending<'a, ()>>, TerminalCaptureError> {
+    ) -> Result<Option<Pending<'static, ()>>, TerminalCaptureError> {
         let release = self
             .release
             .released_observation()
@@ -591,17 +671,11 @@ impl TerminalOwner<'_> {
         let cutoff = schedule
             .helper_cutoff()
             .ok_or(TerminalCaptureError::Deadline)?;
+        let manager = self.manager.clone();
+        let unit = self.attempt.unit_name().clone();
         Ok(Some(Box::pin(async move {
-            let _request = by(cutoff, self.manager.stop(self.attempt.unit_name().clone())).await;
+            let _request = by(cutoff, manager.stop(unit)).await;
         })))
-    }
-
-    async fn capture_exclusively(
-        &self,
-        helper: VerifiedTerminalHelper<'_>,
-        cutoff: Instant,
-    ) -> Result<RetiredTerminalSnapshot, TerminalCaptureError> {
-        helper.capture(cutoff).await?.retire(cutoff).await
     }
 }
 

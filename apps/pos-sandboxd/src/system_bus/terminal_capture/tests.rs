@@ -165,6 +165,7 @@ impl Unit {
 struct Service {
     control_pid: Arc<AtomicU32>,
     control_pid_reads: Arc<AtomicUsize>,
+    control_pid_gate: Arc<ControlPidGate>,
     result_gate: Arc<SettledResultGate>,
     phase: Phase,
     settings: TimeoutSettings,
@@ -174,6 +175,38 @@ pub(crate) struct SettledResultGate {
     hold: AtomicBool,
     entered: Notify,
     released: Notify,
+}
+
+#[derive(Default)]
+pub(crate) struct ControlPidGate {
+    hold: AtomicBool,
+    entered: Notify,
+    released: Notify,
+}
+
+impl ControlPidGate {
+    async fn wait_while_held(&self) {
+        if self.hold.load(Ordering::Acquire) {
+            self.entered.notify_one();
+            self.released.notified().await;
+        }
+    }
+
+    pub(crate) fn hold(&self) {
+        self.hold.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn wait_until_entered(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.entered.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    pub(crate) fn release(&self) {
+        self.hold.store(false, Ordering::Release);
+        self.released.notify_one();
+    }
 }
 
 impl SettledResultGate {
@@ -211,8 +244,9 @@ type CommandReadback = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32,
 #[zbus::interface(name = "org.freedesktop.systemd1.Service")]
 impl Service {
     #[zbus(property, name = "ControlPID")]
-    fn control_pid(&self) -> u32 {
+    async fn control_pid(&self) -> u32 {
         self.control_pid_reads.fetch_add(1, Ordering::AcqRel);
+        self.control_pid_gate.wait_while_held().await;
         self.control_pid.load(Ordering::Acquire)
     }
 
@@ -363,6 +397,7 @@ pub(crate) struct FixtureProcesses {
     helper_executable_identity: (u64, u64),
     control_pid: Arc<AtomicU32>,
     control_pid_reads: Arc<AtomicUsize>,
+    control_pid_gate: Arc<ControlPidGate>,
     result_gate: Arc<SettledResultGate>,
     payload: Sleeper,
     escalation: Arc<Escalation>,
@@ -485,45 +520,12 @@ impl FixtureProcesses {
         self.control_pid.store(0, Ordering::Release);
     }
 
-    pub(crate) async fn begin_runtime_timeout_stop_post(
-        &mut self,
-        limit: Duration,
-    ) -> std::io::Result<()> {
-        tokio::time::timeout(limit, async {
-            self.exit_payload()?;
-            let pid = self.helper.0.id();
-            std::fs::write(self.cgroup_file("cgroup.procs"), format!("{pid}\n"))?;
-            let mut gate = self
-                .helper_exec_gate
-                .take()
-                .ok_or_else(|| std::io::Error::other("the helper has no exec gate"))?;
-            gate.write_all(b"exec\n")?;
-            let executable_deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                if std::fs::metadata(format!("/proc/{pid}/exe"))
-                    .ok()
-                    .is_some_and(|executable| {
-                        (executable.dev(), executable.ino()) == self.helper_executable_identity
-                    })
-                {
-                    break;
-                }
-                if Instant::now() >= executable_deadline {
-                    return Err(std::io::Error::other(
-                        "the stop-post helper did not exec before its deadline",
-                    ));
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            self.control_pid.store(pid, Ordering::Release);
-            Ok::<_, std::io::Error>(())
-        })
-        .await
-        .map_err(std::io::Error::other)?
-    }
-
     pub(crate) fn control_pid_reads(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.control_pid_reads)
+    }
+
+    pub(crate) fn control_pid_gate(&self) -> Arc<ControlPidGate> {
+        Arc::clone(&self.control_pid_gate)
     }
 
     pub(crate) fn settled_result_gate(&self) -> Arc<SettledResultGate> {
@@ -646,6 +648,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let pid = helper.0.id();
     let control_pid = Arc::new(AtomicU32::new(pid));
     let control_pid_reads = Arc::new(AtomicUsize::new(0));
+    let control_pid_gate = Arc::new(ControlPidGate::default());
     let result_gate = Arc::new(SettledResultGate::new());
     let peer = Manager::default();
     let escalation = Arc::clone(&peer.escalation);
@@ -671,6 +674,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let service = Service {
         control_pid: Arc::clone(&control_pid),
         control_pid_reads: Arc::clone(&control_pid_reads),
+        control_pid_gate: Arc::clone(&control_pid_gate),
         result_gate: Arc::clone(&result_gate),
         phase: phase.clone(),
         settings: TimeoutSettings {
@@ -718,6 +722,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             helper_executable_identity,
             control_pid,
             control_pid_reads,
+            control_pid_gate,
             result_gate,
             payload,
             escalation,

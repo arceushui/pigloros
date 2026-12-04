@@ -699,7 +699,7 @@ fn tail_properties(
     properties
 }
 
-/// The stop-post helper command and timeout submitted by either evidence profile.
+/// The stop-post helper command and timeout submitted for the terminal-hold profile.
 fn terminal_hold_properties() -> [SystemdTransientUnitProperty; 2] {
     [
         SystemdTransientUnitProperty::new(

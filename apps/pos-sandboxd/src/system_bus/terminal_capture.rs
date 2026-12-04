@@ -26,22 +26,16 @@ const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS
 pub(crate) struct TerminalDeadlines {
     anchor: Instant,
     cleanup: AttemptCleanupDeadlines,
-    terminal_ceiling: Option<Instant>,
+    terminal_ceiling: Instant,
 }
 
 impl TerminalDeadlines {
-    pub(crate) fn anchored(anchor: Instant, budget: CleanupBudget) -> Self {
+    pub(crate) fn bounded(anchor: Instant, budget: CleanupBudget, ceiling: Instant) -> Self {
         Self {
             anchor,
             cleanup: budget.deadlines(anchor.into()),
-            terminal_ceiling: None,
+            terminal_ceiling: ceiling,
         }
-    }
-
-    pub(crate) fn bounded(anchor: Instant, budget: CleanupBudget, ceiling: Instant) -> Self {
-        let mut deadlines = Self::anchored(anchor, budget);
-        deadlines.terminal_ceiling = Some(ceiling);
-        deadlines
     }
 
     pub(crate) fn helper_cutoff(self) -> Option<Instant> {
@@ -57,9 +51,9 @@ impl TerminalDeadlines {
     }
 
     pub(crate) fn handoff_cutoff(self, start: Instant, earlier: Instant) -> Instant {
-        let cutoff = self.half_grace_after(start).min(earlier);
-        self.terminal_ceiling
-            .map_or(cutoff, |ceiling| cutoff.min(ceiling))
+        self.half_grace_after(start)
+            .min(earlier)
+            .min(self.terminal_ceiling)
     }
 
     pub(crate) const fn cleanup(self) -> AttemptCleanupDeadlines {
@@ -78,9 +72,8 @@ impl TerminalDeadlines {
     }
 
     fn latest_terminal_time(self) -> Instant {
-        let grace_cutoff = self.half_grace_after(self.anchor);
-        self.terminal_ceiling
-            .map_or(grace_cutoff, |ceiling| grace_cutoff.min(ceiling))
+        self.half_grace_after(self.anchor)
+            .min(self.terminal_ceiling)
     }
 }
 
@@ -116,9 +109,9 @@ pub(crate) enum TerminalCaptureError {
     Cgroup(#[from] AttemptCgroupError),
 }
 
-pub(crate) struct VerifiedTerminalHelper<'a> {
-    manager: &'a SystemdTransientUnitTransport,
-    started: &'a SystemdVerifiedStart,
+pub(crate) struct VerifiedTerminalHelper {
+    manager: SystemdTransientUnitTransport,
+    started: SystemdVerifiedStart,
     invocation: [u8; 16],
     observation: SystemdStopPostObservation,
     kernel: Arc<TerminalKernel>,
@@ -131,7 +124,7 @@ struct TerminalKernel {
     work: Option<File>,
 }
 
-impl VerifiedTerminalHelper<'_> {
+impl VerifiedTerminalHelper {
     pub(crate) async fn capture(
         self,
         cutoff: Instant,
@@ -169,7 +162,7 @@ impl VerifiedTerminalHelper<'_> {
     async fn recheck(&self, cutoff: Instant) -> Result<(), TerminalCaptureError> {
         let observed = by(
             cutoff,
-            self.manager.read_stop_post(self.started, self.invocation),
+            self.manager.read_stop_post(&self.started, self.invocation),
         )
         .await??;
         if observed == Some(self.observation) {
@@ -259,14 +252,14 @@ pub(crate) async fn prove_empty(
 impl SystemdTransientUnitTransport {
     /// Observe payload exit and prove the configured stop-post helper is the
     /// sole live process of this released invocation's original cgroup.
-    pub(crate) async fn terminal_helper<'a>(
-        &'a self,
-        started: &'a SystemdVerifiedStart,
+    pub(crate) async fn terminal_helper(
+        &self,
+        started: &SystemdVerifiedStart,
         cgroup: &BoundAttemptCgroup,
         attempt: &AdmittedAttempt,
         release: &ReleaseOutcome,
         cutoff: Instant,
-    ) -> Result<Option<VerifiedTerminalHelper<'a>>, TerminalCaptureError> {
+    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
         let released = release
             .released_observation()
             .ok_or(TerminalCaptureError::ReleasedInvocation)?;
@@ -318,8 +311,8 @@ impl SystemdTransientUnitTransport {
             }
         };
         let verified = VerifiedTerminalHelper {
-            manager: self,
-            started,
+            manager: self.clone(),
+            started: started.clone(),
             invocation,
             observation,
             kernel,
@@ -370,7 +363,7 @@ mod tests {
         let at = Duration::from_nanos;
         let budget = CleanupBudget::new(at(81), at(90), at(110), at(120), at(150))?;
         let anchor = Instant::now() + Duration::from_secs(1);
-        let deadlines = TerminalDeadlines::anchored(anchor, budget);
+        let deadlines = TerminalDeadlines::bounded(anchor, budget, anchor + at(200));
         let grace_cutoff = anchor + at(40);
         assert_eq!(deadlines.helper_cutoff(), Some(grace_cutoff));
         assert_eq!(deadlines.capture_cutoff(anchor), Some(grace_cutoff));
@@ -383,7 +376,8 @@ mod tests {
             milliseconds(4_750),
             milliseconds(5_000),
         )?;
-        let qualified_deadlines = TerminalDeadlines::anchored(anchor, qualified_budget);
+        let qualified_deadlines =
+            TerminalDeadlines::bounded(anchor, qualified_budget, anchor + Duration::from_secs(9));
         assert_eq!(
             qualified_deadlines.helper_cutoff(),
             Some(anchor + Duration::from_secs(2))

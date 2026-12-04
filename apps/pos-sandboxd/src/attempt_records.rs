@@ -459,7 +459,7 @@ impl<S: RequestedConfiguration> Start<'_, S> {
         profile: AttemptEvidenceProfile,
     ) -> Result<RequestedConfigurationEvidence, EvidenceFault> {
         match self {
-            Self::NotRequested => encode_unrequested(
+            Self::NotRequested => crate::evidence_profile::requested_configuration(
                 &RequestedConfigurationEvidenceFields {
                     attempt_id,
                     agr1_digest,
@@ -489,17 +489,6 @@ impl<S: RequestedConfiguration> Start<'_, S> {
             }
         }
     }
-}
-
-fn encode_unrequested(
-    fields: &RequestedConfigurationEvidenceFields,
-    profile: AttemptEvidenceProfile,
-) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
-    crate::evidence_profile::choose(
-        profile,
-        || RequestedConfigurationEvidence::new(fields),
-        || RequestedConfigurationEvidence::new_systemd(fields),
-    )
 }
 
 /// The attempt's KOE1: the frozen status-0 record, or a status-1 or

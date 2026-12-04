@@ -11,7 +11,7 @@ use crate::terminal_capture::custody_tests::{
 use crate::test_fixtures::{capture_store, checked_root, LoopbackConnector, TestResult, ATTEMPT};
 use crate::{
     ActiveAttempt, AdmittedAttempt, AttemptCgroupError, AttemptLimitEventSource, ReleaseResources,
-    TerminalServiceError,
+    SystemdUnitResultError, TerminalServiceError,
 };
 use std::io::Write as _;
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
@@ -40,6 +40,8 @@ enum Finish {
     LocalProtocolFailure,
     LocalProtocolFailureKillFails,
     CancelledLocalProtocolFailure,
+    WatchdogKill,
+    WatchdogKillFails,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +78,7 @@ enum ProcessObservation {
         await_stop: bool,
     },
     ProtocolFailureKill,
+    MainProcessKill,
     IndependentExitAfterKillFailure,
     Escalate {
         wait_for_stop: bool,
@@ -87,7 +90,8 @@ impl ProcessObservation {
     const fn expects_stop_call(self) -> bool {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
-            Self::ProtocolFailureKill | Self::IndependentExitAfterKillFailure => false,
+            Self::ProtocolFailureKill | Self::MainProcessKill => false,
+            Self::IndependentExitAfterKillFailure => true,
             Self::Escalate { wait_for_stop, .. } => wait_for_stop,
         }
     }
@@ -219,6 +223,15 @@ impl FinishScenario {
                 cancel_before_capture: true,
                 ..Self::STANDARD
             },
+            Finish::WatchdogKill => Self {
+                processes: ProcessObservation::MainProcessKill,
+                ..Self::STANDARD
+            },
+            Finish::WatchdogKillFails => Self {
+                fail_main_kill: true,
+                processes: ProcessObservation::IndependentExitAfterKillFailure,
+                ..Self::STANDARD
+            },
         }
     }
 }
@@ -308,11 +321,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     }
     let control_pid_reads = processes.control_pid_reads();
     let result_gate = processes.settled_result_gate();
-    let attempt_limit = if matches!(finish, Finish::HelperTimeout) {
-        Duration::from_secs(2)
-    } else {
-        LIMIT
-    };
+    let attempt_limit = attempt_limit(finish);
     let deadline = Instant::now() + attempt_limit;
     let released = ReleasedUnit {
         active: ActiveAttempt::record(attempt, deadline, [0x62; 32]),
@@ -361,6 +370,16 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     })
 }
 
+fn attempt_limit(finish: Finish) -> Duration {
+    if matches!(finish, Finish::HelperTimeout) {
+        Duration::from_secs(2)
+    } else if matches!(finish, Finish::WatchdogKill | Finish::WatchdogKillFails) {
+        Duration::from_millis(100)
+    } else {
+        LIMIT
+    }
+}
+
 async fn fixture_for(
     scenario: FinishScenario,
     settled_invocation: [u8; 16],
@@ -400,6 +419,9 @@ async fn observe_processes(
             .await
             .map(|()| None),
         ProcessObservation::ProtocolFailureKill => {
+            processes.finish_after_main_kill(LIMIT).await.map(|()| None)
+        }
+        ProcessObservation::MainProcessKill => {
             processes.finish_after_main_kill(LIMIT).await.map(|()| None)
         }
         ProcessObservation::IndependentExitAfterKillFailure => processes
@@ -500,8 +522,9 @@ async fn a_failed_local_protocol_kill_is_reported_with_terminal_capture() -> Tes
     ))
     .await?;
     assert!(run.cgroup_empty);
-    assert!(!run.cgroup_killed);
+    assert!(run.cgroup_killed);
     assert!(run.unpinned);
+    assert_eq!(run.stop_calls, 1);
     assert_eq!(run.main_kill_calls, 1);
     let execution = run.execution?;
     assert_eq!(execution.ending, AttemptEnding::ProtocolFailureKillFailed);
@@ -515,6 +538,40 @@ async fn a_failed_local_protocol_kill_is_reported_with_terminal_capture() -> Tes
         .ok_or("the failed Local kill lost terminal evidence")?;
     assert!(terminal.terminal().is_ok());
     assert!(terminal.unpinned().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn watchdog_main_kill_causes_the_helper_and_keeps_terminal_capture() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::WatchdogKill, INVOCATION)).await?;
+    assert!(run.cgroup_empty);
+    assert!(!run.cgroup_killed);
+    assert_eq!(run.stop_calls, 0);
+    assert_eq!(run.main_kill_calls, 1);
+    let execution = run.execution?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
+    let terminal = execution
+        .evidence
+        .terminal()
+        .ok_or("watchdog terminal capture was lost")?;
+    assert!(terminal.terminal().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unacknowledged_watchdog_kill_reaps_then_captures_the_helper() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::WatchdogKillFails, INVOCATION)).await?;
+    assert!(run.cgroup_empty);
+    assert!(run.cgroup_killed);
+    assert_eq!(run.stop_calls, 1);
+    assert_eq!(run.main_kill_calls, 1);
+    let execution = run.execution?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
+    let terminal = execution
+        .evidence
+        .terminal()
+        .ok_or("unacknowledged watchdog capture was lost")?;
+    assert!(terminal.terminal().is_ok());
     Ok(())
 }
 
@@ -809,28 +866,31 @@ async fn a_settled_timeout_binds_the_original_running_witness_and_stop_post_capt
     Ok(())
 }
 
-#[tokio::test]
-async fn runtime_timeout_capture_waits_for_the_stop_post_helper_after_enforcement() -> TestResult {
+#[tokio::test(start_paused = true)]
+async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_enforcement(
+) -> TestResult {
     let TerminalFixture {
         manager,
         started,
-        cgroup,
+        mut cgroup,
         attempt,
         release,
         mut processes,
     } = terminal_fixture_with_delayed_helper_exec(INVOCATION, true, true).await?;
-    processes.hide_stop_post_helper();
+    let control_pid_gate = processes.control_pid_gate();
+    control_pid_gate.hold();
     let running = manager
         .read_running_timeout_witness(&started, INVOCATION)
         .await?
         .ok_or("the manager did not supply a running witness")?;
-    let enforcement = Instant::now() + Duration::from_millis(100);
+    let release_witness = running;
+    let enforcement = Instant::now() + Duration::from_secs(26);
     let cancel = AttemptCancel::new();
     let (_proxy_failure, proxy_failed) = tokio::sync::watch::channel(false);
     let owner = TerminalOwner {
         manager: &manager,
         started: &started,
-        cgroup: &cgroup,
+        cgroup: &mut cgroup,
         attempt: &attempt,
         release: &release,
         cancel: cancel.signal(),
@@ -843,21 +903,31 @@ async fn runtime_timeout_capture_waits_for_the_stop_post_helper_after_enforcemen
             Duration::from_secs(5),
         )?,
         enforcement,
-        running: Some(running),
+        call: Duration::from_secs(1),
+        running: Some(release_witness),
     };
-    let start_stop_post = async {
+    let start_stop_post = async { processes.finish_after_main_kill(LIMIT).await };
+    let release_control_pid = async {
+        control_pid_gate.wait_until_entered(LIMIT).await?;
         tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
-        processes.begin_runtime_timeout_stop_post(LIMIT).await
+        control_pid_gate.release();
+        Ok::<_, std::io::Error>(())
     };
-    let (decision, start_result) = tokio::join!(owner.capture(), start_stop_post);
+    let (decision, start_result, release_result) =
+        tokio::join!(owner.capture(), start_stop_post, release_control_pid);
     start_result?;
+    release_result?;
     let TerminalCaptureDecision {
         deadlines,
         capture,
         running,
+        watchdog_kill,
     } = decision;
     let (capture, capture_cutoff) = capture?;
-    assert!(running.is_some());
+    assert_eq!(watchdog_kill, Some(true));
+    let running = running.ok_or("the release-time running witness was lost")?;
+    assert_eq!(running.started_at, release_witness.started_at);
+    assert_eq!(running.checked_at, release_witness.checked_at);
     assert!(capture_cutoff > enforcement);
     assert!(capture_cutoff <= enforcement + Duration::from_secs(1));
     let helper_cutoff = deadlines

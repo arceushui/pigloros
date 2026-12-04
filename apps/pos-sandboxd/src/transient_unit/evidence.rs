@@ -66,18 +66,7 @@ pub fn verified_requested_configuration(
         requested: Some(requested),
         readback: Some(readback),
     };
-    encode_requested_configuration(&fields, profile)
-}
-
-fn encode_requested_configuration(
-    fields: &RequestedConfigurationEvidenceFields,
-    profile: AttemptEvidenceProfile,
-) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
-    crate::evidence_profile::choose(
-        profile,
-        || RequestedConfigurationEvidence::new(fields),
-        || RequestedConfigurationEvidence::new_systemd(fields),
-    )
+    crate::evidence_profile::requested_configuration(&fields, profile)
 }
 
 /// The status-2 or status-3 RQE1 of a start that was requested and not
@@ -96,7 +85,7 @@ pub fn unverified_requested_configuration(
     let status = readback.map_or(RequestedConfigurationStatus::ReadbackUnavailable, |_| {
         RequestedConfigurationStatus::Mismatch
     });
-    encode_requested_configuration(
+    crate::evidence_profile::requested_configuration(
         &RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,
