@@ -229,8 +229,9 @@ The closure pins `linuxPackages_6_12` (6.12.117) and cryptsetup 2.8.6.
 
 ## Evidence artifact provenance
 
-Each `qemu-closure-evidence-<architecture>-<sha>` artifact is named after
-`github.sha`, which is the merge commit that the `pull_request` run tests.
+Each `qemu-closure-evidence-<architecture>-<sha>-<attempt>` artifact uses
+`github.sha`, the merge commit that the `pull_request` run tests, and
+`github.run_attempt`, so reruns retain separate evidence bundles.
 `host/provenance` records:
 
 - that commit, `git rev-parse HEAD`, the pull request head and the merge
