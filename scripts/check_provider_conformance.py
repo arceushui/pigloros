@@ -67,8 +67,8 @@ A case without a directory is listed as `not run` with its reason when its
 runner is not single-execute, and a `not run` case fails the exit status
 unless its runner is named by --allow-not-run. A directory that exists is
 always judged, one without its execute report (or, for a concurrent case,
-without every attempt's report) fails as `no_evidence`, so an allowance never
-hides a failing case. Exit status: 0 all
+without every attempt's report and interval row) fails as `no_evidence`, so an
+allowance never hides a failing case. Exit status: 0 all
 passed, 1 a case failed, is unproven or is not run, 2 the input is unusable.
 """
 
@@ -101,7 +101,7 @@ EXECUTE_REPORT = "execute-report"
 DIAGNOSTIC_FILES = ("execute-stderr", "execute-status", "runtime-output")
 ATTEMPT_PREFIX = "attempt-"
 
-# The READY1 release state an acting case's report must show, by manifest act.
+# The release1 row an acting case's report must show, by manifest act.
 RELEASE_BY_ACT = {"cancel-before-release": "absent", "cancel": "present", "revoke": "present"}
 MAX_NS_DIGITS = 19
 
@@ -476,7 +476,7 @@ def _judge_evidence(
 
 def _parse_ns(value: str) -> int:
     canonical = value == "0" or not value.startswith("0")
-    if not (value.isascii() and value.isdigit() and len(value) <= MAX_NS_DIGITS and canonical):
+    if not (value.isdigit() and len(value) <= MAX_NS_DIGITS and canonical):
         raise EvidenceError(f"interval holds {value!r}, not a canonical nanosecond count")
     return int(value)
 

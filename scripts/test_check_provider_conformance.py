@@ -1073,6 +1073,13 @@ class ConcurrentCaseTests(TempTestCase):
         self.assertEqual(verdict["failure"], "malformed_evidence")
         self.assertIn("cannot be opened", verdict["shown"])
 
+    def test_the_widest_canonical_interval_is_accepted(self) -> None:
+        def widest(index: int) -> str:
+            return "interval\t0\t" + "9" * 19 + "\n" if index == 1 else interval_text(index)
+
+        self.write_concurrent(intervals=widest)
+        self.assertEqual(self.judged()["status"], "passed")
+
     def test_the_sweep_counts_the_most_intervals_sharing_an_instant(self) -> None:
         self.assertEqual(CHECKER.max_overlap([(1, 5), (2, 6), (3, 7)]), 3)
         self.assertEqual(CHECKER.max_overlap([(1, 5), (5, 9)]), 1)
