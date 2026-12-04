@@ -6,15 +6,16 @@
 //!
 //! 1. the owner consent permit presented by the caller must be the one bound
 //!    to the store; a store that binds the Gateway permit instead, or none,
-//!    refuses; so does a request that is not a first grant;
-//! 2. the erasure fence rows and the generic visibility check of the Timeline;
-//! 3. the signing identity must be the owner-process identity, and the
+//!    refuses;
+//! 2. the request must be a first grant;
+//! 3. the erasure fence rows and the generic visibility check of the Timeline;
+//! 4. the signing identity must be the owner-process identity, and the
 //!    encryption identity must be the request subject's own;
-//! 4. the key registry re-read in the transaction must equal the one the
+//! 5. the key registry re-read in the transaction must equal the one the
 //!    write API read before its reservation;
-//! 5. the receipt lookup: an equal request digest answers `Duplicate`, a
+//! 6. the receipt lookup: an equal request digest answers `Duplicate`, a
 //!    different one `OperationConflict`;
-//! 6. both identities are authorized, the payload is prepared for the
+//! 7. both identities are authorized, the payload is prepared for the
 //!    finalized context, signed and verified, and the Event and its receipt
 //!    are written.
 //!
@@ -85,7 +86,7 @@ pub fn append_owner_consent_data(
     )
 }
 
-/// Gates 1 to 6 inside the guarded transaction.
+/// Gates 1 to 7 inside the guarded transaction.
 fn run_gates(
     store: &mut SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
@@ -124,7 +125,7 @@ fn run_gates(
         })
 }
 
-/// Gate 5: a duplicate receipt answers only when the stored grant names the gate's grantee.
+/// Gate 6: a duplicate receipt answers only when the stored grant names the gate's grantee.
 fn require_stored_grantee(
     event: Event,
     grantee: EntityId,
@@ -150,7 +151,7 @@ fn require_owner_permit(
     }
 }
 
-/// Gate 1: a grant is the first Event of its own type, with no predecessor.
+/// Gate 2: a grant is the first Event of its own type, with no predecessor.
 fn require_first_grant(
     request: &OwnerSubjectAppendRequestV1<'_>,
 ) -> Result<(), SubjectDataConsumerErrorV1> {
@@ -162,7 +163,7 @@ fn require_first_grant(
     }
 }
 
-/// Gate 3: the encryption identity must be the request subject's own.
+/// Gate 4: the encryption identity must be the request subject's own.
 fn require_subject_encryption(
     subject: EntityId,
     authority: &OwnerAppendAuthorityV1,
@@ -175,7 +176,7 @@ fn require_subject_encryption(
     }
 }
 
-/// Gate 6: authorize, finalize, prepare the payload, sign, verify, append and insert the receipt.
+/// Gate 7: authorize, finalize, prepare the payload, sign, verify, append and insert the receipt.
 fn commit_grant(
     store: &mut SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
