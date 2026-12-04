@@ -661,9 +661,9 @@ struct CommunityRederivedV1 {
 
 /// The presented records agree with the pass record and with each other: the
 /// bundle and the head the sealed result names, the quote, scope binding and
-/// provenance the record holds, the provenance's budget and scope, the execution root the batch and the
-/// bundle carry, and the progress records the sealed result and the head
-/// name.
+/// provenance the record holds, the provenance's budget and scope, the
+/// execution root the batch and the bundle carry, and the progress records the
+/// sealed result and the head name.
 fn check_rederived(
     record: &CommunityPassRecordV1,
     result: &CommunitySealedResultV1<'_>,

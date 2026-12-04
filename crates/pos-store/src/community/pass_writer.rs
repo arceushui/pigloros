@@ -168,8 +168,9 @@ pub struct CommunityReserveInputV1 {
     /// Its `prepared_input_set_digest` must be the identity of the pass
     /// facts' `[cmb1, cin1]` pairs, strictly ordered by member digest (3).
     pub request: CommunityReservationRequestInputV1,
-    /// What the pass record keeps beyond the CPR1: the quote and the digests
-    /// of its members (R8.1(7), R15.3(2)).
+    /// What the pass record keeps beyond the CPR1: the quote, scope binding
+    /// and provenance digests and the digests of its members (R8.1(7),
+    /// R15.3(2)).
     pub pass: CommunityReservePassFactsV1,
 }
 
