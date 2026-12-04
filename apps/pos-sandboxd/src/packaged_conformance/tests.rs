@@ -307,6 +307,12 @@ fn every_error_names_its_stage() {
             "provider image admission failed: ",
         ),
         (
+            ConformanceError::RuntimeRecovery(
+                pos_reference::selector::SelectorBoundaryError::ArtifactInvalid,
+            ),
+            "stale provider endpoint recovery failed: sandbox selector identity or artifact is invalid",
+        ),
+        (
             ConformanceError::Registry(SystemdAttemptRegistryError::UnsafeRegistry),
             "the attempt registry failed: unsafe systemd attempt registry",
         ),

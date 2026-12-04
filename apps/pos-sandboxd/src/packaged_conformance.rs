@@ -27,6 +27,9 @@
 //! judgement. The I13 fixture creates its own transient test unit and does
 //! not mint launch authority.
 
+//! The recover-endpoints mode exercises the production selector cleanup
+//! before the QEMU fixture restarts a provider that died under SIGKILL.
+
 mod execute;
 mod i13;
 mod stage;
@@ -42,7 +45,7 @@ use std::time::Duration;
 use pos_reference::provider_admission::test_support::{StagedImage, StagedInstallation};
 use pos_reference::provider_admission::{HeldImageAdmission, ProviderImageSnapshot};
 use pos_reference::sandbox_provider_protocol::SandboxArchitecture;
-use pos_reference::selector::InstallationError;
+use pos_reference::selector::{InstallationError, SelectorBoundaryError};
 
 use crate::{
     activate_admitted_root, ImageActivationError, PlannedAttemptIntent, PreparedAttemptDirectory,
@@ -54,6 +57,8 @@ const STAGE_MODE: &str = "stage";
 
 /// The first argument that selects the execute mode (see `execute`).
 const EXECUTE_MODE: &str = "execute";
+/// The first argument that selects production endpoint recovery.
+const RECOVER_ENDPOINTS_MODE: &str = "recover-endpoints";
 
 /// The fixed nonzero `AttemptId` of every evidence case.
 const ATTEMPT_ID: [u8; 16] = *b"pigloros-444-evd";
@@ -97,6 +102,9 @@ pub enum ConformanceError {
          [--cancel|--fail-input|--provider-death|--signal-adapter]"
     )]
     ExecuteUsage,
+    /// The endpoint-recovery mode has unexpected arguments.
+    #[error("usage: pos-sandboxd-conformance recover-endpoints")]
+    RecoverEndpointsUsage,
     /// The selector's side of the exchange could not be set up.
     #[error("the provider exchange could not be set up: {0}")]
     Execute(String),
@@ -106,6 +114,9 @@ pub enum ConformanceError {
     /// The test installation could not be staged around the image.
     #[error("staging the test installation failed: {0}")]
     Stage(String),
+    /// The production endpoint recovery path refused stale provider endpoints.
+    #[error("stale provider endpoint recovery failed: {0}")]
+    RuntimeRecovery(#[from] SelectorBoundaryError),
     /// Production image admission refused the staged installation.
     #[error("provider image admission failed: {0}")]
     Admission(#[from] InstallationError),
@@ -346,6 +357,7 @@ enum Mode {
 enum SynchronousMode {
     Stage,
     Execute,
+    RecoverEndpoints,
 }
 
 impl Mode {
@@ -355,6 +367,10 @@ impl Mode {
         [
             (STAGE_MODE, Self::Synchronous(SynchronousMode::Stage)),
             (EXECUTE_MODE, Self::Synchronous(SynchronousMode::Execute)),
+            (
+                RECOVER_ENDPOINTS_MODE,
+                Self::Synchronous(SynchronousMode::RecoverEndpoints),
+            ),
             ("terminal-i13", Self::TerminalI13),
         ]
         .into_iter()
@@ -385,6 +401,14 @@ impl SynchronousMode {
         match self {
             Self::Stage => stage::run_stage(arguments, control, report),
             Self::Execute => execute::run_execute(arguments, report),
+            Self::RecoverEndpoints => {
+                if arguments.is_empty() {
+                    pos_reference::root_selector::test_support::remove_stale_provider_endpoints()
+                        .map_err(ConformanceError::from)
+                } else {
+                    Err(ConformanceError::RecoverEndpointsUsage)
+                }
+            }
         }
     }
 }

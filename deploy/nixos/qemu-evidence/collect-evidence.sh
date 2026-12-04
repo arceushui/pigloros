@@ -300,7 +300,10 @@ recover_fixture_runtime() { # DIR BINARY
   : >"$1/recovery-cgroup"
   : >"$1/recovery-mounts"
   : >"$1/recovery-attempt-files"
-  start_runtime "$2" 2>"$1/recovery-stderr" || status=$?
+  pos-sandboxd-conformance recover-endpoints 2>"$1/recovery-stderr" || status=$?
+  if [[ $status == 0 ]]; then
+    start_runtime "$2" 2>>"$1/recovery-stderr" || status=$?
+  fi
   printf '%s\n' "${status}" >"$1/recovery-status"
   systemctl show "${RUNTIME_UNIT}.service" --property=MainPID,ActiveState,SubState,Result \
     >"$1/recovery-state"

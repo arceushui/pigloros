@@ -681,6 +681,39 @@ impl RootSelectorRuntime {
     }
 }
 
+/// Selector operations exposed only to the disposable packaged-conformance
+/// guest. These call the same authenticated lifecycle code as production.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    use super::{runtime_start, FixedInstallation, InstalledSelectorState, SelectorBoundaryError};
+
+    /// Remove verified stale provider endpoints using the production selector
+    /// path. The caller must first ensure the previous runtime has exited.
+    ///
+    /// # Errors
+    /// Refuses a pending installation recovery, invalid authority, an active
+    /// endpoint, or any endpoint that does not match the production stale
+    /// socket checks.
+    pub fn remove_stale_provider_endpoints() -> Result<(), SelectorBoundaryError> {
+        InstalledSelectorState::open_fixed()
+            .map_err(SelectorBoundaryError::from)
+            .and_then(|installation| match installation {
+                FixedInstallation::Admissible(installed) => installed
+                    .authenticate_bootstrap()
+                    .map_err(SelectorBoundaryError::from)
+                    .and_then(|bootstrap| {
+                        bootstrap
+                            .admit_provider()
+                            .map_err(SelectorBoundaryError::from)
+                    })
+                    .and_then(|admitted| runtime_start::remove_stale_endpoints(&admitted)),
+                FixedInstallation::RecoveryPending(_) => {
+                    Err(SelectorBoundaryError::ArtifactInvalid)
+                }
+            })
+    }
+}
+
 /// Serve the administrative and evaluator listeners of an admitting
 /// selector until a listener invariant fails or a live update is overdue,
 /// then close admission and join every thread.

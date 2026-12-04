@@ -246,6 +246,10 @@ fn the_first_argument_selects_the_mode() {
     for (first, mode) in [
         ("stage", Some(Mode::Synchronous(SynchronousMode::Stage))),
         ("execute", Some(Mode::Synchronous(SynchronousMode::Execute))),
+        (
+            "recover-endpoints",
+            Some(Mode::Synchronous(SynchronousMode::RecoverEndpoints)),
+        ),
         ("terminal-i13", Some(Mode::TerminalI13)),
         ("image.raw", None),
         ("Stage", None),
@@ -283,6 +287,22 @@ async fn the_execute_argument_selects_the_execute_mode() {
     )
     .await;
     assert!(matches!(outcome, Err(ConformanceError::ExecuteUsage)));
+}
+
+#[tokio::test]
+async fn endpoint_recovery_rejects_extra_arguments_before_opening_installation() {
+    let outcome = run_mode(
+        arguments(&["recover-endpoints", "unexpected"]),
+        io::empty(),
+        &mut Vec::new(),
+        describe,
+        release,
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Err(ConformanceError::RecoverEndpointsUsage)
+    ));
 }
 
 #[test]

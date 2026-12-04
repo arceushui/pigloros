@@ -463,6 +463,56 @@ class ProducerShellTests(unittest.TestCase):
                     "--property=TimeoutStartSec=30s", "--property=CollectMode=inactive-or-failed",
                     "--property=UMask=0077", "--property=StandardInput=null"]))
 
+    def test_provider_death_recovery_cleans_endpoints_before_restarting(self):
+        calls = self.base / "calls"
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance",
+                        f'printf "pos-sandboxd-conformance %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemd-run", f'printf "systemd-run %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+
+        steps = calls.read_text().splitlines()
+        cleanup = steps.index("pos-sandboxd-conformance recover-endpoints")
+        restart = next(index for index, step in enumerate(steps) if step.startswith("systemd-run "))
+        self.assertLess(cleanup, restart, steps)
+        self.assertEqual((case / "recovery-status").read_text(), "0\n")
+
+    def test_provider_death_recovery_does_not_restart_after_endpoint_refusal(self):
+        calls = self.base / "calls"
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance",
+                        f'printf "pos-sandboxd-conformance %s\\n" "$*" >>"{calls}"\nexit 18')
+        self.shell.stub("systemd-run", f'printf "systemd-run %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=0\\nActiveState=failed\\nSubState=failed\\nResult=exit-code\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+
+        self.assertEqual(calls.read_text().splitlines(),
+                         ["pos-sandboxd-conformance recover-endpoints"])
+        self.assertEqual((case / "recovery-status").read_text(), "18\n")
+
     def test_daemon_case_records_what_the_checker_judges_in_order(self):
         import check_qemu_closure_evidence as checker
         calls = self.base / "calls"
