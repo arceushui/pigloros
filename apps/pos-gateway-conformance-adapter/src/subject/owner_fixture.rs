@@ -13,7 +13,7 @@ use piglor_gateway::local_principal::{
 };
 use piglor_gateway::mode_profile::attach_offline_writer_v1;
 use pos_core::{
-    store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError,
+    store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError, EntityId,
     ErasureContainmentGateV1, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
     KeyRegistryStateV1, KeyRoleV1, Kind, Seq, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
@@ -143,24 +143,35 @@ fn grant_event(
         })
 }
 
+fn seed<const N: usize>(subject_id: EntityId, label: &str) -> [u8; N] {
+    let mut bytes = [0; N];
+    blake3::Hasher::new()
+        .update(&subject_id.inner().to_bytes())
+        .update(label.as_bytes())
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
+}
+
 /// The canonical grant payload of `policy` with `purpose` sealed under the fixture subject key.
 fn grant_payload(
     policy: ConsentGrantPolicyV1,
     purpose: &[u8],
     timeline: TimelineId,
 ) -> Option<Vec<u8>> {
-    let root = SubjectRootKeyV1::from_bytes([7; 32]);
-    let prf = SubjectPrfOutputV1::from_bytes([8; 32]);
+    let subject = policy.subject_id;
+    let root = SubjectRootKeyV1::from_bytes(seed(subject, "root"));
+    let prf = SubjectPrfOutputV1::from_bytes(seed(subject, "prf-output"));
     SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
             subject_id: policy.subject_id,
             epoch: 1,
             rp_id: "localhost".to_owned(),
             credential_id: vec![9; 16],
-            prf_input: [1; 32],
-            wrap_salt: [2; 32],
-            subkey_salt: [3; 32],
-            wrap_nonce: [4; 12],
+            prf_input: seed(subject, "prf-input"),
+            wrap_salt: seed(subject, "wrap-salt"),
+            subkey_salt: seed(subject, "subkey-salt"),
+            wrap_nonce: seed(subject, "wrap-nonce"),
         },
         &root,
         &prf,

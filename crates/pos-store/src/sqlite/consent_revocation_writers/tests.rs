@@ -75,14 +75,24 @@ fn subject_wrap(subject: EntityId, root: &SubjectRootKeyV1) -> Result<SubjectKey
             epoch: 1,
             rp_id: "localhost".to_owned(),
             credential_id: vec![9; 16],
-            prf_input: [1; 32],
-            wrap_salt: [2; 32],
-            subkey_salt: [3; 32],
-            wrap_nonce: [4; 12],
+            prf_input: seed(subject, "prf-input"),
+            wrap_salt: seed(subject, "wrap-salt"),
+            subkey_salt: seed(subject, "subkey-salt"),
+            wrap_nonce: seed(subject, "wrap-nonce"),
         },
         root,
-        &SubjectPrfOutputV1::from_bytes([8; 32]),
+        &SubjectPrfOutputV1::from_bytes(seed(subject, "prf-output")),
     )?)
+}
+
+fn seed<const N: usize>(subject_id: EntityId, label: &str) -> [u8; N] {
+    let mut bytes = [0; N];
+    blake3::Hasher::new()
+        .update(&subject_id.inner().to_bytes())
+        .update(label.as_bytes())
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
 }
 
 fn grant_envelope(policy: &ConsentGrantPolicyV1) -> TimelineEventEnvelopeInputV1 {
@@ -101,7 +111,7 @@ fn grant_envelope(policy: &ConsentGrantPolicyV1) -> TimelineEventEnvelopeInputV1
 }
 
 fn grant_subkey(subject: EntityId) -> Result<SubjectSubkeyV1, Failure> {
-    let root = SubjectRootKeyV1::from_bytes([7; 32]);
+    let root = SubjectRootKeyV1::from_bytes(seed(subject, "root"));
     Ok(subject_wrap(subject, &root)?.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?)
 }
 

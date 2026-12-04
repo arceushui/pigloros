@@ -290,7 +290,7 @@ impl LocalPrincipalProvisionV1 {
 
     /// The complete provisioning: [`Self::try_new_with_consent`], also
     /// recording `governance_record` as the host's single-participant
-    /// Scenario Room governance record (#303 decision 1a): one scope
+    /// Scenario Room governance record: one scope
     /// resource of the root grant,
     /// [`crate::authorization::GOVERNANCE_RESOURCE_PREFIX`] followed by the
     /// record's ULID. That resource names no operation.
@@ -4960,6 +4960,35 @@ mod tests {
         ] {
             assert!(local_consents(grants, &items).is_none(), "{label}");
         }
+        Ok(())
+    }
+
+    fn verifier_that_fails(
+        _: pos_core::store::SeqRange,
+        _: &[Event],
+        _: &[(pos_core::KeyIdentityV1, pos_core::PublicKey)],
+    ) -> Result<pos_store::TimelineSignedRangeReportV1, pos_core::CoreError> {
+        Err(pos_core::CoreError::Storage("verifier ran".to_owned()))
+    }
+
+    /// A grant-typed Event that does not decode is an integrity failure when
+    /// the history is classified, before any verification runs.
+    #[test]
+    fn a_grant_typed_event_that_does_not_decode_fails_classification() -> TestResult {
+        let (_, items) = consent_events(&consented_provision()?)?;
+        let decodable = items[0].event().clone();
+        let mut undecodable = decodable.clone();
+        undecodable.payload = CanonicalBytes::from_static(b"not a grant");
+        let history =
+            |event| crate::consent_read::verified_history(vec![event], None, verifier_that_fails);
+        assert!(matches!(
+            history(decodable),
+            Err(pos_core::CoreError::Storage(message)) if message == "verifier ran"
+        ));
+        assert!(matches!(
+            history(undecodable),
+            Err(pos_core::CoreError::SignatureVerificationFailed)
+        ));
         Ok(())
     }
 
