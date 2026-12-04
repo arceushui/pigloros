@@ -298,16 +298,41 @@ pub struct CommunityPassDomainV1 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommunityPassDemandV1 {
     keys: [u64; 2],
+    own_keys: u64,
     graph: [CommunityGraphCountsV1; 2],
     objects: [u64; 2],
     erasure_rows: [u64; 2],
     failure_reserve: u64,
 }
 
-/// The pass's own store keys: the metadata key, the `ExecutionState` `H_g`
-/// cohort, the CED1/CEB1 `H_r` cohort (ADR-129 revision 13, R13.2(3)) and
-/// the Measurement cohort, counted apart before Reserve (R11.1(3), (6)).
-const PASS_STATE_KEYS: u64 = 4;
+/// The pass's own store keys: the metadata key, the failure cohort, the
+/// `ExecutionState` `H_g` cohort, the CED1/CEB1 `H_r` cohort and the
+/// Measurement cohort, counted apart before Reserve.
+const PASS_STATE_KEYS: u64 = 5;
+
+/// The store keys of a pass's trace cohorts.
+///
+/// The annotation cohort has no key of its own when its horizon is the
+/// generation horizon, whose cohort it joins.
+#[must_use]
+pub const fn community_trace_keys_v1(trace_horizon_is_generation: bool) -> u64 {
+    if trace_horizon_is_generation {
+        1
+    } else {
+        2
+    }
+}
+
+/// Whether `trace_keys` fit the store key maximum beside the live keys.
+///
+/// `own_keys` are the pass's State, observation and recording keys.
+#[must_use]
+pub const fn community_trace_keys_fit_v1(live_keys: u64, own_keys: u64, trace_keys: u64) -> bool {
+    live_keys
+        .saturating_add(own_keys)
+        .saturating_add(trace_keys)
+        <= COMMUNITY_MAXIMUM_STORE_KEYS_V1
+}
 
 /// The pass's per-pass objects outside its members: CED1 and CEB1.
 const PASS_STATE_OBJECTS: u64 = 2;
@@ -340,10 +365,8 @@ impl CommunityPassDemandV1 {
             fixed.recording_graph(sizes, quote.members.len()),
             state.maximum_depth.saturating_add(1),
         );
-        let state_keys = domain
-            .live_keys
-            .saturating_add(PASS_STATE_KEYS)
-            .saturating_add(domain.observation_keys);
+        let own_keys = PASS_STATE_KEYS.saturating_add(domain.observation_keys);
+        let state_keys = domain.live_keys.saturating_add(own_keys);
         let state_objects = quote
             .members
             .iter()
@@ -353,6 +376,7 @@ impl CommunityPassDemandV1 {
         let state_rows = state_objects.saturating_add(domain.observation_rows);
         Self {
             keys: [state_keys, state_keys.saturating_add(1)],
+            own_keys: own_keys.saturating_add(1),
             graph: [state, recording],
             objects: [state_objects, state_objects + 2 * count + 1],
             erasure_rows: [state_rows, state_rows + 2 * count + 1],
@@ -364,6 +388,15 @@ impl CommunityPassDemandV1 {
     #[must_use]
     pub const fn keys(&self) -> [u64; 2] {
         self.keys
+    }
+
+    /// The keys the pass adds to the live count, the recording key included.
+    ///
+    /// The trace cohorts' keys are not in it: Reserve weighs them against the
+    /// key headroom beside it.
+    #[must_use]
+    pub const fn own_keys(&self) -> u64 {
+        self.own_keys
     }
 
     /// The CGR1 State demand, then the Replay closure bound (R11.3(5)).
