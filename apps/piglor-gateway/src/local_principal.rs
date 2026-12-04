@@ -307,10 +307,25 @@ impl LocalPrincipalProvisionV1 {
         let mut actors = actor_entity_ids.into_iter().collect::<Vec<_>>();
         actors.sort_unstable();
         actors.dedup();
-        let operations = sorted_operations(operations);
+        Self::assemble(
+            principal,
+            actors,
+            &sorted_operations(operations),
+            consent,
+            governance_record,
+        )
+    }
+
+    fn assemble(
+        principal: &PrincipalRefV1,
+        actors: Vec<EntityId>,
+        operations: &[GatewayOperationV1],
+        consent: Option<&LocalConsentDraftV1>,
+        governance_record: Option<EntityId>,
+    ) -> Result<Self, LocalPrincipalErrorV1> {
         let registry_digest =
-            registry_digest(principal, &actors, &operations, consent, governance_record);
-        let (governed, ungoverned) = split_governed(consent, &actors, &operations)?;
+            registry_digest(principal, &actors, operations, consent, governance_record);
+        let (governed, ungoverned) = split_governed(consent, &actors, operations)?;
         let (grant, registry) = root_authority(
             principal,
             (&actors, &ungoverned),
