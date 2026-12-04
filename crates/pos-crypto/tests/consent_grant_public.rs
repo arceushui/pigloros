@@ -1,10 +1,11 @@
 //! CGV1 tests use literal vectors and independent ciborium encoding.
 
 use ciborium::Value;
-use pos_core::EntityId;
+use pos_core::{ConsentGrantPolicyV1, EntityId};
 use pos_crypto::consent_grant::{
-    consent_purpose_digest, consent_purpose_plaintext, ConsentGrantErrorV1, ConsentGrantPayloadV1,
-    ConsentGrantPolicyV1, CONSENT_GRANTED_V1_EVENT_TYPE, MAX_CONSENT_GRANT_BYTES,
+    consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
+    ConsentGrantErrorV1, ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE,
+    MAX_CONSENT_GRANT_BYTES,
 };
 use pos_crypto::subject_ciphertext::{SubjectCiphertextErrorV1, SubjectCiphertextV1};
 use ulid::Ulid;
@@ -83,7 +84,7 @@ fn accepted_vector_preserves_all_clear_policy_without_keys() -> TestResult {
     let payload = ConsentGrantPayloadV1::new(policy, ciphertext.clone())?;
     assert_eq!(payload.as_bytes(), encode(&outer()?)?);
     assert_eq!(payload.public_header(), hex(HEADER)?);
-    assert_eq!(policy.public_header()?, hex(HEADER)?);
+    assert_eq!(consent_policy_public_header(&policy)?, hex(HEADER)?);
     assert_eq!(payload.policy(), &policy);
     assert_eq!(payload.encrypted_purpose(), &ciphertext);
     assert_eq!(ciphertext.event_type(), CONSENT_GRANTED_V1_EVENT_TYPE);
@@ -118,7 +119,7 @@ fn permits_v1_policy_extremes_without_changing_session_or_expiry_semantics() -> 
     assert_eq!(payload.policy(), &expected);
     values.remove(5);
     assert_eq!(payload.public_header(), encode(&values)?);
-    assert_eq!(expected.public_header()?, encode(&values)?);
+    assert_eq!(consent_policy_public_header(&expected)?, encode(&values)?);
     let mut no_modalities = outer()?;
     no_modalities[6] = Value::Integer(0.into());
     assert_eq!(
@@ -180,7 +181,10 @@ fn rejects_every_invalid_clear_policy_and_numeric_overflow() -> TestResult {
             ..policy()
         },
     ] {
-        assert_eq!(bad.public_header(), Err(ConsentGrantErrorV1::InvalidPolicy));
+        assert_eq!(
+            consent_policy_public_header(&bad),
+            Err(ConsentGrantErrorV1::InvalidPolicy)
+        );
         assert_eq!(
             ConsentGrantPayloadV1::new(bad, SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?),
             Err(ConsentGrantErrorV1::InvalidPolicy)

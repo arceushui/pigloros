@@ -23,6 +23,7 @@ pub mod community_lifecycle;
 pub mod composition_fallback;
 pub mod consent;
 pub mod consent_authority;
+pub mod consent_policy;
 pub mod counterfactual_dependency;
 pub mod counterfactual_store;
 pub mod crypto;
@@ -403,16 +404,17 @@ pub use composition_fallback::{
 pub use consent::{
     is_consent_event_type, is_consent_sensitive_event_type, is_subject_controlled_event_type,
     required_modality_for_event, ConsentAppendPermit, ConsentAuthority, ConsentCapabilityToken,
-    ConsentCodecError, ConsentError, ConsentGate, ConsentGrantedV1, ConsentRevocationFoldListener,
-    ConsentRevocationReservation, ConsentRevokedV1, FieldStateV1, OwnerConsentPermitV1,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1, HOST_CONSENT_CLOSED_EVENT_TYPE,
-    MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION, MODALITY_MODEL_FIT,
-    MODALITY_PERSONA,
+    ConsentCodecError, ConsentError, ConsentGate, ConsentGrantedV1, ConsentHistoryEntry,
+    ConsentRevocationFoldListener, ConsentRevocationReservation, ConsentRevokedV1, FieldStateV1,
+    OwnerConsentPermitV1, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION,
+    MODALITY_MODEL_FIT, MODALITY_PERSONA,
 };
 pub use consent_authority::{
     ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1,
 };
+pub use consent_policy::ConsentGrantPolicyV1;
 pub use counterfactual_dependency::{
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
     CounterfactualDependencyRecordingPortV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
