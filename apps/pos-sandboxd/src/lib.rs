@@ -318,8 +318,8 @@ pub use adapter_stdio::{AdapterIo, FencedOutput, ReleasedOutput, StdioChannelErr
 pub use attempt::{ActiveAttempt, AdmittedAttempt};
 #[cfg(target_os = "linux")]
 pub use attempt_evidence::{
-    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, TerminalResources,
-    TerminalServiceError,
+    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, RunningObservation,
+    TerminalResources, TerminalServiceError,
 };
 #[cfg(target_os = "linux")]
 pub use attempt_records::{
@@ -438,10 +438,10 @@ pub use kernel_cgroup::{
 #[cfg(target_os = "linux")]
 pub use kernel_cgroup::{AttemptShutdownDeadlines, AttemptShutdownError};
 pub use system_bus::{
-    SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation, SystemdJobFailure,
-    SystemdMainExit, SystemdServiceResult, SystemdStartJob, SystemdStopJobCompleted,
-    SystemdTransientUnitTransport, SystemdTransientUnitTransportError, SystemdUnitOutcome,
-    SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
+    StopPostObservation, SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation,
+    SystemdJobFailure, SystemdMainExit, SystemdServiceResult, SystemdStartJob,
+    SystemdStopJobCompleted, SystemdTransientUnitTransport, SystemdTransientUnitTransportError,
+    SystemdUnitOutcome, SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
     TransientServiceUnitName, TransientServiceUnitNameError,
 };
 #[cfg(target_os = "linux")]
@@ -524,6 +524,8 @@ enum SystemdDynamicPropertyKind {
     ExtraFileDescriptors,
     TemporaryFileSystem,
     ExecStart,
+    ExecStopPost,
+    TimeoutStopUSec,
     StandardInputFileDescriptor,
     StandardOutputFileDescriptor,
     StandardErrorFileDescriptor,
@@ -560,10 +562,19 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// The start command and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
+    /// The start commands.
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",
+            Self::ExecStopPost => "ExecStopPost",
+            later => later.final_name(),
+        }
+    }
+
+    /// The stop timeout and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
+    const fn final_name(self) -> &'static str {
+        match self {
+            Self::TimeoutStopUSec => "TimeoutStopUSec",
             Self::StandardInputFileDescriptor => "StandardInputFileDescriptor",
             Self::StandardOutputFileDescriptor => "StandardOutputFileDescriptor",
             _ => "StandardErrorFileDescriptor",
