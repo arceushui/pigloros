@@ -164,7 +164,7 @@ impl World {
     }
 
     fn bind(store: &mut SqliteStore) -> Result<ConsentAppendPermit, Failure> {
-        let permit = ConsentAuthority::new().append_permit();
+        let (_authority, permit) = ConsentAuthority::new_with_permit();
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         store.bind_consent_authority(permit)?;
         Ok(permit)
@@ -884,7 +884,7 @@ fn only_the_bound_permit_appends() -> TestResult {
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
     let mut append = world.append_request(&request, operation_id, fence)?;
-    append.permit = ConsentAuthority::new().append_permit();
+    append.permit = ConsentAuthority::new().serving_append_permit()?;
     assert_eq!(world.append_as(&append, world.g1), Err(LEASED));
     let unbound = World::new()?;
     let mut foreign = world.append_request(&request, operation_id, fence)?;

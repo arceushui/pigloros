@@ -14938,7 +14938,7 @@ mod coverage_entrypoints {
         let mut store = new_store();
         let timeline = ok(store.create_timeline("coverage-missing-permit"));
         let authority = ConsentAuthority::new();
-        ok(store.bind_consent_authority(authority.append_permit()));
+        ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
         expect_err(store.append_bounded_with_boundary(timeline.id(), &[], 10, true, None, None));
     }
 
@@ -14959,7 +14959,7 @@ mod coverage_entrypoints {
             ok(revocation.encode()),
         );
         let authority = ConsentAuthority::new();
-        let permit = authority.append_permit();
+        let permit = ok(authority.serving_append_permit());
         ok(store.bind_consent_authority(permit));
         let consent_scope = AppendDedupScope::from_keyed_hash([101; 32]);
         let appended = ok(store.append_consent_revocation_bounded(

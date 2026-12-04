@@ -94,7 +94,7 @@ fn fixture() -> TestResult<Fixture> {
     )?;
 
     let authority = ConsentAuthority::new();
-    store.bind_consent_authority(authority.append_permit())?;
+    store.bind_consent_authority(authority.serving_append_permit()?)?;
     let token = authority.record_grant_on_timeline(
         timeline.id(),
         &pos_core::ConsentGrantedV1 {
