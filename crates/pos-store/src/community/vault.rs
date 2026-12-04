@@ -170,7 +170,7 @@ impl VaultKeyV1 {
 
     /// Set the highest burned credit, so tests reach exhaustion without
     /// sealing the whole budget.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn with_burned_credits(mut self, highest: u32) -> Result<Self, Error> {
         CommunityKeyUseV1::new(&self.intent, highest).map(|credits| {
             self.credits = credits;
