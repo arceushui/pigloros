@@ -390,9 +390,9 @@ impl MemoryCommunityDomainV1 {
     /// `writer_time_micros` is the call's trusted time at the writer.
     ///
     /// # Errors
-    /// Returns `ContextClosed` for a `held` call whose context has latched
-    /// and `OperationActive` for one of another context. Then, in this order, `ContextClosed` for a writer time at or after the
-    /// decision bound, `EvidenceUnavailable` for one at or after the metadata
+    /// Returns `ContextClosed` once this domain's context has latched and
+    /// `OperationActive` for a `held` call of another context. Then, in this
+    /// order, `ContextClosed` for a writer time at or after the decision bound, `EvidenceUnavailable` for one at or after the metadata
     /// owner result's expiry, for an unreadable selection and for one with no
     /// floor for T, `StaleGeneration` and `StaleFrontier` for a moved
     /// generation or selected head, `ContextClosed` for an inventory

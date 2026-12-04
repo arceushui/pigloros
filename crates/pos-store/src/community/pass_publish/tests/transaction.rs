@@ -1097,6 +1097,29 @@ fn the_effects_must_match_the_records() -> TestResult {
 }
 
 #[test]
+fn the_head_ref_is_the_first_roster_members_whatever_the_record_order() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut presented = ready(&mut case)?;
+    presented.names.reverse();
+    let derived = derived_records(&case, &presented)?;
+    let reference = |position: usize| -> Fallible<CommunityMaterializationReferenceV1> {
+        let bytes = derived.materializations().get(position).ok_or("cmi1")?;
+        Ok(CommunityMaterializationV1::from_canonical_cbor(bytes)?
+            .as_input()
+            .materialization)
+    };
+    let first_member = reference(1)?;
+    assert!(first_member != reference(0)?);
+    presented.effects.head_ref = first_member;
+    stage(&case, &presented)?;
+    presented.effects.head_ref = reference(0)?;
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+    Ok(())
+}
+
+#[test]
 fn a_pass_that_skips_the_first_member_keeps_the_head_ref() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
@@ -1505,6 +1528,58 @@ fn a_latched_context_cannot_commit() -> TestResult {
         Some(Error::ContextClosed)
     );
     assert_eq!(snapshot(domain), before);
+    Ok(())
+}
+
+#[test]
+fn a_latched_context_refuses_a_call_of_another_context() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let presented = ready(&mut case)?;
+    let context = publication(&case.profile, &case.policy).context;
+    let staged = case
+        .domain
+        .world
+        .domain
+        .stage_pass_commit(&SEAL, &presented.call(context))?;
+    let other = Case::new(&roster, &rows)?;
+    let foreign = other.domain.world.domain.enter_context()?;
+    case.domain.world.domain.enter_context()?.latch();
+    assert_eq!(
+        case.domain
+            .world
+            .domain
+            .commit_staged_pass(&SEAL, &foreign, staged, NOW)
+            .err(),
+        Some(Error::ContextClosed)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_call_that_latched_another_context_does_not_close_this_one() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let presented = ready(&mut case)?;
+    let context = publication(&case.profile, &case.policy).context;
+    let staged = case
+        .domain
+        .world
+        .domain
+        .stage_pass_commit(&SEAL, &presented.call(context))?;
+    let other = Case::new(&roster, &rows)?;
+    let foreign = other.domain.world.domain.enter_context()?;
+    foreign.latch();
+    assert_eq!(
+        case.domain
+            .world
+            .domain
+            .commit_staged_pass(&SEAL, &foreign, staged, NOW)
+            .err(),
+        Some(Error::OperationActive)
+    );
     Ok(())
 }
 

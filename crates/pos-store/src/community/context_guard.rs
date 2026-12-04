@@ -63,10 +63,10 @@ impl ContextCallV1 {
 
 #[cfg(target_os = "linux")]
 impl ContextCallV1 {
-    /// Whether this call may act on `guard`: its context has not latched
-    /// (17, checked first) and it holds `guard` (15 otherwise).
+    /// Whether this call may act on `guard`: `guard` has not latched (17,
+    /// checked first) and this call holds it (15 otherwise).
     pub(super) fn check_holds(&self, guard: &Arc<ContextGuardV1>) -> Result<(), Error> {
-        if self.guard.latched.load(Ordering::SeqCst) {
+        if guard.latched.load(Ordering::SeqCst) {
             Err(Error::ContextClosed)
         } else if Arc::ptr_eq(&self.guard, guard) {
             Ok(())
