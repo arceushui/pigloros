@@ -401,6 +401,11 @@ mod tests {
             Some((ArtifactTransitionRuleV1::PreserveExact, true))
         );
         assert_eq!(class_rule("unclassified"), None);
+        assert_eq!(
+            class_rule("gateway-revision"),
+            Some((ArtifactTransitionRuleV1::RetainStructure, true))
+        );
+        assert_eq!(revision_class_rule("other"), None);
     }
 
     #[test]

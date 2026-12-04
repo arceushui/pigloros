@@ -391,6 +391,8 @@ fn a_reinstallation_is_refused_while_a_pass_is_unresolved() -> Fallible<()> {
             members: Vec::new(),
             metadata_key: [1; 16],
             failure_cohort_key: [2; 16],
+            trace_cohorts: None,
+            key_demand: 0,
             generation_horizon_micros: 1,
             outcome_horizon_micros: 1,
         },

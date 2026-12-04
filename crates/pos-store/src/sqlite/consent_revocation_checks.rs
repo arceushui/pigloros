@@ -10,7 +10,7 @@ use pos_core::{
     CanonicalBytes, ConsentGrantedV1, ConsentRevokedV1, EntityId, Seq, TimelineId,
     EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
-use pos_crypto::consent_v2::{ConsentGrantedV2, CONSENT_GRANTED_V2_EVENT_TYPE};
+use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use rusqlite::{params, Connection};
 
 use super::consent_revocation_types::{
@@ -132,13 +132,11 @@ pub(super) fn grant_exists(
                     conn,
                     segment,
                     request.subject_id,
-                    (EVENT_TYPE_CONSENT_GRANTED_V1, CONSENT_GRANTED_V2_EVENT_TYPE),
+                    EVENT_TYPE_CONSENT_GRANTED_V1,
                     (local, local),
                 )
                 .and_then(|events| {
-                    any_event(&events, |kind, payload| {
-                        grant_names_session(kind, payload, request)
-                    })
+                    any_event(&events, |payload| grant_names_session(payload, request))
                 })
             })
     })
@@ -159,11 +157,11 @@ pub(super) fn revocation_exists(
             conn,
             segment,
             request.subject_id,
-            (EVENT_TYPE_CONSENT_REVOKED_V1, EVENT_TYPE_CONSENT_REVOKED_V1),
+            EVENT_TYPE_CONSENT_REVOKED_V1,
             (1, segment.visible),
         )
         .and_then(|events| {
-            any_event(&events, |_, payload| {
+            any_event(&events, |payload| {
                 revocation_names_session(payload, request)
             })
         })
@@ -187,32 +185,35 @@ fn any_segment(
     )
 }
 
-/// Whether `probe` holds for any `(event_type, payload)` pair, stopping at the first that does.
+/// Whether `probe` holds for any payload, stopping at the first that does.
 fn any_event(
-    events: &[(String, Vec<u8>)],
-    mut probe: impl FnMut(&str, &[u8]) -> Result<bool, Refusal>,
+    events: &[Vec<u8>],
+    mut probe: impl FnMut(&[u8]) -> Result<bool, Refusal>,
 ) -> Result<bool, Refusal> {
-    events.iter().try_fold(false, |found, (kind, payload)| {
-        if found {
-            Ok(true)
-        } else {
-            probe(kind, payload)
-        }
-    })
+    events.iter().try_fold(
+        false,
+        |found, payload| {
+            if found {
+                Ok(true)
+            } else {
+                probe(payload)
+            }
+        },
+    )
 }
 
-/// The `(event_type, payload)` pairs of the subject's two Event types in `range` (local sequences, inclusive).
+/// The payloads of the subject's Events of `kind` in `range` (local sequences, inclusive).
 fn stored_events(
     conn: &Connection,
     segment: &Segment,
     subject_id: EntityId,
-    kinds: (&str, &str),
+    kind: &str,
     range: (u64, u64),
-) -> Result<Vec<(String, Vec<u8>)>, Refusal> {
+) -> Result<Vec<Vec<u8>>, Refusal> {
     conn.prepare_cached(
-        "SELECT event_type, payload FROM events
-         WHERE timeline_id = ?1 AND entity_id = ?2 AND event_type IN (?3, ?4)
-           AND seq >= ?5 AND seq <= ?6
+        "SELECT payload FROM events
+         WHERE timeline_id = ?1 AND entity_id = ?2 AND event_type = ?3
+           AND seq >= ?4 AND seq <= ?5
          ORDER BY seq",
     )
     .and_then(|mut statement| {
@@ -221,41 +222,45 @@ fn stored_events(
                 params![
                     segment.timeline.to_string(),
                     subject_id.to_string(),
-                    kinds.0,
-                    kinds.1,
+                    kind,
                     sql_integer(range.0),
                     sql_integer(range.1),
                 ],
-                |row| {
-                    row.get::<_, String>(0)
-                        .and_then(|kind| row.get::<_, Vec<u8>>(1).map(|payload| (kind, payload)))
-                },
+                |row| row.get::<_, Vec<u8>>(0),
             )
             .and_then(Iterator::collect)
     })
     .map_err(Refusal::from)
 }
 
-/// Whether a stored grant Event of `kind` names the request's subject and grantee.
+/// Whether a grant's subject and grantee are the request's.
+fn names_request(
+    subject: EntityId,
+    grantee: EntityId,
+    request: &ConsentRevocationRequestV1,
+) -> bool {
+    subject == request.subject_id && grantee == request.grantee_id
+}
+
+/// Whether a stored grant payload, encrypted or plaintext, names the request's subject and grantee.
 fn grant_names_session(
-    kind: &str,
     payload: &[u8],
     request: &ConsentRevocationRequestV1,
 ) -> Result<bool, Refusal> {
-    if kind == CONSENT_GRANTED_V2_EVENT_TYPE {
-        ConsentGrantedV2::from_bytes(payload)
-            .map_err(|_| Refusal::Corrupt)
-            .map(|grant| {
-                grant.policy().subject_id == request.subject_id
-                    && grant.policy().grantee_id == request.grantee_id
-            })
-    } else {
-        ConsentGrantedV1::decode(&CanonicalBytes::from_vec(payload.to_vec()))
-            .map_err(|_| Refusal::Corrupt)
-            .map(|grant| {
-                grant.subject_id == request.subject_id && grant.grantee_id == request.grantee_id
-            })
-    }
+    ConsentGrantPayloadV1::from_bytes(payload).map_or_else(
+        |_| {
+            ConsentGrantedV1::decode(&CanonicalBytes::from_vec(payload.to_vec()))
+                .map_err(|_| Refusal::Corrupt)
+                .map(|grant| names_request(grant.subject_id, grant.grantee_id, request))
+        },
+        |grant| {
+            Ok(names_request(
+                grant.policy().subject_id,
+                grant.policy().grantee_id,
+                request,
+            ))
+        },
+    )
 }
 
 /// Whether a stored revocation payload names the request's session.
