@@ -154,13 +154,11 @@ pub(crate) const fn policy(
 }
 
 fn seed<const N: usize>(subject_id: EntityId, label: &str) -> [u8; N] {
-    let mut bytes = [0; N];
-    blake3::Hasher::new()
+    let digest = blake3::Hasher::new()
         .update(&subject_id.inner().to_bytes())
         .update(label.as_bytes())
-        .finalize_xof()
-        .fill(&mut bytes);
-    bytes
+        .finalize();
+    std::array::from_fn(|i| digest.as_bytes()[i])
 }
 
 fn grant_subkey(subject_id: EntityId) -> TestResult<SubjectSubkeyV1> {
