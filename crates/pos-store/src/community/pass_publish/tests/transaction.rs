@@ -96,10 +96,6 @@ fn other_timeline() -> TimelineId {
     TimelineId::from_ulid(ulid::Ulid::from_bytes([0x77; 16]))
 }
 
-fn leak(bytes: Vec<u8>) -> &'static [u8] {
-    Box::leak(bytes.into_boxed_slice())
-}
-
 /// What a fixture varies from the consistent Commit.
 #[derive(Clone, Copy)]
 struct Spec {
@@ -139,7 +135,7 @@ struct Presented {
     sealed: Vec<u8>,
     bundle: Vec<u8>,
     root: Vec<u8>,
-    progress: &'static [&'static [u8]],
+    progress: Vec<Vec<u8>>,
     host: Vec<u8>,
     head: Vec<u8>,
     batch: CommunityArtifactBatchV1,
@@ -155,9 +151,15 @@ struct Presented {
 }
 
 impl Presented {
+    /// The member progress records as slices.
+    fn refs(&self) -> Vec<&[u8]> {
+        self.progress.iter().map(Vec::as_slice).collect()
+    }
+
     fn call<'a>(
         &'a self,
         context: CommunityQuarantineContextV1<'a>,
+        progress: &'a [&'a [u8]],
     ) -> CommunityPassCommitCallV1<'a> {
         CommunityPassCommitCallV1 {
             context,
@@ -170,7 +172,7 @@ impl Presented {
                 sealed_result: &self.sealed,
                 dependency_bundle: &self.bundle,
                 graph_root: &self.root,
-                member_progress: self.progress,
+                member_progress: progress,
                 host_progress: &self.host,
                 selected_head: &self.head,
             },
@@ -358,7 +360,8 @@ fn derived_records(case: &Case<'_>, presented: &Presented) -> Fallible<Community
         .pass_record(target(), OPERATION)
         .ok_or("record")?
         .reserved;
-    let call = presented.call(publication(&case.profile, &case.policy).context);
+    let refs = presented.refs();
+    let call = presented.call(publication(&case.profile, &case.policy).context, &refs);
     let mut rows = call.authority.execute_rows.clone();
     rows.extend_from_slice(&call.authority.source_rows);
     rows.push(call.authority.metadata.ok_or("metadata")?.row);
@@ -453,14 +456,7 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
         sealed: parts.sealed.0,
         bundle: parts.bundle,
         root: parts.root.0,
-        progress: Box::leak(
-            parts
-                .progress
-                .into_iter()
-                .map(leak)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
+        progress: parts.progress,
         host: parts.host,
         head: parts.head,
         batch,
@@ -812,10 +808,11 @@ fn seal_pass_record(
 /// Stage `presented` against the case.
 fn stage(case: &Case<'_>, presented: &Presented) -> Result<(), Error> {
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     case.domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))
         .map(|_| ())
 }
 
@@ -826,11 +823,12 @@ fn commit_at(
     time: u64,
 ) -> Fallible<Result<CommunityPassCommitReceiptV1, Error>> {
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     let domain = &mut case.domain.world.domain;
     let held = domain.enter_context()?;
     Ok(domain.commit_staged_pass(&SEAL, &held, staged, time))
@@ -956,7 +954,7 @@ fn assert_sealed_records(domain: &MemoryCommunityDomainV1, presented: &Presented
         &presented.bundle,
         &presented.root,
     ];
-    leading.extend(presented.progress.iter().copied());
+    leading.extend(presented.refs());
     leading.extend([presented.host.as_slice(), presented.head.as_slice()]);
     for ((_, plaintext), expected) in records.iter().zip(leading) {
         assert_eq!(plaintext.as_slice(), expected);
@@ -1532,11 +1530,12 @@ fn a_prediction_that_changed_latches_the_context() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     case.domain.world.domain.inventory_generation += 1;
     let before = snapshot(&case.domain.world.domain);
     let domain = &mut case.domain.world.domain;
@@ -1552,11 +1551,12 @@ fn a_prediction_that_changed_latches_the_context() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     rewrite_selection(&mut case.domain.world.domain, context, |_| {})?;
     let domain = &mut case.domain.world.domain;
     let held = domain.enter_context()?;
@@ -1622,11 +1622,12 @@ fn a_seal_or_publication_refusal_is_an_uncertain_finish() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     case.domain.world.domain.keys.remove(&METADATA);
     let domain = &mut case.domain.world.domain;
     let held = domain.enter_context()?;
@@ -1664,11 +1665,12 @@ fn a_call_that_holds_another_context_cannot_commit() -> TestResult {
     let foreign = other.domain.world.domain.enter_context()?;
 
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     let before = snapshot(&case.domain.world.domain);
     assert_eq!(
         case.domain
@@ -1692,11 +1694,12 @@ fn a_latched_context_cannot_commit() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     let domain = &mut case.domain.world.domain;
     let held = domain.enter_context()?;
     held.latch();
@@ -1716,11 +1719,12 @@ fn a_latched_context_refuses_a_call_of_another_context() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     let other = Case::new(&roster, &rows)?;
     let foreign = other.domain.world.domain.enter_context()?;
     case.domain.world.domain.enter_context()?.latch();
@@ -1742,11 +1746,12 @@ fn a_call_that_latched_another_context_does_not_close_this_one() -> TestResult {
     let mut case = Case::new(&roster, &rows)?;
     let presented = ready(&mut case)?;
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     let other = Case::new(&roster, &rows)?;
     let foreign = other.domain.world.domain.enter_context()?;
     foreign.latch();
@@ -1770,11 +1775,12 @@ fn first_refusal<'a>(
 ) -> Fallible<Option<Error>> {
     let (mut case, presented) = ready_case(roster, rows, expires)?;
     let context = publication(&case.profile, &case.policy).context;
+    let refs = presented.refs();
     let staged = case
         .domain
         .world
         .domain
-        .stage_pass_commit(&SEAL, &presented.call(context))?;
+        .stage_pass_commit(&SEAL, &presented.call(context, &refs))?;
     disturb(&mut case.domain.world.domain, context)?;
     let domain = &mut case.domain.world.domain;
     let held = domain.enter_context()?;
