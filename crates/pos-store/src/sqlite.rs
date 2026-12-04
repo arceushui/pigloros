@@ -154,6 +154,8 @@ pub mod consent_authority_fence;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_checks;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod consent_revocation_coordinator;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_journal;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_types;
