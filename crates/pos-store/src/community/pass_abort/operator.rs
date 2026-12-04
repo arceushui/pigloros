@@ -739,7 +739,7 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// The pass is terminal: its metadata key never encrypts again.
-    pub(super) fn close_pass_metadata_key(&mut self, protection_id: [u8; 16]) {
+    pub(in crate::community) fn close_pass_metadata_key(&mut self, protection_id: [u8; 16]) {
         if let Some(vault) = self.keys.get_mut(&protection_id) {
             vault.close();
         }
