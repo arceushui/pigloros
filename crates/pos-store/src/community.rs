@@ -41,6 +41,8 @@ mod pass_seal;
 #[cfg(target_os = "linux")]
 mod pass_state;
 #[cfg(target_os = "linux")]
+mod pass_transaction;
+#[cfg(target_os = "linux")]
 mod pass_writer;
 mod planner;
 mod private_hash;
@@ -140,6 +142,12 @@ pub use pass_seal::{
     CommunityAnnotationPlanV1, CommunitySealCandidateV1, CommunitySealInputV1,
     CommunitySealInvocationV1, CommunitySealRetainedV1, CommunitySealedPassV1,
     CommunityStagedSealV1,
+};
+#[cfg(target_os = "linux")]
+pub use pass_transaction::{
+    CommunityCommitAuthorityV1, CommunityCommitEffectsV1, CommunityCommitMetadataV1,
+    CommunityCommitPlaintextsV1, CommunityOpenedRecordsV1, CommunityPassCommitCallV1,
+    CommunityPassCommitReceiptV1, CommunityStagedPassCommitV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_writer::{
