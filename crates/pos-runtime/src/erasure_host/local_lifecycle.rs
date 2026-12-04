@@ -73,7 +73,7 @@ impl ErasureCommandSenderV1<'_> {
     /// freeze. A read-only `test-support` seam over the verified progress.
     ///
     /// # Errors
-    /// As [`Self::recorded_local_progress`].
+    /// As the verified progress read of the request.
     #[cfg(feature = "test-support")]
     pub fn frozen_obligations_for_test(
         &mut self,
