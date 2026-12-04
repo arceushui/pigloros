@@ -49,6 +49,10 @@ pub enum GatewayRevisionErrorV1 {
     /// keys, erased ones included.
     #[error("gateway revision subject has reached its revision limit")]
     SubjectRevisionLimit,
+    /// The subject's erasure holds it at or past its access freeze, so no
+    /// revision of it may be committed.
+    #[error("gateway revision subject is frozen by an erasure")]
+    SubjectFrozen,
     /// The adapter cannot read or commit the revision.
     #[error("gateway revision store is unavailable")]
     Unavailable,
