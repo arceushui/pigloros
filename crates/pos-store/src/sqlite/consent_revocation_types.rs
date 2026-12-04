@@ -66,6 +66,8 @@ pub enum ConsentRevocationAppendV1 {
     CoordinateChanged {
         /// The new operation to run I3 on.
         successor: ConsentRevocationOperationIdV1,
+        /// The head the successor's Event must land after, plus one.
+        requested_fence: u64,
     },
 }
 
@@ -160,6 +162,8 @@ pub enum ConsentRevocationJournalErrorV1 {
     Indeterminate,
     /// The transaction never began within the backoff schedule.
     RetryBoundExhausted,
+    /// The erasure containment state was unavailable; the refusal is transient and never an unknown outcome.
+    ContainmentUnavailable,
     /// The startup inventory found a row it cannot verify.
     InventoryIncomplete,
     /// A row or an Event contradicts the journal's invariants.
@@ -175,10 +179,17 @@ impl ConsentRevocationJournalErrorV1 {
             Self::AdmittedFork => "consent revocation names an admitted fork",
             Self::SigningIdentityUnavailable => "consent revocation signing identity unavailable",
             Self::UnknownOperation => "consent revocation operation unknown",
+            _ => self.unproved_text(),
+        }
+    }
+
+    const fn unproved_text(self) -> &'static str {
+        match self {
             Self::Indeterminate => "consent revocation outcome indeterminate",
             Self::RetryBoundExhausted => "consent revocation retry bound exhausted",
+            Self::ContainmentUnavailable => "consent revocation containment unavailable",
             Self::InventoryIncomplete => "consent revocation inventory incomplete",
-            Self::Corrupt => "consent revocation journal corrupt",
+            _ => "consent revocation journal corrupt",
         }
     }
 }
@@ -198,9 +209,13 @@ impl From<ConsentAuthorityErrorV1> for ConsentRevocationJournalErrorV1 {
 }
 
 impl From<CoreError> for ConsentRevocationJournalErrorV1 {
-    /// Any store refusal leaves the outcome unproved, so it fails closed.
-    fn from(_: CoreError) -> Self {
-        Self::Indeterminate
+    /// Unavailable containment state is transient; any other store refusal
+    /// leaves the outcome unproved, so it fails closed.
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::ErasureContainmentUnavailable => Self::ContainmentUnavailable,
+            _ => Self::Indeterminate,
+        }
     }
 }
 
