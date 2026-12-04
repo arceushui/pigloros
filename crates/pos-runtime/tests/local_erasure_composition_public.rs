@@ -9826,3 +9826,97 @@ fn an_unreadable_record_fails_closed_for_a_fresh_submission_only() -> TestResult
         LocalErasureSubmitErrorV1::Host(ErasureHostErrorV1::AdapterFailure),
     )
 }
+
+/// Commit a revision of `subject` through the host's revision port.
+fn commit_revision(
+    host: &mut ErasureExecutionHostV1,
+    subject: EntityId,
+) -> TestResult<Result<(), pos_core::GatewayRevisionErrorV1>> {
+    let draft = pos_core::GatewayRevisionDraftV1::try_new(
+        pos_core::GatewayRevisionIdempotencyV1::new(
+            [9; 16],
+            pos_core::GatewayRevisionKindV1::Preference,
+            [2; 32],
+            [3; 32],
+        ),
+        [4; 16],
+        None,
+        subject,
+        [5; 32],
+        vec![6],
+    )?;
+    Ok(host
+        .command_sender()?
+        .with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?)
+}
+
+/// Whether the actor's revision commits are fenced, and that another actor's
+/// never are.
+fn assert_revision_fence(host: &mut ErasureExecutionHostV1, fenced: bool) -> TestResult {
+    let frozen = Err(pos_core::GatewayRevisionErrorV1::SubjectFrozen);
+    assert_eq!(commit_revision(host, actor())? == frozen, fenced);
+    assert_ne!(commit_revision(host, other_actor())?, frozen);
+    Ok(())
+}
+
+#[test]
+fn a_frozen_subject_cannot_commit_a_revision() -> TestResult {
+    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES)?)?;
+    assert_revision_fence(&mut attempted.host()?, true)?;
+    attempted.acknowledged(&[])?;
+    let mut host = attempted.host()?;
+    assert_eq!(
+        lifecycle(&mut host, attempted.request)?,
+        ErasureLifecycleV1::AwaitingAcknowledgements
+    );
+    assert_revision_fence(&mut host, true)
+}
+
+#[test]
+fn the_revision_fence_ends_at_the_receipt() -> TestResult {
+    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES)?)?;
+    attempted.completed()?;
+    let mut host = attempted.host()?;
+    assert_revision_fence(&mut host, false)
+}
+
+#[test]
+fn the_revision_fence_ends_at_a_partial_failure_receipt() -> TestResult {
+    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES)?)?;
+    attempted.partially_failed()?;
+    let mut host = attempted.host()?;
+    assert_revision_fence(&mut host, false)
+}
+
+#[test]
+fn a_revoked_bundle_request_holds_no_revision_fence() -> TestResult {
+    let attempted = Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES)?)?;
+    let signer_key_id = owned_bundle(&ALL_CLASSES)?.signer_key_id;
+    attempted.acknowledged(&[])?;
+    let mut new = rotated_bundle(&attempted.store)?;
+    new.issued_by = OTHER_ROOT.to_owned();
+    let case = Case::signed(&new, &other_root(), &[signer_key_id.as_str()])?;
+    let mut host = attempted.store.host(&case, 4_096)?;
+    assert_revision_fence(&mut host, false)
+}
+
+#[test]
+fn a_submitted_or_authorized_request_does_not_fence_revisions() -> TestResult {
+    for adapter in ADAPTERS {
+        let (mut fixture, ()) =
+            Fixture::local(adapter, &GrantShape::standard(), 4_096, |_| Ok(()))?;
+        let head = fixture.head;
+        fixture
+            .host
+            .command_sender()?
+            .submit_local_erasure(&submission(1, ErasureScopeV1::PrivateSubjectData)?)
+            .map_err(fail)?;
+        assert_revision_fence(&mut fixture.host, false)?;
+        fixture
+            .host
+            .command_sender()?
+            .authorize_erasure_request(request_of(1)?, authorization(1, head)?.reference()?)?;
+        assert_revision_fence(&mut fixture.host, false)?;
+    }
+    Ok(())
+}

@@ -1082,3 +1082,16 @@ fn a_store_command_that_never_ran_answers_as_every_gateway_operation() {
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
 }
+
+#[tokio::test]
+async fn a_frozen_subject_is_refused_as_deleted_and_not_retryable() -> TestResult {
+    let response = store_failure(GatewayRevisionErrorV1::SubjectFrozen);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+    let problem: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        (code(&problem), problem["retryable"].clone()),
+        ("deleted", json!(false))
+    );
+    Ok(())
+}

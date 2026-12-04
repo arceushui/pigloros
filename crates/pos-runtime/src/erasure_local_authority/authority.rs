@@ -320,6 +320,14 @@ impl LocalErasurePreparationV1 for LocalErasureAuthorityV1 {
     ) -> bool {
         self.subject_held_by(view, state)
     }
+
+    fn actor_subject(
+        &self,
+        view: &dyn ErasureAuthorityReadViewV1,
+        actor: EntityId,
+    ) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+        Self::actor_subject(self, view, actor)
+    }
 }
 
 impl ErasureCoordinatorAuthorityV1 for LocalErasureAuthorityV1 {

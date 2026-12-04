@@ -8,6 +8,7 @@ mod local_lifecycle;
 mod local_owner;
 #[cfg(target_os = "linux")]
 mod local_projection;
+mod revision_fence;
 mod signed_range_read;
 mod subject_export_reads;
 mod world_replay_read;
@@ -842,6 +843,18 @@ pub(crate) trait LocalErasurePreparationV1: Send + Sync {
         view: &dyn ErasureAuthorityReadViewV1,
         state: &ErasureVerifiedStateV1,
     ) -> bool;
+
+    /// The `ERSUB1` subject of `actor` under the Local Principal this view
+    /// installs.
+    ///
+    /// # Errors
+    /// `Unauthorized` when the view holds no Local Principal root grant the
+    /// authority would admit.
+    fn actor_subject(
+        &self,
+        view: &dyn ErasureAuthorityReadViewV1,
+        actor: EntityId,
+    ) -> Result<ErasureReferenceV1, ErasureErrorV1>;
 }
 
 /// What the Local freeze of one request needs (ADR-136 §5; owner decision
@@ -1984,6 +1997,13 @@ impl OwnedErasureStoreV1 {
         match self {
             Self::Standard(store) => store.as_mut(),
             Self::Gateway(store) => store.as_mut(),
+        }
+    }
+
+    fn host_store_ref(&self) -> &dyn ErasureHostStore {
+        match self {
+            Self::Standard(store) => store.as_ref(),
+            Self::Gateway(store) => store.as_ref(),
         }
     }
 
@@ -5254,6 +5274,10 @@ impl ErasureCommandSenderV1<'_> {
     /// Gateway-managed revisions and nothing else; the borrow cannot outlive
     /// the closure. Revisions live outside every Timeline, so no Timeline
     /// erasure fence applies; the sender's generation still must be current.
+    /// On a host with a Local erasure composition, a commit of a subject
+    /// that one of its erasure requests holds at or past the access freeze
+    /// is refused with `SubjectFrozen`, and with `Unavailable` when that
+    /// cannot be read.
     ///
     /// # Errors
     /// Returns a payload-free host error for a stale or unavailable sender.
@@ -5262,8 +5286,8 @@ impl ErasureCommandSenderV1<'_> {
         operation: impl FnOnce(&mut dyn pos_core::GatewayRevisionPortV1) -> T,
     ) -> Result<T, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation).map(|()| {
-            let port: &mut dyn pos_core::GatewayRevisionPortV1 = self.host.store.host_store();
-            operation(port)
+            let mut port = revision_fence::FencedRevisionPortV1 { sender: self };
+            operation(&mut port)
         })
     }
 
@@ -10616,6 +10640,14 @@ mod tests {
         ) -> bool {
             false
         }
+
+        fn actor_subject(
+            &self,
+            _view: &dyn ErasureAuthorityReadViewV1,
+            _actor: EntityId,
+        ) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+            Err(ErasureErrorV1::Unauthorized)
+        }
     }
 
     /// The `getErasure` projection of one Local request on a host over a
@@ -10694,6 +10726,63 @@ mod tests {
         });
         let mut sender = host.command_sender()?;
         sender.local_erasure_projection(&principal, actor, erasure_id)
+    }
+
+    /// A revision commit on a host whose Local composition cannot name the
+    /// subject fails closed with `Unavailable`; a load is not fenced.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_revision_commit_fails_closed_when_the_fence_cannot_be_read(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use pos_core::{
+            GatewayRevisionDraftV1, GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1,
+            GatewayRevisionKeyV1, GatewayRevisionKindV1,
+        };
+
+        let authority = Arc::new(RejectedCoordinatorAuthorityV1::default());
+        let mut host =
+            ErasureExecutionHostV1::new_closed(Box::new(fault_store(FaultModeV1::Passthrough)))?;
+        host.authority = Some(authority);
+        host.coordinator = Some(reference(30));
+        host.install_inventory_from_coordinator(4)?;
+        host.local_submission = Some(LocalErasureSubmissionBindingV1 {
+            principal_grant: Hash::from_bytes([73; 32]),
+            authority_timeline: TimelineId::new(),
+            authority_registry_digest: reference(74),
+            policy: reference(75),
+            store_request_reserve: 1,
+            preparation: Arc::new(RefusingPreparationV1),
+            trust: reference(71),
+            owners: Vec::new(),
+        });
+        let draft = GatewayRevisionDraftV1::try_new(
+            GatewayRevisionIdempotencyV1::new(
+                [9; 16],
+                GatewayRevisionKindV1::Preference,
+                [2; 32],
+                [3; 32],
+            ),
+            [4; 16],
+            None,
+            EntityId::new(),
+            [5; 32],
+            vec![6],
+        )?;
+        let key = GatewayRevisionKeyV1::new(
+            GatewayRevisionKindV1::Preference,
+            [4; 16],
+            std::num::NonZeroU64::MIN,
+        );
+        let mut sender = host.command_sender()?;
+        assert_eq!(
+            sender.with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?,
+            Err(GatewayRevisionErrorV1::Unavailable)
+        );
+        assert_eq!(
+            sender.with_gateway_revisions(|port| port.load_gateway_revision(key))?,
+            Ok(None)
+        );
+        Ok(())
     }
 
     /// #1407 (M1): a store whose redaction generation cannot be read fails

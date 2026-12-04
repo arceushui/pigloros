@@ -616,6 +616,12 @@ pub(crate) fn store_failure(error: GatewayRevisionErrorV1) -> Response {
         GatewayRevisionErrorV1::InvalidRecord => {
             ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR).into_response()
         }
+        GatewayRevisionErrorV1::SubjectFrozen => ProblemV1::new(
+            ProblemCodeV1::Deleted,
+            StatusCode::FORBIDDEN,
+            "the subject's erasure is in progress",
+        )
+        .into_response(),
         GatewayRevisionErrorV1::SubjectRevisionLimit | GatewayRevisionErrorV1::Unavailable => {
             capacity_failure(error)
         }

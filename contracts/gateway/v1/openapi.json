@@ -1666,7 +1666,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `preference.create`) or `revoked`.",
+            "description": "`unauthorized` (no grant covers the actor and `preference.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until that erasure completes or is released.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2040,7 +2040,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `option-spec.create`) or `revoked`.",
+            "description": "`unauthorized` (no grant covers the actor and `option-spec.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until that erasure completes or is released.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
