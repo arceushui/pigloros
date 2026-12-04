@@ -6,7 +6,7 @@ use pos_core::community_lifecycle::{
     CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationInputV1,
     CommunityPreparedInvocationV1, ComponentTrapClassV1, GuestPluginErrorV1, MeteringV1,
     PluginErrorCodeV1, RevocationBasisV1, TimelinePositionV1, TrapReproductionV1,
-    TrustDenialBasisV1, MAX_COMMUNITY_ANNOTATION_ITEMS_V1,
+    TrustDenialBasisV1,
 };
 use pos_core::{Hash, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -364,6 +364,42 @@ fn several_failed_invocations_before_a_refusal_are_all_kept() -> TestResult {
 }
 
 #[test]
+fn a_refusal_after_a_failure_and_a_success_drops_the_output() -> TestResult {
+    let run = run_three(|index| match index {
+        1 => failed(HostError::WorkerCrashed),
+        4 => Ok(output(1)),
+        _ => failed(HostError::InvalidManifest),
+    })?;
+    assert_eq!(run.seen, [1, 4, 6]);
+    let found = failures(stopped(run)?)?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].roster_index(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_index_the_abort_cannot_hold_is_an_invalid_output() -> TestResult {
+    let pairs = [
+        (
+            HostError::MissingFeature { index: 255 },
+            HostError::MissingFeature { index: 256 },
+        ),
+        (
+            HostError::CapabilityDenied { index: 255 },
+            HostError::CapabilityDenied { index: 256 },
+        ),
+    ];
+    for (fits, too_big) in pairs {
+        assert_eq!(class_of(fits)?, Class::Launch);
+        let failure = member_failure(failed(too_big))?;
+        let observed = failure.observed(None).ok_or("observable")?;
+        assert_eq!(observed.host_failure, HostError::InvalidGuestOutput);
+        assert_eq!(observed.invocation_id, Some([0x21; 16]));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_context_closing_failure_drops_the_recorded_failures() -> TestResult {
     let run = run_three(|index| {
         if index == 1 {
@@ -387,7 +423,7 @@ fn a_gate_that_fails_before_delivery_invokes_nothing() -> TestResult {
 
 #[test]
 fn a_gate_that_fails_after_a_result_discards_it() -> TestResult {
-    let run = run_members(2, |index| Ok(output(index)), &mut closes_at(2))?;
+    let run = run_members(1, |index| Ok(output(index)), &mut closes_at(2))?;
     assert_eq!(run.seen, [1]);
     assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
     Ok(())
@@ -395,7 +431,8 @@ fn a_gate_that_fails_after_a_result_discards_it() -> TestResult {
 
 #[test]
 fn a_gate_that_fails_after_a_failure_does_not_record_it() -> TestResult {
-    let run = run_members(2, |_| failed(HostError::WorkerCrashed), &mut closes_at(2))?;
+    let run = run_members(1, |_| failed(HostError::WorkerCrashed), &mut closes_at(2))?;
+    assert_eq!(run.seen, [1]);
     assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
     Ok(())
 }
@@ -641,8 +678,8 @@ fn a_zero_output_digest_is_checked_before_the_state_size() -> TestResult {
 }
 
 #[test]
-fn more_annotations_than_the_manifest_holds_is_an_output_limit_failure() -> TestResult {
-    let most = MAX_COMMUNITY_ANNOTATION_ITEMS_V1 as u64;
+fn more_trace_annotations_than_one_invocation_holds_is_an_output_limit_failure() -> TestResult {
+    let most = 1_024;
     let at = CommunityPassWorkerOutputV1 {
         validated_annotation_count: most,
         ..output(1)

@@ -35,7 +35,7 @@
 
 use pos_core::community_lifecycle::{
     CommunityGuestErrorV1, CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationV1,
-    GuestPluginErrorV1, MeteringV1, MAX_COMMUNITY_ANNOTATION_ITEMS_V1,
+    GuestPluginErrorV1, MeteringV1,
 };
 use pos_core::Hash;
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -44,6 +44,13 @@ use super::pass_abort::{
     CommunityObservedFailureV1, GUEST_DECLARED_FAILURE, REASON_ONE_CODES, REASON_TWO_CODES,
 };
 use super::pass_candidate::CommunityPassWorkerOutputV1;
+
+/// The per-invocation trace annotation bound.
+const MAXIMUM_TRACE_ANNOTATIONS: u64 = 1_024;
+
+/// The first index of a missing feature or denied capability that a failure
+/// record cannot hold.
+const INDEX_LIMIT: usize = 256;
 
 /// What a member's next State and metering must satisfy.
 #[derive(Clone, Copy)]
@@ -101,6 +108,15 @@ fn is_invocation_code(code: u8) -> bool {
     REASON_ONE_CODES.contains(&code) && code != GUEST_DECLARED_FAILURE
 }
 
+/// Whether the Abort can record the failure's indices.
+const fn recordable(host: HostError) -> bool {
+    !matches!(
+        host,
+        HostError::MissingFeature { index } | HostError::CapabilityDenied { index }
+            if index >= INDEX_LIMIT
+    )
+}
+
 /// Why a worker returned no output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommunityWorkerFailureV1(Kind);
@@ -112,9 +128,13 @@ impl CommunityWorkerFailureV1 {
     /// and every other code, which includes the operational watchdog stop, a
     /// guest-declared failure with no guest error and the codes a V1 host
     /// never produces, are three distinct classes; the last closes the
-    /// context.
+    /// context. A failure the Abort cannot record, an index it cannot hold,
+    /// is an invalid guest output.
     #[must_use]
     pub fn host(host: HostError) -> Self {
+        if !recordable(host) {
+            return Self::host(HostError::InvalidGuestOutput);
+        }
         let code = host.code();
         Self(if is_invocation_code(code) {
             Kind::Invocation { host, guest: None }
@@ -344,7 +364,7 @@ fn violation(
             .then_some(HostError::InvalidGuestOutput),
         (output.validated_output_digest == Hash::zero()).then_some(HostError::InvalidGuestOutput),
         (output.state.len() as u64 > budget.state_bytes).then_some(HostError::OutputLimitExceeded),
-        (output.validated_annotation_count > MAX_COMMUNITY_ANNOTATION_ITEMS_V1 as u64)
+        (output.validated_annotation_count > MAXIMUM_TRACE_ANNOTATIONS)
             .then_some(HostError::OutputLimitExceeded),
     ]
     .into_iter()
