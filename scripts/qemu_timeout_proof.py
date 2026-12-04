@@ -140,7 +140,7 @@ def _check_present(
     active_exit = _uint(active_exit, 1, MAX_U64, "active exit time")
     deadline = _uint(fields[TME2_WATCHDOG_DEADLINE_INDEX], 1, MAX_U64, "watchdog deadline")
     if not started <= running_checked <= terminal_time <= stop_checked:
-        raise TimeoutProofError("timeout proof observations and cleanup are out of order")
+        raise TimeoutProofError("timeout proof observations are out of order")
     if not started <= active_exit <= terminal_time:
         raise TimeoutProofError("active exit lies outside the running-to-terminal interval")
     if active_exit > MAX_U64 - WATCHDOG_GRACE_NS or active_exit + WATCHDOG_GRACE_NS < deadline:

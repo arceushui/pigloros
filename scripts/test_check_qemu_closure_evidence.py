@@ -651,6 +651,8 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         runtime_log = (
             f"[ 109.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Main process exited, code=killed, status=9/KILL\n"
             f"[ 109.1] {HOST} systemd[1]: piglor-sandbox-runtime.service: Failed with result 'signal'.\n"
+            f"[ 110.0] {HOST} piglor-sandbox-runtime[820]: retired held attempt unit "
+            "pigloros-attempt-0123456789abcdef0123456789abcdef.service\n"
             + RUNTIME_LOG
         )
         recovery = {
@@ -659,6 +661,8 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
             **{f"{base}/{name}": "" for name in ("recovery-unit", "recovery-cgroup",
                                                 "recovery-mounts", "recovery-attempt-files", "recovery-stderr")},
         }
+    if case == "straggler":
+        recovery = {f"{base}/straggler-processes": ""}
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
@@ -1730,8 +1734,7 @@ class EvidenceTests(unittest.TestCase):
         cases = (
             (encode_tme2_fixture({(28,): None}), "released timeout proof"),
             (encode_tme2_fixture({(13,): [0, 1, 0], (28,): None}), "does not match the execute fixture"),
-            (encode_tme2_fixture({(28, 1, 1): 25_000_000_001}), "cleanup are out of order"),
-
+            (encode_tme2_fixture({(28, 1, 1): 25_000_000_001}), "observations are out of order"),
         )
         for record, error in cases:
             with self.subTest(error=error), self.assertRaisesRegex(checker.EvidenceError, error):
@@ -1777,8 +1780,18 @@ class EvidenceTests(unittest.TestCase):
         for record in ("recovery-unit", "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"):
             with self.subTest(record=record), self.assertRaisesRegex(checker.EvidenceError, record):
                 self.verdict(change=lambda files: files.update({f"{base}/{record}": "present\n"}))
+        log = f"{base}/runtime-log"
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring"):
+            self.verdict(change=lambda files: files.update({
+                log: re.sub(r"^.*retired held attempt unit.*\n", "", files[log], flags=re.M)
+            }))
         with self.assertRaisesRegex(checker.EvidenceError, "did not restart and reach READY"):
             self.verdict(change=lambda files: files.update({f"{base}/recovery-status": "1\n"}))
+
+    def test_the_straggler_must_not_outlive_the_attempt(self):
+        path = "guest/daemon/straggler/straggler-processes"
+        with self.assertRaisesRegex(checker.EvidenceError, "orphan outlived"):
+            self.verdict(change=lambda files: files.update({path: "812 adapter idle 600000\n"}))
 
     def test_the_runtime_timeout_fixture_may_finish_cleanup_before_the_stop_post_read(self):
         base = "guest/daemon/runtime-timeout"

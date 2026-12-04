@@ -46,6 +46,7 @@ enum Finish {
     WatchdogKillStalls,
     CancelledAfterFailedWatchdogKill,
     LocalServeFailure,
+    AdapterReadStalls,
     NonzeroExit,
     Signalled,
 }
@@ -133,6 +134,7 @@ struct FinishScenario {
     fixture: FixtureMode,
     service: ServiceMode,
     cancel_before_capture: bool,
+    keep_adapter_stdio: bool,
     main_kill: MainKill,
     hide_stop_post_helper: bool,
     processes: ProcessObservation,
@@ -145,6 +147,7 @@ impl FinishScenario {
         fixture: FixtureMode::Standard,
         service: ServiceMode::Success,
         cancel_before_capture: false,
+        keep_adapter_stdio: false,
         main_kill: MainKill::Acknowledged,
         hide_stop_post_helper: false,
         processes: ProcessObservation::RetirePayload { await_stop: false },
@@ -176,6 +179,10 @@ impl FinishScenario {
             Finish::LocalServeFailure => Self {
                 network: NetworkObservation::LocalServeFailure,
                 processes: ProcessObservation::Untouched,
+                ..Self::STANDARD
+            },
+            Finish::AdapterReadStalls => Self {
+                keep_adapter_stdio: true,
                 ..Self::STANDARD
             },
             Finish::NonzeroExit => Self {
@@ -408,7 +415,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     )
     .with_runtime_timeout(running);
     let (_, stdio, channels) = recheck_and_open(&attempt, || Ok(checked_root(&attempt)))?;
-    drop(stdio);
+    let held_stdio = scenario.keep_adapter_stdio.then_some(stdio);
     if matches!(scenario.capture, CaptureObservation::HoldSettledResult) {
         processes.hold_settled_result();
     }
@@ -448,7 +455,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     let stop_calls = processes.stop_calls();
     let main_kill_calls = processes.main_kill_calls();
     let completed_at = Instant::now();
-    drop(store_root);
+    drop((store_root, held_stdio));
     Ok(SupervisorRun {
         execution,
         unpinned: processes.unpinned(),
@@ -990,6 +997,8 @@ async fn a_settled_timeout_binds_the_original_running_witness_and_stop_post_capt
     Ok(())
 }
 
+// Virtual time advances whenever the runtime is idle, including while a blocking kernel read is
+// still in flight, so the 26 s margin and PAUSED_LIMIT bound that read on the real clock too.
 #[tokio::test(start_paused = true)]
 async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_enforcement(
 ) -> TestResult {
@@ -1147,6 +1156,29 @@ async fn a_failed_local_proxy_forfeits_capture_and_kills_the_unit() -> TestResul
         error.downcast_ref::<TerminalCaptureError>(),
         Some(TerminalCaptureError::ProxyFailed)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_adapter_channel_read_fails_the_settlement_at_its_deadline() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::AdapterReadStalls, INVOCATION)).await?;
+    assert!(run.cgroup_killed);
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err("a stalled adapter read cannot produce terminal evidence".into());
+    };
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not fail the settlement".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::Deadline)
+    ));
+    assert!(failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal()
+        .is_none());
     Ok(())
 }
 

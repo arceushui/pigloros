@@ -185,11 +185,47 @@ impl SystemdTransientUnitTransport {
             Ok(cgroup) => cgroup,
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
         };
+        self.retire_held_unit(unit_name, unit_path, &cgroup, deadline)
+            .await;
         let stopped = self
             .stop_attempt_unit(&mut cgroup, shutdown, deadline)
             .await
             .map(drop);
         stopped
+    }
+
+    /// Kill a previous runtime's unit that a stop-post helper still holds: no live
+    /// provider remains to retire the helper, and a stop leaves it running.
+    async fn retire_held_unit(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        cgroup: &BoundAttemptCgroup,
+        deadline: Instant,
+    ) {
+        if !self.held_in_stop_post(unit_path).await {
+            return;
+        }
+        timeout_at(deadline, self.force_kill(unit_name.clone()))
+            .await
+            .ok();
+        cgroup.kill_all().ok();
+        crate::report(&format!("retired held attempt unit {}", unit_name.as_str()));
+    }
+
+    async fn held_in_stop_post(&self, unit_path: &OwnedObjectPath) -> bool {
+        let unit = UnitProxy::builder(&self.connection)
+            .path(unit_path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await;
+        match unit {
+            Ok(unit) => unit
+                .sub_state()
+                .await
+                .is_ok_and(|state| state == "stop-post"),
+            Err(_) => false,
+        }
     }
 }
 

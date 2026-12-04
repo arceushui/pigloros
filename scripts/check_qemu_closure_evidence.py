@@ -548,7 +548,7 @@ class Evidence:
             raise EvidenceError("guest/daemon/ does not hold exactly the composed runtime cases")
         for name in DAEMON_CASES:
             found = {path.name for path in (daemon / name).iterdir()}
-            extra = DAEMON_RECOVERY_FILES if name == "provider-death" else set()
+            extra = {"provider-death": DAEMON_RECOVERY_FILES, "straggler": {"straggler-processes"}}.get(name, set())
             if found not in (DAEMON_STAGE_FILES, DAEMON_STAGE_FILES | DAEMON_LEFTOVER_FILES,
                              DAEMON_STAGE_FILES | DAEMON_RUNTIME_FILES | extra):
                 raise EvidenceError(
@@ -1565,6 +1565,9 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
             raise EvidenceError(f"the {name} failure started an attempt unit")
     elif not re.search(prefix + re.escape(journal_result) + "$", journal, re.M):
         raise EvidenceError(f"the {name} attempt unit {unit} has no {journal_result.removesuffix('.')} line from systemd[1]")
+    if name == "straggler" and evidence.text(f"{base}/straggler-processes") != "":
+        raise EvidenceError("the straggler adapter's orphan outlived the completed attempt: "
+                            f"{evidence.text(f'{base}/straggler-processes').strip()[:400]!r}")
     return {"outcome": expected_outcome, "events": events[0]}
 
 
@@ -1639,6 +1642,10 @@ def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: 
     )
     if killed is None:
         raise EvidenceError("systemd did not report the provider's SIGKILL exit")
+    retired = re.search(
+        rf"^\[[^\]]+\] \S+ \S+: retired held attempt unit {re.escape(unit)}$", log[killed.end():], re.M)
+    if retired is None:
+        raise EvidenceError("the recovered provider did not record retiring the held attempt unit")
     state = properties(evidence, f"{base}/recovery-state")
     restarted = state.get("MainPID", "")
     if (evidence.line(f"{base}/recovery-status") != "0" or not restarted.isdigit()
@@ -1647,7 +1654,7 @@ def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: 
         raise EvidenceError(f"the provider did not restart and reach READY: {evidence.text(f'{base}/recovery-stderr')[:400]}")
     for record in ("recovery-unit", "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"):
         if evidence.text(f"{base}/{record}"):
-            raise EvidenceError(f"the provider restart did not remove the original attempt ({record})")
+            raise EvidenceError(f"the recovered provider left the original attempt behind ({record})")
     return {"outcome": "ProviderDied", "restarted_pid": int(restarted)}
 
 

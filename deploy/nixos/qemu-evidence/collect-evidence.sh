@@ -278,6 +278,10 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     cp -a --no-preserve=ownership -- "${qualification}/${attempt}/." "$1/execute-bundle/"
     rm -r -- "${qualification:?}/${attempt:?}"
   fi
+  if [[ $1 == daemon/straggler ]]; then
+    # The orphan the adapter leaves idles far longer than this, so only the provider can have ended it.
+    { pgrep -a -f 'pos-sandbox-evidence-adapter.* idle' || true; } >"$1/straggler-processes"
+  fi
   journalctl --sync
   # Diagnostics for an attempt that did not complete: everything the guest logged lately.
   journalctl --boot --no-pager --output=short-monotonic --lines=800 >"$1/exchange-journal"
@@ -309,12 +313,7 @@ recover_fixture_runtime() { # DIR BINARY
     >"$1/recovery-state"
   if [[ ${attempt} =~ ^[0-9a-f]{32}$ ]]; then
     name="pigloros-attempt-${attempt}.service"
-    # A dead provider cannot retire the stop-post hold; systemd ends it at TimeoutStopUSec.
-    for _ in $(seq 1 90); do
-      systemctl list-units --all --type=service --no-legend --plain --full "${name}" >"$1/recovery-unit"
-      [[ -s "$1/recovery-unit" ]] || break
-      sleep 1
-    done
+    systemctl list-units --all --type=service --no-legend --plain --full "${name}" >"$1/recovery-unit"
     if [[ -e /sys/fs/cgroup/system.slice/${name} ]]; then
       stat --format='%i' "/sys/fs/cgroup/system.slice/${name}" >"$1/recovery-cgroup" || true
     fi
@@ -349,6 +348,11 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
   sha256sum "${launcher}" >"${dir}/launcher-sha256"
   readelf -hldW "${launcher}" >"${dir}/launcher-program-headers"
   : >"${dir}/start-stderr"
+  # Every case runs the same attempt identity, so a unit an earlier case left held would make this
+  # case's start collide with it; what the sweep finds goes to the collector's log, not the evidence.
+  systemctl list-units --all --no-legend --plain 'pigloros-attempt-*.service' >&2 || true
+  systemctl kill --kill-whom=all --signal=SIGKILL 'pigloros-attempt-*.service' || true
+  systemctl reset-failed 'pigloros-attempt-*.service' || true
   provision_runtime
   # The control FIFO lives on the guest's tmpfs, not on the 9p evidence share.
   mkfifo -m 0600 "${fifo}"
@@ -841,9 +845,10 @@ timeout 65 "${BASH}" -c "$(declare -f terminal_i13); terminal_i13 \"\$1\"" i13 "
 printf '%s\n' "${i13_status}" >terminal-i13-status
 # A timeout stops the inner shell before its EXIT trap runs, so the unit, the helper it holds and
 # the directory are removed here.
+systemctl kill --kill-whom=all --signal=SIGKILL 'piglor-i13-*.service' || true
 systemctl stop 'piglor-i13-*.service' || true
 systemctl reset-failed 'piglor-i13-*.service' || true
-rm -rf -- /run/piglor-i13.*
+rm -rf -- /run/piglor-i13.* || true
 
 # The provider conformance cases, each on its own staged installation.
 mkdir provider-cases

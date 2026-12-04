@@ -12,8 +12,9 @@ use tokio::time::timeout_at;
 use crate::{
     AdmittedAttempt, AttemptCgroupError, AttemptCleanupDeadlines, AttemptLimitEventSnapshot,
     BoundAttemptCgroup, CleanupBudget, KernelIdentity, KernelObservationError, LauncherFacts,
-    MainProcess, ReleaseOutcome, SystemdStopPostObservation, SystemdTransientUnitTransport,
-    SystemdUnitResultError, SystemdVerifiedStart, UnitCgroup, WorkUsage,
+    MainProcess, ObservedUnit, ReleaseOutcome, SystemdStopPostObservation,
+    SystemdTransientUnitTransport, SystemdUnitResultError, SystemdVerifiedStart, UnitCgroup,
+    WorkUsage,
 };
 
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
@@ -133,24 +134,11 @@ impl VerifiedTerminalHelper {
         self,
         cutoff: Instant,
     ) -> Result<TerminalSnapshot, TerminalCaptureError> {
-        let kernel = Arc::clone(&self.kernel);
         let observation = self.observation;
-        let (terminal, work_after) = kernel_read(cutoff, move || {
-            kernel.helper.verify_helper_executable(&kernel.launcher)?;
-            let (terminal, work_after) = kernel
-                .cgroup
-                .capture_terminal_events(observation.control_pid, || {
-                    kernel.work.as_ref().map(WorkUsage::observe).transpose()
-                })?;
-            Ok((terminal, work_after?))
-        })
-        .await?;
+        let (terminal, work_after) =
+            read_terminal_events(Arc::clone(&self.kernel), observation, cutoff).await?;
         self.recheck(cutoff).await?;
-        let checked_at = crate::launcher::clock::monotonic_ns()
-            .and_then(|time| {
-                NonZeroU64::new(time).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
-            })
-            .map_err(TerminalCaptureError::Clock)?;
+        let checked_at = checked_at()?;
         let kernel = self.kernel;
         let verified = Arc::clone(&kernel);
         kernel_read(cutoff, move || verified.check(observation)).await?;
@@ -235,22 +223,51 @@ pub(crate) async fn prove_empty(
     original: &BoundAttemptCgroup,
     cutoff: Instant,
 ) -> Result<(), TerminalCaptureError> {
-    let mut cgroup = original.retain_for_observation()?;
-    let poll = async {
-        loop {
-            let (observed, empty) = kernel_read(cutoff, move || {
-                let empty = cgroup.is_empty_except(None)?;
-                Ok((cgroup, empty))
-            })
-            .await?;
-            if empty {
-                return Ok(());
-            }
-            cgroup = observed;
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let cgroup = original.retain_for_observation()?;
+    by(cutoff, poll_empty(cgroup, cutoff)).await?
+}
+
+async fn poll_empty(
+    mut cgroup: BoundAttemptCgroup,
+    cutoff: Instant,
+) -> Result<(), TerminalCaptureError> {
+    loop {
+        let (observed, empty) = kernel_read(cutoff, move || {
+            let empty = cgroup.is_empty_except(None)?;
+            Ok((cgroup, empty))
+        })
+        .await?;
+        if empty {
+            return Ok(());
         }
-    };
-    by(cutoff, poll).await?
+        cgroup = observed;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn read_terminal_events(
+    kernel: Arc<TerminalKernel>,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<(AttemptLimitEventSnapshot, Option<WorkUsage>), TerminalCaptureError> {
+    kernel_read(cutoff, move || {
+        kernel.helper.verify_helper_executable(&kernel.launcher)?;
+        let (terminal, work_after) = kernel
+            .cgroup
+            .capture_terminal_events(observation.control_pid, || {
+                kernel.work.as_ref().map(WorkUsage::observe).transpose()
+            })?;
+        Ok((terminal, work_after?))
+    })
+    .await
+}
+
+fn checked_at() -> Result<NonZeroU64, TerminalCaptureError> {
+    crate::launcher::clock::monotonic_ns()
+        .and_then(|time| {
+            NonZeroU64::new(time).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+        })
+        .map_err(TerminalCaptureError::Clock)
 }
 
 impl SystemdTransientUnitTransport {
@@ -264,56 +281,14 @@ impl SystemdTransientUnitTransport {
         release: &ReleaseOutcome,
         cutoff: Instant,
     ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
-        let released = release
-            .released_observation()
-            .ok_or(TerminalCaptureError::ReleasedInvocation)?;
-        let original = released.observation();
-        let invocation = original.invocation_id();
-        let (device, inode) = cgroup.identity();
-        if Some(invocation) != cgroup.invocation_id()
-            || original.cgroup() != KernelIdentity::of(device, inode)?
-            || started.unit_name() != attempt.unit_name()
-        {
-            return Err(TerminalCaptureError::ReleasedInvocation);
-        }
-        if !released.main_has_exited()? {
+        let (released, invocation) = verify_release(started, cgroup, attempt, release)?;
+        let Some(observation) = self
+            .exited_stop_post(started, released, invocation, cutoff)
+            .await?
+        else {
             return Ok(None);
-        }
-        let stop_post = by(cutoff, self.read_stop_post(started, invocation)).await?;
-        let observation = match stop_post {
-            Ok(Some(observation)) => observation,
-            Ok(None) | Err(SystemdUnitResultError::MissingStopPostControlPid) => return Ok(None),
-            Err(error) => return Err(error.into()),
         };
-        let launcher = attempt.launcher().clone();
-        let kernel = loop {
-            let cgroup = cgroup.retain_for_observation()?;
-            let work = released
-                .work()
-                .map(File::try_clone)
-                .transpose()
-                .map_err(TerminalCaptureError::RetainWork)?;
-            let helper_launcher = launcher.clone();
-            let opened = kernel_read(cutoff, move || {
-                let helper =
-                    MainProcess::open_terminal_helper(observation.control_pid, &helper_launcher)?;
-                cgroup.require_sole_process(observation.control_pid)?;
-                Ok(Arc::new(TerminalKernel {
-                    launcher: helper_launcher,
-                    helper,
-                    cgroup,
-                    work,
-                }))
-            })
-            .await;
-            match opened {
-                Ok(kernel) => break kernel,
-                Err(TerminalCaptureError::Process(KernelObservationError::Executable)) => {
-                    by(cutoff, tokio::time::sleep(HELPER_EXEC_POLL)).await?;
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let kernel = open_helper_kernel(cgroup, released, attempt, observation, cutoff).await?;
         let verified = VerifiedTerminalHelper {
             manager: self.clone(),
             started: started.clone(),
@@ -324,6 +299,92 @@ impl SystemdTransientUnitTransport {
         verified.recheck(cutoff).await?;
         Ok(Some(verified))
     }
+
+    async fn exited_stop_post(
+        &self,
+        started: &SystemdVerifiedStart,
+        released: &ObservedUnit,
+        invocation: [u8; 16],
+        cutoff: Instant,
+    ) -> Result<Option<SystemdStopPostObservation>, TerminalCaptureError> {
+        if !released.main_has_exited()? {
+            return Ok(None);
+        }
+        let stop_post = by(cutoff, self.read_stop_post(started, invocation)).await?;
+        stop_post
+            .or_else(|error| {
+                matches!(error, SystemdUnitResultError::MissingStopPostControlPid)
+                    .then_some(None)
+                    .ok_or(error)
+            })
+            .map_err(Into::into)
+    }
+}
+
+fn verify_release<'a>(
+    started: &SystemdVerifiedStart,
+    cgroup: &BoundAttemptCgroup,
+    attempt: &AdmittedAttempt,
+    release: &'a ReleaseOutcome,
+) -> Result<(&'a ObservedUnit, [u8; 16]), TerminalCaptureError> {
+    let released = release
+        .released_observation()
+        .ok_or(TerminalCaptureError::ReleasedInvocation)?;
+    let original = released.observation();
+    let invocation = original.invocation_id();
+    let (device, inode) = cgroup.identity();
+    if Some(invocation) != cgroup.invocation_id()
+        || original.cgroup() != KernelIdentity::of(device, inode)?
+        || started.unit_name() != attempt.unit_name()
+    {
+        return Err(TerminalCaptureError::ReleasedInvocation);
+    }
+    Ok((released, invocation))
+}
+
+async fn open_helper_kernel(
+    cgroup: &BoundAttemptCgroup,
+    released: &ObservedUnit,
+    attempt: &AdmittedAttempt,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<Arc<TerminalKernel>, TerminalCaptureError> {
+    loop {
+        let opened = open_helper_once(cgroup, released, attempt, observation, cutoff).await;
+        match opened {
+            Err(TerminalCaptureError::Process(KernelObservationError::Executable)) => {
+                by(cutoff, tokio::time::sleep(HELPER_EXEC_POLL)).await?;
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn open_helper_once(
+    cgroup: &BoundAttemptCgroup,
+    released: &ObservedUnit,
+    attempt: &AdmittedAttempt,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<Arc<TerminalKernel>, TerminalCaptureError> {
+    let cgroup = cgroup.retain_for_observation()?;
+    let work = released
+        .work()
+        .map(File::try_clone)
+        .transpose()
+        .map_err(TerminalCaptureError::RetainWork)?;
+    let launcher = attempt.launcher().clone();
+    kernel_read(cutoff, move || {
+        let helper = MainProcess::open_terminal_helper(observation.control_pid, &launcher)?;
+        cgroup.require_sole_process(observation.control_pid)?;
+        Ok(Arc::new(TerminalKernel {
+            launcher,
+            helper,
+            cgroup,
+            work,
+        }))
+    })
+    .await
 }
 
 async fn kernel_read<T: Send + 'static>(
