@@ -33,7 +33,7 @@ use rustix::fs::{
 use zeroize::Zeroizing;
 
 use super::{
-    begin_immediate_sql, finish_immediate_transaction, finish_transaction, parse_timeline_id,
+    finish_immediate_transaction, finish_transaction, immediate_begin_sql, parse_timeline_id,
     sqlite_load_key_registry, CoreError, PublishedRecipientExportV1,
     RecipientExportDecryptionErrorV1, RecipientExportPublicationErrorV1, RecipientExportRequestV1,
     SqliteRollbackOnDrop, SqliteStore,
@@ -733,7 +733,7 @@ impl SqliteStore {
     ) -> Result<RecipientKeyDescriptorV1, CoreError> {
         let owner_id = recipient_owner_id_from_grantee(owner.grantee_id).map_err(storage_error)?;
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = (|| {
             validate_owner_directory(owner)?;
@@ -794,7 +794,7 @@ impl SqliteStore {
         owner: &RecipientKeyOwnerV1,
     ) -> Result<Vec<RecipientKeyDescriptorV1>, CoreError> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = validate_owner_directory(owner)
             .and_then(|()| ensure_recipient_custody_tables(&self.conn))
@@ -896,7 +896,7 @@ impl SqliteStore {
             })
             .and_then(|()| {
                 connection
-                    .execute_batch(begin_immediate_sql())
+                    .execute_batch(immediate_begin_sql())
                     .map_err(|_| RECIPIENT_REGISTRY_UNAVAILABLE)
             })
             .and_then(|()| {
@@ -1109,7 +1109,7 @@ impl SqliteStore {
         self.recover_recipient_exports_under_writer(owner)?;
         let export_id = self.reserve_recipient_export_id(owner)?;
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let (mut registry, identity, registered_digest, logical_head) = match self
             .pre_authorize_recipient_export_publication(
@@ -1318,7 +1318,7 @@ impl SqliteStore {
         owner: &RecipientKeyOwnerV1,
     ) -> Result<[u8; 16], RecipientExportPublicationErrorV1> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = (|| -> Result<[u8; 16], RecipientExportPublicationErrorV1> {
             validate_owner_directory(owner)?;
@@ -1355,7 +1355,7 @@ impl SqliteStore {
         owner: &RecipientKeyOwnerV1,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result =
             (|| -> Result<RecipientExportRecoveryProgressV1, RecipientExportPublicationErrorV1> {
@@ -1606,7 +1606,7 @@ impl SqliteStore {
                     epoch,
                 );
                 self.conn
-                    .execute_batch(begin_immediate_sql())
+                    .execute_batch(immediate_begin_sql())
                     .map_err(storage_error)
                     .and_then(|()| ensure_recipient_custody_tables(&self.conn))
                     .and_then(|()| claim_recipient_custody_directory(&self.conn, owner))
@@ -1660,7 +1660,7 @@ impl SqliteStore {
     ) -> Result<(), CoreError> {
         let result = self
             .conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)
             .and_then(|()| ensure_recipient_custody_tables(&self.conn))
             .and_then(|()| claim_recipient_custody_directory(&self.conn, owner))
@@ -4384,7 +4384,7 @@ mod tests {
                             .map_err(storage_error)
                             .and_then(|()| {
                                 connection
-                                    .execute_batch(begin_immediate_sql())
+                                    .execute_batch(immediate_begin_sql())
                                     .map_err(storage_error)
                             })
                     });

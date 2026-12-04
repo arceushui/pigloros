@@ -570,7 +570,7 @@ fn configure(conn: &Connection) -> bool {
 }
 
 fn begin(conn: &Connection) -> Result<(), StepV1> {
-    conn.execute_batch(super::begin_immediate_sql())
+    conn.execute_batch(super::immediate_begin_sql())
         .map_err(|_| StepV1::Refuse(OwnerStoreBindingErrorV1::Unavailable))
 }
 

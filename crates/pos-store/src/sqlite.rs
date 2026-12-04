@@ -5967,7 +5967,7 @@ impl KeyRegistryHistoricalDecryptionPortV1 for SqliteStore {
             .validate_historical_decryption()
             .and_then(|()| {
                 connection
-                    .execute_batch(begin_immediate_sql())
+                    .execute_batch(immediate_begin_sql())
                     .map_err(|_| KeyRegistryErrorV1::RegistryUnavailable)
             })
             .and_then(|()| {
@@ -6008,7 +6008,7 @@ impl SqliteStore {
         ) -> Result<pos_core::Signature, CoreError>,
     ) -> Result<Event, CoreError> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(|error| CoreError::Storage(error.to_string()))?;
         let prepared = (|| {
             let persisted = self.load_key_registry().and_then(|registry| {
@@ -6143,7 +6143,7 @@ impl SqliteStore {
                     if own_tx {
                         store
                             .conn
-                            .execute_batch(begin_immediate_sql())
+                            .execute_batch(immediate_begin_sql())
                             .map_err(Self::into_storage_error)?;
                     }
                     let applied = store
@@ -7186,7 +7186,7 @@ impl EventStore for SqliteStore {
             // Single transaction so create+append is all-or-nothing for concurrent readers.
             store
                 .conn
-                .execute_batch(begin_immediate_sql())
+                .execute_batch(immediate_begin_sql())
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
             let expected_id = meta.id;
             let result = (|| {
@@ -10371,7 +10371,7 @@ impl ErasureInventoryPersistencePortV1 for SqliteStore {
         }
         connections
             .interval
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)?;
         connections.begin_reader_snapshot()?;
         let observed = connections.observed_data_version()?;
@@ -10556,7 +10556,7 @@ impl SqliteStore {
         self.ensure_host_transition_permit(permit)
             .map_err(|_| ErasureErrorV1::ProvenanceMissing)?;
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(map_erasure_receipt_failure)?;
         let result = (|| {
             let recovery_proof = admission.recovery_proof()?;
@@ -11295,7 +11295,7 @@ impl ErasurePersistencePortV1 for SqliteStore {
         object: PreparedErasureRecoveryErrorV1,
     ) -> Result<(), ErasureErrorV1> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)?;
         let result = apply_sqlite_recovery_error(&self.conn, &object);
         finish_erasure_transaction(&self.conn, result)
@@ -11305,7 +11305,7 @@ impl ErasurePersistencePortV1 for SqliteStore {
         mutation: PreparedErasureCasV1,
     ) -> Result<ErasureCasOutcomeV1, ErasureErrorV1> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)?;
         let result = apply_sqlite_erasure_cas(&self.conn, &mutation);
         let result = finish_erasure_transaction(&self.conn, result);
@@ -11733,7 +11733,7 @@ fn finish_erasure_transaction<T>(
 }
 
 #[cfg(test)]
-fn begin_immediate_sql() -> &'static str {
+fn immediate_begin_sql() -> &'static str {
     if FAIL_BEGIN_IMMEDIATE.with(std::cell::Cell::get) {
         return "SELECT RAISE(ABORT, 'begin fault')";
     }
@@ -11741,7 +11741,7 @@ fn begin_immediate_sql() -> &'static str {
 }
 
 #[cfg(not(test))]
-const fn begin_immediate_sql() -> &'static str {
+const fn immediate_begin_sql() -> &'static str {
     "BEGIN IMMEDIATE"
 }
 
@@ -11757,7 +11757,7 @@ enum SqliteImmediateScopeV1 {
 fn begin_immediate_scope(connection: &Connection) -> Result<SqliteImmediateScopeV1, CoreError> {
     if connection.is_autocommit() {
         connection
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(|error| CoreError::Storage(error.to_string()))?;
         Ok(SqliteImmediateScopeV1::Transaction)
     } else {
@@ -12460,7 +12460,7 @@ impl ForkEventProvenanceAuthorityPortV1 for SqliteStore {
         self.require_live_fork_event_session(session)
             .and_then(|()| {
                 self.conn
-                    .execute_batch(begin_immediate_sql())
+                    .execute_batch(immediate_begin_sql())
                     .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)
             })
             .and_then(|()| {
