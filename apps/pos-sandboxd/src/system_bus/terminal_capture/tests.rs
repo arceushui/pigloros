@@ -190,6 +190,8 @@ impl Service {
                 && self.phase.timeout_after_settle.load(Ordering::Acquire))
     }
 }
+// Keep the fixture's D-Bus tuple independent so a client-side readback type
+// change cannot also change the mock server's property signature.
 type CommandReadback = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Service")]

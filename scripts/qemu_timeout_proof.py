@@ -106,6 +106,8 @@ def _service(value: CborValue, label: str) -> tuple[int, int, int]:
 
 def _profile(value: CborValue) -> None:
     actual = _array(value, 8, "timeout profile")
+    # Type, ExitType, NotifyAccess, Restart, RuntimeRandomizedExtraUSec,
+    # TimeoutStopFailureMode, followed by two defaults not named in the profile.
     expected = ("exec", "main", "none", "no", 0, "terminate", False, False)
     if any(
         type(fact) is not type(literal) or fact != literal
