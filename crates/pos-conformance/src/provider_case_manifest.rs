@@ -9,7 +9,8 @@
 //! Each case names its runner, which tells the guest what it needs besides
 //! the adapter: `single-execute` runs one attempt, `control` also acts on it
 //! (cancel, revoke, broker crash), `admission` is refused before any attempt,
-//! and `concurrent` runs several attempts at once.
+//! and `concurrent` runs several attempts at once. A `control` or `admission`
+//! case also names its `act`, which its report must show as delivered.
 
 use serde_json::{json, Value};
 
@@ -46,6 +47,32 @@ const fn runner(case: ProviderConformanceCase) -> &'static str {
         | ProviderConformanceCase::MissingHostFeature => "admission",
         ProviderConformanceCase::ConcurrentAttempts => "concurrent",
     }
+}
+
+/// What a case does besides run its adapter: the control act it delivers, or
+/// the admission fixture it stages. The guest report must show the act.
+const ACTS: [(ProviderConformanceCase, &str); 6] = [
+    (
+        ProviderConformanceCase::CancelBeforeRelease,
+        "cancel-before-release",
+    ),
+    (ProviderConformanceCase::CancelWhileRunning, "cancel"),
+    (ProviderConformanceCase::RevokedWhileRunning, "revoke"),
+    (ProviderConformanceCase::BrokerCrashRecovery, "broker-kill"),
+    (
+        ProviderConformanceCase::RevokedBeforeAdmission,
+        "revoke-fixture",
+    ),
+    (
+        ProviderConformanceCase::MissingHostFeature,
+        "missing-feature",
+    ),
+];
+
+fn act(case: ProviderConformanceCase) -> Option<&'static str> {
+    ACTS.iter()
+        .find(|(acting, _)| *acting == case)
+        .map(|(_, name)| *name)
 }
 
 /// The wire name of an SPY1 outcome: the name the guest report must print. The names
@@ -144,6 +171,7 @@ fn expectation(outcome: ExpectedPublicOutcome) -> Value {
 
 fn entry(case: ProviderConformanceCase) -> Value {
     json!({
+        "act": act(case),
         "arguments": case.adapter_plan().arguments(),
         "attempts": case.attempts(),
         "expect": expectation(case.expectation()),

@@ -16,7 +16,7 @@ use std::{
 use ciborium::Value;
 
 use crate::{
-    consent_authority::{ConsentAuthorityOriginV1, QuarantineLatch},
+    consent_authority::{ConsentAuthorityOriginV1, ConsentAuthorityStateV1, QuarantineLatch},
     consent_policy::ConsentGrantPolicyV1,
     erasure::ErasureReplayClaimV1,
     event::{CanonicalBytes, Kind},
@@ -86,6 +86,8 @@ pub enum ConsentCodecError {
     HistoryTooLong { count: usize },
     #[error("consent event coordinates do not match the durable payload")]
     HistoryCoordinateMismatch,
+    #[error("consent authority quarantined")]
+    Quarantined,
 }
 
 /// Errors returned by `ConsentGate::check_consent`.
@@ -95,6 +97,8 @@ pub enum ConsentError {
     NoConsent,
     #[error("consent has been revoked (fence_seq exceeded)")]
     Revoked,
+    #[error("consent authority quarantined")]
+    Quarantined,
     #[error("consent grant has expired")]
     Expired,
     #[error("consent grant does not cover the requested event modality")]
@@ -931,10 +935,10 @@ impl ConsentAuthority {
         Self::with_origin(ConsentAuthorityOriginV1::Unshared)
     }
 
-    /// Create a host-owned authority with an explicit origin (ADR-137 L8).
+    /// Create a host-owned authority with an explicit origin.
     ///
-    /// Nothing yet ties a `Leased` origin to a held lease, so a caller can
-    /// forge one; activation (#1438) must restrict this constructor.
+    /// A `Leased` origin needs a lease generation, which only test-support
+    /// builds can construct.
     #[must_use]
     pub fn with_origin(origin: ConsentAuthorityOriginV1) -> Self {
         Self {
@@ -945,12 +949,41 @@ impl ConsentAuthority {
         }
     }
 
-    /// Issue the opaque permit required by the dedicated consent append port.
-    ///
-    /// This does not check the quarantine latch and cannot refuse; use
-    /// [`Self::serving_append_permit`] wherever the authority may be fenced.
+    /// Create a host-owned authority together with its append permit.
     #[must_use]
-    pub const fn append_permit(&self) -> ConsentAppendPermit {
+    pub fn new_with_permit() -> (Self, ConsentAppendPermit) {
+        let authority = Self::new();
+        let permit = authority.mint_append_permit();
+        (authority, permit)
+    }
+
+    fn admit_restore(&self, count: usize) -> Result<(), ConsentCodecError> {
+        if self.state() == ConsentAuthorityStateV1::Quarantined {
+            return Err(ConsentCodecError::Quarantined);
+        }
+        if count > MAX_CONSENT_HISTORY_EVENTS {
+            return Err(ConsentCodecError::HistoryTooLong { count });
+        }
+        Ok(())
+    }
+
+    fn serving<T>(&self, outcome: Result<T, ConsentError>) -> Result<T, ConsentError> {
+        match self.state() {
+            ConsentAuthorityStateV1::Serving => outcome,
+            ConsentAuthorityStateV1::Quarantined => Err(ConsentError::Quarantined),
+        }
+    }
+
+    fn refuse_if_quarantined(&self) -> Result<(), ConsentError> {
+        self.serving(Ok(()))
+    }
+
+    /// Mint the opaque permit required by the dedicated consent append port.
+    ///
+    /// Only [`Self::serving_append_permit`] and [`Self::new_with_permit`] call
+    /// this; the first refuses a quarantined authority and the second mints from
+    /// a fresh serving one, so a quarantined authority never mints one.
+    pub(crate) const fn mint_append_permit(&self) -> ConsentAppendPermit {
         ConsentAppendPermit {
             authority_id: self.authority_id,
             origin: self.origin,
@@ -986,7 +1019,7 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         revocation: &ConsentRevokedV1,
     ) -> Result<(), ConsentError> {
-        self.validate_revocation_with_timeline(timeline_id, revocation)
+        self.serving(self.validate_revocation_with_timeline(timeline_id, revocation))
     }
 
     /// Reserve a durable revocation and fence protected appends immediately.
@@ -1001,6 +1034,15 @@ impl ConsentAuthority {
     /// Returns [`ConsentError::NoConsent`] when the session is absent and
     /// [`ConsentError::Revoked`] when another revocation already fenced it.
     pub fn begin_revocation_on_timeline(
+        &self,
+        timeline_id: TimelineId,
+        revocation: &ConsentRevokedV1,
+    ) -> Result<ConsentRevocationReservation, ConsentError> {
+        self.refuse_if_quarantined()?;
+        self.reserve_revocation(timeline_id, revocation)
+    }
+
+    fn reserve_revocation(
         &self,
         timeline_id: TimelineId,
         revocation: &ConsentRevokedV1,
@@ -1147,7 +1189,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
-        self.validate_with_timeline(timeline_id, token, timeline_head, now_secs)
+        self.serving(self.validate_with_timeline(timeline_id, token, timeline_head, now_secs))
     }
 
     /// Validate the active location authority for a subject when an ingress
@@ -1168,7 +1210,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
-        Self::validate_location_subject_in_sessions(
+        self.serving(Self::validate_location_subject_in_sessions(
             &self
                 .active
                 .lock()
@@ -1177,7 +1219,7 @@ impl ConsentAuthority {
             subject_id,
             timeline_head,
             now_secs,
-        )
+        ))
     }
 
     fn validate_location_subject_in_sessions(
@@ -1281,11 +1323,7 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         entries: &[ConsentHistoryEntry<'_>],
     ) -> Result<(), ConsentCodecError> {
-        if entries.len() > MAX_CONSENT_HISTORY_EVENTS {
-            return Err(ConsentCodecError::HistoryTooLong {
-                count: entries.len(),
-            });
-        }
+        self.admit_restore(entries.len())?;
         let decoded = entries
             .iter()
             .filter_map(|entry| decode_history_entry(entry).transpose())
@@ -1886,6 +1924,74 @@ mod tests {
         assert_eq!(
             authority.validate_location_subject_on_timeline(timeline, EntityId::new(), 0, 0,),
             Err(ConsentError::NoConsent)
+        );
+    }
+
+    fn quarantine_fixture() -> (
+        ConsentAuthority,
+        ConsentGrantedV1,
+        TimelineId,
+        ConsentCapabilityToken,
+    ) {
+        let authority = ConsentAuthority::new();
+        let grant = sample_granted();
+        let (timeline, token) = record_test_grant(&authority, &grant);
+        (authority, grant, timeline, token)
+    }
+
+    #[test]
+    fn a_serving_authority_validates_and_reserves() {
+        let (authority, grant, timeline, token) = quarantine_fixture();
+        assert_eq!(
+            authority.validate_on_timeline(timeline, &token, 0, 0),
+            Ok(())
+        );
+        assert_eq!(
+            authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0),
+            Ok(())
+        );
+        let revocation = sample_revoked(&grant);
+        assert_eq!(
+            authority.validate_revocation_on_timeline(timeline, &revocation),
+            Ok(())
+        );
+        assert!(authority
+            .begin_revocation_on_timeline(timeline, &revocation)
+            .is_ok());
+        assert_eq!(authority.restore_from_history(timeline, &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_quarantined_authority_refuses_validation() {
+        let (authority, grant, timeline, token) = quarantine_fixture();
+        authority.quarantine();
+        assert_eq!(
+            authority.validate_on_timeline(timeline, &token, 0, 0),
+            Err(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0),
+            Err(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.validate_revocation_on_timeline(timeline, &sample_revoked(&grant)),
+            Err(ConsentError::Quarantined)
+        );
+    }
+
+    #[test]
+    fn a_quarantined_authority_refuses_reservation_and_restore() {
+        let (authority, grant, timeline, _) = quarantine_fixture();
+        authority.quarantine();
+        assert_eq!(
+            authority
+                .begin_revocation_on_timeline(timeline, &sample_revoked(&grant))
+                .err(),
+            Some(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.restore_from_history(timeline, &[]),
+            Err(ConsentCodecError::Quarantined)
         );
     }
 
@@ -3854,5 +3960,7 @@ mod tests {
             .is_empty());
         assert!(!ConsentError::RetentionNotPermitted.to_string().is_empty());
         assert!(!ConsentError::ConsentEventsForbidden.to_string().is_empty());
+        assert!(!ConsentError::Quarantined.to_string().is_empty());
+        assert!(!ConsentCodecError::Quarantined.to_string().is_empty());
     }
 }

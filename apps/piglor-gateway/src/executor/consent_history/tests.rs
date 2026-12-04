@@ -53,7 +53,7 @@ async fn host_read(
     timeline_of: fn(TimelineId) -> TimelineId,
 ) -> TestResult<Read> {
     let (host, timeline, _directory) = sqlite_host(owner)?;
-    let permit = ConsentAuthority::new().append_permit();
+    let permit = ConsentAuthority::new_with_permit().1;
     let executor = StoreExecutor::new_with_erasure_host(host, permit)?;
     let read = executor
         .read_consent_history(timeline_of(timeline), bounds())
@@ -104,7 +104,7 @@ fn memory_grant_ledger() -> TestResult<Ledger<MemoryStore>> {
 
 fn variant_executor(gateway_store: bool, store: MemoryStore) -> StoreExecutor {
     if gateway_store {
-        let permit = ConsentAuthority::new().append_permit();
+        let permit = ConsentAuthority::new_with_permit().1;
         StoreExecutor::new_with_geo_location_admission(store, permit)
     } else {
         StoreExecutor::new(Box::new(store))

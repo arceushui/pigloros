@@ -8,6 +8,7 @@ mod local_lifecycle;
 mod local_owner;
 #[cfg(target_os = "linux")]
 mod local_projection;
+mod revision_fence;
 mod signed_range_read;
 mod subject_export_reads;
 mod world_replay_read;
@@ -842,6 +843,18 @@ pub(crate) trait LocalErasurePreparationV1: Send + Sync {
         view: &dyn ErasureAuthorityReadViewV1,
         state: &ErasureVerifiedStateV1,
     ) -> bool;
+
+    /// The `ERSUB1` subject of `actor` under the Local Principal this view
+    /// installs.
+    ///
+    /// # Errors
+    /// `Unauthorized` when the view holds no Local Principal root grant the
+    /// authority would admit.
+    fn actor_subject(
+        &self,
+        view: &dyn ErasureAuthorityReadViewV1,
+        actor: EntityId,
+    ) -> Result<ErasureReferenceV1, ErasureErrorV1>;
 }
 
 /// What the Local freeze of one request needs (ADR-136 §5; owner decision
@@ -1984,6 +1997,13 @@ impl OwnedErasureStoreV1 {
         match self {
             Self::Standard(store) => store.as_mut(),
             Self::Gateway(store) => store.as_mut(),
+        }
+    }
+
+    fn host_store_ref(&self) -> &dyn ErasureHostStore {
+        match self {
+            Self::Standard(store) => store.as_ref(),
+            Self::Gateway(store) => store.as_ref(),
         }
     }
 
@@ -5254,6 +5274,10 @@ impl ErasureCommandSenderV1<'_> {
     /// Gateway-managed revisions and nothing else; the borrow cannot outlive
     /// the closure. Revisions live outside every Timeline, so no Timeline
     /// erasure fence applies; the sender's generation still must be current.
+    /// On a host with a Local erasure composition, a commit of a subject
+    /// that one of its erasure requests holds at or past the access freeze
+    /// is refused with `SubjectFrozen`, and with `Unavailable` when that
+    /// cannot be read.
     ///
     /// # Errors
     /// Returns a payload-free host error for a stale or unavailable sender.
@@ -5262,8 +5286,8 @@ impl ErasureCommandSenderV1<'_> {
         operation: impl FnOnce(&mut dyn pos_core::GatewayRevisionPortV1) -> T,
     ) -> Result<T, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation).map(|()| {
-            let port: &mut dyn pos_core::GatewayRevisionPortV1 = self.host.store.host_store();
-            operation(port)
+            let mut port = revision_fence::FencedRevisionPortV1 { sender: self };
+            operation(&mut port)
         })
     }
 
@@ -10556,9 +10580,12 @@ mod tests {
         fault_store_with_control(fault).0
     }
 
-    /// A Local preparation the projection never asks: it refuses everything.
+    /// A Local preparation that refuses everything, except that with a
+    /// `subject` it names that subject for every actor and holds it.
     #[cfg(target_os = "linux")]
-    struct RefusingPreparationV1;
+    struct RefusingPreparationV1 {
+        subject: Option<ErasureReferenceV1>,
+    }
 
     #[cfg(target_os = "linux")]
     impl LocalErasurePreparationV1 for RefusingPreparationV1 {
@@ -10614,24 +10641,26 @@ mod tests {
             _view: &dyn ErasureAuthorityReadViewV1,
             _state: &ErasureVerifiedStateV1,
         ) -> bool {
-            false
+            self.subject.is_some()
+        }
+
+        fn actor_subject(
+            &self,
+            _view: &dyn ErasureAuthorityReadViewV1,
+            _actor: EntityId,
+        ) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+            self.subject.ok_or(ErasureErrorV1::Unauthorized)
         }
     }
 
-    /// The `getErasure` projection of one Local request on a host over a
-    /// fault store in `fault`: the request of `principal` as `actor` is
-    /// submitted and rejected through the coordinator, its ELADM1 retained
-    /// and a Local submission binding installed, so the projection reads
-    /// every part before the store's redaction generation.
+    /// The ERQ1 of the Local request that [`rejected_local_host`] rejects.
     #[cfg(target_os = "linux")]
-    fn local_projection_under(
-        fault: FaultModeV1,
-    ) -> Result<Option<LocalErasureProjectionV1>, ErasureHostErrorV1> {
-        let principal = PrincipalRefV1::try_new([69; 16], "projection.local")
-            .map_err(|_| ErasureHostErrorV1::AuthorizationDenied)?;
-        let actor = EntityId::new();
-        let erasure_id = ulid::Ulid::from_bytes([70; 16]);
-        let request = local_principal_reference(&principal)
+    fn local_request(
+        principal: &PrincipalRefV1,
+        actor: EntityId,
+        erasure_id: ulid::Ulid,
+    ) -> Result<ErasureRequestV1, ErasureHostErrorV1> {
+        local_principal_reference(principal)
             .and_then(|principal_ref| local_erasure_subject_v1(principal_ref, actor))
             .and_then(|subject| {
                 local_erasure_request_v1(erasure_id).map(|request| (subject, request))
@@ -10650,23 +10679,37 @@ mod tests {
                     provenance: reference(7),
                 })
             })
+            .map_err(map_erasure_error)
+    }
+
+    /// Submit and reject `request` through the coordinator over `store`.
+    #[cfg(target_os = "linux")]
+    fn reject_through_coordinator(
+        store: &mut FaultStoreV1,
+        authority: &RejectedCoordinatorAuthorityV1,
+        request: &ErasureRequestV1,
+    ) -> Result<(), ErasureHostErrorV1> {
+        let port = HostedCoordinatorPortV1::new(
+            store,
+            authority,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        );
+        let mut coordinator = ErasureCoordinatorStateMachineV1::new(port, reference(30));
+        coordinator
+            .submit(request.clone(), request.provenance())
             .map_err(map_erasure_error)?;
-        let mut store = fault_store(fault);
-        let authority = Arc::new(RejectedCoordinatorAuthorityV1::default());
-        {
-            let port = HostedCoordinatorPortV1::new(
-                &mut store,
-                authority.as_ref(),
-                ErasureRecoveryLimitsV1::compiled_maximum(),
-            );
-            let mut coordinator = ErasureCoordinatorStateMachineV1::new(port, reference(30));
-            coordinator
-                .submit(request.clone(), request.provenance())
-                .map_err(map_erasure_error)?;
-            coordinator
-                .reject(request.reference(), reference(31))
-                .map_err(map_erasure_error)?;
-        }
+        coordinator
+            .reject(request.reference(), reference(31))
+            .map(|_| ())
+            .map_err(map_erasure_error)
+    }
+
+    /// Retain the ELADM1 of `request` in `store`.
+    #[cfg(target_os = "linux")]
+    fn retain_admission(
+        store: &mut FaultStoreV1,
+        request: &ErasureRequestV1,
+    ) -> Result<(), ErasureHostErrorV1> {
         LocalErasureAdmissionV1 {
             request: request.reference(),
             trust: reference(71),
@@ -10677,23 +10720,311 @@ mod tests {
         .and_then(|eladm1| {
             store.retain_erasure_object(&eladm1, ERASURE_RETAINED_OBJECT_MAX_BYTES_V1)
         })
-        .map_err(map_erasure_error)?;
+        .map(|_| ())
+        .map_err(map_erasure_error)
+    }
+
+    /// `store` bound to a Gateway mode, so a revision commit is admitted.
+    #[cfg(target_os = "linux")]
+    fn mode_bound(mut store: FaultStoreV1) -> Result<FaultStoreV1, ErasureHostErrorV1> {
+        let profile = pos_core::GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [1; 32])
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        let permit = pos_core::GatewayModeBindingHostV1::new().authorize_bind(profile);
+        pos_core::GatewayModeBindingPortV1::bind_empty_store_mode(&mut store, permit)
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        Ok(store)
+    }
+
+    /// A host over a fault store in `fault` whose inventory holds `request`
+    /// submitted and rejected through the coordinator, its ELADM1 retained,
+    /// with no Local submission binding.
+    #[cfg(target_os = "linux")]
+    fn rejected_local_host(
+        fault: FaultModeV1,
+        request: &ErasureRequestV1,
+    ) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
+        let mut store = mode_bound(fault_store(fault))?;
+        let authority = Arc::new(RejectedCoordinatorAuthorityV1::default());
+        reject_through_coordinator(&mut store, authority.as_ref(), request)?;
+        retain_admission(&mut store, request)?;
         let mut host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         host.authority = Some(authority);
         host.coordinator = Some(reference(30));
         host.install_inventory_from_coordinator(4)?;
+        Ok(host)
+    }
+
+    /// Bind a Local submission whose preparation is `preparation`.
+    #[cfg(target_os = "linux")]
+    fn bind_local(host: &mut ErasureExecutionHostV1, preparation: RefusingPreparationV1) {
         host.local_submission = Some(LocalErasureSubmissionBindingV1 {
             principal_grant: Hash::from_bytes([73; 32]),
             authority_timeline: TimelineId::new(),
             authority_registry_digest: reference(74),
             policy: reference(75),
             store_request_reserve: 1,
-            preparation: Arc::new(RefusingPreparationV1),
+            preparation: Arc::new(preparation),
             trust: reference(71),
             owners: Vec::new(),
         });
+    }
+
+    /// The `getErasure` projection of one Local request on a host over a
+    /// fault store in `fault`: the request of `principal` as `actor` is
+    /// submitted and rejected through the coordinator, its ELADM1 retained
+    /// and a Local submission binding installed, so the projection reads
+    /// every part before the store's redaction generation.
+    #[cfg(target_os = "linux")]
+    fn local_projection_under(
+        fault: FaultModeV1,
+    ) -> Result<Option<LocalErasureProjectionV1>, ErasureHostErrorV1> {
+        let principal = PrincipalRefV1::try_new([69; 16], "projection.local")
+            .map_err(|_| ErasureHostErrorV1::AuthorizationDenied)?;
+        let actor = EntityId::new();
+        let erasure_id = ulid::Ulid::from_bytes([70; 16]);
+        let request = local_request(&principal, actor, erasure_id)?;
+        let mut host = rejected_local_host(fault, &request)?;
+        bind_local(&mut host, RefusingPreparationV1 { subject: None });
         let mut sender = host.command_sender()?;
         sender.local_erasure_projection(&principal, actor, erasure_id)
+    }
+
+    /// The draft of a revision of `subject`.
+    #[cfg(target_os = "linux")]
+    fn revision_draft(
+        subject: EntityId,
+    ) -> Result<pos_core::GatewayRevisionDraftV1, pos_core::GatewayRevisionErrorV1> {
+        pos_core::GatewayRevisionDraftV1::try_new(
+            pos_core::GatewayRevisionIdempotencyV1::new(
+                [9; 16],
+                pos_core::GatewayRevisionKindV1::Preference,
+                [2; 32],
+                [3; 32],
+            ),
+            [4; 16],
+            None,
+            subject,
+            [5; 32],
+            vec![6],
+        )
+    }
+
+    /// The key the first commit of [`revision_draft`] lands at.
+    #[cfg(target_os = "linux")]
+    fn revision_key() -> pos_core::GatewayRevisionKeyV1 {
+        pos_core::GatewayRevisionKeyV1::new(
+            pos_core::GatewayRevisionKindV1::Preference,
+            [4; 16],
+            std::num::NonZeroU64::MIN,
+        )
+    }
+
+    /// Commit [`revision_draft`] of `subject` through the host's port.
+    #[cfg(target_os = "linux")]
+    fn commit_revision_of(
+        host: &mut ErasureExecutionHostV1,
+        subject: EntityId,
+    ) -> Result<Result<(), pos_core::GatewayRevisionErrorV1>, Box<dyn std::error::Error>> {
+        let draft = revision_draft(subject)?;
+        Ok(host
+            .command_sender()?
+            .with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?)
+    }
+
+    /// What the host's port loads at [`revision_key`] and lists for
+    /// `subject`.
+    #[cfg(target_os = "linux")]
+    fn reads_of_revision(
+        host: &mut ErasureExecutionHostV1,
+        subject: EntityId,
+    ) -> Result<(bool, Vec<pos_core::GatewayRevisionKeyV1>), Box<dyn std::error::Error>> {
+        Ok(host.command_sender()?.with_gateway_revisions(|port| {
+            (
+                matches!(port.load_gateway_revision(revision_key()), Ok(Some(_))),
+                port.gateway_revisions_of_subject(subject, 8)
+                    .unwrap_or_default(),
+            )
+        })?)
+    }
+
+    /// The rejected Local request the revision fence tests install, and the
+    /// actor whose subject it names.
+    #[cfg(target_os = "linux")]
+    fn fixture_request() -> Result<(ErasureRequestV1, EntityId), ErasureHostErrorV1> {
+        let principal = PrincipalRefV1::try_new([69; 16], "projection.local")
+            .map_err(|_| ErasureHostErrorV1::AuthorizationDenied)?;
+        let actor = EntityId::new();
+        local_request(&principal, actor, ulid::Ulid::from_bytes([70; 16]))
+            .map(|request| (request, actor))
+    }
+
+    /// A host holding the fixture request, onto which `actor` commits a
+    /// revision before a Local composition binds a preparation that holds the
+    /// subject when `holds`, and cannot name it otherwise.
+    #[cfg(target_os = "linux")]
+    fn host_fenced_after_a_commit(
+        holds: bool,
+    ) -> Result<(ErasureExecutionHostV1, EntityId), Box<dyn std::error::Error>> {
+        let (request, actor) = fixture_request()?;
+        let mut host = rejected_local_host(FaultModeV1::Passthrough, &request)?;
+        assert_eq!(commit_revision_of(&mut host, actor)?, Ok(()));
+        let subject = holds.then(|| request.subject());
+        bind_local(&mut host, RefusingPreparationV1 { subject });
+        Ok((host, actor))
+    }
+
+    /// A revision commit on a host whose Local composition cannot name the
+    /// subject fails closed with `Unavailable`; a load is not fenced.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_revision_commit_fails_closed_when_the_fence_cannot_be_read(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut host, actor) = host_fenced_after_a_commit(false)?;
+        assert_eq!(
+            commit_revision_of(&mut host, actor)?,
+            Err(pos_core::GatewayRevisionErrorV1::Unavailable)
+        );
+        let (loaded, _) = reads_of_revision(&mut host, actor)?;
+        assert!(loaded);
+        Ok(())
+    }
+
+    /// While the subject is frozen, a replay of a revision committed before
+    /// the freeze is refused, and the revision stays loadable and listed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_frozen_subject_keeps_its_prior_revision_readable() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut host, actor) = host_fenced_after_a_commit(true)?;
+        assert_eq!(
+            commit_revision_of(&mut host, actor)?,
+            Err(pos_core::GatewayRevisionErrorV1::SubjectFrozen)
+        );
+        let (loaded, listed) = reads_of_revision(&mut host, actor)?;
+        assert!(loaded);
+        assert_eq!(listed, vec![revision_key()]);
+        Ok(())
+    }
+
+    /// A host with no request at or past its freeze reads no fence: the
+    /// preparation is never asked, so one that refuses everything still
+    /// admits the commit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_revision_commit_without_a_frozen_request_builds_no_authority_view(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = mode_bound(fault_store(FaultModeV1::Passthrough))?;
+        let mut host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
+        host.authority = Some(Arc::new(RejectedCoordinatorAuthorityV1::default()));
+        host.coordinator = Some(reference(30));
+        host.install_inventory_from_coordinator(4)?;
+        bind_local(&mut host, RefusingPreparationV1 { subject: None });
+        assert_eq!(commit_revision_of(&mut host, EntityId::new())?, Ok(()));
+        Ok(())
+    }
+
+    /// A host without a Local composition has no fence, whatever its
+    /// inventory holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_without_a_local_composition_does_not_fence_revisions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (request, actor) = fixture_request()?;
+        let mut host = rejected_local_host(FaultModeV1::Passthrough, &request)?;
+        assert_eq!(commit_revision_of(&mut host, actor)?, Ok(()));
+        Ok(())
+    }
+
+    /// The single and batch tombstone answers of the host's revision port.
+    #[cfg(target_os = "linux")]
+    type PortErasuresV1 = (
+        Option<pos_core::GatewayRevisionTombstoneV1>,
+        Vec<Option<pos_core::GatewayRevisionTombstoneV1>>,
+    );
+
+    /// The tombstones the host's port answers for erasing the revision at
+    /// [`revision_key`] as one permit, and as a batch of one.
+    #[cfg(target_os = "linux")]
+    fn erasure_through_port(
+        host: &mut ErasureExecutionHostV1,
+    ) -> Result<PortErasuresV1, Box<dyn std::error::Error>> {
+        let permits = pos_core::GatewayRevisionErasureHostV1::new();
+        let single = permits.authorize_erasure(revision_key());
+        let batch = vec![permits.authorize_erasure(revision_key())];
+        let erased = host.command_sender()?.with_gateway_revisions(|port| {
+            let one = port.erase_gateway_revision(single)?;
+            port.erase_gateway_revisions(batch).map(|many| (one, many))
+        })?;
+        Ok(erased.map_err(|error| format!("{error:?}"))?)
+    }
+
+    /// Erasing a revision is never fenced: through a host whose Local
+    /// composition holds the subject frozen, a single erase and a batch erase
+    /// answer their tombstones.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_frozen_subject_revision_is_erased_through_the_fenced_port(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut host, actor) = host_fenced_after_a_commit(true)?;
+        let (one, many) = erasure_through_port(&mut host)?;
+        let identity = |tombstone: &pos_core::GatewayRevisionTombstoneV1| {
+            (tombstone.key(), tombstone.subject())
+        };
+        assert_eq!(one.as_ref().map(identity), Some((revision_key(), actor)));
+        let batch: Vec<_> = many
+            .iter()
+            .map(|tombstone| tombstone.as_ref().map(identity))
+            .collect();
+        assert_eq!(batch, vec![Some((revision_key(), actor))]);
+        Ok(())
+    }
+
+    /// A revision commit on a host whose inventory can no longer be read
+    /// fails closed with `Unavailable`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_revision_commit_is_unavailable_when_the_host_stops_being_ready(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut host, actor) = host_fenced_after_a_commit(false)?;
+        let gate = host.gate.clone();
+        let draft = revision_draft(actor)?;
+        let outcome = host.command_sender()?.with_gateway_revisions(|port| {
+            gate.poison();
+            port.commit_gateway_revision(draft).map(drop)
+        })?;
+        assert_eq!(outcome, Err(pos_core::GatewayRevisionErrorV1::Unavailable));
+        Ok(())
+    }
+
+    /// A Gateway-store host over a mode-bound empty store.
+    #[cfg(target_os = "linux")]
+    fn mode_bound_gateway_host() -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+        let mut store = MemoryStore::new().without_erasure_gate();
+        let profile = pos_core::GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [1; 32])
+            .map_err(|error| format!("{error:?}"))?;
+        let permit = pos_core::GatewayModeBindingHostV1::new().authorize_bind(profile);
+        pos_core::GatewayModeBindingPortV1::bind_empty_store_mode(&mut store, permit)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(ErasureExecutionHostV1::recover_verified_empty_gateway(
+            Box::new(store),
+            4,
+        )?)
+    }
+
+    /// A Gateway-store host commits and then loads a revision through its
+    /// port.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gateway_store_host_loads_a_committed_revision() -> Result<(), Box<dyn std::error::Error>> {
+        let mut host = mode_bound_gateway_host()?;
+        let draft = revision_draft(EntityId::new())?;
+        let loaded = host.command_sender()?.with_gateway_revisions(|port| {
+            port.commit_gateway_revision(draft)?;
+            port.load_gateway_revision(revision_key())
+                .map(|state| state.is_some())
+        })?;
+        assert_eq!(loaded, Ok(true));
+        Ok(())
     }
 
     /// #1407 (M1): a store whose redaction generation cannot be read fails
@@ -10718,6 +11049,12 @@ mod tests {
         ForkAuthenticationPolicyV1,
         ForkAdmissionHostCommandV1,
     );
+
+    fn serving_permit(authority: &ConsentAuthority) -> pos_core::ConsentAppendPermit {
+        authority
+            .serving_append_permit()
+            .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    }
 
     fn delivery_cbor(
         value: &ciborium::value::Value,
@@ -10866,7 +11203,7 @@ mod tests {
         ));
         assert_eq!(closed.status(), ErasureHostStatusV1::Closed);
         assert_eq!(
-            closed.bind_consent_authority(ConsentAuthority::new().append_permit()),
+            closed.bind_consent_authority(serving_permit(&ConsentAuthority::new())),
             Err(ErasureHostErrorV1::RecoveryUnavailable)
         );
 
@@ -11678,7 +12015,7 @@ mod tests {
             &host.containment_gate(),
             &host.containment_gate()
         ));
-        host.bind_consent_authority(authority.append_permit())
+        host.bind_consent_authority(serving_permit(&authority))
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
         let timeline = host
             .command_sender()
@@ -11767,7 +12104,7 @@ mod tests {
             .and_then(|mut sender| sender.append_consent_bounded(
                 timeline,
                 &[grant_draft],
-                authority.append_permit(),
+                serving_permit(authority),
                 8,
             ))
             .is_ok());
@@ -11790,7 +12127,7 @@ mod tests {
             .and_then(|mut sender| sender.append_consent_revocation_bounded(
                 timeline,
                 &[revocation_draft],
-                authority.append_permit(),
+                serving_permit(authority),
                 8,
                 cleanup_scope,
             ))
@@ -12275,14 +12612,14 @@ mod tests {
                 Err(ErasureHostErrorV1::StaleGeneration)
             );
             assert_eq!(
-                sender.append_consent_bounded(root.id(), &[], authority.append_permit(), 1),
+                sender.append_consent_bounded(root.id(), &[], serving_permit(&authority), 1),
                 Err(ErasureHostErrorV1::StaleGeneration)
             );
             assert_eq!(
                 sender.append_consent_revocation_bounded(
                     root.id(),
                     &[],
-                    authority.append_permit(),
+                    serving_permit(&authority),
                     1,
                     cleanup_scope,
                 ),

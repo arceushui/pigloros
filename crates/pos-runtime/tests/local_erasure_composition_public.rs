@@ -14,8 +14,9 @@ use pos_core::{
     ErasureInventoryPersistencePortV1, ErasureReceiptInputV1, ErasureRecoveryLimitsV1,
     ErasureReferenceV1, ErasureRequestInputV1, ErasureRequestV1, ErasureRetryAdmissionV1,
     ErasureScopeExtensionV1, ErasureScopeV1, ErasureStateTransitionV1,
-    ErasureVerifiedTopologyObservationV1, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, LocalErasureBundleSignatureV1,
+    ErasureVerifiedTopologyObservationV1, EventStore, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, LocalErasureBundleSignatureV1,
     LocalErasureBundleV1, LocalErasureExecutionBindingV1, LocalErasureSignerIdentityV1, TimelineId,
     TimelineMeta, ERASURE_RETAINED_OBJECT_MAX_BYTES_V1,
 };
@@ -1164,8 +1165,14 @@ fn bound_authority_host<S: AuthorityPersistencePortV1>(
 /// and the root grant of `shape` followed by each of `later`.
 fn provisioned<S>(store: &mut S, shape: &GrantShape, later: &[CapabilityGrantV1]) -> TestResult<u64>
 where
-    S: EventStore + ErasureInventoryPersistencePortV1 + AuthorityPersistencePortV1,
+    S: EventStore
+        + ErasureInventoryPersistencePortV1
+        + AuthorityPersistencePortV1
+        + GatewayModeBindingPortV1,
 {
+    store
+        .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(mode_profile()?))
+        .map_err(fail)?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.init_erasure_store_identity(Hash::from_bytes(STORE_IDENTITY))?;
     register_signer(store, &erasure_signer(), 1)?;
@@ -1181,6 +1188,26 @@ where
         .map_err(fail)?
         .head_position()
         .as_u64())
+}
+
+/// The Gateway mode profile every provisioned store is bound to.
+fn mode_profile() -> TestResult<GatewayModeProfileRefV1> {
+    GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [0x6d; 32]).map_err(fail)
+}
+
+/// The `SQLite` store at `path`, attached to its mode binding.
+fn open_attached(path: &str) -> TestResult<SqliteStore> {
+    let mut store = SqliteStore::open(path)?;
+    store.attach_mode_binding(&mode_profile()?).map_err(fail)?;
+    Ok(store)
+}
+
+/// `host`, its adapter attached to the store's mode binding.
+fn attached_host(mut host: ErasureExecutionHostV1) -> TestResult<ErasureExecutionHostV1> {
+    host.gateway_mode_binding()
+        .attach_mode_binding(&mode_profile()?)
+        .map_err(fail)?;
+    Ok(host)
 }
 
 /// A provisioned `SQLite` store that records the root grant of `shape`.
@@ -1217,7 +1244,7 @@ impl LocalStore {
     /// Revoke the root grant of `shape` with a fence one past the recorded
     /// chain head; the chain head advances to that fence.
     fn revoke(&self, shape: &GrantShape) -> TestResult {
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let grant = shape.root_grant()?;
         let host = bound_authority_host(&mut store, &[&grant])?;
@@ -1241,7 +1268,7 @@ impl LocalStore {
 
     /// Retain `objects` in the store's erasure object store.
     fn retain(&self, objects: &[Vec<u8>]) -> TestResult {
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         for object in objects {
             store.retain_erasure_object(object, ERASURE_RETAINED_OBJECT_MAX_BYTES_V1)?;
@@ -1252,11 +1279,11 @@ impl LocalStore {
     /// Compose `case` over the store and open a host over it.
     fn host(&self, case: &Case, maximum_requests: usize) -> TestResult<ErasureExecutionHostV1> {
         let composition = {
-            let mut store = SqliteStore::open(&self.path)?;
+            let mut store = open_attached(&self.path)?;
             store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
             case.compose(&mut store).map_err(fail)?
         };
-        Ok(ErasureExecutionHostV1::open_with_authority(
+        attached_host(ErasureExecutionHostV1::open_with_authority(
             StoreConfig::Sqlite {
                 path: self.path.clone(),
             },
@@ -2502,7 +2529,7 @@ fn rotated_signer() -> SigningKey {
 
 impl LocalStore {
     fn sqlite(&self) -> TestResult<SqliteStore> {
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         Ok(store)
     }
@@ -3559,7 +3586,7 @@ fn publish_export_as(
         )],
     )?;
     let consent = pos_core::ConsentAuthority::new();
-    sqlite.bind_consent_authority(consent.append_permit())?;
+    sqlite.bind_consent_authority(consent.serving_append_permit()?)?;
     let token = consent.record_grant_on_timeline(
         timeline,
         &pos_core::ConsentGrantedV1 {
@@ -4167,7 +4194,7 @@ fn no_timeline_is_deletable_under_the_host_and_the_partition_survives() -> TestR
     // lookup, so an affected, an unaffected and a nonexistent Timeline are
     // refused alike, whatever the request's state.
     {
-        let mut sqlite = SqliteStore::open(&owned.store.path)?;
+        let mut sqlite = open_attached(&owned.store.path)?;
         sqlite.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_fail_closed()))?;
         for timeline in [owned.owned, owned.other, TimelineId::new()] {
             assert!(matches!(
@@ -4605,13 +4632,13 @@ impl Attempted {
             Arc::clone(&probe) as Arc<dyn ErasureCoordinatorAuthorityV1>,
             local_erasure_coordinator_v1(ErasureReferenceV1::from_digest(STORE_IDENTITY))?,
         )?;
-        let host = ErasureExecutionHostV1::open_with_authority(
+        let host = attached_host(ErasureExecutionHostV1::open_with_authority(
             StoreConfig::Sqlite {
                 path: self.store.path.clone(),
             },
             &composition,
             ErasureRecoveryLimitsV1::from_maximum_requests(4_096)?,
-        )?;
+        )?)?;
         Ok((host, probe))
     }
 
@@ -8615,7 +8642,7 @@ impl LocalStore {
             let mut store = self.sqlite()?;
             case.compose(&mut store).map_err(fail)?
         };
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.attach_recipient_custody(custody)?;
         Ok(
             ErasureExecutionHostV1::recover_sqlite_fixture_with_authority(
@@ -9825,4 +9852,138 @@ fn an_unreadable_record_fails_closed_for_a_fresh_submission_only() -> TestResult
         &mut host,
         LocalErasureSubmitErrorV1::Host(ErasureHostErrorV1::AdapterFailure),
     )
+}
+
+/// Commit a revision of `subject` through the host's revision port, under an
+/// idempotency key and resource that `salt` makes distinct.
+fn commit_revision(
+    host: &mut ErasureExecutionHostV1,
+    subject: EntityId,
+    salt: u8,
+) -> TestResult<Result<(), pos_core::GatewayRevisionErrorV1>> {
+    let draft = pos_core::GatewayRevisionDraftV1::try_new(
+        pos_core::GatewayRevisionIdempotencyV1::new(
+            [salt; 16],
+            pos_core::GatewayRevisionKindV1::Preference,
+            [2; 32],
+            [3; 32],
+        ),
+        [salt; 16],
+        None,
+        subject,
+        [5; 32],
+        vec![6],
+    )?;
+    Ok(host
+        .command_sender()?
+        .with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?)
+}
+
+/// Whether the actor's revision commits are fenced, and that another actor's
+/// never are. `round` keeps the keys of repeated calls on one host apart.
+fn assert_revision_fence(host: &mut ErasureExecutionHostV1, fenced: bool, round: u8) -> TestResult {
+    let actor_result = if fenced {
+        Err(pos_core::GatewayRevisionErrorV1::SubjectFrozen)
+    } else {
+        Ok(())
+    };
+    assert_eq!(commit_revision(host, actor(), 2 * round + 1)?, actor_result);
+    assert_eq!(commit_revision(host, other_actor(), 2 * round + 2)?, Ok(()));
+    Ok(())
+}
+
+/// A prepared attempt of the actor's request under the full bundle.
+fn attempted_actor() -> TestResult<Attempted> {
+    Attempted::new(vec![actor()], owned_bundle(&ALL_CLASSES)?)
+}
+
+/// A host of `attempted` once it awaits its acknowledgements.
+fn awaiting_host(attempted: &Attempted) -> TestResult<ErasureExecutionHostV1> {
+    attempted.acknowledged(&[])?;
+    let mut host = attempted.host()?;
+    assert_eq!(
+        lifecycle(&mut host, attempted.request)?,
+        ErasureLifecycleV1::AwaitingAcknowledgements
+    );
+    Ok(host)
+}
+
+#[test]
+fn a_frozen_subject_cannot_commit_a_revision() -> TestResult {
+    let attempted = attempted_actor()?;
+    assert_revision_fence(&mut attempted.host()?, true, 0)?;
+    let mut host = awaiting_host(&attempted)?;
+    assert_revision_fence(&mut host, true, 1)
+}
+
+#[test]
+fn the_revision_fence_ends_at_the_receipt() -> TestResult {
+    let attempted = attempted_actor()?;
+    attempted.completed()?;
+    let mut host = attempted.host()?;
+    assert_revision_fence(&mut host, false, 0)
+}
+
+#[test]
+fn the_revision_fence_ends_at_a_partial_failure_receipt() -> TestResult {
+    let attempted = attempted_actor()?;
+    attempted.partially_failed()?;
+    let mut host = attempted.host()?;
+    assert_revision_fence(&mut host, false, 0)
+}
+
+#[test]
+fn a_revoked_bundle_request_holds_no_revision_fence() -> TestResult {
+    let attempted = attempted_actor()?;
+    let signer_key_id = owned_bundle(&ALL_CLASSES)?.signer_key_id;
+    attempted.acknowledged(&[])?;
+    let mut new = rotated_bundle(&attempted.store)?;
+    new.issued_by = OTHER_ROOT.to_owned();
+    let case = Case::signed(&new, &other_root(), &[signer_key_id.as_str()])?;
+    let mut host = attempted.store.host(&case, 4_096)?;
+    assert_revision_fence(&mut host, false, 0)
+}
+
+/// Submit the first request of the fixture's host.
+fn submit_request_one(host: &mut ErasureExecutionHostV1) -> TestResult {
+    host.command_sender()?
+        .submit_local_erasure(&submission(1, ErasureScopeV1::PrivateSubjectData)?)
+        .map_err(fail)?;
+    Ok(())
+}
+
+/// The ERAZ1 reference of the first request at chain head `head`.
+fn authorization_reference(head: u64) -> TestResult<ErasureReferenceV1> {
+    Ok(authorization(1, head)?.reference()?)
+}
+
+/// Authorize the first request of the fixture's host.
+fn authorize_request_one(host: &mut ErasureExecutionHostV1, head: u64) -> TestResult {
+    let provenance = authorization_reference(head)?;
+    host.command_sender()?
+        .authorize_erasure_request(request_of(1)?, provenance)?;
+    Ok(())
+}
+
+/// One adapter's host fences nothing while its request is submitted or
+/// authorized.
+fn assert_unfenced_until_authorized(adapter: Adapter) -> TestResult {
+    let (mut fixture, ()) = Fixture::local(adapter, &GrantShape::standard(), 4_096, |_| Ok(()))?;
+    submit_request_one(&mut fixture.host)?;
+    assert_revision_fence(&mut fixture.host, false, 0)?;
+    authorize_then_assert_unfenced(&mut fixture)
+}
+
+/// Authorize the first request, which still fences nothing.
+fn authorize_then_assert_unfenced(fixture: &mut Fixture) -> TestResult {
+    authorize_request_one(&mut fixture.host, fixture.head)?;
+    assert_revision_fence(&mut fixture.host, false, 1)
+}
+
+#[test]
+fn a_submitted_or_authorized_request_does_not_fence_revisions() -> TestResult {
+    for adapter in ADAPTERS {
+        assert_unfenced_until_authorized(adapter)?;
+    }
+    Ok(())
 }

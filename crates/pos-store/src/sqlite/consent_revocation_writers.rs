@@ -57,7 +57,7 @@ const ABORT_SESSION_RESOLVED: i64 = 2;
 /// The sleeps before attempts 2 to 8 of the I4 schedule, in milliseconds.
 ///
 /// With `K_BEGIN = 8` attempts the total added wait is 1.27 s.
-const BACKOFF_MILLIS: [u64; 7] = [10, 20, 40, 80, 160, 320, 640];
+pub(super) const BACKOFF_MILLIS: [u64; 7] = [10, 20, 40, 80, 160, 320, 640];
 
 /// The columns of one journal row, in the order [`RawRow`] reads them.
 const ROW_COLUMNS: &str = "operation_id, generation, timeline_id, subject_id, grantee_id,

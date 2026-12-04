@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use crate::consent_authority::ConsentAuthorityErrorV1;
 use crate::ids::TimelineId;
 
 #[derive(Debug, Error)]
@@ -84,6 +85,10 @@ pub enum CoreError {
 
     #[error("plaintext Persona Preferences are unavailable for this subject")]
     SubjectPlaintextPreferenceRefused,
+
+    /// The consent authority's lease fence refused the write. Nothing was committed.
+    #[error(transparent)]
+    ConsentAuthority(#[from] ConsentAuthorityErrorV1),
 }
 
 #[cfg(test)]
@@ -91,6 +96,17 @@ pub enum CoreError {
 mod tests {
     use super::*;
     use crate::ids::TimelineId;
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_consent_authority_refusal_keeps_its_text() {
+        let e = CoreError::from(ConsentAuthorityErrorV1::LeaseFenced);
+        assert_eq!(e.to_string(), "consent authority lease fenced");
+        assert!(matches!(
+            e,
+            CoreError::ConsentAuthority(ConsentAuthorityErrorV1::LeaseFenced)
+        ));
+    }
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
