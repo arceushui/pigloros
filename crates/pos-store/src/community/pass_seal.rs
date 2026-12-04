@@ -50,13 +50,10 @@
 //!   add up across passes. Counting the trace on top of the selected counts
 //!   over-counts, since the step's ancestry is already in them, and it bites
 //!   only when the selected graph is within the trace's terms of a maximum.
-//! - R11.1(6): one more live key against the store-wide 65,536. The row cap
-//!   of R13 is per Timeline, so about a hundred contexts at their floor
-//!   could reach the store-wide limit. The pass record does not say whether
-//!   the trace cohort's key was provisioned at Reserve, so Seal counts one
-//!   more and may omit an annotation that a later accounting would admit.
-//!   Once Reserve records whether the trace key was provisioned, Seal can
-//!   count no extra key for it.
+//! - The trace cohorts' keys are provisioned at Reserve only from the key
+//!   headroom, and the pass record keeps them only then. Seal counts no extra
+//!   key when the record has them, and otherwise omits every annotation with
+//!   `AnnotationBudget`, with no headroom check of its own.
 //! - The trace objects (R11.4(4)) are not re-derived: a pass of the largest
 //!   roster binds at most 128 of the 2,048 object bindings, which a test
 //!   pins.
@@ -64,7 +61,7 @@
 //! What Seal re-checks of the trusted input (journal 23071, item 8): the
 //! invocations' context facts it can bind to the pass record, namely the
 //! CPK1, the native producer ordinal, the evidence horizon (at most the
-//! outcome horizon), the member's CMB1, the CPI1 and the store incarnation,
+//! trace horizon, or the outcome horizon without trace cohorts), the member's CMB1, the CPI1 and the store incarnation,
 //! and that the invocations are in roster order. The Annotation CPN1's node
 //! ordinal and its scope, authorization and provenance digests stay trusted,
 //! as the CPN1 codec says. A defect of the input, including a guest index
@@ -98,8 +95,7 @@ use pos_core::community_lifecycle::{
     CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationV1,
     CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySharedCountsV1,
     CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
-    COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1,
+    COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 
@@ -221,7 +217,7 @@ struct SealRoom {
     operations: u64,
     trace_rows: u64,
     graph: CommunityGraphCountsV1,
-    keys: u64,
+    trace_keys_provisioned: bool,
 }
 
 impl SealRoom {
@@ -277,15 +273,16 @@ impl SealRoom {
             && charge.rows <= self.trace_rows
     }
 
-    /// Whether the staged annotation records fit beside the pass: the
-    /// counted bounds, one more live key and the graph maxima.
+    /// Whether the staged annotation records fit beside the pass: the trace
+    /// cohort's key was provisioned, the counted bounds and the graph
+    /// maxima.
     fn admits(
         &self,
         additions: CommunitySharedCountsV1,
         records: &CommunityAnnotationRecordsV1,
     ) -> bool {
-        self.fits(additions, records.charge())
-            && self.keys.saturating_add(records.graph().keys) <= COMMUNITY_MAXIMUM_STORE_KEYS_V1
+        self.trace_keys_provisioned
+            && self.fits(additions, records.charge())
             && records.fits_graph(self.graph)
     }
 }
@@ -414,11 +411,8 @@ impl MemoryCommunityDomainV1 {
     /// count, runs twice in a pipeline.
     ///
     /// A Seal of a Sealed pass is a replay: it stages the same result again
-    /// and is refused only for a different one. A replay is also a fresh
-    /// read of the store-wide live key count, so one that comes after the
-    /// count grew to its limit can be refused with `Conflict` (fail
-    /// closed). A flag on the pass record saying whether the trace key was
-    /// provisioned at Reserve would remove this.
+    /// and is refused only for a different one. The live key count does not
+    /// enter a Seal, so a replay after the count grew stages the same result.
     ///
     /// # Errors
     /// Returns the errors of [`Self::plan_annotations`], `InvalidBinding`
@@ -456,8 +450,8 @@ impl MemoryCommunityDomainV1 {
     /// pass (journal 23071, item 8): the invocations are in roster order,
     /// and each names this pass's CPK1, native producer (its own and its
     /// step's: the pass producer mints both), store incarnation, member and
-    /// the CPI1 at the member's position, and a horizon within the outcome
-    /// horizon (R13.2(4a): the trace horizon is at most `H_r`).
+    /// the CPI1 at the member's position, and a horizon within the trace
+    /// cohorts' horizon, or the outcome horizon when the pass has none.
     fn check_contexts(
         &self,
         record: &CommunityPassRecordV1,
@@ -466,6 +460,11 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<(), Error> {
         let reserved = &record.reserved;
         let reservation = reserved.reservation;
+        let horizon = reserved
+            .trace_cohorts
+            .map_or(reserved.outcome_horizon_micros, |trace| {
+                trace.horizon_micros
+            });
         invocations
             .iter()
             .try_fold(None, |previous: Option<usize>, invocation| {
@@ -483,7 +482,7 @@ impl MemoryCommunityDomainV1 {
                     == Some(context.invocation_step_digest);
                 let bound = same_pass
                     && context.producer_ordinal == producer
-                    && context.evidence_not_after_micros <= reserved.outcome_horizon_micros
+                    && context.evidence_not_after_micros <= horizon
                     && context.step.store_incarnation == self.store_incarnation
                     && context.step.producer_ordinal == producer
                     && named_step
@@ -563,7 +562,7 @@ impl MemoryCommunityDomainV1 {
             ),
             trace_rows: record.reserved.trace_rows,
             graph,
-            keys: self.live_keys(),
+            trace_keys_provisioned: record.reserved.trace_cohorts.is_some(),
         }
     }
 
