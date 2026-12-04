@@ -1009,10 +1009,10 @@ fn the_demand_adds_the_rebuilt_records_to_the_selected_closure() -> TestResult {
         assert_eq!(recording.registrations, 1 + 2 * 2);
         assert_eq!(recording.edges, 4 * 2);
         assert_eq!(demand.graph()[1], with(state, recording, 7));
-        // R13.2(3) and I141: the pass provisions four State keys, the H_g
-        // and H_r cohorts among them, and the recording one more.
-        assert_eq!(demand.keys(), [5 + 4 + 2, 5 + 4 + 2 + 1]);
-        assert_eq!(demand.own_keys(), 4 + 2 + 1);
+        // The pass provisions five State keys, the failure, H_g and H_r
+        // cohorts among them, and the recording one more.
+        assert_eq!(demand.keys(), [5 + 5 + 2, 5 + 5 + 2 + 1]);
+        assert_eq!(demand.own_keys(), 5 + 2 + 1);
         // R13.1(3): the State rows are the objects and the materialization's
         // 3 rows; the recording adds 2n + 1; F_p is 2(n + 1).
         assert_eq!(
