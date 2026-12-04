@@ -165,8 +165,7 @@ impl World {
     }
 
     fn bind(store: &mut SqliteStore) -> Result<ConsentAppendPermit, Failure> {
-        let permit =
-            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
+        let (_authority, permit) = ConsentAuthority::new_with_permit();
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         store.bind_consent_authority(permit)?;
         Ok(permit)
