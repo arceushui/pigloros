@@ -38,8 +38,39 @@ REFUSAL_CASE = {
     "runner": "single-execute",
     "attempts": 1,
     "arguments": [],
+    "act": None,
     "expect": {"kind": "refused", "codes": ["TrustRevoked", "AuthorityMismatch"]},
 }
+REQUEST = "cd" * 16
+ACTING = [case for case in MANIFEST["cases"] if case["act"] is not None]
+CONCURRENT = CASES["concurrent-attempts"]
+
+
+def act_rows(case: dict) -> list[str]:
+    rows = [f"act\t{case['act']}\tdelivered"]
+    return rows + ["broker\trestarted"] if case["act"] == "broker-kill" else rows
+
+
+def refusal(case: dict, request: str | None = REQUEST) -> list[str]:
+    rows = [f"execute\trefused\t{case['expect']['codes'][0]}"]
+    return rows + [f"request\t{request}"] if request else rows
+
+
+def acting_report(case: dict) -> list[str]:
+    if case["expect"]["kind"] == "refused":
+        return refusal(case)
+    release = CHECKER.RELEASE_BY_ACT.get(case["act"])
+    return perfect(case) + ([f"release1\t{release}"] if release else [])
+
+
+def interval_text(index: int) -> str:
+    return f"interval\t{100 + index}\t{1000 + index}\n"
+
+
+def attempt_report(index: int) -> list[str]:
+    lines = perfect(CONCURRENT)
+    lines[3] = f"agr1\t{index:064x}"
+    return lines
 
 
 def perfect(case: dict, *, code: int | None = None) -> list[str]:
@@ -95,6 +126,34 @@ class TempTestCase(unittest.TestCase):
             (directory / "leftovers").write_bytes(leftovers.encode("ascii"))
         return directory
 
+    def write_files(self, directory: pathlib.Path, files: dict[str, str]) -> None:
+        directory.mkdir(exist_ok=True)
+        for name, content in files.items():
+            (directory / name).write_bytes(content.encode("ascii"))
+
+    def write_acting(self, case: dict, **changes: str) -> None:
+        files = {
+            "execute-report": text(acting_report(case)),
+            "act-report": text(act_rows(case)),
+            "timings": "stage\t1\n",
+            "leftovers": CLEAN_TEXT,
+        }
+        self.write_files(self.root / case["id"], {**files, **changes})
+
+    def write_concurrent(self, *, count: int = 8, intervals=interval_text, **changes: str) -> None:
+        directory = self.root / CONCURRENT["id"]
+        files = {"timings": "stage\t1\n", "leftovers": CLEAN_TEXT}
+        self.write_files(directory, {**files, **changes})
+        for index in range(1, count + 1):
+            attempt = {"execute-report": text(attempt_report(index)), "interval": intervals(index)}
+            self.write_files(directory / f"attempt-{index}", attempt)
+
+    def write_everything(self) -> None:
+        self.passing_directory()
+        for case in ACTING:
+            self.write_acting(case)
+        self.write_concurrent()
+
     def passing_directory(self) -> None:
         for case in SINGLE:
             self.write_case(case, perfect(case), timings="stage\t1\n", leftovers=CLEAN_TEXT)
@@ -108,6 +167,11 @@ class TempTestCase(unittest.TestCase):
 def case_change(change):
     """A change to the first case of a manifest."""
     return lambda manifest: change(manifest["cases"][0])
+
+
+def by_id_change(case_id: str, change):
+    """A change to the case of a manifest with this id."""
+    return lambda manifest: change(next(c for c in manifest["cases"] if c["id"] == case_id))
 
 
 def expect_change(change):
@@ -127,6 +191,16 @@ def broken_manifest_changes() -> dict:
         "slash id": case_change(lambda c: c.update(id="a/b")),
         "unknown runner": case_change(lambda c: c.update(runner="mystery")),
         "two attempts": case_change(lambda c: c.update(attempts=2)),
+        "no act": case_change(lambda c: c.pop("act")),
+        "single with act": case_change(lambda c: c.update(act="cancel")),
+        "control without act": by_id_change("cancel-while-running", lambda c: c.update(act=None)),
+        "act not a name": by_id_change("cancel-while-running", lambda c: c.update(act="a b")),
+        "act not a string": by_id_change("cancel-while-running", lambda c: c.update(act=3)),
+        "control two attempts": by_id_change("cancel-while-running", lambda c: c.update(attempts=2)),
+        "concurrent one attempt": by_id_change(
+            "concurrent-attempts", lambda c: c.update(attempts=1)
+        ),
+        "concurrent with act": by_id_change("concurrent-attempts", lambda c: c.update(act="x")),
         "bool attempts": case_change(lambda c: c.update(attempts=True)),
         "no id": case_change(lambda c: c.pop("id")),
         "no runner": case_change(lambda c: c.pop("runner")),
@@ -346,11 +420,10 @@ class JudgeTests(unittest.TestCase):
 
     def test_every_other_runner_is_not_run_with_its_reason_and_runner(self) -> None:
         for case in OTHERS:
-            verdict = CHECKER.judge_case(case, perfect(CASE))
+            verdict = CHECKER.judge_case(case, None)
             self.assertEqual(verdict["status"], "not run", case["id"])
             self.assertEqual(verdict["runner"], case["runner"])
             self.assertEqual(verdict["reason"], CHECKER.NOT_RUN_REASONS[case["runner"]])
-            self.assertIn("S4c", verdict["reason"])
 
     def test_a_single_execute_case_without_a_report_fails_with_no_evidence(self) -> None:
         verdict = CHECKER.judge_case(CASE, None)
@@ -482,7 +555,7 @@ class DirectoryTests(TempTestCase):
                 self.assertEqual(verdict["status"], "not run", verdict["id"])
 
     def test_an_unknown_or_not_single_execute_entry_is_unusable(self) -> None:
-        for name in ("mystery", "cancel-while-running", "concurrent-attempts"):
+        for name in ("mystery", "attempt-1"):
             (self.root / name).mkdir()
             with self.assertRaises(CHECKER.ConformanceError, msg=name):
                 CHECKER.judge_directory(MANIFEST, self.root)
@@ -662,7 +735,7 @@ class PinTests(TempTestCase):
         edited = copy.deepcopy(MANIFEST)
         edited["cases"][0]["expect"]["outcome"] = "Cancelled"
         relabelled = copy.deepcopy(MANIFEST)
-        relabelled["cases"][0]["runner"] = "control"
+        relabelled["cases"][0]["arguments"] = ["filesystem-escape", "1"]
         for name, manifest in (
             ("omitted", omitted),
             ("added", added),
@@ -751,7 +824,7 @@ class UnreadableTests(TempTestCase):
         self.assertIn("cannot be read", verdict["shown"])
         descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, descriptor)
-        self.assertEqual(CHECKER._read_case(descriptor, "task-exhaustion")["timings"], None)
+        self.assertIsNone(CHECKER._read_case(descriptor, CASES["task-exhaustion"]))
 
 
 class RepeatedOptionTests(TempTestCase):
@@ -763,6 +836,332 @@ class RepeatedOptionTests(TempTestCase):
         self.passing_directory()
         status, _, _ = run_main(arguments + ["--allow-not-run", "control,admission,concurrent"])
         self.assertEqual(status, 0)
+
+
+class ActingCaseTests(TempTestCase):
+    def judged(self, case: dict) -> dict:
+        verdicts = CHECKER.judge_directory(MANIFEST, self.root)
+        return next(v for v in verdicts if v["id"] == case["id"])
+
+    def test_every_control_and_admission_case_passes_with_its_act_and_cleanup(self) -> None:
+        for case in ACTING:
+            self.write_acting(case)
+            self.assertEqual(self.judged(case)["status"], "passed", case["id"])
+
+    def test_a_directory_with_every_runner_passes_and_leaves_nothing_not_run(self) -> None:
+        self.write_everything()
+        status, out, _ = run_main([str(MANIFEST_PATH), str(self.root)])
+        self.assertEqual(status, 0, out)
+        self.assertEqual(out.count("passed"), 19)
+        self.assertNotIn("not run", out)
+
+    def test_an_allowed_runner_with_a_report_is_still_judged(self) -> None:
+        self.write_everything()
+        case = CASES["cancel-while-running"]
+        self.write_acting(case, **{"execute-report": text(perfect(CASES["watchdog-expiry"]))})
+        arguments = [str(MANIFEST_PATH), str(self.root), "--allow-not-run", "control"]
+        status, out, _ = run_main(arguments)
+        self.assertEqual(status, 1)
+        self.assertIn("failed    cancel-while-running 1.0s outcome", out)
+
+    def test_a_control_case_without_its_act_report_has_no_evidence(self) -> None:
+        case = CASES["cancel-while-running"]
+        self.write_acting(case)
+        (self.root / case["id"] / "act-report").unlink()
+        verdict = self.judged(case)
+        self.assertEqual((verdict["status"], verdict["failure"]), ("failed", "no_evidence"))
+        self.assertIn("act-report", verdict["shown"])
+
+    def test_an_act_report_that_does_not_show_the_act_delivered_is_malformed(self) -> None:
+        wrong = {
+            "cancel-while-running": ["act\trevoke\tdelivered"],
+            "broker-crash-recovery": ["act\tbroker-kill\tdelivered"],
+        }
+        for case_id, rows in wrong.items():
+            self.write_acting(CASES[case_id], **{"act-report": text(rows)})
+            verdict = self.judged(CASES[case_id])
+            self.assertEqual(verdict["failure"], "malformed_evidence", case_id)
+
+    def test_a_cancel_that_lands_after_the_watchdog_fails_on_the_terminal_code(self) -> None:
+        case = CASES["cancel-while-running"]
+        report = perfect(case, code=6)
+        self.write_acting(case, **{"execute-report": text(report)})
+        self.assertEqual(self.judged(case)["failure"], "terminal_code")
+
+    def test_a_revoke_before_admission_must_be_refused_not_executed(self) -> None:
+        case = CASES["revoked-before-admission"]
+        self.write_acting(case, **{"execute-report": text(perfect(CASE))})
+        self.assertEqual(self.judged(case)["failure"], "outcome")
+        self.write_acting(case, **{"execute-report": text(["execute\trefused\tCleanupFailed"])})
+        self.assertEqual(self.judged(case)["failure"], "refusal")
+
+    def test_a_refusal_without_a_request_identity_is_unproven(self) -> None:
+        case = CASES["missing-host-feature"]
+        self.write_acting(case, **{"execute-report": text(refusal(case, None))})
+        verdict = self.judged(case)
+        self.assertEqual(verdict["status"], "unproven")
+        self.assertIn("no request identity", verdict["reason"])
+
+    def test_a_refusal_with_an_identity_and_a_leak_fails(self) -> None:
+        case = CASES["missing-host-feature"]
+        self.write_acting(case, leftovers="leak\tmount\t/run/x\n")
+        self.assertEqual(self.judged(case)["failure"], "resource_leak")
+
+    def test_a_refusal_report_adds_only_a_request_identity(self) -> None:
+        bad = [
+            ["execute\trefused\tX", "request\tNOT"],
+            ["execute\trefused\tX", f"request\t{REQUEST}\textra"],
+            ["execute\trefused\tX", "outcome\tCompleted"],
+            ["execute\trefused\tX", f"request\t{REQUEST}", f"request\t{REQUEST}"],
+            ["execute\tfailed\tX", f"request\t{REQUEST}"],
+        ]
+        for lines in bad:
+            with self.assertRaises(CHECKER.EvidenceError, msg=lines):
+                CHECKER.parse_report(lines)
+        shown = CHECKER.parse_report(["execute\trefused\tX", f"request\t{REQUEST}"])
+        self.assertEqual(shown, {"kind": "refused", "detail": "X", "request": REQUEST})
+
+    def test_an_act_report_in_a_case_that_does_not_act_is_unexpected(self) -> None:
+        self.write_case(CASE, perfect(CASE), leftovers=CLEAN_TEXT)
+        (self.root / "filesystem-escape" / "act-report").write_text("x\n")
+        verdicts = CHECKER.judge_directory(MANIFEST, self.root)
+        verdict = next(v for v in verdicts if v["id"] == "filesystem-escape")
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+
+
+class ConcurrentCaseTests(TempTestCase):
+    def judged(self) -> dict:
+        verdicts = CHECKER.judge_directory(MANIFEST, self.root)
+        return next(v for v in verdicts if v["id"] == "concurrent-attempts")
+
+    def attempt(self, index: int) -> pathlib.Path:
+        return self.root / "concurrent-attempts" / f"attempt-{index}"
+
+    def test_eight_distinct_completed_attempts_overlapping_pass(self) -> None:
+        self.write_concurrent()
+        verdict = self.judged()
+        self.assertEqual(verdict["status"], "passed")
+        self.assertEqual(verdict["timings"], {"stage": 1.0})
+
+    def test_a_missing_attempt_has_no_evidence(self) -> None:
+        self.write_concurrent(count=7)
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "no_evidence")
+        self.assertEqual(verdict["shown"], "7 reports and 7 intervals of 8")
+        self.attempt(8).mkdir()
+        self.assertEqual(self.judged()["shown"], "7 reports and 7 intervals of 8")
+
+    def test_an_attempt_without_its_report_or_interval_has_no_evidence(self) -> None:
+        self.write_concurrent()
+        (self.attempt(3) / "execute-report").unlink()
+        self.assertEqual(self.judged()["shown"], "7 reports and 8 intervals of 8")
+        self.write_concurrent()
+        (self.attempt(3) / "interval").unlink()
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "no_evidence")
+        self.assertEqual(verdict["shown"], "8 reports and 7 intervals of 8")
+
+    def test_an_empty_concurrent_directory_has_no_evidence_not_not_run(self) -> None:
+        (self.root / "concurrent-attempts").mkdir()
+        self.assertEqual(self.judged()["failure"], "no_evidence")
+
+    def test_an_attempt_with_another_outcome_fails_and_names_the_attempt(self) -> None:
+        self.write_concurrent()
+        report = perfect(CASES["task-exhaustion"], code=5)
+        report[3] = f"agr1\t{3:064x}"
+        (self.attempt(3) / "execute-report").write_text(text(report))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "outcome")
+        self.assertTrue(verdict["shown"].startswith("attempt 3: "), verdict["shown"])
+
+    def test_an_attempt_without_an_identity_fails(self) -> None:
+        self.write_concurrent()
+        (self.attempt(2) / "execute-report").write_text(text(perfect(CONCURRENT)[:3]))
+        self.assertEqual(self.judged()["failure"], "attempt_identity")
+
+    def test_attempts_that_share_an_identity_fail(self) -> None:
+        self.write_concurrent()
+        (self.attempt(2) / "execute-report").write_text(text(attempt_report(1)))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "attempt_identity")
+        self.assertEqual(verdict["shown"], "attempts share an identity")
+
+    def test_one_attempt_disjoint_from_the_rest_is_serialized(self) -> None:
+        def later(index: int) -> str:
+            return "interval\t5000\t6000\n" if index == 8 else interval_text(index)
+
+        self.write_concurrent(intervals=later)
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "serialized")
+        self.assertEqual(verdict["shown"], "at most 7 of 8 attempts overlapped")
+
+    def test_attempts_run_one_after_another_are_serialized(self) -> None:
+        self.write_concurrent(intervals=lambda index: f"interval\t{index * 10}\t{index * 10 + 5}\n")
+        verdict = self.judged()
+        self.assertEqual(verdict["shown"], "at most 1 of 8 attempts overlapped")
+
+    def test_an_attempt_that_starts_when_another_ends_did_not_overlap_it(self) -> None:
+        def touching(index: int) -> str:
+            return "interval\t200\t300\n" if index == 1 else "interval\t100\t200\n"
+
+        self.write_concurrent(intervals=touching)
+        self.assertEqual(self.judged()["failure"], "serialized")
+
+    def test_intervals_that_share_only_one_instant_overlap(self) -> None:
+        def staggered(index: int) -> str:
+            return f"interval\t{index}\t{index + 8}\n"
+
+        self.write_concurrent(intervals=staggered)
+        self.assertEqual(self.judged()["status"], "passed")
+
+    def test_a_malformed_interval_or_leftovers_or_report_fails_the_case(self) -> None:
+        for name, content in (
+            ("interval", "interval\t1\n"),
+            ("interval", "interval\t5\t5\n"),
+            ("interval", "interval\t9\t5\n"),
+            ("interval", "interval\t08\t90\n"),
+            ("interval", "interval\t-1\t90\n"),
+            ("interval", "interval\t+1\t90\n"),
+            ("interval", "interval\t1\t" + "9" * 20 + "\n"),
+            ("interval", "interval\t\t9\n"),
+            ("interval", "interval\t\u0661\t9\n"),
+            ("interval", "peak\t1\t9\n"),
+            ("interval", "interval\t1\t9\ninterval\t1\t9\n"),
+            ("leftovers", "dirty\n"),
+            ("execute-report", "mystery\n"),
+        ):
+            self.write_concurrent()
+            target = self.attempt(1) if name != "leftovers" else self.root / "concurrent-attempts"
+            (target / name).write_bytes(content.encode("utf-8"))
+            verdict = self.judged()
+            self.assertEqual(verdict["failure"], "malformed_evidence", (name, content))
+
+    def test_a_leak_fails_and_missing_cleanup_is_unproven(self) -> None:
+        self.write_concurrent(leftovers="leak\tunit\tpos-1.service\n")
+        self.assertEqual(self.judged()["failure"], "resource_leak")
+        (self.root / "concurrent-attempts" / "leftovers").unlink()
+        self.assertEqual(self.judged()["status"], "unproven")
+
+    def test_an_unexpected_file_or_attempt_directory_is_malformed(self) -> None:
+        for extra in ("attempt-9", "attempt-0", "execute-report", "overlap", "stray"):
+            self.write_concurrent()
+            (self.root / "concurrent-attempts" / extra).mkdir()
+            self.assertEqual(self.judged()["failure"], "malformed_evidence", extra)
+            (self.root / "concurrent-attempts" / extra).rmdir()
+
+    def test_an_attempt_directory_holds_only_the_execute_files_and_interval(self) -> None:
+        self.write_concurrent()
+        attempt = self.attempt(4)
+        (attempt / "leftovers").write_text("clean\n")
+        self.assertEqual(self.judged()["failure"], "malformed_evidence")
+        (attempt / "leftovers").unlink()
+        for name in ("execute-stderr", "execute-status", "runtime-output"):
+            (attempt / name).write_text("diagnostic\n")
+        self.assertEqual(self.judged()["status"], "passed")
+        (attempt / "runtime-output").unlink()
+        (attempt / "runtime-output").mkdir()
+        self.assertEqual(self.judged()["failure"], "malformed_evidence")
+
+    def test_an_attempt_directory_that_cannot_be_opened_fails_the_case(self) -> None:
+        self.write_concurrent()
+        attempt = self.attempt(5)
+        for child in attempt.iterdir():
+            child.unlink()
+        attempt.rmdir()
+        os.symlink(self.root, attempt)
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+        self.assertIn("cannot be opened", verdict["shown"])
+
+    def test_the_widest_canonical_interval_is_accepted(self) -> None:
+        def widest(index: int) -> str:
+            return "interval\t0\t" + "9" * 19 + "\n" if index == 1 else interval_text(index)
+
+        self.write_concurrent(intervals=widest)
+        self.assertEqual(self.judged()["status"], "passed")
+
+    def test_the_single_execute_file_set_is_what_the_guest_producer_writes(self) -> None:
+        expected = {"execute-report", "execute-stderr", "execute-status"}
+        expected |= {"runtime-output", "timings", "leftovers"}
+        self.assertEqual(set(CHECKER.CASE_FILES), expected)
+
+    def test_the_sweep_counts_the_most_intervals_sharing_an_instant(self) -> None:
+        self.assertEqual(CHECKER.max_overlap([(1, 5), (2, 6), (3, 7)]), 3)
+        self.assertEqual(CHECKER.max_overlap([(1, 5), (5, 9)]), 1)
+        self.assertEqual(CHECKER.max_overlap([(1, 2), (3, 4), (3, 9), (8, 12)]), 2)
+
+
+class PresentDirectoryTests(TempTestCase):
+    """A directory the guest created is judged: a crashed driver never reads as not run."""
+
+    def run_all_allowed(self) -> tuple[int, str]:
+        arguments = [str(MANIFEST_PATH), str(self.root), "--allow-not-run", "control,admission,concurrent"]
+        status, out, _ = run_main(arguments)
+        return status, out
+
+    def test_a_control_directory_with_only_its_act_report_fails_as_no_evidence(self) -> None:
+        self.passing_directory()
+        case = CASES["cancel-while-running"]
+        self.write_files(
+            self.root / case["id"], {"act-report": text(act_rows(case)), "leftovers": CLEAN_TEXT}
+        )
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    cancel-while-running no_evidence", out)
+
+    def test_an_admission_directory_without_its_report_fails_as_no_evidence(self) -> None:
+        self.passing_directory()
+        case = CASES["revoked-before-admission"]
+        self.write_files(self.root / case["id"], {"act-report": text(act_rows(case))})
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    revoked-before-admission no_evidence", out)
+
+    def test_a_concurrent_directory_with_an_attempt_missing_its_report_fails(self) -> None:
+        self.passing_directory()
+        self.write_concurrent()
+        (self.root / "concurrent-attempts" / "attempt-6" / "execute-report").unlink()
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    concurrent-attempts", out)
+
+    def test_an_empty_concurrent_directory_fails_the_exit_even_when_allowed(self) -> None:
+        self.passing_directory()
+        (self.root / "concurrent-attempts").mkdir()
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    concurrent-attempts no_evidence", out)
+
+
+class ReleaseStateTests(TempTestCase):
+    def judged(self, case: dict) -> dict:
+        verdicts = CHECKER.judge_directory(MANIFEST, self.root)
+        return next(v for v in verdicts if v["id"] == case["id"])
+
+    def test_the_release_state_must_match_the_act(self) -> None:
+        wrong = {
+            "cancel-before-release": "present",
+            "cancel-while-running": "absent",
+            "revoked-while-running": "absent",
+        }
+        for case_id, state in wrong.items():
+            case = CASES[case_id]
+            report = perfect(case) + [f"release1\t{state}"]
+            self.write_acting(case, **{"execute-report": text(report)})
+            verdict = self.judged(case)
+            self.assertEqual(verdict["failure"], "release_state", case_id)
+            self.assertIn(f"release1 {state}, expected", verdict["shown"])
+
+    def test_a_missing_release_row_is_a_release_state_failure(self) -> None:
+        case = CASES["cancel-before-release"]
+        self.write_acting(case, **{"execute-report": text(perfect(case))})
+        verdict = self.judged(case)
+        self.assertEqual(verdict["failure"], "release_state")
+        self.assertIn("not reported", verdict["shown"])
+
+    def test_a_broker_crash_needs_no_release_row(self) -> None:
+        self.write_acting(CASES["broker-crash-recovery"])
+        self.assertEqual(self.judged(CASES["broker-crash-recovery"])["status"], "passed")
 
 
 if __name__ == "__main__":

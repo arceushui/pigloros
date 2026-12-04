@@ -2688,7 +2688,7 @@ mod tests {
             .append_consent_revocation_bounded(
                 id,
                 &[],
-                ConsentAuthority::new().append_permit(),
+                ConsentAuthority::new().serving_append_permit()?,
                 1,
                 AppendDedupScope::from_keyed_hash([8; 32]),
             )

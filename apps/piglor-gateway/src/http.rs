@@ -1091,7 +1091,6 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ConsentRevocationFenceMismatch => {
             (Code::ConsentInvalid, StatusCode::BAD_REQUEST, false)
         }
-        GatewayError::Consent(_) => (Code::ConsentInvalid, StatusCode::FORBIDDEN, false),
         GatewayError::LedgerWriteDisabled | GatewayError::AuthorizationDenied(_) => {
             refusal_problem(error)
         }
@@ -1105,7 +1104,8 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ResourceUnavailable => {
             (Code::NotFoundOrUnavailable, StatusCode::NOT_FOUND, false)
         }
-        GatewayError::StoreExecutorClosed
+        GatewayError::Consent(pos_core::ConsentError::Quarantined)
+        | GatewayError::StoreExecutorClosed
         | GatewayError::StoreExecutorDeadlineExceeded
         | GatewayError::StoreExecutorUnhealthy
         | GatewayError::LedgerUnavailable
@@ -1113,6 +1113,7 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         | GatewayError::ConsentAuthority(_)
         | GatewayError::ActionAdmissionUnavailable
         | GatewayError::AuthorizationEvidenceUnavailable => UNAVAILABLE,
+        GatewayError::Consent(_) => (Code::ConsentInvalid, StatusCode::FORBIDDEN, false),
         GatewayError::EventReadTimeExceeded { .. } => (
             Code::TemporarilyUnavailable,
             StatusCode::GATEWAY_TIMEOUT,

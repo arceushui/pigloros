@@ -59,11 +59,11 @@ fn the_owner_permit_binds_once_and_refuses_a_different_one() -> TestResult {
 #[test]
 fn the_gateway_permit_binds_once_and_refuses_a_different_one() -> TestResult {
     for mut store in stores()? {
-        let permit = ConsentAuthority::new().append_permit();
+        let permit = ConsentAuthority::new().serving_append_permit()?;
         store.bind_consent_authority(permit)?;
         store.bind_consent_authority(permit)?;
         refused(
-            store.bind_consent_authority(ConsentAuthority::new().append_permit()),
+            store.bind_consent_authority(ConsentAuthority::new().serving_append_permit()?),
             "Gateway consent authority is already bound",
         );
     }
@@ -76,12 +76,12 @@ fn a_store_never_binds_both_permits() -> TestResult {
     for mut store in stores()? {
         store.bind_owner_consent_permit(mint_owner_consent_permit()?)?;
         refused(
-            store.bind_consent_authority(ConsentAuthority::new().append_permit()),
+            store.bind_consent_authority(ConsentAuthority::new().serving_append_permit()?),
             both,
         );
     }
     for mut store in stores()? {
-        let gateway = ConsentAuthority::new().append_permit();
+        let gateway = ConsentAuthority::new().serving_append_permit()?;
         store.bind_consent_authority(gateway)?;
         refused(
             store.bind_owner_consent_permit(mint_owner_consent_permit()?),
@@ -115,7 +115,7 @@ fn an_owner_bound_store_refuses_gateway_consent_appends() -> TestResult {
             .append_consent_revocation_bounded(
                 timeline.id(),
                 std::slice::from_ref(&draft),
-                ConsentAuthority::new().append_permit(),
+                ConsentAuthority::new().serving_append_permit()?,
                 1,
                 AppendDedupScope::from_keyed_hash([9; 32]),
             )

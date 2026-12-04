@@ -3544,7 +3544,7 @@ mod read_page_coverage_tests {
                     .is_ok());
                 StoreExecutor::new_with_geo_location_admission(
                     store,
-                    ConsentAuthority::new().append_permit(),
+                    crate::serving_permit(&ConsentAuthority::new()),
                 )
             } else {
                 StoreExecutor::new(Box::new(store))
@@ -4522,7 +4522,7 @@ mod tests {
             .test_ok()
             .test_value();
         let _token = authority.record_grant_on_timeline(timeline, &grant);
-        store.bind_consent_authority(authority.append_permit())?;
+        store.bind_consent_authority(crate::serving_permit(&authority))?;
         let mut state = ExecutorState {
             store: ExecutorStore::Generic(Box::new(store)),
             owntracks_owner_key: None,
@@ -4536,7 +4536,7 @@ mod tests {
             timeline,
             &(revocation, None),
             AppendDedupScope::from_keyed_hash([0; 32]),
-            authority.append_permit(),
+            crate::serving_permit(&authority),
             10,
             reservation,
             reply,
@@ -5369,7 +5369,7 @@ mod tests {
                 timeline,
                 revocation: (revocation, None),
                 cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
-                permit: authority.append_permit(),
+                permit: crate::serving_permit(&authority),
                 maximum: 1,
                 reservation,
                 reply,
@@ -5392,7 +5392,7 @@ mod tests {
             .id();
         let authority = ConsentAuthority::new();
         store
-            .bind_consent_authority(authority.append_permit())
+            .bind_consent_authority(crate::serving_permit(&authority))
             .test_ok()
             .test_value();
         let executor = super::StoreExecutor::spawn_with_observer_for_test(
@@ -5422,7 +5422,7 @@ mod tests {
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok()
             .test_value();
-        let permit = authority.append_permit();
+        let permit = crate::serving_permit(&authority);
         let cleanup_scope = AppendDedupScope::from_keyed_hash([0; 32]);
         let task = tokio::spawn({
             let executor = executor.clone();
@@ -7799,7 +7799,7 @@ mod tests {
         let executor = super::StoreExecutor::new_with_owntracks_erasure_host(
             host,
             [0; 32],
-            ConsentAuthority::new().append_permit(),
+            crate::serving_permit(&ConsentAuthority::new()),
         )?;
         let preparation = executor
             .prepare_owntracks_ingress([1; 32], [2; 32], CanonicalBytes::from_static(b"payload"))
@@ -8091,7 +8091,7 @@ mod fork_admission_submission_tests {
         )?;
         let hosted = StoreExecutor::new_with_erasure_host(
             host,
-            pos_core::ConsentAuthority::new().append_permit(),
+            crate::serving_permit(&pos_core::ConsentAuthority::new()),
         )?;
         let generic = StoreExecutor::new(Box::new(pos_store::memory::MemoryStore::new()));
         for executor in [hosted, generic] {

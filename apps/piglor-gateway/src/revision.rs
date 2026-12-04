@@ -609,7 +609,9 @@ pub(crate) fn store_failure(error: GatewayRevisionErrorV1) -> Response {
             "the parent is not the current revision",
         )
         .into_response(),
-        GatewayRevisionErrorV1::ParentUnavailable => not_found(),
+        GatewayRevisionErrorV1::ParentUnavailable | GatewayRevisionErrorV1::SubjectFrozen => {
+            absent_or_frozen(error)
+        }
         GatewayRevisionErrorV1::ModeBindingStale => {
             GatewayError::Store(CoreError::ModeBindingStale).into_response()
         }
@@ -640,6 +642,21 @@ fn capacity_failure(error: GatewayRevisionErrorV1) -> Response {
         )
         .retryable()
         .into_response()
+    }
+}
+
+/// The public answer to a commit whose parent is absent, or whose subject is
+/// frozen by an erasure.
+fn absent_or_frozen(error: GatewayRevisionErrorV1) -> Response {
+    if error == GatewayRevisionErrorV1::SubjectFrozen {
+        ProblemV1::new(
+            ProblemCodeV1::Deleted,
+            StatusCode::FORBIDDEN,
+            "the subject's erasure is in progress",
+        )
+        .into_response()
+    } else {
+        not_found()
     }
 }
 

@@ -3069,7 +3069,7 @@ fn bound_seqs(declaration: &FactualTickDependenciesV1) -> Vec<u64> {
 /// its subject and its payload well formed.
 fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64) {
     let authority = ConsentAuthority::new();
-    ok(store.bind_consent_authority(authority.append_permit()));
+    ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
     let subject = entity(50);
     let marker = EventDraft::new(
         subject,
@@ -3086,7 +3086,7 @@ fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64)
     let revoked = Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1);
     let consent = [EventDraft::new(subject, revoked, ok(revocation.encode()))];
     let scope = AppendDedupScope::from_keyed_hash([52; 32]);
-    let permit = authority.append_permit();
+    let permit = ok(authority.serving_append_permit());
     let appended =
         ok(store.append_consent_revocation_bounded(timeline, &consent, permit, 10, scope));
     assert_eq!(appended.as_ref().map(Vec::len), Some(1));

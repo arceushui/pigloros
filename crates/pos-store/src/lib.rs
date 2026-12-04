@@ -1808,7 +1808,7 @@ mod tests {
             CanonicalBytes::from_static(b"revocation"),
         );
         let authority = pos_core::ConsentAuthority::new();
-        let permit = authority.append_permit();
+        let permit = authority.serving_append_permit().test_ok();
         let scope = AppendDedupScope::from_keyed_hash([2; 32]);
         let missing = store
             .append_consent_revocation_bounded(timeline.id(), &[draft], permit, 1, scope)
@@ -1817,7 +1817,9 @@ mod tests {
 
         store.bind_consent_authority(permit).test_ok();
         store.bind_consent_authority(permit).test_ok();
-        let foreign = pos_core::ConsentAuthority::new().append_permit();
+        let foreign = pos_core::ConsentAuthority::new()
+            .serving_append_permit()
+            .test_ok();
         assert!(store.bind_consent_authority(foreign).is_err());
 
         let owned = store

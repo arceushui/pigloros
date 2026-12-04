@@ -101,3 +101,30 @@ fn every_runner_is_one_of_the_four() {
         assert_eq!(count, expected, "{name}");
     }
 }
+
+#[test]
+fn only_control_and_admission_cases_name_an_act() {
+    let manifest = case_manifest_v1();
+    let acts: Vec<(&str, Option<&str>)> = manifest["cases"]
+        .as_array()
+        .map(|cases| {
+            cases
+                .iter()
+                .filter_map(|case| Some((case["id"].as_str()?, case["act"].as_str())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let acting = [
+        ("cancel-before-release", "cancel-before-release"),
+        ("cancel-while-running", "cancel"),
+        ("broker-crash-recovery", "broker-kill"),
+        ("revoked-while-running", "revoke"),
+        ("revoked-before-admission", "revoke-fixture"),
+        ("missing-host-feature", "missing-feature"),
+    ];
+    assert_eq!(acts.len(), ProviderConformanceCase::ALL.len());
+    for (id, act) in acts {
+        let expected = acting.iter().find(|(name, _)| *name == id);
+        assert_eq!(act, expected.map(|(_, name)| *name), "{id}");
+    }
+}

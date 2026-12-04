@@ -1029,6 +1029,125 @@ mod coverage_tests {
         drop(gateway);
     }
 
+    type Check = Result<(), Box<dyn std::error::Error>>;
+
+    fn is_quarantine_refusal(error: &crate::GatewayError) -> bool {
+        matches!(
+            error,
+            crate::GatewayError::Consent(pos_core::ConsentError::Quarantined)
+                | crate::GatewayError::ConsentAuthority(
+                    pos_core::ConsentAuthorityErrorV1::Quarantined
+                )
+        )
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn a_quarantined_authority_refuses_geographic_admission() -> Check {
+        let mut store = MemoryStore::default();
+        let timeline = store.create_timeline("geo-quarantine").test_ok();
+        let entity = EntityId::new();
+        store
+            .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
+                timeline.id(),
+                entity,
+                GeoLocationAdmissionFenceV1::new(7, ([1; 32], 8, [2; 32]), (1, false, 9)),
+                [42; 32],
+            ))
+            .test_ok();
+        let gateway = Gateway::new_with_geo_location_admission(store);
+        let token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
+        let request = || {
+            GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
+                timeline.id(),
+                entity,
+                CanonicalBytes::from_static(b"existing-v1-geo-location-payload"),
+                7,
+                ([1; 32], 8, [2; 32]),
+                (1, false, 10),
+                ([4; 32], [5; 32]),
+            ))
+        };
+        assert!(gateway
+            .admit_geo_location_with_consent(request(), &token, 0)
+            .await
+            .test_ok()
+            .is_accepted());
+        gateway.consent_authority.quarantine();
+        let refused = gateway
+            .admit_geo_location_with_consent(request(), &token, 0)
+            .await
+            .err()
+            .ok_or("a quarantined authority was served")?;
+        assert!(is_quarantine_refusal(&refused));
+        drop(gateway);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn a_quarantined_authority_refuses_owntracks_ingress() -> Check {
+        const OWNER_KEY: [u8; 32] = [17; 32];
+        const HANDLE: [u8; 32] = [23; 32];
+        const SECRET: [u8; 32] = [29; 32];
+
+        let mut store = MemoryStore::default();
+        let timeline = store.create_timeline("owntracks-quarantine").test_ok();
+        let entity = EntityId::new();
+        let mut material = Vec::with_capacity(96);
+        material.extend_from_slice(b"pigloros/owntracks/verifier/v1\0");
+        material.extend_from_slice(&HANDLE);
+        material.extend_from_slice(&SECRET);
+        store
+            .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
+                timeline.id(),
+                entity,
+                GeoLocationAdmissionFenceV1::new(7, ([1; 32], 8, [2; 32]), (1, false, 9)),
+                *blake3::keyed_hash(&OWNER_KEY, &material).as_bytes(),
+            ))
+            .test_ok();
+        let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
+        let _token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
+        let payload = || CanonicalBytes::from_static(b"existing-v1-geo-location-payload");
+        assert!(!gateway
+            .admit_owntracks_ingress(HANDLE, SECRET, payload())
+            .await
+            .test_ok()
+            .is_rate_limited());
+        gateway.consent_authority.quarantine();
+        let refused = gateway
+            .admit_owntracks_ingress(HANDLE, SECRET, payload())
+            .await
+            .err()
+            .ok_or("a quarantined authority was served")?;
+        assert!(is_quarantine_refusal(&refused));
+        drop(gateway);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn a_quarantined_authority_refuses_to_restore_consent_history() -> Check {
+        let gateway = Gateway::new(Box::new(MemoryStore::default()));
+        let timeline = gateway
+            .create_timeline("restore-quarantine", None)
+            .await
+            .test_ok();
+        gateway
+            .restore_consent_history_locked(timeline.id())
+            .await
+            .test_ok();
+        gateway.consent_authority.quarantine();
+        let refused = gateway
+            .restore_consent_history_locked(timeline.id())
+            .await
+            .err()
+            .ok_or("a quarantined authority was served")?;
+        assert!(is_quarantine_refusal(&refused));
+        drop(gateway);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn privileged_geographic_admission_refuses_a_revoked_grant() {
         for revoked in [false, true] {
@@ -1408,6 +1527,14 @@ fn gateway_action_registry_with(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn serving_permit(authority: &ConsentAuthority) -> pos_core::ConsentAppendPermit {
+    authority
+        .serving_append_permit()
+        .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+}
+
+#[cfg(test)]
 fn gateway_action_registry() -> Arc<PluginRegistry> {
     gateway_action_registry_with_bodies(std::iter::empty())
 }
@@ -1469,9 +1596,8 @@ pub(crate) fn gateway_with_erasure_host_and_authorization(
     authorization: GatewayAuthorization,
 ) -> Result<Gateway, GatewayError> {
     let gate = host.containment_gate();
-    let consent_authority = ConsentAuthority::new();
-    let store =
-        executor::StoreExecutor::new_with_erasure_host(host, consent_authority.append_permit())?;
+    let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+    let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
     let action_registry = fixture_action_registry_builder(bodies, Some(consent_authority.clone()))
         .map(|mut registry| {
             registry.bind_erasure_gate(gate);
@@ -1981,6 +2107,9 @@ impl From<executor::StoreExecutorError> for GatewayError {
             executor::StoreExecutorError::DeadlineExceeded => Self::StoreExecutorDeadlineExceeded,
             executor::StoreExecutorError::Unhealthy => Self::StoreExecutorUnhealthy,
             executor::StoreExecutorError::StaleGeneration => Self::StaleEventCursor,
+            executor::StoreExecutorError::Store(CoreError::ConsentAuthority(refusal)) => {
+                Self::ConsentAuthority(refusal)
+            }
             executor::StoreExecutorError::Store(error) => Self::Store(error),
         }
     }
@@ -2280,18 +2409,47 @@ impl Gateway {
         Ok((timeline, guard, permit))
     }
 
+    fn revocation_reservation_refusal(error: &pos_core::ConsentError) -> GatewayError {
+        let message = match error {
+            pos_core::ConsentError::Revoked => "consent revocation was already fenced".to_owned(),
+            other => other.to_string(),
+        };
+        GatewayError::Store(CoreError::Storage(message))
+    }
+
+    /// Map a failed consent append, quarantining the authority when the
+    /// store's lease fence refused it.
+    fn fence_consent_append_failure(&self, error: executor::StoreExecutorError) -> GatewayError {
+        let error = GatewayError::from(error);
+        if matches!(
+            error,
+            GatewayError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced)
+        ) {
+            self.consent_authority.quarantine();
+        }
+        error
+    }
+
     async fn restore_consent_history_locked(
         &self,
         timeline: TimelineId,
     ) -> Result<(), GatewayError> {
+        let items = self.read_serving_consent_history(timeline).await?;
+        self.restore_history_items(timeline, &items)
+    }
+
+    async fn read_serving_consent_history(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<Vec<consent_read::ConsentHistoryItem>, GatewayError> {
+        self.consent_authority.require_serving()?;
         let bounds = EventReadBounds::new(
             MAX_EVENT_PAYLOAD_BYTES,
             MAX_EVENT_TYPE_BYTES,
             MAX_FORK_DEPTH,
             usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
         );
-        let items = self.store.read_consent_history(timeline, bounds).await?;
-        self.restore_history_items(timeline, &items)
+        Ok(self.store.read_consent_history(timeline, bounds).await?)
     }
 
     fn restore_history_items(
@@ -2356,7 +2514,7 @@ impl Gateway {
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -2390,7 +2548,7 @@ impl Gateway {
         Self::from_host_components(
             executor::StoreExecutor::new_with_consent_authority(
                 store,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
@@ -2434,11 +2592,8 @@ impl Gateway {
         protection: GatewayProtection,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
-        let store = executor::StoreExecutor::new_with_erasure_host(
-            host,
-            consent_authority.append_permit(),
-        )?;
+        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+        let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
         Self::from_host_components(
             store,
             broadcast::channel(EVENT_BUS_CAPACITY).0,
@@ -2475,16 +2630,13 @@ impl Gateway {
         mode: &mode_profile::GatewayModeBindingV1,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
+        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
         let (store, authorization) = mode
             .bind_host_authorization(&mut host, authorization)
             .and_then(|authorization| {
-                executor::StoreExecutor::new_with_erasure_host(
-                    host,
-                    consent_authority.append_permit(),
-                )
-                .map(|store| (store, authorization))
-                .map_err(GatewayError::Store)
+                executor::StoreExecutor::new_with_erasure_host(host, permit)
+                    .map(|store| (store, authorization))
+                    .map_err(GatewayError::Store)
             })?;
         Self::from_host_components(
             store,
@@ -2510,12 +2662,9 @@ impl Gateway {
         authorization: Option<GatewayAuthorization>,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
-        let store = executor::StoreExecutor::new_with_owntracks_erasure_host(
-            host,
-            owner_key.0,
-            consent_authority.append_permit(),
-        )?;
+        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+        let store =
+            executor::StoreExecutor::new_with_owntracks_erasure_host(host, owner_key.0, permit)?;
         Self::from_host_components(
             store,
             broadcast::channel(EVENT_BUS_CAPACITY).0,
@@ -2537,11 +2686,11 @@ impl Gateway {
         authorization: Option<GatewayAuthorization>,
     ) -> Result<(Self, executor::ForkAdmissionSubmitterV1), GatewayError> {
         let gate = host.containment_gate();
-        let consent_authority = ConsentAuthority::new();
+        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
         let (store, submitter) = executor::StoreExecutor::new_with_fork_admission_host(
             host,
             owntracks_owner_key.map(|key| key.0),
-            consent_authority.append_permit(),
+            permit,
             slot,
         )?;
         let gateway = Self::from_host_components(
@@ -2572,7 +2721,7 @@ impl Gateway {
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -2623,7 +2772,7 @@ impl Gateway {
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -2656,7 +2805,7 @@ impl Gateway {
         Self {
             store: executor::StoreExecutor::new_with_geo_location_admission(
                 store,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -2694,7 +2843,7 @@ impl Gateway {
             store: executor::StoreExecutor::new_with_owntracks_ingress(
                 store,
                 owner_key.0,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -2731,7 +2880,7 @@ impl Gateway {
             store: executor::StoreExecutor::new_with_owntracks_ingress(
                 store,
                 owner_key.0,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -2768,7 +2917,7 @@ impl Gateway {
             store: executor::StoreExecutor::new_with_owntracks_ingress(
                 store,
                 owner_key,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -3034,12 +3183,7 @@ impl Gateway {
                         ))
                     })?
             }
-            Err(pos_core::ConsentError::Revoked) => {
-                return Err(GatewayError::Store(CoreError::Storage(
-                    "consent revocation was already fenced".to_owned(),
-                )))
-            }
-            Err(error) => return Err(GatewayError::Store(CoreError::Storage(error.to_string()))),
+            Err(error) => return Err(Self::revocation_reservation_refusal(&error)),
         };
         let scope = ingress_dedup_scope(revocation.subject_id);
         let event = match self
@@ -3067,9 +3211,7 @@ impl Gateway {
                 })
             }
             Ok(event) => event,
-            Err(error) => {
-                return Err(error.into());
-            }
+            Err(error) => return Err(self.fence_consent_append_failure(error)),
         };
         self.enqueue_consent_cleanup(scope).await;
         #[cfg(not(test))]
@@ -3782,7 +3924,7 @@ impl Gateway {
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus: broadcast::channel(capacity).0,
             limits: GatewayLimits::LOCAL_DEFAULT,
@@ -3833,7 +3975,7 @@ impl Gateway {
         Self {
             store: executor::StoreExecutor::new_with_consent_authority(
                 store,
-                consent_authority.append_permit(),
+                serving_permit(&consent_authority),
             ),
             bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
             limits,
@@ -4562,7 +4704,7 @@ mod tests {
             pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
         )
         .test_ok();
-        host.bind_consent_authority(ConsentAuthority::new().append_permit())
+        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new()))
             .test_ok();
         assert!(matches!(
             Gateway::unprotected_for_harness(host),
@@ -4578,7 +4720,7 @@ mod tests {
             &mut host,
             crate::mode_profile::GatewayModeProfileIdV1::Local,
         );
-        host.bind_consent_authority(ConsentAuthority::new().append_permit())
+        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new()))
             .test_ok();
         assert!(matches!(
             Gateway::new_with_erasure_host_and_authorization(
@@ -4595,7 +4737,7 @@ mod tests {
             pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
         )
         .test_ok();
-        host.bind_consent_authority(ConsentAuthority::new().append_permit())
+        host.bind_consent_authority(crate::serving_permit(&ConsentAuthority::new()))
             .test_ok();
         assert!(matches!(
             Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([0; 32]), None),
@@ -4792,7 +4934,7 @@ mod tests {
             Gateway::from_host_components(
                 executor::StoreExecutor::new_with_consent_authority(
                     open_store(StoreConfig::Memory).test_ok(),
-                    ConsentAuthority::new().append_permit(),
+                    crate::serving_permit(&ConsentAuthority::new()),
                 ),
                 broadcast::channel(EVENT_BUS_CAPACITY).0,
                 GatewayLimits::LOCAL_DEFAULT,
@@ -5784,6 +5926,7 @@ mod tests {
         EmptyAppend,
         FailAppend,
         FailConsentRevocationAppend,
+        FenceConsentRevocationAppend,
         FailRead,
         ReadPayloadTooLarge,
         ReadMetadataTooLarge,
@@ -5868,6 +6011,11 @@ mod tests {
             max_owned_events: u64,
             _cleanup_scope: AppendDedupScope,
         ) -> Result<Option<Vec<Event>>, CoreError> {
+            if matches!(self.mode, ScriptMode::FenceConsentRevocationAppend) {
+                return Err(CoreError::ConsentAuthority(
+                    pos_core::ConsentAuthorityErrorV1::LeaseFenced,
+                ));
+            }
             self.append_bounded(timeline, drafts, max_owned_events)
         }
 
@@ -6600,6 +6748,106 @@ mod tests {
             GatewayError::Store(CoreError::Storage(message))
                 if message == "revocation append failed"
         ));
+        assert_eq!(
+            gateway.consent_authority.state(),
+            pos_core::ConsentAuthorityStateV1::Serving
+        );
+        drop(gateway);
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_revocation_reservation_refusal_names_its_cause() {
+        let refusal = |error| match Gateway::revocation_reservation_refusal(&error) {
+            GatewayError::Store(CoreError::Storage(message)) => message,
+            other => std::panic::resume_unwind(Box::new(format!("{other:?}"))),
+        };
+        assert_eq!(
+            refusal(pos_core::ConsentError::Revoked),
+            "consent revocation was already fenced"
+        );
+        assert_eq!(
+            refusal(pos_core::ConsentError::Quarantined),
+            pos_core::ConsentError::Quarantined.to_string()
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn a_fenced_consent_revocation_quarantines_the_authority() {
+        let gateway = Gateway::new(Box::new(ScriptedStore {
+            mode: ScriptMode::FenceConsentRevocationAppend,
+        }));
+        let timeline = gateway
+            .create_timeline("consent-revocation-fenced", None)
+            .await
+            .test_ok();
+        let token =
+            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
+        assert_eq!(
+            gateway.consent_authority.state(),
+            pos_core::ConsentAuthorityStateV1::Serving
+        );
+        let error = gateway
+            .issue_consent_revocation(
+                &timeline.id().to_string(),
+                ConsentRevokedV1 {
+                    subject_id: token.subject_id(),
+                    grantee_id: token.grantee_id(),
+                    grant_seq: token.grant_seq(),
+                    fence_seq: Seq::ZERO.as_u64().saturating_add(1),
+                },
+            )
+            .await
+            .test_err();
+        assert!(matches!(
+            error,
+            GatewayError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced)
+        ));
+        assert_eq!(
+            gateway.consent_authority.state(),
+            pos_core::ConsentAuthorityStateV1::Quarantined
+        );
+        drop(gateway);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn a_fenced_keyed_consent_revocation_quarantines_the_authority() {
+        let gateway = Gateway::new(Box::new(ScriptedStore {
+            mode: ScriptMode::FenceConsentRevocationAppend,
+        }));
+        let timeline = gateway
+            .create_timeline("consent-keyed-revocation-fenced", None)
+            .await
+            .test_ok();
+        let token =
+            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
+        assert_eq!(
+            gateway.consent_authority.state(),
+            pos_core::ConsentAuthorityStateV1::Serving
+        );
+        let error = gateway
+            .issue_keyed_consent_revocation(
+                &timeline.id().to_string(),
+                ConsentRevokedV1 {
+                    subject_id: token.subject_id(),
+                    grantee_id: token.grantee_id(),
+                    grant_seq: token.grant_seq(),
+                    fence_seq: Seq::ZERO.as_u64().saturating_add(1),
+                },
+                Some(pos_core::CorrelationId::new()),
+            )
+            .await
+            .test_err();
+        assert!(matches!(
+            error,
+            GatewayError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced)
+        ));
+        assert_eq!(
+            gateway.consent_authority.state(),
+            pos_core::ConsentAuthorityStateV1::Quarantined
+        );
         drop(gateway);
     }
 
@@ -7809,7 +8057,7 @@ mod tests {
         let missing = Gateway {
             store: executor::StoreExecutor::new_with_consent_authority(
                 open_store(StoreConfig::Memory).test_ok(),
-                consent_authority.append_permit(),
+                crate::serving_permit(&consent_authority),
             ),
             bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
             limits: GatewayLimits::LOCAL_DEFAULT,

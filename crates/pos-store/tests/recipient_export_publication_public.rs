@@ -103,7 +103,7 @@ fn fixture(export_permitted: bool) -> TestResult<Fixture> {
     }
 
     let authority = ConsentAuthority::new();
-    store.bind_consent_authority(authority.append_permit())?;
+    store.bind_consent_authority(authority.serving_append_permit()?)?;
     let grant = grant(subject, grantee, export_permitted);
     let token = authority.record_grant_on_timeline(timeline.id(), &grant);
     let owner = RecipientKeyOwnerV1::open(&directory, grantee)?;
@@ -208,6 +208,28 @@ fn publication_rejects_an_authority_that_is_not_bound_to_the_store() -> TestResu
         fixture
             .store
             .publish_recipient_export(&foreign_authority, &fixture.owner, &request),
+        Err(RecipientExportPublicationErrorV1::Consent(
+            pos_core::ConsentError::NoConsent
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+fn publication_rejects_a_quarantined_authority() -> TestResult {
+    let mut fixture = fixture(true)?;
+    let request = request(
+        fixture.timeline,
+        fixture.descriptor,
+        &fixture.evaluation,
+        &fixture.token,
+    );
+    fixture.authority.quarantine();
+
+    assert!(matches!(
+        fixture
+            .store
+            .publish_recipient_export(&fixture.authority, &fixture.owner, &request),
         Err(RecipientExportPublicationErrorV1::Consent(
             pos_core::ConsentError::NoConsent
         ))

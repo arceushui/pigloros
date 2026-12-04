@@ -7,8 +7,9 @@
 //! first data read, so the generation is read in the same snapshot as the data
 //! it guards. A fence refusal quarantines the
 //! authority. A snapshot that cannot start because of contention at the first
-//! read, such as WAL recovery or a checkpoint restart, returns `Busy` and
-//! leaves the authority serving; a transaction already open on the
+//! read, such as WAL recovery or a checkpoint restart, is retried on the
+//! backoff schedule; when all eight attempts met contention it returns `Busy`
+//! and leaves the authority serving. A transaction already open on the
 //! connection, or any other failure to start, quarantines.
 //! A quarantined authority never reaches the store.
 //!
@@ -17,12 +18,15 @@
 //!
 //! Everything here stays test-support gated until owner activation (#1438).
 
+use std::time::Duration;
+
 use pos_core::{
     ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
     CoreError,
 };
 use rusqlite::{Connection, ErrorCode};
 
+use super::consent_revocation_writers::BACKOFF_MILLIS;
 use super::gateway_consent_lease::require_current_consent_lease_generation;
 use super::SqliteStore;
 
@@ -36,6 +40,10 @@ pub enum ConsentSnapshotErrorV1<E> {
 }
 
 /// Run `read` in a fenced read snapshot of `store` (ADR-137 L6, L9).
+///
+/// A snapshot that cannot start because of contention is retried on the
+/// backoff schedule: the first attempt runs at once and attempts 2 to 8 follow a
+/// `sleep` of 10, 20, 40, 80, 160, 320 and 640 milliseconds.
 ///
 /// When the store has a bound Gateway consent permit, the authority's permit
 /// must equal it, else the authority is quarantined and refused as
@@ -51,8 +59,9 @@ pub enum ConsentSnapshotErrorV1<E> {
 /// authority (also when it is quarantined during the read or by the closing
 /// rollback, so a quarantined authority never hands out a value, even when
 /// the read itself failed),
-/// [`ConsentAuthorityErrorV1::Busy`] on contention at the first snapshot
-/// read, such as WAL recovery or a checkpoint restart (the authority stays serving),
+/// [`ConsentAuthorityErrorV1::Busy`] when all eight snapshot attempts met
+/// contention at the first read, such as WAL recovery or a checkpoint restart
+/// (the authority stays serving),
 /// [`ConsentAuthorityErrorV1::Quarantined`] too when a transaction is already
 /// open on the connection, and [`ConsentAuthorityErrorV1::LeaseFenced`]
 /// when the authority's permit differs from the permit bound on the store,
@@ -62,13 +71,14 @@ pub enum ConsentSnapshotErrorV1<E> {
 pub fn read_in_consent_snapshot<T, E>(
     store: &SqliteStore,
     authority: &ConsentAuthority,
+    sleep: &mut dyn FnMut(Duration),
     read: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, ConsentSnapshotErrorV1<E>> {
     let result = authority
-        .require_serving()
-        .and_then(|()| require_bound_permit(store, authority))
+        .serving_append_permit()
+        .and_then(|permit| require_bound_permit(store, authority, permit))
         .map_err(ConsentSnapshotErrorV1::Authority)
-        .and_then(|()| run_snapshot(&store.conn, authority, read));
+        .and_then(|()| run_snapshot(&store.conn, authority, sleep, read));
     recheck_serving(authority, result)
 }
 
@@ -89,7 +99,7 @@ fn recheck_serving<T, E>(
     }
 }
 
-/// Require the authority to be the permit bound on the store, if one is bound.
+/// Require the authority's permit to be the permit bound on the store, if one is bound.
 ///
 /// A mismatch (an unshared authority, or another leased one) is a fence
 /// refusal: the authority is quarantined and `LeaseFenced` is returned, as for
@@ -97,11 +107,12 @@ fn recheck_serving<T, E>(
 fn require_bound_permit(
     store: &SqliteStore,
     authority: &ConsentAuthority,
+    permit: ConsentAppendPermit,
 ) -> Result<(), ConsentAuthorityErrorV1> {
     store
         .consent_permits
         .gateway()
-        .filter(|bound| *bound != authority.append_permit())
+        .filter(|bound| *bound != permit)
         .map_or(Ok(()), |_| {
             authority.quarantine();
             Err(ConsentAuthorityErrorV1::LeaseFenced)
@@ -112,19 +123,46 @@ fn require_bound_permit(
 fn run_snapshot<T, E>(
     conn: &Connection,
     authority: &ConsentAuthority,
+    sleep: &mut dyn FnMut(Duration),
     read: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, ConsentSnapshotErrorV1<E>> {
+    let _snapshot =
+        open_snapshot(conn, authority, sleep).map_err(ConsentSnapshotErrorV1::Authority)?;
+    fence(conn, authority)
+        .map_err(ConsentSnapshotErrorV1::Authority)
+        .and_then(|()| read(conn).map_err(ConsentSnapshotErrorV1::Read))
+}
+
+/// Open the snapshot, repeating an attempt that met contention on the backoff schedule.
+fn open_snapshot<'a>(
+    conn: &'a Connection,
+    authority: &'a ConsentAuthority,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<SnapshotGuard<'a>, ConsentAuthorityErrorV1> {
+    let mut opened = begin_snapshot(conn, authority);
+    for millis in BACKOFF_MILLIS {
+        if !matches!(opened, Err(ConsentAuthorityErrorV1::Busy)) {
+            break;
+        }
+        sleep(Duration::from_millis(millis));
+        opened = begin_snapshot(conn, authority);
+    }
+    opened
+}
+
+/// One snapshot attempt; a failed attempt closes its transaction again.
+fn begin_snapshot<'a>(
+    conn: &'a Connection,
+    authority: &'a ConsentAuthority,
+) -> Result<SnapshotGuard<'a>, ConsentAuthorityErrorV1> {
     conn.execute_batch("BEGIN").map_err(|_| {
         // A transaction already open on the connection is a programming error:
         // fail closed. The caller's transaction is left untouched.
         authority.quarantine();
-        ConsentSnapshotErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined)
+        ConsentAuthorityErrorV1::Quarantined
     })?;
-    let _snapshot = SnapshotGuard { conn, authority };
-    start_snapshot(conn, authority)
-        .and_then(|()| fence(conn, authority))
-        .map_err(ConsentSnapshotErrorV1::Authority)
-        .and_then(|()| read(conn).map_err(ConsentSnapshotErrorV1::Read))
+    let snapshot = SnapshotGuard { conn, authority };
+    start_snapshot(conn, authority).map(|()| snapshot)
 }
 
 /// Begin the read snapshot for real.
