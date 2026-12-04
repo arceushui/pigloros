@@ -73,6 +73,19 @@ pub(super) struct CommunityPassStateV1 {
     pub(super) graph: CommunityGraphCountsV1,
     /// The logical digests of the CES1s in the selected closure (R11.3(3)).
     pub(super) closure: BTreeSet<Hash>,
+    /// The registration addresses of every registration a selected closure
+    /// has reached, and of each materialization a Reserve has published,
+    /// which the pass extractor takes as its closure index.
+    ///
+    /// It is a second set beside `closure` because the two answer different
+    /// questions: the planner asks whether a CES1 is in the selected
+    /// closure by its logical digest, and the extractor asks whether a
+    /// retained record is registered by its registration address. A CES1
+    /// digest does not determine an address, so neither set derives the
+    /// other. Initialization seeds it, a Reserve that publishes a
+    /// materialization adds its registrations, and each Commit replaces it
+    /// with the pass batch's closure index.
+    pub(super) registrations: BTreeSet<Hash>,
     /// What a committed Observation CPN1 adds to the selected closure when
     /// its records are not in it yet; a missing entry adds nothing
     /// (R11.3(3)).
@@ -120,6 +133,7 @@ impl CommunityPassStateV1 {
         profile_digest: Hash,
         history: CommunitySharedCountsV1,
         graph: &CommunityInitializationGraphV1,
+        registrations: BTreeSet<Hash>,
     ) -> Self {
         let records = graph.records();
         let nodes = records
@@ -142,6 +156,7 @@ impl CommunityPassStateV1 {
             },
             graph: graph.graph_counts(),
             closure: BTreeSet::new(),
+            registrations,
             observations: BTreeMap::new(),
             scope_rows: BTreeMap::new(),
             generations: BTreeMap::new(),
@@ -247,6 +262,18 @@ impl MemoryCommunityDomainV1 {
         self.pass_states
             .get(&timeline)
             .map_or(0, |state| state.committed_tick)
+    }
+
+    /// The registration addresses of `timeline`'s selected closure and of
+    /// every materialization a Reserve published, selected or not, sorted:
+    /// the pass extractor's closure index. Empty for a Timeline with no pass
+    /// state.
+    #[must_use]
+    pub fn registration_closure(&self, timeline: TimelineId) -> Vec<Hash> {
+        self.pass_states
+            .get(&timeline)
+            .map(|state| state.registrations.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     fn generation_counts(
