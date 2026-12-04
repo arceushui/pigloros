@@ -4,8 +4,8 @@
 //! [`CommunityAdoptionV1`] is single use: it has no `Clone` and its State
 //! buffers leave only by `into_members`, which wipes them when they drop. It
 //! is minted from a committed pass, so its Timeline, generation, head and Tick
-//! are the store's, never the caller's. Minting itself is repeatable: the
-//! Commit pipeline that calls it bounds it to once per Commit.
+//! are the store's, never the caller's. Minting itself is repeatable: a
+//! caller must mint at most one token per Commit.
 //!
 //! The pass metadata key is closed for encryption at the Commit except for
 //! the `Disposed` CCI1 of each retired cell, which
@@ -125,8 +125,8 @@ impl MemoryCommunityDomainV1 {
     /// Mint the adoption of the committed pass of `(timeline,
     /// reservation_operation_id)` over the States of its invoked members.
     ///
-    /// Minting is repeatable; the Commit pipeline that calls it bounds it to
-    /// one token per Commit.
+    /// Minting is repeatable; a caller must mint at most one token per
+    /// Commit.
     ///
     /// # Errors
     /// `InvalidBinding` for a pass that is not committed or members that are
