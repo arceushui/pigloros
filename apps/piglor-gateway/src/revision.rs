@@ -616,26 +616,28 @@ pub(crate) fn store_failure(error: GatewayRevisionErrorV1) -> Response {
         GatewayRevisionErrorV1::InvalidRecord => {
             ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR).into_response()
         }
-        GatewayRevisionErrorV1::SubjectFrozen => ProblemV1::new(
-            ProblemCodeV1::Deleted,
-            StatusCode::FORBIDDEN,
-            "the subject's erasure is in progress",
-        )
-        .into_response(),
-        GatewayRevisionErrorV1::SubjectRevisionLimit | GatewayRevisionErrorV1::Unavailable => {
-            capacity_failure(error)
-        }
+        GatewayRevisionErrorV1::SubjectRevisionLimit
+        | GatewayRevisionErrorV1::SubjectFrozen
+        | GatewayRevisionErrorV1::Unavailable => capacity_failure(error),
     }
 }
 
-/// The public answer to a revision store that has no room or no answer:
-/// the permanent subject limit, or a retryable outage.
+/// The public answer to a revision store that refuses a commit or has no
+/// answer: the permanent subject limit, a frozen subject, or a retryable
+/// outage.
 fn capacity_failure(error: GatewayRevisionErrorV1) -> Response {
     if error == GatewayRevisionErrorV1::SubjectRevisionLimit {
         ProblemV1::new(
             ProblemCodeV1::ResourceLimitExceeded,
             StatusCode::TOO_MANY_REQUESTS,
             "the subject reached its revision limit",
+        )
+        .into_response()
+    } else if error == GatewayRevisionErrorV1::SubjectFrozen {
+        ProblemV1::new(
+            ProblemCodeV1::Deleted,
+            StatusCode::FORBIDDEN,
+            "the subject's erasure is in progress",
         )
         .into_response()
     } else {
