@@ -188,6 +188,8 @@ impl Case {
                 reserved: CommunityReservedPassV1 {
                     reservation,
                     cbq1_digest: hash(84),
+                    csb1_digest: hash(0x84),
+                    cpv1_digest: hash(0x85),
                     quote_maxima: [1, 2, 3],
                     trace_rows: 2,
                     members: vec![CommunityPassMemberDigestsV1 {

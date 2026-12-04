@@ -220,6 +220,8 @@ impl<'a> Case<'a> {
             },
             pass: CommunityReservePassFactsV1 {
                 cbq1_digest: CBQ1,
+                csb1_digest: hash(0x84),
+                cpv1_digest: hash(0x85),
                 quote_maxima: [1, 2, 3],
                 trace_rows: 3,
                 members,

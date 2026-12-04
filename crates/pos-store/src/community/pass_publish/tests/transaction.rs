@@ -30,7 +30,9 @@ use pos_core::{ErasureArtifactClassV1, Hash, Seq, TimelineId};
 use super::super::super::pass_commit::{
     build_commit_records, CommunityCommitFactsV1, CommunityCommitRecordsV1,
 };
-use super::super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassStatusV1};
+use super::super::super::pass_record::{
+    CommunityPassMemberDigestsV1, CommunityPassStatusV1, CommunityReservedPassV1,
+};
 use super::super::super::pass_transaction::{community_commit_selection_v1, minted_state_ref};
 use super::super::super::private_hash::private_digest;
 use super::super::super::protection::{
@@ -449,6 +451,7 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
         (generation, operation, members.len()),
         (parts.root.1, parts.quote.1, parts.sealed.1),
     )?;
+    bind_documents(domain, &parts)?;
     let mut presented = Presented {
         quote: parts.quote.0,
         scope: parts.scope,
@@ -749,6 +752,20 @@ fn current_view(
             latched: false,
         },
     })?)
+}
+
+/// Record the digests of the presented scope binding and provenance, as the
+/// Reserve does.
+fn bind_documents(domain: &mut MemoryCommunityDomainV1, parts: &SealedParts) -> TestResult {
+    let record = domain
+        .pass_records
+        .get_mut(&(target(), OPERATION))
+        .ok_or("record")?;
+    record.reserved.csb1_digest =
+        CommunityScopeBindingV1::from_canonical_cbor(&parts.scope)?.digest();
+    record.reserved.cpv1_digest =
+        CommunityOriginalProvenanceV1::from_canonical_cbor(&parts.provenance)?.digest();
+    Ok(())
 }
 
 /// The copy rows a Commit presents.
@@ -1230,6 +1247,33 @@ fn presented_records_that_do_not_agree_are_refused() -> TestResult {
         .reserved
         .cbq1_digest = hash(0x98);
     assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+
+    let presented = build(&mut case, &standard)?;
+    assert_eq!(refused(&case, &presented), None);
+    set_record_digest(&mut case, |reserved| &mut reserved.csb1_digest)?;
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+
+    let presented = build(&mut case, &standard)?;
+    assert_eq!(refused(&case, &presented), None);
+    set_record_digest(&mut case, |reserved| &mut reserved.cpv1_digest)?;
+    assert_eq!(refused(&case, &presented), Some(Error::InvalidBinding));
+    Ok(())
+}
+
+/// Change one digest of the pass record, leaving every presented record
+/// untouched.
+fn set_record_digest(
+    case: &mut Case<'_>,
+    field: fn(&mut CommunityReservedPassV1) -> &mut Hash,
+) -> TestResult {
+    let record = case
+        .domain
+        .world
+        .domain
+        .pass_records
+        .get_mut(&(target(), OPERATION))
+        .ok_or("record")?;
+    *field(&mut record.reserved) = hash(0x98);
     Ok(())
 }
 
