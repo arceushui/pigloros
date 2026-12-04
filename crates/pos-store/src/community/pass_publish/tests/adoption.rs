@@ -7,6 +7,10 @@ use pos_core::community_lifecycle::{
     CommunityCopyInventoryInputV1, CommunityCopyInventoryV1, CommunityCopyStateV1,
     CommunityLifecycleErrorV1 as Error, CommunityMetadataScopeV1, CommunityPassFrontierV1,
 };
+use pos_core::community_lifecycle::{
+    CommunityMetadataScopeInputV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
+    MAX_COMMUNITY_KEY_ENCRYPTION_ORDINAL_V1,
+};
 use pos_core::TimelineId;
 use zeroize::Zeroizing;
 
@@ -65,7 +69,6 @@ struct Retired {
     id: u8,
     state: CommunityCopyStateV1,
     holder: CommunityCopyHolderV1,
-    timeline: TimelineId,
     foreign_parent: bool,
 }
 
@@ -75,7 +78,6 @@ impl Retired {
             id,
             state: CommunityCopyStateV1::Disposed,
             holder: CommunityCopyHolderV1::RetiredCell,
-            timeline: target(),
             foreign_parent: false,
         }
     }
@@ -96,7 +98,7 @@ impl Retired {
                 revision: 2,
                 predecessor: Some(hash(self.id)),
                 parent_operation: parent,
-                timeline: self.timeline,
+                timeline: target(),
                 generation,
                 holder: self.holder,
                 holder_digest: hash(0x40),
@@ -178,9 +180,22 @@ fn an_adoption_refuses_members_out_of_order_or_beyond_the_roster() -> TestResult
         vec![member(1, 1), member(1, 2)],
         vec![member(2, 1), member(1, 2)],
         vec![member(0, 1), member(1, 2), member(2, 3), member(3, 4)],
+        vec![member(9, 1)],
     ] {
         assert_eq!(adopt(domain, members).err(), Some(Error::InvalidBinding));
     }
+    Ok(())
+}
+
+#[test]
+fn an_adoption_takes_a_whole_roster() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    committed(&mut case)?;
+    let domain = &case.domain.world.domain;
+    let token = adopt(domain, vec![member(0, 1), member(1, 2), member(2, 3)])?;
+    assert_eq!(token.into_members().len(), 3);
     Ok(())
 }
 
@@ -264,6 +279,24 @@ fn the_disposal_only_key_seals_disposed_cells_and_nothing_else() -> TestResult {
     Ok(())
 }
 
+fn cover<'a>(
+    domain: &MemoryCommunityDomainV1,
+    members: &'a [CommunityScopeMemberV1],
+    edit: impl FnOnce(&mut CommunityMetadataScopeInputV1<'a>),
+) -> Result<CommunityMetadataScopeV1<'a>, Box<dyn std::error::Error>> {
+    let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
+    let mut input = CommunityMetadataScopeInputV1 {
+        store_incarnation: domain.store_incarnation,
+        metadata_anchor_timeline: target(),
+        metadata_anchor_generation: generation,
+        protection_operation_id: METADATA,
+        scope_members: CommunityScopeMembersV1::from_members(members),
+        metadata_not_after_micros: HORIZON,
+    };
+    edit(&mut input);
+    Ok(CommunityMetadataScopeV1::new(input)?)
+}
+
 #[test]
 fn a_refused_disposal_seals_nothing() -> TestResult {
     let roster = Roster::release_one()?;
@@ -289,12 +322,7 @@ fn a_refused_disposal_seals_nothing() -> TestResult {
         ..Retired::disposed(4)
     }
     .build(domain)?;
-    let other_timeline = Retired {
-        timeline: TimelineId::from_ulid(ulid::Ulid::from_bytes([0x77; 16])),
-        ..Retired::disposed(5)
-    }
-    .build(domain)?;
-    for bad in [pending, holder, foreign, other_timeline] {
+    for bad in [pending, holder, foreign] {
         let copies = [Retired::disposed(6).build(domain)?, bad];
         assert_eq!(
             domain
@@ -310,21 +338,11 @@ fn a_refused_disposal_seals_nothing() -> TestResult {
             .err(),
         Some(Error::InvalidBinding)
     );
-    let wrong_key = scope(domain, target(), super::FAILURE)?;
+    let too_many = [1, 2, 3, 4].map(|id| Retired::disposed(id).build(domain));
+    let too_many = too_many.into_iter().collect::<Result<Vec<_>, _>>()?;
     assert_eq!(
         domain
-            .seal_disposed_cells(target(), OPERATION, &wrong_key, &[ok.build(domain)?])
-            .err(),
-        Some(Error::InvalidBinding)
-    );
-    let wrong_anchor = scope(
-        domain,
-        TimelineId::from_ulid(ulid::Ulid::from_bytes([0x78; 16])),
-        METADATA,
-    )?;
-    assert_eq!(
-        domain
-            .seal_disposed_cells(target(), OPERATION, &wrong_anchor, &[ok.build(domain)?])
+            .seal_disposed_cells(target(), OPERATION, &good_scope, &too_many)
             .err(),
         Some(Error::InvalidBinding)
     );
@@ -337,7 +355,68 @@ fn a_refused_disposal_seals_nothing() -> TestResult {
             .err(),
         Some(Error::InvalidBinding)
     );
-    assert_eq!(domain.disposed_cell_records(target(), OPERATION).len(), 1);
+    let rest = [2, 3].map(|id| Retired::disposed(id).build(domain));
+    let rest = rest.into_iter().collect::<Result<Vec<_>, _>>()?;
+    domain.seal_disposed_cells(target(), OPERATION, &good_scope, &rest)?;
+    assert_eq!(
+        domain
+            .seal_disposed_cells(
+                target(),
+                OPERATION,
+                &good_scope,
+                &[Retired::disposed(5).build(domain)?]
+            )
+            .err(),
+        Some(Error::InvalidBinding)
+    );
+    assert_eq!(domain.disposed_cell_records(target(), OPERATION).len(), 3);
+    Ok(())
+}
+
+#[test]
+fn disposal_needs_the_exact_metadata_cover() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    committed(&mut case)?;
+    let domain = &mut case.domain.world.domain;
+    let copy = Retired::disposed(1).build(domain)?;
+    let row = [CommunityScopeMemberV1 {
+        scope_reference: hash(1),
+        source_timeline: target(),
+        owner_reference: hash(2),
+        retention_lease_reference: hash(3),
+        not_after_micros: 4,
+    }];
+    let other_timeline = TimelineId::from_ulid(ulid::Ulid::from_bytes([0x78; 16]));
+    let covers = [
+        cover(domain, &[], |input| {
+            input.protection_operation_id = [0x62; 16];
+        })?,
+        cover(domain, &[], |input| {
+            input.metadata_anchor_timeline = other_timeline;
+        })?,
+        cover(domain, &[], |input| {
+            input.metadata_anchor_generation = [0x99; 16];
+        })?,
+        cover(domain, &[], |input| {
+            input.store_incarnation = [0x98; 16];
+        })?,
+        cover(domain, &row, |_| {})?,
+        cover(domain, &[], |input| {
+            input.metadata_not_after_micros = HORIZON + 1;
+        })?,
+    ];
+    for bad in &covers {
+        assert_eq!(
+            domain
+                .seal_disposed_cells(target(), OPERATION, bad, std::slice::from_ref(&copy))
+                .err(),
+            Some(Error::InvalidBinding)
+        );
+    }
+    let exact = cover(domain, &[], |_| {})?;
+    domain.seal_disposed_cells(target(), OPERATION, &exact, &[copy])?;
     Ok(())
 }
 
@@ -356,7 +435,10 @@ fn disposal_needs_a_committed_pass_and_a_disposal_only_key() -> TestResult {
             .err(),
         Some(Error::InvalidBinding)
     );
-    domain.keys.get_mut(&METADATA).ok_or("key")?.close();
+    let vault = domain.keys.get_mut(&METADATA).ok_or("key")?;
+    vault.close();
+    vault.close_for_disposal();
+    assert!(!vault.is_disposal_only());
     assert_eq!(
         domain
             .seal_disposed_cells(target(), OPERATION, &scope, std::slice::from_ref(&copy))
@@ -367,6 +449,13 @@ fn disposal_needs_a_committed_pass_and_a_disposal_only_key() -> TestResult {
     assert_eq!(
         vault.seal_disposal(&scope, &copy).err(),
         Some(Error::CapacityExhausted)
+    );
+    domain.keys.remove(&METADATA);
+    assert_eq!(
+        domain
+            .seal_disposed_cells(target(), OPERATION, &scope, &[copy])
+            .err(),
+        Some(Error::InvalidBinding)
     );
     Ok(())
 }
@@ -400,16 +489,24 @@ fn disposal_out_of_credits_is_capacity_exhausted_and_retains_nothing() -> TestRe
     committed(&mut case)?;
     let domain = &mut case.domain.world.domain;
     let scope = scope(domain, target(), METADATA)?;
-    let copy = Retired::disposed(1).build(domain)?;
-    let vault = domain.keys.get_mut(&METADATA).ok_or("key")?;
-    while vault.seal_disposal(&scope, &copy).is_ok() {}
-    let other = Retired::disposed(2).build(domain)?;
+    let copies = [
+        Retired::disposed(1).build(domain)?,
+        Retired::disposed(2).build(domain)?,
+    ];
+    let vault = domain.keys.remove(&METADATA).ok_or("key")?;
+    let vault = vault.with_burned_credits(MAX_COMMUNITY_KEY_ENCRYPTION_ORDINAL_V1 - 1)?;
+    domain.keys.insert(METADATA, vault);
     assert_eq!(
         domain
-            .seal_disposed_cells(target(), OPERATION, &scope, &[other])
+            .seal_disposed_cells(target(), OPERATION, &scope, &copies)
             .err(),
         Some(Error::CapacityExhausted)
     );
     assert!(domain.disposed_cell_records(target(), OPERATION).is_empty());
+    let vault = domain.keys.get(&METADATA).ok_or("key")?;
+    assert_eq!(
+        vault.burned_credits(),
+        MAX_COMMUNITY_KEY_ENCRYPTION_ORDINAL_V1
+    );
     Ok(())
 }
