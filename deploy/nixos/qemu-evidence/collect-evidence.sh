@@ -299,17 +299,15 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
 }
 
 # The restarted runtime reports READY before its reconciliation runs, so what it did to the dead
-# provider's attempt unit is observed, not assumed: wait until its journal records the outcome and
-# the unit is gone, bounded. A timeout is recorded and fails the case.
-wait_for_recovery() { # ATTEMPT_UNIT
+# provider's attempt unit is observed, not assumed: wait, bounded, until its journal (from SINCE on)
+# records that reconciliation finished or ended otherwise. Everything it cleans is done by then.
+# A timeout is recorded and fails the case.
+wait_for_recovery() { # ATTEMPT_UNIT SINCE
   local attempts="${RECOVERY_WAIT_ATTEMPTS:-120}" log
   while ((attempts-- > 0)); do
-    log="$(journalctl --boot --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
-    if grep -Eq "^(restart reconciliation failed|could not retire held attempt unit )" <<<"${log}"; then
-      return 0
-    fi
-    if grep -Fxq "retired held attempt unit $1" <<<"${log}" \
-      && [[ -z "$(systemctl list-units --all --type=service --no-legend --plain --full "$1")" ]]; then
+    log="$(journalctl --boot --since="@$2" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
+    if grep -Eq '^pos-sandboxd: restart reconciliation (finished|failed|could not start)' <<<"${log}" \
+      || grep -Fxq "could not retire held attempt unit $1" <<<"${log}"; then
       return 0
     fi
     sleep "${RECOVERY_WAIT_STEP:-0.5}"
@@ -318,18 +316,19 @@ wait_for_recovery() { # ATTEMPT_UNIT
 }
 
 recover_fixture_runtime() { # DIR BINARY
-  local attempt status=0 reconciled=0 name
+  local attempt status=0 reconciled=0 name since
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   : >"$1/recovery-unit"
   : >"$1/recovery-cgroup"
   : >"$1/recovery-mounts"
   : >"$1/recovery-attempt-files"
   pos-sandboxd-conformance recover-endpoints 2>"$1/recovery-stderr" || status=$?
+  since="$(date +%s)"
   if [[ $status == 0 ]]; then
     start_runtime "$2" 2>>"$1/recovery-stderr" || status=$?
   fi
   if [[ $status == 0 ]]; then
-    wait_for_recovery "pigloros-attempt-${attempt}.service" || reconciled=1
+    wait_for_recovery "pigloros-attempt-${attempt}.service" "${since}" || reconciled=1
   fi
   printf '%s\n' "${status}" >"$1/recovery-status"
   printf '%s\n' "${reconciled}" >"$1/recovery-reconcile"

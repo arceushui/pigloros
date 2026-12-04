@@ -476,8 +476,7 @@ class ProducerShellTests(unittest.TestCase):
                         'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
         self.shell.stub("findmnt", "true")
         self.shell.stub("find", "true")
-        self.shell.stub("journalctl", 'echo "retired held attempt unit '
-                        'pigloros-attempt-01010101010101010101010101018000.service"')
+        self.shell.stub("journalctl", 'echo "pos-sandboxd: restart reconciliation finished"')
 
         self.shell.out("\n".join([
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
@@ -503,7 +502,7 @@ class ProducerShellTests(unittest.TestCase):
                         'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
         self.shell.stub("findmnt", "true")
         self.shell.stub("find", "true")
-        self.shell.stub("journalctl", f"printf '%s' '{journal}'")
+        self.shell.stub("journalctl", f'echo "$*" >>"{self.base}/journal-args"; printf "%s" \'{journal}\'')
         self.shell.out("\n".join([
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
             "RECOVERY_WAIT_ATTEMPTS=2; RECOVERY_WAIT_STEP=0",
@@ -515,13 +514,24 @@ class ProducerShellTests(unittest.TestCase):
     def test_provider_death_recovery_fails_closed_when_the_runtime_reports_nothing(self):
         self.assertEqual(self.recovery_reconcile(""), "1\n")
 
-    def test_provider_death_recovery_stops_waiting_when_reconciliation_fails(self):
-        self.assertEqual(
-            self.recovery_reconcile("restart reconciliation failed: x"), "0\n")
-
-    def test_provider_death_recovery_waits_for_the_attempt_unit_to_go(self):
+    def test_provider_death_recovery_does_not_end_on_the_retired_line_alone(self):
         self.assertEqual(self.recovery_reconcile(
-            "retired held attempt unit pigloros-attempt-01010101010101010101010101018000.service"), "0\n")
+            "retired held attempt unit pigloros-attempt-01010101010101010101010101018000.service"), "1\n")
+
+    def test_provider_death_recovery_ends_on_the_real_failure_wording(self):
+        self.assertEqual(
+            self.recovery_reconcile("pos-sandboxd: restart reconciliation failed: x"), "0\n")
+
+    def test_provider_death_recovery_ends_on_the_finished_line_since_the_restart(self):
+        self.assertEqual(
+            self.recovery_reconcile("pos-sandboxd: restart reconciliation finished"), "0\n")
+        arguments = (self.base / "journal-args").read_text()
+        self.assertRegex(arguments, r"--since=@\d+ ")
+        self.assertIn("--unit=piglor-sandbox-runtime.service", arguments)
+
+    def test_provider_death_recovery_ignores_another_units_retirement_failure(self):
+        self.assertEqual(self.recovery_reconcile(
+            "could not retire held attempt unit pigloros-attempt-other.service"), "1\n")
 
     def test_provider_death_recovery_does_not_restart_after_endpoint_refusal(self):
         calls = self.base / "calls"

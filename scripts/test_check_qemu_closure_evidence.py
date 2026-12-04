@@ -577,6 +577,8 @@ RUNTIME_LOG = (f"[ 100.0] {HOST} systemd[1]: Starting /var/lib/pigloros/sandbox/
                + STOPPING + DEACTIVATED)
 RECOVERY_RETIRED = (f"[ 101.5] {HOST} piglor-sandbox-runtime[820]: retired held attempt unit "
                     "pigloros-attempt-0123456789abcdef0123456789abcdef.service\n")
+RECOVERY_FINISHED = (f"[ 101.6] {HOST} piglor-sandbox-runtime[820]: "
+                     "pos-sandboxd: restart reconciliation finished\n")
 RUNTIME_TREE = ("\td\t700\nsandbox\td\t700\nsandbox/staging\td\t700\nsandbox/registry\td\t700\n"
                 "provider-execute.sock\ts\t600\nprovider-control.sock\ts\t600\n")
 LAUNCHER_HEADERS = ("ELF Header:\n  Type:                              EXEC (Executable file)\n"
@@ -653,7 +655,7 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         runtime_log = (
             f"[ 109.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Main process exited, code=killed, status=9/KILL\n"
             f"[ 109.1] {HOST} systemd[1]: piglor-sandbox-runtime.service: Failed with result 'signal'.\n"
-            + RUNTIME_LOG.replace(STOPPING, RECOVERY_RETIRED + STOPPING)
+            + RUNTIME_LOG.replace(STOPPING, RECOVERY_RETIRED + RECOVERY_FINISHED + STOPPING)
         )
         recovery = {
             f"{base}/recovery-status": "0\n",
@@ -1799,6 +1801,11 @@ class EvidenceTests(unittest.TestCase):
             self.verdict(change=with_log(lambda text: text.replace(
                 RECOVERY_RETIRED, RECOVERY_RETIRED.replace(
                     "retired held attempt unit", "pos-sandboxd: restart reconciliation failed: x # "))))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record finishing"):
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_FINISHED, "")))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record finishing"):
+            self.verdict(change=with_log(lambda text: text.replace(
+                RECOVERY_RETIRED + RECOVERY_FINISHED, RECOVERY_FINISHED + RECOVERY_RETIRED)))
         with self.assertRaisesRegex(checker.EvidenceError, "did not restart and reach READY"):
             self.verdict(change=lambda files: files.update({f"{base}/recovery-status": "1\n"}))
 

@@ -256,8 +256,18 @@ fn reconcile_in_background(
     });
 }
 
+/// Write the one line that ends restart reconciliation: `finished` after
+/// success, `failed` with the reason after a failure.
+fn report_outcome<T, E: std::fmt::Display>(sink: &mut impl Write, outcome: &Result<T, E>) {
+    match outcome {
+        Ok(_) => writeln!(sink, "pos-sandboxd: restart reconciliation finished"),
+        Err(error) => writeln!(sink, "pos-sandboxd: restart reconciliation failed: {error}"),
+    }
+    .ok();
+}
+
 /// Start `reconciliation` through `spawn`, recording the state it ends in.
-/// A failure is reported in one line on standard error.
+/// The outcome is reported in one line on standard error.
 ///
 /// If `spawn` fails, `admission` is never set: the runtime stays
 /// `Starting` for the life of the process, which answers exactly as
@@ -269,17 +279,11 @@ fn start_reconciliation(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 ) {
     spawn(Box::new(move || {
-        let state = reconciliation.reconcile().map_or_else(
-            |error| {
-                writeln!(
-                    std::io::stderr(),
-                    "pos-sandboxd: restart reconciliation failed: {error}"
-                )
-                .ok();
-                AdmissionState::ReconcileFailed
-            },
-            |port| AdmissionState::Open(Box::new(port)),
-        );
+        let outcome = reconciliation.reconcile();
+        report_outcome(&mut std::io::stderr(), &outcome);
+        let state = outcome.map_or(AdmissionState::ReconcileFailed, |port| {
+            AdmissionState::Open(Box::new(port))
+        });
         admission.set(state).ok();
     }))
     .unwrap_or_else(|error| {
