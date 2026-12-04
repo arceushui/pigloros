@@ -18,7 +18,8 @@ use pos_crypto::consent_grant::{
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use pos_crypto::subject_key::{
-    SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
+    SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
+    SubjectRootKeyV1, SubjectSubkeyV1,
 };
 
 use super::{
@@ -99,18 +100,46 @@ fn grant_envelope(policy: &ConsentGrantPolicyV1) -> TimelineEventEnvelopeInputV1
     }
 }
 
-fn grant_ciphertext(policy: &ConsentGrantPolicyV1) -> Result<SubjectCiphertextV1, Failure> {
+fn grant_subkey(subject: EntityId) -> Result<SubjectSubkeyV1, Failure> {
     let root = SubjectRootKeyV1::from_bytes([7; 32]);
-    let subkey =
-        subject_wrap(policy.subject_id, &root)?.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?;
+    Ok(subject_wrap(subject, &root)?.derive_subkey(&root, SubjectKeyUseV1::Bootstrap)?)
+}
+
+fn grant_ciphertext(policy: &ConsentGrantPolicyV1) -> Result<SubjectCiphertextV1, Failure> {
     Ok(SubjectCiphertextV1::encrypt(
-        &subkey,
+        &grant_subkey(policy.subject_id)?,
         1,
         &grant_envelope(policy),
         &consent_policy_public_header(policy)?,
         "purpose",
         &consent_purpose_plaintext("journal")?,
     )?)
+}
+
+/// Insert one grant Event row and move the Timeline head to it.
+fn insert_grant_row(
+    transaction: &rusqlite::Transaction<'_>,
+    (timeline, seq): (TimelineId, i64),
+    (subject, payload): (EntityId, &[u8]),
+) -> Result<(), Failure> {
+    transaction.execute(
+        "INSERT INTO events (timeline_id, seq, event_id, entity_id, event_type, payload,
+             wall_time, schema_version, payload_hash, origin_timeline_id, origin_logical_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, zeroblob(32), ?1, ?2)",
+        rusqlite::params![
+            timeline.to_string(),
+            seq,
+            EventId::new().to_string(),
+            subject.to_string(),
+            EVENT_TYPE_CONSENT_GRANTED_V1,
+            payload
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE timelines SET head_seq = ?2 WHERE id = ?1",
+        rusqlite::params![timeline.to_string(), seq],
+    )?;
+    Ok(())
 }
 
 fn grant_payload(subject: EntityId, grantee: EntityId, grant_seq: u64) -> Result<Vec<u8>, Failure> {
@@ -263,26 +292,20 @@ impl World {
     fn grant_to(&mut self, timeline: TimelineId, grantee: EntityId) -> Result<u64, Failure> {
         let seq = self.head(timeline)? + 1;
         let payload = grant_payload(self.subject, grantee, seq)?;
-        let transaction = self.store.conn.transaction()?;
-        transaction.execute(
-            "INSERT INTO events (timeline_id, seq, event_id, entity_id, event_type, payload,
-                 wall_time, schema_version, payload_hash, origin_timeline_id, origin_logical_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, zeroblob(32), ?1, ?2)",
-            rusqlite::params![
-                timeline.to_string(),
-                i64::try_from(seq)?,
-                EventId::new().to_string(),
-                self.subject.to_string(),
-                EVENT_TYPE_CONSENT_GRANTED_V1,
-                payload
-            ],
-        )?;
-        transaction.execute(
-            "UPDATE timelines SET head_seq = ?2 WHERE id = ?1",
-            rusqlite::params![timeline.to_string(), i64::try_from(seq)?],
-        )?;
-        transaction.commit()?;
+        self.write_grant(timeline, seq, &payload)?;
         Ok(seq)
+    }
+
+    fn write_grant(
+        &mut self,
+        timeline: TimelineId,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<(), Failure> {
+        let stored = i64::try_from(seq)?;
+        let transaction = self.store.conn.transaction()?;
+        insert_grant_row(&transaction, (timeline, stored), (self.subject, payload))?;
+        Ok(transaction.commit()?)
     }
 
     fn grant(&mut self) -> Result<u64, Failure> {

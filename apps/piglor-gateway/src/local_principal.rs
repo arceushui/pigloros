@@ -310,35 +310,18 @@ impl LocalPrincipalProvisionV1 {
         let operations = sorted_operations(operations);
         let registry_digest =
             registry_digest(principal, &actors, &operations, consent, governance_record);
-        let governed = consent.map_or(Ok(Vec::new()), |consent| {
-            governed(consent, &actors, &operations)
-        })?;
-        let ungoverned = operations
-            .iter()
-            .copied()
-            .filter(|operation| !governed.iter().flatten().any(|g| g == operation))
-            .collect::<Vec<_>>();
-        let grant = root_grant(
+        let (governed, ungoverned) = split_governed(consent, &actors, &operations)?;
+        let (grant, registry) = root_authority(
             principal,
-            LocalGrantKindV1::Root,
-            (actors.as_slice(), ungoverned.as_slice()),
-            (None, governance_record),
+            (&actors, &ungoverned),
+            governance_record,
             registry_digest,
-        )
-        .map_err(|_| LocalPrincipalErrorV1::Invalid)?;
-        let expected = consent.map_or(Ok(Vec::new()), expected_consents)?;
-        let (_, registry) = authority_for((&grant, &grant), &[], Vec::new())
-            .or(Err(LocalPrincipalErrorV1::Invalid))?;
+        )?;
+        let consent = consent_plan(consent, principal, actors, governed, registry_digest)?;
         Ok(Self {
             grant,
             registry,
-            consent: consent.map(|_| ConsentPlanV1 {
-                principal: principal.clone(),
-                actors,
-                governed,
-                registry_digest,
-                expected,
-            }),
+            consent,
         })
     }
 
@@ -496,6 +479,64 @@ fn root_grant(
             authority_registry_digest: registry_digest,
         })
     })
+}
+
+/// The governed operation sets of `consent` and the operations left ungoverned.
+fn split_governed(
+    consent: Option<&LocalConsentDraftV1>,
+    actors: &[EntityId],
+    operations: &[GatewayOperationV1],
+) -> Result<(Vec<Vec<GatewayOperationV1>>, Vec<GatewayOperationV1>), LocalPrincipalErrorV1> {
+    let governed = consent.map_or(Ok(Vec::new()), |consent| {
+        governed(consent, actors, operations)
+    })?;
+    let ungoverned = operations
+        .iter()
+        .copied()
+        .filter(|operation| !governed.iter().flatten().any(|g| g == operation))
+        .collect();
+    Ok((governed, ungoverned))
+}
+
+/// The root grant over `ungoverned` operations and the registry that attests it.
+fn root_authority(
+    principal: &PrincipalRefV1,
+    (actors, ungoverned): (&[EntityId], &[GatewayOperationV1]),
+    governance_record: Option<EntityId>,
+    registry_digest: Hash,
+) -> Result<(CapabilityGrantV1, AuthorityRegistrySnapshotV1), LocalPrincipalErrorV1> {
+    let grant = root_grant(
+        principal,
+        LocalGrantKindV1::Root,
+        (actors, ungoverned),
+        (None, governance_record),
+        registry_digest,
+    )
+    .map_err(|_| LocalPrincipalErrorV1::Invalid)?;
+    let (_, registry) =
+        authority_for((&grant, &grant), &[], Vec::new()).or(Err(LocalPrincipalErrorV1::Invalid))?;
+    Ok((grant, registry))
+}
+
+/// The consent plan of a provisioning that carries a consent draft.
+fn consent_plan(
+    consent: Option<&LocalConsentDraftV1>,
+    principal: &PrincipalRefV1,
+    actors: Vec<EntityId>,
+    governed: Vec<Vec<GatewayOperationV1>>,
+    registry_digest: Hash,
+) -> Result<Option<ConsentPlanV1>, LocalPrincipalErrorV1> {
+    consent
+        .map(|consent| {
+            expected_consents(consent).map(|expected| ConsentPlanV1 {
+                principal: principal.clone(),
+                actors,
+                governed,
+                registry_digest,
+                expected,
+            })
+        })
+        .transpose()
 }
 
 /// The granted operations each consent of `consent` governs, in consent
@@ -4858,12 +4899,9 @@ mod tests {
             CanonicalBytes::from_static(b"unverified"),
             4,
         ));
-        let note = ConsentHistoryItem::Other(consent_event(
-            actor()?,
-            "consent.renewed.v1",
-            CanonicalBytes::from_static(b"renewed"),
-            4,
-        ));
+        let note = changed_item(revocation(1, 4)?, |event| {
+            event.event_type = Kind::new("consent.renewed.v1");
+        });
         let late_revocation = changed_item(revocation(1, 4)?, |event| {
             event.seq = Seq::from_u64(5);
         });

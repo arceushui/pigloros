@@ -1747,6 +1747,51 @@ mod tests {
         ));
     }
 
+    fn revoked_with_item(index: usize, item: Value) -> CanonicalBytes {
+        let bytes = sample_revoked(&sample_granted()).encode().test_ok();
+        let mut value: Value = ciborium::from_reader(bytes.as_slice()).test_ok();
+        if let Value::Array(ref mut items) = value {
+            items[index] = item;
+        }
+        let mut buf = Vec::new();
+        ciborium::into_writer(&value, &mut buf).test_ok();
+        CanonicalBytes::from_vec(buf)
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn consent_revoked_wrong_version_rejected() {
+        assert_eq!(
+            ConsentRevokedV1::decode(&revoked_with_item(1, Value::Integer(99_i64.into()))),
+            Err(ConsentCodecError::WrongVersion)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn consent_revoked_wrong_id_encoding_rejected() {
+        assert_eq!(
+            ConsentRevokedV1::decode(&revoked_with_item(2, Value::Integer(1_i64.into()))),
+            Err(ConsentCodecError::WrongFieldType)
+        );
+        assert_eq!(
+            ConsentRevokedV1::decode(&revoked_with_item(3, Value::Bytes(vec![0; 15]))),
+            Err(ConsentCodecError::WrongFieldType)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn consent_revoked_non_canonical_array_encoding_is_rejected() {
+        let canonical = sample_revoked(&sample_granted()).encode().test_ok();
+        let mut non_canonical = vec![0x98, 6];
+        non_canonical.extend_from_slice(&canonical.as_slice()[1..]);
+        assert_eq!(
+            ConsentRevokedV1::decode(&CanonicalBytes::from_vec(non_canonical)),
+            Err(ConsentCodecError::NonCanonicalEncoding)
+        );
+    }
+
     // -- ConsentCapabilityToken --
 
     #[test]
