@@ -1008,7 +1008,8 @@ impl SqliteStore {
     ) -> Result<PublishedRecipientExportV1, RecipientExportPublicationErrorV1> {
         #[cfg(feature = "test-support")]
         let _test_fault_guard = RecipientExportPublicationTestFaultGuard;
-        if self.consent_permits.gateway() != Some(authority.append_permit()) {
+        let serving = authority.serving_append_permit().ok();
+        if serving.is_none() || self.consent_permits.gateway() != serving {
             return Err(RecipientExportPublicationErrorV1::Consent(
                 ConsentError::NoConsent,
             ));
@@ -3351,7 +3352,7 @@ mod tests {
             )],
         )?;
         let authority = ConsentAuthority::new();
-        store.bind_consent_authority(authority.append_permit())?;
+        store.bind_consent_authority(authority.serving_append_permit()?)?;
         let token = authority.record_grant_on_timeline(
             timeline.id(),
             &ConsentGrantedV1 {

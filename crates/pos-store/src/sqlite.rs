@@ -159,6 +159,8 @@ mod consent_revocation_journal;
 pub mod consent_revocation_types;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_writers;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+mod consent_write_fence;
 mod counterfactual_store;
 mod erasure_admissions;
 pub mod erasure_fence_ready;
@@ -4445,6 +4447,8 @@ impl SqliteStore {
         }
         let scope = begin_immediate_scope(&self.conn)?;
         let result = self.validate_erasure_inventory_data_version().and_then(|()| {
+            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            self.require_consent_write_fence(permit)?;
             (|| {
                 self.ensure_generic_fork_append_is_rejected(timeline)?;
                 let (chain, owned_head) = Self::fork_chain_with_leaf_head_on(&self.conn, timeline)?;
@@ -27048,7 +27052,7 @@ mod coverage_entrypoints {
         let mut store = tests::new_store();
         let timeline = ok(store.create_timeline("sqlite-missing-permit"));
         let authority = ConsentAuthority::new();
-        ok(store.bind_consent_authority(authority.append_permit()));
+        ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
         expect_err(store.append_bounded_visible(timeline.id(), &[], 10, true, None, None));
     }
 
@@ -27084,7 +27088,7 @@ mod coverage_entrypoints {
             ok(grant.encode()),
         );
         let authority = ConsentAuthority::new();
-        let permit = authority.append_permit();
+        let permit = ok(authority.serving_append_permit());
         ok(store.bind_consent_authority(permit));
         let consent_event = ok(store.append_consent_bounded(
             consent.id(),
@@ -27184,7 +27188,7 @@ mod coverage_entrypoints {
     fn consent_owner_and_cleanup_success_paths_are_persisted() {
         let subject = EntityId::new();
         let grantee = EntityId::new();
-        let permit = ConsentAuthority::new().append_permit();
+        let permit = ok(ConsentAuthority::new().serving_append_permit());
         let mut owner_store = tests::new_store();
         ok(owner_store.bind_consent_authority(permit));
         let owned = ok(owner_store.create_timeline_with_meta(
@@ -27242,7 +27246,7 @@ mod coverage_entrypoints {
     #[test]
     fn consent_owner_storage_failures_fail_closed() {
         let subject = EntityId::new();
-        let permit = ConsentAuthority::new().append_permit();
+        let permit = ok(ConsentAuthority::new().serving_append_permit());
         let grant = grant_draft(subject, EntityId::new(), 1);
 
         let mut owner_query_error = tests::new_store();
@@ -27447,7 +27451,7 @@ mod coverage_entrypoints {
     #[test]
     fn cleanup_storage_failures_fail_closed() {
         let subject = EntityId::new();
-        let permit = ConsentAuthority::new().append_permit();
+        let permit = ok(ConsentAuthority::new().serving_append_permit());
         let revocation = revocation_draft(subject, EntityId::new());
         let mut cleanup_write_error = tests::new_store();
         ok(cleanup_write_error.bind_consent_authority(permit));
@@ -27550,7 +27554,7 @@ mod coverage_entrypoints {
     #[test]
     fn consent_owner_and_timeline_transaction_authorizers_fail_closed() {
         let subject = EntityId::new();
-        let permit = ConsentAuthority::new().append_permit();
+        let permit = ok(ConsentAuthority::new().serving_append_permit());
 
         let mut owned = tests::new_store();
         let timeline = ok(owned.create_timeline_with_meta(

@@ -426,8 +426,10 @@ async fn domain_denial_and_a_missing_plugin_commit_nothing() -> TestResult {
 fn missing_plugin_gateway(host: ErasureExecutionHostV1, actor: EntityId) -> TestResult<Gateway> {
     let gate = host.containment_gate();
     let consent_authority = pos_core::ConsentAuthority::new();
-    let store =
-        executor::StoreExecutor::new_with_erasure_host(host, consent_authority.append_permit())?;
+    let store = executor::StoreExecutor::new_with_erasure_host(
+        host,
+        consent_authority.serving_append_permit()?,
+    )?;
     Ok(Gateway::from_host_components(
         store,
         broadcast::channel(EVENT_BUS_CAPACITY).0,

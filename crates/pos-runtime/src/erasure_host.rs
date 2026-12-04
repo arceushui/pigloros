@@ -10718,6 +10718,12 @@ mod tests {
         ForkAdmissionHostCommandV1,
     );
 
+    fn serving_permit(authority: &ConsentAuthority) -> pos_core::ConsentAppendPermit {
+        authority
+            .serving_append_permit()
+            .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    }
+
     fn delivery_cbor(
         value: &ciborium::value::Value,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -10865,7 +10871,7 @@ mod tests {
         ));
         assert_eq!(closed.status(), ErasureHostStatusV1::Closed);
         assert_eq!(
-            closed.bind_consent_authority(ConsentAuthority::new().append_permit()),
+            closed.bind_consent_authority(serving_permit(&ConsentAuthority::new())),
             Err(ErasureHostErrorV1::RecoveryUnavailable)
         );
 
@@ -11677,7 +11683,7 @@ mod tests {
             &host.containment_gate(),
             &host.containment_gate()
         ));
-        host.bind_consent_authority(authority.append_permit())
+        host.bind_consent_authority(serving_permit(&authority))
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
         let timeline = host
             .command_sender()
@@ -11766,7 +11772,7 @@ mod tests {
             .and_then(|mut sender| sender.append_consent_bounded(
                 timeline,
                 &[grant_draft],
-                authority.append_permit(),
+                serving_permit(authority),
                 8,
             ))
             .is_ok());
@@ -11789,7 +11795,7 @@ mod tests {
             .and_then(|mut sender| sender.append_consent_revocation_bounded(
                 timeline,
                 &[revocation_draft],
-                authority.append_permit(),
+                serving_permit(authority),
                 8,
                 cleanup_scope,
             ))
@@ -12274,14 +12280,14 @@ mod tests {
                 Err(ErasureHostErrorV1::StaleGeneration)
             );
             assert_eq!(
-                sender.append_consent_bounded(root.id(), &[], authority.append_permit(), 1),
+                sender.append_consent_bounded(root.id(), &[], serving_permit(&authority), 1),
                 Err(ErasureHostErrorV1::StaleGeneration)
             );
             assert_eq!(
                 sender.append_consent_revocation_bounded(
                     root.id(),
                     &[],
-                    authority.append_permit(),
+                    serving_permit(&authority),
                     1,
                     cleanup_scope,
                 ),

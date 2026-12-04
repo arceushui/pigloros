@@ -3559,7 +3559,7 @@ fn publish_export_as(
         )],
     )?;
     let consent = pos_core::ConsentAuthority::new();
-    sqlite.bind_consent_authority(consent.append_permit())?;
+    sqlite.bind_consent_authority(consent.serving_append_permit()?)?;
     let token = consent.record_grant_on_timeline(
         timeline,
         &pos_core::ConsentGrantedV1 {

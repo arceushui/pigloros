@@ -3070,7 +3070,7 @@ fn bound_seqs(declaration: &FactualTickDependenciesV1) -> Vec<u64> {
 /// well formed.
 fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64) {
     let authority = ConsentAuthority::new();
-    ok(store.bind_consent_authority(authority.append_permit()));
+    ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
     let subject = entity(50);
     let grant = ConsentGrantedV1 {
         subject_id: subject,
@@ -3096,7 +3096,7 @@ fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64)
         EventDraft::new(subject, granted, ok(grant.encode())),
         EventDraft::new(subject, revoked, ok(revocation.encode())),
     ];
-    let permit = authority.append_permit();
+    let permit = ok(authority.serving_append_permit());
     let appended = ok(store.append_consent_bounded(timeline, &consent, permit, 10));
     assert_eq!(appended.as_ref().map(Vec::len), Some(2));
 }

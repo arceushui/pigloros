@@ -838,10 +838,10 @@ impl ConsentAuthority {
         Self::with_origin(ConsentAuthorityOriginV1::Unshared)
     }
 
-    /// Create a host-owned authority with an explicit origin (ADR-137 L8).
+    /// Create a host-owned authority with an explicit origin.
     ///
-    /// Nothing yet ties a `Leased` origin to a held lease, so a caller can
-    /// forge one; activation (#1438) must restrict this constructor.
+    /// A `Leased` origin needs a lease generation, which only test-support
+    /// builds can construct.
     #[must_use]
     pub fn with_origin(origin: ConsentAuthorityOriginV1) -> Self {
         Self {
@@ -852,12 +852,11 @@ impl ConsentAuthority {
         }
     }
 
-    /// Issue the opaque permit required by the dedicated consent append port.
+    /// Mint the opaque permit required by the dedicated consent append port.
     ///
-    /// This does not check the quarantine latch and cannot refuse; use
-    /// [`Self::serving_append_permit`] wherever the authority may be fenced.
-    #[must_use]
-    pub const fn append_permit(&self) -> ConsentAppendPermit {
+    /// Only [`Self::serving_append_permit`] calls this, so a quarantined
+    /// authority never mints one.
+    pub(crate) const fn mint_append_permit(&self) -> ConsentAppendPermit {
         ConsentAppendPermit {
             authority_id: self.authority_id,
             origin: self.origin,
