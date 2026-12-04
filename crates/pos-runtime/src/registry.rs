@@ -948,7 +948,7 @@ mod coverage_entrypoints {
 
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
-        let token = authority.record_grant_on_timeline_policy(
+        let token = authority.record_grant_on_timeline(
             timeline,
             &ConsentGrantPolicyV1 {
                 subject_id: subject,
@@ -7659,7 +7659,7 @@ mod tests {
         let timeline = TimelineId::new();
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
-        let token = authority.record_grant_on_timeline_policy(
+        let token = authority.record_grant_on_timeline(
             timeline,
             &ConsentGrantPolicyV1 {
                 subject_id: subject,
@@ -8138,7 +8138,7 @@ mod tests {
         };
         let timeline = TimelineId::new();
         let authority = ConsentAuthority::new();
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
         let operation = OperationContext::Protected { token, now_secs: 1 };
 
         let mut unbound = PluginRegistry::new();
@@ -8185,7 +8185,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
         let registry = PluginRegistry::new().without_consent_gate();
         let operation = OperationContext::Protected { token, now_secs: 0 };
         assert!(matches!(
@@ -8505,7 +8505,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline_policy(timeline.id(), &grant);
+        let token = authority.record_grant_on_timeline(timeline.id(), &grant);
         reg = reg.with_consent_authority(authority);
         register_output_driver(
             &mut reg,
@@ -8608,7 +8608,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline_policy(timeline.id(), &grant);
+        let token = authority.record_grant_on_timeline(timeline.id(), &grant);
         let mut reg = gated_registry().with_consent_authority(authority);
         reg.register_generated(&plugin, None, Some(Box::new(driver)))
             .test_ok();
@@ -8762,7 +8762,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
         let mut registry = gated_registry().with_consent_authority(authority);
         register_output_driver(
             &mut registry,
@@ -9035,7 +9035,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline_policy(timeline.id(), &grant);
+        let token = authority.record_grant_on_timeline(timeline.id(), &grant);
         let mut reg = gated_registry().with_consent_authority(authority);
 
         reg.register_test_driver(Box::new(SnapshotDriver {
@@ -9767,7 +9767,7 @@ mod coverage_public_error_paths {
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
         let consent_grant = grant(subject);
-        let token = authority.record_grant_on_timeline_policy(timeline, &consent_grant);
+        let token = authority.record_grant_on_timeline(timeline, &consent_grant);
         let mut mismatch = gated_registry().with_consent_authority(authority);
         mismatch.register_test_driver(Box::new(MismatchedSensitiveDriver {
             entity: EntityId::new(),
@@ -9791,7 +9791,7 @@ mod coverage_public_error_paths {
         let subject = EntityId::new();
         let authority = ConsentAuthority::new();
         let consent_grant = grant(subject);
-        let token = authority.record_grant_on_timeline_policy(timeline, &consent_grant);
+        let token = authority.record_grant_on_timeline(timeline, &consent_grant);
         let mut commit = gated_registry().with_consent_authority(authority.clone());
         commit.register_test_driver(Box::new(EmptyDriver));
         assert!(commit.compose_non_participant_drivers().is_ok());

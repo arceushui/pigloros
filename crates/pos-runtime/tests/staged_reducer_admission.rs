@@ -463,7 +463,7 @@ fn revocation(subject: EntityId, seq: u64) -> Event {
 /// fixture binds the open test gate before any projection read.
 fn live_fold_state(timeline: TimelineId, subject: EntityId, events: &[Event]) -> Option<State> {
     let authority = ConsentAuthority::new();
-    let token = authority.record_grant_on_timeline_policy(timeline, &grant(subject));
+    let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut live = PluginRegistry::new()
         .with_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .with_consent_authority(authority);

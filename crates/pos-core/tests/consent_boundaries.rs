@@ -57,7 +57,7 @@ fn durable_revocation_decode_and_timeline_fence_are_public_seams() {
         grant_seq: durable_grant.grant_seq,
         fence_seq: 2,
     };
-    let token = authority.record_grant_on_timeline_policy(timeline, &durable_grant);
+    let token = authority.record_grant_on_timeline(timeline, &durable_grant);
 
     let revocation_event = event(
         EVENT_TYPE_CONSENT_REVOKED_V1,
@@ -87,8 +87,8 @@ fn durable_revocation_decode_and_timeline_fence_are_public_seams() {
     let fenced_timeline = TimelineId::new();
     let first = grant(EntityId::new(), 1);
     let second = grant(EntityId::new(), 2);
-    let first_token = authority.record_grant_on_timeline_policy(fenced_timeline, &first);
-    let second_token = authority.record_grant_on_timeline_policy(fenced_timeline, &second);
+    let first_token = authority.record_grant_on_timeline(fenced_timeline, &first);
+    let second_token = authority.record_grant_on_timeline(fenced_timeline, &second);
     test_ok(ConsentGate::fence_timeline_at(
         &authority,
         fenced_timeline,

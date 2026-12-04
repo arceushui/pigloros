@@ -359,7 +359,7 @@ fn bare_token(
     timeline: TimelineId,
     subject: EntityId,
 ) -> ConsentCapabilityToken {
-    authority.record_grant_on_timeline_policy(
+    authority.record_grant_on_timeline(
         timeline,
         &ConsentGrantPolicyV1 {
             subject_id: subject,

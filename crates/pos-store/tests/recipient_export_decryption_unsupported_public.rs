@@ -57,7 +57,7 @@ fn recipient_export_publication_public_contract_fails_closed_without_linux_custo
     let timeline = TimelineId::new();
     let subject = EntityId::new();
     let grantee = EntityId::new();
-    let token = authority.record_grant_on_timeline_policy(
+    let token = authority.record_grant_on_timeline(
         timeline,
         &ConsentGrantPolicyV1 {
             subject_id: subject,

@@ -765,7 +765,7 @@ fn register_experiment(
         expiry_secs: 0,
         grant_seq: 1,
     };
-    let token = authority.record_grant_on_timeline_policy(scenario.timeline, &grant);
+    let token = authority.record_grant_on_timeline(scenario.timeline, &grant);
     Ok((
         experiment.with_consent_authority(authority.clone()),
         token,
@@ -921,7 +921,7 @@ fn assert_projection_state(
     authority: &ConsentAuthority,
 ) -> Result<Vec<LiveProjectionState>, Box<dyn std::error::Error + Send + Sync>> {
     let read_state = |reducer: &str, subject: EntityId| {
-        let token = authority.record_grant_on_timeline_policy(
+        let token = authority.record_grant_on_timeline(
             scenario.timeline,
             &ConsentGrantPolicyV1 {
                 subject_id: subject,

@@ -771,7 +771,7 @@ mod tests {
             Gateway::new_with_owntracks_ingress_for_test(revoked_store, OWNER_KEY);
         let _revoked_token = revoked_gateway
             .consent_authority
-            .record_grant_on_timeline_policy(revoked_timeline, &consent_grant(revoked_entity));
+            .record_grant_on_timeline(revoked_timeline, &consent_grant(revoked_entity));
         let response = post_owntracks(
             revoked_gateway.clone(),
             authenticated_headers("application/json")?,

@@ -1121,7 +1121,7 @@ fn protected_pass_binds_its_authorized_snapshot_and_rechecks_consent() {
     let host = Host::prepare(&mut store, 10);
     let subject = entity(50);
     let authority = ConsentAuthority::new();
-    let token = authority.record_grant_on_timeline_policy(host.timeline, &consent_grant(subject));
+    let token = authority.record_grant_on_timeline(host.timeline, &consent_grant(subject));
     let log = Log::default();
     let mut registry = observer_registry(&host, &authority, &log);
     let observed = fold_projection(&mut store, &mut registry, host.timeline, subject);
@@ -1944,8 +1944,7 @@ fn protected_pass_scopes_each_drivers_view_to_its_own_subscriptions() {
         let host = Host::prepare(store.as_mut(), 10);
         let (subject, other) = (entity(PROBED[0]), entity(PROBED[1]));
         let authority = ConsentAuthority::new();
-        let token =
-            authority.record_grant_on_timeline_policy(host.timeline, &consent_grant(subject));
+        let token = authority.record_grant_on_timeline(host.timeline, &consent_grant(subject));
         let log = Log::default();
         let mut registry = host.registry().with_consent_authority(authority);
         register_projection(&mut registry);

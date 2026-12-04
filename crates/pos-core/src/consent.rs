@@ -727,7 +727,7 @@ impl ConsentAuthority {
     /// Record a grant whose Event the host has authenticated and whose clear
     /// policy it has decoded, bound to one Timeline.
     #[must_use]
-    pub fn record_grant_on_timeline_policy(
+    pub fn record_grant_on_timeline(
         &self,
         timeline_id: TimelineId,
         policy: &ConsentGrantPolicyV1,
@@ -1580,7 +1580,7 @@ mod tests {
         grant: &ConsentGrantPolicyV1,
     ) -> (TimelineId, ConsentCapabilityToken) {
         let timeline = TimelineId::new();
-        let token = authority.record_grant_on_timeline_policy(timeline, grant);
+        let token = authority.record_grant_on_timeline(timeline, grant);
         (timeline, token)
     }
 
@@ -1603,7 +1603,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let grant = sample_granted();
         let timeline = TimelineId::new();
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
 
         assert_eq!(
             authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0,),
@@ -1823,7 +1823,7 @@ mod tests {
         grant.fork_permitted = false;
         grant.export_permitted = true;
         grant.retention_days = 7;
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
 
         assert_eq!(token.min_geo_resolution(), 0);
         assert!(!token.fork_permitted());
@@ -1839,8 +1839,7 @@ mod tests {
         let mut no_modalities = grant;
         no_modalities.modalities = 0;
         no_modalities.grant_seq = 2;
-        let no_modalities_token =
-            authority.record_grant_on_timeline_policy(timeline, &no_modalities);
+        let no_modalities_token = authority.record_grant_on_timeline(timeline, &no_modalities);
         assert_eq!(
             no_modalities_token.authorize_event_type(&Kind::new("persona.update.v1")),
             Err(ConsentError::ModalityNotGranted)
@@ -2196,7 +2195,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
 
         assert!(authority
             .check_consent(
@@ -2257,7 +2256,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -2301,7 +2300,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -2336,7 +2335,7 @@ mod tests {
         let timeline = TimelineId::new();
         let mut grant = sample_granted();
         grant.modalities = MODALITY_LOCATION;
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
 
         assert_eq!(
             authority.check_consent(
@@ -2365,7 +2364,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
 
         assert_eq!(
             authority.authorize_event(
@@ -2415,7 +2414,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let mut denied_grant = sample_granted();
         denied_grant.modalities = MODALITY_EXPORT;
-        let denied_token = authority.record_grant_on_timeline_policy(timeline, &denied_grant);
+        let denied_token = authority.record_grant_on_timeline(timeline, &denied_grant);
         assert_eq!(
             denied_token.authorize_event_type(&Kind::new("export.bundle.v1")),
             Err(ConsentError::ExportNotPermitted)
@@ -2435,7 +2434,7 @@ mod tests {
         full_grant.modalities =
             MODALITY_LOCATION | MODALITY_PERSONA | MODALITY_MODEL_FIT | MODALITY_EXPORT;
         full_grant.export_permitted = true;
-        let full_token = authority.record_grant_on_timeline_policy(timeline, &full_grant);
+        let full_token = authority.record_grant_on_timeline(timeline, &full_grant);
         assert!(full_token
             .authorize_event_type(&Kind::new("timeline.fork.v1"))
             .is_ok());
@@ -2468,8 +2467,7 @@ mod tests {
         constrained_grant.fork_permitted = false;
         constrained_grant.min_geo_resolution = 1;
         constrained_grant.retention_days = 0;
-        let constrained_token =
-            authority.record_grant_on_timeline_policy(timeline, &constrained_grant);
+        let constrained_token = authority.record_grant_on_timeline(timeline, &constrained_grant);
         assert_eq!(
             constrained_token.authorize_event_type(&Kind::new("timeline.fork.v1")),
             Err(ConsentError::ForkNotPermitted)
@@ -2546,7 +2544,7 @@ mod tests {
         grant.modalities = MODALITY_LOCATION;
         grant.fork_permitted = false;
         grant.retention_days = 0;
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
 
         assert_eq!(
             token.authorize_event_type(&Kind::new("persona.update.v1")),
@@ -2581,7 +2579,7 @@ mod tests {
             Err(ConsentError::NoConsent)
         );
         let other_authority = ConsentAuthority::new();
-        let other_token = other_authority.record_grant_on_timeline_policy(timeline, &grant);
+        let other_token = other_authority.record_grant_on_timeline(timeline, &grant);
         assert_eq!(
             ConsentGate::with_token_fence(&authority, timeline, &other_token, 0, 0, &mut || {},),
             Err(ConsentError::NoConsent)
@@ -2600,7 +2598,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
 
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
@@ -2622,7 +2620,7 @@ mod tests {
         let reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok();
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
         assert_eq!(reservation.commit_durable(), Err(ConsentError::NoConsent));
 
         let reservation = authority
@@ -2657,7 +2655,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
         let revocation = sample_revoked(&grant);
         let mut reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
@@ -2674,7 +2672,7 @@ mod tests {
         let timeline = TimelineId::new();
         let mut grant = sample_granted();
         grant.expiry_secs = 10;
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
 
         assert_eq!(
             authority.check_consent(
@@ -2741,7 +2739,7 @@ mod tests {
         let authority = ConsentAuthority::new();
         let timeline = TimelineId::new();
         let grant = sample_granted();
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
         let gate = DefaultGate;
 
         assert_eq!(
@@ -2808,8 +2806,8 @@ mod tests {
         let first = sample_granted();
         let mut second = sample_granted();
         second.subject_id = EntityId::new();
-        let first_token = authority.record_grant_on_timeline_policy(timeline, &first);
-        let second_token = authority.record_grant_on_timeline_policy(timeline, &second);
+        let first_token = authority.record_grant_on_timeline(timeline, &first);
+        let second_token = authority.record_grant_on_timeline(timeline, &second);
 
         assert!(authority
             .fence_subject_at(timeline, first.subject_id, 5)
@@ -2834,8 +2832,8 @@ mod tests {
         let first = sample_granted();
         let mut second = sample_granted();
         second.subject_id = EntityId::new();
-        let first_token = authority.record_grant_on_timeline_policy(timeline, &first);
-        let second_token = authority.record_grant_on_timeline_policy(timeline, &second);
+        let first_token = authority.record_grant_on_timeline(timeline, &first);
+        let second_token = authority.record_grant_on_timeline(timeline, &second);
 
         let mut appended = false;
         authority
@@ -2860,8 +2858,8 @@ mod tests {
         let first = sample_granted();
         let mut second = sample_granted();
         second.subject_id = EntityId::new();
-        let first_token = authority.record_grant_on_timeline_policy(timeline, &first);
-        let second_token = authority.record_grant_on_timeline_policy(timeline, &second);
+        let first_token = authority.record_grant_on_timeline(timeline, &first);
+        let second_token = authority.record_grant_on_timeline(timeline, &second);
         let append_count = std::cell::Cell::new(0);
 
         authority

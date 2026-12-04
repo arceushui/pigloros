@@ -779,7 +779,7 @@ fn evaluator_inputs_withhold_protected_committed_events() {
         .test_ok();
     let session = experiment.start().test_ok();
     let authority = ConsentAuthority::new();
-    let token = authority.record_grant_on_timeline_policy(
+    let token = authority.record_grant_on_timeline(
         session.timeline().id(),
         &ConsentGrantPolicyV1 {
             subject_id: fixture.actor,

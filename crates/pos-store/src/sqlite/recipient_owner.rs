@@ -3352,7 +3352,7 @@ mod tests {
         )?;
         let authority = ConsentAuthority::new();
         store.bind_consent_authority(authority.append_permit())?;
-        let token = authority.record_grant_on_timeline_policy(
+        let token = authority.record_grant_on_timeline(
             timeline.id(),
             &ConsentGrantPolicyV1 {
                 subject_id: subject,
@@ -4557,7 +4557,7 @@ mod tests {
         let mut fixture = recipient_publication_fixture()?;
         let expected_logical_head =
             SqliteStore::logical_head_unchecked_on(&fixture.store.conn, fixture.timeline)?;
-        let wrong_owner_token = fixture.authority.record_grant_on_timeline_policy(
+        let wrong_owner_token = fixture.authority.record_grant_on_timeline(
             fixture.timeline,
             &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),

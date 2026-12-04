@@ -82,7 +82,7 @@ fn the_policy_form_records_a_session_for_its_clear_fields() {
     let authority = ConsentAuthority::new();
     let timeline = TimelineId::new();
     let policy = policy();
-    let token = authority.record_grant_on_timeline_policy(timeline, &policy);
+    let token = authority.record_grant_on_timeline(timeline, &policy);
     let valid = authority.validate_on_timeline(timeline, &token, 0, 0);
     assert_eq!(valid, Ok(()));
     assert_eq!(token.grant_seq(), policy.grant_seq);
@@ -91,7 +91,7 @@ fn the_policy_form_records_a_session_for_its_clear_fields() {
         modalities: MODALITY_LOCATION,
         ..policy
     };
-    let other = authority.record_grant_on_timeline_policy(timeline, &narrower);
+    let other = authority.record_grant_on_timeline(timeline, &narrower);
     assert_ne!(other, token);
 }
 

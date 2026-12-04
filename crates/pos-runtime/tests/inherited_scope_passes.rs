@@ -59,7 +59,7 @@ fn draft() -> EventDraft {
 }
 
 fn grant(timeline: TimelineId, authority: &ConsentAuthority) -> ConsentCapabilityToken {
-    authority.record_grant_on_timeline_policy(
+    authority.record_grant_on_timeline(
         timeline,
         &ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),

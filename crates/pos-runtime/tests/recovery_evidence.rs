@@ -369,7 +369,7 @@ fn scheduler_skips_metadata_only_plugins_and_rejects_cadence_overflow() {
         expiry_secs: 0,
         grant_seq: 1,
     };
-    let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+    let token = authority.record_grant_on_timeline(timeline, &grant);
     cadenced = cadenced.with_consent_authority(authority);
     cadenced.register_test_driver(Box::new(CadencedDriver {
         subscriptions: vec![key],

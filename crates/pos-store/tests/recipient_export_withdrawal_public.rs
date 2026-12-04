@@ -145,7 +145,7 @@ impl Fixture {
                 CanonicalBytes::from_static(b"recipient-export-withdrawal"),
             )],
         )?;
-        let token = self.authority.record_grant_on_timeline_policy(
+        let token = self.authority.record_grant_on_timeline(
             timeline,
             &ConsentGrantPolicyV1 {
                 subject_id: subject,

@@ -4510,7 +4510,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,
@@ -4521,7 +4521,7 @@ mod tests {
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok()
             .test_value();
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
         store.bind_consent_authority(authority.append_permit())?;
         let mut state = ExecutorState {
             store: ExecutorStore::Generic(Box::new(store)),
@@ -5359,7 +5359,7 @@ mod tests {
             grant_seq: grant.grant_seq,
             fence_seq: 1,
         };
-        let _token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let _token = authority.record_grant_on_timeline(timeline, &grant);
         let reservation = authority
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok()
@@ -5411,7 +5411,7 @@ mod tests {
             expiry_secs: 0,
             grant_seq: 1,
         };
-        let token = authority.record_grant_on_timeline_policy(timeline, &grant);
+        let token = authority.record_grant_on_timeline(timeline, &grant);
         let revocation = ConsentRevokedV1 {
             subject_id: grant.subject_id,
             grantee_id: grant.grantee_id,

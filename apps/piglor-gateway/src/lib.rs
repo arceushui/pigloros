@@ -2312,7 +2312,7 @@ impl Gateway {
         policy: &pos_core::ConsentGrantPolicyV1,
     ) -> ConsentCapabilityToken {
         self.consent_authority
-            .record_grant_on_timeline_policy(timeline, policy)
+            .record_grant_on_timeline(timeline, policy)
     }
 
     fn from_host_components(
