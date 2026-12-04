@@ -45,7 +45,7 @@ PRODUCER_SHA256 = {
     "scripts/qemu-closure-evidence.sh": "f90aafeb24f7f6652fed58ed4cd76b53788ab3c9534065270228382d240f7d59",
     "scripts/check_provider_conformance.py": "e4963c306c20fb17181ac03a575fe51edae521134f40a8f838fb6d8f4f13ba6b",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "83f27f3a9f680f22a3c783912fe507ff0e3fc59dbe2bc2af567145ff6e170b4c",
-    "scripts/check_qemu_closure_evidence.py": "0e20b752db080a5f132a73cb824e2857524453fb9005abd75a5263ec6554f077",
+    "scripts/check_qemu_closure_evidence.py": "8101658e82a1b8b3fb8b35a9355c652976d0ff6864135da04358777e96bc3d3f",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
