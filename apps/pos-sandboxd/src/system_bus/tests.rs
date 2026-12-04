@@ -1005,11 +1005,16 @@ async fn qualified_start_submits_and_records_the_exact_stop_post_properties(
         .map_err(|error| error.to_string())?
         .take()
         .ok_or("manager did not observe StartTransientUnit")?;
+    assert_eq!(call.property_names.len(), EXPECTED_PROPERTY_SHAPE.len());
+    let terminal_properties_start = EXPECTED_PROPERTY_SHAPE.len() - 2;
     assert_eq!(
-        &call.property_names[50..],
+        &call.property_names[terminal_properties_start..],
         ["ExecStopPost", "TimeoutStopUSec"]
     );
-    assert_eq!(&call.property_signatures[50..], ["a(sasb)", "t"]);
+    assert_eq!(
+        &call.property_signatures[terminal_properties_start..],
+        ["a(sasb)", "t"]
+    );
     let rqe1 = started.requested_configuration_evidence([0x42; 16], [0x61; 32])?;
     let decoded =
         RequestedConfigurationEvidence::from_systemd_canonical_cbor(rqe1.canonical_bytes())?;
