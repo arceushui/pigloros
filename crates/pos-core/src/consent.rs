@@ -1898,7 +1898,7 @@ mod tests {
         assert!(is_consent_event_type(&Kind::new(
             EVENT_TYPE_CONSENT_REVOKED_V1
         )));
-        assert!(is_consent_event_type(&Kind::new("consent.granted.v2")));
+        assert!(is_consent_event_type(&Kind::new("consent.unknown.v1")));
         assert!(!is_consent_event_type(&Kind::new("world.observation.v1")));
     }
 
@@ -2990,7 +2990,7 @@ mod tests {
         let result = ConsentAuthority::new().restore_from_history(
             TimelineId::new(),
             &[event(
-                "consent.granted.v2",
+                "consent.unknown.v1",
                 grant.encode().test_ok(),
                 grant.subject_id,
                 grant.grant_seq,
