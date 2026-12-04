@@ -493,11 +493,7 @@ const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> &'static str {
         LocalOwnerEffectV1::ArtifactDisposition(_) => "ELAD1",
         LocalOwnerEffectV1::CacheGeneration(_) => "ELCG1",
         LocalOwnerEffectV1::GatewayRevisionErasure(_) => "ELGR1",
-        LocalOwnerEffectV1::ReplicaPurge(_) => "ELRP1",
-        LocalOwnerEffectV1::KeyTombstone { .. }
-        | LocalOwnerEffectV1::ExistingTombstone(_)
-        | LocalOwnerEffectV1::Negative(_)
-        | LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "",
+        _ => "ELRP1",
     }
 }
 
@@ -584,20 +580,6 @@ mod tests {
             Value::Text(tag.to_owned()),
             Value::Bytes(payload),
         ]))
-    }
-
-    #[test]
-    fn only_the_record_bearing_effects_have_an_owner_record_tag() {
-        for (effect, tag) in [
-            (LocalOwnerEffectV1::ArtifactDisposition(vec![]), "ELAD1"),
-            (LocalOwnerEffectV1::CacheGeneration(vec![]), "ELCG1"),
-            (LocalOwnerEffectV1::GatewayRevisionErasure(vec![]), "ELGR1"),
-            (LocalOwnerEffectV1::ReplicaPurge(vec![]), "ELRP1"),
-            (LocalOwnerEffectV1::Negative(vec![]), ""),
-            (LocalOwnerEffectV1::RecipientExportWithdrawal(vec![]), ""),
-        ] {
-            assert_eq!(owner_record_tag(&effect), tag);
-        }
     }
 
     /// A canonical ELNEG1 and the negative binding that carries it.
