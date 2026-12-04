@@ -1666,7 +1666,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `preference.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until that erasure completes or is released.",
+            "description": "`unauthorized` (no grant covers the actor and `preference.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until the request leaves that held state: its receipt, a failed attempt, or a revoked bundle.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1762,7 +1762,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, or the host cannot vouch for its revocation state or record the denial evidence.",
+            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, the host cannot read the subject's erasure state, or it cannot vouch for its revocation state or record the denial evidence.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2040,7 +2040,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `option-spec.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until that erasure completes or is released.",
+            "description": "`unauthorized` (no grant covers the actor and `option-spec.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until the request leaves that held state: its receipt, a failed attempt, or a revoked bundle.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2136,7 +2136,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, or the host cannot vouch for its revocation state or record the denial evidence.",
+            "description": "`temporarily-unavailable` (retryable): the revision store is unavailable, the host cannot read the subject's erasure state, or it cannot vouch for its revocation state or record the denial evidence.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"

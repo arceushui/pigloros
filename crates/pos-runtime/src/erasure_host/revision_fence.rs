@@ -10,7 +10,7 @@ use pos_core::{
     GatewayRevisionPortV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1,
 };
 
-use super::{ErasureCommandSenderV1, LocalErasurePreparationV1};
+use super::{ErasureCommandSenderV1, ErasureHostErrorV1, LocalErasurePreparationV1};
 use crate::erasure_authority_view::ErasureAuthorityReadViewV1;
 
 /// The revision port of one sender: every call is the owned store's, but a
@@ -49,8 +49,26 @@ impl FencedRevisionPortV1<'_, '_> {
         self.sender.host.store.host_store()
     }
 
+    /// The fence read for `actor`'s subject. An installed inventory with no
+    /// request at or past its freeze cannot fence anyone, so no authority
+    /// view is built for it.
+    fn read_fence(
+        &mut self,
+        preparation: &dyn LocalErasurePreparationV1,
+        actor: EntityId,
+    ) -> Result<bool, ErasureHostErrorV1> {
+        let (_, _, installed) = self.sender.host.ready_state()?;
+        if !installed.states().any(|state| is_frozen(state.lifecycle())) {
+            return Ok(false);
+        }
+        self.sender
+            .with_local_view(installed, |view| subject_fenced(preparation, view, actor))
+    }
+
     /// The fence on `actor`'s subject: `SubjectFrozen` when it holds, and
-    /// `Unavailable` when it cannot be read.
+    /// `Unavailable` when it cannot be read. Only a Local composition binds
+    /// a submission, and only it admits erasure requests of a Gateway
+    /// subject, so a host without one has no fence.
     fn refuse_when_fenced(&mut self, actor: EntityId) -> Result<(), GatewayRevisionErrorV1> {
         let Some(preparation) = self
             .sender
@@ -61,20 +79,10 @@ impl FencedRevisionPortV1<'_, '_> {
         else {
             return Ok(());
         };
-        let fenced = self
-            .sender
-            .host
-            .ready_state()
-            .and_then(|(_, _, installed)| {
-                self.sender.with_local_view(installed, |view| {
-                    subject_fenced(preparation.as_ref(), view, actor)
-                })
-            })
-            .map_err(|_| GatewayRevisionErrorV1::Unavailable)?;
-        if fenced {
-            Err(GatewayRevisionErrorV1::SubjectFrozen)
-        } else {
-            Ok(())
+        match self.read_fence(preparation.as_ref(), actor) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(GatewayRevisionErrorV1::SubjectFrozen),
+            Err(_) => Err(GatewayRevisionErrorV1::Unavailable),
         }
     }
 }
