@@ -133,7 +133,7 @@ pub use pass_publish::{
 #[cfg(target_os = "linux")]
 pub use pass_record::{
     CommunityPassCountsV1, CommunityPassMemberDigestsV1, CommunityPassStatusV1,
-    CommunityReservedPassV1,
+    CommunityReservedPassV1, CommunityTraceCohortsV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_seal::{
