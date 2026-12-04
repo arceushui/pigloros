@@ -31,6 +31,8 @@ mod pass_candidate;
 #[cfg(target_os = "linux")]
 mod pass_commit;
 mod pass_install;
+#[cfg(target_os = "linux")]
+mod pass_pipeline;
 mod pass_planner;
 #[cfg(target_os = "linux")]
 mod pass_publish;
@@ -122,6 +124,12 @@ pub use pass_install::{
     community_reservation_horizons_v1, community_reuse_horizon_v1,
     community_roster_quarantine_keys_v1, install_community_pass_profile_v1,
     CommunityOwnerHorizonsV1, CommunityReservationHorizonsV1,
+};
+#[cfg(target_os = "linux")]
+pub use pass_pipeline::{
+    run_member, run_pass_workers, CommunityPassWorkFailureV1, CommunityPassWorkStopV1,
+    CommunityPassWorkerV1, CommunityWorkerFailureV1, CommunityWorkerLimitsV1,
+    CommunityWorkerRequestV1,
 };
 pub use pass_planner::{
     plan_community_pass_v1, CommunityPassDueV1, CommunityPassInstallationV1,
