@@ -68,8 +68,9 @@ impl ErasureCommandSenderV1<'_> {
     }
 
     /// The obligations frozen for `request`, in the obligation set's order,
-    /// `Ok(None)` before the request has a manifest. A read-only
-    /// `test-support` seam over the verified progress.
+    /// `Ok(None)` before the request is submitted. A submitted request has a
+    /// manifest with no obligations yet, so it reads as an empty set until the
+    /// freeze. A read-only `test-support` seam over the verified progress.
     ///
     /// # Errors
     /// As [`Self::recorded_local_progress`].

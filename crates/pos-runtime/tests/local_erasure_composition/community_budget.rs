@@ -238,7 +238,8 @@ fn a_request_freezes_at_the_community_line() -> TestResult {
 }
 
 /// The frozen obligation set is readable through the test-support read: none
-/// before the request has a manifest, and after the freeze the community
+/// before the submission, empty once submitted and not yet frozen, and after
+/// the freeze the community
 /// rows among this file's private rows are exactly the actor's bound ones.
 #[test]
 fn the_frozen_obligation_set_is_readable_after_the_freeze() -> TestResult {
@@ -253,7 +254,7 @@ fn the_frozen_obligation_set_is_readable_after_the_freeze() -> TestResult {
     assert_eq!(
         host.command_sender()?
             .frozen_obligations_for_test(request)?,
-        None
+        Some(Vec::new())
     );
     driven_steps(&mut host, |step| *step == LocalErasureStepV1::Frozen)?;
     let obligations = host
