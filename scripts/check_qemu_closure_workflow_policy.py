@@ -42,7 +42,7 @@ PRODUCER_SHA256 = {
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "f90aafeb24f7f6652fed58ed4cd76b53788ab3c9534065270228382d240f7d59",
-    "scripts/check_provider_conformance.py": "7cdcb24eae24f0c8eaf546ff33e6e6e101ac6ef7798b56587d85886603301c64",
+    "scripts/check_provider_conformance.py": "1d2aab8ac18eb72518f1207b42b315f0426c63ae54607057622bb815f76b970d",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "6140980899b2e9f1c4e5878ab1dd0fa0b841756817db7ce1a823e820febb467d",
     "scripts/check_qemu_closure_evidence.py": "41e086a033c59b4ae7fb3261307fe813fa66ef4af731ccf8c837d49a44433b35",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",

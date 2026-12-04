@@ -57,7 +57,14 @@ def refusal(case: dict, request: str | None = REQUEST) -> list[str]:
 
 
 def acting_report(case: dict) -> list[str]:
-    return refusal(case) if case["expect"]["kind"] == "refused" else perfect(case)
+    if case["expect"]["kind"] == "refused":
+        return refusal(case)
+    release = CHECKER.RELEASE_BY_ACT.get(case["act"])
+    return perfect(case) + ([f"release1\t{release}"] if release else [])
+
+
+def interval_text(index: int) -> str:
+    return f"interval\t{100 + index}\t{1000 + index}\n"
 
 
 def attempt_report(index: int) -> list[str]:
@@ -133,13 +140,13 @@ class TempTestCase(unittest.TestCase):
         }
         self.write_files(self.root / case["id"], {**files, **changes})
 
-    def write_concurrent(self, *, count: int = 8, **changes: str) -> None:
+    def write_concurrent(self, *, count: int = 8, intervals=interval_text, **changes: str) -> None:
         directory = self.root / CONCURRENT["id"]
-        files = {"timings": "stage\t1\n", "leftovers": CLEAN_TEXT, "overlap": "peak\t8\n"}
+        files = {"timings": "stage\t1\n", "leftovers": CLEAN_TEXT}
         self.write_files(directory, {**files, **changes})
         for index in range(1, count + 1):
-            report = {"execute-report": text(attempt_report(index))}
-            self.write_files(directory / f"attempt-{index}", report)
+            attempt = {"execute-report": text(attempt_report(index)), "interval": intervals(index)}
+            self.write_files(directory / f"attempt-{index}", attempt)
 
     def write_everything(self) -> None:
         self.passing_directory()
@@ -940,13 +947,22 @@ class ConcurrentCaseTests(TempTestCase):
         self.write_concurrent(count=7)
         verdict = self.judged()
         self.assertEqual(verdict["failure"], "no_evidence")
-        self.assertEqual(verdict["shown"], "7 of 8 attempts recorded")
+        self.assertEqual(verdict["shown"], "7 reports and 7 intervals of 8")
         self.attempt(8).mkdir()
-        self.assertEqual(self.judged()["shown"], "7 of 8 attempts recorded")
+        self.assertEqual(self.judged()["shown"], "7 reports and 7 intervals of 8")
 
-    def test_a_missing_overlap_has_no_evidence(self) -> None:
+    def test_an_attempt_without_its_report_or_interval_has_no_evidence(self) -> None:
         self.write_concurrent()
-        (self.root / "concurrent-attempts" / "overlap").unlink()
+        (self.attempt(3) / "execute-report").unlink()
+        self.assertEqual(self.judged()["shown"], "7 reports and 8 intervals of 8")
+        self.write_concurrent()
+        (self.attempt(3) / "interval").unlink()
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "no_evidence")
+        self.assertEqual(verdict["shown"], "8 reports and 7 intervals of 8")
+
+    def test_an_empty_concurrent_directory_has_no_evidence_not_not_run(self) -> None:
+        (self.root / "concurrent-attempts").mkdir()
         self.assertEqual(self.judged()["failure"], "no_evidence")
 
     def test_an_attempt_with_another_outcome_fails_and_names_the_attempt(self) -> None:
@@ -970,25 +986,55 @@ class ConcurrentCaseTests(TempTestCase):
         self.assertEqual(verdict["failure"], "attempt_identity")
         self.assertEqual(verdict["shown"], "attempts share an identity")
 
-    def test_attempts_that_ran_one_after_another_are_serialized(self) -> None:
-        self.write_concurrent(overlap="peak\t7\n")
+    def test_one_attempt_disjoint_from_the_rest_is_serialized(self) -> None:
+        def later(index: int) -> str:
+            return "interval\t5000\t6000\n" if index == 8 else interval_text(index)
+
+        self.write_concurrent(intervals=later)
         verdict = self.judged()
         self.assertEqual(verdict["failure"], "serialized")
-        self.assertIn("at most 7 of 8", verdict["shown"])
+        self.assertEqual(verdict["shown"], "at most 7 of 8 attempts overlapped")
 
-    def test_malformed_overlap_or_leftovers_or_report_fail_the_case(self) -> None:
+    def test_attempts_run_one_after_another_are_serialized(self) -> None:
+        self.write_concurrent(intervals=lambda index: f"interval\t{index * 10}\t{index * 10 + 5}\n")
+        verdict = self.judged()
+        self.assertEqual(verdict["shown"], "at most 1 of 8 attempts overlapped")
+
+    def test_an_attempt_that_starts_when_another_ends_did_not_overlap_it(self) -> None:
+        def touching(index: int) -> str:
+            return "interval\t200\t300\n" if index == 1 else "interval\t100\t200\n"
+
+        self.write_concurrent(intervals=touching)
+        self.assertEqual(self.judged()["failure"], "serialized")
+
+    def test_intervals_that_share_only_one_instant_overlap(self) -> None:
+        def staggered(index: int) -> str:
+            return f"interval\t{index}\t{index + 8}\n"
+
+        self.write_concurrent(intervals=staggered)
+        self.assertEqual(self.judged()["status"], "passed")
+
+    def test_a_malformed_interval_or_leftovers_or_report_fails_the_case(self) -> None:
         for name, content in (
-            ("overlap", "peak\n"),
-            ("overlap", "peak\tx\n"),
-            ("overlap", "peak\t8\npeak\t8\n"),
-            ("overlap", "count\t8\n"),
+            ("interval", "interval\t1\n"),
+            ("interval", "interval\t5\t5\n"),
+            ("interval", "interval\t9\t5\n"),
+            ("interval", "interval\t08\t90\n"),
+            ("interval", "interval\t-1\t90\n"),
+            ("interval", "interval\t+1\t90\n"),
+            ("interval", "interval\t1\t" + "9" * 20 + "\n"),
+            ("interval", "interval\t\t9\n"),
+            ("interval", "interval\t\u0661\t9\n"),
+            ("interval", "peak\t1\t9\n"),
+            ("interval", "interval\t1\t9\ninterval\t1\t9\n"),
             ("leftovers", "dirty\n"),
             ("execute-report", "mystery\n"),
         ):
             self.write_concurrent()
-            target = self.attempt(1) if name == "execute-report" else self.root / "concurrent-attempts"
-            (target / name).write_text(content)
-            self.assertEqual(self.judged()["failure"], "malformed_evidence", (name, content))
+            target = self.attempt(1) if name != "leftovers" else self.root / "concurrent-attempts"
+            (target / name).write_bytes(content.encode("utf-8"))
+            verdict = self.judged()
+            self.assertEqual(verdict["failure"], "malformed_evidence", (name, content))
 
     def test_a_leak_fails_and_missing_cleanup_is_unproven(self) -> None:
         self.write_concurrent(leftovers="leak\tunit\tpos-1.service\n")
@@ -997,13 +1043,13 @@ class ConcurrentCaseTests(TempTestCase):
         self.assertEqual(self.judged()["status"], "unproven")
 
     def test_an_unexpected_file_or_attempt_directory_is_malformed(self) -> None:
-        for extra in ("attempt-9", "attempt-0", "execute-report", "stray"):
+        for extra in ("attempt-9", "attempt-0", "execute-report", "overlap", "stray"):
             self.write_concurrent()
             (self.root / "concurrent-attempts" / extra).mkdir()
             self.assertEqual(self.judged()["failure"], "malformed_evidence", extra)
             (self.root / "concurrent-attempts" / extra).rmdir()
 
-    def test_an_attempt_directory_holds_only_the_execute_files(self) -> None:
+    def test_an_attempt_directory_holds_only_the_execute_files_and_interval(self) -> None:
         self.write_concurrent()
         attempt = self.attempt(4)
         (attempt / "leftovers").write_text("clean\n")
@@ -1027,11 +1073,83 @@ class ConcurrentCaseTests(TempTestCase):
         self.assertEqual(verdict["failure"], "malformed_evidence")
         self.assertIn("cannot be opened", verdict["shown"])
 
-    def test_the_overlap_row_is_read_by_parse_overlap(self) -> None:
-        self.assertEqual(CHECKER.parse_overlap(["peak\t8"]), 8)
-        for rows in ([], ["peak\t1", "peak\t2"], ["peak\t-1"], ["peak\t\u00b2"]):
-            with self.assertRaises(CHECKER.EvidenceError, msg=rows):
-                CHECKER.parse_overlap(rows)
+    def test_the_sweep_counts_the_most_intervals_sharing_an_instant(self) -> None:
+        self.assertEqual(CHECKER.max_overlap([(1, 5), (2, 6), (3, 7)]), 3)
+        self.assertEqual(CHECKER.max_overlap([(1, 5), (5, 9)]), 1)
+        self.assertEqual(CHECKER.max_overlap([(1, 2), (3, 4), (3, 9), (8, 12)]), 2)
+
+
+class PresentDirectoryTests(TempTestCase):
+    """A directory the guest created is judged: a crashed driver never reads as not run."""
+
+    def run_all_allowed(self) -> tuple[int, str]:
+        arguments = [str(MANIFEST_PATH), str(self.root), "--allow-not-run", "control,admission,concurrent"]
+        status, out, _ = run_main(arguments)
+        return status, out
+
+    def test_a_control_directory_with_only_its_act_report_fails_as_no_evidence(self) -> None:
+        self.passing_directory()
+        case = CASES["cancel-while-running"]
+        self.write_files(
+            self.root / case["id"], {"act-report": text(act_rows(case)), "leftovers": CLEAN_TEXT}
+        )
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    cancel-while-running no_evidence", out)
+
+    def test_an_admission_directory_without_its_report_fails_as_no_evidence(self) -> None:
+        self.passing_directory()
+        case = CASES["revoked-before-admission"]
+        self.write_files(self.root / case["id"], {"act-report": text(act_rows(case))})
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    revoked-before-admission no_evidence", out)
+
+    def test_a_concurrent_directory_with_an_attempt_missing_its_report_fails(self) -> None:
+        self.passing_directory()
+        self.write_concurrent()
+        (self.root / "concurrent-attempts" / "attempt-6" / "execute-report").unlink()
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    concurrent-attempts", out)
+
+    def test_an_empty_concurrent_directory_fails_the_exit_even_when_allowed(self) -> None:
+        self.passing_directory()
+        (self.root / "concurrent-attempts").mkdir()
+        status, out = self.run_all_allowed()
+        self.assertEqual(status, 1)
+        self.assertIn("failed    concurrent-attempts no_evidence", out)
+
+
+class ReleaseStateTests(TempTestCase):
+    def judged(self, case: dict) -> dict:
+        verdicts = CHECKER.judge_directory(MANIFEST, self.root)
+        return next(v for v in verdicts if v["id"] == case["id"])
+
+    def test_the_release_state_must_match_the_act(self) -> None:
+        wrong = {
+            "cancel-before-release": "present",
+            "cancel-while-running": "absent",
+            "revoked-while-running": "absent",
+        }
+        for case_id, state in wrong.items():
+            case = CASES[case_id]
+            report = perfect(case) + [f"release1\t{state}"]
+            self.write_acting(case, **{"execute-report": text(report)})
+            verdict = self.judged(case)
+            self.assertEqual(verdict["failure"], "release_state", case_id)
+            self.assertIn(f"release1 {state}, expected", verdict["shown"])
+
+    def test_a_missing_release_row_is_a_release_state_failure(self) -> None:
+        case = CASES["cancel-before-release"]
+        self.write_acting(case, **{"execute-report": text(perfect(case))})
+        verdict = self.judged(case)
+        self.assertEqual(verdict["failure"], "release_state")
+        self.assertIn("not reported", verdict["shown"])
+
+    def test_a_broker_crash_needs_no_release_row(self) -> None:
+        self.write_acting(CASES["broker-crash-recovery"])
+        self.assertEqual(self.judged(CASES["broker-crash-recovery"])["status"], "passed")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ AGR1 digest); and no resource may remain. Nothing is softened: an outcome that
 differs fails the case, a case that ran with no report fails as `no_evidence`,
 evidence that is not exactly well formed fails as `malformed_evidence`, and a
 case without cleanup evidence is `unproven`, not passed. A matching refusal is
-also `unproven` until its report carries the request identity. A
+also `unproven` until its report carries a request row (a shape check only: the
+row is not compared with the request the guest issued). A
 `timings` file that is malformed or repeats a name turns a case that would have
 passed or been unproven into a failed `malformed_evidence`, and is a note on a
 case that already failed.
@@ -33,7 +34,8 @@ CASES_DIRECTORY must exist and holds one plain directory per case that ran,
 named by its id, with only these plain files:
 
 - `execute-report`, the lines of the execute mode; a refusal may add the one
-  row `request<TAB>HEX32`, the request identity the refusal answers;
+  row `request<TAB>HEX32`, the request identity the refusal answers (32
+  lower-case hex digits; the judge does not know the issued request);
 - `execute-stderr`, `execute-status` and `runtime-output` (the runtime
   process's own stdout and stderr), the guest's own diagnostics (not
   judged and not read: only that each is a plain file is checked);
@@ -46,20 +48,27 @@ named by its id, with only these plain files:
 A control or admission case (its manifest `act` is set) adds `act-report`: the
 row `act<TAB>ACT<TAB>delivered`, ACT being the manifest's act, and for the
 broker kill also the row `broker<TAB>restarted`. Without it the case fails as
-`no_evidence`; any other content is `malformed_evidence`.
+`no_evidence`; any other content is `malformed_evidence`. The execute report's
+`release1` row must say `absent` for a cancel before release and `present` for
+a cancel or a revoke while running, else the case fails as `release_state`.
 
 A concurrent case holds no execute files of its own. It holds one directory
 `attempt-N` (N from 1 to the manifest's attempts) per attempt, each with the
-four execute files above, and the case-level `timings`, `leftovers` and
-`overlap`. `overlap` is the one row `peak<TAB>N`, the most attempts the guest
-saw running at once; it must equal the attempts, or the case failed as
-`serialized`. Every attempt is judged against the case's expectation and the
-attempts must name distinct identities (the AGR1 digest).
+four execute files above and `interval`, and the case-level `timings` and
+`leftovers`. `interval` is the one row `interval<TAB>START_NS<TAB>END_NS`: the
+guest's monotonic clock when the attempt was admitted and when it ended, as
+canonical integers (digits, no leading zero, at most 19 digits) with START
+less than END. The judge sweeps the eight intervals itself and requires all of
+them to share one instant (ends before starts at an equal time), or the case
+fails as `serialized`. Every attempt is judged against the case's expectation
+and the attempts must name distinct identities (the AGR1 digest).
 
 A case without a directory is listed as `not run` with its reason when its
 runner is not single-execute, and a `not run` case fails the exit status
 unless its runner is named by --allow-not-run. A directory that exists is
-always judged, so an allowance never hides a failing case. Exit status: 0 all
+always judged, one without its execute report (or, for a concurrent case,
+without every attempt's report) fails as `no_evidence`, so an allowance never
+hides a failing case. Exit status: 0 all
 passed, 1 a case failed, is unproven or is not run, 2 the input is unusable.
 """
 
@@ -91,6 +100,10 @@ REQUEST = re.compile(r"^[0-9a-f]{32}$")
 EXECUTE_REPORT = "execute-report"
 DIAGNOSTIC_FILES = ("execute-stderr", "execute-status", "runtime-output")
 ATTEMPT_PREFIX = "attempt-"
+
+# The READY1 release state an acting case's report must show, by manifest act.
+RELEASE_BY_ACT = {"cancel-before-release": "absent", "cancel": "present", "revoke": "present"}
+MAX_NS_DIGITS = 19
 
 SINGLE_EXECUTE = "single-execute"
 CONCURRENT = "concurrent"
@@ -328,6 +341,8 @@ def _executed_report(rows: list[list[str]]) -> dict[str, Any]:
         seen.add(key)
         if row[0] == "outcome":
             report["outcome"] = row[1]
+        elif row[0] == "release1":
+            report["release1"] = row[1]
         elif row[0] == "events":
             report["events"] = _parse_events(row[1])
         elif row[0] == "agr1":
@@ -416,7 +431,7 @@ def judge_case(
             raise EvidenceError(f"the act-report does not show {case['act']} delivered")
     except EvidenceError as error:
         return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
-    return _judge_evidence(verdict, case["expect"], report, leaked)
+    return _judge_evidence(verdict, case["expect"], report, leaked, RELEASE_BY_ACT.get(case["act"]))
 
 
 def _attempt_failure(expected: dict[str, Any], report: dict[str, Any]) -> str | None:
@@ -445,43 +460,67 @@ def _judge_evidence(
     expected: dict[str, Any],
     report: dict[str, Any],
     leaked: list[str] | None,
+    release: str | None = None,
 ) -> dict[str, Any]:
     failure = _attempt_failure(expected, report)
     if failure is not None:
         return _failed(verdict, failure, _shown(report))
+    if release is not None and report.get("release1") != release:
+        shown = f"release1 {report.get('release1', 'not reported')}, expected {release}"
+        return _failed(verdict, "release_state", shown)
     unproven = None
     if expected["kind"] == "refused" and "request" not in report:
-        unproven = "the report carries no request identity to bind the refusal to the request"
+        unproven = "the report carries no request identity (the row is only shape-checked)"
     return _cleanup_verdict(verdict, leaked, unproven)
 
 
-def parse_overlap(lines: list[str]) -> int:
-    """The most attempts the guest saw running at once."""
+def _parse_ns(value: str) -> int:
+    canonical = value == "0" or not value.startswith("0")
+    if not (value.isascii() and value.isdigit() and len(value) <= MAX_NS_DIGITS and canonical):
+        raise EvidenceError(f"interval holds {value!r}, not a canonical nanosecond count")
+    return int(value)
+
+
+def parse_interval(lines: list[str]) -> tuple[int, int]:
+    """The monotonic start and end of one attempt, from the one `interval` row."""
     fields = lines[0].split("\t") if len(lines) == 1 else []
-    if len(fields) != 2 or fields[0] != "peak" or not fields[1].isascii() or not fields[1].isdigit():
-        raise EvidenceError("overlap is not the one row `peak<TAB>COUNT`")
-    return int(fields[1])
+    if len(fields) != 3 or fields[0] != "interval":
+        raise EvidenceError("interval is not the one row `interval<TAB>START_NS<TAB>END_NS`")
+    start, end = _parse_ns(fields[1]), _parse_ns(fields[2])
+    if start >= end:
+        raise EvidenceError("interval does not end after it starts")
+    return start, end
+
+
+def max_overlap(intervals: list[tuple[int, int]]) -> int:
+    """The most intervals that share one instant; an end frees its slot before a start."""
+    events = sorted([(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals])
+    running = peak = 0
+    for _, step in events:
+        running += step
+        peak = max(peak, running)
+    return peak
 
 
 def judge_concurrent(
     case: dict[str, Any],
-    attempts: list[list[str] | None],
+    attempts: list[dict[str, list[str] | None]],
     leftovers: list[str] | None,
-    overlap: list[str] | None,
 ) -> dict[str, Any]:
     """The verdict of a case that runs several attempts at once."""
     verdict: dict[str, Any] = {"id": case["id"]}
-    recorded = [lines for lines in attempts if lines is not None]
-    if len(recorded) != case["attempts"] or overlap is None:
-        shown = f"{len(recorded)} of {case['attempts']} attempts recorded"
+    reported = [attempt["report"] for attempt in attempts if attempt["report"] is not None]
+    timed = [attempt["interval"] for attempt in attempts if attempt["interval"] is not None]
+    if len(reported) != case["attempts"] or len(timed) != case["attempts"]:
+        shown = f"{len(reported)} reports and {len(timed)} intervals of {case['attempts']}"
         return _failed(verdict, "no_evidence", shown)
     try:
-        reports = [parse_report(lines) for lines in recorded]
+        reports = [parse_report(lines) for lines in reported]
         leaked = None if leftovers is None else parse_leftovers(leftovers)
-        peak = parse_overlap(overlap)
+        intervals = [parse_interval(lines) for lines in timed]
     except EvidenceError as error:
         return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
-    return _judge_concurrent(verdict, case, reports, peak, leaked)
+    return _judge_concurrent(verdict, case, reports, max_overlap(intervals), leaked)
 
 
 def _judge_concurrent(
@@ -499,7 +538,7 @@ def _judge_concurrent(
     if len(identities) != len(reports):
         return _failed(verdict, "attempt_identity", "attempts share an identity")
     if peak != case["attempts"]:
-        shown = f"at most {peak} of {case['attempts']} attempts ran at once"
+        shown = f"at most {peak} of {case['attempts']} attempts overlapped"
         return _failed(verdict, "serialized", shown)
     return _cleanup_verdict(verdict, leaked, None)
 
@@ -569,25 +608,25 @@ def _attempt_names(case: dict[str, Any]) -> tuple[str, ...]:
     return tuple(f"{ATTEMPT_PREFIX}{index}" for index in range(1, case["attempts"] + 1))
 
 
-def _read_attempts(case_fd: int, case: dict[str, Any]) -> list[list[str] | None]:
-    """The execute report of each attempt directory, None for one the guest did not record."""
-    reports: list[list[str] | None] = []
+def _read_attempts(case_fd: int, case: dict[str, Any]) -> list[dict[str, list[str] | None]]:
+    """The report and interval of each attempt directory, None where the guest wrote none."""
+    reports: list[dict[str, list[str] | None]] = []
     for name in _attempt_names(case):
         attempt_fd = _open_evidence_directory(case_fd, name)
         if attempt_fd is None:
-            reports.append(None)
+            reports.append({"report": None, "interval": None})
             continue
         try:
-            files = _read_files(attempt_fd, (EXECUTE_REPORT,), DIAGNOSTIC_FILES)
+            files = _read_files(attempt_fd, (EXECUTE_REPORT, "interval"), DIAGNOSTIC_FILES)
         finally:
             os.close(attempt_fd)
-        reports.append(files[EXECUTE_REPORT])
+        reports.append({"report": files[EXECUTE_REPORT], "interval": files["interval"]})
     return reports
 
 
 def _read_case_files(case_fd: int, case: dict[str, Any]) -> dict[str, Any]:
     if case["runner"] == CONCURRENT:
-        names = ("timings", "leftovers", "overlap")
+        names = ("timings", "leftovers")
         files: dict[str, Any] = _read_files(case_fd, names, (), _attempt_names(case))
         return {**files, "attempts": _read_attempts(case_fd, case)}
     names = (EXECUTE_REPORT, "timings", "leftovers")
@@ -626,8 +665,10 @@ def judge_directory(manifest: dict[str, Any], directory: pathlib.Path) -> list[d
 def _judge_files(case: dict[str, Any], files: dict[str, Any] | None) -> dict[str, Any]:
     if files is None:
         return judge_case(case, None)
+    if case["runner"] != CONCURRENT and files[EXECUTE_REPORT] is None:
+        return _failed({"id": case["id"]}, "no_evidence", "the guest recorded no execute-report")
     if case["runner"] == CONCURRENT:
-        return judge_concurrent(case, files["attempts"], files["leftovers"], files["overlap"])
+        return judge_concurrent(case, files["attempts"], files["leftovers"])
     return judge_case(case, files[EXECUTE_REPORT], files["leftovers"], files.get("act-report"))
 
 
