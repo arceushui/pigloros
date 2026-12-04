@@ -4,8 +4,7 @@ use crate::consent_read::fixtures::{
 };
 use crate::executor::{expire_command, Command, StoreExecutor};
 use pos_core::{
-    ConsentAuthority, ConsentAuthorityOriginV1, EntityId, ErasureRecoveryLimitsV1,
-    EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentAuthority, EntityId, ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_store::{
     consent_seed::ConsentSeedingStoreV1, memory::MemoryStore, sqlite::SqliteStore, StoreConfig,
@@ -54,8 +53,7 @@ async fn host_read(
     timeline_of: fn(TimelineId) -> TimelineId,
 ) -> TestResult<Read> {
     let (host, timeline, _directory) = sqlite_host(owner)?;
-    let permit =
-        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
+    let permit = ConsentAuthority::new_with_permit().1;
     let executor = StoreExecutor::new_with_erasure_host(host, permit)?;
     let read = executor
         .read_consent_history(timeline_of(timeline), bounds())

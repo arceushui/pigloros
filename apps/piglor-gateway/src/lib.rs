@@ -2395,6 +2395,14 @@ impl Gateway {
         &self,
         timeline: TimelineId,
     ) -> Result<(), GatewayError> {
+        let items = self.read_serving_consent_history(timeline).await?;
+        self.restore_history_items(timeline, &items)
+    }
+
+    async fn read_serving_consent_history(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<Vec<consent_read::ConsentHistoryItem>, GatewayError> {
         self.consent_authority.require_serving()?;
         let bounds = EventReadBounds::new(
             MAX_EVENT_PAYLOAD_BYTES,
@@ -2402,8 +2410,7 @@ impl Gateway {
             MAX_FORK_DEPTH,
             usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
         );
-        let items = self.store.read_consent_history(timeline, bounds).await?;
-        self.restore_history_items(timeline, &items)
+        Ok(self.store.read_consent_history(timeline, bounds).await?)
     }
 
     fn restore_history_items(

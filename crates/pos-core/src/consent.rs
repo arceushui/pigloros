@@ -945,6 +945,16 @@ impl ConsentAuthority {
         (authority, permit)
     }
 
+    fn admit_restore(&self, count: usize) -> Result<(), ConsentCodecError> {
+        if self.state() == ConsentAuthorityStateV1::Quarantined {
+            return Err(ConsentCodecError::Quarantined);
+        }
+        if count > MAX_CONSENT_HISTORY_EVENTS {
+            return Err(ConsentCodecError::HistoryTooLong { count });
+        }
+        Ok(())
+    }
+
     fn serving<T>(&self, outcome: Result<T, ConsentError>) -> Result<T, ConsentError> {
         match self.state() {
             ConsentAuthorityStateV1::Serving => outcome,
@@ -1301,14 +1311,7 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         entries: &[ConsentHistoryEntry<'_>],
     ) -> Result<(), ConsentCodecError> {
-        if self.state() == ConsentAuthorityStateV1::Quarantined {
-            return Err(ConsentCodecError::Quarantined);
-        }
-        if entries.len() > MAX_CONSENT_HISTORY_EVENTS {
-            return Err(ConsentCodecError::HistoryTooLong {
-                count: entries.len(),
-            });
-        }
+        self.admit_restore(entries.len())?;
         let decoded = entries
             .iter()
             .filter_map(|entry| decode_history_entry(entry).transpose())
