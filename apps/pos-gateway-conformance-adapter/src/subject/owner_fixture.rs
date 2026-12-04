@@ -13,7 +13,7 @@ use piglor_gateway::local_principal::{
 };
 use piglor_gateway::mode_profile::attach_offline_writer_v1;
 use pos_core::{
-    store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError, EntityId,
+    store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError,
     ErasureContainmentGateV1, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
     KeyRegistryStateV1, KeyRoleV1, Kind, Seq, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
@@ -143,14 +143,6 @@ fn grant_event(
         })
 }
 
-fn seed<const N: usize>(subject_id: EntityId, label: &str) -> [u8; N] {
-    let digest = blake3::Hasher::new()
-        .update(&subject_id.inner().to_bytes())
-        .update(label.as_bytes())
-        .finalize();
-    std::array::from_fn(|i| digest.as_bytes()[i])
-}
-
 /// The canonical grant payload of `policy` with `purpose` sealed under the fixture subject key.
 fn grant_payload(
     policy: ConsentGrantPolicyV1,
@@ -158,18 +150,25 @@ fn grant_payload(
     timeline: TimelineId,
 ) -> Option<Vec<u8>> {
     let subject = policy.subject_id;
-    let root = SubjectRootKeyV1::from_bytes(seed(subject, "root"));
-    let prf = SubjectPrfOutputV1::from_bytes(seed(subject, "prf-output"));
+    let seed = |label: &str| {
+        *blake3::Hasher::new()
+            .update(&subject.inner().to_bytes())
+            .update(label.as_bytes())
+            .finalize()
+            .as_bytes()
+    };
+    let root = SubjectRootKeyV1::from_bytes(seed("root"));
+    let prf = SubjectPrfOutputV1::from_bytes(seed("prf-output"));
     SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
             subject_id: policy.subject_id,
             epoch: 1,
             rp_id: "localhost".to_owned(),
             credential_id: vec![9; 16],
-            prf_input: seed(subject, "prf-input"),
-            wrap_salt: seed(subject, "wrap-salt"),
-            subkey_salt: seed(subject, "subkey-salt"),
-            wrap_nonce: seed(subject, "wrap-nonce"),
+            prf_input: seed("prf-input"),
+            wrap_salt: seed("wrap-salt"),
+            subkey_salt: seed("subkey-salt"),
+            wrap_nonce: std::array::from_fn(|i| seed("wrap-nonce")[i]),
         },
         &root,
         &prf,
