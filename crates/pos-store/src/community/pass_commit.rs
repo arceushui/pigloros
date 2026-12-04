@@ -150,6 +150,12 @@ impl CommunityCommitRecordsV1 {
         &self.admissions
     }
 
+    /// The COA1s, consuming the records.
+    #[must_use]
+    pub fn into_admissions(self) -> Vec<CommunityArtifactAdmissionV1> {
+        self.admissions
+    }
+
     /// One canonical CMI1 per registered record, in record order.
     #[must_use]
     pub fn materializations(&self) -> &[Zeroizing<Vec<u8>>] {
