@@ -786,7 +786,7 @@ fn the_quote_names_the_due_rows_limits_and_guarded_counts() -> TestResult {
 #[test]
 fn the_commit_set_adds_only_the_pass_keys_to_the_live_key_demand() -> TestResult {
     let key = key()?;
-    // The Commit's sealed set uses the pass metadata key, one of the four
+    // The Commit's sealed set uses the pass metadata key, one of the
     // pass keys, so 5g checks only the live keys against the store bound.
     let fixture = Fixture::new()?;
     let roster = Fixture::roster(&key)?;
