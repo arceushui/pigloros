@@ -16,7 +16,7 @@ use std::{
 use ciborium::Value;
 
 use crate::{
-    consent_authority::{ConsentAuthorityOriginV1, QuarantineLatch},
+    consent_authority::{ConsentAuthorityOriginV1, ConsentAuthorityStateV1, QuarantineLatch},
     erasure::ErasureReplayClaimV1,
     event::{CanonicalBytes, Kind},
     ids::{EntityId, TimelineId},
@@ -85,6 +85,8 @@ pub enum ConsentCodecError {
     HistoryTooLong { count: usize },
     #[error("consent event coordinates do not match the durable payload")]
     HistoryCoordinateMismatch,
+    #[error("consent authority quarantined")]
+    Quarantined,
 }
 
 /// Errors returned by `ConsentGate::check_consent`.
@@ -94,6 +96,8 @@ pub enum ConsentError {
     NoConsent,
     #[error("consent has been revoked (fence_seq exceeded)")]
     Revoked,
+    #[error("consent authority quarantined")]
+    Quarantined,
     #[error("consent grant has expired")]
     Expired,
     #[error("consent grant does not cover the requested event modality")]
@@ -852,6 +856,21 @@ impl ConsentAuthority {
         }
     }
 
+    /// Create a host-owned authority together with its append permit.
+    #[must_use]
+    pub fn new_with_permit() -> (Self, ConsentAppendPermit) {
+        let authority = Self::new();
+        let permit = authority.mint_append_permit();
+        (authority, permit)
+    }
+
+    fn refuse_if_quarantined(&self) -> Result<(), ConsentError> {
+        match self.state() {
+            ConsentAuthorityStateV1::Serving => Ok(()),
+            ConsentAuthorityStateV1::Quarantined => Err(ConsentError::Quarantined),
+        }
+    }
+
     /// Mint the opaque permit required by the dedicated consent append port.
     ///
     /// Only [`Self::serving_append_permit`] calls this, so a quarantined
@@ -918,6 +937,7 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         revocation: &ConsentRevokedV1,
     ) -> Result<(), ConsentError> {
+        self.refuse_if_quarantined()?;
         self.validate_revocation_with_timeline(timeline_id, revocation)
     }
 
@@ -937,6 +957,7 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         revocation: &ConsentRevokedV1,
     ) -> Result<ConsentRevocationReservation, ConsentError> {
+        self.refuse_if_quarantined()?;
         let pending_fence_seq = revocation.fence_seq.saturating_sub(1);
         let key = (
             timeline_id,
@@ -1079,6 +1100,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
+        self.refuse_if_quarantined()?;
         self.validate_with_timeline(timeline_id, token, timeline_head, now_secs)
     }
 
@@ -1100,6 +1122,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
+        self.refuse_if_quarantined()?;
         Self::validate_location_subject_in_sessions(
             &self
                 .active
@@ -1195,6 +1218,9 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         events: &[crate::event::Event],
     ) -> Result<(), ConsentCodecError> {
+        if self.state() == ConsentAuthorityStateV1::Quarantined {
+            return Err(ConsentCodecError::Quarantined);
+        }
         if events.len() > MAX_CONSENT_HISTORY_EVENTS {
             return Err(ConsentCodecError::HistoryTooLong {
                 count: events.len(),
@@ -1783,6 +1809,74 @@ mod tests {
         assert_eq!(
             authority.validate_location_subject_on_timeline(timeline, EntityId::new(), 0, 0,),
             Err(ConsentError::NoConsent)
+        );
+    }
+
+    fn quarantine_fixture() -> (
+        ConsentAuthority,
+        ConsentGrantedV1,
+        TimelineId,
+        ConsentCapabilityToken,
+    ) {
+        let authority = ConsentAuthority::new();
+        let grant = sample_granted();
+        let (timeline, token) = record_test_grant(&authority, &grant);
+        (authority, grant, timeline, token)
+    }
+
+    #[test]
+    fn a_serving_authority_validates_and_reserves() {
+        let (authority, grant, timeline, token) = quarantine_fixture();
+        assert_eq!(
+            authority.validate_on_timeline(timeline, &token, 0, 0),
+            Ok(())
+        );
+        assert_eq!(
+            authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0),
+            Ok(())
+        );
+        let revocation = sample_revoked(&grant);
+        assert_eq!(
+            authority.validate_revocation_on_timeline(timeline, &revocation),
+            Ok(())
+        );
+        assert!(authority
+            .begin_revocation_on_timeline(timeline, &revocation)
+            .is_ok());
+        assert_eq!(authority.restore_from_history(timeline, &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_quarantined_authority_refuses_validation() {
+        let (authority, grant, timeline, token) = quarantine_fixture();
+        authority.quarantine();
+        assert_eq!(
+            authority.validate_on_timeline(timeline, &token, 0, 0),
+            Err(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0),
+            Err(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.validate_revocation_on_timeline(timeline, &sample_revoked(&grant)),
+            Err(ConsentError::Quarantined)
+        );
+    }
+
+    #[test]
+    fn a_quarantined_authority_refuses_reservation_and_restore() {
+        let (authority, grant, timeline, _) = quarantine_fixture();
+        authority.quarantine();
+        assert_eq!(
+            authority
+                .begin_revocation_on_timeline(timeline, &sample_revoked(&grant))
+                .err(),
+            Some(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.restore_from_history(timeline, &[]),
+            Err(ConsentCodecError::Quarantined)
         );
     }
 
@@ -3751,5 +3845,7 @@ mod tests {
             .is_empty());
         assert!(!ConsentError::RetentionNotPermitted.to_string().is_empty());
         assert!(!ConsentError::ConsentEventsForbidden.to_string().is_empty());
+        assert!(!ConsentError::Quarantined.to_string().is_empty());
+        assert!(!ConsentCodecError::Quarantined.to_string().is_empty());
     }
 }
