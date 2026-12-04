@@ -298,6 +298,7 @@ pub struct CommunityPassDomainV1 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommunityPassDemandV1 {
     keys: [u64; 2],
+    own_keys: u64,
     graph: [CommunityGraphCountsV1; 2],
     objects: [u64; 2],
     erasure_rows: [u64; 2],
@@ -308,6 +309,21 @@ pub struct CommunityPassDemandV1 {
 /// cohort, the CED1/CEB1 `H_r` cohort (ADR-129 revision 13, R13.2(3)) and
 /// the Measurement cohort, counted apart before Reserve (R11.1(3), (6)).
 const PASS_STATE_KEYS: u64 = 4;
+
+/// The store keys of the trace cohort a Reserve provisions only from the key
+/// headroom.
+pub const COMMUNITY_TRACE_COHORT_KEYS_V1: u64 = 1;
+
+/// Whether the trace cohort's keys fit beside `live_keys` and the pass's
+/// `own_keys` (its State, observation and recording keys) within the store
+/// key maximum.
+#[must_use]
+pub const fn community_trace_keys_fit_v1(live_keys: u64, own_keys: u64) -> bool {
+    live_keys
+        .saturating_add(own_keys)
+        .saturating_add(COMMUNITY_TRACE_COHORT_KEYS_V1)
+        <= COMMUNITY_MAXIMUM_STORE_KEYS_V1
+}
 
 /// The pass's per-pass objects outside its members: CED1 and CEB1.
 const PASS_STATE_OBJECTS: u64 = 2;
@@ -340,10 +356,8 @@ impl CommunityPassDemandV1 {
             fixed.recording_graph(sizes, quote.members.len()),
             state.maximum_depth.saturating_add(1),
         );
-        let state_keys = domain
-            .live_keys
-            .saturating_add(PASS_STATE_KEYS)
-            .saturating_add(domain.observation_keys);
+        let own_keys = PASS_STATE_KEYS.saturating_add(domain.observation_keys);
+        let state_keys = domain.live_keys.saturating_add(own_keys);
         let state_objects = quote
             .members
             .iter()
@@ -353,6 +367,7 @@ impl CommunityPassDemandV1 {
         let state_rows = state_objects.saturating_add(domain.observation_rows);
         Self {
             keys: [state_keys, state_keys.saturating_add(1)],
+            own_keys: own_keys.saturating_add(1),
             graph: [state, recording],
             objects: [state_objects, state_objects + 2 * count + 1],
             erasure_rows: [state_rows, state_rows + 2 * count + 1],
@@ -364,6 +379,14 @@ impl CommunityPassDemandV1 {
     #[must_use]
     pub const fn keys(&self) -> [u64; 2] {
         self.keys
+    }
+
+    /// The keys the pass adds to the live count, the recording key included
+    /// and the trace cohort's not: what Reserve weighs against the key
+    /// headroom for the trace cohort's keys.
+    #[must_use]
+    pub const fn own_keys(&self) -> u64 {
+        self.own_keys
     }
 
     /// The CGR1 State demand, then the Replay closure bound (R11.3(5)).

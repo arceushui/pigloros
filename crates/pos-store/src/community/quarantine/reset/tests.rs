@@ -1013,6 +1013,7 @@ fn unresolved_pass(head: Hash) -> Fallible<CommunityPassRecordV1> {
             members: Vec::new(),
             metadata_key: [0x61; 16],
             failure_cohort_key: [0x62; 16],
+            trace_cohort_key: None,
             generation_horizon_micros: HORIZON,
             outcome_horizon_micros: HORIZON,
         },

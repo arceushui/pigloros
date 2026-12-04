@@ -58,9 +58,11 @@
 //! staged before another operation changed them is for the pipeline to
 //! discard.
 
+use std::collections::BTreeSet;
+
 use pos_core::community_lifecycle::{
     community_observation_materialization_id_v1, community_prepared_input_set_digest_v1,
-    CommunityGraphCountsV1, CommunityLifecycleErrorV1 as Error,
+    community_trace_keys_fit_v1, CommunityGraphCountsV1, CommunityLifecycleErrorV1 as Error,
     CommunityMaterializationReferenceV1, CommunityNativeNodeReferenceV1, CommunityPassFrontierV1,
     CommunityPassGraphTermsV1, CommunityPassKeyV1, CommunityReservationInputV1,
     CommunityReservationRequestInputV1, CommunityReservationRequestV1, CommunityReservationV1,
@@ -186,6 +188,13 @@ pub struct CommunityReservePassFactsV1 {
     pub metadata_key: [u8; 16],
     /// The protection ID of the failure cohort key (R15.1(3)).
     pub failure_cohort_key: [u8; 16],
+    /// The protection ID of the trace cohort key, kept in the pass record
+    /// only when the key headroom allows the key.
+    pub trace_cohort_key: [u8; 16],
+    /// The keys the pass adds to the live count, the recording key included
+    /// (the quote demand's own keys): the writer weighs them and the trace
+    /// cohort's key against the store key maximum.
+    pub own_keys: u64,
     /// `H("ScopeSet", rows)` of the pass scope set `S_pass`, the union of
     /// the due members' CIR1 scope rows (R11.1(2), R11.4(2)): the failure
     /// cohort key's scope set. The pipeline fills it from the plan.
@@ -365,6 +374,8 @@ impl MemoryCommunityDomainV1 {
                     members: facts.members,
                     metadata_key: facts.metadata_key,
                     failure_cohort_key: facts.failure_cohort_key,
+                    trace_cohort_key: community_trace_keys_fit_v1(self.live_keys(), facts.own_keys)
+                        .then_some(facts.trace_cohort_key),
                     generation_horizon_micros: horizons.horizons.generation_micros,
                     outcome_horizon_micros: outcome,
                 },
@@ -942,7 +953,7 @@ struct PendingPassV1 {
 /// (R8.1(7), R15.3(2), R15.5).
 ///
 /// One member digest row per due member, ascending by roster index,
-/// `n_due + 1` trace rows, `F_p` of two targets each, two distinct key IDs,
+/// `n_due + 1` trace rows, `F_p` of two targets each, three distinct key IDs,
 /// and no more minted rows than pass rows. An invalid CRI1 (a zero digest or
 /// identity, a requested horizon outside `1..=i64::MAX`) is 3: a `run_pass`
 /// refusal never gives 2 (R10.4(2)).
@@ -970,6 +981,7 @@ fn check_binding(input: &CommunityReserveInputV1) -> Result<CommunityReservation
         || facts.trace_rows != due + 1
         || input.failure_reserve != facts.trace_rows.saturating_mul(2)
         || facts.metadata_key == facts.failure_cohort_key
+        || !distinct_keys(facts)
         || input
             .minted
             .as_ref()
@@ -980,6 +992,17 @@ fn check_binding(input: &CommunityReserveInputV1) -> Result<CommunityReservation
     } else {
         CommunityReservationRequestV1::new(request).map_err(|_| Error::InvalidBinding)
     }
+}
+
+/// The pass's metadata, failure cohort and trace cohort keys have three
+/// different protection IDs.
+fn distinct_keys(facts: &CommunityReservePassFactsV1) -> bool {
+    let ids = [
+        facts.metadata_key,
+        facts.failure_cohort_key,
+        facts.trace_cohort_key,
+    ];
+    ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
 }
 
 /// The request's prepared input set is the pass facts' `[cmb1, cin1]` pairs

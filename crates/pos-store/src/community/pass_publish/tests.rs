@@ -10,6 +10,7 @@ use pos_core::community_lifecycle::{
     CommunityNativeNodeReferenceV1, CommunityPassKeyV1, CommunityProfileMemberV1,
     CommunityProfileRetentionV1, CommunityRecordKindsV1, CommunityReservationRequestInputV1,
     CommunityReservationRequestV1, CommunityReservationV1, CommunitySourceCatalogueV1,
+    COMMUNITY_MAXIMUM_STORE_KEYS_V1,
 };
 use pos_core::store::EventStore;
 use pos_core::{AuthorityTrustRootSealV1, Hash};
@@ -54,6 +55,10 @@ const SAMPLE: u64 = 1_000;
 const METADATA: [u8; 16] = [0x61; 16];
 /// The failure cohort key's protection ID.
 const FAILURE: [u8; 16] = [0x62; 16];
+/// The trace cohort key's protection ID.
+const TRACE: [u8; 16] = [0x65; 16];
+/// Pass keys that leave no headroom for the trace cohort's key.
+const NO_TRACE_ROOM: u64 = u64::MAX;
 /// The Reserve's metadata `write` request digest.
 const WRITE: Hash = hash(0x55);
 /// `H(CBQ1)` of the pass quote.
@@ -217,6 +222,8 @@ impl<'a> Case<'a> {
                 members,
                 metadata_key: METADATA,
                 failure_cohort_key: FAILURE,
+                trace_cohort_key: TRACE,
+                own_keys: NO_TRACE_ROOM,
                 scope_set_digest: hash(90),
             },
         })
@@ -783,6 +790,146 @@ fn a_reused_key_id_refuses_without_overwriting() -> TestResult {
             .original_reserve(target(), OPERATION, SAMPLE)
             .is_ok());
     }
+    Ok(())
+}
+
+/// With headroom the Reserve provisions the trace cohort key, seals its CCI1
+/// after the failure key's, and the pass's resolution closes it.
+#[test]
+fn a_reserve_with_headroom_provisions_the_trace_cohort_key() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut input = case.input(OPERATION)?;
+    input.pass.own_keys = 7;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    assert_eq!(staged.record.reserved.trace_cohort_key, Some(TRACE));
+    let before = snapshot(&case.domain.world.domain);
+    let publication = publication(&case.profile, &case.policy);
+    case.domain
+        .world
+        .domain
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    let domain = &mut case.domain.world.domain;
+    assert_eq!(domain.keys.len(), before.0 + 3);
+    let committed = domain
+        .reserve_publications
+        .get(&(target(), OPERATION))
+        .ok_or("publication")?;
+    assert_eq!(committed.records.len(), 5);
+    assert_eq!(committed.cohort_keys, vec![TRACE]);
+    let trace = domain.keys.get(&TRACE).ok_or("trace key")?;
+    let fields = trace.intent().as_input();
+    assert!(fields.purpose == CommunityArtifactPurposeV1::PresentationTrace);
+    assert!(fields
+        .allowed_record_kinds
+        .contains(CommunityArtifactKindV1::TraceAnnotation));
+    assert!(!fields
+        .allowed_record_kinds
+        .contains(CommunityArtifactKindV1::LifecycleControl));
+    assert_eq!(fields.scope_set_digest, hash(90));
+    let vault = domain.keys.get(&METADATA).ok_or("metadata key")?;
+    let copy = CommunityCopyInventoryV1::from_canonical_cbor(
+        &vault.open(committed.records.get(4).ok_or("record")?)?,
+    )?;
+    assert_eq!(copy.as_input().holder_digest, trace.intent().digest());
+    assert!(copy.as_input().purpose == CommunityArtifactPurposeV1::PresentationTrace);
+
+    let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
+    let metadata = domain.keys.get(&METADATA).ok_or("metadata key")?;
+    let scope = super::reserve_scope(
+        domain.store_incarnation,
+        (target(), generation),
+        metadata,
+        HORIZON,
+    )?;
+    let open = domain.keys.get_mut(&TRACE).ok_or("trace key")?.seal(
+        &scope,
+        CommunityMetadataSchemaV1::Cci1,
+        b"x",
+    );
+    assert!(open.is_ok());
+    domain.close_reserve_cohort_keys((target(), OPERATION));
+    let closed = domain.keys.get_mut(&TRACE).ok_or("trace key")?.seal(
+        &scope,
+        CommunityMetadataSchemaV1::Cci1,
+        b"x",
+    );
+    assert!(closed.is_err());
+    Ok(())
+}
+
+/// The trace cohort key is provisioned only when it fits the store key
+/// maximum beside the live keys and the pass's own; a Reserve without room
+/// publishes the metadata and failure keys alone and the record says so.
+#[test]
+fn the_trace_cohort_key_needs_room_beside_the_live_keys() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    for (extra, expected) in [(0, Some(TRACE)), (1, None)] {
+        let mut case = Case::new(&roster, &rows)?;
+        let live = case.domain.world.domain.keys.len() as u64;
+        let mut input = case.input(OPERATION)?;
+        input.pass.own_keys = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - live - 1 + extra;
+        let staged = case.domain.world.domain.stage_reserve(input)?;
+        assert_eq!(staged.record.reserved.trace_cohort_key, expected);
+        let publication = publication(&case.profile, &case.policy);
+        case.domain
+            .world
+            .domain
+            .publish_reserved_pass(&SEAL, staged, publication, None)?;
+        let domain = &case.domain.world.domain;
+        assert_eq!(domain.keys.contains_key(&TRACE), expected.is_some());
+        let committed = domain
+            .reserve_publications
+            .get(&(target(), OPERATION))
+            .ok_or("publication")?;
+        assert_eq!(committed.records.len(), 4 + usize::from(expected.is_some()));
+        assert_eq!(committed.cohort_keys.len(), usize::from(expected.is_some()));
+    }
+    Ok(())
+}
+
+/// The trace cohort key's ID is fresh like the others (`Conflict`), and a
+/// zero ID is refused.
+#[test]
+fn the_trace_cohort_key_must_be_fresh_and_nonzero() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut input = case.input(OPERATION)?;
+    input.pass.own_keys = 7;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    let publication = publication(&case.profile, &case.policy);
+    case.domain
+        .world
+        .domain
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    let domain = &mut case.domain.world.domain;
+    assert!(domain.set_pass_status(target(), OPERATION, CommunityPassStatusV1::Aborted));
+    domain.pending_reservations.clear();
+    let mut input = second_input(&case)?;
+    input.pass.own_keys = 7;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    assert_eq!(
+        case.domain
+            .world
+            .domain
+            .publish_reserved_pass(&SEAL, staged, publication, None)
+            .err(),
+        Some(Error::Conflict)
+    );
+    let mut input = second_input(&case)?;
+    input.pass.own_keys = 7;
+    input.pass.trace_cohort_key = [0x66; 16];
+    let mut staged = case.domain.world.domain.stage_reserve(input)?;
+    staged.record.reserved.trace_cohort_key = Some([0; 16]);
+    assert!(case
+        .domain
+        .world
+        .domain
+        .publish_reserved_pass(&SEAL, staged, publication, None)
+        .is_err());
     Ok(())
 }
 

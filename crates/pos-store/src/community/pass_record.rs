@@ -85,6 +85,10 @@ pub struct CommunityReservedPassV1 {
     /// The protection ID of the failure cohort key (R15.1(3)), provisioned
     /// with the Reserve's State keys.
     pub failure_cohort_key: [u8; 16],
+    /// The protection ID of the trace cohort key, provisioned with the
+    /// Reserve only when the key headroom allowed it. Seal counts no extra
+    /// key when it is set and omits every annotation when it is not.
+    pub trace_cohort_key: Option<[u8; 16]>,
     /// `H_g`, the horizon of the records a selected State needs (R13.2).
     pub generation_horizon_micros: u64,
     /// `H_r`, the horizon of the outcome evidence, at most `H_g` (R13.2).

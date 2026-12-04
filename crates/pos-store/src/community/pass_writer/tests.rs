@@ -15,7 +15,8 @@ use pos_core::community_lifecycle::{
     CommunitySelectionV1, CommunitySharedCountsV1, CommunityTimelineFloorV1,
     CommunityTimelineFloorsV1, COMMUNITY_CONTROL_OPERATIONS_V1,
     COMMUNITY_DECISION_DEADLINE_MICROS_V1, COMMUNITY_ERASURE_ROW_LIMIT_V1,
-    COMMUNITY_ERASURE_TARGET_LINE_V1, COMMUNITY_RETAINED_PASS_OUTCOMES_V1,
+    COMMUNITY_ERASURE_TARGET_LINE_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
+    COMMUNITY_RETAINED_PASS_OUTCOMES_V1,
 };
 use pos_core::store::EventStore;
 use pos_core::{
@@ -333,6 +334,8 @@ fn facts() -> CommunityReservePassFactsV1 {
         }],
         metadata_key: [0x61; 16],
         failure_cohort_key: [0x62; 16],
+        trace_cohort_key: [0x63; 16],
+        own_keys: 7,
         scope_set_digest: hash(90),
     }
 }
@@ -1201,6 +1204,7 @@ fn a_reserve_indexes_its_pass_reserved_and_live() -> TestResult {
     assert!(record.reserved.members == facts().members);
     assert_eq!(record.reserved.metadata_key, [0x61; 16]);
     assert_eq!(record.reserved.failure_cohort_key, [0x62; 16]);
+    assert_eq!(record.reserved.trace_cohort_key, Some([0x63; 16]));
     assert_eq!(
         record.reserved.generation_horizon_micros,
         GENERATION_HORIZON
@@ -1911,11 +1915,35 @@ fn the_pass_facts_must_agree_with_each_other() -> TestResult {
     let mut keys = input()?;
     keys.pass.failure_cohort_key = keys.pass.metadata_key;
     assert_eq!(refused(keys), Some(Error::InvalidBinding));
+    for trace in [[0x61; 16], [0x62; 16]] {
+        let mut keys = input()?;
+        keys.pass.trace_cohort_key = trace;
+        assert_eq!(refused(keys), Some(Error::InvalidBinding));
+    }
     // A key list that is short or long for the installed roster.
     for count in [1_usize, 3] {
         let mut call = input()?;
         call.roster_quarantine_keys = (0..count).map(|_| hash(50)).collect();
         assert_eq!(refused(call), Some(Error::InvalidBinding));
+    }
+    Ok(())
+}
+
+/// The record keeps the trace cohort key only when the pass's keys and the
+/// trace cohort's fit the store key maximum beside the live keys.
+#[test]
+fn the_record_keeps_the_trace_cohort_key_only_with_headroom() -> TestResult {
+    let live = domain()?.live_keys();
+    for (own_keys, expected) in [
+        (COMMUNITY_MAXIMUM_STORE_KEYS_V1 - live - 1, Some([0x63; 16])),
+        (COMMUNITY_MAXIMUM_STORE_KEYS_V1 - live, None),
+        (u64::MAX, None),
+    ] {
+        let domain = domain()?;
+        let mut call = input()?;
+        call.pass.own_keys = own_keys;
+        let staged = domain.stage_reserve(call)?;
+        assert_eq!(staged.record.reserved.trace_cohort_key, expected);
     }
     Ok(())
 }
