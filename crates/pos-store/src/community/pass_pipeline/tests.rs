@@ -1,5 +1,5 @@
-//! The worker port: member order, the first failure, the output limits and
-//! the failure an Abort observes.
+//! The worker port: failure classes, how failures combine across members,
+//! the output limits and the failure an Abort observes.
 
 use pos_core::community_lifecycle::{
     ArtifactRefV1, CommunityGuestErrorV1, CommunityPluginHostErrorV1 as HostError,
@@ -7,6 +7,7 @@ use pos_core::community_lifecycle::{
     MeteringV1, PluginErrorCodeV1, TimelinePositionV1,
 };
 use pos_core::{Hash, TimelineId};
+use pos_crypto::plugin_execution::DeterministicBudgetV1;
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -15,7 +16,10 @@ use super::*;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Answer = Result<CommunityPassWorkerOutputV1, CommunityWorkerFailureV1>;
 
-const LIMIT: usize = 64;
+const STATE_LIMIT: usize = 64;
+const MEMORY_LIMIT: u64 = 65_536;
+const CALL_LIMIT: u64 = 10;
+const FUEL_LIMIT: u64 = 1_000;
 
 const fn hash(byte: u8) -> Hash {
     Hash::from_bytes([byte; 32])
@@ -67,27 +71,48 @@ fn prepared(
 const fn limits() -> CommunityWorkerLimitsV1 {
     CommunityWorkerLimitsV1 {
         state_schema_digest: hash(5),
-        state_limit_bytes: LIMIT as u64,
+        effective: DeterministicBudgetV1 {
+            memory_bytes: MEMORY_LIMIT,
+            fuel: FUEL_LIMIT,
+            host_calls: CALL_LIMIT,
+            event_count: 0,
+            event_bytes: 0,
+            state_bytes: STATE_LIMIT as u64,
+            log_calls: 0,
+            log_bytes: 0,
+        },
     }
 }
 
-fn output(state_len: usize, schema: Hash) -> CommunityPassWorkerOutputV1 {
+const fn metering(startup_fuel: u64, call_fuel: u64) -> MeteringV1 {
+    MeteringV1 {
+        startup_fuel,
+        call_fuel,
+        memory_bytes: MEMORY_LIMIT,
+        host_calls: CALL_LIMIT,
+    }
+}
+
+fn output_with(
+    state_len: usize,
+    schema: Hash,
+    metering: MeteringV1,
+) -> CommunityPassWorkerOutputV1 {
     CommunityPassWorkerOutputV1 {
         state_schema_digest: schema,
         state: Zeroizing::new(vec![9; state_len]),
         validated_output_digest: hash(41),
-        metering: MeteringV1 {
-            startup_fuel: 1,
-            call_fuel: 2,
-            memory_bytes: 3,
-            host_calls: 4,
-        },
+        metering,
         validated_annotation_count: 0,
     }
 }
 
-fn crashed() -> Answer {
-    Err(CommunityWorkerFailureV1::host(HostError::WorkerCrashed))
+fn output(state_len: usize) -> CommunityPassWorkerOutputV1 {
+    output_with(state_len, hash(5), metering(1, 2))
+}
+
+fn failed(host: HostError) -> Answer {
+    Err(CommunityWorkerFailureV1::host(host))
 }
 
 /// A worker that answers each call from a closure and records the roster
@@ -122,24 +147,60 @@ const fn request<'a>(
     }
 }
 
-fn first_failure(
-    answer: impl FnMut(usize) -> Answer,
-) -> Result<Box<CommunityPassWorkFailureV1>, Box<dyn std::error::Error>> {
+/// The two requests of members 1 and 4 run through a scripted worker.
+struct Run {
+    seen: Vec<usize>,
+    result: Result<Vec<CommunityPassWorkerOutputV1>, CommunityPassWorkStopV1>,
+}
+
+fn run(answer: impl FnMut(usize) -> Answer) -> Result<Run, Box<dyn std::error::Error>> {
     let (first, second) = (prepared(0x21)?, prepared(0x22)?);
     let requests = [request(1, &first), request(4, &second)];
-    run_pass_workers(&mut scripted(answer), &requests)
+    let mut worker = scripted(answer);
+    let result = run_pass_workers(&mut worker, &requests);
+    Ok(Run {
+        seen: worker.seen,
+        result,
+    })
+}
+
+fn stopped(run: Run) -> Result<CommunityPassWorkStopV1, Box<dyn std::error::Error>> {
+    run.result
         .err()
-        .ok_or_else(|| "the pass should have failed".into())
+        .ok_or_else(|| "the pass should have stopped".into())
+}
+
+fn failures(
+    stop: CommunityPassWorkStopV1,
+) -> Result<Vec<CommunityPassWorkFailureV1>, Box<dyn std::error::Error>> {
+    match stop {
+        CommunityPassWorkStopV1::Failed(failures) => Ok(failures),
+        other => Err(format!("expected failed invocations, got {other:?}").into()),
+    }
+}
+
+/// The failure of a single member whose worker answered with `answer`.
+fn member_failure(
+    answer: Answer,
+) -> Result<CommunityPassWorkFailureV1, Box<dyn std::error::Error>> {
+    let first = prepared(0x21)?;
+    let mut answer = Some(answer);
+    let mut worker = scripted(|_| {
+        answer
+            .take()
+            .unwrap_or_else(|| failed(HostError::WorkerCrashed))
+    });
+    run_member(&mut worker, &request(1, &first))
+        .err()
+        .map(|boxed| *boxed)
+        .ok_or_else(|| "the member should have failed".into())
 }
 
 #[test]
 fn every_member_runs_in_request_order_and_its_output_is_returned() -> TestResult {
-    let (first, second) = (prepared(0x21)?, prepared(0x22)?);
-    let requests = [request(1, &first), request(4, &second)];
-    let mut worker = scripted(|index| Ok(output(index, hash(5))));
-    let outputs =
-        run_pass_workers(&mut worker, &requests).map_err(|_| "the pass should have succeeded")?;
-    assert_eq!(worker.seen, [1, 4]);
+    let run = run(|index| Ok(output(index)))?;
+    assert_eq!(run.seen, [1, 4]);
+    let outputs = run.result.map_err(|_| "the pass should have succeeded")?;
     let lengths: Vec<usize> = outputs.iter().map(|made| made.state.len()).collect();
     assert_eq!(lengths, [1, 4]);
     Ok(())
@@ -147,7 +208,7 @@ fn every_member_runs_in_request_order_and_its_output_is_returned() -> TestResult
 
 #[test]
 fn no_requests_return_no_outputs() -> TestResult {
-    let mut worker = scripted(|_| Ok(output(0, hash(5))));
+    let mut worker = scripted(|_| Ok(output(0)));
     let outputs = run_pass_workers(&mut worker, &[]).map_err(|_| "an empty pass should succeed")?;
     assert!(outputs.is_empty());
     assert!(worker.seen.is_empty());
@@ -155,89 +216,263 @@ fn no_requests_return_no_outputs() -> TestResult {
 }
 
 #[test]
-fn the_first_failure_stops_the_pass_before_the_next_member() -> TestResult {
-    let (first, second) = (prepared(0x21)?, prepared(0x22)?);
-    let requests = [request(1, &first), request(4, &second)];
-    let mut worker = scripted(|_| crashed());
-    let failure = run_pass_workers(&mut worker, &requests)
-        .err()
-        .ok_or("the pass should have failed")?;
-    assert_eq!(worker.seen, [1]);
-    assert_eq!(failure.roster_index(), 1);
+fn every_failed_invocation_is_reported_in_roster_order() -> TestResult {
+    let run = run(|_| failed(HostError::WorkerCrashed))?;
+    assert_eq!(run.seen, [1, 4]);
+    let found = failures(stopped(run)?)?;
+    let order: Vec<usize> = found
+        .iter()
+        .map(CommunityPassWorkFailureV1::roster_index)
+        .collect();
+    assert_eq!(order, [1, 4]);
     Ok(())
 }
 
 #[test]
-fn a_later_member_failure_names_that_member() -> TestResult {
-    let failure = first_failure(|index| {
+fn a_failure_after_a_success_discards_the_output() -> TestResult {
+    let run = run(|index| {
         if index == 1 {
-            Ok(output(1, hash(5)))
+            Ok(output(1))
         } else {
-            Err(CommunityWorkerFailureV1::host(HostError::FuelExhausted))
+            failed(HostError::FuelExhausted)
         }
     })?;
-    assert_eq!(failure.roster_index(), 4);
-    let observed = failure.observed(None);
-    assert_eq!(observed.member_binding_digest, hash(0x22));
-    assert_eq!(observed.invocation_id, Some([0x22; 16]));
-    assert_eq!(observed.host_failure, HostError::FuelExhausted);
+    let found = failures(stopped(run)?)?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].roster_index(), 4);
     Ok(())
+}
+
+#[test]
+fn a_failure_before_a_success_still_runs_the_later_member() -> TestResult {
+    let run = run(|index| {
+        if index == 1 {
+            failed(HostError::WorkerCrashed)
+        } else {
+            Ok(output(1))
+        }
+    })?;
+    assert_eq!(run.seen, [1, 4]);
+    let found = failures(stopped(run)?)?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].roster_index(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_launch_refusal_is_the_only_failure_and_stops_the_pass() -> TestResult {
+    let run = run(|_| failed(HostError::InvalidManifest))?;
+    assert_eq!(run.seen, [1]);
+    match stopped(run)? {
+        CommunityPassWorkStopV1::Refused(refused) => {
+            assert_eq!(refused.roster_index(), 1);
+            let observed = refused.observed(None).ok_or("a refusal is observable")?;
+            assert_eq!(observed.invocation_id, None);
+            assert_eq!(observed.host_failure, HostError::InvalidManifest);
+            assert_eq!(observed.member_binding_digest, hash(0x21));
+            Ok(())
+        }
+        other => Err(format!("expected a refusal, got {other:?}").into()),
+    }
+}
+
+#[test]
+fn a_launch_refusal_after_a_success_discards_the_output() -> TestResult {
+    let run = run(|index| {
+        if index == 1 {
+            Ok(output(1))
+        } else {
+            failed(HostError::IncompatibleAbi)
+        }
+    })?;
+    assert_eq!(run.seen, [1, 4]);
+    assert!(matches!(
+        stopped(run)?,
+        CommunityPassWorkStopV1::Refused(refused) if refused.roster_index() == 4
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_failed_invocation_then_a_launch_refusal_reports_only_the_refusal() -> TestResult {
+    let run = run(|index| {
+        if index == 1 {
+            failed(HostError::WorkerCrashed)
+        } else {
+            failed(HostError::InvalidManifest)
+        }
+    })?;
+    assert!(matches!(
+        stopped(run)?,
+        CommunityPassWorkStopV1::Refused(refused) if refused.roster_index() == 4
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_watchdog_stop_closes_the_context_without_a_failure() -> TestResult {
+    let run = run(|_| failed(HostError::OperationalWatchdogStop))?;
+    assert_eq!(run.seen, [1]);
+    assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
+    let failure = member_failure(failed(HostError::OperationalWatchdogStop))?;
+    assert!(failure.observed(None).is_none());
+    Ok(())
+}
+
+#[test]
+fn codes_that_no_abort_records_close_the_context() -> TestResult {
+    for host in [
+        HostError::GuestDeclaredFailure,
+        HostError::StateMigrationFailed,
+        HostError::DeterministicDeadlineExceeded,
+    ] {
+        let run = run(|_| failed(host))?;
+        assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
+    }
+    Ok(())
+}
+
+#[test]
+fn invocation_failures_carry_the_invocation_and_no_guest_error() -> TestResult {
+    for host in [
+        HostError::InvalidInvocation,
+        HostError::InvalidGuestOutput,
+        HostError::UnsupportedSchema,
+        HostError::WorkerCrashed,
+        HostError::FuelExhausted,
+        HostError::MemoryLimitExceeded,
+        HostError::HostCallLimitExceeded,
+        HostError::OutputLimitExceeded,
+    ] {
+        let failure = member_failure(failed(host))?;
+        let observed = failure.observed(Some([0x33; 16])).ok_or("observable")?;
+        assert_eq!(observed.host_failure, host);
+        assert_eq!(observed.invocation_id, Some([0x21; 16]));
+        assert_eq!(observed.member_binding_digest, hash(0x21));
+        assert_eq!(observed.control_operation_id, Some([0x33; 16]));
+        assert!(observed.guest_error.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn launch_refusals_carry_no_invocation() -> TestResult {
+    for host in [
+        HostError::InvalidManifest,
+        HostError::IncompatibleAbi,
+        HostError::MissingFeature { index: 0 },
+        HostError::CapabilityDenied { index: 0 },
+    ] {
+        let failure = member_failure(failed(host))?;
+        let observed = failure.observed(None).ok_or("observable")?;
+        assert_eq!(observed.host_failure, host);
+        assert_eq!(observed.invocation_id, None);
+    }
+    Ok(())
+}
+
+fn declared(coordinate: Option<Vec<u8>>) -> GuestPluginErrorV1 {
+    GuestPluginErrorV1 {
+        code: PluginErrorCodeV1::DeterministicBudgetExhausted,
+        canonical_coordinate: coordinate,
+        related_digest: None,
+    }
+}
+
+#[test]
+fn a_guest_declared_failure_carries_the_guest_error() -> TestResult {
+    let error = declared(Some(vec![1; 128]));
+    let failure = member_failure(Err(CommunityWorkerFailureV1::guest_declared(error.clone())))?;
+    let observed = failure.observed(None).ok_or("observable")?;
+    assert_eq!(observed.host_failure, HostError::GuestDeclaredFailure);
+    assert_eq!(observed.invocation_id, Some([0x21; 16]));
+    assert!(observed.guest_error == Some(CommunityGuestErrorV1::from_guest_error(&error)));
+    Ok(())
+}
+
+#[test]
+fn a_guest_error_without_a_coordinate_is_declared() -> TestResult {
+    let error = CommunityWorkerFailureV1::guest_declared(declared(None));
+    let failure = member_failure(Err(error))?;
+    let observed = failure.observed(None).ok_or("observable")?;
+    assert_eq!(observed.host_failure, HostError::GuestDeclaredFailure);
+    Ok(())
+}
+
+#[test]
+fn an_oversized_guest_coordinate_is_an_invalid_output() -> TestResult {
+    let error = declared(Some(vec![1; 129]));
+    let failure = member_failure(Err(CommunityWorkerFailureV1::guest_declared(error)))?;
+    let observed = failure.observed(None).ok_or("observable")?;
+    assert_eq!(observed.host_failure, HostError::InvalidGuestOutput);
+    assert!(observed.guest_error.is_none());
+    Ok(())
+}
+
+fn limit_failure(
+    output: CommunityPassWorkerOutputV1,
+) -> Result<Option<HostError>, Box<dyn std::error::Error>> {
+    let first = prepared(0x21)?;
+    let mut slot = Some(output);
+    let mut worker = scripted(|_| {
+        slot.take()
+            .map_or_else(|| failed(HostError::WorkerCrashed), Ok)
+    });
+    let result = run_member(&mut worker, &request(1, &first));
+    Ok(result
+        .err()
+        .and_then(|failure| failure.observed(None).map(|observed| observed.host_failure)))
 }
 
 #[test]
 fn a_state_over_its_limit_is_an_output_limit_failure() -> TestResult {
-    let failure = first_failure(|_| Ok(output(LIMIT + 1, hash(5))))?;
-    assert_eq!(
-        failure.observed(None).host_failure,
-        HostError::OutputLimitExceeded
-    );
-    Ok(())
-}
-
-#[test]
-fn a_state_at_its_limit_is_accepted() -> TestResult {
-    let first = prepared(0x21)?;
-    let requests = [request(1, &first)];
-    let mut worker = scripted(|_| Ok(output(LIMIT, hash(5))));
-    let outputs = run_pass_workers(&mut worker, &requests)
-        .map_err(|_| "a State at its limit should be accepted")?;
-    assert_eq!(outputs.len(), 1);
+    let over = limit_failure(output(STATE_LIMIT + 1))?;
+    assert_eq!(over, Some(HostError::OutputLimitExceeded));
+    assert_eq!(limit_failure(output(STATE_LIMIT))?, None);
     Ok(())
 }
 
 #[test]
 fn another_state_schema_is_an_invalid_output() -> TestResult {
-    let failure = first_failure(|_| Ok(output(1, hash(6))))?;
-    assert_eq!(
-        failure.observed(None).host_failure,
-        HostError::InvalidGuestOutput
-    );
+    let other = output_with(1, hash(6), metering(1, 2));
+    assert_eq!(limit_failure(other)?, Some(HostError::InvalidGuestOutput));
     Ok(())
 }
 
 #[test]
-fn a_host_failure_carries_no_guest_error_and_keeps_the_control_identity() -> TestResult {
-    let failure = first_failure(|_| crashed())?;
-    let observed = failure.observed(Some([0x33; 16]));
-    assert!(observed.guest_error.is_none());
-    assert_eq!(observed.control_operation_id, Some([0x33; 16]));
-    assert_eq!(observed.member_binding_digest, hash(0x21));
-    assert_eq!(observed.invocation_id, Some([0x21; 16]));
+fn memory_over_its_limit_is_a_memory_failure() -> TestResult {
+    let mut over = metering(1, 2);
+    over.memory_bytes = MEMORY_LIMIT + 1;
+    let found = limit_failure(output_with(1, hash(5), over))?;
+    assert_eq!(found, Some(HostError::MemoryLimitExceeded));
     Ok(())
 }
 
 #[test]
-fn a_guest_declared_failure_carries_the_guest_error() -> TestResult {
-    let error = GuestPluginErrorV1 {
-        code: PluginErrorCodeV1::DeterministicBudgetExhausted,
-        canonical_coordinate: None,
-        related_digest: None,
-    };
-    let declared = CommunityWorkerFailureV1::guest_declared(error.clone());
-    assert_eq!(declared.host_failure(), HostError::GuestDeclaredFailure);
-    let failure = first_failure(|_| Err(declared.clone()))?;
-    let observed = failure.observed(None);
-    assert_eq!(observed.host_failure, HostError::GuestDeclaredFailure);
-    assert!(observed.guest_error == Some(CommunityGuestErrorV1::from_guest_error(&error)));
+fn host_calls_over_their_limit_are_a_host_call_failure() -> TestResult {
+    let mut over = metering(1, 2);
+    over.host_calls = CALL_LIMIT + 1;
+    let found = limit_failure(output_with(1, hash(5), over))?;
+    assert_eq!(found, Some(HostError::HostCallLimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn startup_and_call_fuel_together_are_held_to_the_fuel_limit() -> TestResult {
+    let at = output_with(1, hash(5), metering(FUEL_LIMIT - 1, 1));
+    assert_eq!(limit_failure(at)?, None);
+    let over = output_with(1, hash(5), metering(FUEL_LIMIT, 1));
+    assert_eq!(limit_failure(over)?, Some(HostError::FuelExhausted));
+    let wide = output_with(1, hash(5), metering(u64::MAX, u64::MAX));
+    assert_eq!(limit_failure(wide)?, Some(HostError::FuelExhausted));
+    Ok(())
+}
+
+#[test]
+fn the_first_broken_limit_in_the_check_order_is_the_failure() -> TestResult {
+    let mut both = metering(FUEL_LIMIT + 1, 0);
+    both.host_calls = CALL_LIMIT + 1;
+    let found = limit_failure(output_with(1, hash(5), both))?;
+    assert_eq!(found, Some(HostError::HostCallLimitExceeded));
     Ok(())
 }

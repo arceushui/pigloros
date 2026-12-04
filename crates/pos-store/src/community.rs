@@ -127,8 +127,9 @@ pub use pass_install::{
 };
 #[cfg(target_os = "linux")]
 pub use pass_pipeline::{
-    run_pass_workers, CommunityPassWorkFailureV1, CommunityPassWorkerV1, CommunityWorkerFailureV1,
-    CommunityWorkerLimitsV1, CommunityWorkerRequestV1,
+    run_member, run_pass_workers, CommunityPassWorkFailureV1, CommunityPassWorkStopV1,
+    CommunityPassWorkerV1, CommunityWorkerFailureV1, CommunityWorkerLimitsV1,
+    CommunityWorkerRequestV1,
 };
 pub use pass_planner::{
     plan_community_pass_v1, CommunityPassDueV1, CommunityPassInstallationV1,
