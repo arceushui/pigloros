@@ -21,13 +21,13 @@
 //! request. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    CanonicalBytes, EntityId, KeyIdentityV1, KeyRegistryStateV1, OwnerConsentPermitV1,
-    PreparedSubjectAppendAuthorizationV1, Signature, TimelineEventEnvelopeInputV1,
-    TimelineEventEnvelopeV1, TimelineId,
+    CanonicalBytes, ConsentGrantPolicyV1, EntityId, KeyIdentityV1, KeyRegistryStateV1,
+    OwnerConsentPermitV1, PreparedSubjectAppendAuthorizationV1, Signature,
+    TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, TimelineId,
 };
 use pos_crypto::consent_grant::{
-    consent_purpose_digest, consent_purpose_plaintext, ConsentGrantPayloadV1, ConsentGrantPolicyV1,
-    CONSENT_GRANTED_V1_EVENT_TYPE,
+    consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
+    ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
@@ -254,8 +254,7 @@ fn prepare(
     let purpose = consent_purpose_plaintext(request.purpose)
         .map_err(|_| SubjectDataConsumerErrorV1::InvalidConsentPolicy)?;
     let digest = consent_purpose_digest(subject, terms.grantee_id, &purpose);
-    policy(subject, terms, digest, 1)
-        .public_header()
+    consent_policy_public_header(&policy(subject, terms, digest, 1))
         .map_err(|_| SubjectDataConsumerErrorV1::InvalidConsentPolicy)?;
     mac_key
         .request_mac(
@@ -345,7 +344,7 @@ fn seal(sealing: &SealingV1<'_>, input: &TimelineEventEnvelopeInputV1) -> Option
         .wrap
         .derive_subkey(&unlocked.root, SubjectKeyUseV1::Bootstrap)
         .ok()
-        .zip(clear.public_header().ok())
+        .zip(consent_policy_public_header(&clear).ok())
         .and_then(|(subkey, header)| {
             SubjectCiphertextV1::encrypt(
                 &subkey,
