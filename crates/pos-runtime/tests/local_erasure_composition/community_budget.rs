@@ -203,7 +203,7 @@ fn the_counted_targets_are_the_closure_the_authority_admits() -> TestResult {
 ///
 /// The test stops at the freeze. Driving the request to its receipt signs one
 /// acknowledgement step per target, about 4,000 here, which does not finish
-/// within a CI job, and the frozen inventory has no read path of its own. The
+/// within a CI job; `frozen_obligations_for_test` reads the frozen set. The
 /// receipt form, where every community row is an Artifact obligation, and the
 /// form that reaches the line by passes up to the first refusal (14 or 19),
 /// remain obligations of the A5 Commit slice.
@@ -238,8 +238,8 @@ fn a_request_freezes_at_the_community_line() -> TestResult {
 }
 
 /// The frozen obligation set is readable through the test-support read: none
-/// before the request has a manifest, and after the freeze exactly the
-/// actor's bound community rows among the catalogued rows of this file.
+/// before the request has a manifest, and after the freeze the community
+/// rows among this file's private rows are exactly the actor's bound ones.
 #[test]
 fn the_frozen_obligation_set_is_readable_after_the_freeze() -> TestResult {
     let mut host = memory_host(budget_store(FIXTURE_TARGETS)?, &driver_case()?)?;
@@ -261,7 +261,7 @@ fn the_frozen_obligation_set_is_readable_after_the_freeze() -> TestResult {
         .frozen_obligations_for_test(request)?
         .ok_or("no frozen obligations")?;
     let digest_of = |seed| ErasureReferenceV1::from_digest(*row_digest(seed).as_bytes());
-    let universe = (1..=13).map(digest_of).collect::<Vec<_>>();
+    let universe = [1, 2, 3, 10, 11, 12, 13].map(digest_of);
     let frozen = obligations
         .iter()
         .filter(|obligation| {
