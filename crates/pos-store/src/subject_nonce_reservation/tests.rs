@@ -382,3 +382,46 @@ fn the_failures_carry_fixed_text_only() {
     );
     assert_eq!(REFUSED.to_string(), "subject nonce reservation was refused");
 }
+
+#[test]
+fn bootstrap_reservations_advance_only_the_bootstrap_counter() -> TestResult {
+    let mut port = new_port(Storage::new(&single(7)?));
+    assert_eq!(
+        port.reserve_bootstrap_counter(data(OWNER, 1)?, digest()),
+        Ok(5)
+    );
+    assert_eq!(
+        port.reserve_bootstrap_counter(data(OWNER, 1)?, digest()),
+        Ok(6)
+    );
+    let row = stored(&port)?
+        .rows()
+        .next()
+        .map(|r| (r.data_next, r.bootstrap_next));
+    assert_eq!(row, Some((7, 7)));
+    // The data counter is untouched and still starts where it was.
+    assert_eq!(port.reserve_data_counter(data(OWNER, 1)?, digest()), Ok(7));
+    Ok(())
+}
+
+#[test]
+fn a_bootstrap_reservation_refuses_what_a_data_reservation_refuses() -> TestResult {
+    let mut port = new_port(Storage::new(&single(7)?));
+    assert_eq!(
+        port.reserve_bootstrap_counter(
+            identity(OWNER, KeyRoleV1::TimelineIntegritySigning, 1)?,
+            digest()
+        ),
+        Err(REFUSED)
+    );
+    assert_eq!(
+        port.reserve_bootstrap_counter(data(OWNER, 2)?, digest()),
+        Err(REFUSED)
+    );
+    assert_eq!(port.storage.replaces, 0);
+    assert_eq!(
+        port.reserve_bootstrap_counter(data(OWNER, 1)?, digest()),
+        Ok(5)
+    );
+    Ok(())
+}
