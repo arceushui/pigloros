@@ -62,12 +62,13 @@ use std::collections::BTreeSet;
 
 use pos_core::community_lifecycle::{
     community_observation_materialization_id_v1, community_prepared_input_set_digest_v1,
-    community_trace_keys_fit_v1, CommunityGraphCountsV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMaterializationReferenceV1, CommunityNativeNodeReferenceV1, CommunityPassFrontierV1,
-    CommunityPassGraphTermsV1, CommunityPassKeyV1, CommunityReservationInputV1,
-    CommunityReservationRequestInputV1, CommunityReservationRequestV1, CommunityReservationV1,
-    CommunityScopeMemberV1, CommunitySelectionInputV1, CommunitySelectionV1,
-    CommunitySharedCountsV1, CommunityTimelineFloorsV1,
+    community_trace_keys_fit_v1, community_trace_keys_v1, CommunityGraphCountsV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
+    CommunityNativeNodeReferenceV1, CommunityPassFrontierV1, CommunityPassGraphTermsV1,
+    CommunityPassKeyV1, CommunityReservationInputV1, CommunityReservationRequestInputV1,
+    CommunityReservationRequestV1, CommunityReservationV1, CommunityScopeMemberV1,
+    CommunitySelectionInputV1, CommunitySelectionV1, CommunitySharedCountsV1,
+    CommunityTimelineFloorsV1,
 };
 use pos_core::store::EventStore;
 use pos_core::{AuthorityTrustRootSealV1, Hash, Seq, TimelineId};
@@ -84,7 +85,7 @@ use super::pass_planner::{
 };
 use super::pass_record::{
     CommunityPassMemberDigestsV1, CommunityPassRecordV1, CommunityPassStatusV1,
-    CommunityReservedPassV1,
+    CommunityReservedPassV1, CommunityTraceCohortsV1,
 };
 use super::pass_state::{CommunityPassStateV1, CommunityRetainedObservationV1};
 use super::store_domain::CommunityStoreDomainV1;
@@ -188,12 +189,15 @@ pub struct CommunityReservePassFactsV1 {
     pub metadata_key: [u8; 16],
     /// The protection ID of the failure cohort key (R15.1(3)).
     pub failure_cohort_key: [u8; 16],
-    /// The protection ID of the trace cohort key, kept in the pass record
-    /// only when the key headroom allows the key.
-    pub trace_cohort_key: [u8; 16],
-    /// The keys the pass adds to the live count, the recording key included
-    /// (the quote demand's own keys): the writer weighs them and the trace
-    /// cohort's key against the store key maximum.
+    /// The protection IDs of the presentation trace and annotation cohort
+    /// keys, distinct from every other key of the pass.
+    ///
+    /// The record keeps them only when the key headroom allows the cohorts.
+    pub trace_cohort_keys: [[u8; 16]; 2],
+    /// The quote demand's own keys: those the pass adds to the live count.
+    ///
+    /// The writer trusts it, as it does the other quote facts, and weighs it
+    /// and the trace cohorts' keys against the store key maximum.
     pub own_keys: u64,
     /// `H("ScopeSet", rows)` of the pass scope set `S_pass`, the union of
     /// the due members' CIR1 scope rows (R11.1(2), R11.4(2)): the failure
@@ -356,6 +360,7 @@ impl MemoryCommunityDomainV1 {
         let outcome = horizons.horizons.outcome_micros;
         let allocated = self.allocate_reservation(&input, &cri1, state, outcome)?;
         let (reservation, ordinals) = (allocated.reservation, allocated.ordinals);
+        let trace_cohorts = self.trace_cohorts_for(&input, horizons.horizons);
         let facts = input.pass;
         // The materialization's rows bind in the Reserve transaction; the
         // entry holds only the rest and `F_p` (R13.1(4)).
@@ -374,8 +379,12 @@ impl MemoryCommunityDomainV1 {
                     members: facts.members,
                     metadata_key: facts.metadata_key,
                     failure_cohort_key: facts.failure_cohort_key,
-                    trace_cohort_key: community_trace_keys_fit_v1(self.live_keys(), facts.own_keys)
-                        .then_some(facts.trace_cohort_key),
+                    trace_cohorts,
+                    key_demand: facts
+                        .own_keys
+                        .saturating_add(trace_cohorts.map_or(0, |trace| {
+                            community_trace_keys_v1(trace.annotation_key.is_none())
+                        })),
                     generation_horizon_micros: horizons.horizons.generation_micros,
                     outcome_horizon_micros: outcome,
                 },
@@ -392,6 +401,52 @@ impl MemoryCommunityDomainV1 {
             failure_scope: facts.scope_set_digest,
             materialization_id: allocated.materialization_id,
         })
+    }
+
+    /// The trace cohorts of a Reserve, when their keys fit the key headroom.
+    ///
+    /// The headroom is the store key maximum less the live keys, the pass's
+    /// own keys and the keys other Timelines' unresolved passes still
+    /// provision.
+    ///
+    /// Both cohorts end at the earlier of `H_r` and 24 hours after the
+    /// sample. The annotation cohort has no key of its own when that is the
+    /// generation horizon.
+    fn trace_cohorts_for(
+        &self,
+        input: &CommunityReserveInputV1,
+        horizons: CommunityReservationHorizonsV1,
+    ) -> Option<CommunityTraceCohortsV1> {
+        let horizon = horizons.outcome_micros.min(
+            input
+                .reservation_sample_micros
+                .saturating_add(TRACE_WINDOW_MICROS),
+        );
+        let shared = horizon == horizons.generation_micros;
+        let live = self
+            .live_keys()
+            .saturating_add(self.other_timelines_pending_keys(input.timeline));
+        community_trace_keys_fit_v1(live, input.pass.own_keys, community_trace_keys_v1(shared))
+            .then(|| CommunityTraceCohortsV1 {
+                presentation_key: input.pass.trace_cohort_keys[0],
+                annotation_key: (!shared).then_some(input.pass.trace_cohort_keys[1]),
+                horizon_micros: horizon,
+            })
+    }
+
+    /// The keys the unresolved passes of Timelines other than `timeline` have
+    /// yet to provision.
+    fn other_timelines_pending_keys(&self, timeline: TimelineId) -> u64 {
+        self.pass_records
+            .iter()
+            .filter(|((owner, _), record)| *owner != timeline && record.status.unresolved())
+            .map(|(key, record)| {
+                record
+                    .reserved
+                    .key_demand
+                    .saturating_sub(self.reserve_provisioned_keys(*key))
+            })
+            .fold(0, u64::saturating_add)
     }
 
     /// T's pass state, checked against the request's profile.
@@ -953,7 +1008,7 @@ struct PendingPassV1 {
 /// (R8.1(7), R15.3(2), R15.5).
 ///
 /// One member digest row per due member, ascending by roster index,
-/// `n_due + 1` trace rows, `F_p` of two targets each, three distinct key IDs,
+/// `n_due + 1` trace rows, `F_p` of two targets each, four distinct key IDs,
 /// and no more minted rows than pass rows. An invalid CRI1 (a zero digest or
 /// identity, a requested horizon outside `1..=i64::MAX`) is 3: a `run_pass`
 /// refusal never gives 2 (R10.4(2)).
@@ -980,7 +1035,6 @@ fn check_binding(input: &CommunityReserveInputV1) -> Result<CommunityReservation
         || !ascending
         || facts.trace_rows != due + 1
         || input.failure_reserve != facts.trace_rows.saturating_mul(2)
-        || facts.metadata_key == facts.failure_cohort_key
         || !distinct_keys(facts)
         || input
             .minted
@@ -994,16 +1048,21 @@ fn check_binding(input: &CommunityReserveInputV1) -> Result<CommunityReservation
     }
 }
 
-/// The pass's metadata, failure cohort and trace cohort keys have three
+/// The pass's metadata, failure cohort and two trace cohort keys have four
 /// different protection IDs.
 fn distinct_keys(facts: &CommunityReservePassFactsV1) -> bool {
     let ids = [
         facts.metadata_key,
         facts.failure_cohort_key,
-        facts.trace_cohort_key,
+        facts.trace_cohort_keys[0],
+        facts.trace_cohort_keys[1],
     ];
     ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
 }
+
+/// Twenty-four hours in microseconds: how far past the Reserve sample the
+/// trace cohorts may last.
+const TRACE_WINDOW_MICROS: u64 = 86_400_000_000;
 
 /// The request's prepared input set is the pass facts' `[cmb1, cin1]` pairs
 /// ordered by member digest (parent annex, "prepared input set preimage").

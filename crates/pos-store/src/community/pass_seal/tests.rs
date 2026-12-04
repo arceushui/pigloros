@@ -15,8 +15,7 @@ use pos_core::community_lifecycle::{
     CommunityReservationInputV1, CommunityReservationV1, CommunitySealedResultInputV1,
     CommunitySealedResultV1, CommunitySharedCountsV1, CommunityTypedInputRefV1 as Typed,
     COMMUNITY_CONTROL_OPERATIONS_V1, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1,
-    COMMUNITY_MAXIMUM_ROSTER_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
+    COMMUNITY_MAXIMUM_ROSTER_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
     MAX_COMMUNITY_EXPANDED_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
 use pos_core::community_lifecycle::{
@@ -36,7 +35,7 @@ use super::super::erasure_budget::CommunityPendingReservationV1;
 use super::super::pass_planner::CommunityPassReadPortV1;
 use super::super::pass_record::{
     CommunityPassMemberDigestsV1, CommunityPassRecordV1, CommunityPassStatusV1,
-    CommunityReservedPassV1,
+    CommunityReservedPassV1, CommunityTraceCohortsV1,
 };
 use super::super::pass_state::{CommunityGenerationCountsV1, CommunityPassStateV1};
 use super::super::private_hash::private_digest;
@@ -197,7 +196,12 @@ fn record(trace_rows: u64) -> Result<CommunityPassRecordV1, Error> {
             members: vec![member(1), member(2)],
             metadata_key: [0x90; 16],
             failure_cohort_key: [0x91; 16],
-            trace_cohort_key: Some([0x92; 16]),
+            trace_cohorts: Some(CommunityTraceCohortsV1 {
+                presentation_key: [0x92; 16],
+                annotation_key: None,
+                horizon_micros: HORIZON,
+            }),
+            key_demand: 0,
             generation_horizon_micros: 10_000,
             outcome_horizon_micros: HORIZON,
         },
@@ -1035,17 +1039,22 @@ fn provisioned_key(byte: u8) -> Result<VaultKeyV1, Error> {
 #[test]
 fn the_room_reads_whether_the_trace_cohort_key_was_provisioned() -> TestResult {
     let mut domain = domain(1)?;
-    for key in [Some([0x92; 16]), None] {
+    let cohorts = CommunityTraceCohortsV1 {
+        presentation_key: [0x92; 16],
+        annotation_key: Some([0x93; 16]),
+        horizon_micros: HORIZON,
+    };
+    for trace in [Some(cohorts), None] {
         domain
             .pass_records
             .entry((id(), OPERATION))
-            .and_modify(|record| record.reserved.trace_cohort_key = key);
+            .and_modify(|record| record.reserved.trace_cohorts = trace);
         let record = domain.pass_record(id(), OPERATION).ok_or("record")?;
         assert_eq!(
             domain
                 .seal_room(record, graph_counts())
                 .trace_keys_provisioned,
-            key.is_some()
+            trace.is_some()
         );
     }
     Ok(())
@@ -1057,7 +1066,7 @@ fn an_unprovisioned_trace_cohort_omits_every_annotation() -> TestResult {
     domain
         .pass_records
         .entry((id(), OPERATION))
-        .and_modify(|record| record.reserved.trace_cohort_key = None);
+        .and_modify(|record| record.reserved.trace_cohorts = None);
     let inputs = refs(11..13);
     let staged = seal(&domain, &input(vec![invocation(1, vec![item(&inputs)])?]))?;
     assert!(staged.sealed().trace_root.is_none());
@@ -1066,20 +1075,17 @@ fn an_unprovisioned_trace_cohort_omits_every_annotation() -> TestResult {
 }
 
 #[test]
-fn a_seal_replays_after_the_live_keys_fill_the_store() -> TestResult {
+fn a_seal_replays_after_the_live_key_count_grows() -> TestResult {
     let mut domain = domain(1)?;
     let inputs = refs(11..13);
     let call = input(vec![invocation(1, vec![item(&inputs)])?]);
     let original = seal(&domain, &call)?;
     assert!(original.sealed().trace_root.is_some());
     domain.apply_seal(&SEAL, &original)?;
-    let spare = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - domain.live_keys();
-    for index in 1..=spare {
-        let mut key_id = [0; 16];
-        key_id[..8].copy_from_slice(&index.to_le_bytes());
-        domain.keys.insert(key_id, provisioned_key(0x40)?);
-    }
-    assert_eq!(domain.live_keys(), COMMUNITY_MAXIMUM_STORE_KEYS_V1);
+    let live = domain.live_keys();
+    domain.keys.insert([0x40; 16], provisioned_key(0x40)?);
+    domain.keys.insert([0x41; 16], provisioned_key(0x41)?);
+    assert_eq!(domain.live_keys(), live + 2);
     let replay = seal(&domain, &call)?;
     assert_eq!(
         replay.sealed().result_digest,

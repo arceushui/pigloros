@@ -50,11 +50,10 @@
 //!   add up across passes. Counting the trace on top of the selected counts
 //!   over-counts, since the step's ancestry is already in them, and it bites
 //!   only when the selected graph is within the trace's terms of a maximum.
-//! - R11.1(6): the trace cohort's key is provisioned at Reserve only from the
-//!   key headroom, and the pass record keeps its protection ID only then.
-//!   Seal counts no extra key when the record has it, and otherwise omits
-//!   every annotation with `AnnotationBudget`, with no headroom check of its
-//!   own.
+//! - The trace cohorts' keys are provisioned at Reserve only from the key
+//!   headroom, and the pass record keeps them only then. Seal counts no extra
+//!   key when the record has them, and otherwise omits every annotation with
+//!   `AnnotationBudget`, with no headroom check of its own.
 //! - The trace objects (R11.4(4)) are not re-derived: a pass of the largest
 //!   roster binds at most 128 of the 2,048 object bindings, which a test
 //!   pins.
@@ -558,7 +557,7 @@ impl MemoryCommunityDomainV1 {
             ),
             trace_rows: record.reserved.trace_rows,
             graph,
-            trace_keys_provisioned: record.reserved.trace_cohort_key.is_some(),
+            trace_keys_provisioned: record.reserved.trace_cohorts.is_some(),
         }
     }
 

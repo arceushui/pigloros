@@ -7,7 +7,7 @@
 //! value, and sums the actual encoded lengths.
 
 use pos_core::community_lifecycle::{
-    community_member_due_v1, community_trace_keys_fit_v1, ArtifactRefV1,
+    community_member_due_v1, community_trace_keys_fit_v1, community_trace_keys_v1, ArtifactRefV1,
     CommunityAnnotationOmissionV1 as Omission, CommunityAnnotationOmissionsV1,
     CommunityArtifactChildrenV1, CommunityArtifactHeaderInputV1, CommunityArtifactHeaderV1,
     CommunityArtifactKindV1 as ArtifactKind, CommunityArtifactOperationV1,
@@ -32,7 +32,6 @@ use pos_core::community_lifecycle::{
     CommunityTypedInputRefsV1, MeteringV1, TimelinePositionV1,
     COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_ERASURE_TARGET_LINE_V1,
     COMMUNITY_MAXIMUM_STORE_KEYS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
-    COMMUNITY_TRACE_COHORT_KEYS_V1,
 };
 use pos_core::{
     ArtifactChildEdgeV1, ArtifactDataClassV1, ArtifactKeyDependencyV1, ArtifactOptionalityV1,
@@ -1032,10 +1031,14 @@ fn the_demand_adds_the_rebuilt_records_to_the_selected_closure() -> TestResult {
 #[test]
 fn trace_keys_fit_only_below_the_store_key_maximum() {
     let own = 7;
-    let room = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - own - COMMUNITY_TRACE_COHORT_KEYS_V1;
-    assert!(community_trace_keys_fit_v1(room, own));
-    assert!(!community_trace_keys_fit_v1(room + 1, own));
-    assert!(!community_trace_keys_fit_v1(u64::MAX, own));
+    assert_eq!(community_trace_keys_v1(true), 1);
+    assert_eq!(community_trace_keys_v1(false), 2);
+    for trace in [1, 2] {
+        let room = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - own - trace;
+        assert!(community_trace_keys_fit_v1(room, own, trace));
+        assert!(!community_trace_keys_fit_v1(room + 1, own, trace));
+    }
+    assert!(!community_trace_keys_fit_v1(u64::MAX, own, 1));
 }
 
 #[test]

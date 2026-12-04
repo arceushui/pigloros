@@ -58,6 +58,19 @@ pub struct CommunityPassCountsV1 {
     pub materialization: Option<CommunitySharedCountsV1>,
 }
 
+/// The keys and horizon of a pass's trace cohorts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommunityTraceCohortsV1 {
+    /// The protection ID of the presentation trace cohort key.
+    pub presentation_key: [u8; 16],
+    /// The protection ID of the annotation cohort key, or `None` when the
+    /// annotation records share the generation cohort.
+    pub annotation_key: Option<[u8; 16]>,
+    /// The horizon of both cohorts: the earlier of the outcome horizon and
+    /// 24 hours after the Reserve sample.
+    pub horizon_micros: u64,
+}
+
 /// The facts a Reserve retains about its pass.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CommunityReservedPassV1 {
@@ -85,10 +98,16 @@ pub struct CommunityReservedPassV1 {
     /// The protection ID of the failure cohort key (R15.1(3)), provisioned
     /// with the Reserve's State keys.
     pub failure_cohort_key: [u8; 16],
-    /// The protection ID of the trace cohort key, provisioned with the
-    /// Reserve only when the key headroom allowed it. Seal counts no extra
-    /// key when it is set and omits every annotation when it is not.
-    pub trace_cohort_key: Option<[u8; 16]>,
+    /// The trace cohorts' keys, set only when the key headroom allowed them.
+    ///
+    /// Seal counts no extra key when they are set and omits every annotation
+    /// when they are not.
+    pub trace_cohorts: Option<CommunityTraceCohortsV1>,
+    /// The keys the pass adds to the live count, its trace cohorts' included.
+    ///
+    /// Another Timeline's Reserve keeps them out of its headroom while this
+    /// pass is unresolved.
+    pub key_demand: u64,
     /// `H_g`, the horizon of the records a selected State needs (R13.2).
     pub generation_horizon_micros: u64,
     /// `H_r`, the horizon of the outcome evidence, at most `H_g` (R13.2).

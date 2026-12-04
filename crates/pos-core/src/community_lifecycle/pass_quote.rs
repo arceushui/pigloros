@@ -310,18 +310,27 @@ pub struct CommunityPassDemandV1 {
 /// the Measurement cohort, counted apart before Reserve (R11.1(3), (6)).
 const PASS_STATE_KEYS: u64 = 4;
 
-/// The store keys of the trace cohort a Reserve provisions only from the key
-/// headroom.
-pub const COMMUNITY_TRACE_COHORT_KEYS_V1: u64 = 1;
-
-/// Whether the trace cohort's keys fit beside `live_keys` and the pass's
-/// `own_keys` (its State, observation and recording keys) within the store
-/// key maximum.
+/// The store keys of a pass's trace cohorts.
+///
+/// The annotation cohort has no key of its own when its horizon is the
+/// generation horizon, whose cohort it joins.
 #[must_use]
-pub const fn community_trace_keys_fit_v1(live_keys: u64, own_keys: u64) -> bool {
+pub const fn community_trace_keys_v1(trace_horizon_is_generation: bool) -> u64 {
+    if trace_horizon_is_generation {
+        1
+    } else {
+        2
+    }
+}
+
+/// Whether `trace_keys` fit the store key maximum beside the live keys.
+///
+/// `own_keys` are the pass's State, observation and recording keys.
+#[must_use]
+pub const fn community_trace_keys_fit_v1(live_keys: u64, own_keys: u64, trace_keys: u64) -> bool {
     live_keys
         .saturating_add(own_keys)
-        .saturating_add(COMMUNITY_TRACE_COHORT_KEYS_V1)
+        .saturating_add(trace_keys)
         <= COMMUNITY_MAXIMUM_STORE_KEYS_V1
 }
 
@@ -381,9 +390,10 @@ impl CommunityPassDemandV1 {
         self.keys
     }
 
-    /// The keys the pass adds to the live count, the recording key included
-    /// and the trace cohort's not: what Reserve weighs against the key
-    /// headroom for the trace cohort's keys.
+    /// The keys the pass adds to the live count, the recording key included.
+    ///
+    /// The trace cohorts' keys are not in it: Reserve weighs them against the
+    /// key headroom beside it.
     #[must_use]
     pub const fn own_keys(&self) -> u64 {
         self.own_keys
