@@ -5,7 +5,7 @@ use pos_core::{
     CanonicalBytes, ConsentGrantedV1, ConsentRevokedV1, EntityId, EventStore, TimelineId,
     EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_crypto::consent_v2::{ConsentGrantedV2, ConsentPolicyV2};
+use pos_crypto::consent_grant::{ConsentGrantPayloadV1, ConsentGrantPolicyV1};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use ulid::Ulid;
 
@@ -24,11 +24,15 @@ const CIPHERTEXT: &str = concat!(
     "9044534443310178287375626a6563743a3030303130323033303430353036303730",
     "38303930613062306330643065306650000102030405060708090a0b0c0d0e0f00",
     "010150202122232425262728292a2b2c2d2e2f0150303132333435363738393a3b",
-    "3c3d3e3f72636f6e73656e742e6772616e7465642e76320167707572706f736558",
-    "20513dd9edf3114e25d2d84b53ab30c0bb572d15ecd39d483b0aaed14fbf575612",
-    "4c00000000000000000000000155ce7d381b6e54d7843023c0999e3b55b3f78a0a",
-    "d82f",
+    "3c3d3e3f72636f6e73656e742e6772616e7465642e76310167707572706f736558",
+    "2029912e16e26659a32c9cbe72ad2faee631968da84ca4b992240d8542ed0876c9",
+    "4c00000000000000000000000155ce7d381b6e03fcbcf76cc067b39356cdf25044",
+    "a214",
 );
+const PURPOSE_DIGEST: [u8; 32] = [
+    0x47, 0x5f, 0x23, 0xeb, 0xef, 0x0a, 0x90, 0xc9, 0x13, 0xdf, 0x73, 0x6d, 0x1d, 0xcd, 0xed, 0x89,
+    0x77, 0x2b, 0x09, 0x62, 0x4e, 0xbc, 0x48, 0x5f, 0x67, 0x6d, 0xe4, 0x29, 0x73, 0x0f, 0xe0, 0x0c,
+];
 
 fn hex(value: &str) -> Result<Vec<u8>, Failure> {
     value
@@ -44,10 +48,11 @@ fn entity(first: u8) -> EntityId {
     })))
 }
 
-fn v2_payload() -> Result<Vec<u8>, Failure> {
-    let policy = ConsentPolicyV2 {
+fn encrypted_payload() -> Result<Vec<u8>, Failure> {
+    let policy = ConsentGrantPolicyV1 {
         subject_id: entity(0),
         grantee_id: entity(16),
+        purpose_digest: PURPOSE_DIGEST,
         modalities: 1,
         min_geo_resolution: 1,
         fork_permitted: false,
@@ -57,7 +62,7 @@ fn v2_payload() -> Result<Vec<u8>, Failure> {
         grant_seq: 1,
     };
     let ciphertext = SubjectCiphertextV1::from_bytes(&hex(CIPHERTEXT)?)?;
-    Ok(ConsentGrantedV2::new(policy, ciphertext)?
+    Ok(ConsentGrantPayloadV1::new(policy, ciphertext)?
         .as_bytes()
         .to_vec())
 }
@@ -158,8 +163,8 @@ fn a_sequence_is_saturated_into_the_signed_integer() {
 }
 
 #[test]
-fn a_v2_grant_names_its_subject_and_grantee_from_clear_policy() -> TestResult {
-    let (store, timeline) = store_with_event("consent.granted.v2", &v2_payload()?)?;
+fn an_encrypted_grant_names_its_subject_and_grantee_from_clear_policy() -> TestResult {
+    let (store, timeline) = store_with_event(EVENT_TYPE_CONSENT_GRANTED_V1, &encrypted_payload()?)?;
     let segments = segments(&store, timeline)?;
     let named = request(timeline, entity(16));
     assert_eq!(grant_exists(&store.conn, &segments, &named), Ok(true));
@@ -169,27 +174,22 @@ fn a_v2_grant_names_its_subject_and_grantee_from_clear_policy() -> TestResult {
 }
 
 #[test]
-fn a_v2_grant_of_another_subject_does_not_name_the_session() -> TestResult {
-    let payload = v2_payload()?;
+fn an_encrypted_grant_of_another_subject_does_not_name_the_session() -> TestResult {
+    let payload = encrypted_payload()?;
     let named = request(TimelineId::from_ulid(Ulid::from_bytes([3; 16])), entity(16));
-    assert_eq!(
-        grant_names_session("consent.granted.v2", &payload, &named),
-        Ok(true)
-    );
+    assert_eq!(grant_names_session(&payload, &named), Ok(true));
     let other = Request {
         subject_id: entity(40),
         ..named
     };
-    assert_eq!(
-        grant_names_session("consent.granted.v2", &payload, &other),
-        Ok(false)
-    );
+    assert_eq!(grant_names_session(&payload, &other), Ok(false));
     Ok(())
 }
 
 #[test]
-fn an_undecodable_v2_grant_is_corrupt() -> TestResult {
-    let (control, control_timeline) = store_with_event("consent.granted.v2", &v2_payload()?)?;
+fn an_undecodable_grant_is_corrupt() -> TestResult {
+    let (control, control_timeline) =
+        store_with_event(EVENT_TYPE_CONSENT_GRANTED_V1, &encrypted_payload()?)?;
     let control_segments = segments(&control, control_timeline)?;
     assert_eq!(
         grant_exists(
@@ -199,7 +199,7 @@ fn an_undecodable_v2_grant_is_corrupt() -> TestResult {
         ),
         Ok(true)
     );
-    let (store, timeline) = store_with_event("consent.granted.v2", &[0])?;
+    let (store, timeline) = store_with_event(EVENT_TYPE_CONSENT_GRANTED_V1, &[0])?;
     let segments = segments(&store, timeline)?;
     let named = request(timeline, entity(16));
     assert_eq!(
@@ -278,10 +278,7 @@ fn v1_grant_names_session(subject: EntityId, grantee: EntityId) -> Result<bool, 
     };
     let payload = grant.encode()?;
     let named = request(TimelineId::from_ulid(Ulid::from_bytes([3; 16])), entity(16));
-    Ok(
-        grant_names_session(EVENT_TYPE_CONSENT_GRANTED_V1, payload.as_slice(), &named)
-            .map_err(|_| "corrupt")?,
-    )
+    Ok(grant_names_session(payload.as_slice(), &named).map_err(|_| "corrupt")?)
 }
 
 #[test]

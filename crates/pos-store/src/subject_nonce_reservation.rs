@@ -28,7 +28,9 @@ use pos_crypto::subject_nonce_ledger::{
 };
 use thiserror::Error;
 
-use crate::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectNonceReservationPortV1};
+use crate::subject_data_consumer::{
+    row_counter, SubjectDataConsumerErrorV1, SubjectNonceReservationPortV1,
+};
 
 /// The checked ledger storage was unavailable, unsafe or uncertain.
 ///
@@ -89,6 +91,7 @@ impl<S: SubjectNonceLedgerStorageV1> DurableSubjectNonceReservationV1<S> {
         &mut self,
         identity: &KeyIdentityV1,
         root_material_digest: Hash,
+        key_use: SubjectKeyUseV1,
     ) -> Option<(SubjectNonceLedgerRowV1, SubjectNonceLedgerV1)> {
         let expected_store = self.store_file_id;
         self.storage
@@ -106,7 +109,7 @@ impl<S: SubjectNonceLedgerStorageV1> DurableSubjectNonceReservationV1<S> {
                     })
                     .and_then(|row| {
                         ledger
-                            .advance_counter(row, SubjectKeyUseV1::Data)
+                            .advance_counter(row, key_use)
                             .ok()
                             .map(|next| (row.clone(), next))
                     })
@@ -123,6 +126,27 @@ impl<S: SubjectNonceLedgerStorageV1> DurableSubjectNonceReservationV1<S> {
     }
 }
 
+impl<S: SubjectNonceLedgerStorageV1> DurableSubjectNonceReservationV1<S> {
+    fn reserve(
+        &mut self,
+        identity: KeyIdentityV1,
+        root_material_digest: Hash,
+        key_use: SubjectKeyUseV1,
+    ) -> Result<u64, SubjectDataConsumerErrorV1> {
+        if identity.role != KeyRoleV1::SubjectDataEncryption {
+            return Err(SubjectDataConsumerErrorV1::NonceReservationRefused);
+        }
+        let (row, next) = self
+            .candidate(&identity, root_material_digest, key_use)
+            .ok_or(SubjectDataConsumerErrorV1::NonceReservationRefused)?;
+        if self.commit(&next) {
+            Ok(row_counter(&row, key_use))
+        } else {
+            Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
+        }
+    }
+}
+
 impl<S: SubjectNonceLedgerStorageV1> SubjectNonceReservationPortV1
     for DurableSubjectNonceReservationV1<S>
 {
@@ -131,17 +155,15 @@ impl<S: SubjectNonceLedgerStorageV1> SubjectNonceReservationPortV1
         identity: KeyIdentityV1,
         root_material_digest: Hash,
     ) -> Result<u64, SubjectDataConsumerErrorV1> {
-        if identity.role != KeyRoleV1::SubjectDataEncryption {
-            return Err(SubjectDataConsumerErrorV1::NonceReservationRefused);
-        }
-        let (row, next) = self
-            .candidate(&identity, root_material_digest)
-            .ok_or(SubjectDataConsumerErrorV1::NonceReservationRefused)?;
-        if self.commit(&next) {
-            Ok(row.data_next)
-        } else {
-            Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
-        }
+        self.reserve(identity, root_material_digest, SubjectKeyUseV1::Data)
+    }
+
+    fn reserve_bootstrap_counter(
+        &mut self,
+        identity: KeyIdentityV1,
+        root_material_digest: Hash,
+    ) -> Result<u64, SubjectDataConsumerErrorV1> {
+        self.reserve(identity, root_material_digest, SubjectKeyUseV1::Bootstrap)
     }
 }
 

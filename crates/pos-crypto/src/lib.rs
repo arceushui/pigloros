@@ -8,7 +8,7 @@
 pub mod canonical;
 pub mod chain;
 pub mod community_cipher;
-pub mod consent_v2;
+pub mod consent_grant;
 pub mod dsse;
 pub mod fork_attribution;
 pub mod fork_attribution_authority;
