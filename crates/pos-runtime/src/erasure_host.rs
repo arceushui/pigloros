@@ -10935,6 +10935,98 @@ mod tests {
         Ok(())
     }
 
+    /// The single and batch tombstone answers of the host's revision port.
+    #[cfg(target_os = "linux")]
+    type PortErasuresV1 = (
+        Option<pos_core::GatewayRevisionTombstoneV1>,
+        Vec<Option<pos_core::GatewayRevisionTombstoneV1>>,
+    );
+
+    /// The tombstones the host's port answers for erasing the revision at
+    /// [`revision_key`] as one permit, and as a batch of one.
+    #[cfg(target_os = "linux")]
+    fn erasure_through_port(
+        host: &mut ErasureExecutionHostV1,
+    ) -> Result<PortErasuresV1, Box<dyn std::error::Error>> {
+        let permits = pos_core::GatewayRevisionErasureHostV1::new();
+        let single = permits.authorize_erasure(revision_key());
+        let batch = vec![permits.authorize_erasure(revision_key())];
+        let erased = host.command_sender()?.with_gateway_revisions(|port| {
+            let one = port.erase_gateway_revision(single)?;
+            port.erase_gateway_revisions(batch).map(|many| (one, many))
+        })?;
+        Ok(erased.map_err(|error| format!("{error:?}"))?)
+    }
+
+    /// Erasing a revision is never fenced: through a host whose Local
+    /// composition holds the subject frozen, a single erase and a batch erase
+    /// answer their tombstones.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_frozen_subject_revision_is_erased_through_the_fenced_port(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut host, actor) = host_fenced_after_a_commit(true)?;
+        let (one, many) = erasure_through_port(&mut host)?;
+        let identity = |tombstone: &pos_core::GatewayRevisionTombstoneV1| {
+            (tombstone.key(), tombstone.subject())
+        };
+        assert_eq!(one.as_ref().map(identity), Some((revision_key(), actor)));
+        let batch: Vec<_> = many
+            .iter()
+            .map(|tombstone| tombstone.as_ref().map(identity))
+            .collect();
+        assert_eq!(batch, vec![Some((revision_key(), actor))]);
+        Ok(())
+    }
+
+    /// A revision commit on a host whose inventory can no longer be read
+    /// fails closed with `Unavailable`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_revision_commit_is_unavailable_when_the_host_stops_being_ready(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut host, actor) = host_fenced_after_a_commit(false)?;
+        let gate = host.gate.clone();
+        let draft = revision_draft(actor)?;
+        let outcome = host.command_sender()?.with_gateway_revisions(|port| {
+            gate.poison();
+            port.commit_gateway_revision(draft).map(drop)
+        })?;
+        assert_eq!(outcome, Err(pos_core::GatewayRevisionErrorV1::Unavailable));
+        Ok(())
+    }
+
+    /// A Gateway-store host over a mode-bound empty store.
+    #[cfg(target_os = "linux")]
+    fn mode_bound_gateway_host() -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+        let mut store = MemoryStore::new().without_erasure_gate();
+        let profile = pos_core::GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [1; 32])
+            .map_err(|error| format!("{error:?}"))?;
+        let permit = pos_core::GatewayModeBindingHostV1::new().authorize_bind(profile);
+        pos_core::GatewayModeBindingPortV1::bind_empty_store_mode(&mut store, permit)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(ErasureExecutionHostV1::recover_verified_empty_gateway(
+            Box::new(store),
+            4,
+        )?)
+    }
+
+    /// A Gateway-store host commits and then loads a revision through its
+    /// port.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gateway_store_host_loads_a_committed_revision() -> Result<(), Box<dyn std::error::Error>> {
+        let mut host = mode_bound_gateway_host()?;
+        let draft = revision_draft(EntityId::new())?;
+        let loaded = host.command_sender()?.with_gateway_revisions(|port| {
+            port.commit_gateway_revision(draft)?;
+            port.load_gateway_revision(revision_key())
+                .map(|state| state.is_some())
+        })?;
+        assert_eq!(loaded, Ok(true));
+        Ok(())
+    }
+
     /// #1407 (M1): a store whose redaction generation cannot be read fails
     /// the projection with the mapped, payload-free host error rather than
     /// answer one without it; the same fixture with every read forwarded
