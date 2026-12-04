@@ -10682,30 +10682,34 @@ mod tests {
             .map_err(map_erasure_error)
     }
 
-    /// A host over a fault store in `fault` whose inventory holds `request`
-    /// submitted and rejected through the coordinator, its ELADM1 retained,
-    /// with no Local submission binding.
+    /// Submit and reject `request` through the coordinator over `store`.
     #[cfg(target_os = "linux")]
-    fn rejected_local_host(
-        fault: FaultModeV1,
+    fn reject_through_coordinator(
+        store: &mut FaultStoreV1,
+        authority: &RejectedCoordinatorAuthorityV1,
         request: &ErasureRequestV1,
-    ) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
-        let mut store = fault_store(fault);
-        let authority = Arc::new(RejectedCoordinatorAuthorityV1::default());
-        {
-            let port = HostedCoordinatorPortV1::new(
-                &mut store,
-                authority.as_ref(),
-                ErasureRecoveryLimitsV1::compiled_maximum(),
-            );
-            let mut coordinator = ErasureCoordinatorStateMachineV1::new(port, reference(30));
-            coordinator
-                .submit(request.clone(), request.provenance())
-                .map_err(map_erasure_error)?;
-            coordinator
-                .reject(request.reference(), reference(31))
-                .map_err(map_erasure_error)?;
-        }
+    ) -> Result<(), ErasureHostErrorV1> {
+        let port = HostedCoordinatorPortV1::new(
+            store,
+            authority,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        );
+        let mut coordinator = ErasureCoordinatorStateMachineV1::new(port, reference(30));
+        coordinator
+            .submit(request.clone(), request.provenance())
+            .map_err(map_erasure_error)?;
+        coordinator
+            .reject(request.reference(), reference(31))
+            .map(|_| ())
+            .map_err(map_erasure_error)
+    }
+
+    /// Retain the ELADM1 of `request` in `store`.
+    #[cfg(target_os = "linux")]
+    fn retain_admission(
+        store: &mut FaultStoreV1,
+        request: &ErasureRequestV1,
+    ) -> Result<(), ErasureHostErrorV1> {
         LocalErasureAdmissionV1 {
             request: request.reference(),
             trust: reference(71),
@@ -10716,7 +10720,22 @@ mod tests {
         .and_then(|eladm1| {
             store.retain_erasure_object(&eladm1, ERASURE_RETAINED_OBJECT_MAX_BYTES_V1)
         })
-        .map_err(map_erasure_error)?;
+        .map(|_| ())
+        .map_err(map_erasure_error)
+    }
+
+    /// A host over a fault store in `fault` whose inventory holds `request`
+    /// submitted and rejected through the coordinator, its ELADM1 retained,
+    /// with no Local submission binding.
+    #[cfg(target_os = "linux")]
+    fn rejected_local_host(
+        fault: FaultModeV1,
+        request: &ErasureRequestV1,
+    ) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
+        let mut store = fault_store(fault);
+        let authority = Arc::new(RejectedCoordinatorAuthorityV1::default());
+        reject_through_coordinator(&mut store, authority.as_ref(), request)?;
+        retain_admission(&mut store, request)?;
         let mut host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         host.authority = Some(authority);
         host.coordinator = Some(reference(30));

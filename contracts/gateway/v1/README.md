@@ -172,7 +172,7 @@ Principal's grant must cover, and the operations need the grants `preference.cre
   freeze, a create is `403 deleted` (`retryable: false`), an exact retry included; reads of
   present revisions are unaffected. If the host cannot read the erasure state, the create is a
   retryable `503 temporarily-unavailable`, never admitted unfenced. The refusal ends when the
-  request leaves that held state: its receipt, a failed attempt, or a revoked bundle.
+  request leaves that held state: its receipt, its rejection, or the revocation of the bundle it is pinned to. A failed attempt alone does not end it.
 - **Erasure.** Erasing a revision also rewrites the request digest its idempotency record kept,
   which is derived from the content, to a constant, so no byte derived from the erased values
   survives. A retry from the subject under that `Idempotency-Key`, with any request, then answers
