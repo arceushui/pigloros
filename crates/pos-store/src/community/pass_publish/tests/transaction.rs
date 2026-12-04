@@ -446,12 +446,8 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
     let operation = CommunityArtifactOperationV1::Pass(reservation.pass_key);
 
     let parts = sealed_parts(spec, (&reservation, incarnation), profile_digest, &members)?;
-    let (view, batch, copies) = domain_parts(
-        domain,
-        (generation, operation, members.len()),
-        (parts.root.1, parts.quote.1, parts.sealed.1),
-    )?;
-    bind_documents(domain, &parts)?;
+    let (view, batch, copies) =
+        domain_parts(domain, (generation, operation, members.len()), &parts)?;
     let mut presented = Presented {
         quote: parts.quote.0,
         scope: parts.scope,
@@ -566,17 +562,17 @@ type DomainParts = (
 fn domain_parts(
     domain: &mut MemoryCommunityDomainV1,
     (generation, operation, members): ([u8; 16], CommunityArtifactOperationV1, usize),
-    (root_digest, quote_digest, sealed_digest): (Hash, Hash, Hash),
+    parts: &SealedParts,
 ) -> Fallible<DomainParts> {
     let view = current_view(domain, generation)?;
     let batch = CommunityArtifactBatchV1::assembled_for_test(
         (target(), generation),
         records(generation, operation, members)?,
-        Some(root_digest),
+        Some(parts.root.1),
         vec![hash(0x78)],
     );
     let copies = copy_rows(operation, generation)?;
-    seal_pass_record(domain, quote_digest, sealed_digest)?;
+    seal_pass_record(domain, parts)?;
     Ok((view, batch, copies))
 }
 
@@ -754,20 +750,6 @@ fn current_view(
     })?)
 }
 
-/// Record the digests of the presented scope binding and provenance, as the
-/// Reserve does.
-fn bind_documents(domain: &mut MemoryCommunityDomainV1, parts: &SealedParts) -> TestResult {
-    let record = domain
-        .pass_records
-        .get_mut(&(target(), OPERATION))
-        .ok_or("record")?;
-    record.reserved.csb1_digest =
-        CommunityScopeBindingV1::from_canonical_cbor(&parts.scope)?.digest();
-    record.reserved.cpv1_digest =
-        CommunityOriginalProvenanceV1::from_canonical_cbor(&parts.provenance)?.digest();
-    Ok(())
-}
-
 /// The copy rows a Commit presents.
 fn copy_rows(
     operation: CommunityArtifactOperationV1,
@@ -806,18 +788,19 @@ fn default_effects() -> CommunityCommitEffectsV1 {
     }
 }
 
-/// Latch the pass Sealed over the quote and sealed result.
-fn seal_pass_record(
-    domain: &mut MemoryCommunityDomainV1,
-    quote_digest: Hash,
-    sealed_digest: Hash,
-) -> TestResult {
+/// Latch the pass Sealed over the presented quote, scope binding, provenance
+/// and sealed result, as the Reserve and Seal leave it.
+fn seal_pass_record(domain: &mut MemoryCommunityDomainV1, parts: &SealedParts) -> TestResult {
     let record = domain
         .pass_records
         .get_mut(&(target(), OPERATION))
         .ok_or("record")?;
-    record.reserved.cbq1_digest = quote_digest;
-    record.sealed_result_digest = Some(sealed_digest);
+    record.reserved.cbq1_digest = parts.quote.1;
+    record.reserved.csb1_digest =
+        CommunityScopeBindingV1::from_canonical_cbor(&parts.scope)?.digest();
+    record.reserved.cpv1_digest =
+        CommunityOriginalProvenanceV1::from_canonical_cbor(&parts.provenance)?.digest();
+    record.sealed_result_digest = Some(parts.sealed.1);
     record.status = CommunityPassStatusV1::Sealed;
     Ok(())
 }
