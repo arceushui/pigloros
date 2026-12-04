@@ -666,7 +666,7 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
-        f"{base}/start-stderr": "",
+        f"{base}/start-stderr": "", f"{base}/leftover-units": "",
         f"{base}/launcher-sha256": LAUNCHER_DIGEST + "  /nix/store/" + "a" * 32 + "-pos-sandboxd/bin/pos-sandboxd\n",
         f"{base}/provider-sha256": f"{LAUNCHER_DIGEST}  {PROVIDER_BINARY}\n",
         f"{base}/start-state": "ActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\n",
@@ -1787,6 +1787,23 @@ class EvidenceTests(unittest.TestCase):
             }))
         with self.assertRaisesRegex(checker.EvidenceError, "did not restart and reach READY"):
             self.verdict(change=lambda files: files.update({f"{base}/recovery-status": "1\n"}))
+
+    def test_an_attempt_unit_left_by_an_earlier_case_is_refused(self):
+        path = "guest/daemon/start/leftover-units"
+        line = "pigloros-attempt-01010101010101010101010101018000.service loaded failed failed x\n"
+        with self.assertRaisesRegex(checker.EvidenceError, "left attempt units behind"):
+            self.verdict(change=lambda files: files.update({path: line}))
+
+    def test_the_straggler_pattern_matches_the_orphans_real_command_line(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        collector = (root / "deploy/nixos/qemu-evidence/collect-evidence.sh").read_text()
+        fixture = (root / "apps/pos-sandbox-evidence-adapter/src/fixture.rs").read_text()
+        pattern = re.search(r"pgrep -a -f '([^']+)'", collector).group(1)
+        milliseconds = re.search(r'ORPHAN_MILLISECONDS: &str = "(\d+)"', fixture).group(1)
+        self.assertIn('.args(["idle", ORPHAN_MILLISECONDS])', fixture)
+        for command in (f"/adapter idle {milliseconds}", f"/root/adapter idle {milliseconds}"):
+            self.assertRegex(command, pattern)
+        self.assertNotRegex("/adapter terminal-straggler", pattern)
 
     def test_the_straggler_must_not_outlive_the_attempt(self):
         path = "guest/daemon/straggler/straggler-processes"

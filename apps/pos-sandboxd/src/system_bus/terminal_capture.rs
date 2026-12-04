@@ -330,16 +330,25 @@ fn verify_release<'a>(
     let released = release
         .released_observation()
         .ok_or(TerminalCaptureError::ReleasedInvocation)?;
-    let original = released.observation();
-    let invocation = original.invocation_id();
-    let (device, inode) = cgroup.identity();
-    if Some(invocation) != cgroup.invocation_id()
-        || original.cgroup() != KernelIdentity::of(device, inode)?
-        || started.unit_name() != attempt.unit_name()
-    {
-        return Err(TerminalCaptureError::ReleasedInvocation);
+    let invocation = released.observation().invocation_id();
+    if same_invocation(released, cgroup, started, attempt)? {
+        Ok((released, invocation))
+    } else {
+        Err(TerminalCaptureError::ReleasedInvocation)
     }
-    Ok((released, invocation))
+}
+
+fn same_invocation(
+    released: &ObservedUnit,
+    cgroup: &BoundAttemptCgroup,
+    started: &SystemdVerifiedStart,
+    attempt: &AdmittedAttempt,
+) -> Result<bool, TerminalCaptureError> {
+    let original = released.observation();
+    let (device, inode) = cgroup.identity();
+    Ok(Some(original.invocation_id()) == cgroup.invocation_id()
+        && original.cgroup() == KernelIdentity::of(device, inode)?
+        && started.unit_name() == attempt.unit_name())
 }
 
 async fn open_helper_kernel(

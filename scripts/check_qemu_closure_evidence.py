@@ -220,7 +220,8 @@ DAEMON_CASES = (*EXECUTE_CASES, "provider-death")
 DAEMON_RECOVERY_FILES = {"recovery-status", "recovery-state", "recovery-stderr", "recovery-unit",
                          "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"}
 DAEMON_STAGE_FILES = {"stage-report", "stage-stderr", "stage-status", "start-status", "stop-status",
-                      "start-stderr", "launcher-sha256", "launcher-program-headers", "fb-tunnels-sysctl"}
+                      "start-stderr", "launcher-sha256", "launcher-program-headers", "fb-tunnels-sysctl",
+                      "leftover-units"}
 # `start-state` and `start-journal` are diagnostics: required to exist, and read only to explain
 # a failed start.
 DAEMON_LEFTOVER_FILES = {"leftover-mounts", "leftover-umount-failures"}
@@ -1667,6 +1668,9 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
             or not PROVIDER_BINARY_PATH.fullmatch(fields[1]) or report[1:] != ["unstaged"]:
         raise EvidenceError(f"the {name} stager did not stage and unstage the provider: {report}; "
                             f"stderr: {evidence.text(f'{base}/stage-stderr').strip()[:400]!r}")
+    if evidence.text(f"{base}/leftover-units") != "":
+        raise EvidenceError(f"an earlier case left attempt units behind before {name} started: "
+                            f"{evidence.text(f'{base}/leftover-units').strip()[:400]!r}")
     binary = fields[1]
     started = (evidence.root / base / "runtime-log").exists()
     if not started or evidence.line(f"{base}/start-status") != "0" or evidence.line(f"{base}/stop-status") != "0":

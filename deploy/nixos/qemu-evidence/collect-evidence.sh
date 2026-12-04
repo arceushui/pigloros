@@ -1,3 +1,13 @@
+  # Every case runs the same attempt identity, so a unit an earlier case left behind would make this
+  # case's start collide with it: the listing is evidence the checker requires empty, and only then
+  # is the leftover ended so that this case can start.
+  systemctl list-units --all --no-legend --plain 'pigloros-attempt-*.service' >"${dir}/leftover-units" || true
+  systemctl kill --kill-whom=all --signal=SIGKILL 'pigloros-attempt-*.service' || true
+  for _ in $(seq 1 50); do
+    [[ -z "$(systemctl list-units --no-legend --plain --state=active,activating,deactivating 'pigloros-attempt-*.service')" ]] && break
+    sleep 0.2
+  done
+  systemctl reset-failed 'pigloros-attempt-*.service' || true
 # Records the packaged-closure state that ADR-087 gate 5 asks #444 to show.
 # writeShellApplication adds the shebang, errexit, nounset and pipefail.
 # Every file is raw command output; scripts/check_qemu_closure_evidence.py on
@@ -279,8 +289,9 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     rm -r -- "${qualification:?}/${attempt:?}"
   fi
   if [[ $1 == daemon/straggler ]]; then
-    # The orphan the adapter leaves idles far longer than this, so only the provider can have ended it.
-    { pgrep -a -f 'pos-sandbox-evidence-adapter.* idle' || true; } >"$1/straggler-processes"
+    # The orphan runs the attempt's /adapter as "idle 600000" (leave_orphan in the evidence adapter),
+    # far longer than the attempt, so only the provider can have ended it.
+    { pgrep -a -f '(^|/)adapter idle 600000$' || true; } >"$1/straggler-processes"
   fi
   journalctl --sync
   # Diagnostics for an attempt that did not complete: everything the guest logged lately.

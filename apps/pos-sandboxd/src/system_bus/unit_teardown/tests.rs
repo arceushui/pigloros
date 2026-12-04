@@ -84,6 +84,8 @@ pub(super) mod cases {
         main_pid: u32,
         /// The unit's `SubState`.
         phase: String,
+        /// Whether the manager refuses `KillUnit`.
+        kill_denied: bool,
     }
 
     struct Manager {
@@ -136,6 +138,9 @@ pub(super) mod cases {
                 .map_err(failed)?
                 .calls
                 .push(Call::Kill(name, whom, signal));
+            if self.state.lock().map_err(failed)?.kill_denied {
+                return Err(fdo::Error::AccessDenied("kill denied".to_owned()));
+            }
             fs::write(self.directory.join("cgroup.events"), b"populated 0\n").map_err(failed)
         }
 
@@ -361,6 +366,7 @@ pub(super) mod cases {
                 activity: Some("active".to_owned()),
                 main_pid: 0,
                 phase: "running".to_owned(),
+                kill_denied: false,
             }));
             let manager = Manager {
                 state: Arc::clone(&state),
@@ -952,10 +958,28 @@ pub(super) mod cases {
         Ok(())
     }
 
+    fn hold(fixture: &Fixture, activity: &str, phase: &str) -> TestResult {
+        let mut state = fixture.state.lock().map_err(|_| "poisoned fixture")?;
+        state.activity = Some(activity.to_owned());
+        state.phase = phase.to_owned();
+        drop(state);
+        Ok(())
+    }
+
+    async fn retire(fixture: &Fixture) -> TestResult<Option<bool>> {
+        let (shutdown, _) = budgets()?;
+        let listed = OwnedObjectPath::try_from(UNIT_PATH)?;
+        let retired = fixture
+            .transport
+            .retire_held_unit(&fixture.unit, &listed, &fixture.bound, shutdown)
+            .await;
+        Ok(retired)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_listed_unit_held_in_stop_post_is_killed_before_it_is_stopped() -> TestResult {
         let fixture = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
-        fixture.state.lock().map_err(|_| "poisoned fixture")?.phase = "stop-post".to_owned();
+        hold(&fixture, "deactivating", "stop-post")?;
         let (shutdown, deadline) = budgets()?;
         let listed = OwnedObjectPath::try_from(UNIT_PATH)?;
         let root = CgroupRoot::for_test(File::open(fixture.cgroups.path())?);
@@ -975,6 +999,51 @@ pub(super) mod cases {
             .ok_or("the held unit was not stopped")?;
         assert!(kill < stop);
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_is_reported_only_when_both_kills_are_acknowledged() -> TestResult {
+        let fixture = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        hold(&fixture, "deactivating", "stop-post")?;
+        assert_eq!(retire(&fixture).await?, Some(true));
+
+        let denied = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        hold(&denied, "deactivating", "stop-post")?;
+        denied
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .kill_denied = true;
+        assert_eq!(retire(&denied).await?, Some(false));
+        assert_eq!(fs::read(denied.directory.join("cgroup.kill"))?, b"1");
+
+        let unwritable = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        hold(&unwritable, "deactivating", "stop-post")?;
+        fs::remove_file(unwritable.directory.join("cgroup.kill"))?;
+        assert_eq!(retire(&unwritable).await?, Some(false));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_deactivating_stop_post_unit_is_retired() -> TestResult {
+        for (activity, phase) in [
+            ("active", "running"),
+            ("active", "stop-post"),
+            ("deactivating", "stop-sigterm"),
+        ] {
+            let fixture = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+            hold(&fixture, activity, phase)?;
+            assert_eq!(retire(&fixture).await?, None);
+            assert_eq!(fixture.calls().count()?, 0);
+        }
+        let unreadable = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        unreadable
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .activity = None;
+        assert_eq!(retire(&unreadable).await?, None);
         Ok(())
     }
 

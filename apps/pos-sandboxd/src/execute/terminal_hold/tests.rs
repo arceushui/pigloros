@@ -47,6 +47,7 @@ enum Finish {
     CancelledAfterFailedWatchdogKill,
     LocalServeFailure,
     AdapterReadStalls,
+    NetworkJoinStalls,
     NonzeroExit,
     Signalled,
 }
@@ -127,6 +128,7 @@ enum NetworkObservation {
     None,
     LocalProtocolFailure,
     LocalServeFailure,
+    LocalIdle,
 }
 
 #[derive(Clone, Copy)]
@@ -179,6 +181,10 @@ impl FinishScenario {
             Finish::LocalServeFailure => Self {
                 network: NetworkObservation::LocalServeFailure,
                 processes: ProcessObservation::Untouched,
+                ..Self::STANDARD
+            },
+            Finish::NetworkJoinStalls => Self {
+                network: NetworkObservation::LocalIdle,
                 ..Self::STANDARD
             },
             Finish::AdapterReadStalls => Self {
@@ -335,7 +341,9 @@ fn network_bound(observation: NetworkObservation) -> TestResult<Bound<TestConnec
     let panics = matches!(observation, NetworkObservation::LocalServeFailure);
     match observation {
         NetworkObservation::None => Ok(Bound::None),
-        NetworkObservation::LocalProtocolFailure | NetworkObservation::LocalServeFailure => {
+        NetworkObservation::LocalProtocolFailure
+        | NetworkObservation::LocalServeFailure
+        | NetworkObservation::LocalIdle => {
             let plan = crate::test_fixtures::plan()?;
             let (adapter, binding, connector) = crate::test_fixtures::bound_proxy(
                 plan.clone(),
@@ -348,6 +356,8 @@ fn network_bound(observation: NetworkObservation) -> TestResult<Bound<TestConnec
                     &plan, REQUEST,
                 )?
                 .write_to(&mut adapter)?;
+                std::thread::spawn(move || adapter.read_to_end(&mut Vec::new()));
+            } else if matches!(observation, NetworkObservation::LocalIdle) {
                 std::thread::spawn(move || adapter.read_to_end(&mut Vec::new()));
             } else {
                 adapter.write_all(&[0, 0, 0, 0])?;
@@ -1162,10 +1172,35 @@ async fn a_failed_local_proxy_forfeits_capture_and_kills_the_unit() -> TestResul
 #[tokio::test]
 async fn a_stalled_adapter_channel_read_fails_the_settlement_at_its_deadline() -> TestResult {
     let run = Box::pin(run_supervisor(Finish::AdapterReadStalls, INVOCATION)).await?;
+    assert!(run.completed_at < run.started_at + LIMIT);
     assert!(run.cgroup_killed);
     assert!(!run.unpinned);
     let Err(failure) = run.execution else {
         return Err("a stalled adapter read cannot produce terminal evidence".into());
+    };
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not fail the settlement".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::Deadline)
+    ));
+    assert!(failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal()
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_network_join_fails_the_settlement_at_its_deadline() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::NetworkJoinStalls, INVOCATION)).await?;
+    assert!(run.completed_at < run.started_at + LIMIT);
+    assert!(run.cgroup_killed);
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err("a stalled network join cannot produce terminal evidence".into());
     };
     let ExecuteError::TerminalCapture(error) = failure.error else {
         return Err("the owner did not fail the settlement".into());

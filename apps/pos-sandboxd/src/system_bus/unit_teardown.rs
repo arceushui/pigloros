@@ -1,5 +1,6 @@
 //! Unit-first shutdown, failed-state release and independent absence observations.
 
+use futures_util::future::OptionFuture;
 use tokio::time::{timeout_at, Instant};
 
 use zbus::{proxy::CacheProperties, OwnedObjectPath};
@@ -134,6 +135,9 @@ impl SystemdTransientUnitTransport {
     /// open. The unit is then stopped, emptied and removed as by
     /// [`Self::stop_attempt_unit`] with the same deadlines.
     ///
+    /// A unit held in `stop-post` by the terminal helper, which no live provider
+    /// is left to retire, is first killed through the manager and its cgroup.
+    ///
     /// An empty `ControlGroup` cannot be bound for cgroup cleanup. This path
     /// accepts only `inactive` or `failed` units, clears a failed state with
     /// `ResetFailedUnit`, and requires a fresh `GetUnit` to observe the unit
@@ -185,7 +189,7 @@ impl SystemdTransientUnitTransport {
             Ok(cgroup) => cgroup,
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
         };
-        self.retire_held_unit(unit_name, unit_path, &cgroup, deadline)
+        self.retire_held_unit(unit_name, unit_path, &cgroup, shutdown)
             .await;
         let stopped = self
             .stop_attempt_unit(&mut cgroup, shutdown, deadline)
@@ -196,21 +200,34 @@ impl SystemdTransientUnitTransport {
 
     /// Kill a previous runtime's unit that a stop-post helper still holds: no live
     /// provider remains to retire the helper, and a stop leaves it running.
-    async fn retire_held_unit(
+    ///
+    /// Returns `None` for a unit that is not held, otherwise whether both the
+    /// manager's kill and the cgroup kill were acknowledged. Either failure is
+    /// logged and left to the stop that follows, which fails closed.
+    pub(super) async fn retire_held_unit(
         &self,
         unit_name: &TransientServiceUnitName,
         unit_path: &OwnedObjectPath,
         cgroup: &BoundAttemptCgroup,
-        deadline: Instant,
-    ) {
+        shutdown: AttemptShutdownDeadlines,
+    ) -> Option<bool> {
         if !self.held_in_stop_post(unit_path).await {
-            return;
+            return None;
         }
-        timeout_at(deadline, self.force_kill(unit_name.clone()))
+        let killed = timeout_at(shutdown.grace(), self.force_kill(unit_name.clone()))
             .await
-            .ok();
-        cgroup.kill_all().ok();
-        crate::report(&format!("retired held attempt unit {}", unit_name.as_str()));
+            .is_ok_and(|result| result.is_ok());
+        let retired = cgroup.kill_all().is_ok() && killed;
+        crate::report(&format!(
+            "{} held attempt unit {}",
+            if retired {
+                "retired"
+            } else {
+                "could not retire"
+            },
+            unit_name.as_str()
+        ));
+        Some(retired)
     }
 
     async fn held_in_stop_post(&self, unit_path: &OwnedObjectPath) -> bool {
@@ -219,13 +236,17 @@ impl SystemdTransientUnitTransport {
             .cache_properties(CacheProperties::No)
             .build()
             .await;
-        match unit {
-            Ok(unit) => unit
-                .sub_state()
-                .await
-                .is_ok_and(|state| state == "stop-post"),
-            Err(_) => false,
-        }
+        OptionFuture::from(unit.ok().map(|unit| async move {
+            matches!(
+                (
+                    unit.active_state().await.as_deref(),
+                    unit.sub_state().await.as_deref()
+                ),
+                (Ok("deactivating"), Ok("stop-post"))
+            )
+        }))
+        .await
+        .unwrap_or(false)
     }
 }
 
