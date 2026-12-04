@@ -18,8 +18,13 @@
 //!   the pass CRI1's request digest, with the due members' roster indices as
 //!   its slots. It stays encryption-open for the failure records an Abort
 //!   protects with it;
-//! - the CRI1 and the CPR1 and each key's CCI1, sealed under the metadata
-//!   key as CNE1 records over the CSM1 cover of every pass metadata record:
+//! - the trace cohort keys, when the key headroom allows them: a presentation
+//!   trace cohort key and, unless the annotation records share the
+//!   generation cohort, an annotation cohort key, both with the trace
+//!   horizon and the failure cohort's scope set and slots, each
+//!   encryption-open until the pass resolves;
+//! - the CRI1 and the CPR1 and each key's CCI1 (the trace keys' after the
+//!   failure key's), sealed under the metadata key as CNE1 records over the CSM1 cover of every pass metadata record:
 //!   the CMA1 anchor `(T, G)`, the key's protection ID, no scope members and
 //!   the metadata horizon;
 //! - the successor CSI1 (annex §4, "Identity floor"), sealed under the same
@@ -52,6 +57,7 @@ use zeroize::Zeroizing;
 
 use super::memory_domain::MemoryCommunityDomainV1;
 use super::pass_install::CommunityHorizonPolicyV1;
+use super::pass_record::CommunityTraceCohortsV1;
 use super::pass_writer::{community_reserve_selection_v1, CommunityStagedReserveV1};
 use super::private_hash::scope_set_digest;
 use super::protection::{CommunityArtifactProtectorV1, CommunityProtectionCohortV1};
@@ -110,13 +116,14 @@ pub(super) struct CommittedReserveV1 {
     /// is expired at or after it (R13.2(4)).
     evidence_not_after_micros: u64,
     /// The sealed CRI1, the CPR1, the metadata key's CCI1 and the failure
-    /// cohort key's CCI1, then, for a minted materialization, its CSB1,
-    /// CPV1 and CAU1, each CMI1 and each cohort key's CCI1.
+    /// cohort key's CCI1, the CCI1 of each trace cohort key when they are
+    /// provisioned, then, for a minted materialization, its CSB1, CPV1 and
+    /// CAU1, each CMI1 and each cohort key's CCI1.
     records: Vec<SealedMetadataV1>,
     /// The COA1 of each record of the minted materialization, if any.
     admissions: Vec<CommunityArtifactAdmissionV1>,
-    /// The protection IDs of the minted materialization's cohort keys, which
-    /// the pass's Abort and Commit close; none for a Reserve that reuses.
+    /// The protection IDs of the minted materialization's cohort keys and the
+    /// trace cohort keys, which the pass's Abort and Commit close.
     cohort_keys: Vec<[u8; 16]>,
 }
 
@@ -130,6 +137,8 @@ struct KeyedV1 {
 struct PreparedReserveV1 {
     metadata: VaultKeyV1,
     failure: VaultKeyV1,
+    /// The trace cohorts' keys, when the Reserve provisions them.
+    trace: Vec<VaultKeyV1>,
     records: Vec<SealedMetadataV1>,
     selection: SealedMetadataV1,
     /// The CSI1 address the call read: the swap's expected value.
@@ -142,11 +151,12 @@ struct PreparedReserveV1 {
 
 impl PreparedReserveV1 {
     /// The protection ID of every key the Reserve provisions: the metadata
-    /// key's, the failure cohort key's and the materialization's cohort
-    /// keys'.
+    /// key's, the failure cohort key's, the trace cohort keys' and the
+    /// materialization's cohort keys'.
     fn key_ids(&self) -> impl Iterator<Item = [u8; 16]> + '_ {
         [&self.metadata, &self.failure]
             .into_iter()
+            .chain(&self.trace)
             .map(key_id)
             .chain(
                 self.observation
@@ -329,8 +339,14 @@ impl MemoryCommunityDomainV1 {
         let (anchor, read_selection, successor) = self.reserve_successor(staged, publication)?;
         let observed =
             self.prepare_observation(seal, staged, (publication.context.profile, observation))?;
-        let (mut metadata, failure) = self.reserve_keys(seal, staged, &publication)?;
+        let (mut metadata, failure, trace) = self.reserve_keys(seal, staged, &publication)?;
+        let trace_copies: Vec<_> = trace
+            .iter()
+            .map(|trace| trace.copy.to_canonical_cbor())
+            .collect();
+        let trace_plaintexts: Vec<&[u8]> = trace_copies.iter().map(|copy| &copy[..]).collect();
         let inputs = SealInputsV1 {
+            trace_copies: &trace_plaintexts,
             anchor,
             horizon: metadata_horizon(&publication),
             successor: &successor,
@@ -342,6 +358,7 @@ impl MemoryCommunityDomainV1 {
         Ok(PreparedReserveV1 {
             metadata: metadata.key,
             failure: failure.key,
+            trace: trace.into_iter().map(|trace| trace.key).collect(),
             records,
             selection,
             read_selection,
@@ -372,14 +389,15 @@ impl MemoryCommunityDomainV1 {
         .map(|successor| (anchor, read_selection, successor))
     }
 
-    /// The pass metadata key and the failure cohort key, under the installed
+    /// The pass metadata key, the failure cohort key and, when the record
+    /// has trace cohorts, their one or two keys, under the installed
     /// horizons.
     fn reserve_keys(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
         staged: &CommunityStagedReserveV1,
         publication: &CommunityReservePublicationV1<'_>,
-    ) -> Result<(KeyedV1, KeyedV1), Error> {
+    ) -> Result<ProvisionedKeysV1, Error> {
         let policy = self.pass_horizons.ok_or(Error::EvidenceUnavailable)?;
         provision_keys(seal, staged, publication, policy)
     }
@@ -460,8 +478,8 @@ impl MemoryCommunityDomainV1 {
         Ok(())
     }
 
-    /// Every key's protection ID, the two keys' and the materialization's
-    /// cohort keys', is distinct and none is in the vault already: a reused
+    /// Every key's protection ID, the two keys', the trace cohort keys' and
+    /// the materialization's cohort keys', is distinct and none is in the vault already: a reused
     /// host-allocated ID would overwrite a live key, and with it an earlier
     /// pass's records (`Conflict`).
     fn check_fresh_keys(&self, prepared: &PreparedReserveV1) -> Result<(), Error> {
@@ -495,6 +513,25 @@ impl MemoryCommunityDomainV1 {
         })
     }
 
+    /// Retain `keys` open in the vault and give back their protection IDs.
+    fn retain_keys(&mut self, keys: Vec<VaultKeyV1>) -> Vec<[u8; 16]> {
+        keys.into_iter()
+            .map(|key| {
+                let id = key_id(&key);
+                self.keys.insert(id, key);
+                id
+            })
+            .collect()
+    }
+
+    /// The keys the Reserve of `key` has provisioned: its metadata and
+    /// failure keys and its cohort keys; none for a Reserve nobody published.
+    pub(super) fn reserve_provisioned_keys(&self, key: (TimelineId, [u8; 16])) -> u64 {
+        self.reserve_publications
+            .get(&key)
+            .map_or(0, |committed| 2 + committed.cohort_keys.len() as u64)
+    }
+
     /// The atomic commit: the keys stay open, the successor CSI1 is the
     /// selection from now on, the inventory generation advances once and
     /// the pass state, record and pending entry are applied.
@@ -506,7 +543,8 @@ impl MemoryCommunityDomainV1 {
         let (metadata_id, failure_id) = (key_id(&prepared.metadata), key_id(&prepared.failure));
         self.keys.insert(metadata_id, prepared.metadata);
         self.keys.insert(failure_id, prepared.failure);
-        let (admissions, cohort_keys) = self.retain_cohorts(prepared.observation);
+        let (admissions, mut cohort_keys) = self.retain_cohorts(prepared.observation);
+        cohort_keys.extend(self.retain_keys(prepared.trace));
         self.selection = Some((metadata_id, prepared.selection));
         self.inventory_generation += 1;
         let registered: Vec<Hash> = admissions
@@ -607,12 +645,15 @@ struct SealInputsV1<'a> {
     horizon: u64,
     /// The successor CSI1 plaintext.
     successor: &'a [u8],
+    /// The trace cohort keys' CCI1 plaintexts, if the Reserve provisions them.
+    trace_copies: &'a [&'a [u8]],
     /// The materialization's metadata plaintexts, if the Reserve mints.
     observation: Option<&'a [MetadataRecordV1]>,
 }
 
-/// The Reserve's metadata records in sealing order: the CRI1, the CPR1, both
-/// keys' CCI1s, the materialization's records and the successor CSI1.
+/// The Reserve's metadata records in sealing order: the CRI1, the CPR1, the
+/// metadata and failure keys' CCI1s, the trace keys' CCI1s when it has them, the
+/// materialization's records and the successor CSI1.
 fn reserve_records<'a>(
     [request, pass, metadata_copy, failure_copy]: [&'a [u8]; 4],
     inputs: &'a SealInputsV1<'a>,
@@ -625,6 +666,12 @@ fn reserve_records<'a>(
     ];
     plaintexts.extend(
         inputs
+            .trace_copies
+            .iter()
+            .map(|copy| (CommunityMetadataSchemaV1::Cci1, *copy)),
+    );
+    plaintexts.extend(
+        inputs
             .observation
             .unwrap_or(&[])
             .iter()
@@ -634,15 +681,23 @@ fn reserve_records<'a>(
     plaintexts
 }
 
-/// The pass metadata key and the failure cohort key, each with its CCI1.
+/// The metadata key, the failure cohort key and the trace cohort keys a
+/// Reserve provisions, each with its CCI1.
+type ProvisionedKeysV1 = (KeyedV1, KeyedV1, Vec<KeyedV1>);
+
+/// The pass metadata key, the failure cohort key and, when the record has
+/// trace cohorts, their keys, each with its CCI1.
 fn provision_keys(
     seal: &'static AuthorityTrustRootSealV1,
     staged: &CommunityStagedReserveV1,
     publication: &CommunityReservePublicationV1<'_>,
     policy: CommunityHorizonPolicyV1,
-) -> Result<(KeyedV1, KeyedV1), Error> {
-    let metadata = provision_metadata_key(staged, publication)?;
-    provision_failure_key(seal, staged, policy).map(|failure| (metadata, failure))
+) -> Result<ProvisionedKeysV1, Error> {
+    provision_metadata_key(staged, publication).and_then(|metadata| {
+        provision_failure_key(seal, staged, policy).and_then(|failure| {
+            provision_trace_keys(seal, staged, policy).map(|trace| (metadata, failure, trace))
+        })
+    })
 }
 
 /// The pass metadata key and its CCI1 (R11.1(4), R15.1(2)).
@@ -708,6 +763,66 @@ fn provision_failure_key(
             let (key, copy) = protector.into_parts();
             KeyedV1 { key, copy }
         })
+    })
+}
+
+/// The trace cohort keys and their CCI1s, if the record has trace cohorts.
+fn provision_trace_keys(
+    seal: &'static AuthorityTrustRootSealV1,
+    staged: &CommunityStagedReserveV1,
+    policy: CommunityHorizonPolicyV1,
+) -> Result<Vec<KeyedV1>, Error> {
+    staged
+        .record
+        .reserved
+        .trace_cohorts
+        .map_or(Ok(Vec::new()), |trace| {
+            trace_cohorts(staged, policy, trace).and_then(|cohorts| {
+                cohorts
+                    .into_iter()
+                    .map(|(id, cohort)| {
+                        CommunityArtifactProtectorV1::provision_identified(seal, cohort, id).map(
+                            |protector| {
+                                let (key, copy) = protector.into_parts();
+                                KeyedV1 { key, copy }
+                            },
+                        )
+                    })
+                    .collect()
+            })
+        })
+}
+
+/// The protection ID and cohort of each trace cohort key.
+///
+/// The presentation trace cohort comes first, then the annotation cohort when
+/// it has a key. Both take the failure cohort's scope set and members and end
+/// at the trace horizon.
+fn trace_cohorts(
+    staged: &CommunityStagedReserveV1,
+    policy: CommunityHorizonPolicyV1,
+    trace: CommunityTraceCohortsV1,
+) -> Result<Vec<([u8; 16], CommunityProtectionCohortV1)>, Error> {
+    failure_cohort(staged, policy).map(|failure| {
+        let cohort = |purpose, kind| CommunityProtectionCohortV1 {
+            purpose,
+            allowed_record_kinds: CommunityRecordKindsV1::empty()
+                .with(kind)
+                .with(CommunityArtifactKindV1::ClassificationProof),
+            evidence_not_after_micros: trace.horizon_micros,
+            ..failure
+        };
+        let presentation = cohort(
+            CommunityArtifactPurposeV1::PresentationTrace,
+            CommunityArtifactKindV1::TraceAnnotation,
+        );
+        let annotation = cohort(
+            CommunityArtifactPurposeV1::ExecutionState,
+            CommunityArtifactKindV1::ExecutionProvenance,
+        );
+        std::iter::once((trace.presentation_key, presentation))
+            .chain(trace.annotation_key.map(|id| (id, annotation)))
+            .collect()
     })
 }
 
