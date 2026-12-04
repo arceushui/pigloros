@@ -529,9 +529,9 @@ impl MemoryCommunityDomainV1 {
             },
         );
         self.publish_reserve(staged);
-        if let Some(state) = self.pass_states.get_mut(&timeline) {
-            state.registrations.extend(registered);
-        }
+        self.pass_states
+            .entry(timeline)
+            .and_modify(|state| state.registrations.extend(registered));
     }
 
     /// The pass is terminal: the cohort keys its Reserve published never
@@ -755,7 +755,7 @@ fn failure_cohort(
 /// The CSM1 cover of every metadata record the Reserve seals: the CMA1
 /// anchor `(T, G)`, the metadata key's protection ID, no scope members and
 /// the metadata horizon.
-fn reserve_scope(
+pub(super) fn reserve_scope(
     store_incarnation: [u8; 16],
     anchor: (TimelineId, [u8; 16]),
     key: &VaultKeyV1,
