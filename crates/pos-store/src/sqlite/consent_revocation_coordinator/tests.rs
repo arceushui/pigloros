@@ -1,5 +1,5 @@
 #![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-//! The I4 outcome table and the I5 recovery steps over a scripted port.
+//! The outcome table and the recovery steps over a scripted port.
 
 use std::collections::VecDeque;
 
@@ -9,7 +9,6 @@ use super::{
     recover_consent_revocation, run_consent_revocation, ConsentPermanentRefusalV1,
     ConsentQuarantineCauseV1 as Cause, ConsentReservationV1 as Settle, ConsentRevocationPortV1,
     ConsentRevocationResolutionV1 as Resolution, PendingConsentRevocationV1 as Pending, K_REDRIVE,
-    QUARANTINED,
 };
 use crate::sqlite::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationAbortV1, ConsentRevocationAppendV1 as Append,
@@ -20,10 +19,13 @@ use crate::sqlite::consent_revocation_types::{
 
 type Run = Result<Resolution, Refusal>;
 
+const QUARANTINED: Refusal = Refusal::Authority(ConsentAuthorityErrorV1::Quarantined);
+
 #[derive(Debug, Eq, PartialEq)]
 enum Call {
     Intent,
     Append(Operation, u64),
+    CatchUp(Operation, u64),
     Install(u64),
     Settle(Settle),
     Verify,
@@ -35,6 +37,7 @@ enum Call {
 struct Fake {
     intent: Result<ConsentRevocationIntentV1, Refusal>,
     appends: VecDeque<Result<Append, Refusal>>,
+    catch_up: Result<(), Refusal>,
     verify: Result<(), Refusal>,
     restamp: Result<Option<Pending>, Refusal>,
     calls: Vec<Call>,
@@ -45,6 +48,7 @@ impl Fake {
         Self {
             intent: Ok(recorded(1, 5)),
             appends: VecDeque::new(),
+            catch_up: Ok(()),
             verify: Ok(()),
             restamp: Ok(None),
             calls: Vec::new(),
@@ -60,6 +64,12 @@ impl Fake {
     fn refusing(refusal: Refusal) -> Self {
         let mut fake = Self::new();
         fake.appends.push_back(Err(refusal));
+        fake
+    }
+
+    fn refusing_repeatedly(refusal: Refusal, times: usize) -> Self {
+        let mut fake = Self::new();
+        fake.appends.extend((0..times).map(|_| Err(refusal)));
         fake
     }
 }
@@ -78,6 +88,14 @@ impl ConsentRevocationPortV1 for Fake {
         self.calls
             .push(Call::Append(pending.operation_id, pending.requested_fence));
         self.appends.pop_front().unwrap_or(Err(Refusal::Corrupt))
+    }
+
+    fn catch_up(&mut self, successor: &Pending) -> Result<(), Refusal> {
+        self.calls.push(Call::CatchUp(
+            successor.operation_id,
+            successor.requested_fence,
+        ));
+        self.catch_up
     }
 
     fn install_reservation(&mut self, requested_fence: u64) {
@@ -226,7 +244,7 @@ fn a_missing_grant_is_refused_and_releases_the_reservation() {
 }
 
 #[test]
-fn a_moved_coordinate_runs_i3_on_the_successor_and_keeps_the_reservation() {
+fn a_moved_coordinate_catches_up_then_appends_the_successor_and_keeps_the_reservation() {
     let id = event();
     let mut fake = Fake::appending([moved(2, 6), committed(id)]);
     assert_eq!(run(&mut fake), Ok(Resolution::Committed { event_id: id }));
@@ -236,6 +254,7 @@ fn a_moved_coordinate_runs_i3_on_the_successor_and_keeps_the_reservation() {
             Call::Intent,
             Call::Install(5),
             Call::Append(op(1), 5),
+            Call::CatchUp(op(2), 6),
             Call::Append(op(2), 6),
             Call::Settle(Settle::Promote),
         ]
@@ -254,7 +273,25 @@ fn k_redrive_successors_are_run_before_the_chain_is_cut() {
         .iter()
         .filter(|call| matches!(call, Call::Append(..)))
         .count();
-    assert_eq!(appends, usize::try_from(K_REDRIVE + 1).unwrap_or(0));
+    assert_eq!(K_REDRIVE, 8);
+    assert_eq!(appends, 9);
+}
+
+#[test]
+fn a_failed_catch_up_quarantines_before_the_successor_is_appended() {
+    let mut fake = Fake::appending([moved(2, 6), committed(event())]);
+    fake.catch_up = Err(Refusal::Indeterminate);
+    assert_eq!(run(&mut fake), Err(QUARANTINED));
+    assert_eq!(
+        fake.calls,
+        vec![
+            Call::Intent,
+            Call::Install(5),
+            Call::Append(op(1), 5),
+            Call::CatchUp(op(2), 6),
+            quarantined(Cause::Unknown),
+        ]
+    );
 }
 
 #[test]
@@ -263,6 +300,13 @@ fn an_exhausted_successor_chain_quarantines_with_the_row_pending() {
     let mut fake = Fake::appending(moves);
     assert_eq!(run(&mut fake), Err(QUARANTINED));
     assert_eq!(fake.calls.last(), Some(&quarantined(Cause::RetryExhausted)));
+    assert_eq!(
+        fake.calls
+            .iter()
+            .filter(|call| matches!(call, Call::Append(..)))
+            .count(),
+        9
+    );
     assert!(!fake
         .calls
         .iter()
@@ -299,6 +343,47 @@ fn an_unknown_outcome_quarantines_without_a_cause() {
         refusal_cause(Refusal::Indeterminate),
         Some(quarantined(Cause::Unknown))
     );
+}
+
+#[test]
+fn a_transient_containment_refusal_with_a_pending_row_exhausts_the_retry_bound() {
+    let mut fake = Fake::refusing_repeatedly(Refusal::ContainmentUnavailable, 3);
+    assert_eq!(run(&mut fake), Err(QUARANTINED));
+    assert_eq!(fake.calls.last(), Some(&quarantined(Cause::RetryExhausted)));
+    assert!(!fake.calls.contains(&quarantined(Cause::Unknown)));
+    assert_eq!(fake.appends.len(), 2);
+}
+
+#[test]
+fn a_transient_containment_refusal_without_a_pending_row_leaves_the_authority_serving() {
+    let mut fake = Fake::new();
+    fake.intent = Err(Refusal::ContainmentUnavailable);
+    assert_eq!(run(&mut fake), Err(Refusal::ContainmentUnavailable));
+    assert_eq!(fake.calls, vec![Call::Intent]);
+}
+
+#[test]
+fn a_busy_journal_at_the_first_step_is_returned_and_the_authority_keeps_serving() {
+    let mut fake = Fake::new();
+    fake.intent = Err(Refusal::JournalBusy);
+    assert_eq!(run(&mut fake), Err(Refusal::JournalBusy));
+    assert_eq!(fake.calls, vec![Call::Intent]);
+}
+
+#[test]
+fn a_fenced_lease_at_the_first_step_quarantines() {
+    let mut fake = Fake::new();
+    fake.intent = Err(Refusal::Authority(ConsentAuthorityErrorV1::LeaseFenced));
+    assert_eq!(run(&mut fake), Err(QUARANTINED));
+    assert_eq!(fake.calls, vec![Call::Intent, quarantined(Cause::Unknown)]);
+}
+
+#[test]
+fn a_corrupt_row_at_the_first_step_quarantines() {
+    let mut fake = Fake::new();
+    fake.intent = Err(Refusal::Corrupt);
+    assert_eq!(run(&mut fake), Err(QUARANTINED));
+    assert_eq!(fake.calls, vec![Call::Intent, quarantined(Cause::Unknown)]);
 }
 
 #[test]
@@ -377,6 +462,14 @@ fn a_failed_readback_quarantines_and_never_publishes() {
     fake.verify = Err(Refusal::InventoryIncomplete);
     assert_eq!(recover_consent_revocation(&mut fake), Err(QUARANTINED));
     assert_eq!(fake.calls, vec![Call::Verify, quarantined(Cause::Unknown)]);
+}
+
+#[test]
+fn a_transient_containment_refusal_at_recovery_quarantines_as_retry_exhausted() {
+    let mut fake = Fake::new();
+    fake.restamp = Err(Refusal::ContainmentUnavailable);
+    assert_eq!(recover_consent_revocation(&mut fake), Err(QUARANTINED));
+    assert_eq!(fake.calls.last(), Some(&quarantined(Cause::RetryExhausted)));
 }
 
 #[test]

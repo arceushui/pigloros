@@ -1,14 +1,17 @@
 #![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 //! The coordinator that drives one consent revocation through the journal.
 //!
-//! [`run_consent_revocation`] runs I2 and then I3 on the I4 outcome table, and
-//! [`recover_consent_revocation`] runs I5 steps 3 to 6 at startup. Both work
-//! through a [`ConsentRevocationPortV1`], so the outcome mapping is decided in
-//! one place whatever composes the store, the permit and the signing identity.
+//! [`run_consent_revocation`] records the intent and then appends the
+//! revocation, and [`recover_consent_revocation`] re-drives the journal at
+//! startup. Both work through a [`ConsentRevocationPortV1`], so the outcome
+//! mapping is decided in one place whatever composes the store, the permit and
+//! the signing identity.
 //!
-//! Quarantine happens only while a `Pending` row exists, and it is one-way: a
-//! quarantined request answers [`ConsentAuthorityErrorV1::Quarantined`] and the
-//! row is completed by the next startup.
+//! Quarantine is one-way: a quarantined request answers
+//! [`ConsentAuthorityErrorV1::Quarantined`] and the row is completed by the
+//! next startup. It happens while a `Pending` row exists, when a fenced lease
+//! or a corrupt row refuses the first write, and when the readback or the
+//! re-stamp fails at recovery.
 //!
 //! Everything here stays test-support gated until owner activation.
 
@@ -41,7 +44,7 @@ pub enum ConsentPermanentRefusalV1 {
     SigningIdentityUnavailable,
 }
 
-/// A `Pending` row and what I3 needs to complete it.
+/// A `Pending` row and what the append needs to complete it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingConsentRevocationV1 {
     /// The row's operation identity.
@@ -52,12 +55,12 @@ pub struct PendingConsentRevocationV1 {
     pub requested_fence: u64,
 }
 
-/// What happens to the reservation `R-1` a request installed.
+/// What happens to the reservation a request installed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentReservationV1 {
-    /// The revocation committed: `R-1` becomes the revocation fence.
+    /// The revocation committed: the reservation becomes the revocation fence.
     Promote,
-    /// The request ended without an Event of its own: `R-1` is dropped.
+    /// The request ended without an Event of its own: the reservation is dropped.
     Release,
 }
 
@@ -75,7 +78,7 @@ pub enum ConsentRevocationResolutionV1 {
 
 /// What the coordinator needs from the journal, the reservation and the authority.
 pub trait ConsentRevocationPortV1 {
-    /// I2: record the durable intent, retried on the I4 schedule.
+    /// Record the durable intent, retried on the backoff schedule.
     ///
     /// # Errors
     /// Returns the journal refusal of the write.
@@ -85,7 +88,7 @@ pub trait ConsentRevocationPortV1 {
         published: ConsentRevocationPublishedStateV1,
     ) -> Result<ConsentRevocationIntentV1, Refusal>;
 
-    /// I3: append for `pending`, retried on the I4 schedule.
+    /// Append for `pending`, retried on the backoff schedule.
     ///
     /// # Errors
     /// Returns the journal refusal of the write.
@@ -94,25 +97,34 @@ pub trait ConsentRevocationPortV1 {
         pending: &PendingConsentRevocationV1,
     ) -> Result<ConsentRevocationAppendV1, Refusal>;
 
-    /// Install the reservation `R-1` for `requested_fence`.
+    /// Bring the port up to date with the moved coordinate.
+    ///
+    /// Called after a coordinate change and before the append for the
+    /// successor, so catching up is the port's job and never the coordinator's.
+    ///
+    /// # Errors
+    /// Returns the refusal of the catch-up.
+    fn catch_up(&mut self, successor: &PendingConsentRevocationV1) -> Result<(), Refusal>;
+
+    /// Install the reservation for `requested_fence`.
     fn install_reservation(&mut self, requested_fence: u64);
 
     /// Promote or release the installed reservation.
     fn settle_reservation(&mut self, settlement: ConsentReservationV1);
 
-    /// I5 steps 3 and 4: verify every `Committed` row and reject extra rows.
+    /// Verify every `Committed` row and reject extra rows.
     ///
     /// # Errors
     /// Returns the readback refusal.
     fn verify_journal(&mut self) -> Result<(), Refusal>;
 
-    /// I5 step 5: re-stamp the `Pending` row to the held lease generation.
+    /// Re-stamp the `Pending` row to the held lease generation.
     ///
     /// # Errors
     /// Returns the journal refusal of the write.
     fn restamp_pending(&mut self) -> Result<Option<PendingConsentRevocationV1>, Refusal>;
 
-    /// I5 step 6: publish the authority and cursor.
+    /// Publish the authority and cursor.
     fn publish(&mut self);
 
     /// Quarantine the authority, one way.
@@ -127,7 +139,9 @@ const fn cause_of(refusal: Refusal) -> ConsentQuarantineCauseV1 {
         Refusal::SigningIdentityUnavailable => ConsentQuarantineCauseV1::PermanentRefusal(
             ConsentPermanentRefusalV1::SigningIdentityUnavailable,
         ),
-        Refusal::RetryBoundExhausted => ConsentQuarantineCauseV1::RetryExhausted,
+        Refusal::RetryBoundExhausted | Refusal::ContainmentUnavailable => {
+            ConsentQuarantineCauseV1::RetryExhausted
+        }
         _ => ConsentQuarantineCauseV1::Unknown,
     }
 }
@@ -144,7 +158,7 @@ fn resolved(port: &mut dyn ConsentRevocationPortV1) -> ConsentRevocationResoluti
     ConsentRevocationResolutionV1::SessionResolved
 }
 
-/// I3 on the I4 outcome table: run `pending` and every successor it creates.
+/// Run `pending` and every successor it creates.
 fn drive(
     port: &mut dyn ConsentRevocationPortV1,
     mut pending: PendingConsentRevocationV1,
@@ -166,11 +180,15 @@ fn drive(
                 requested_fence,
             }) if successors < K_REDRIVE => {
                 successors += 1;
+                // The reservation stays at the original, lower fence on purpose.
                 pending = PendingConsentRevocationV1 {
                     operation_id: successor,
                     requested_fence,
                     ..pending
                 };
+                if let Err(refusal) = port.catch_up(&pending) {
+                    return Err(quarantine(port, cause_of(refusal)));
+                }
             }
             Ok(ConsentRevocationAppendV1::CoordinateChanged { .. }) => {
                 return Err(quarantine(port, ConsentQuarantineCauseV1::RetryExhausted));
@@ -187,17 +205,20 @@ fn drive(
     }
 }
 
-/// Run one revocation request through I2 and I3.
+/// Run one revocation request through the intent and the append.
 ///
 /// `published` is the state of the session the caller read under the
-/// coordinator and the authority guard. A request that was never durably
-/// accepted leaves the authority `Serving`; once I2 committed, every exit that
-/// does not end the row quarantines the authority.
+/// coordinator and the authority guard. At the first step, `NoConsent`,
+/// `RetryBoundExhausted`, a transient containment refusal and `JournalBusy`
+/// are returned as they are and the authority stays `Serving`; an
+/// indeterminate outcome, a fenced lease and a corrupt row quarantine it with
+/// the unknown cause. Once the intent is recorded, every exit that does not
+/// end the row quarantines the authority.
 ///
 /// # Errors
-/// Returns the refusal of I2 for a request that was never accepted,
-/// `NoConsent` when the stitched history holds no such grant, and
-/// `Authority(Quarantined)` when the authority was quarantined.
+/// Returns the refusal of the first step, `NoConsent` when the stitched
+/// history holds no such grant, and `Authority(Quarantined)` when the
+/// authority was quarantined.
 pub fn run_consent_revocation(
     port: &mut dyn ConsentRevocationPortV1,
     request: &ConsentRevocationRequestV1,
@@ -221,17 +242,21 @@ pub fn run_consent_revocation(
                 },
             )
         }
-        Err(Refusal::Indeterminate) => Err(quarantine(port, ConsentQuarantineCauseV1::Unknown)),
+        Err(
+            Refusal::Indeterminate
+            | Refusal::Corrupt
+            | Refusal::Authority(ConsentAuthorityErrorV1::LeaseFenced),
+        ) => Err(quarantine(port, ConsentQuarantineCauseV1::Unknown)),
         Err(refusal) => Err(refusal),
     }
 }
 
-/// I5 steps 3 to 6: read the journal back, resolve the `Pending` row and publish.
+/// Read the journal back, resolve the `Pending` row and publish.
 ///
-/// Any failure of the readback or of the re-driven I3 keeps the authority
+/// Any failure of the readback or of the re-driven append keeps the authority
 /// quarantined, and the authority is published only once no `Pending` row is
 /// left. The re-driven row gets fresh retry and successor budgets. A row whose
-/// grant is gone is resolved by I3 and counts as resolved.
+/// grant is gone is resolved by the append and counts as resolved.
 ///
 /// # Errors
 /// Returns the readback or write refusal, or `Authority(Quarantined)` when
