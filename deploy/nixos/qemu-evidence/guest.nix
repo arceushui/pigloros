@@ -148,6 +148,32 @@ let
         } "$out"
       '';
 
+  # The single-execute provider conformance cases, one row each: the id, the five
+  # ceilings that the committed vector gives all cases (memory, tasks, watchdog ms, output,
+  # work area) and the adapter arguments. The vector is the one place the ceilings are written;
+  # scripts/check_provider_conformance.py judges the same file.
+  providerVector = builtins.fromJSON (
+    builtins.readFile (repository + "/crates/pos-conformance/tests/vectors/provider-cases-v1.json")
+  );
+  providerCeilings = lib.concatMapStringsSep "\t" (name: toString providerVector.ceilings.${name}) [
+    "memory_bytes"
+    "tasks"
+    "watchdog_ms"
+    "output_bytes"
+    "work_bytes"
+  ];
+  providerCases = pkgs.writeText "piglor-qemu-evidence-provider-cases" (
+    lib.concatMapStrings (
+      case:
+      lib.optionalString (case.runner == "single-execute") (
+        assert lib.assertMsg (builtins.all (
+          argument: builtins.match "[^[:space:]]+" argument != null
+        ) case.arguments) "provider case ${case.id}: an argument holds white space or is empty";
+        "${case.id}\t${providerCeilings}\t${lib.concatStringsSep " " case.arguments}\n"
+      )
+    ) providerVector.cases
+  );
+
   collector = pkgs.writeShellApplication {
     name = "piglor-qemu-evidence";
     runtimeInputs = [
@@ -166,6 +192,7 @@ let
     runtimeEnv.PIGLOR_EVIDENCE_IMAGES = images;
     runtimeEnv.PIGLOR_EVIDENCE_SPI1 = spi1;
     runtimeEnv.PIGLOR_EVIDENCE_LAUNCHER = "${launcher}/bin/pos-sandboxd";
+    runtimeEnv.PIGLOR_EVIDENCE_PROVIDER_CASES = providerCases;
     text = builtins.readFile ./collect-evidence.sh;
   };
 
