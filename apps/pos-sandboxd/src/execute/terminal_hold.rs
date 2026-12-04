@@ -22,7 +22,7 @@ use crate::{
 };
 use pos_reference::sandbox_provider_protocol::{
     AttemptEvidenceProfile, LocalNetworkTermination, NetworkEndpointConnector, RuntimeTimeoutProof,
-    ServiceFacts,
+    ServiceFacts, WATCHDOG_GRACE_NS,
 };
 
 const WITNESS_POLL: Duration = Duration::from_millis(10);
@@ -44,7 +44,7 @@ pub(super) struct TerminalOwner<'a> {
 
 pub(super) struct TerminalCaptureDecision {
     pub(super) deadlines: TerminalDeadlines,
-    pub(super) capture: Result<RetiredTerminalSnapshot, TerminalCaptureError>,
+    pub(super) capture: Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError>,
     pub(super) running: Option<RunningTimeoutWitness>,
 }
 
@@ -287,9 +287,8 @@ impl SystemdTransientUnitTransport {
         let deadlines = decision.deadlines;
         let mut unit_state = UnitState::KillFailed;
         let outcome = match decision.capture {
-            Ok(capture) => {
-                let grace = deadlines.cleanup().shutdown().grace().into_std();
-                let settle_by = deadlines.handoff_cutoff(capture.retired_at, grace);
+            Ok((capture, capture_cutoff)) => {
+                let settle_by = deadlines.handoff_cutoff(capture.retired_at, capture_cutoff);
                 let empty = prove_empty(cgroup, settle_by).await;
                 workers.ended.send_replace(Some(empty.is_ok()));
                 match empty {
@@ -454,7 +453,17 @@ impl TerminalOwner<'_> {
         let helper = self.await_sole_helper(&mut schedule, &mut running).await;
         let deadlines = *schedule.get_or_insert_with(|| self.anchor());
         let capture = match helper {
-            Ok(helper) => self.capture_exclusively(helper, deadlines).await,
+            Ok(helper) => {
+                let cutoff = deadlines.capture_cutoff(Instant::now());
+                let capture = match cutoff {
+                    Some(cutoff) => self
+                        .capture_exclusively(helper, cutoff)
+                        .await
+                        .map(|capture| (capture, cutoff)),
+                    None => Err(TerminalCaptureError::Deadline),
+                };
+                capture
+            }
             Err(fault) => Err(fault),
         };
         TerminalCaptureDecision {
@@ -465,7 +474,11 @@ impl TerminalOwner<'_> {
     }
 
     fn anchor(&self) -> TerminalDeadlines {
-        TerminalDeadlines::anchored(Instant::now(), self.cleanup_budget)
+        TerminalDeadlines::bounded(
+            Instant::now(),
+            self.cleanup_budget,
+            self.enforcement + Duration::from_nanos(WATCHDOG_GRACE_NS),
+        )
     }
 
     async fn await_sole_helper<'a>(
@@ -486,7 +499,7 @@ impl TerminalOwner<'_> {
         loop {
             let cutoff = match *schedule {
                 Some(deadlines) => deadlines
-                    .capture_cutoff()
+                    .helper_cutoff()
                     .ok_or(TerminalCaptureError::Deadline)?,
                 None => self.enforcement,
             };
@@ -576,7 +589,7 @@ impl TerminalOwner<'_> {
         }
         let schedule = *schedule.get_or_insert_with(|| self.anchor());
         let cutoff = schedule
-            .capture_cutoff()
+            .helper_cutoff()
             .ok_or(TerminalCaptureError::Deadline)?;
         Ok(Some(Box::pin(async move {
             let _request = by(cutoff, self.manager.stop(self.attempt.unit_name().clone())).await;
@@ -586,11 +599,8 @@ impl TerminalOwner<'_> {
     async fn capture_exclusively(
         &self,
         helper: VerifiedTerminalHelper<'_>,
-        deadlines: TerminalDeadlines,
+        cutoff: Instant,
     ) -> Result<RetiredTerminalSnapshot, TerminalCaptureError> {
-        let cutoff = deadlines
-            .capture_cutoff()
-            .ok_or(TerminalCaptureError::Deadline)?;
         helper.capture(cutoff).await?.retire(cutoff).await
     }
 }

@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pos_reference::sandbox_provider_protocol::WATCHDOG_GRACE_NS;
 use tokio::time::timeout_at;
 
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
 };
 
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
+const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
 
 /// The cleanup schedule starts at the first post-release stop request,
 /// enforcement expiry while awaiting the helper, or capture handoff. The
@@ -24,6 +26,7 @@ const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 pub(crate) struct TerminalDeadlines {
     anchor: Instant,
     cleanup: AttemptCleanupDeadlines,
+    terminal_ceiling: Option<Instant>,
 }
 
 impl TerminalDeadlines {
@@ -31,17 +34,32 @@ impl TerminalDeadlines {
         Self {
             anchor,
             cleanup: budget.deadlines(anchor.into()),
+            terminal_ceiling: None,
         }
     }
 
-    pub(crate) fn capture_cutoff(self) -> Option<Instant> {
-        let cutoff = self.half_grace_after(self.anchor);
+    pub(crate) fn bounded(anchor: Instant, budget: CleanupBudget, ceiling: Instant) -> Self {
+        let mut deadlines = Self::anchored(anchor, budget);
+        deadlines.terminal_ceiling = Some(ceiling);
+        deadlines
+    }
+
+    pub(crate) fn helper_cutoff(self) -> Option<Instant> {
+        let cutoff = self.latest_terminal_time();
         (self.anchor < cutoff && cutoff < self.cleanup.shutdown().grace().into_std())
             .then_some(cutoff)
     }
 
+    pub(crate) fn capture_cutoff(self, started: Instant) -> Option<Instant> {
+        let budget_cutoff = started.checked_add(TERMINAL_CAPTURE_BUDGET)?;
+        let cutoff = budget_cutoff.min(self.latest_terminal_time());
+        (started < cutoff && cutoff < self.cleanup.shutdown().grace().into_std()).then_some(cutoff)
+    }
+
     pub(crate) fn handoff_cutoff(self, start: Instant, earlier: Instant) -> Instant {
-        self.half_grace_after(start).min(earlier)
+        let cutoff = self.half_grace_after(start).min(earlier);
+        self.terminal_ceiling
+            .map_or(cutoff, |ceiling| cutoff.min(ceiling))
     }
 
     pub(crate) const fn cleanup(self) -> AttemptCleanupDeadlines {
@@ -57,6 +75,12 @@ impl TerminalDeadlines {
                 .into_std()
                 .saturating_duration_since(start)
                 / 2
+    }
+
+    fn latest_terminal_time(self) -> Instant {
+        let grace_cutoff = self.half_grace_after(self.anchor);
+        self.terminal_ceiling
+            .map_or(grace_cutoff, |ceiling| grace_cutoff.min(ceiling))
     }
 }
 
@@ -341,14 +365,59 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn capture_reserves_half_of_grace_and_settling_reserves_half_of_what_remains(
+    fn helper_and_capture_deadlines_respect_grace_and_absolute_ceiling(
     ) -> crate::test_fixtures::TestResult {
         let at = Duration::from_nanos;
         let budget = CleanupBudget::new(at(81), at(90), at(110), at(120), at(150))?;
         let anchor = Instant::now() + Duration::from_secs(1);
         let deadlines = TerminalDeadlines::anchored(anchor, budget);
-        let cutoff = anchor + at(40);
-        assert_eq!(deadlines.capture_cutoff(), Some(cutoff));
+        let grace_cutoff = anchor + at(40);
+        assert_eq!(deadlines.helper_cutoff(), Some(grace_cutoff));
+        assert_eq!(deadlines.capture_cutoff(anchor), Some(grace_cutoff));
+
+        let milliseconds = Duration::from_millis;
+        let qualified_budget = CleanupBudget::new(
+            milliseconds(4_000),
+            milliseconds(4_250),
+            milliseconds(4_500),
+            milliseconds(4_750),
+            milliseconds(5_000),
+        )?;
+        let qualified_deadlines = TerminalDeadlines::anchored(anchor, qualified_budget);
+        assert_eq!(
+            qualified_deadlines.helper_cutoff(),
+            Some(anchor + Duration::from_secs(2))
+        );
+        assert_eq!(
+            qualified_deadlines.capture_cutoff(anchor + Duration::from_millis(500)),
+            Some(anchor + Duration::from_millis(1_500))
+        );
+
+        let runtime_deadlines =
+            TerminalDeadlines::bounded(anchor, qualified_budget, anchor + Duration::from_secs(1));
+        assert_eq!(
+            runtime_deadlines.helper_cutoff(),
+            Some(anchor + Duration::from_secs(1))
+        );
+        assert_eq!(
+            runtime_deadlines.capture_cutoff(anchor + Duration::from_millis(25)),
+            Some(anchor + Duration::from_secs(1))
+        );
+        assert_eq!(
+            runtime_deadlines.capture_cutoff(anchor + Duration::from_millis(950)),
+            Some(anchor + Duration::from_secs(1))
+        );
+        assert_eq!(
+            runtime_deadlines.capture_cutoff(anchor + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            runtime_deadlines.handoff_cutoff(
+                anchor + Duration::from_millis(950),
+                anchor + Duration::from_secs(2),
+            ),
+            anchor + Duration::from_secs(1)
+        );
         assert_eq!(
             deadlines.handoff_cutoff(anchor + at(39), anchor + at(81)),
             anchor + at(60)

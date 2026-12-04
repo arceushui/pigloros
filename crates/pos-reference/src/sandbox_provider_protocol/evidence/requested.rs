@@ -14,7 +14,7 @@ use crate::sandbox_provider_protocol::codec::{
     uint_value,
 };
 use crate::sandbox_provider_protocol::{
-    RequestedConfigurationStatus, SandboxProviderProtocolError,
+    RequestedConfigurationStatus, SandboxProviderProtocolError, STOP_TIMEOUT_NS,
 };
 
 const MAGIC: &str = "RQE1";
@@ -35,7 +35,7 @@ const STOP_TIMEOUT: &str = "TimeoutStopUSec";
 const LAUNCHER_PATH: &str = "/.pigloros/release-launcher";
 const HOLD_MODE: &str = "terminal-hold";
 /// The terminal-hold stop-phase timeout in microseconds.
-pub const TERMINAL_STOP_TIMEOUT_USEC: u64 = 60_000_000;
+pub const TERMINAL_STOP_TIMEOUT_USEC: u64 = STOP_TIMEOUT_NS / 1_000;
 const STOP_TIMEOUT_USEC: u64 = TERMINAL_STOP_TIMEOUT_USEC;
 const SYSTEM_CALL_ERROR_NUMBER: &str = "SystemCallErrorNumber";
 const KILL_SIGNAL: &str = "KillSignal";

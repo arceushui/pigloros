@@ -827,7 +827,6 @@ async fn runtime_timeout_capture_waits_for_the_stop_post_helper_after_enforcemen
     let enforcement = Instant::now() + Duration::from_millis(100);
     let cancel = AttemptCancel::new();
     let (_proxy_failure, proxy_failed) = tokio::sync::watch::channel(false);
-    let seconds = Duration::from_secs;
     let owner = TerminalOwner {
         manager: &manager,
         started: &started,
@@ -836,7 +835,13 @@ async fn runtime_timeout_capture_waits_for_the_stop_post_helper_after_enforcemen
         release: &release,
         cancel: cancel.signal(),
         proxy_failed,
-        cleanup_budget: CleanupBudget::new(GRACE, seconds(7), seconds(8), seconds(9), LIMIT)?,
+        cleanup_budget: CleanupBudget::new(
+            Duration::from_secs(4),
+            Duration::from_millis(4_250),
+            Duration::from_millis(4_500),
+            Duration::from_millis(4_750),
+            Duration::from_secs(5),
+        )?,
         enforcement,
         running: Some(running),
     };
@@ -851,12 +856,14 @@ async fn runtime_timeout_capture_waits_for_the_stop_post_helper_after_enforcemen
         capture,
         running,
     } = decision;
-    let capture = capture?;
+    let (capture, capture_cutoff) = capture?;
     assert!(running.is_some());
-    let capture_cutoff = deadlines
-        .capture_cutoff()
-        .ok_or("the runtime timeout had no capture window")?;
     assert!(capture_cutoff > enforcement);
+    assert!(capture_cutoff <= enforcement + Duration::from_secs(1));
+    let helper_cutoff = deadlines
+        .helper_cutoff()
+        .ok_or("the runtime timeout had no helper window")?;
+    assert!(capture_cutoff <= helper_cutoff);
     assert_eq!(capture.stop_post.result, SystemdServiceResult::Timeout);
     Ok(())
 }
