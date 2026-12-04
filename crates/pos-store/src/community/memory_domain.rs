@@ -40,6 +40,8 @@ use super::pass_publish::CommittedReserveV1;
 use super::pass_record::CommunityPassRecordV1;
 #[cfg(target_os = "linux")]
 use super::pass_state::CommunityPassStateV1;
+#[cfg(target_os = "linux")]
+use super::pass_transaction::CommittedPassCommitV1;
 use super::private_hash::scope_set_digest;
 #[cfg(target_os = "linux")]
 use super::quarantine::{CommittedQuarantineControlV1, QuarantineLedgerV1};
@@ -248,6 +250,11 @@ pub struct MemoryCommunityDomainV1 {
     /// retry key (ADR-129 R15.3(2) step 4).
     #[cfg(target_os = "linux")]
     pub(super) pass_aborts: BTreeMap<(TimelineId, [u8; 16]), CommittedPassAbortV1>,
+    /// Every committed pass by `(T, reservation operation ID)`: the sealed
+    /// records, the CPC1 bytes and digest, the COA1s and the sealed CPC1 a
+    /// discovery reads.
+    #[cfg(target_os = "linux")]
+    pub(super) pass_commits: BTreeMap<(TimelineId, [u8; 16]), CommittedPassCommitV1>,
     /// The `(T, M_id)` entries of every committed observation
     /// materialization: its control identity in T's Control namespace, which
     /// the CGC1 and CQC1 `control_operation_id`s share (R9.7, R16.9(4)).
@@ -318,6 +325,8 @@ impl MemoryCommunityDomainV1 {
                 burned_materialization: None,
                 #[cfg(target_os = "linux")]
                 pass_aborts: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                pass_commits: BTreeMap::new(),
                 #[cfg(target_os = "linux")]
                 materialization_ids: BTreeSet::new(),
             })

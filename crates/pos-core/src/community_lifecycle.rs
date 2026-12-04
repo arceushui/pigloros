@@ -213,9 +213,9 @@ pub use pass_install::{
     check_community_pass_installation_v1, CommunityPassInstallationV1, CommunityPassLifetimeV1,
 };
 pub use pass_quote::{
-    CommunityPassDemandV1, CommunityPassDomainV1, CommunityPassObservationV1,
-    CommunityPassQuoteInputV1, CommunityPassQuoteMemberV1, CommunityPassQuoteV1,
-    CommunityPassTermsV1,
+    community_trace_keys_fit_v1, community_trace_keys_v1, CommunityPassDemandV1,
+    CommunityPassDomainV1, CommunityPassObservationV1, CommunityPassQuoteInputV1,
+    CommunityPassQuoteMemberV1, CommunityPassQuoteV1, CommunityPassTermsV1,
 };
 pub use prepared::{
     community_prepared_input_set_digest_v1, CommunityPreparedInputSetV1,

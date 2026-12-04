@@ -198,6 +198,8 @@ impl Case {
                     }],
                     metadata_key: PASS_KEY_ID,
                     failure_cohort_key: [0x62; 16],
+                    trace_cohorts: None,
+                    key_demand: 0,
                     generation_horizon_micros: HORIZON,
                     outcome_horizon_micros: PASS_HORIZON,
                 },

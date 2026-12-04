@@ -45,7 +45,7 @@ use super::super::CommittedReserveV1;
 use super::abort::{abort, seals};
 use super::{
     hash, publication, snapshot, target, Case, Fallible, Roster, TestResult, CBQ1, FAILURE,
-    HORIZON, METADATA, OPERATION, SEAL, SECOND,
+    HORIZON, METADATA, OPERATION, SEAL, SECOND, TRACE, TRACE_ANNOTATION,
 };
 use crate::community::{
     prepare_community_observation_v1, CommunityArtifactProtectorV1,
@@ -914,6 +914,42 @@ fn a_minting_reserve_publishes_its_materialization_with_its_keys() -> TestResult
     check_published(domain, &expected)?;
     // The three new records join the ten rows the initialization catalogued.
     assert_eq!(registered(domain)?, held + 3);
+    Ok(())
+}
+
+/// A minting Reserve with trace cohort keys seals their CCI1s after the
+/// failure key's, ahead of the materialization's records, and retains their
+/// keys after the materialization's cohort keys.
+#[test]
+fn a_minting_reserve_provisions_its_trace_cohort_keys() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (sources, plan) = minting_plan(&mut case, &rows, (None, false), KeyFacts::default())?;
+    let observation = publication_of(&mut case, &sources, plan)?;
+    let mut input = minting_input(&case, &observation)?;
+    input.pass.own_keys = 7;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    let publication = publication(&case.profile, &case.policy);
+    let domain = &mut case.domain.world.domain;
+    let before = snapshot(domain);
+    domain.publish_reserved_pass(&SEAL, staged, publication, Some(observation))?;
+    assert_eq!(domain.keys.len(), before.0 + 5);
+    let committed = domain
+        .reserve_publications
+        .get(&(target(), OPERATION))
+        .ok_or("publication")?;
+    let magics: [&[u8; 4]; 13] = [
+        b"CRI1", b"CPR1", b"CCI1", b"CCI1", b"CCI1", b"CCI1", b"CSB1", b"CPV1", b"CAU1", b"CMI1",
+        b"CMI1", b"CMI1", b"CCI1",
+    ];
+    assert_eq!(committed.records.len(), magics.len());
+    for (sealed, magic) in committed.records.iter().zip(magics) {
+        let framed = CommunityMetadataEnvelopeV1::from_canonical_cbor(&sealed.envelope)?;
+        assert_eq!(framed.schema().magic(), *magic);
+    }
+    assert_eq!(committed.cohort_keys.len(), 3);
+    assert_eq!(committed.cohort_keys[1..], [TRACE, TRACE_ANNOTATION]);
     Ok(())
 }
 
