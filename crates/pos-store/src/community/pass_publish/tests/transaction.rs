@@ -16,14 +16,14 @@ use pos_core::community_lifecycle::{
     CommunityMemberHeadsV1, CommunityMemberProgressInputV1, CommunityMemberProgressV1,
     CommunityMemberSlotsV1, CommunityMetadataSchemaV1 as Schema, CommunityNativeNodeReferenceV1,
     CommunityNativeNodeReferencesV1, CommunityOriginalProvenanceInputV1,
-    CommunityOriginalProvenanceV1, CommunityPassFrontierV1, CommunityProfileMemberV1,
-    CommunityProgressReferenceV1, CommunityRecordKindsV1, CommunityReservationInputV1,
-    CommunityReservationV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
-    CommunityScopeCoverageRowsV1, CommunityScopeMembersV1, CommunitySealedResultInputV1,
-    CommunitySealedResultV1, CommunitySelectedHeadInputV1, CommunitySelectedHeadV1,
-    CommunitySelectionInputV1, CommunitySelectionV1, CommunitySharedCountsV1,
-    CommunityTimelineFloorV1, CommunityTimelineFloorsV1, CommunityTrustViewRowV1,
-    CommunityTypedInputRefsV1,
+    CommunityOriginalProvenanceV1, CommunityPassFrontierV1, CommunityPassKeyV1,
+    CommunityProfileMemberV1, CommunityProgressReferenceV1, CommunityRecordKindsV1,
+    CommunityReservationInputV1, CommunityReservationV1, CommunityScopeBindingInputV1,
+    CommunityScopeBindingV1, CommunityScopeCoverageRowsV1, CommunityScopeMembersV1,
+    CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySelectedHeadInputV1,
+    CommunitySelectedHeadV1, CommunitySelectionInputV1, CommunitySelectionV1,
+    CommunitySharedCountsV1, CommunityTimelineFloorV1, CommunityTimelineFloorsV1,
+    CommunityTrustViewRowV1, CommunityTypedInputRefsV1,
 };
 use pos_core::{ErasureArtifactClassV1, Hash, Seq, TimelineId};
 
@@ -436,54 +436,33 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
         .reserved;
     let reservation = reserved.reservation;
     let members = reserved.members.clone();
-    let pass_key = reservation.pass_key;
-    let generation = pass_key.generation();
+    let generation = reservation.pass_key.generation();
     let incarnation = domain.store_incarnation;
-    let operation = CommunityArtifactOperationV1::Pass(pass_key);
+    let operation = CommunityArtifactOperationV1::Pass(reservation.pass_key);
 
-    let (quote, scope, provenance) =
-        documents(spec, (incarnation, generation, operation), profile_digest)?;
-    let (progress, mut listed, heads) = member_progress(&members)?;
-    if let Some(first) = listed.first_mut() {
-        *first = spec.listed_progress.unwrap_or(*first);
-    }
-    let (host, host_digest) = host_bytes(spec.host_timeline, generation)?;
-    let frontier = if spec.head_timeline == target() {
-        CommunityPassFrontierV1::Committed(pass_key)
-    } else {
-        CommunityPassFrontierV1::Initial
-    };
-    let head = head_bytes(
-        (spec.head_timeline, generation),
-        (frontier, spec.head_host_digest.unwrap_or(host_digest)),
-        (heads, reservation.profile_digest),
+    let parts = sealed_parts(spec, (&reservation, incarnation), profile_digest, &members)?;
+    let (view, batch, copies) = domain_parts(
+        domain,
+        (generation, operation, members.len()),
+        (parts.root.1, parts.quote.1, parts.sealed.1),
     )?;
-    let (root, bundle, sealed) = sealed_chain(spec, (&reservation, incarnation), (&head, &listed))?;
-    let view = current_view(domain, generation)?;
-    let batch = CommunityArtifactBatchV1::assembled_for_test(
-        (target(), generation),
-        records(generation, operation, members.len())?,
-        Some(root.1),
-        vec![hash(0x78)],
-    );
-    let copies = copy_rows(operation, generation)?;
-    seal_pass_record(domain, quote.1, sealed.1)?;
     let mut presented = Presented {
-        quote: quote.0,
-        scope,
-        provenance,
-        sealed: sealed.0,
-        bundle,
-        root: root.0,
+        quote: parts.quote.0,
+        scope: parts.scope,
+        provenance: parts.provenance,
+        sealed: parts.sealed.0,
+        bundle: parts.bundle,
+        root: parts.root.0,
         progress: Box::leak(
-            progress
+            parts
+                .progress
                 .into_iter()
                 .map(leak)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
-        host,
-        head,
+        host: parts.host,
+        head: parts.head,
         batch,
         names: names(
             incarnation,
@@ -499,13 +478,107 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
             expires_at_micros: EXPIRES,
         }),
         effects: default_effects(),
-        sealed_digest: sealed.1,
+        sealed_digest: parts.sealed.1,
         evidence_horizon: reservation.evidence_not_after_micros,
         generation,
         operation,
     };
     presented.effects.head_ref = head_ref_of(case, &presented)?;
     Ok(presented)
+}
+
+/// The encodings a Commit presents that do not depend on the domain.
+struct SealedParts {
+    quote: Encoded,
+    scope: Vec<u8>,
+    provenance: Vec<u8>,
+    progress: Vec<Vec<u8>>,
+    host: Vec<u8>,
+    head: Vec<u8>,
+    root: Encoded,
+    bundle: Vec<u8>,
+    sealed: Encoded,
+}
+
+fn sealed_parts(
+    spec: &Spec,
+    (reservation, incarnation): (&CommunityReservationInputV1, [u8; 16]),
+    profile_digest: Hash,
+    members: &[CommunityPassMemberDigestsV1],
+) -> Fallible<SealedParts> {
+    let pass_key = reservation.pass_key;
+    let generation = pass_key.generation();
+    let operation = CommunityArtifactOperationV1::Pass(pass_key);
+    let (quote, scope, provenance) =
+        documents(spec, (incarnation, generation, operation), profile_digest)?;
+    let (progress, listed, heads) = member_progress(members, spec.listed_progress)?;
+    let (host, head) = selected_head(
+        spec,
+        (generation, pass_key),
+        (heads, reservation.profile_digest),
+    )?;
+    let (root, bundle, sealed) = sealed_chain(spec, (reservation, incarnation), (&head, &listed))?;
+    Ok(SealedParts {
+        quote,
+        scope,
+        provenance,
+        progress,
+        host,
+        head,
+        root,
+        bundle,
+        sealed,
+    })
+}
+
+/// The host progress and the selected head over the member heads.
+fn selected_head(
+    spec: &Spec,
+    (generation, pass_key): ([u8; 16], CommunityPassKeyV1),
+    (heads, profile_digest): (Vec<CommunityMemberHeadV1>, Hash),
+) -> Fallible<(Vec<u8>, Vec<u8>)> {
+    let (host, host_digest) = host_bytes(spec.host_timeline, generation)?;
+    let head = head_bytes(
+        (spec.head_timeline, generation),
+        (
+            frontier_of(spec, pass_key),
+            spec.head_host_digest.unwrap_or(host_digest),
+        ),
+        (heads, profile_digest),
+    )?;
+    Ok((host, head))
+}
+
+fn frontier_of(spec: &Spec, pass_key: CommunityPassKeyV1) -> CommunityPassFrontierV1 {
+    if spec.head_timeline == target() {
+        CommunityPassFrontierV1::Committed(pass_key)
+    } else {
+        CommunityPassFrontierV1::Initial
+    }
+}
+
+type DomainParts = (
+    CommunityCurrentViewV1,
+    CommunityArtifactBatchV1,
+    Vec<CommunityCopyInventoryV1>,
+);
+
+/// The view, batch and copies over the domain, with the pass latched Sealed.
+fn domain_parts(
+    domain: &mut MemoryCommunityDomainV1,
+    (generation, operation, members): ([u8; 16], CommunityArtifactOperationV1, usize),
+    (root_digest, quote_digest, sealed_digest): (Hash, Hash, Hash),
+) -> Fallible<DomainParts> {
+    let view = current_view(domain, generation)?;
+    let batch = CommunityArtifactBatchV1::assembled_for_test(
+        (target(), generation),
+        records(generation, operation, members)?,
+        Some(root_digest),
+        vec![hash(0x78)],
+    );
+    let copies = copy_rows(operation, generation)?;
+    seal_pass_record(domain, quote_digest, sealed_digest)?;
+    Ok((view, batch, copies))
 }
 
 /// A canonical encoding and its digest.
@@ -563,12 +636,15 @@ fn documents(
 /// The progress bytes, their digests and the member heads they give.
 type MemberProgress = (Vec<Vec<u8>>, Vec<Hash>, Vec<CommunityMemberHeadV1>);
 
-fn member_progress(members: &[CommunityPassMemberDigestsV1]) -> Fallible<MemberProgress> {
+fn member_progress(
+    members: &[CommunityPassMemberDigestsV1],
+    first_listed: Option<Hash>,
+) -> Fallible<MemberProgress> {
     let progress = members
         .iter()
         .map(|member| progress_bytes(member.cmb1_digest, state_of(member.roster_index)))
         .collect::<Fallible<Vec<_>>>()?;
-    let listed: Vec<Hash> = progress
+    let mut listed: Vec<Hash> = progress
         .iter()
         .map(|bytes| progress_digest(bytes))
         .collect();
@@ -580,6 +656,9 @@ fn member_progress(members: &[CommunityPassMemberDigestsV1]) -> Fallible<MemberP
             member_progress_digest: *digest,
         })
         .collect();
+    if let Some(first) = listed.first_mut() {
+        *first = first_listed.unwrap_or(*first);
+    }
     Ok((progress, listed, heads))
 }
 
@@ -783,19 +862,37 @@ fn rewrite_selection(
     context: CommunityQuarantineContextV1<'_>,
     rewrite: impl FnOnce(&mut CommunityTimelineFloorV1<'_>),
 ) -> TestResult {
-    let (anchor, current, _) = domain.read_selection(context)?;
-    let selection = CommunitySelectionV1::from_canonical_cbor(&current)?;
-    let fields = selection.as_input();
-    let mut floors = fields
-        .timeline_floors
-        .iter()
-        .collect::<Result<Vec<_>, Error>>()?;
+    let (anchor, bytes) = rewritten(domain, context, rewrite)?;
+    reseal(domain, anchor, &bytes)
+}
+
+/// The floors with `rewrite` applied to the Timeline's row.
+fn floors_with<'a>(
+    floors: &CommunityTimelineFloorsV1<'a>,
+    rewrite: impl FnOnce(&mut CommunityTimelineFloorV1<'_>),
+) -> Fallible<Vec<CommunityTimelineFloorV1<'a>>> {
+    let mut rows = floors.iter().collect::<Result<Vec<_>, Error>>()?;
     rewrite(
-        floors
-            .iter_mut()
+        rows.iter_mut()
             .find(|floor| floor.timeline == target())
             .ok_or("floor")?,
     );
+    Ok(rows)
+}
+
+/// The anchor and the encoded successor selection.
+type Rewritten = ((TimelineId, [u8; 16]), Vec<u8>);
+
+/// The selection with `rewrite` applied, as the anchor and encoded bytes.
+fn rewritten(
+    domain: &MemoryCommunityDomainV1,
+    context: CommunityQuarantineContextV1<'_>,
+    rewrite: impl FnOnce(&mut CommunityTimelineFloorV1<'_>),
+) -> Fallible<Rewritten> {
+    let (anchor, current, _) = domain.read_selection(context)?;
+    let selection = CommunitySelectionV1::from_canonical_cbor(&current)?;
+    let fields = selection.as_input();
+    let floors = floors_with(&fields.timeline_floors, rewrite)?;
     let successor = CommunitySelectionV1::new(CommunitySelectionInputV1 {
         store_incarnation: fields.store_incarnation,
         installed_catalogue_digest: fields.installed_catalogue_digest,
@@ -804,17 +901,27 @@ fn rewrite_selection(
         timeline_floors: CommunityTimelineFloorsV1::from_floors(&floors),
         metadata_not_after_micros: fields.metadata_not_after_micros,
     })?;
+    let encoded = successor.to_canonical_cbor().to_vec();
+    Ok((anchor, encoded))
+}
+
+/// Seal `bytes` as the domain's selection under the metadata key.
+fn reseal(
+    domain: &mut MemoryCommunityDomainV1,
+    anchor: (TimelineId, [u8; 16]),
+    bytes: &[u8],
+) -> TestResult {
     let scope = super::super::reserve_scope(
         domain.store_incarnation,
         (anchor.0, anchor.1),
         domain.keys.get(&METADATA).ok_or("key")?,
         HORIZON,
     )?;
-    let sealed = domain.keys.get_mut(&METADATA).ok_or("key")?.seal(
-        &scope,
-        Schema::Csi1,
-        &successor.to_canonical_cbor(),
-    )?;
+    let sealed = domain
+        .keys
+        .get_mut(&METADATA)
+        .ok_or("key")?
+        .seal(&scope, Schema::Csi1, bytes)?;
     domain.selection = Some((METADATA, sealed));
     Ok(())
 }
@@ -1661,12 +1768,7 @@ fn first_refusal<'a>(
     (expires, time): (u64, u64),
     disturb: impl FnOnce(&mut MemoryCommunityDomainV1, CommunityQuarantineContextV1<'_>) -> TestResult,
 ) -> Fallible<Option<Error>> {
-    let mut case = Case::new(roster, rows)?;
-    let mut presented = ready(&mut case)?;
-    presented.metadata = Some(CommunityCommitMetadataV1 {
-        row: row(30),
-        expires_at_micros: expires,
-    });
+    let (mut case, presented) = ready_case(roster, rows, expires)?;
     let context = publication(&case.profile, &case.policy).context;
     let staged = case
         .domain
@@ -1677,6 +1779,22 @@ fn first_refusal<'a>(
     let domain = &mut case.domain.world.domain;
     let held = domain.enter_context()?;
     Ok(domain.commit_staged_pass(&SEAL, &held, staged, time).err())
+}
+
+/// A published Reserve and a consistent Commit whose metadata result expires
+/// at `expires`.
+fn ready_case<'a>(
+    roster: &Roster,
+    rows: &'a [CommunityProfileMemberV1<'a>],
+    expires: u64,
+) -> Fallible<(Case<'a>, Presented)> {
+    let mut case = Case::new(roster, rows)?;
+    let mut presented = ready(&mut case)?;
+    presented.metadata = Some(CommunityCommitMetadataV1 {
+        row: row(30),
+        expires_at_micros: expires,
+    });
+    Ok((case, presented))
 }
 
 #[test]
