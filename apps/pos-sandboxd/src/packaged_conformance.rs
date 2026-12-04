@@ -32,7 +32,6 @@
 
 mod execute;
 mod i13;
-mod recover;
 mod stage;
 
 use std::ffi::OsString;
@@ -104,7 +103,7 @@ pub enum ConformanceError {
     )]
     ExecuteUsage,
     /// The endpoint-recovery mode has unexpected arguments.
-    #[error("usage: pos-sandboxd-conformance recover-endpoints <attempt-id-hex>")]
+    #[error("usage: pos-sandboxd-conformance recover-endpoints")]
     RecoverEndpointsUsage,
     /// The selector's side of the exchange could not be set up.
     #[error("the provider exchange could not be set up: {0}")]
@@ -351,7 +350,6 @@ where
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
     Synchronous(SynchronousMode),
-    RecoverEndpoints,
     TerminalI13,
 }
 
@@ -359,6 +357,7 @@ enum Mode {
 enum SynchronousMode {
     Stage,
     Execute,
+    RecoverEndpoints,
 }
 
 impl Mode {
@@ -368,7 +367,10 @@ impl Mode {
         [
             (STAGE_MODE, Self::Synchronous(SynchronousMode::Stage)),
             (EXECUTE_MODE, Self::Synchronous(SynchronousMode::Execute)),
-            (RECOVER_ENDPOINTS_MODE, Self::RecoverEndpoints),
+            (
+                RECOVER_ENDPOINTS_MODE,
+                Self::Synchronous(SynchronousMode::RecoverEndpoints),
+            ),
             ("terminal-i13", Self::TerminalI13),
         ]
         .into_iter()
@@ -384,7 +386,6 @@ impl Mode {
     ) -> Result<(), ConformanceError> {
         match self {
             Self::Synchronous(mode) => mode.run(arguments, control, report),
-            Self::RecoverEndpoints => recover::run(arguments, report).await,
             Self::TerminalI13 => i13::run(arguments, report).await,
         }
     }
@@ -400,6 +401,14 @@ impl SynchronousMode {
         match self {
             Self::Stage => stage::run_stage(arguments, control, report),
             Self::Execute => execute::run_execute(arguments, report),
+            Self::RecoverEndpoints => {
+                if arguments.is_empty() {
+                    pos_reference::root_selector::test_support::remove_stale_provider_endpoints()
+                        .map_err(ConformanceError::from)
+                } else {
+                    Err(ConformanceError::RecoverEndpointsUsage)
+                }
+            }
         }
     }
 }

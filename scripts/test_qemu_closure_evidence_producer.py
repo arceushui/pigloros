@@ -476,6 +476,8 @@ class ProducerShellTests(unittest.TestCase):
                         'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
         self.shell.stub("findmnt", "true")
         self.shell.stub("find", "true")
+        self.shell.stub("journalctl", 'echo "retired held attempt unit '
+                        'pigloros-attempt-01010101010101010101010101018000.service"')
 
         self.shell.out("\n".join([
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
@@ -483,11 +485,43 @@ class ProducerShellTests(unittest.TestCase):
             '/var/lib/pigloros/sandbox/providers/abc',
         ]), COLLECTOR)
 
+        self.assertEqual((case / "recovery-reconcile").read_text(), "0\n")
         steps = calls.read_text().splitlines()
-        cleanup = steps.index("pos-sandboxd-conformance recover-endpoints 01010101010101010101010101018000")
+        cleanup = steps.index("pos-sandboxd-conformance recover-endpoints")
         restart = next(index for index, step in enumerate(steps) if step.startswith("systemd-run "))
         self.assertLess(cleanup, restart, steps)
         self.assertEqual((case / "recovery-status").read_text(), "0\n")
+
+    def recovery_reconcile(self, journal):
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance", "true")
+        self.shell.stub("systemd-run", "true")
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+        self.shell.stub("journalctl", f"printf '%s' '{journal}'")
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            "RECOVERY_WAIT_ATTEMPTS=2; RECOVERY_WAIT_STEP=0",
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+        return (case / "recovery-reconcile").read_text()
+
+    def test_provider_death_recovery_fails_closed_when_the_runtime_reports_nothing(self):
+        self.assertEqual(self.recovery_reconcile(""), "1\n")
+
+    def test_provider_death_recovery_stops_waiting_when_reconciliation_fails(self):
+        self.assertEqual(
+            self.recovery_reconcile("restart reconciliation failed: x"), "0\n")
+
+    def test_provider_death_recovery_waits_for_the_attempt_unit_to_go(self):
+        self.assertEqual(self.recovery_reconcile(
+            "retired held attempt unit pigloros-attempt-01010101010101010101010101018000.service"), "0\n")
 
     def test_provider_death_recovery_does_not_restart_after_endpoint_refusal(self):
         calls = self.base / "calls"
@@ -510,7 +544,7 @@ class ProducerShellTests(unittest.TestCase):
         ]), COLLECTOR)
 
         self.assertEqual(calls.read_text().splitlines(),
-                         ["pos-sandboxd-conformance recover-endpoints 01010101010101010101010101018000"])
+                         ["pos-sandboxd-conformance recover-endpoints"])
         self.assertEqual((case / "recovery-status").read_text(), "18\n")
 
     def test_daemon_case_records_what_the_checker_judges_in_order(self):

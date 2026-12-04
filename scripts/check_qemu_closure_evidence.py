@@ -218,7 +218,7 @@ EXECUTE_CASES = {
 }
 DAEMON_CASES = (*EXECUTE_CASES, "provider-death")
 DAEMON_RECOVERY_FILES = {"recovery-status", "recovery-state", "recovery-stderr", "recovery-unit",
-                         "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"}
+                         "recovery-cgroup", "recovery-mounts", "recovery-attempt-files", "recovery-reconcile"}
 DAEMON_STAGE_FILES = {"stage-report", "stage-stderr", "stage-status", "start-status", "stop-status",
                       "start-stderr", "launcher-sha256", "launcher-program-headers", "fb-tunnels-sysctl",
                       "leftover-units"}
@@ -1643,8 +1643,21 @@ def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: 
     )
     if killed is None:
         raise EvidenceError("systemd did not report the provider's SIGKILL exit")
-    if f"retired held attempt unit {unit}" not in evidence.text(f"{base}/recovery-stderr").splitlines():
-        raise EvidenceError("the restart recovery did not record retiring the held attempt unit")
+    if evidence.line(f"{base}/recovery-reconcile") != "0":
+        raise EvidenceError("the recovered provider's restart reconciliation did not finish in time")
+    restarted_log = log[killed.end():]
+    second_start = re.search(
+        r"^\[[^\]]+\] \S+ systemd\[1\]: Started .* provider-runtime\.$", restarted_log, re.M,
+    )
+    if second_start is None:
+        raise EvidenceError("the journal never shows the provider restarting after its SIGKILL")
+    recovered_log = restarted_log[second_start.end():]
+    if "restart reconciliation failed" in recovered_log:
+        raise EvidenceError("the recovered provider's restart reconciliation failed")
+    if re.search(
+        rf"^\[[^\]]+\] \S+ \S+: retired held attempt unit {re.escape(unit)}$", recovered_log, re.M,
+    ) is None:
+        raise EvidenceError("the recovered provider did not record retiring the held attempt unit")
     state = properties(evidence, f"{base}/recovery-state")
     restarted = state.get("MainPID", "")
     if (evidence.line(f"{base}/recovery-status") != "0" or not restarted.isdigit()

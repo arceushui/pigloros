@@ -575,6 +575,8 @@ DEACTIVATED = f"[ 121.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Deac
 RUNTIME_LOG = (f"[ 100.0] {HOST} systemd[1]: Starting /var/lib/pigloros/sandbox/providers/ab provider-runtime...\n"
                f"[ 101.0] {HOST} systemd[1]: Started /var/lib/pigloros/sandbox/providers/ab provider-runtime.\n"
                + STOPPING + DEACTIVATED)
+RECOVERY_RETIRED = (f"[ 101.5] {HOST} piglor-sandbox-runtime[820]: retired held attempt unit "
+                    "pigloros-attempt-0123456789abcdef0123456789abcdef.service\n")
 RUNTIME_TREE = ("\td\t700\nsandbox\td\t700\nsandbox/staging\td\t700\nsandbox/registry\td\t700\n"
                 "provider-execute.sock\ts\t600\nprovider-control.sock\ts\t600\n")
 LAUNCHER_HEADERS = ("ELF Header:\n  Type:                              EXEC (Executable file)\n"
@@ -651,15 +653,14 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         runtime_log = (
             f"[ 109.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Main process exited, code=killed, status=9/KILL\n"
             f"[ 109.1] {HOST} systemd[1]: piglor-sandbox-runtime.service: Failed with result 'signal'.\n"
-            + RUNTIME_LOG
+            + RUNTIME_LOG.replace(STOPPING, RECOVERY_RETIRED + STOPPING)
         )
         recovery = {
             f"{base}/recovery-status": "0\n",
             f"{base}/recovery-state": "MainPID=820\nActiveState=active\nSubState=running\nResult=success\n",
             **{f"{base}/{name}": "" for name in ("recovery-unit", "recovery-cgroup",
                                                 "recovery-mounts", "recovery-attempt-files")},
-            f"{base}/recovery-stderr": "retired held attempt unit "
-            "pigloros-attempt-0123456789abcdef0123456789abcdef.service\nrecovered\n",
+            f"{base}/recovery-stderr": "", f"{base}/recovery-reconcile": "0\n",
         }
     if case == "straggler":
         recovery = {f"{base}/straggler-processes": ""}
@@ -1780,8 +1781,24 @@ class EvidenceTests(unittest.TestCase):
         for record in ("recovery-unit", "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"):
             with self.subTest(record=record), self.assertRaisesRegex(checker.EvidenceError, record):
                 self.verdict(change=lambda files: files.update({f"{base}/{record}": "present\n"}))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not finish in time"):
+            self.verdict(change=lambda files: files.update({f"{base}/recovery-reconcile": "1\n"}))
+        log = f"{base}/runtime-log"
+
+        def with_log(change):
+            return lambda files: files.update({log: change(files[log])})
+
         with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring"):
-            self.verdict(change=lambda files: files.update({f"{base}/recovery-stderr": "recovered\n"}))
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "")))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring"):
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "").replace(
+                "Starting", RECOVERY_RETIRED + "Starting", 1)))
+        with self.assertRaisesRegex(checker.EvidenceError, "never shows the provider restarting"):
+            self.verdict(change=with_log(lambda text: text.replace("Started", "Starting")))
+        with self.assertRaisesRegex(checker.EvidenceError, "restart reconciliation failed"):
+            self.verdict(change=with_log(lambda text: text.replace(
+                RECOVERY_RETIRED, RECOVERY_RETIRED.replace(
+                    "retired held attempt unit", "pos-sandboxd: restart reconciliation failed: x # "))))
         with self.assertRaisesRegex(checker.EvidenceError, "did not restart and reach READY"):
             self.verdict(change=lambda files: files.update({f"{base}/recovery-status": "1\n"}))
 

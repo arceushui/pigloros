@@ -298,18 +298,41 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     | { grep -F 'pigloros-attempt-' || true; } >"$1/attempt-journal"
 }
 
+# The restarted runtime reports READY before its reconciliation runs, so what it did to the dead
+# provider's attempt unit is observed, not assumed: wait until its journal records the outcome and
+# the unit is gone, bounded. A timeout is recorded and fails the case.
+wait_for_recovery() { # ATTEMPT_UNIT
+  local attempts="${RECOVERY_WAIT_ATTEMPTS:-120}" log
+  while ((attempts-- > 0)); do
+    log="$(journalctl --boot --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
+    if grep -Eq "^(restart reconciliation failed|could not retire held attempt unit )" <<<"${log}"; then
+      return 0
+    fi
+    if grep -Fxq "retired held attempt unit $1" <<<"${log}" \
+      && [[ -z "$(systemctl list-units --all --type=service --no-legend --plain --full "$1")" ]]; then
+      return 0
+    fi
+    sleep "${RECOVERY_WAIT_STEP:-0.5}"
+  done
+  return 1
+}
+
 recover_fixture_runtime() { # DIR BINARY
-  local attempt status=0 name
+  local attempt status=0 reconciled=0 name
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   : >"$1/recovery-unit"
   : >"$1/recovery-cgroup"
   : >"$1/recovery-mounts"
   : >"$1/recovery-attempt-files"
-  pos-sandboxd-conformance recover-endpoints "${attempt}" 2>"$1/recovery-stderr" || status=$?
+  pos-sandboxd-conformance recover-endpoints 2>"$1/recovery-stderr" || status=$?
   if [[ $status == 0 ]]; then
     start_runtime "$2" 2>>"$1/recovery-stderr" || status=$?
   fi
+  if [[ $status == 0 ]]; then
+    wait_for_recovery "pigloros-attempt-${attempt}.service" || reconciled=1
+  fi
   printf '%s\n' "${status}" >"$1/recovery-status"
+  printf '%s\n' "${reconciled}" >"$1/recovery-reconcile"
   systemctl show "${RUNTIME_UNIT}.service" --property=MainPID,ActiveState,SubState,Result \
     >"$1/recovery-state"
   if [[ ${attempt} =~ ^[0-9a-f]{32}$ ]]; then

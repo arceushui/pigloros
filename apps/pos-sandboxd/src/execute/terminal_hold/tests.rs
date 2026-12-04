@@ -1052,14 +1052,16 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
     let start_stop_post = async { processes.finish_after_main_kill(READ_LIMIT).await };
     let release_control_pid = async {
         control_pid_gate.wait_until_entered(READ_LIMIT).await?;
+        let entered_at = Instant::now();
         tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
         control_pid_gate.release();
-        Ok::<_, std::io::Error>(())
+        Ok::<_, std::io::Error>(entered_at)
     };
     let (decision, start_result, release_result) =
         tokio::join!(owner.capture(), start_stop_post, release_control_pid);
     start_result?;
-    release_result?;
+    let entered_at = release_result?;
+    assert!(entered_at < enforcement + Duration::from_millis(25));
     let TerminalCaptureDecision {
         deadlines,
         capture,
