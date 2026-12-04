@@ -1080,6 +1080,11 @@ class ConcurrentCaseTests(TempTestCase):
         self.write_concurrent(intervals=widest)
         self.assertEqual(self.judged()["status"], "passed")
 
+    def test_the_single_execute_file_set_is_what_the_guest_producer_writes(self) -> None:
+        expected = {"execute-report", "execute-stderr", "execute-status"}
+        expected |= {"runtime-output", "timings", "leftovers"}
+        self.assertEqual(set(CHECKER.CASE_FILES), expected)
+
     def test_the_sweep_counts_the_most_intervals_sharing_an_instant(self) -> None:
         self.assertEqual(CHECKER.max_overlap([(1, 5), (2, 6), (3, 7)]), 3)
         self.assertEqual(CHECKER.max_overlap([(1, 5), (5, 9)]), 1)

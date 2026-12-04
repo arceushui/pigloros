@@ -99,6 +99,8 @@ LEAK_KINDS = ("mount", "umount-failure", "unit", "cgroup")
 REQUEST = re.compile(r"^[0-9a-f]{32}$")
 EXECUTE_REPORT = "execute-report"
 DIAGNOSTIC_FILES = ("execute-stderr", "execute-status", "runtime-output")
+# The files of a single-execute case directory.
+CASE_FILES = (EXECUTE_REPORT, *DIAGNOSTIC_FILES, "timings", "leftovers")
 ATTEMPT_PREFIX = "attempt-"
 
 # The release1 row an acting case's report must show, by manifest act.
