@@ -26,7 +26,8 @@
 //! The effects the caller presents are cross-checked against the records the
 //! transaction parsed: the graph counts against the dependency bundle, the
 //! host Tick against the host progress and the head ref against the first
-//! state revision the Commit mints.
+//! roster member's state revision when the pass invokes that member (the
+//! current head ref otherwise).
 //!
 //! The decisions, the clock and the batch's extractor run belong to the
 //! caller: it presents the metadata decision's outcome, the writer's time
@@ -37,12 +38,13 @@ use pos_core::community_lifecycle::{
     CommunityCopyInventoryV1, CommunityCurrentViewV1, CommunityDecisionRowV1,
     CommunityDependencyBundleV1, CommunityGraphCountsV1, CommunityGraphRootV1,
     CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMaterializationReferenceV1, CommunityMaterializationV1, CommunityMetadataSchemaV1,
-    CommunityMetadataScopeInputV1, CommunityMetadataScopeV1, CommunityNativeNodeReferenceV1,
-    CommunityOriginalProvenanceV1, CommunityPassKeyV1, CommunityScopeBindingV1,
-    CommunityScopeMemberV1, CommunityScopeMembersV1, CommunitySealedResultV1,
-    CommunitySelectedHeadV1, CommunitySelectionInputV1, CommunitySelectionV1,
-    CommunitySharedCountsV1, CommunityTimelineFloorV1, CommunityTimelineFloorsV1,
+    CommunityMaterializationReferenceV1, CommunityMaterializationV1, CommunityMemberProgressV1,
+    CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1, CommunityMetadataScopeV1,
+    CommunityNativeNodeReferenceV1, CommunityOriginalProvenanceV1, CommunityPassKeyV1,
+    CommunityScopeBindingV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
+    CommunitySealedResultV1, CommunitySelectedHeadV1, CommunitySelectionInputV1,
+    CommunitySelectionV1, CommunitySharedCountsV1, CommunityTimelineFloorV1,
+    CommunityTimelineFloorsV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
@@ -198,8 +200,12 @@ pub(super) struct CommittedPassCommitV1 {
     pub(super) records: Vec<(CommunityMetadataSchemaV1, SealedMetadataV1)>,
     /// The sealed CPC1.
     pub(super) sealed: SealedMetadataV1,
-    /// The CPC1, its digest, the COA1s and the CMI1s.
-    pub(super) commit: CommunityCommitRecordsV1,
+    /// The canonical CPC1.
+    pub(super) commit: Zeroizing<Vec<u8>>,
+    /// `H(CPC1)`.
+    pub(super) commit_digest: Hash,
+    /// The COA1s of the registered records, in record order.
+    pub(super) admissions: Vec<CommunityArtifactAdmissionV1>,
     /// The leaf grants of the Reserve's execute rows, ascending.
     pub(super) leaf_grants: Vec<Hash>,
     /// `H_r`: the original evidence is expired at or after it.
@@ -213,7 +219,9 @@ pub struct CommunityStagedPassCommitV1<'a> {
     batch: &'a CommunityArtifactBatchV1,
     /// The records sealed before the successor CSI1, in order.
     leading: Vec<(CommunityMetadataSchemaV1, Zeroizing<Vec<u8>>)>,
-    records: CommunityCommitRecordsV1,
+    commit: Zeroizing<Vec<u8>>,
+    commit_digest: Hash,
+    admissions: Vec<CommunityArtifactAdmissionV1>,
     input: CommunityCommitInputV1,
     scope: CommunityMetadataScopeV1<'static>,
     metadata_key: [u8; 16],
@@ -312,7 +320,10 @@ impl MemoryCommunityDomainV1 {
             call.batch.records(),
             call.names,
         )?;
-        check_effects(call, rederived, &records)?;
+        let current = self
+            .agreed_view(call.timeline)
+            .map(|selected| selected.head_ref);
+        check_effects(call, (record, rederived), (&records, current))?;
         CommunityMetadataScopeV1::new(CommunityMetadataScopeInputV1 {
             store_incarnation: self.store_incarnation,
             metadata_anchor_timeline: anchor.0,
@@ -331,7 +342,9 @@ impl MemoryCommunityDomainV1 {
             context: call.context,
             batch: call.batch,
             leading: leading_records(call, &records),
-            records,
+            commit: Zeroizing::new(records.commit().to_vec()),
+            commit_digest: records.commit_digest(),
+            admissions: records.into_admissions(),
             input: commit_input(call, result.as_input().candidate_head_digest),
             scope,
             metadata_key: reserved.metadata_key,
@@ -377,8 +390,8 @@ impl MemoryCommunityDomainV1 {
     /// `writer_time_micros` is the call's trusted time at the writer.
     ///
     /// # Errors
-    /// Returns `OperationActive` for a `held` call of another context. Then,
-    /// in this order, `ContextClosed` for a writer time at or after the
+    /// Returns `ContextClosed` for a `held` call whose context has latched
+    /// and `OperationActive` for one of another context. Then, in this order, `ContextClosed` for a writer time at or after the
     /// decision bound, `EvidenceUnavailable` for one at or after the metadata
     /// owner result's expiry, for an unreadable selection and for one with no
     /// floor for T, `StaleGeneration` and `StaleFrontier` for a moved
@@ -394,9 +407,7 @@ impl MemoryCommunityDomainV1 {
         staged: CommunityStagedPassCommitV1<'_>,
         writer_time_micros: u64,
     ) -> Result<CommunityPassCommitReceiptV1, Error> {
-        if !held.holds(&self.context) {
-            return Err(Error::OperationActive);
-        }
+        held.check_holds(&self.context)?;
         let (successor, token) = self.fence_pass_commit(held, &staged, writer_time_micros)?;
         self.publish_pass_commit(seal, staged, (&successor, token))
             .map_err(|_| {
@@ -457,7 +468,7 @@ impl MemoryCommunityDomainV1 {
             .map(|()| self.retain_commit(staged, sealed))
     }
 
-    /// Seal the R16.2 record set in order under the pass metadata key.
+    /// Seal the Commit's record set in order under the pass metadata key.
     fn seal_commit_set(
         &mut self,
         staged: &CommunityStagedPassCommitV1<'_>,
@@ -482,11 +493,7 @@ impl MemoryCommunityDomainV1 {
                             .seal(scope, CommunityMetadataSchemaV1::Csi1, successor)
                             .and_then(|selection| {
                                 vault
-                                    .seal(
-                                        scope,
-                                        CommunityMetadataSchemaV1::Cpc1,
-                                        staged.records.commit(),
-                                    )
+                                    .seal(scope, CommunityMetadataSchemaV1::Cpc1, &staged.commit)
                                     .map(|commit| CommunitySealedCommitV1 {
                                         records,
                                         selection,
@@ -510,7 +517,9 @@ impl MemoryCommunityDomainV1 {
             metadata_key: staged.metadata_key,
             records: sealed.records,
             sealed: sealed.commit,
-            commit: staged.records,
+            commit: staged.commit,
+            commit_digest: staged.commit_digest,
+            admissions: staged.admissions,
             leaf_grants: staged.leaf_grants,
             evidence_not_after_micros: staged.evidence_not_after_micros,
         };
@@ -548,7 +557,7 @@ impl MemoryCommunityDomainV1 {
             return Err(Error::EvidenceExpired);
         }
         let opened = vault.open(&original.sealed)?;
-        if opened.as_slice() == original.commit.commit() {
+        if opened.as_slice() == original.commit.as_slice() {
             Ok(receipt_of(key, original))
         } else {
             Err(Error::EvidenceUnavailable)
@@ -597,7 +606,7 @@ impl MemoryCommunityDomainV1 {
     ) -> &[CommunityArtifactAdmissionV1] {
         self.pass_commits
             .get(&(timeline, reservation_operation_id))
-            .map(|original| original.commit.admissions())
+            .map(|original| original.admissions.as_slice())
             .unwrap_or_default()
     }
 
@@ -633,8 +642,8 @@ fn receipt_of(
     CommunityPassCommitReceiptV1 {
         timeline: key.0,
         reservation_operation_id: key.1,
-        commit_digest: original.commit.commit_digest(),
-        commit: Zeroizing::new(original.commit.commit().to_vec()),
+        commit_digest: original.commit_digest,
+        commit: original.commit.clone(),
     }
 }
 
@@ -734,14 +743,17 @@ fn progress_facts(
 /// The effects the caller presents are the ones the parsed records name.
 fn check_effects(
     call: &CommunityPassCommitCallV1<'_>,
-    rederived: &CommunityRederivedV1,
-    records: &CommunityCommitRecordsV1,
+    (record, rederived): (&CommunityPassRecordV1, &CommunityRederivedV1),
+    (records, current): (
+        &CommunityCommitRecordsV1,
+        Option<CommunityMaterializationReferenceV1>,
+    ),
 ) -> Result<(), Error> {
     let effects = &call.effects;
     let facts = [
         effects.graph == rederived.graph,
         effects.host_tick == rederived.host_tick,
-        first_state_head_ref(records) == Some(effects.head_ref),
+        expected_head_ref(call, record, (records, current)) == Some(effects.head_ref),
     ];
     if facts.iter().all(|fact| *fact) {
         Ok(())
@@ -750,17 +762,49 @@ fn check_effects(
     }
 }
 
-/// The materialization reference of the first state revision the Commit
-/// mints.
-pub(super) fn first_state_head_ref(
+/// The head ref the Commit leaves: the first roster member's state revision
+/// the Commit mints when that member is invoked, and the current head ref
+/// otherwise.
+fn expected_head_ref(
+    call: &CommunityPassCommitCallV1<'_>,
+    record: &CommunityPassRecordV1,
+    (records, current): (
+        &CommunityCommitRecordsV1,
+        Option<CommunityMaterializationReferenceV1>,
+    ),
+) -> Option<CommunityMaterializationReferenceV1> {
+    record
+        .reserved
+        .members
+        .first()
+        .filter(|member| member.roster_index == 0)
+        .map_or(current, |member| {
+            call.plaintexts
+                .member_progress
+                .iter()
+                .filter_map(|progress| {
+                    CommunityMemberProgressV1::from_canonical_cbor(progress).ok()
+                })
+                .map(|progress| *progress.as_input())
+                .find(|progress| progress.member_binding_digest == member.cmb1_digest)
+                .and_then(|progress| minted_state_ref(records, progress.state_revision_digest))
+        })
+}
+
+/// The materialization reference of the state revision with `logical_digest`
+/// that the Commit mints.
+pub(super) fn minted_state_ref(
     records: &CommunityCommitRecordsV1,
+    logical_digest: Hash,
 ) -> Option<CommunityMaterializationReferenceV1> {
     records
         .materializations()
         .iter()
         .filter_map(|bytes| CommunityMaterializationV1::from_canonical_cbor(bytes).ok())
         .map(|materialization| *materialization.as_input())
-        .find(|input| input.record_magic == *b"CSR1")
+        .find(|input| {
+            input.record_magic == *b"CSR1" && input.logical_record_digest == logical_digest
+        })
         .map(|input| input.materialization)
 }
 
