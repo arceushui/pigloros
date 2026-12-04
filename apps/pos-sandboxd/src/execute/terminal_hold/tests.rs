@@ -3,7 +3,8 @@ use pos_reference::sandbox_provider_protocol::CancelSource;
 use super::super::{recheck_and_open, AttemptCancel, Bounds};
 use super::*;
 use crate::terminal_capture::custody_tests::{
-    terminal_fixture, terminal_fixture_with_delayed_helper_exec, TerminalFixture, INVOCATION,
+    terminal_fixture, terminal_fixture_with_delayed_helper_exec,
+    terminal_fixture_without_payload_pidfd, TerminalFixture, INVOCATION,
 };
 use crate::test_fixtures::{capture_store, checked_root, LoopbackConnector, TestResult, ATTEMPT};
 use crate::{
@@ -31,6 +32,158 @@ enum Finish {
     TimeoutFirstVisibleAfterCapture,
     TimeoutWithWitness,
     TimeoutWithoutWitness,
+    PayloadPidfdUnavailable,
+}
+
+#[derive(Clone, Copy)]
+enum FixtureMode {
+    Standard,
+    DelayedHelperExec,
+    PayloadPidfdUnavailable,
+}
+
+#[derive(Clone, Copy)]
+enum ServiceMode {
+    Success,
+    TimeoutAfterCapture,
+    RuntimeTimeoutWithWitness,
+    RuntimeTimeoutWithoutWitness,
+}
+
+impl ServiceMode {
+    const fn runtime_timeout(self) -> bool {
+        matches!(
+            self,
+            Self::RuntimeTimeoutWithWitness | Self::RuntimeTimeoutWithoutWitness
+        )
+    }
+
+    const fn needs_running_witness(self) -> bool {
+        matches!(self, Self::RuntimeTimeoutWithWitness)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProcessObservation {
+    RetirePayload {
+        await_stop: bool,
+    },
+    Escalate {
+        wait_for_stop: bool,
+        start_helper_during_kill: bool,
+    },
+}
+
+impl ProcessObservation {
+    const fn expects_stop_call(self) -> bool {
+        match self {
+            Self::RetirePayload { await_stop } => await_stop,
+            Self::Escalate { wait_for_stop, .. } => wait_for_stop,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CaptureObservation {
+    None,
+    CancelAfterControlPid,
+    HoldSettledResult,
+}
+
+#[derive(Clone, Copy)]
+struct FinishScenario {
+    fixture: FixtureMode,
+    service: ServiceMode,
+    cancel_before_capture: bool,
+    hide_stop_post_helper: bool,
+    processes: ProcessObservation,
+    capture: CaptureObservation,
+}
+
+impl FinishScenario {
+    const STANDARD: Self = Self {
+        fixture: FixtureMode::Standard,
+        service: ServiceMode::Success,
+        cancel_before_capture: false,
+        hide_stop_post_helper: false,
+        processes: ProcessObservation::RetirePayload { await_stop: false },
+        capture: CaptureObservation::None,
+    };
+
+    const fn for_finish(finish: Finish) -> Self {
+        match finish {
+            Finish::PayloadExit => Self::STANDARD,
+            Finish::Cancelled => Self {
+                cancel_before_capture: true,
+                processes: ProcessObservation::RetirePayload { await_stop: true },
+                ..Self::STANDARD
+            },
+            Finish::Escalated => Self {
+                cancel_before_capture: true,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: true,
+                    start_helper_during_kill: false,
+                },
+                ..Self::STANDARD
+            },
+            Finish::MissingHelper => Self {
+                cancel_before_capture: true,
+                hide_stop_post_helper: true,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: true,
+                    start_helper_during_kill: false,
+                },
+                ..Self::STANDARD
+            },
+            Finish::HelperStartsDuringKill => Self {
+                fixture: FixtureMode::DelayedHelperExec,
+                cancel_before_capture: true,
+                hide_stop_post_helper: true,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: true,
+                    start_helper_during_kill: true,
+                },
+                ..Self::STANDARD
+            },
+            Finish::CancelledAfterCapture => Self {
+                fixture: FixtureMode::DelayedHelperExec,
+                capture: CaptureObservation::CancelAfterControlPid,
+                ..Self::STANDARD
+            },
+            Finish::HoldSettledResult => Self {
+                capture: CaptureObservation::HoldSettledResult,
+                ..Self::STANDARD
+            },
+            Finish::HelperTimeout => Self {
+                fixture: FixtureMode::DelayedHelperExec,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: false,
+                    start_helper_during_kill: false,
+                },
+                ..Self::STANDARD
+            },
+            Finish::TimeoutFirstVisibleAfterCapture => Self {
+                service: ServiceMode::TimeoutAfterCapture,
+                ..Self::STANDARD
+            },
+            Finish::TimeoutWithWitness => Self {
+                service: ServiceMode::RuntimeTimeoutWithWitness,
+                ..Self::STANDARD
+            },
+            Finish::TimeoutWithoutWitness => Self {
+                service: ServiceMode::RuntimeTimeoutWithoutWitness,
+                ..Self::STANDARD
+            },
+            Finish::PayloadPidfdUnavailable => Self {
+                fixture: FixtureMode::PayloadPidfdUnavailable,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: false,
+                    start_helper_during_kill: false,
+                },
+                ..Self::STANDARD
+            },
+        }
+    }
 }
 
 struct SupervisorRun {
@@ -46,7 +199,8 @@ struct SupervisorRun {
 }
 
 async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestResult<SupervisorRun> {
-    let fixture = fixture_for(finish, settled_invocation).await?;
+    let scenario = FinishScenario::for_finish(finish);
+    let fixture = fixture_for(scenario, settled_invocation).await?;
     let TerminalFixture {
         manager,
         started,
@@ -58,11 +212,10 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     let (store_root, store) = capture_store()?;
     let cancel = AttemptCancel::new();
     let signal = cancel.signal();
-    let cancel_before_capture = cancel_before_capture(finish);
-    if cancel_before_capture {
+    if scenario.cancel_before_capture {
         cancel.cancel(CancelSource::CancelRequest);
     }
-    let running = if matches!(finish, Finish::TimeoutWithWitness) {
+    let running = if scenario.service.needs_running_witness() {
         Some(
             manager
                 .read_running_timeout_witness(&started, INVOCATION)
@@ -80,7 +233,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     .with_running(running);
     let (_, stdio, channels) = recheck_and_open(&attempt, || Ok(checked_root(&attempt)))?;
     drop(stdio);
-    if matches!(finish, Finish::HoldSettledResult) {
+    if matches!(scenario.capture, CaptureObservation::HoldSettledResult) {
         processes.hold_settled_result();
     }
     let control_pid_reads = processes.control_pid_reads();
@@ -105,14 +258,11 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     let started_at = Instant::now();
     let (execution, stop_seen, observation) = tokio::join!(
         Box::pin(manager.supervise_terminal_hold(released, release, cleanup)),
-        observe_processes(finish, &mut processes, cancel_before_capture),
-        observe_capture(finish, cancel, control_pid_reads, result_gate),
+        observe_processes(scenario.processes, &mut processes),
+        observe_capture(scenario.capture, cancel, control_pid_reads, result_gate),
     );
     observation?;
-    if matches!(
-        finish,
-        Finish::Escalated | Finish::MissingHelper | Finish::HelperStartsDuringKill
-    ) {
+    if scenario.processes.expects_stop_call() {
         assert_eq!(processes.stop_calls(), 1);
     }
     let stop_seen = stop_seen?;
@@ -134,89 +284,75 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     })
 }
 
-async fn fixture_for(finish: Finish, settled_invocation: [u8; 16]) -> TestResult<TerminalFixture> {
-    let fixture = if matches!(
-        finish,
-        Finish::HelperStartsDuringKill | Finish::CancelledAfterCapture | Finish::HelperTimeout
-    ) {
-        terminal_fixture_with_delayed_helper_exec(settled_invocation, false, true).await?
-    } else {
-        terminal_fixture(
-            settled_invocation,
-            matches!(
-                finish,
-                Finish::TimeoutWithWitness | Finish::TimeoutWithoutWitness
-            ),
-        )
-        .await?
+async fn fixture_for(
+    scenario: FinishScenario,
+    settled_invocation: [u8; 16],
+) -> TestResult<TerminalFixture> {
+    let fixture = match scenario.fixture {
+        FixtureMode::Standard => {
+            terminal_fixture(settled_invocation, scenario.service.runtime_timeout()).await?
+        }
+        FixtureMode::DelayedHelperExec => {
+            terminal_fixture_with_delayed_helper_exec(
+                settled_invocation,
+                scenario.service.runtime_timeout(),
+                true,
+            )
+            .await?
+        }
+        FixtureMode::PayloadPidfdUnavailable => {
+            terminal_fixture_without_payload_pidfd(settled_invocation).await?
+        }
     };
-    if matches!(
-        finish,
-        Finish::MissingHelper | Finish::HelperStartsDuringKill
-    ) {
+    if scenario.hide_stop_post_helper {
         fixture.processes.hide_stop_post_helper();
     }
-    if matches!(finish, Finish::TimeoutFirstVisibleAfterCapture) {
+    if matches!(scenario.service, ServiceMode::TimeoutAfterCapture) {
         fixture.processes.timeout_after_settle();
     }
     Ok(fixture)
 }
 
-const fn cancel_before_capture(finish: Finish) -> bool {
-    matches!(
-        finish,
-        Finish::Cancelled
-            | Finish::Escalated
-            | Finish::MissingHelper
-            | Finish::HelperStartsDuringKill
-    )
-}
-
 async fn observe_processes(
-    finish: Finish,
+    observation: ProcessObservation,
     processes: &mut crate::terminal_capture::custody_tests::FixtureProcesses,
-    cancel_before_capture: bool,
 ) -> std::io::Result<Option<Instant>> {
-    match finish {
-        Finish::Escalated
-        | Finish::MissingHelper
-        | Finish::HelperStartsDuringKill
-        | Finish::HelperTimeout => processes
-            .observe_fallback(
-                LIMIT,
-                !matches!(finish, Finish::HelperTimeout),
-                matches!(finish, Finish::HelperStartsDuringKill),
-                false,
-            )
-            .await
-            .map(Some),
-        _ => processes
-            .finish_after_retirement(cancel_before_capture, LIMIT)
+    match observation {
+        ProcessObservation::RetirePayload { await_stop } => processes
+            .finish_after_retirement(await_stop, LIMIT)
             .await
             .map(|()| None),
+        ProcessObservation::Escalate {
+            wait_for_stop,
+            start_helper_during_kill,
+        } => processes
+            .observe_fallback(LIMIT, wait_for_stop, start_helper_during_kill, false)
+            .await
+            .map(Some),
     }
 }
 
 async fn observe_capture(
-    finish: Finish,
+    observation: CaptureObservation,
     cancel: AttemptCancel,
     control_pid_reads: Arc<AtomicUsize>,
     result_gate: Arc<crate::terminal_capture::custody_tests::SettledResultGate>,
 ) -> std::io::Result<()> {
-    if matches!(finish, Finish::CancelledAfterCapture) {
-        tokio::time::timeout(LIMIT, async {
-            while control_pid_reads.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .map_err(std::io::Error::other)?;
-        cancel.cancel(CancelSource::CancelRequest);
+    match observation {
+        CaptureObservation::None => Ok(()),
+        CaptureObservation::CancelAfterControlPid => {
+            tokio::time::timeout(LIMIT, async {
+                while control_pid_reads.load(Ordering::Acquire) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            cancel.cancel(CancelSource::CancelRequest);
+            Ok(())
+        }
+        CaptureObservation::HoldSettledResult => result_gate.wait_until_entered(LIMIT).await,
     }
-    if matches!(finish, Finish::HoldSettledResult) {
-        result_gate.wait_until_entered(LIMIT).await?;
-    }
-    Ok(())
 }
 
 fn assert_settled_execution(execution: &SystemdExecution, ending: AttemptEnding) -> TestResult {
@@ -334,6 +470,33 @@ async fn a_missing_stop_post_helper_fails_closed_and_escalates_the_cgroup() -> T
     assert!(matches!(
         error.downcast_ref::<TerminalCaptureError>(),
         Some(TerminalCaptureError::Deadline)
+    ));
+    let evidence = failure.evidence.ok_or("release evidence was lost")?;
+    assert!(evidence.release().release().is_some());
+    assert!(evidence.terminal().is_none());
+    assert!(!run.unpinned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unavailable_payload_pidfd_forfeits_terminal_capture_and_kills_the_cgroup() -> TestResult
+{
+    let run = Box::pin(run_supervisor(Finish::PayloadPidfdUnavailable, INVOCATION)).await?;
+    assert!(run.cgroup_killed);
+    assert!(run.cgroup_empty);
+    assert_eq!(run.stop_calls, 0);
+    let Err(failure) = run.execution else {
+        return Err("terminal evidence cannot be captured without the payload pidfd".into());
+    };
+    assert_eq!(failure.unit, UnitState::Killed);
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not fail closed on an unavailable payload pidfd".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::Process(
+            crate::KernelObservationError::NoMainProcess
+        ))
     ));
     let evidence = failure.evidence.ok_or("release evidence was lost")?;
     assert!(evidence.release().release().is_some());

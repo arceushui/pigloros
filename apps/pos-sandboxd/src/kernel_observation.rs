@@ -597,6 +597,24 @@ impl ObservedUnit {
         })
     }
 
+    /// Keep the observed payload PID but omit its pidfd to exercise fail-closed
+    /// lifecycle handling at the terminal-capture boundary.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn terminal_fixture_without_main_pidfd(
+        invocation: [u8; 16],
+        pid: u32,
+        (device, inode): (u64, u64),
+    ) -> crate::test_fixtures::TestResult<Self> {
+        let mut observation = KernelObservation::fixture(invocation).with_main_pid_for_test(pid);
+        observation.cgroup = KernelIdentity::of(device, inode)?;
+        Ok(Self {
+            observation,
+            main_pidfd: None,
+            work: None,
+        })
+    }
+
     /// An observation that holds `work` as its `/work` handle.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]

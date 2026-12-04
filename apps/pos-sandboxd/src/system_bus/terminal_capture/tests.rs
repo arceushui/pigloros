@@ -572,6 +572,19 @@ pub(crate) async fn terminal_fixture(
     terminal_fixture_with_delayed_helper_exec(settled_invocation, runtime_timeout, false).await
 }
 
+pub(crate) async fn terminal_fixture_without_payload_pidfd(
+    settled_invocation: [u8; 16],
+) -> TestResult<TerminalFixture> {
+    let mut fixture = terminal_fixture(settled_invocation, false).await?;
+    let pid = fixture.processes.payload.0.id();
+    fixture.release = released(ObservedUnit::terminal_fixture_without_main_pidfd(
+        settled_invocation,
+        pid,
+        fixture.cgroup.identity(),
+    )?)?;
+    Ok(fixture)
+}
+
 pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     settled_invocation: [u8; 16],
     runtime_timeout: bool,
