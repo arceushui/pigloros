@@ -73,6 +73,7 @@ enum ProcessObservation {
     RetirePayload {
         await_stop: bool,
     },
+    ProtocolFailureKill,
     Escalate {
         wait_for_stop: bool,
         start_helper_during_kill: bool,
@@ -83,6 +84,7 @@ impl ProcessObservation {
     const fn expects_stop_call(self) -> bool {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
+            Self::ProtocolFailureKill => false,
             Self::Escalate { wait_for_stop, .. } => wait_for_stop,
         }
     }
@@ -197,6 +199,7 @@ impl FinishScenario {
             },
             Finish::LocalProtocolFailure => Self {
                 network: NetworkObservation::LocalProtocolFailure,
+                processes: ProcessObservation::ProtocolFailureKill,
                 ..Self::STANDARD
             },
         }
@@ -373,6 +376,9 @@ async fn observe_processes(
             .finish_after_retirement(await_stop, LIMIT)
             .await
             .map(|()| None),
+        ProcessObservation::ProtocolFailureKill => {
+            processes.finish_after_main_kill(LIMIT).await.map(|()| None)
+        }
         ProcessObservation::Escalate {
             wait_for_stop,
             start_helper_during_kill,
@@ -437,13 +443,13 @@ async fn the_owner_captures_before_retirement_then_settles_the_empty_invocation(
 }
 
 #[tokio::test]
-async fn a_local_protocol_failure_keeps_the_terminal_capture_for_evidence() -> TestResult {
+async fn a_local_protocol_failure_kills_main_and_keeps_terminal_capture() -> TestResult {
     let run = Box::pin(run_supervisor(Finish::LocalProtocolFailure, INVOCATION)).await?;
     assert!(run.cgroup_empty);
     assert!(!run.cgroup_killed);
     assert!(run.unpinned);
     let execution = run.execution?;
-    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    assert_eq!(execution.ending, AttemptEnding::ProtocolFailureKilled);
     assert_eq!(
         execution.network.termination(),
         Some(LocalNetworkTermination::ProtocolFailure)

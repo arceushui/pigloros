@@ -21,7 +21,8 @@ use crate::{
     SystemdUnitResultError, SystemdVerifiedStart, TerminalResources,
 };
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, NetworkEndpointConnector, RuntimeTimeoutProof, ServiceFacts,
+    AttemptEvidenceProfile, LocalNetworkTermination, NetworkEndpointConnector, RuntimeTimeoutProof,
+    ServiceFacts,
 };
 
 const WITNESS_POLL: Duration = Duration::from_millis(10);
@@ -58,11 +59,18 @@ type Refresh = Result<Option<RunningTimeoutWitness>, TerminalCaptureError>;
 type SystemdExecution =
     AttemptExecution<SystemdVerifiedStart, BoundAttemptCgroup, ResourceEvidence>;
 type SystemdFailure = ExecuteFailure<BoundAttemptCgroup, ResourceEvidence, SystemdVerifiedStart>;
+type TerminalHoldOutcome =
+    Result<(TerminalResources, NetworkEvidence, AdapterIo, Option<bool>), TerminalCaptureError>;
 
 struct TerminalWorkers {
-    network: tokio::task::JoinHandle<Result<NetworkEvidence, crate::ServeError>>,
+    network: tokio::task::JoinHandle<Result<TerminalNetworkResult, crate::ServeError>>,
     adapter: tokio::task::JoinHandle<AdapterIo>,
     ended: tokio::sync::watch::Sender<Option<bool>>,
+}
+
+struct TerminalNetworkResult {
+    evidence: NetworkEvidence,
+    protocol_failure_killed: Option<bool>,
 }
 
 impl TerminalWorkers {
@@ -70,6 +78,9 @@ impl TerminalWorkers {
         bound: Bound<C>,
         store: std::sync::Arc<pos_reference::sandbox_provider_protocol::NetworkCaptureStore>,
         end: Instant,
+        manager: SystemdTransientUnitTransport,
+        unit: crate::TransientServiceUnitName,
+        call: Duration,
         channels: crate::adapter_stdio::AdapterChannels,
     ) -> (Self, tokio::sync::watch::Receiver<bool>)
     where
@@ -77,7 +88,9 @@ impl TerminalWorkers {
     {
         let (ended, on_end) = tokio::sync::watch::channel(None);
         let (failure, proxy_failed) = tokio::sync::watch::channel(false);
-        let network = tokio::spawn(terminal_network(bound, store, end, failure));
+        let network = tokio::spawn(terminal_network(
+            bound, store, end, manager, unit, call, failure,
+        ));
         let adapter = tokio::spawn(channels.run(on_end));
         (
             Self {
@@ -173,8 +186,15 @@ impl SystemdTransientUnitTransport {
             bounds,
             channels,
         } = released;
-        let (mut workers, proxy_failed) =
-            TerminalWorkers::start(bound, store, bounds.deadline, channels);
+        let (mut workers, proxy_failed) = TerminalWorkers::start(
+            bound,
+            store,
+            bounds.deadline,
+            self.clone(),
+            active.unit_name().clone(),
+            bounds.call,
+            channels,
+        );
         let owner = TerminalOwner {
             manager: self,
             started: &started,
@@ -188,46 +208,13 @@ impl SystemdTransientUnitTransport {
             running: evidence.runtime_timeout(),
         };
         let decision = owner.capture().await;
-        let unit = active.unit_name();
-        let grace = decision.deadlines.cleanup().shutdown().grace().into_std();
-        let mut unit_state = UnitState::KillFailed;
-        let outcome = match decision.capture {
-            Ok(capture) => {
-                let settle_by = decision.deadlines.handoff_cutoff(capture.retired_at, grace);
-                let empty = prove_empty(&cgroup, settle_by).await;
-                workers.ended.send_replace(Some(empty.is_ok()));
-                match empty {
-                    Ok(()) => {
-                        self.settle_terminal_hold(
-                            &started,
-                            TerminalRunWitness {
-                                invocation_id: cgroup.invocation_id(),
-                                running_timeout: decision.running,
-                            },
-                            capture,
-                            settle_by,
-                            &mut workers.network,
-                            &mut workers.adapter,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            Err(error) => {
-                let now = Instant::now();
-                let kill_by = decision.deadlines.handoff_cutoff(now, now + bounds.call);
-                if matches!(by(kill_by, self.kill(unit.clone())).await, Ok(Ok(()))) {
-                    unit_state = UnitState::Killed;
-                }
-                cgroup.kill_all().ok();
-                Err(error)
-            }
-        };
+        let (deadlines, outcome, unit_state) = self
+            .finish_terminal_capture(&started, &cgroup, &mut workers, decision, bounds.call)
+            .await;
         let mut resources = ResourceEvidence::new(Some(evidence), release);
-        resources.record_terminal_deadlines(decision.deadlines.cleanup());
+        resources.record_terminal_deadlines(deadlines.cleanup());
         match outcome {
-            Ok((terminal, network, adapter)) => {
+            Ok((terminal, network, adapter, protocol_failure_killed)) => {
                 use crate::UnitCgroup as _;
                 let identity = cgroup.invocation_id().map(|id| (id, cgroup.identity()));
                 resources.conclude(identity, terminal);
@@ -238,7 +225,11 @@ impl SystemdTransientUnitTransport {
                     ending: if cancel.is_requested() {
                         AttemptEnding::Cancelled { watchdog: None }
                     } else {
-                        AttemptEnding::CgroupEmpty
+                        match protocol_failure_killed {
+                            Some(true) => AttemptEnding::ProtocolFailureKilled,
+                            Some(false) => AttemptEnding::ProtocolFailureKillFailed,
+                            None => AttemptEnding::CgroupEmpty,
+                        }
                     },
                     network,
                     evidence: resources,
@@ -261,15 +252,65 @@ impl SystemdTransientUnitTransport {
         }
     }
 
+    async fn finish_terminal_capture(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+        workers: &mut TerminalWorkers,
+        decision: TerminalCaptureDecision,
+        call: Duration,
+    ) -> (TerminalDeadlines, TerminalHoldOutcome, UnitState) {
+        let deadlines = decision.deadlines;
+        let mut unit_state = UnitState::KillFailed;
+        let outcome = match decision.capture {
+            Ok(capture) => {
+                let grace = deadlines.cleanup().shutdown().grace().into_std();
+                let settle_by = deadlines.handoff_cutoff(capture.retired_at, grace);
+                let empty = prove_empty(cgroup, settle_by).await;
+                workers.ended.send_replace(Some(empty.is_ok()));
+                match empty {
+                    Ok(()) => {
+                        self.settle_terminal_hold(
+                            started,
+                            TerminalRunWitness {
+                                invocation_id: cgroup.invocation_id(),
+                                running_timeout: decision.running,
+                            },
+                            capture,
+                            settle_by,
+                            &mut workers.network,
+                            &mut workers.adapter,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => {
+                let now = Instant::now();
+                let kill_by = deadlines.handoff_cutoff(now, now + call);
+                if matches!(
+                    by(kill_by, self.kill(started.unit_name().clone())).await,
+                    Ok(Ok(()))
+                ) {
+                    unit_state = UnitState::Killed;
+                }
+                cgroup.kill_all().ok();
+                Err(error)
+            }
+        };
+        (deadlines, outcome, unit_state)
+    }
+
     async fn settle_terminal_hold(
         &self,
         started: &SystemdVerifiedStart,
         witness: TerminalRunWitness,
         capture: RetiredTerminalSnapshot,
         settle_by: Instant,
-        network: &mut tokio::task::JoinHandle<Result<NetworkEvidence, crate::ServeError>>,
+        network: &mut tokio::task::JoinHandle<Result<TerminalNetworkResult, crate::ServeError>>,
         adapter: &mut tokio::task::JoinHandle<AdapterIo>,
-    ) -> Result<(TerminalResources, NetworkEvidence, AdapterIo), TerminalCaptureError> {
+    ) -> TerminalHoldOutcome {
         let unit = witness.invocation_id.map(|id| (started, id));
         let service = self.settled_result(unit, settle_by.into());
         let (network, adapter, service) =
@@ -291,7 +332,12 @@ impl SystemdTransientUnitTransport {
         .with_timeout_proof(proof);
         let network = network.map_err(TerminalCaptureError::Observer)??;
         let adapter = adapter.map_err(TerminalCaptureError::Observer)?;
-        Ok((resources, network, adapter))
+        Ok((
+            resources,
+            network.evidence,
+            adapter,
+            network.protocol_failure_killed,
+        ))
     }
 }
 
@@ -337,19 +383,39 @@ async fn terminal_network<C: NetworkEndpointConnector + Send + 'static>(
     bound: Bound<C>,
     store: std::sync::Arc<pos_reference::sandbox_provider_protocol::NetworkCaptureStore>,
     end: Instant,
+    manager: SystemdTransientUnitTransport,
+    unit: crate::TransientServiceUnitName,
+    call: Duration,
     failure: tokio::sync::watch::Sender<bool>,
-) -> Result<NetworkEvidence, crate::ServeError> {
-    let result = match bound {
-        Bound::None => Ok(NetworkEvidence::None),
-        Bound::Replay(replayed) => Ok(NetworkEvidence::Replay(replayed)),
-        Bound::Local(binding, connector) => binding
-            .serve_until(connector, store, end)
-            .await
-            .map(NetworkEvidence::Local),
+) -> Result<TerminalNetworkResult, crate::ServeError> {
+    let (result, protocol_failure) = match bound {
+        Bound::None => (Ok(NetworkEvidence::None), false),
+        Bound::Replay(replayed) => (Ok(NetworkEvidence::Replay(replayed)), false),
+        Bound::Local(binding, connector) => {
+            let local = binding.serve_until(connector, store, end).await;
+            let protocol_failure = matches!(
+                local.as_ref().map(|served| served.session.termination()),
+                Ok(Some(LocalNetworkTermination::ProtocolFailure))
+            );
+            (local.map(NetworkEvidence::Local), protocol_failure)
+        }
     };
     let failed = result.is_err();
     failure.send_replace(failed);
-    result
+    let evidence = result?;
+    let protocol_failure_killed = if protocol_failure {
+        let kill_by = end.min(Instant::now() + call);
+        Some(matches!(
+            by(kill_by, manager.kill_main(unit)).await,
+            Ok(Ok(()))
+        ))
+    } else {
+        None
+    };
+    Ok(TerminalNetworkResult {
+        evidence,
+        protocol_failure_killed,
+    })
 }
 
 impl TerminalOwner<'_> {
