@@ -173,14 +173,7 @@ impl SettledResultGate {
 }
 
 struct TimeoutSettings {
-    service_type: &'static str,
-    exit_type: &'static str,
-    notify_access: &'static str,
-    restart: &'static str,
-    stop_failure_mode: &'static str,
     stop_usec: u64,
-    watchdog_usec: u64,
-    exec_reload: Vec<CommandReadback>,
 }
 
 impl Service {
@@ -255,41 +248,6 @@ impl Service {
     #[zbus(property, name = "TimeoutStopUSec")]
     fn timeout_stop_usec(&self) -> u64 {
         self.settings.stop_usec
-    }
-
-    #[zbus(property, name = "Type")]
-    fn service_type(&self) -> &str {
-        self.settings.service_type
-    }
-
-    #[zbus(property, name = "ExitType")]
-    fn exit_type(&self) -> &str {
-        self.settings.exit_type
-    }
-
-    #[zbus(property, name = "NotifyAccess")]
-    fn notify_access(&self) -> &str {
-        self.settings.notify_access
-    }
-
-    #[zbus(property, name = "Restart")]
-    fn restart(&self) -> &str {
-        self.settings.restart
-    }
-
-    #[zbus(property, name = "TimeoutStopFailureMode")]
-    fn timeout_stop_failure_mode(&self) -> &str {
-        self.settings.stop_failure_mode
-    }
-
-    #[zbus(property, name = "WatchdogUSec")]
-    fn watchdog_usec(&self) -> u64 {
-        self.settings.watchdog_usec
-    }
-
-    #[zbus(property, name = "ExecReload")]
-    fn exec_reload(&self) -> Vec<CommandReadback> {
-        self.settings.exec_reload.clone()
     }
 }
 
@@ -620,14 +578,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
         result_gate: Arc::clone(&result_gate),
         phase: phase.clone(),
         settings: TimeoutSettings {
-            service_type: "exec",
-            exit_type: "main",
-            notify_access: "none",
-            restart: "no",
-            stop_failure_mode: "terminate",
             stop_usec: 60_000_000,
-            watchdog_usec: 0,
-            exec_reload: Vec::new(),
         },
     };
     let (server, connection) = peer_connections(|server| {

@@ -259,9 +259,6 @@ pub enum SystemdUnitResultError {
     /// The observed command or the stop timeout differs from the terminal-hold profile.
     #[error("systemd's stop-post command or timeout differs from the terminal-hold profile")]
     StopPostConfigurationMismatch,
-    /// The manager reports a profile with an alternative timeout path.
-    #[error("systemd's service settings do not support the runtime-timeout proof")]
-    TimeoutConfigurationMismatch,
     /// The clock could not supply a monotonic timestamp for the observation.
     #[error("the manager observation time could not be represented")]
     TimeoutClock(#[source] std::io::Error),
@@ -592,10 +589,6 @@ fn stop_post_observation(
     let (result, code, status) = service_fields(&mut service)?;
     let (result, main_exit) = service_facts(&result, code, status)?;
     verify_stop_post_configuration(&mut service)?;
-    #[cfg(target_os = "linux")]
-    if result == SystemdServiceResult::Timeout {
-        runtime_timeout::verify_timeout_profile(&mut service)?;
-    }
     Ok(SystemdStopPostObservation {
         control_pid,
         result,
@@ -896,9 +889,6 @@ mod tests {
         control_pid: u32,
         stop_post: Vec<ExecCommandReadback>,
         stop_timeout: u64,
-        restart: &'static str,
-        watchdog_usec: u64,
-        reload: Vec<ExecCommandReadback>,
         failing: Option<&'static str>,
     }
 
@@ -911,9 +901,6 @@ mod tests {
                 control_pid: 0,
                 stop_post: Vec::new(),
                 stop_timeout: 0,
-                restart: "no",
-                watchdog_usec: 0,
-                reload: Vec::new(),
                 failing: None,
             }
         }
@@ -948,41 +935,6 @@ mod tests {
         #[zbus(property, name = "TimeoutStopUSec")]
         fn timeout_stop_usec(&self) -> fdo::Result<u64> {
             self.read("TimeoutStopUSec", self.stop_timeout)
-        }
-
-        #[zbus(property, name = "Type")]
-        fn unit_type(&self) -> fdo::Result<&'static str> {
-            self.read("Type", "exec")
-        }
-
-        #[zbus(property, name = "ExitType")]
-        fn exit_type(&self) -> fdo::Result<&'static str> {
-            self.read("ExitType", "main")
-        }
-
-        #[zbus(property, name = "NotifyAccess")]
-        fn notify_access(&self) -> fdo::Result<&'static str> {
-            self.read("NotifyAccess", "none")
-        }
-
-        #[zbus(property, name = "Restart")]
-        fn restart(&self) -> &'static str {
-            self.restart
-        }
-
-        #[zbus(property, name = "WatchdogUSec")]
-        fn watchdog_usec(&self) -> fdo::Result<u64> {
-            self.read("WatchdogUSec", self.watchdog_usec)
-        }
-
-        #[zbus(property, name = "TimeoutStopFailureMode")]
-        fn stop_failure_mode(&self) -> fdo::Result<&'static str> {
-            self.read("TimeoutStopFailureMode", "terminate")
-        }
-
-        #[zbus(property, name = "ExecReload")]
-        fn exec_reload(&self) -> fdo::Result<Vec<ExecCommandReadback>> {
-            self.read("ExecReload", self.reload.clone())
         }
 
         #[zbus(property, name = "Result")]
@@ -1277,34 +1229,14 @@ mod tests {
                 Err(SystemdUnitResultError::TimeoutClock(_))
             ));
         }
-        #[cfg(target_os = "linux")]
-        assert!(matches!(
-            read_stop_post_from(
-                stopping(),
-                Some(ServiceFixture {
-                    restart: "always",
-                    ..timed_out()
-                })
-            )
-            .await?,
-            Err(SystemdUnitResultError::TimeoutConfigurationMismatch)
-        ));
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     async fn read_running_witness(
         unit: UnitFixture,
-        service: Option<ServiceFixture>,
     ) -> TestResult<Result<Option<crate::RunningTimeoutWitness>, SystemdUnitResultError>> {
-        let (_server, client) = peer_connections(|server| {
-            service
-                .into_iter()
-                .fold(server.serve_at(UNIT_PATH, unit), |server, service| {
-                    server.serve_at(UNIT_PATH, service)
-                })
-        })
-        .await?;
+        let (_server, client) = peer_connections(|server| server.serve_at(UNIT_PATH, unit)).await?;
         let transport = SystemdTransientUnitTransport { connection: client };
         let started = started()?;
         let witness = transport
@@ -1320,8 +1252,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn proof_starts_with_a_bracketed_running_success_observation() -> TestResult {
-        let proof = read_running_witness(running(), Some(exited_service()))
+    async fn running_witness_uses_unit_state_without_reading_service_defaults() -> TestResult {
+        let proof = read_running_witness(running())
             .await??
             .ok_or("no running proof returned")?;
         assert!(proof.started_at <= proof.checked_at);
@@ -1330,95 +1262,38 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_running_witness_must_bracket_one_running_successful_invocation() -> TestResult {
+    async fn a_running_witness_must_bracket_one_running_invocation() -> TestResult {
         let foreign = ("active".to_owned(), vec![0x22; 16]);
         let expected = ("active".to_owned(), INVOCATION.to_vec());
         for states in [vec![foreign.clone()], vec![expected.clone(), foreign]] {
             let unit = UnitFixture::new(states).with_sub_state("running");
             assert!(matches!(
-                read_running_witness(unit, Some(exited_service())).await?,
+                read_running_witness(unit).await?,
                 Err(SystemdUnitResultError::InvocationMismatch)
             ));
         }
         let invalid = UnitFixture::new(vec![expected.clone(), ("active".to_owned(), Vec::new())])
             .with_sub_state("running");
         assert!(matches!(
-            read_running_witness(invalid, Some(exited_service())).await?,
+            read_running_witness(invalid).await?,
             Err(SystemdUnitResultError::InvocationIdMalformed)
         ));
         let changed = UnitFixture::new(vec![expected]).with_sub_states(&["running", "stop-post"]);
         assert!(matches!(
-            read_running_witness(changed, Some(exited_service())).await?,
+            read_running_witness(changed).await?,
             Err(SystemdUnitResultError::StateChanged)
         ));
         for unit in [stopping(), running().with_sub_state("reloading")] {
-            assert!(read_running_witness(unit, None).await??.is_none());
-        }
-        let unsuccessful = ServiceFixture {
-            result: "timeout".to_owned(),
-            ..exited_service()
-        };
-        assert!(read_running_witness(running(), Some(unsuccessful))
-            .await??
-            .is_none());
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_running_witness_refuses_alternative_or_unreadable_timeout_settings() -> TestResult {
-        let shorter_stop = ServiceFixture {
-            stop_timeout: 1,
-            ..exited_service()
-        };
-        assert!(matches!(
-            read_running_witness(running(), Some(shorter_stop)).await?,
-            Err(SystemdUnitResultError::StopPostConfigurationMismatch)
-        ));
-        for service in [
-            ServiceFixture {
-                restart: "always",
-                ..exited_service()
-            },
-            ServiceFixture {
-                watchdog_usec: 1,
-                ..exited_service()
-            },
-            ServiceFixture {
-                reload: exited_service().stop_post,
-                ..exited_service()
-            },
-        ] {
-            assert!(matches!(
-                read_running_witness(running(), Some(service)).await?,
-                Err(SystemdUnitResultError::TimeoutConfigurationMismatch)
-            ));
-        }
-        for name in ["Type", "WatchdogUSec", "ExecReload", "Result"] {
-            let service = ServiceFixture {
-                failing: Some(name),
-                ..exited_service()
-            };
-            assert!(matches!(
-                read_running_witness(running(), Some(service)).await?,
-                Err(SystemdUnitResultError::PropertyRead { property, .. }) if property == name
-            ));
+            assert!(read_running_witness(unit).await??.is_none());
         }
         let broken_unit = UnitFixture {
             failing: Some("ActiveState"),
             ..running()
         };
         assert!(matches!(
-            read_running_witness(broken_unit, Some(exited_service())).await?,
+            read_running_witness(broken_unit).await?,
             Err(SystemdUnitResultError::PropertyRead {
                 property: "ActiveState",
-                ..
-            })
-        ));
-        assert!(matches!(
-            read_running_witness(running(), None).await?,
-            Err(SystemdUnitResultError::PropertyRead {
-                property: SERVICE_INTERFACE,
                 ..
             })
         ));

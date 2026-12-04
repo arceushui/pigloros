@@ -1,4 +1,6 @@
-use pos_reference::sandbox_provider_protocol::CancelSource;
+use pos_reference::sandbox_provider_protocol::{
+    CancelSource, LocalNetworkTermination, SandboxExecutionMode,
+};
 
 use super::super::{recheck_and_open, AttemptCancel, Bounds};
 use super::*;
@@ -8,9 +10,11 @@ use crate::terminal_capture::custody_tests::{
 };
 use crate::test_fixtures::{capture_store, checked_root, LoopbackConnector, TestResult, ATTEMPT};
 use crate::{
-    ActiveAttempt, AttemptCgroupError, AttemptLimitEventSource, ReleaseResources,
+    ActiveAttempt, AdmittedAttempt, AttemptCgroupError, AttemptLimitEventSource, ReleaseResources,
     TerminalServiceError,
 };
+use std::io::Write as _;
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -33,6 +37,7 @@ enum Finish {
     TimeoutWithWitness,
     TimeoutWithoutWitness,
     PayloadPidfdUnavailable,
+    LocalProtocolFailure,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +96,12 @@ enum CaptureObservation {
 }
 
 #[derive(Clone, Copy)]
+enum NetworkObservation {
+    None,
+    LocalProtocolFailure,
+}
+
+#[derive(Clone, Copy)]
 struct FinishScenario {
     fixture: FixtureMode,
     service: ServiceMode,
@@ -98,6 +109,7 @@ struct FinishScenario {
     hide_stop_post_helper: bool,
     processes: ProcessObservation,
     capture: CaptureObservation,
+    network: NetworkObservation,
 }
 
 impl FinishScenario {
@@ -108,6 +120,7 @@ impl FinishScenario {
         hide_stop_post_helper: false,
         processes: ProcessObservation::RetirePayload { await_stop: false },
         capture: CaptureObservation::None,
+        network: NetworkObservation::None,
     };
 
     const fn for_finish(finish: Finish) -> Self {
@@ -182,6 +195,34 @@ impl FinishScenario {
                 },
                 ..Self::STANDARD
             },
+            Finish::LocalProtocolFailure => Self {
+                network: NetworkObservation::LocalProtocolFailure,
+                ..Self::STANDARD
+            },
+        }
+    }
+}
+
+fn local_attempt(attempt: &AdmittedAttempt) -> TestResult<AdmittedAttempt> {
+    Ok(
+        AdmittedAttempt::for_test(ATTEMPT, attempt.authority(), SandboxExecutionMode::Local)?
+            .with_launcher(attempt.launcher().clone()),
+    )
+}
+
+fn network_bound(observation: NetworkObservation) -> TestResult<Bound<LoopbackConnector>> {
+    match observation {
+        NetworkObservation::None => Ok(Bound::None),
+        NetworkObservation::LocalProtocolFailure => {
+            let (adapter, binding, connector) = crate::test_fixtures::bound_proxy(
+                crate::test_fixtures::plan()?,
+                std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+                LoopbackConnector,
+            )?;
+            let mut adapter = UnixStream::from(OwnedFd::from(adapter));
+            adapter.write_all(&[0, 0, 0, 0])?;
+            drop(adapter);
+            Ok(Bound::Local(Box::new(binding), connector))
         }
     }
 }
@@ -200,7 +241,10 @@ struct SupervisorRun {
 
 async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestResult<SupervisorRun> {
     let scenario = FinishScenario::for_finish(finish);
-    let fixture = fixture_for(scenario, settled_invocation).await?;
+    let mut fixture = fixture_for(scenario, settled_invocation).await?;
+    if matches!(scenario.network, NetworkObservation::LocalProtocolFailure) {
+        fixture.attempt = local_attempt(&fixture.attempt)?;
+    }
     let TerminalFixture {
         manager,
         started,
@@ -210,6 +254,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         mut processes,
     } = fixture;
     let (store_root, store) = capture_store()?;
+    let bound = network_bound(scenario.network)?;
     let cancel = AttemptCancel::new();
     let signal = cancel.signal();
     if scenario.cancel_before_capture {
@@ -250,7 +295,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         started,
         cgroup,
         evidence,
-        bound: Bound::<LoopbackConnector>::None,
+        bound,
         store,
         bounds: Bounds {
             deadline,
@@ -388,6 +433,28 @@ async fn the_owner_captures_before_retirement_then_settles_the_empty_invocation(
     assert!(!run.cgroup_killed);
     assert_settled_execution(&run.execution?, AttemptEnding::CgroupEmpty)?;
     assert!(run.unpinned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_local_protocol_failure_keeps_the_terminal_capture_for_evidence() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::LocalProtocolFailure, INVOCATION)).await?;
+    assert!(run.cgroup_empty);
+    assert!(!run.cgroup_killed);
+    assert!(run.unpinned);
+    let execution = run.execution?;
+    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    assert_eq!(
+        execution.network.termination(),
+        Some(LocalNetworkTermination::ProtocolFailure)
+    );
+    assert!(execution.network.transcript_digests().is_empty());
+    let terminal = execution
+        .evidence
+        .terminal()
+        .ok_or("the Local protocol failure lost terminal evidence")?;
+    assert!(terminal.terminal().is_ok());
+    assert!(terminal.unpinned().is_ok());
     Ok(())
 }
 

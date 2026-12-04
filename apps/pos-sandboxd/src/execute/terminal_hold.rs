@@ -21,8 +21,7 @@ use crate::{
     SystemdUnitResultError, SystemdVerifiedStart, TerminalResources,
 };
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, LocalNetworkTermination, NetworkEndpointConnector, RuntimeTimeoutProof,
-    ServiceFacts,
+    AttemptEvidenceProfile, NetworkEndpointConnector, RuntimeTimeoutProof, ServiceFacts,
 };
 
 const WITNESS_POLL: Duration = Duration::from_millis(10);
@@ -348,13 +347,7 @@ async fn terminal_network<C: NetworkEndpointConnector + Send + 'static>(
             .await
             .map(NetworkEvidence::Local),
     };
-    let failed = match &result {
-        Ok(NetworkEvidence::Local(served)) => {
-            served.session.termination() == Some(LocalNetworkTermination::ProtocolFailure)
-        }
-        Ok(_) => false,
-        Err(_) => true,
-    };
+    let failed = result.is_err();
     failure.send_replace(failed);
     result
 }
@@ -444,11 +437,7 @@ impl TerminalOwner<'_> {
         .await;
         match read {
             Ok(Ok(witness)) => Ok(witness),
-            Ok(Err(
-                error @ (SystemdUnitResultError::TimeoutConfigurationMismatch
-                | SystemdUnitResultError::StopPostConfigurationMismatch
-                | SystemdUnitResultError::InvocationMismatch),
-            )) => Err(error.into()),
+            Ok(Err(error @ SystemdUnitResultError::InvocationMismatch)) => Err(error.into()),
             _ => Ok(None),
         }
     }

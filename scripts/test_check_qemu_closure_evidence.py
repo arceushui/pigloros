@@ -914,6 +914,9 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(verdict["nixpkgs"]["narHash"], checker.PINNED_NIXPKGS_NAR_HASH)
                 self.assertEqual(verdict["kernel_command_line"], CMDLINE.rstrip("\n"))
 
+    def test_timeout_proof_oracle_is_bound_by_evidence_provenance(self):
+        self.assertIn("scripts/qemu_timeout_proof.py", checker.PROVENANCE_FILES)
+
     def test_sealed_evidence_can_be_checked_again_against_its_manifest(self):
         def seal(edit=None):
             def change(files):

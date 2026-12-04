@@ -242,6 +242,7 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
         (&[28, 1, 3][..], integer(1)),
         (&[28, 2, 0][..], integer(TERMINAL_AT - 1)),
         (&[28, 2, 0][..], integer(BASELINE_AT + 60_000_000_000)),
+        (&[28, 2, 0][..], integer(fields.cleanup.finished_at + 1)),
         (&[28, 2, 1][..], text("running")),
         (&[28, 2, 3, 2][..], integer(9)),
         (&[28, 3][..], integer(BASELINE_AT - 1)),

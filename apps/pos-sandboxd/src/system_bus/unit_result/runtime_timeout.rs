@@ -3,15 +3,14 @@
 use std::num::NonZeroU64;
 
 use super::{
-    read_unit_state, snapshot, take, verify_stop_post_configuration, ExecCommandReadback,
-    PropertySnapshot, SystemdTransientUnitTransport, SystemdUnitResultError, SystemdVerifiedStart,
-    SERVICE_INTERFACE,
+    read_unit_state, SystemdTransientUnitTransport, SystemdUnitResultError, SystemdVerifiedStart,
 };
 use crate::RunningTimeoutWitness;
 
 impl SystemdTransientUnitTransport {
-    /// Read running state and the effective timeout profile on the connection
-    /// that holds the original attempt's unit reference.
+    /// Read the running state on the connection that holds the original
+    /// attempt's unit reference. Admission verifies submitted settings; the
+    /// remaining timeout settings are systemd defaults assumed by TME2.
     pub(crate) async fn read_running_timeout_witness(
         &self,
         started: &SystemdVerifiedStart,
@@ -29,7 +28,6 @@ impl SystemdTransientUnitTransport {
         if before.active_state != "active" || before.sub_state != "running" {
             return Ok(None);
         }
-        let mut service = snapshot(&proxy, SERVICE_INTERFACE).await?;
         let after = read_unit_state(&proxy).await?;
         let checked_at = witness_time()?;
         if after.invocation_id != invocation {
@@ -38,50 +36,10 @@ impl SystemdTransientUnitTransport {
         if before != after {
             return Err(SystemdUnitResultError::StateChanged);
         }
-        verify_stop_post_configuration(&mut service)?;
-        verify_timeout_profile(&mut service)?;
-        let result: String = take(&mut service, "Result")?;
-        if result != "success" {
-            return Ok(None);
-        }
         Ok(Some(RunningTimeoutWitness {
             started_at,
             checked_at,
         }))
-    }
-}
-
-pub(super) fn verify_timeout_profile(
-    service: &mut PropertySnapshot,
-) -> Result<(), SystemdUnitResultError> {
-    verify_service_kind(service)?;
-    let reload: Vec<ExecCommandReadback> = take(service, "ExecReload")?;
-    if reload.is_empty() {
-        Ok(())
-    } else {
-        Err(SystemdUnitResultError::TimeoutConfigurationMismatch)
-    }
-}
-
-fn verify_service_kind(service: &mut PropertySnapshot) -> Result<(), SystemdUnitResultError> {
-    const KIND: [(&str, &str); 5] = [
-        ("Type", "exec"),
-        ("ExitType", "main"),
-        ("NotifyAccess", "none"),
-        ("Restart", "no"),
-        ("TimeoutStopFailureMode", "terminate"),
-    ];
-    for (property, expected) in KIND {
-        let value: String = take(service, property)?;
-        if value != expected {
-            return Err(SystemdUnitResultError::TimeoutConfigurationMismatch);
-        }
-    }
-    let watchdog: u64 = take(service, "WatchdogUSec")?;
-    if watchdog == 0 {
-        Ok(())
-    } else {
-        Err(SystemdUnitResultError::TimeoutConfigurationMismatch)
     }
 }
 
