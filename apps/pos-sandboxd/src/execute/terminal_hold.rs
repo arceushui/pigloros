@@ -484,15 +484,21 @@ impl TerminalOwner<'_> {
         let mut refresh = tokio::time::interval_at(start.into(), WITNESS_REFRESH);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let cutoff = schedule.map_or(Ok(self.enforcement), |schedule| {
-                schedule
-                    .capture_cutoff(self.enforcement)
-                    .ok_or(TerminalCaptureError::Deadline)
-            })?;
+            let cutoff = match *schedule {
+                Some(deadlines) => deadlines
+                    .capture_cutoff()
+                    .ok_or(TerminalCaptureError::Deadline)?,
+                None => self.enforcement,
+            };
             let try_helper = self.find_sole_helper(cutoff);
             tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(cutoff.into()) => return Err(TerminalCaptureError::Deadline),
+                () = tokio::time::sleep_until(cutoff.into()) => {
+                    if schedule.is_some() {
+                        return Err(TerminalCaptureError::Deadline);
+                    }
+                    *schedule = Some(self.anchor());
+                }
                 () = proxy_failed(self.proxy_failed.clone()) => return Err(TerminalCaptureError::ProxyFailed),
                 () = self.cancel.clone().requested(), if !stop_requested => {
                     stop_requested = true;
@@ -570,7 +576,7 @@ impl TerminalOwner<'_> {
         }
         let schedule = *schedule.get_or_insert_with(|| self.anchor());
         let cutoff = schedule
-            .capture_cutoff(self.enforcement)
+            .capture_cutoff()
             .ok_or(TerminalCaptureError::Deadline)?;
         Ok(Some(Box::pin(async move {
             let _request = by(cutoff, self.manager.stop(self.attempt.unit_name().clone())).await;
@@ -583,7 +589,7 @@ impl TerminalOwner<'_> {
         deadlines: TerminalDeadlines,
     ) -> Result<RetiredTerminalSnapshot, TerminalCaptureError> {
         let cutoff = deadlines
-            .capture_cutoff(self.enforcement)
+            .capture_cutoff()
             .ok_or(TerminalCaptureError::Deadline)?;
         helper.capture(cutoff).await?.retire(cutoff).await
     }

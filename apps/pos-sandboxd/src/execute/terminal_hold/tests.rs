@@ -810,6 +810,58 @@ async fn a_settled_timeout_binds_the_original_running_witness_and_stop_post_capt
 }
 
 #[tokio::test]
+async fn runtime_timeout_capture_waits_for_the_stop_post_helper_after_enforcement() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture_with_delayed_helper_exec(INVOCATION, true, true).await?;
+    processes.hide_stop_post_helper();
+    let running = manager
+        .read_running_timeout_witness(&started, INVOCATION)
+        .await?
+        .ok_or("the manager did not supply a running witness")?;
+    let enforcement = Instant::now() + Duration::from_millis(100);
+    let cancel = AttemptCancel::new();
+    let (_proxy_failure, proxy_failed) = tokio::sync::watch::channel(false);
+    let seconds = Duration::from_secs;
+    let owner = TerminalOwner {
+        manager: &manager,
+        started: &started,
+        cgroup: &cgroup,
+        attempt: &attempt,
+        release: &release,
+        cancel: cancel.signal(),
+        proxy_failed,
+        cleanup_budget: CleanupBudget::new(GRACE, seconds(7), seconds(8), seconds(9), LIMIT)?,
+        enforcement,
+        running: Some(running),
+    };
+    let start_stop_post = async {
+        tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
+        processes.begin_runtime_timeout_stop_post(LIMIT).await
+    };
+    let (decision, start_result) = tokio::join!(owner.capture(), start_stop_post);
+    start_result?;
+    let TerminalCaptureDecision {
+        deadlines,
+        capture,
+        running,
+    } = decision;
+    let capture = capture?;
+    assert!(running.is_some());
+    let capture_cutoff = deadlines
+        .capture_cutoff()
+        .ok_or("the runtime timeout had no capture window")?;
+    assert!(capture_cutoff > enforcement);
+    assert_eq!(capture.stop_post.result, SystemdServiceResult::Timeout);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_settled_timeout_without_a_running_witness_cannot_produce_terminal_evidence() -> TestResult
 {
     let run = Box::pin(run_supervisor(Finish::TimeoutWithoutWitness, INVOCATION)).await?;

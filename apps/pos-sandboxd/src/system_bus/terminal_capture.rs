@@ -17,8 +17,9 @@ use crate::{
 
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 
-/// The cleanup schedule anchored at the first post-release stop, entry into
-/// capture, or forfeiture. The lifecycle keeps this value until teardown.
+/// The cleanup schedule starts at the first post-release stop request,
+/// enforcement expiry while awaiting the helper, or capture handoff. The
+/// lifecycle keeps it until teardown.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TerminalDeadlines {
     anchor: Instant,
@@ -33,8 +34,8 @@ impl TerminalDeadlines {
         }
     }
 
-    pub(crate) fn capture_cutoff(self, enforcement: Instant) -> Option<Instant> {
-        let cutoff = self.half_grace_after(self.anchor).min(enforcement);
+    pub(crate) fn capture_cutoff(self) -> Option<Instant> {
+        let cutoff = self.half_grace_after(self.anchor);
         (self.anchor < cutoff && cutoff < self.cleanup.shutdown().grace().into_std())
             .then_some(cutoff)
     }
@@ -347,17 +348,7 @@ mod tests {
         let anchor = Instant::now() + Duration::from_secs(1);
         let deadlines = TerminalDeadlines::anchored(anchor, budget);
         let cutoff = anchor + at(40);
-        let before_cutoff = cutoff
-            .checked_sub(at(1))
-            .ok_or("the cutoff has no prior tick")?;
-        assert_eq!(deadlines.capture_cutoff(anchor + at(81)), Some(cutoff));
-        assert_eq!(deadlines.capture_cutoff(cutoff), Some(cutoff));
-        assert_eq!(deadlines.capture_cutoff(before_cutoff), Some(before_cutoff));
-        assert_eq!(
-            deadlines.capture_cutoff(anchor + at(23)),
-            Some(anchor + at(23))
-        );
-        assert_eq!(deadlines.capture_cutoff(anchor), None);
+        assert_eq!(deadlines.capture_cutoff(), Some(cutoff));
         assert_eq!(
             deadlines.handoff_cutoff(anchor + at(39), anchor + at(81)),
             anchor + at(60)

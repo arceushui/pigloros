@@ -485,6 +485,43 @@ impl FixtureProcesses {
         self.control_pid.store(0, Ordering::Release);
     }
 
+    pub(crate) async fn begin_runtime_timeout_stop_post(
+        &mut self,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        tokio::time::timeout(limit, async {
+            self.exit_payload()?;
+            let pid = self.helper.0.id();
+            std::fs::write(self.cgroup_file("cgroup.procs"), format!("{pid}\n"))?;
+            let mut gate = self
+                .helper_exec_gate
+                .take()
+                .ok_or_else(|| std::io::Error::other("the helper has no exec gate"))?;
+            gate.write_all(b"exec\n")?;
+            let executable_deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if std::fs::metadata(format!("/proc/{pid}/exe"))
+                    .ok()
+                    .is_some_and(|executable| {
+                        (executable.dev(), executable.ino()) == self.helper_executable_identity
+                    })
+                {
+                    break;
+                }
+                if Instant::now() >= executable_deadline {
+                    return Err(std::io::Error::other(
+                        "the stop-post helper did not exec before its deadline",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            self.control_pid.store(pid, Ordering::Release);
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     pub(crate) fn control_pid_reads(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.control_pid_reads)
     }
