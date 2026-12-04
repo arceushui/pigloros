@@ -1805,6 +1805,21 @@ class EvidenceTests(unittest.TestCase):
             self.assertRegex(command, pattern)
         self.assertNotRegex("/adapter terminal-straggler", pattern)
 
+    def test_the_leftover_unit_sweep_lives_inside_daemon_case(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        lines = (root / "deploy/nixos/qemu-evidence/collect-evidence.sh").read_text().splitlines()
+        self.assertTrue(lines[0].startswith("#"))
+        first = next(line for line in lines if line.strip() and not line.lstrip().startswith("#"))
+        self.assertFalse(first.startswith(" "))
+        start = next(index for index, line in enumerate(lines) if line.startswith("daemon_case() {"))
+        end = next(index for index in range(start + 1, len(lines)) if lines[index] == "}")
+        body = "\n".join(lines[start:end])
+        self.assertIn('>"${dir}/leftover-units"', body)
+        self.assertLess(body.index('>"${dir}/leftover-units"'), body.index("systemctl kill"))
+        self.assertLess(body.index("systemctl kill"), body.index("provision_runtime"))
+        before_functions = lines[:next(i for i, line in enumerate(lines) if re.match(r"\w+\(\) \{", line))]
+        self.assertEqual([line for line in before_functions if "systemctl" in line], [])
+
     def test_the_straggler_must_not_outlive_the_attempt(self):
         path = "guest/daemon/straggler/straggler-processes"
         with self.assertRaisesRegex(checker.EvidenceError, "orphan outlived"):
