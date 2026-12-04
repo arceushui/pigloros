@@ -10724,6 +10724,17 @@ mod tests {
         .map_err(map_erasure_error)
     }
 
+    /// `store` bound to a Gateway mode, so a revision commit is admitted.
+    #[cfg(target_os = "linux")]
+    fn mode_bound(mut store: FaultStoreV1) -> Result<FaultStoreV1, ErasureHostErrorV1> {
+        let profile = pos_core::GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [1; 32])
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        let permit = pos_core::GatewayModeBindingHostV1::new().authorize_bind(profile);
+        pos_core::GatewayModeBindingPortV1::bind_empty_store_mode(&mut store, permit)
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+        Ok(store)
+    }
+
     /// A host over a fault store in `fault` whose inventory holds `request`
     /// submitted and rejected through the coordinator, its ELADM1 retained,
     /// with no Local submission binding.
@@ -10732,7 +10743,7 @@ mod tests {
         fault: FaultModeV1,
         request: &ErasureRequestV1,
     ) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
-        let mut store = fault_store(fault);
+        let mut store = mode_bound(fault_store(fault))?;
         let authority = Arc::new(RejectedCoordinatorAuthorityV1::default());
         reject_through_coordinator(&mut store, authority.as_ref(), request)?;
         retain_admission(&mut store, request)?;
@@ -10902,8 +10913,8 @@ mod tests {
     #[test]
     fn a_revision_commit_without_a_frozen_request_builds_no_authority_view(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut host =
-            ErasureExecutionHostV1::new_closed(Box::new(fault_store(FaultModeV1::Passthrough)))?;
+        let store = mode_bound(fault_store(FaultModeV1::Passthrough))?;
+        let mut host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         host.authority = Some(Arc::new(RejectedCoordinatorAuthorityV1::default()));
         host.coordinator = Some(reference(30));
         host.install_inventory_from_coordinator(4)?;

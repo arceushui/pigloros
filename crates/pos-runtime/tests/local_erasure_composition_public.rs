@@ -14,8 +14,9 @@ use pos_core::{
     ErasureInventoryPersistencePortV1, ErasureReceiptInputV1, ErasureRecoveryLimitsV1,
     ErasureReferenceV1, ErasureRequestInputV1, ErasureRequestV1, ErasureRetryAdmissionV1,
     ErasureScopeExtensionV1, ErasureScopeV1, ErasureStateTransitionV1,
-    ErasureVerifiedTopologyObservationV1, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, LocalErasureBundleSignatureV1,
+    ErasureVerifiedTopologyObservationV1, EventStore, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, LocalErasureBundleSignatureV1,
     LocalErasureBundleV1, LocalErasureExecutionBindingV1, LocalErasureSignerIdentityV1, TimelineId,
     TimelineMeta, ERASURE_RETAINED_OBJECT_MAX_BYTES_V1,
 };
@@ -1164,8 +1165,14 @@ fn bound_authority_host<S: AuthorityPersistencePortV1>(
 /// and the root grant of `shape` followed by each of `later`.
 fn provisioned<S>(store: &mut S, shape: &GrantShape, later: &[CapabilityGrantV1]) -> TestResult<u64>
 where
-    S: EventStore + ErasureInventoryPersistencePortV1 + AuthorityPersistencePortV1,
+    S: EventStore
+        + ErasureInventoryPersistencePortV1
+        + AuthorityPersistencePortV1
+        + GatewayModeBindingPortV1,
 {
+    store
+        .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(mode_profile()?))
+        .map_err(fail)?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.init_erasure_store_identity(Hash::from_bytes(STORE_IDENTITY))?;
     register_signer(store, &erasure_signer(), 1)?;
@@ -1181,6 +1188,26 @@ where
         .map_err(fail)?
         .head_position()
         .as_u64())
+}
+
+/// The Gateway mode profile every provisioned store is bound to.
+fn mode_profile() -> TestResult<GatewayModeProfileRefV1> {
+    GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [0x6d; 32]).map_err(fail)
+}
+
+/// The `SQLite` store at `path`, attached to its mode binding.
+fn open_attached(path: &str) -> TestResult<SqliteStore> {
+    let mut store = SqliteStore::open(path)?;
+    store.attach_mode_binding(&mode_profile()?).map_err(fail)?;
+    Ok(store)
+}
+
+/// `host`, its adapter attached to the store's mode binding.
+fn attached_host(mut host: ErasureExecutionHostV1) -> TestResult<ErasureExecutionHostV1> {
+    host.gateway_mode_binding()
+        .attach_mode_binding(&mode_profile()?)
+        .map_err(fail)?;
+    Ok(host)
 }
 
 /// A provisioned `SQLite` store that records the root grant of `shape`.
@@ -1217,7 +1244,7 @@ impl LocalStore {
     /// Revoke the root grant of `shape` with a fence one past the recorded
     /// chain head; the chain head advances to that fence.
     fn revoke(&self, shape: &GrantShape) -> TestResult {
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let grant = shape.root_grant()?;
         let host = bound_authority_host(&mut store, &[&grant])?;
@@ -1241,7 +1268,7 @@ impl LocalStore {
 
     /// Retain `objects` in the store's erasure object store.
     fn retain(&self, objects: &[Vec<u8>]) -> TestResult {
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         for object in objects {
             store.retain_erasure_object(object, ERASURE_RETAINED_OBJECT_MAX_BYTES_V1)?;
@@ -1252,11 +1279,11 @@ impl LocalStore {
     /// Compose `case` over the store and open a host over it.
     fn host(&self, case: &Case, maximum_requests: usize) -> TestResult<ErasureExecutionHostV1> {
         let composition = {
-            let mut store = SqliteStore::open(&self.path)?;
+            let mut store = open_attached(&self.path)?;
             store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
             case.compose(&mut store).map_err(fail)?
         };
-        Ok(ErasureExecutionHostV1::open_with_authority(
+        attached_host(ErasureExecutionHostV1::open_with_authority(
             StoreConfig::Sqlite {
                 path: self.path.clone(),
             },
@@ -2502,7 +2529,7 @@ fn rotated_signer() -> SigningKey {
 
 impl LocalStore {
     fn sqlite(&self) -> TestResult<SqliteStore> {
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         Ok(store)
     }
@@ -4167,7 +4194,7 @@ fn no_timeline_is_deletable_under_the_host_and_the_partition_survives() -> TestR
     // lookup, so an affected, an unaffected and a nonexistent Timeline are
     // refused alike, whatever the request's state.
     {
-        let mut sqlite = SqliteStore::open(&owned.store.path)?;
+        let mut sqlite = open_attached(&owned.store.path)?;
         sqlite.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_fail_closed()))?;
         for timeline in [owned.owned, owned.other, TimelineId::new()] {
             assert!(matches!(
@@ -4605,13 +4632,13 @@ impl Attempted {
             Arc::clone(&probe) as Arc<dyn ErasureCoordinatorAuthorityV1>,
             local_erasure_coordinator_v1(ErasureReferenceV1::from_digest(STORE_IDENTITY))?,
         )?;
-        let host = ErasureExecutionHostV1::open_with_authority(
+        let host = attached_host(ErasureExecutionHostV1::open_with_authority(
             StoreConfig::Sqlite {
                 path: self.store.path.clone(),
             },
             &composition,
             ErasureRecoveryLimitsV1::from_maximum_requests(4_096)?,
-        )?;
+        )?)?;
         Ok((host, probe))
     }
 
@@ -8615,7 +8642,7 @@ impl LocalStore {
             let mut store = self.sqlite()?;
             case.compose(&mut store).map_err(fail)?
         };
-        let mut store = SqliteStore::open(&self.path)?;
+        let mut store = open_attached(&self.path)?;
         store.attach_recipient_custody(custody)?;
         Ok(
             ErasureExecutionHostV1::recover_sqlite_fixture_with_authority(
