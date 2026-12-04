@@ -544,7 +544,7 @@ pub mod revision_reads {
             &self,
             _actor: EntityId,
         ) -> Result<Vec<GatewayRevisionKeyV1>, ErasureViewListErrorV1> {
-            Ok((1..=self.0 as u64)
+            Ok((1..=u64::try_from(self.0).unwrap_or(u64::MAX))
                 .filter_map(std::num::NonZeroU64::new)
                 .map(|revision| {
                     GatewayRevisionKeyV1::new(GatewayRevisionKindV1::Preference, [1; 16], revision)

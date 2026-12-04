@@ -475,7 +475,7 @@ fn effect_parts(effect: LocalOwnerEffectV1, binding: &LocalOwnerResultBindingV1)
 
 /// The tag of the record `effect` commits beside its ELO1; a tombstone
 /// commits none.
-const fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
+fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
     match effect {
         LocalOwnerEffectV1::KeyTombstone { .. } | LocalOwnerEffectV1::ExistingTombstone(_) => "",
         LocalOwnerEffectV1::Negative(_) => "ELNEG1",
@@ -483,21 +483,22 @@ const fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
         LocalOwnerEffectV1::ArtifactDisposition(_)
         | LocalOwnerEffectV1::CacheGeneration(_)
         | LocalOwnerEffectV1::GatewayRevisionErasure(_)
-        | LocalOwnerEffectV1::ReplicaPurge(_) => owner_record_tag(effect),
+        | LocalOwnerEffectV1::ReplicaPurge(_) => owner_record_tag(effect).unwrap_or(""),
     }
 }
 
-/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect.
-const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> &'static str {
+/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect;
+/// the other effects have none.
+const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> Option<&'static str> {
     match effect {
-        LocalOwnerEffectV1::ArtifactDisposition(_) => "ELAD1",
-        LocalOwnerEffectV1::CacheGeneration(_) => "ELCG1",
-        LocalOwnerEffectV1::GatewayRevisionErasure(_) => "ELGR1",
-        LocalOwnerEffectV1::ReplicaPurge(_) => "ELRP1",
+        LocalOwnerEffectV1::ArtifactDisposition(_) => Some("ELAD1"),
+        LocalOwnerEffectV1::CacheGeneration(_) => Some("ELCG1"),
+        LocalOwnerEffectV1::GatewayRevisionErasure(_) => Some("ELGR1"),
+        LocalOwnerEffectV1::ReplicaPurge(_) => Some("ELRP1"),
         LocalOwnerEffectV1::KeyTombstone { .. }
         | LocalOwnerEffectV1::ExistingTombstone(_)
         | LocalOwnerEffectV1::Negative(_)
-        | LocalOwnerEffectV1::RecipientExportWithdrawal(_) => "",
+        | LocalOwnerEffectV1::RecipientExportWithdrawal(_) => None,
     }
 }
 
@@ -589,12 +590,18 @@ mod tests {
     #[test]
     fn only_the_record_bearing_effects_have_an_owner_record_tag() {
         for (effect, tag) in [
-            (LocalOwnerEffectV1::ArtifactDisposition(vec![]), "ELAD1"),
-            (LocalOwnerEffectV1::CacheGeneration(vec![]), "ELCG1"),
-            (LocalOwnerEffectV1::GatewayRevisionErasure(vec![]), "ELGR1"),
-            (LocalOwnerEffectV1::ReplicaPurge(vec![]), "ELRP1"),
-            (LocalOwnerEffectV1::Negative(vec![]), ""),
-            (LocalOwnerEffectV1::RecipientExportWithdrawal(vec![]), ""),
+            (
+                LocalOwnerEffectV1::ArtifactDisposition(vec![]),
+                Some("ELAD1"),
+            ),
+            (LocalOwnerEffectV1::CacheGeneration(vec![]), Some("ELCG1")),
+            (
+                LocalOwnerEffectV1::GatewayRevisionErasure(vec![]),
+                Some("ELGR1"),
+            ),
+            (LocalOwnerEffectV1::ReplicaPurge(vec![]), Some("ELRP1")),
+            (LocalOwnerEffectV1::Negative(vec![]), None),
+            (LocalOwnerEffectV1::RecipientExportWithdrawal(vec![]), None),
         ] {
             assert_eq!(owner_record_tag(&effect), tag);
         }
