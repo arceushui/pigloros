@@ -94,6 +94,15 @@ fn classify(
     let Some(grant) = grant_of(&event)? else {
         return Ok(ConsentHistoryItem::Other(event));
     };
+    verified_grant(event, &grant, anchors, verify)
+}
+
+fn verified_grant(
+    event: Event,
+    grant: &ConsentGrantPayloadV1,
+    anchors: &Anchors,
+    verify: &mut RangeVerifier<'_>,
+) -> Result<ConsentHistoryItem, CoreError> {
     require_verified(&event, anchors, verify)?;
     Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
 }
