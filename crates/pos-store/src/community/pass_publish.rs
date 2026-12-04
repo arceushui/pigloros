@@ -529,9 +529,9 @@ impl MemoryCommunityDomainV1 {
             },
         );
         self.publish_reserve(staged);
-        if let Some(state) = self.pass_states.get_mut(&timeline) {
-            state.registrations.extend(registered);
-        }
+        self.pass_states
+            .entry(timeline)
+            .and_modify(|state| state.registrations.extend(registered));
     }
 
     /// The pass is terminal: the cohort keys its Reserve published never
