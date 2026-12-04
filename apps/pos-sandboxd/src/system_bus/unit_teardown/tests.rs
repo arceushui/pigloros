@@ -86,6 +86,9 @@ pub(super) mod cases {
         phase: String,
         /// Whether the manager refuses `KillUnit`.
         kill_denied: bool,
+        /// How many `KillUnit` calls leave the cgroup populated, as a stop-post
+        /// helper started after the first kill does.
+        resisted_kills: u32,
     }
 
     struct Manager {
@@ -138,9 +141,15 @@ pub(super) mod cases {
                 .map_err(failed)?
                 .calls
                 .push(Call::Kill(name, whom, signal));
-            if self.state.lock().map_err(failed)?.kill_denied {
+            let mut state = self.state.lock().map_err(failed)?;
+            if state.kill_denied {
                 return Err(fdo::Error::AccessDenied("kill denied".to_owned()));
             }
+            if state.resisted_kills > 0 {
+                state.resisted_kills -= 1;
+                return Ok(());
+            }
+            drop(state);
             fs::write(self.directory.join("cgroup.events"), b"populated 0\n").map_err(failed)
         }
 
@@ -367,6 +376,7 @@ pub(super) mod cases {
                 main_pid: 0,
                 phase: "running".to_owned(),
                 kill_denied: false,
+                resisted_kills: 0,
             }));
             let manager = Manager {
                 state: Arc::clone(&state),
@@ -461,6 +471,29 @@ pub(super) mod cases {
             ]
         );
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_started_by_the_first_kill_is_killed_again() -> TestResult {
+        let mut fixture = Fixture::new(2, Stop::LeavesPopulated, Reset::Unload).await?;
+        fixture
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .resisted_kills = 1;
+        let (shutdown, deadline) = budgets()?;
+        fixture
+            .transport
+            .stop_attempt_unit(&mut fixture.bound, shutdown, deadline)
+            .await?;
+        let name = fixture.unit.as_str().to_owned();
+        let calls = &fixture.state.lock().map_err(|_| "poisoned fixture")?.calls;
+        let kills = calls
+            .iter()
+            .filter(|call| **call == Call::Kill(name.clone(), "all".to_owned(), 9))
+            .count();
+        assert_eq!(kills, 2);
         Ok(())
     }
 
