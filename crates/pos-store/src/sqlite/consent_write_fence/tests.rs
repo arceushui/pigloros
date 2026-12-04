@@ -42,12 +42,16 @@ fn grant_draft() -> Result<EventDraft, Box<dyn std::error::Error>> {
     ))
 }
 
-fn bound_store(
-    permit: ConsentAppendPermit,
-    stored: Option<i64>,
-) -> Result<(SqliteStore, TimelineId), Box<dyn std::error::Error>> {
+fn open_store() -> Result<SqliteStore, Box<dyn std::error::Error>> {
     let mut store = SqliteStore::open_in_memory()?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    Ok(store)
+}
+
+fn seed_generation(
+    store: &SqliteStore,
+    stored: Option<i64>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(generation) = stored {
         store.conn.execute(
             "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
@@ -55,6 +59,15 @@ fn bound_store(
             [generation],
         )?;
     }
+    Ok(())
+}
+
+fn bound_store(
+    permit: ConsentAppendPermit,
+    stored: Option<i64>,
+) -> Result<(SqliteStore, TimelineId), Box<dyn std::error::Error>> {
+    let mut store = open_store()?;
+    seed_generation(&store, stored)?;
     store.bind_leased_consent_authority(permit)?;
     let timeline = store.create_timeline("write-fence")?.id();
     Ok((store, timeline))

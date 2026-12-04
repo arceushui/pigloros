@@ -864,11 +864,15 @@ impl ConsentAuthority {
         (authority, permit)
     }
 
-    fn refuse_if_quarantined(&self) -> Result<(), ConsentError> {
+    fn serving<T>(&self, outcome: Result<T, ConsentError>) -> Result<T, ConsentError> {
         match self.state() {
-            ConsentAuthorityStateV1::Serving => Ok(()),
+            ConsentAuthorityStateV1::Serving => outcome,
             ConsentAuthorityStateV1::Quarantined => Err(ConsentError::Quarantined),
         }
+    }
+
+    fn refuse_if_quarantined(&self) -> Result<(), ConsentError> {
+        self.serving(Ok(()))
     }
 
     /// Mint the opaque permit required by the dedicated consent append port.
@@ -938,8 +942,7 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         revocation: &ConsentRevokedV1,
     ) -> Result<(), ConsentError> {
-        self.refuse_if_quarantined()?;
-        self.validate_revocation_with_timeline(timeline_id, revocation)
+        self.serving(self.validate_revocation_with_timeline(timeline_id, revocation))
     }
 
     /// Reserve a durable revocation and fence protected appends immediately.
@@ -959,6 +962,14 @@ impl ConsentAuthority {
         revocation: &ConsentRevokedV1,
     ) -> Result<ConsentRevocationReservation, ConsentError> {
         self.refuse_if_quarantined()?;
+        self.reserve_revocation(timeline_id, revocation)
+    }
+
+    fn reserve_revocation(
+        &self,
+        timeline_id: TimelineId,
+        revocation: &ConsentRevokedV1,
+    ) -> Result<ConsentRevocationReservation, ConsentError> {
         let pending_fence_seq = revocation.fence_seq.saturating_sub(1);
         let key = (
             timeline_id,
@@ -1101,8 +1112,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
-        self.refuse_if_quarantined()?;
-        self.validate_with_timeline(timeline_id, token, timeline_head, now_secs)
+        self.serving(self.validate_with_timeline(timeline_id, token, timeline_head, now_secs))
     }
 
     /// Validate the active location authority for a subject when an ingress
@@ -1123,8 +1133,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
-        self.refuse_if_quarantined()?;
-        Self::validate_location_subject_in_sessions(
+        self.serving(Self::validate_location_subject_in_sessions(
             &self
                 .active
                 .lock()
@@ -1133,7 +1142,7 @@ impl ConsentAuthority {
             subject_id,
             timeline_head,
             now_secs,
-        )
+        ))
     }
 
     fn validate_location_subject_in_sessions(
@@ -1230,83 +1239,97 @@ impl ConsentAuthority {
 
         let mut decoded = Vec::with_capacity(events.len());
         for event in events {
-            match event.event_type.as_str() {
-                EVENT_TYPE_CONSENT_GRANTED_V1 => {
-                    let grant = ConsentGrantedV1::decode(&event.payload)?;
-                    if event.entity != grant.subject_id || event.seq.as_u64() != grant.grant_seq {
-                        return Err(ConsentCodecError::HistoryCoordinateMismatch);
-                    }
-                    decoded.push(RestoredConsentEvent::Granted(grant));
-                }
-                EVENT_TYPE_CONSENT_REVOKED_V1 => {
-                    let revocation = ConsentRevokedV1::decode(&event.payload)?;
-                    if event.entity != revocation.subject_id
-                        || event.seq.as_u64() != revocation.fence_seq
-                    {
-                        return Err(ConsentCodecError::HistoryCoordinateMismatch);
-                    }
-                    decoded.push(RestoredConsentEvent::Revoked(revocation));
-                }
-                event_type if event_type.starts_with("consent.") => {
-                    return Err(ConsentCodecError::WrongVersion);
-                }
-                _ => {}
-            }
+            decoded.extend(Self::decode_history_event(event)?);
         }
 
-        {
-            let mut sessions = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut restored = sessions.clone();
-            restored.retain(|(active_timeline, _, _, _), _| *active_timeline != timeline_id);
-            for event in decoded {
-                match event {
-                    RestoredConsentEvent::Granted(grant) => {
-                        let token = ConsentCapabilityToken {
-                            authority_id: self.authority_id,
-                            timeline_id,
-                            subject_id: grant.subject_id,
-                            grantee_id: grant.grantee_id,
-                            modalities: grant.modalities,
-                            min_geo_resolution: grant.min_geo_resolution,
-                            fork_permitted: grant.fork_permitted,
-                            export_permitted: grant.export_permitted,
-                            retention_days: grant.retention_days,
-                            grant_seq: grant.grant_seq,
-                            fence_seq: u64::MAX,
-                        };
-                        restored.insert(
-                            (
-                                timeline_id,
-                                grant.subject_id,
-                                grant.grantee_id,
-                                grant.grant_seq,
-                            ),
-                            ActiveConsent {
-                                token,
-                                expiry_secs: grant.expiry_secs,
-                            },
-                        );
-                    }
-                    RestoredConsentEvent::Revoked(revocation) => {
-                        let key = (
-                            timeline_id,
-                            revocation.subject_id,
-                            revocation.grantee_id,
-                            revocation.grant_seq,
-                        );
-                        let Some(active) = restored.get_mut(&key) else {
-                            return Err(ConsentCodecError::UnmatchedRevocation);
-                        };
-                        active.token.fence_seq = active.token.fence_seq.min(revocation.fence_seq);
-                    }
-                }
-            }
-            *sessions = restored;
+        let mut sessions = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut restored = sessions.clone();
+        restored.retain(|(active_timeline, _, _, _), _| *active_timeline != timeline_id);
+        for event in decoded {
+            self.apply_restored_event(&mut restored, timeline_id, event)?;
         }
+        *sessions = restored;
+        drop(sessions);
+        Ok(())
+    }
 
+    fn decode_history_event(
+        event: &crate::event::Event,
+    ) -> Result<Option<RestoredConsentEvent>, ConsentCodecError> {
+        match event.event_type.as_str() {
+            EVENT_TYPE_CONSENT_GRANTED_V1 => {
+                let grant = ConsentGrantedV1::decode(&event.payload)?;
+                if event.entity != grant.subject_id || event.seq.as_u64() != grant.grant_seq {
+                    return Err(ConsentCodecError::HistoryCoordinateMismatch);
+                }
+                Ok(Some(RestoredConsentEvent::Granted(grant)))
+            }
+            EVENT_TYPE_CONSENT_REVOKED_V1 => {
+                let revocation = ConsentRevokedV1::decode(&event.payload)?;
+                if event.entity != revocation.subject_id
+                    || event.seq.as_u64() != revocation.fence_seq
+                {
+                    return Err(ConsentCodecError::HistoryCoordinateMismatch);
+                }
+                Ok(Some(RestoredConsentEvent::Revoked(revocation)))
+            }
+            event_type if event_type.starts_with("consent.") => {
+                Err(ConsentCodecError::WrongVersion)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn apply_restored_event(
+        &self,
+        restored: &mut ActiveConsentSessions,
+        timeline_id: TimelineId,
+        event: RestoredConsentEvent,
+    ) -> Result<(), ConsentCodecError> {
+        match event {
+            RestoredConsentEvent::Granted(grant) => {
+                let token = ConsentCapabilityToken {
+                    authority_id: self.authority_id,
+                    timeline_id,
+                    subject_id: grant.subject_id,
+                    grantee_id: grant.grantee_id,
+                    modalities: grant.modalities,
+                    min_geo_resolution: grant.min_geo_resolution,
+                    fork_permitted: grant.fork_permitted,
+                    export_permitted: grant.export_permitted,
+                    retention_days: grant.retention_days,
+                    grant_seq: grant.grant_seq,
+                    fence_seq: u64::MAX,
+                };
+                restored.insert(
+                    (
+                        timeline_id,
+                        grant.subject_id,
+                        grant.grantee_id,
+                        grant.grant_seq,
+                    ),
+                    ActiveConsent {
+                        token,
+                        expiry_secs: grant.expiry_secs,
+                    },
+                );
+            }
+            RestoredConsentEvent::Revoked(revocation) => {
+                let key = (
+                    timeline_id,
+                    revocation.subject_id,
+                    revocation.grantee_id,
+                    revocation.grant_seq,
+                );
+                let Some(active) = restored.get_mut(&key) else {
+                    return Err(ConsentCodecError::UnmatchedRevocation);
+                };
+                active.token.fence_seq = active.token.fence_seq.min(revocation.fence_seq);
+            }
+        }
         Ok(())
     }
 }

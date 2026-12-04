@@ -986,6 +986,12 @@ impl SqliteStore {
             })
     }
 
+    fn gateway_authority_is_serving(&self, authority: &ConsentAuthority) -> bool {
+        authority
+            .serving_append_permit()
+            .is_ok_and(|permit| self.consent_permits.gateway() == Some(permit))
+    }
+
     /// Publish one consent-authorized Timeline snapshot as a durable TRX1 object.
     ///
     /// The concrete [`ConsentAuthority`] lock is held first, followed by the
@@ -1008,8 +1014,7 @@ impl SqliteStore {
     ) -> Result<PublishedRecipientExportV1, RecipientExportPublicationErrorV1> {
         #[cfg(feature = "test-support")]
         let _test_fault_guard = RecipientExportPublicationTestFaultGuard;
-        let serving = authority.serving_append_permit().ok();
-        if serving.is_none() || self.consent_permits.gateway() != serving {
+        if !self.gateway_authority_is_serving(authority) {
             return Err(RecipientExportPublicationErrorV1::Consent(
                 ConsentError::NoConsent,
             ));

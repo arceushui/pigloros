@@ -2367,6 +2367,14 @@ impl Gateway {
         Ok((timeline, guard, permit))
     }
 
+    fn revocation_reservation_refusal(error: &pos_core::ConsentError) -> GatewayError {
+        let message = match error {
+            pos_core::ConsentError::Revoked => "consent revocation was already fenced".to_owned(),
+            other => other.to_string(),
+        };
+        GatewayError::Store(CoreError::Storage(message))
+    }
+
     /// Map a failed consent append, quarantining the authority when the
     /// store's lease fence refused it.
     fn fence_consent_append_failure(&self, error: executor::StoreExecutorError) -> GatewayError {
@@ -2385,6 +2393,13 @@ impl Gateway {
         timeline: TimelineId,
     ) -> Result<(), GatewayError> {
         self.consent_authority.require_serving()?;
+        self.restore_consent_history_from_store(timeline).await
+    }
+
+    async fn restore_consent_history_from_store(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<(), GatewayError> {
         let events = self
             .store
             .read(
@@ -3158,12 +3173,7 @@ impl Gateway {
                         ))
                     })?
             }
-            Err(pos_core::ConsentError::Revoked) => {
-                return Err(GatewayError::Store(CoreError::Storage(
-                    "consent revocation was already fenced".to_owned(),
-                )))
-            }
-            Err(error) => return Err(GatewayError::Store(CoreError::Storage(error.to_string()))),
+            Err(error) => return Err(Self::revocation_reservation_refusal(&error)),
         };
         let scope = ingress_dedup_scope(revocation.subject_id);
         let event = match self
@@ -6859,6 +6869,23 @@ mod tests {
             pos_core::ConsentAuthorityStateV1::Serving
         );
         drop(gateway);
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_revocation_reservation_refusal_names_its_cause() {
+        let refusal = |error| match Gateway::revocation_reservation_refusal(&error) {
+            GatewayError::Store(CoreError::Storage(message)) => message,
+            other => std::panic::resume_unwind(Box::new(format!("{other:?}"))),
+        };
+        assert_eq!(
+            refusal(pos_core::ConsentError::Revoked),
+            "consent revocation was already fenced"
+        );
+        assert_eq!(
+            refusal(pos_core::ConsentError::Quarantined),
+            pos_core::ConsentError::Quarantined.to_string()
+        );
     }
 
     #[tokio::test]
