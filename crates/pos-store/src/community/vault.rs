@@ -20,10 +20,10 @@ use pos_core::community_lifecycle::{CommunityCopyInventoryV1, CommunityCopyState
 use super::sealer::{open_metadata, seal_metadata, SealedMetadataV1};
 
 /// Whether a vault key still takes new records.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EncryptionV1 {
     Open,
-    #[cfg(target_os = "linux")]
     DisposalOnly,
     Closed,
 }
@@ -33,6 +33,7 @@ pub(super) struct VaultKeyV1 {
     intent: CommunityKeyIntentV1,
     credits: CommunityKeyUseV1,
     cipher: CommunityArtifactCipherV1,
+    #[cfg(target_os = "linux")]
     encryption: EncryptionV1,
 }
 
@@ -55,6 +56,7 @@ impl VaultKeyV1 {
                         intent,
                         credits,
                         cipher,
+                        #[cfg(target_os = "linux")]
                         encryption: EncryptionV1::Open,
                     })
                 })
@@ -68,8 +70,11 @@ impl VaultKeyV1 {
         schema: CommunityMetadataSchemaV1,
         plaintext: &[u8],
     ) -> Result<SealedMetadataV1, Error> {
-        self.refuse_unless(EncryptionV1::Open)
-            .and_then(|()| self.seal_committed(scope, schema, plaintext))
+        #[cfg(target_os = "linux")]
+        let ready = self.refuse_disposal_only();
+        #[cfg(not(target_os = "linux"))]
+        let ready: Result<(), Error> = Ok(());
+        ready.and_then(|()| self.seal_committed(scope, schema, plaintext))
     }
 
     fn seal_committed(
@@ -84,11 +89,14 @@ impl VaultKeyV1 {
         })
     }
 
-    fn refuse_unless(&self, wanted: EncryptionV1) -> Result<(), Error> {
-        if self.encryption == wanted {
-            Ok(())
-        } else {
+    /// A disposal-only key takes no ordinary record, and refuses before a
+    /// credit is spent.
+    #[cfg(target_os = "linux")]
+    fn refuse_disposal_only(&self) -> Result<(), Error> {
+        if self.encryption == EncryptionV1::DisposalOnly {
             Err(Error::CapacityExhausted)
+        } else {
+            Ok(())
         }
     }
 
@@ -100,22 +108,27 @@ impl VaultKeyV1 {
         header: CommunityArtifactHeaderV1,
         plaintext: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.refuse_unless(EncryptionV1::Open)?;
-        self.credits.next_credit().and_then(|credits| {
-            self.credits = credits;
-            self.cipher
-                .seal(plaintext, header.associated_data_digest().as_bytes())
-                .ok()
-                .ok_or(Error::CapacityExhausted)
-                .and_then(|sealed| {
-                    CommunityEncryptedEnvelopeV1::new(
-                        header,
-                        *sealed.nonce(),
-                        sealed.ciphertext_and_tag(),
-                    )
-                    .map(|envelope| envelope.to_canonical_cbor())
-                })
-        })
+        #[cfg(target_os = "linux")]
+        let ready = self.refuse_disposal_only();
+        #[cfg(not(target_os = "linux"))]
+        let ready: Result<(), Error> = Ok(());
+        ready
+            .and_then(|()| self.credits.next_credit())
+            .and_then(|credits| {
+                self.credits = credits;
+                self.cipher
+                    .seal(plaintext, header.associated_data_digest().as_bytes())
+                    .ok()
+                    .ok_or(Error::CapacityExhausted)
+                    .and_then(|sealed| {
+                        CommunityEncryptedEnvelopeV1::new(
+                            header,
+                            *sealed.nonce(),
+                            sealed.ciphertext_and_tag(),
+                        )
+                        .map(|envelope| envelope.to_canonical_cbor())
+                    })
+            })
     }
 
     /// Authenticate one canonical COE1 under this key, as the community
@@ -136,7 +149,10 @@ impl VaultKeyV1 {
     /// Make this operation key permanently decryption-only.
     pub(super) const fn close(&mut self) {
         self.cipher.close_encryption();
-        self.encryption = EncryptionV1::Closed;
+        #[cfg(target_os = "linux")]
+        {
+            self.encryption = EncryptionV1::Closed;
+        }
     }
 
     /// Authenticate one sealed record under this key.
@@ -163,6 +179,7 @@ impl VaultKeyV1 {
                 intent,
                 credits,
                 cipher: self.cipher,
+                #[cfg(target_os = "linux")]
                 encryption: self.encryption,
             })
         })
