@@ -66,12 +66,6 @@ impl Fake {
         fake.appends.push_back(Err(refusal));
         fake
     }
-
-    fn refusing_repeatedly(refusal: Refusal, times: usize) -> Self {
-        let mut fake = Self::new();
-        fake.appends.extend((0..times).map(|_| Err(refusal)));
-        fake
-    }
 }
 
 impl ConsentRevocationPortV1 for Fake {
@@ -346,12 +340,17 @@ fn an_unknown_outcome_quarantines_without_a_cause() {
 }
 
 #[test]
-fn a_transient_containment_refusal_with_a_pending_row_exhausts_the_retry_bound() {
-    let mut fake = Fake::refusing_repeatedly(Refusal::ContainmentUnavailable, 3);
+fn a_transient_containment_refusal_once_a_row_is_pending_quarantines_on_the_first_refusal() {
+    let mut fake = Fake::refusing(Refusal::ContainmentUnavailable);
     assert_eq!(run(&mut fake), Err(QUARANTINED));
     assert_eq!(fake.calls.last(), Some(&quarantined(Cause::RetryExhausted)));
     assert!(!fake.calls.contains(&quarantined(Cause::Unknown)));
-    assert_eq!(fake.appends.len(), 2);
+    let appends = fake
+        .calls
+        .iter()
+        .filter(|call| matches!(call, Call::Append(..)))
+        .count();
+    assert_eq!(appends, 1);
 }
 
 #[test]
