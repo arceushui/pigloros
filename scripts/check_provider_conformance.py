@@ -17,7 +17,7 @@ AGR1 digest); and no resource may remain. Nothing is softened: an outcome that
 differs fails the case, a case that ran with no report fails as `no_evidence`,
 evidence that is not exactly well formed fails as `malformed_evidence`, and a
 case without cleanup evidence is `unproven`, not passed. A matching refusal is
-also `unproven`: the execute report carries no request identity yet. A
+also `unproven` until its report carries the request identity. A
 `timings` file that is malformed or repeats a name turns a case that would have
 passed or been unproven into a failed `malformed_evidence`, and is a note on a
 case that already failed.
@@ -29,10 +29,11 @@ at least one single-execute case. Changing the vector means changing the pin.
 Usage: check_provider_conformance.py MANIFEST CASES_DIRECTORY
            [--allow-not-run RUNNER,...]   (once)
 
-CASES_DIRECTORY must exist and holds one plain directory per single-execute
-case, named by its id, with only these plain files:
+CASES_DIRECTORY must exist and holds one plain directory per case that ran,
+named by its id, with only these plain files:
 
-- `execute-report`, the lines of the execute mode;
+- `execute-report`, the lines of the execute mode; a refusal may add the one
+  row `request<TAB>HEX32`, the request identity the refusal answers;
 - `execute-stderr`, `execute-status` and `runtime-output` (the runtime
   process's own stdout and stderr), the guest's own diagnostics (not
   judged and not read: only that each is a plain file is checked);
@@ -42,10 +43,24 @@ case, named by its id, with only these plain files:
   mount, umount-failure, unit or cgroup). An empty or truncated file is
   malformed. The part-2b collector writes it; absent means `unproven`.
 
-Every case whose runner is not single-execute is listed as `not run` with its
-reason, and a `not run` case fails the exit status unless its runner is named
-by --allow-not-run. Exit status: 0 all passed, 1 a case failed, is unproven or
-is not run, 2 the input is unusable.
+A control or admission case (its manifest `act` is set) adds `act-report`: the
+row `act<TAB>ACT<TAB>delivered`, ACT being the manifest's act, and for the
+broker kill also the row `broker<TAB>restarted`. Without it the case fails as
+`no_evidence`; any other content is `malformed_evidence`.
+
+A concurrent case holds no execute files of its own. It holds one directory
+`attempt-N` (N from 1 to the manifest's attempts) per attempt, each with the
+four execute files above, and the case-level `timings`, `leftovers` and
+`overlap`. `overlap` is the one row `peak<TAB>N`, the most attempts the guest
+saw running at once; it must equal the attempts, or the case failed as
+`serialized`. Every attempt is judged against the case's expectation and the
+attempts must name distinct identities (the AGR1 digest).
+
+A case without a directory is listed as `not run` with its reason when its
+runner is not single-execute, and a `not run` case fails the exit status
+unless its runner is named by --allow-not-run. A directory that exists is
+always judged, so an allowance never hides a failing case. Exit status: 0 all
+passed, 1 a case failed, is unproven or is not run, 2 the input is unusable.
 """
 
 from __future__ import annotations
@@ -66,21 +81,24 @@ MAX_EVIDENCE_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 # The SHA-256 of the canonical JSON (sorted keys, no spaces) of the committed
 # provider-cases-v1.json: the 19 cases this judge is written for.
-PINNED_SHA256 = "8faa57ea0af0976f8ece9779b7a43f65a2eef58ba9b596693712cf338af92399"
+PINNED_SHA256 = "ffddf44b877ddf41b0ec1dc911d907a956844c10c8e2c44653feef066ec37261"
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 IDENTIFIER = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 SECONDS = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 LEAK_KINDS = ("mount", "umount-failure", "unit", "cgroup")
-CASE_FILES = ("execute-report", "execute-stderr", "execute-status", "timings", "leftovers",
-              "runtime-output")
+REQUEST = re.compile(r"^[0-9a-f]{32}$")
+EXECUTE_REPORT = "execute-report"
+DIAGNOSTIC_FILES = ("execute-stderr", "execute-status", "runtime-output")
+ATTEMPT_PREFIX = "attempt-"
 
 SINGLE_EXECUTE = "single-execute"
-# The runners this checker cannot judge today, with the slice that adds each.
+CONCURRENT = "concurrent"
+# The runners whose cases stay `not run` until the guest records evidence for them.
 NOT_RUN_REASONS = {
-    "control": "the control exchange (cancel, revoke, broker crash) is not driven yet (S4c)",
-    "admission": "the refusal before any attempt (revocation, feature) is not driven yet (S4c)",
-    "concurrent": "the eight concurrent attempts are not driven yet (S4c)",
+    "control": "the guest recorded no control exchange (cancel, revoke, broker crash)",
+    "admission": "the guest recorded no refusal before any attempt (revocation, feature)",
+    CONCURRENT: "the guest recorded no concurrent attempts",
 }
 SHOWN_LIMIT = 200
 
@@ -120,7 +138,7 @@ def _validate_expect(case_id: str, expect: Any) -> None:
 
 def _validate_case(case: Any, seen: set[str]) -> None:
     _require(isinstance(case, dict), "a manifest case is not an object")
-    for key in ("id", "runner", "attempts", "arguments", "expect"):
+    for key in ("id", "runner", "attempts", "arguments", "expect", "act"):
         _require(key in case, f"manifest case {case.get('id')!r} lacks {key}")
     case_id = case["id"]
     _require(
@@ -137,9 +155,20 @@ def _validate_case(case: Any, seen: set[str]) -> None:
     attempts = case["attempts"]
     _require(type(attempts) is int and attempts >= 1, f"case {case_id}: attempts is not a count")
     _require(
-        runner != SINGLE_EXECUTE or attempts == 1,
-        f"case {case_id}: a single-execute case is one attempt",
+        runner == CONCURRENT or attempts == 1,
+        f"case {case_id}: only a concurrent case runs more than one attempt",
     )
+    _require(
+        runner != CONCURRENT or attempts >= 2,
+        f"case {case_id}: a concurrent case runs several attempts",
+    )
+    act = case["act"]
+    acting = runner in ("control", "admission")
+    _require(
+        acting == (isinstance(act, str) and IDENTIFIER.match(act) is not None),
+        f"case {case_id}: act must be a plain name exactly for a control or admission case",
+    )
+    _require(acting or act is None, f"case {case_id}: act is set on a case that does not act")
     _require(isinstance(case["arguments"], list), f"case {case_id}: arguments not a list")
     _validate_expect(case_id, case["expect"])
 
@@ -265,13 +294,25 @@ def parse_report(lines: list[str]) -> dict[str, Any]:
     if not rows or len(rows[0]) < 2 or rows[0][0] != "execute":
         raise EvidenceError("the report does not begin with an execute row")
     kind, extra = rows[0][1], rows[0][2:]
-    if kind in ("refused", "failed") and len(extra) == 1 and extra[0] and len(rows) == 1:
-        return {"kind": kind, "detail": extra[0]}
+    if kind in ("refused", "failed") and len(extra) == 1 and extra[0]:
+        return _short_report(kind, extra[0], rows[1:])
     if kind == "unreportable" and not extra and len(rows) == 1:
         return {"kind": kind}
     if kind != "executed" or extra:
         raise EvidenceError(f"the execute row {rows[0]!r} is not a known report")
     return _executed_report(rows[1:])
+
+
+def _short_report(kind: str, detail: str, rest: list[list[str]]) -> dict[str, Any]:
+    """A refusal or failure report; only a refusal may add its request identity."""
+    report: dict[str, Any] = {"kind": kind, "detail": detail}
+    if not rest:
+        return report
+    if kind == "refused" and len(rest) == 1 and rest[0][0] == "request" and len(rest[0]) == 2:
+        if not REQUEST.match(rest[0][1]):
+            raise EvidenceError("the request row is not a 32 digit identity")
+        return {**report, "request": rest[0][1]}
+    raise EvidenceError(f"the {kind} report holds an unexpected row {rest[0][0]!r}")
 
 
 def _executed_report(rows: list[list[str]]) -> dict[str, Any]:
@@ -344,22 +385,59 @@ def _failed(verdict: dict[str, Any], failure: str, shown: str) -> dict[str, Any]
     return {**verdict, "status": "failed", "failure": failure, "shown": shown}
 
 
+def _not_run(case: dict[str, Any]) -> dict[str, Any]:
+    reason = NOT_RUN_REASONS[case["runner"]]
+    return {"id": case["id"], "status": "not run", "runner": case["runner"], "reason": reason}
+
+
+def _act_rows(act: str) -> list[str]:
+    rows = [f"act\t{act}\tdelivered"]
+    return rows + ["broker\trestarted"] if act == "broker-kill" else rows
+
+
 def judge_case(
-    case: dict[str, Any], lines: list[str] | None, leftovers: list[str] | None = None
+    case: dict[str, Any],
+    lines: list[str] | None,
+    leftovers: list[str] | None = None,
+    act: list[str] | None = None,
 ) -> dict[str, Any]:
-    """The verdict of one case: passed, failed, unproven or not run."""
+    """The verdict of one case that executes one attempt: passed, failed, unproven or not run."""
     verdict: dict[str, Any] = {"id": case["id"]}
-    if case["runner"] != SINGLE_EXECUTE:
-        reason = NOT_RUN_REASONS[case["runner"]]
-        return {**verdict, "status": "not run", "runner": case["runner"], "reason": reason}
+    if lines is None and case["runner"] != SINGLE_EXECUTE:
+        return _not_run(case)
     if lines is None:
         return _failed(verdict, "no_evidence", "the guest recorded no execute-report")
+    if case["act"] is not None and act is None:
+        return _failed(verdict, "no_evidence", "the guest recorded no act-report")
     try:
         report = parse_report(lines)
         leaked = None if leftovers is None else parse_leftovers(leftovers)
+        if case["act"] is not None and act != _act_rows(case["act"]):
+            raise EvidenceError(f"the act-report does not show {case['act']} delivered")
     except EvidenceError as error:
         return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
     return _judge_evidence(verdict, case["expect"], report, leaked)
+
+
+def _attempt_failure(expected: dict[str, Any], report: dict[str, Any]) -> str | None:
+    failure = _outcome_failure(expected, report)
+    if failure is None and expected["kind"] == "terminal":
+        if not DIGEST.match(report.get("agr1", "")):
+            return "attempt_identity"
+    return failure
+
+
+def _cleanup_verdict(
+    verdict: dict[str, Any], leaked: list[str] | None, unproven: str | None
+) -> dict[str, Any]:
+    """Pass a case that matched: a leak fails it, missing proof leaves it unproven."""
+    if leaked:
+        return _failed(verdict, "resource_leak", "; ".join(leaked)[:SHOWN_LIMIT])
+    if leaked is None and unproven is None:
+        unproven = "no cleanup evidence shows zero leaked resources"
+    if unproven is not None:
+        return {**verdict, "status": "unproven", "reason": unproven}
+    return {**verdict, "status": "passed"}
 
 
 def _judge_evidence(
@@ -368,21 +446,62 @@ def _judge_evidence(
     report: dict[str, Any],
     leaked: list[str] | None,
 ) -> dict[str, Any]:
-    failure = _outcome_failure(expected, report)
-    if failure is None and expected["kind"] == "terminal":
-        if not DIGEST.match(report.get("agr1", "")):
-            failure = "attempt_identity"
+    failure = _attempt_failure(expected, report)
     if failure is not None:
         return _failed(verdict, failure, _shown(report))
-    if leaked:
-        return _failed(verdict, "resource_leak", "; ".join(leaked)[:SHOWN_LIMIT])
-    if expected["kind"] == "refused":
-        reason = "the report carries no request identity to bind the refusal to the request"
-        return {**verdict, "status": "unproven", "reason": reason}
-    if leaked is None:
-        reason = "no cleanup evidence shows zero leaked resources"
-        return {**verdict, "status": "unproven", "reason": reason}
-    return {**verdict, "status": "passed"}
+    unproven = None
+    if expected["kind"] == "refused" and "request" not in report:
+        unproven = "the report carries no request identity to bind the refusal to the request"
+    return _cleanup_verdict(verdict, leaked, unproven)
+
+
+def parse_overlap(lines: list[str]) -> int:
+    """The most attempts the guest saw running at once."""
+    fields = lines[0].split("\t") if len(lines) == 1 else []
+    if len(fields) != 2 or fields[0] != "peak" or not fields[1].isascii() or not fields[1].isdigit():
+        raise EvidenceError("overlap is not the one row `peak<TAB>COUNT`")
+    return int(fields[1])
+
+
+def judge_concurrent(
+    case: dict[str, Any],
+    attempts: list[list[str] | None],
+    leftovers: list[str] | None,
+    overlap: list[str] | None,
+) -> dict[str, Any]:
+    """The verdict of a case that runs several attempts at once."""
+    verdict: dict[str, Any] = {"id": case["id"]}
+    recorded = [lines for lines in attempts if lines is not None]
+    if len(recorded) != case["attempts"] or overlap is None:
+        shown = f"{len(recorded)} of {case['attempts']} attempts recorded"
+        return _failed(verdict, "no_evidence", shown)
+    try:
+        reports = [parse_report(lines) for lines in recorded]
+        leaked = None if leftovers is None else parse_leftovers(leftovers)
+        peak = parse_overlap(overlap)
+    except EvidenceError as error:
+        return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
+    return _judge_concurrent(verdict, case, reports, peak, leaked)
+
+
+def _judge_concurrent(
+    verdict: dict[str, Any],
+    case: dict[str, Any],
+    reports: list[dict[str, Any]],
+    peak: int,
+    leaked: list[str] | None,
+) -> dict[str, Any]:
+    for index, report in enumerate(reports, 1):
+        failure = _attempt_failure(case["expect"], report)
+        if failure is not None:
+            return _failed(verdict, failure, f"attempt {index}: {_shown(report)}")
+    identities = {report.get("agr1") for report in reports}
+    if len(identities) != len(reports):
+        return _failed(verdict, "attempt_identity", "attempts share an identity")
+    if peak != case["attempts"]:
+        shown = f"at most {peak} of {case['attempts']} attempts ran at once"
+        return _failed(verdict, "serialized", shown)
+    return _cleanup_verdict(verdict, leaked, None)
 
 
 def parse_timings(lines: list[str]) -> dict[str, float]:
@@ -403,12 +522,12 @@ def _open_directory(name: str | pathlib.Path, *, dir_fd: int | None = None) -> i
 
 
 def _check_case_directories(manifest: dict[str, Any], root_fd: int) -> None:
-    """Refuse a cases directory that is not a plain tree of known single-execute cases."""
-    known = {c["id"] for c in manifest["cases"] if c["runner"] == SINGLE_EXECUTE}
+    """Refuse a cases directory that is not a plain tree of known case ids."""
+    known = {c["id"] for c in manifest["cases"]}
     try:
         for name in sorted(os.listdir(root_fd)):
             if name not in known:
-                raise ConformanceError(f"{name!r} is not a single-execute case id")
+                raise ConformanceError(f"{name!r} is not a case id")
             mode = os.stat(name, dir_fd=root_fd, follow_symlinks=False).st_mode
             if not stat.S_ISDIR(mode):
                 raise ConformanceError(f"{name!r} is not a plain directory")
@@ -416,25 +535,74 @@ def _check_case_directories(manifest: dict[str, Any], root_fd: int) -> None:
         raise ConformanceError(f"cannot read the cases directory: {error.strerror}") from error
 
 
-def _read_case(root_fd: int, case_id: str) -> dict[str, list[str] | None]:
-    """The rows of every evidence file of a case, None where a file is absent."""
+def _read_files(
+    directory_fd: int,
+    text_names: tuple[str, ...],
+    plain_names: tuple[str, ...],
+    tolerated: tuple[str, ...] = (),
+) -> dict[str, list[str] | None]:
+    """The rows of every text file in a directory, None where absent; no other file."""
+    known = set(text_names) | set(plain_names) | set(tolerated)
+    extra = sorted(set(os.listdir(directory_fd)) - known)
+    if extra:
+        raise EvidenceError(f"unexpected case file {extra[0]!r}")
+    files: dict[str, list[str] | None] = {}
+    for name in text_names:
+        text = read_evidence(directory_fd, name)
+        files[name] = None if text is None else split_lines(text, name)
+    for name in plain_names:
+        check_plain_file(directory_fd, name)
+    return files
+
+
+def _open_evidence_directory(parent_fd: int, name: str) -> int | None:
+    """The descriptor of an evidence directory, None when the guest recorded none."""
     try:
-        case_fd = _open_directory(case_id, dir_fd=root_fd)
+        return _open_directory(name, dir_fd=parent_fd)
     except FileNotFoundError:
-        return {"execute-report": None, "timings": None, "leftovers": None}
+        return None
     except OSError as error:
         raise EvidenceError(f"the case directory cannot be opened: {error.strerror}") from error
+
+
+def _attempt_names(case: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(f"{ATTEMPT_PREFIX}{index}" for index in range(1, case["attempts"] + 1))
+
+
+def _read_attempts(case_fd: int, case: dict[str, Any]) -> list[list[str] | None]:
+    """The execute report of each attempt directory, None for one the guest did not record."""
+    reports: list[list[str] | None] = []
+    for name in _attempt_names(case):
+        attempt_fd = _open_evidence_directory(case_fd, name)
+        if attempt_fd is None:
+            reports.append(None)
+            continue
+        try:
+            files = _read_files(attempt_fd, (EXECUTE_REPORT,), DIAGNOSTIC_FILES)
+        finally:
+            os.close(attempt_fd)
+        reports.append(files[EXECUTE_REPORT])
+    return reports
+
+
+def _read_case_files(case_fd: int, case: dict[str, Any]) -> dict[str, Any]:
+    if case["runner"] == CONCURRENT:
+        names = ("timings", "leftovers", "overlap")
+        files: dict[str, Any] = _read_files(case_fd, names, (), _attempt_names(case))
+        return {**files, "attempts": _read_attempts(case_fd, case)}
+    names = (EXECUTE_REPORT, "timings", "leftovers")
+    if case["act"] is not None:
+        names += ("act-report",)
+    return _read_files(case_fd, names, DIAGNOSTIC_FILES)
+
+
+def _read_case(root_fd: int, case: dict[str, Any]) -> dict[str, Any] | None:
+    """The evidence of a case, None when the guest recorded no directory for it."""
+    case_fd = _open_evidence_directory(root_fd, case["id"])
+    if case_fd is None:
+        return None
     try:
-        extra = sorted(set(os.listdir(case_fd)) - set(CASE_FILES))
-        if extra:
-            raise EvidenceError(f"unexpected case file {extra[0]!r}")
-        files: dict[str, list[str] | None] = {}
-        for name in ("execute-report", "timings", "leftovers"):
-            text = read_evidence(case_fd, name)
-            files[name] = None if text is None else split_lines(text, name)
-        for name in ("execute-stderr", "execute-status", "runtime-output"):
-            check_plain_file(case_fd, name)
-        return files
+        return _read_case_files(case_fd, case)
     except OSError as error:
         raise EvidenceError(f"the case directory cannot be read: {error.strerror}") from error
     finally:
@@ -455,15 +623,21 @@ def judge_directory(manifest: dict[str, Any], directory: pathlib.Path) -> list[d
         os.close(root_fd)
 
 
-def _judge_entry(case: dict[str, Any], root_fd: int) -> dict[str, Any]:
-    if case["runner"] != SINGLE_EXECUTE:
+def _judge_files(case: dict[str, Any], files: dict[str, Any] | None) -> dict[str, Any]:
+    if files is None:
         return judge_case(case, None)
+    if case["runner"] == CONCURRENT:
+        return judge_concurrent(case, files["attempts"], files["leftovers"], files["overlap"])
+    return judge_case(case, files[EXECUTE_REPORT], files["leftovers"], files.get("act-report"))
+
+
+def _judge_entry(case: dict[str, Any], root_fd: int) -> dict[str, Any]:
     try:
-        files = _read_case(root_fd, case["id"])
+        files = _read_case(root_fd, case)
     except EvidenceError as error:
         return _failed({"id": case["id"]}, "malformed_evidence", str(error)[:SHOWN_LIMIT])
-    verdict = judge_case(case, files["execute-report"], files["leftovers"])
-    if files["timings"] is None:
+    verdict = _judge_files(case, files)
+    if files is None or files["timings"] is None:
         return verdict
     try:
         verdict["timings"] = parse_timings(files["timings"])
