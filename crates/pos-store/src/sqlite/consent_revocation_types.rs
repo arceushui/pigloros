@@ -179,17 +179,11 @@ impl ConsentRevocationJournalErrorV1 {
             Self::AdmittedFork => "consent revocation names an admitted fork",
             Self::SigningIdentityUnavailable => "consent revocation signing identity unavailable",
             Self::UnknownOperation => "consent revocation operation unknown",
-            _ => self.unproved_text(),
-        }
-    }
-
-    const fn unproved_text(self) -> &'static str {
-        match self {
             Self::Indeterminate => "consent revocation outcome indeterminate",
             Self::RetryBoundExhausted => "consent revocation retry bound exhausted",
             Self::ContainmentUnavailable => "consent revocation containment unavailable",
             Self::InventoryIncomplete => "consent revocation inventory incomplete",
-            _ => "consent revocation journal corrupt",
+            Self::Corrupt => "consent revocation journal corrupt",
         }
     }
 }
