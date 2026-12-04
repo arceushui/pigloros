@@ -161,7 +161,11 @@ fn owner_tier(owners: &[StoreOwnerV1], owner: ErasureReferenceV1) -> u8 {
         .map_or(1, |(_, _, work)| match work {
             OwnerWorkV1::GatewayRevisionErasure => 0,
             OwnerWorkV1::CacheGeneration => 2,
-            _ => 1,
+            OwnerWorkV1::Disposition
+            | OwnerWorkV1::RecipientExportWithdrawal
+            | OwnerWorkV1::Refused(_)
+            | OwnerWorkV1::KeyDestruction
+            | OwnerWorkV1::ReplicaPurge => 1,
         })
 }
 
@@ -1525,7 +1529,7 @@ const fn negative_codes(work: OwnerWorkV1) -> &'static [ErasureErrorV1] {
             ErasureErrorV1::ReplicaTimeout,
             ErasureErrorV1::ReplicaNegativeAcknowledgement,
         ],
-        _ => &[],
+        OwnerWorkV1::CacheGeneration | OwnerWorkV1::Refused(_) => &[],
     }
 }
 

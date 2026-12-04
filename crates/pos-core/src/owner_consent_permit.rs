@@ -1,7 +1,7 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The owner consent permit mint.
+//! The owner V2 consent permit mint (ADR-137 L8, G2).
 //!
-//! It stays in this test-support-gated module until activation:
+//! It stays in this test-support-gated module until activation (#1438):
 //! minting an [`OwnerConsentPermitV1`] outside test support is activation
 //! surface item (viii).
 
@@ -10,7 +10,7 @@ use crate::CoreError;
 
 type Entropy = fn(&mut [u8]) -> Result<(), getrandom::Error>;
 
-/// Mint a fresh owner consent permit from operating-system randomness.
+/// Mint a fresh owner V2 consent permit from operating-system randomness.
 ///
 /// # Errors
 /// Returns a [`CoreError::Storage`] refusal when no randomness is available.
