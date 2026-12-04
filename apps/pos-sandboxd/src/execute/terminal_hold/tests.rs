@@ -239,7 +239,12 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     }
     let control_pid_reads = processes.control_pid_reads();
     let result_gate = processes.settled_result_gate();
-    let deadline = Instant::now() + LIMIT;
+    let attempt_limit = if matches!(finish, Finish::HelperTimeout) {
+        Duration::from_secs(2)
+    } else {
+        LIMIT
+    };
+    let deadline = Instant::now() + attempt_limit;
     let released = ReleasedUnit {
         active: ActiveAttempt::record(attempt, deadline, [0x62; 32]),
         started,

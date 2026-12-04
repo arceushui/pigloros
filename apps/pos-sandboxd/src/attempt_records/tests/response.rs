@@ -252,7 +252,7 @@ pub(super) const fn timed_out_transfer() -> TransferRecord {
     }
 }
 
-struct QualifiedStart;
+pub(super) struct QualifiedStart;
 
 impl RequestedConfiguration for QualifiedStart {
     fn requested_configuration_evidence(
@@ -265,8 +265,9 @@ impl RequestedConfiguration for QualifiedStart {
             value,
         };
         let launcher = "/.pigloros/release-launcher";
-        let requested = vec![
+        let mut requested = vec![
             property("Type", DbusValue::String("exec".to_owned())),
+            property("KillSignal", DbusValue::I32(9)),
             property(
                 "ExecStopPost",
                 DbusValue::Commands(vec![(
@@ -276,7 +277,11 @@ impl RequestedConfiguration for QualifiedStart {
                 )]),
             ),
             property("TimeoutStopUSec", DbusValue::U64(60_000_000)),
+            property("SystemCallErrorNumber", DbusValue::I32(1)),
         ];
+        requested.sort_by(|left, right| {
+            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
+        });
         let mut readback = requested.clone();
         readback.push(property(
             "RootImagePolicy",

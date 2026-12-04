@@ -83,11 +83,11 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 54] = [
     ("ExtraFileDescriptors", "a(hs)"),
     ("TemporaryFileSystem", "a(ss)"),
     ("ExecStart", "a(sasb)"),
-    ("ExecStopPost", "a(sasb)"),
-    ("TimeoutStopUSec", "t"),
     ("StandardInputFileDescriptor", "h"),
     ("StandardOutputFileDescriptor", "h"),
     ("StandardErrorFileDescriptor", "h"),
+    ("ExecStopPost", "a(sasb)"),
+    ("TimeoutStopUSec", "t"),
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1330,9 +1330,12 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
     let error = transport
         .start(
             TransientServiceUnitName::from_attempt_id([0x04; 16])?,
-            request(LaunchMode::Local {
-                host_service: descriptor()?,
-            })?,
+            request_for_profile(
+                LaunchMode::Local {
+                    host_service: descriptor()?,
+                },
+                AttemptEvidenceProfile::Historical,
+            )?,
         )
         .await
         .err()
@@ -1349,9 +1352,12 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
     assert_eq!(observed.job, Some(StartJobResult::Done));
     let readback = observed.readback.ok_or("no rejected readback")?;
     assert!(!readback.is_empty());
-    let requested = request(LaunchMode::Local {
-        host_service: descriptor()?,
-    })?
+    let requested = request_for_profile(
+        LaunchMode::Local {
+            host_service: descriptor()?,
+        },
+        AttemptEvidenceProfile::Historical,
+    )?
     .requested_configuration();
     let evidence = crate::unverified_requested_configuration(
         [0x04; 16],
@@ -2259,7 +2265,7 @@ fn expected_system_call_filter() -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 fn request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
-    request_for_profile(mode, AttemptEvidenceProfile::Historical)
+    request_for_profile(mode, AttemptEvidenceProfile::SystemdTerminalHold)
 }
 
 fn request_for_profile(

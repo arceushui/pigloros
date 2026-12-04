@@ -837,13 +837,29 @@ fn request_with_limits(
     mode: LaunchMode,
     effective_limits: &[SandboxLimit],
 ) -> Result<TransientUnitRequest, Box<dyn Error>> {
+    request_with_profile(mode, effective_limits, AttemptEvidenceProfile::Historical)
+}
+
+fn request_with_profile(
+    mode: LaunchMode,
+    effective_limits: &[SandboxLimit],
+    profile: AttemptEvidenceProfile,
+) -> Result<TransientUnitRequest, Box<dyn Error>> {
     let limits = SystemdServiceLimits::from_effective_limits(effective_limits)?;
     Ok(TransientUnitRequest::compile(
         inputs(mode)?,
         filter()?,
         &limits,
-        AttemptEvidenceProfile::Historical,
+        profile,
     ))
+}
+
+fn systemd_request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
+    request_with_profile(
+        mode,
+        &complete_effective_limits(),
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )
 }
 
 fn complete_effective_limits() -> Vec<SandboxLimit> {
@@ -1163,7 +1179,7 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
         } else {
             LaunchMode::AirGapped
         };
-        let request = request(mode)?;
+        let request = systemd_request(mode)?;
         let readback = exact_readback(&request, &authority.expected_effective_names);
         request.verify_readback(&readback)?;
         let manager = SystemdManagerReadback::new(
@@ -1176,7 +1192,7 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
             &request.requested_configuration(),
             &readback,
             &manager,
-            AttemptEvidenceProfile::Historical,
+            AttemptEvidenceProfile::SystemdTerminalHold,
         )?;
         let decoded = RequestedConfigurationEvidence::from_systemd_canonical_cbor(
             evidence.canonical_bytes(),
@@ -1359,7 +1375,7 @@ fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Err
         },
         LaunchMode::AirGapped,
     ] {
-        let request = request(mode)?;
+        let request = systemd_request(mode)?;
         let names = request
             .requested_properties()
             .iter()
@@ -1384,7 +1400,7 @@ fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Err
 fn a_verified_start_records_the_stdio_rows() -> Result<(), Box<dyn Error>> {
     use pos_reference::sandbox_provider_protocol::DbusValue;
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
-    let request = request(LaunchMode::AirGapped)?;
+    let request = systemd_request(LaunchMode::AirGapped)?;
     let readback = exact_readback(&request, &authority.expected_effective_names);
     request.verify_readback(&readback)?;
     let evidence = crate::verified_requested_configuration(
@@ -1396,7 +1412,7 @@ fn a_verified_start_records_the_stdio_rows() -> Result<(), Box<dyn Error>> {
             SystemdManagerReadbackOnlyProperty::RootImagePolicy,
             "root=verity+signed+absent",
         ),
-        AttemptEvidenceProfile::Historical,
+        AttemptEvidenceProfile::SystemdTerminalHold,
     )?;
     let fields = evidence.fields();
     let requested = fields.requested.as_ref().ok_or("requested")?;

@@ -4,22 +4,25 @@
 
 use std::error::Error;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, AttemptProgressCode, BarrierFailure,
-    CancelSource, CleanupResult, Contradiction, ExecutionRelease, ExecutionReleaseFields,
-    KernelObservationStatus, LaunchFailure, LocalNetworkSession, LocalNetworkTermination,
-    RequestedConfigurationStatus, SandboxExecutionMode, SandboxLimit, SandboxTerminalOutcome,
-    StartJobResult, TerminalCode, TransferRecord, WATCHDOG_GRACE_NS,
+    AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, AttemptEvidenceProfile,
+    AttemptProgressCode, BarrierFailure, CancelSource, CleanupResult, Contradiction,
+    ExecutionRelease, ExecutionReleaseFields, KernelObservationStatus, LaunchFailure,
+    LocalNetworkSession, LocalNetworkTermination, RequestedConfigurationStatus,
+    SandboxExecutionMode, SandboxLimit, SandboxTerminalOutcome, StartJobResult, TerminalCode,
+    TransferRecord, WATCHDOG_GRACE_NS,
 };
 
 use super::{AttemptAdmission, AttemptRecords, EvidenceFault};
 use crate::{
     AdapterIo, AttemptCgroupEmptyBasis, AttemptEnding, AttemptLifecycleError,
-    AttemptLimitEventSnapshot, AttemptProgress, CompletedAttemptCleanup, EffectiveCgroupLimits,
-    EndedAttempt, ExecuteError, ImageActivationError, IssuedGrant, KernelObservation,
-    NetworkEvidence, ObservedUnit, OutputReservationRefused, PlannedAttemptIntent, ReleaseOutcome,
-    ReleaseResources, ResourceEvidence, RunningObservation, ServedProxy, StopPostObservation,
+    AttemptLimitEventSnapshot, AttemptProgress, CleanupBudget, CompletedAttemptCleanup,
+    EffectiveCgroupLimits, EndedAttempt, ExecuteError, ImageActivationError, IssuedGrant,
+    KernelObservation, NetworkEvidence, ObservedUnit, OutputReservationRefused,
+    PlannedAttemptIntent, ReleaseOutcome, ReleaseResources, RequestedConfiguration,
+    ResourceEvidence, RunningObservation, ServedProxy, StopPostObservation,
     SystemdUnitResultObservation, SystemdVerifiedStart, TerminalResources, TerminalServiceError,
     TransientServiceUnitName, UnitState, WorkUsage,
 };
@@ -514,26 +517,43 @@ fn adapter(run: &Released) -> TestResult<AdapterIo> {
 
 impl Released {
     fn ended(self) -> TestResult<EndedAttempt<String>> {
+        self.ended_with(start(), AttemptEvidenceProfile::Historical)
+    }
+
+    fn ended_with<S: RequestedConfiguration>(
+        self,
+        started: S,
+        profile: AttemptEvidenceProfile,
+    ) -> TestResult<EndedAttempt<S>> {
         let terminal = terminal(&self)?;
         let adapter = adapter(&self)?;
+        let mut evidence = evidence(
+            release_of(self.grant.as_ref(), self.work, true)?,
+            self.baseline,
+            terminal,
+        )?;
+        if profile == AttemptEvidenceProfile::SystemdTerminalHold {
+            let seconds = Duration::from_secs;
+            let budget =
+                CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+            evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
+        }
+        let mut admission = admission_of(
+            self.grant.as_ref(),
+            SandboxExecutionMode::AirGapped,
+            self.input,
+        );
+        admission.profile = profile;
         let progress = AttemptProgress::Executed {
-            started: start(),
+            started,
             ending: self.ending,
             network: self.network,
-            evidence: evidence(
-                release_of(self.grant.as_ref(), self.work, true)?,
-                self.baseline,
-                terminal,
-            )?,
+            evidence,
             adapter,
         };
         Ok(EndedAttempt::for_test(
             ATTEMPT,
-            admission_of(
-                self.grant.as_ref(),
-                SandboxExecutionMode::AirGapped,
-                self.input,
-            ),
+            admission,
             self.cancel,
             progress,
             (cleanup(self.proved)?, self.cleaned_at),
@@ -809,15 +829,17 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         hold: HoldRead::Missing,
         ..timeout(at(D + WATCHDOG_GRACE_NS)?, AttemptEnding::WatchdogKilled)
     };
-    assert!(matches!(
-        unproven.ended()?.records(),
-        Err(EvidenceFault::Record(_))
-    ));
+    let unproven = unproven.ended_with(
+        response::QualifiedStart,
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )?;
+    assert!(matches!(unproven.records(), Err(EvidenceFault::Record(_))));
     let early = timeout(at(D - WATCHDOG_GRACE_NS - 1)?, AttemptEnding::CgroupEmpty);
-    assert!(matches!(
-        early.ended()?.records(),
-        Err(EvidenceFault::Record(_))
-    ));
+    let early = early.ended_with(
+        response::QualifiedStart,
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )?;
+    assert!(matches!(early.records(), Err(EvidenceFault::Record(_))));
     let cases = [
         (
             timeout(at(D - WATCHDOG_GRACE_NS)?, AttemptEnding::CgroupEmpty),
@@ -836,7 +858,11 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         ),
     ];
     for (run, expected) in cases {
-        assert_eq!(run.code()?, expected);
+        let ended = run.ended_with(
+            response::QualifiedStart,
+            AttemptEvidenceProfile::SystemdTerminalHold,
+        )?;
+        assert_eq!(ended.records()?.classification().code(), expected);
     }
     Ok(())
 }

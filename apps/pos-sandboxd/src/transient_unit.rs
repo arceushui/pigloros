@@ -650,14 +650,13 @@ impl SystemdTransientUnitValue {
     }
 }
 
-/// The last dynamic properties: descriptors, the `/work` mount, the start and terminal hold
-/// commands and the three standard descriptors.
+/// The last dynamic properties: descriptors, the `/work` mount, the start command and the three
+/// standard descriptors.
 fn tail_properties(
     descriptors: Vec<(OwnedFd, String)>,
     service_limits: &SystemdServiceLimits,
     invocation: &LauncherInvocation,
     stdio: UnitStdio,
-    profile: AttemptEvidenceProfile,
 ) -> Vec<SystemdTransientUnitProperty> {
     let standard = |kind, descriptor| {
         SystemdTransientUnitProperty::new(
@@ -683,9 +682,6 @@ fn tail_properties(
             SystemdTransientUnitValue::ExecCommands(invocation.exec_start()),
         ),
     ];
-    if profile == AttemptEvidenceProfile::Historical {
-        properties.extend(terminal_hold_properties());
-    }
     properties.extend([
         standard(
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
@@ -1119,7 +1115,6 @@ impl TransientUnitRequest {
             service_limits,
             &invocation,
             stdio,
-            profile,
         ));
         if profile == AttemptEvidenceProfile::SystemdTerminalHold {
             properties.extend(terminal_hold_properties());

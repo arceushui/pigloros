@@ -343,10 +343,14 @@ impl BoundAttemptCgroup {
         const PROCS: &str = "cgroup.procs";
         self.verify_limit_event_identity()?;
         let raw = self.read_cgroup_source(PROCS)?;
-        std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|text| text.lines().map(|line| line.parse().ok()).collect())
-            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: PROCS })
+        let processes = if raw.is_empty() || raw.ends_with(b"\n") {
+            std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|text| text.lines().map(|line| line.parse().ok()).collect())
+        } else {
+            None
+        };
+        processes.ok_or(AttemptCgroupError::CgroupSourceMalformed { property: PROCS })
     }
 
     /// How many descendant cgroups the bound cgroup has.
@@ -635,7 +639,7 @@ mod tests {
         let pid = NonZeroU32::new(42).ok_or("control PID")?;
         let reads = std::cell::Cell::new(0);
         let read_work = || reads.set(reads.get() + 1);
-        for row in [b"".as_slice(), b"43\n", b"42\n42\n", b"42", b"+42\n"] {
+        for row in [b"".as_slice(), b"43\n", b"42\n42\n", b"+42\n"] {
             fs::write(&processes, row)?;
             fs::write(&stat, b"nr_descendants 0\n")?;
             assert!(matches!(
@@ -643,6 +647,14 @@ mod tests {
                 Err(AttemptCgroupError::ControlProcessNotAlone)
             ));
         }
+        fs::write(&processes, b"42")?;
+        fs::write(&stat, b"nr_descendants 0\n")?;
+        assert!(matches!(
+            bound.capture_terminal_events(pid, read_work),
+            Err(AttemptCgroupError::CgroupSourceMalformed {
+                property: "cgroup.procs"
+            })
+        ));
         fs::write(&processes, b"42\n")?;
         fs::write(&stat, b"nr_descendants 1\n")?;
         assert!(matches!(
