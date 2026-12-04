@@ -1,5 +1,5 @@
-//! The worker port of the pass pipeline and the validation of what a worker
-//! returns.
+//! The worker port of the pass pipeline and the loop that runs a pass's due
+//! members through it.
 //!
 //! The pipeline hands each due member's prepared invocation to a
 //! [`CommunityPassWorkerV1`] and takes back a [`CommunityPassWorkerOutputV1`].
@@ -14,36 +14,36 @@
 //!
 //! - an invocation failure carries the failed invocation's identity and
 //!   becomes a failure Abort's observed failure;
-//! - a launch refusal carries no invocation and is the only failure of its
-//!   Abort;
+//! - a launch refusal carries no invocation;
 //! - anything else, an operational stop included, records nothing and closes
 //!   the context.
 //!
-//! [`run_pass_workers`] runs every member in order. The pipeline owns the
-//! time and guard checks around each delivery and result, so it drives
-//! [`run_member`] itself; this loop is the part that decides how failures
-//! combine. Everything but the port side is crate-private once the pipeline
-//! uses it.
+//! [`run_pass_workers`] is the pipeline's own loop. Its caller's gate is
+//! checked before every delivery and again after every result, so a lost
+//! guard or an expired bound stops the pass before an output or a failure is
+//! accepted. Members run in the order given, which the planner supplies in
+//! ascending roster order. The first failure decides what the pass does:
+//!
+//! - a failed invocation is recorded and the next member still runs;
+//! - a launch refusal before any recorded failure is the only failure of the
+//!   pass, and one after a recorded failure stops the loop and leaves the
+//!   recorded failures to be reported;
+//! - a context-closing failure stops the loop and drops everything recorded.
+//!
+//! Every output is discarded when any failure is recorded. Everything but the
+//! port side is crate-private once the pipeline function uses it.
 
 use pos_core::community_lifecycle::{
     CommunityGuestErrorV1, CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationV1,
-    GuestPluginErrorV1, MeteringV1,
+    GuestPluginErrorV1, MeteringV1, MAX_COMMUNITY_ANNOTATION_ITEMS_V1,
 };
 use pos_core::Hash;
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
 
-use super::pass_abort::CommunityObservedFailureV1;
+use super::pass_abort::{
+    CommunityObservedFailureV1, GUEST_DECLARED_FAILURE, REASON_ONE_CODES, REASON_TWO_CODES,
+};
 use super::pass_candidate::CommunityPassWorkerOutputV1;
-
-/// The host codes of a failed invocation that a failure Abort records. The
-/// guest-declared failure is not among them: it needs its guest error.
-const INVOCATION_CODES: [u8; 10] = [6, 7, 8, 11, 12, 13, 14, 15, 16, 19];
-
-/// The host codes of a launch refusal after Reserve.
-const LAUNCH_CODES: [u8; 6] = [0, 1, 3, 4, 5, 20];
-
-/// The longest canonical coordinate a guest error carries.
-const MAXIMUM_COORDINATE_BYTES: usize = 128;
 
 /// What a member's next State and metering must satisfy.
 #[derive(Clone, Copy)]
@@ -95,6 +95,12 @@ impl Kind {
     }
 }
 
+/// Whether a host code is a failed invocation a failure Abort records. The
+/// guest-declared failure is not one: it needs its guest error.
+fn is_invocation_code(code: u8) -> bool {
+    REASON_ONE_CODES.contains(&code) && code != GUEST_DECLARED_FAILURE
+}
+
 /// Why a worker returned no output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommunityWorkerFailureV1(Kind);
@@ -110,9 +116,9 @@ impl CommunityWorkerFailureV1 {
     #[must_use]
     pub fn host(host: HostError) -> Self {
         let code = host.code();
-        Self(if INVOCATION_CODES.contains(&code) {
+        Self(if is_invocation_code(code) {
             Kind::Invocation { host, guest: None }
-        } else if LAUNCH_CODES.contains(&code) {
+        } else if REASON_TWO_CODES.contains(&code) {
             Kind::Launch(host)
         } else {
             Kind::ContextClosing
@@ -121,15 +127,14 @@ impl CommunityWorkerFailureV1 {
 
     /// The guest returned its own error.
     ///
-    /// A coordinate over 128 bytes is not a valid guest error: it is an
-    /// invalid guest output.
+    /// An error the Abort cannot record, a coordinate over 128 bytes or an
+    /// invalid capability ID, is an invalid guest output.
     #[must_use]
     pub fn guest_declared(error: GuestPluginErrorV1) -> Self {
-        let oversized = error
-            .canonical_coordinate
-            .as_ref()
-            .is_some_and(|coordinate| coordinate.len() > MAXIMUM_COORDINATE_BYTES);
-        if oversized {
+        if CommunityGuestErrorV1::from_guest_error(&error)
+            .check()
+            .is_err()
+        {
             return Self::host(HostError::InvalidGuestOutput);
         }
         Self(Kind::Invocation {
@@ -192,7 +197,7 @@ impl CommunityPassWorkFailureV1 {
 /// Why a pass has no outputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommunityPassWorkStopV1 {
-    /// Every failed invocation, in ascending roster order.
+    /// The failed invocations, in the order the members ran.
     Failed(Vec<CommunityPassWorkFailureV1>),
     /// The one launch refusal.
     Refused(Box<CommunityPassWorkFailureV1>),
@@ -217,24 +222,48 @@ pub fn run_member<W: CommunityPassWorkerV1>(
 
 /// Run every member in request order.
 ///
-/// A failed invocation does not stop the pass: every member is run and every
-/// failure is reported in roster order, with all outputs discarded. A launch
-/// refusal or a context-closing failure stops it at once.
+/// `gate` answers whether the guard and every bound still hold. It is asked
+/// before each delivery and after each result; a `false` closes the context.
 ///
 /// # Errors
 /// The failures that keep the pass from having outputs.
 pub fn run_pass_workers<W: CommunityPassWorkerV1>(
     worker: &mut W,
     requests: &[CommunityWorkerRequestV1<'_>],
+    gate: &mut impl FnMut() -> bool,
 ) -> Result<Vec<CommunityPassWorkerOutputV1>, CommunityPassWorkStopV1> {
     let mut outputs = Vec::with_capacity(requests.len());
     let mut failures = Vec::new();
     for request in requests {
-        if let Some(stop) = settle(run_member(worker, request), &mut outputs, &mut failures) {
+        let result = deliver(worker, request, gate);
+        if let Some(stop) = settle(result, &mut outputs, &mut failures) {
             return Err(stop);
         }
     }
     finish(outputs, failures)
+}
+
+fn deliver<W: CommunityPassWorkerV1>(
+    worker: &mut W,
+    request: &CommunityWorkerRequestV1<'_>,
+    gate: &mut impl FnMut() -> bool,
+) -> Result<CommunityPassWorkerOutputV1, Box<CommunityPassWorkFailureV1>> {
+    if !gate() {
+        return Err(closing(request));
+    }
+    let result = run_member(worker, request);
+    if gate() {
+        result
+    } else {
+        Err(closing(request))
+    }
+}
+
+fn closing(request: &CommunityWorkerRequestV1<'_>) -> Box<CommunityPassWorkFailureV1> {
+    Box::new(work_failure(
+        request,
+        CommunityWorkerFailureV1(Kind::ContextClosing),
+    ))
 }
 
 fn settle(
@@ -260,8 +289,21 @@ fn note_failure(
             failures.push(*failure);
             None
         }
-        Kind::Launch(_) => Some(CommunityPassWorkStopV1::Refused(failure)),
+        Kind::Launch(_) => Some(refuse(failure, failures)),
         Kind::ContextClosing => Some(CommunityPassWorkStopV1::ContextClosing),
+    }
+}
+
+/// A launch refusal is the pass's only failure unless an invocation already
+/// failed: then the recorded failures stand.
+fn refuse(
+    refusal: Box<CommunityPassWorkFailureV1>,
+    failures: &mut Vec<CommunityPassWorkFailureV1>,
+) -> CommunityPassWorkStopV1 {
+    if failures.is_empty() {
+        CommunityPassWorkStopV1::Refused(refusal)
+    } else {
+        CommunityPassWorkStopV1::Failed(std::mem::take(failures))
     }
 }
 
@@ -286,7 +328,8 @@ fn validate_output(
     )
 }
 
-/// The first limit or schema the output breaks.
+/// The first limit, schema or identity the output breaks: the resources, then
+/// the schema and identity, then the sizes.
 fn violation(
     output: &CommunityPassWorkerOutputV1,
     limits: &CommunityWorkerLimitsV1,
@@ -294,12 +337,15 @@ fn violation(
     let budget = &limits.effective;
     let metering = &output.metering;
     [
-        (output.state_schema_digest != limits.state_schema_digest)
-            .then_some(HostError::InvalidGuestOutput),
-        (output.state.len() as u64 > budget.state_bytes).then_some(HostError::OutputLimitExceeded),
         (metering.memory_bytes > budget.memory_bytes).then_some(HostError::MemoryLimitExceeded),
         (metering.host_calls > budget.host_calls).then_some(HostError::HostCallLimitExceeded),
         (fuel_used(metering) > u128::from(budget.fuel)).then_some(HostError::FuelExhausted),
+        (output.state_schema_digest != limits.state_schema_digest)
+            .then_some(HostError::InvalidGuestOutput),
+        (output.validated_output_digest == Hash::zero()).then_some(HostError::InvalidGuestOutput),
+        (output.state.len() as u64 > budget.state_bytes).then_some(HostError::OutputLimitExceeded),
+        (output.validated_annotation_count > MAX_COMMUNITY_ANNOTATION_ITEMS_V1 as u64)
+            .then_some(HostError::OutputLimitExceeded),
     ]
     .into_iter()
     .flatten()

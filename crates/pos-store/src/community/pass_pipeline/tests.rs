@@ -2,9 +2,11 @@
 //! the output limits and the failure an Abort observes.
 
 use pos_core::community_lifecycle::{
-    ArtifactRefV1, CommunityGuestErrorV1, CommunityPluginHostErrorV1 as HostError,
-    CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1, GuestPluginErrorV1,
-    MeteringV1, PluginErrorCodeV1, TimelinePositionV1,
+    ArtifactRefV1, AtomicCommitFailureV1, BundleContentReasonV1, CommunityGuestErrorV1,
+    CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationInputV1,
+    CommunityPreparedInvocationV1, ComponentTrapClassV1, GuestPluginErrorV1, MeteringV1,
+    PluginErrorCodeV1, RevocationBasisV1, TimelinePositionV1, TrapReproductionV1,
+    TrustDenialBasisV1, MAX_COMMUNITY_ANNOTATION_ITEMS_V1,
 };
 use pos_core::{Hash, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -147,21 +149,43 @@ const fn request<'a>(
     }
 }
 
-/// The two requests of members 1 and 4 run through a scripted worker.
+/// The requests of members 1 and 4 (and 6, for three) run through a scripted
+/// worker.
 struct Run {
     seen: Vec<usize>,
     result: Result<Vec<CommunityPassWorkerOutputV1>, CommunityPassWorkStopV1>,
 }
 
-fn run(answer: impl FnMut(usize) -> Answer) -> Result<Run, Box<dyn std::error::Error>> {
-    let (first, second) = (prepared(0x21)?, prepared(0x22)?);
-    let requests = [request(1, &first), request(4, &second)];
+fn run_members(
+    count: usize,
+    answer: impl FnMut(usize) -> Answer,
+    gate: &mut impl FnMut() -> bool,
+) -> Result<Run, Box<dyn std::error::Error>> {
+    let (first, second, third) = (prepared(0x21)?, prepared(0x22)?, prepared(0x23)?);
+    let all = [request(1, &first), request(4, &second), request(6, &third)];
     let mut worker = scripted(answer);
-    let result = run_pass_workers(&mut worker, &requests);
+    let result = run_pass_workers(&mut worker, &all[..count], gate);
     Ok(Run {
         seen: worker.seen,
         result,
     })
+}
+
+fn run(answer: impl FnMut(usize) -> Answer) -> Result<Run, Box<dyn std::error::Error>> {
+    run_members(2, answer, &mut || true)
+}
+
+fn run_three(answer: impl FnMut(usize) -> Answer) -> Result<Run, Box<dyn std::error::Error>> {
+    run_members(3, answer, &mut || true)
+}
+
+/// A gate that holds until its `closing`th question.
+fn closes_at(closing: usize) -> impl FnMut() -> bool {
+    let mut asked = 0;
+    move || {
+        asked += 1;
+        asked != closing
+    }
 }
 
 fn stopped(run: Run) -> Result<CommunityPassWorkStopV1, Box<dyn std::error::Error>> {
@@ -209,7 +233,8 @@ fn every_member_runs_in_request_order_and_its_output_is_returned() -> TestResult
 #[test]
 fn no_requests_return_no_outputs() -> TestResult {
     let mut worker = scripted(|_| Ok(output(0)));
-    let outputs = run_pass_workers(&mut worker, &[]).map_err(|_| "an empty pass should succeed")?;
+    let outputs = run_pass_workers(&mut worker, &[], &mut || true)
+        .map_err(|_| "an empty pass should succeed")?;
     assert!(outputs.is_empty());
     assert!(worker.seen.is_empty());
     Ok(())
@@ -294,18 +319,105 @@ fn a_launch_refusal_after_a_success_discards_the_output() -> TestResult {
 }
 
 #[test]
-fn a_failed_invocation_then_a_launch_refusal_reports_only_the_refusal() -> TestResult {
-    let run = run(|index| {
+fn a_launch_refusal_after_a_failed_invocation_leaves_the_recorded_failures() -> TestResult {
+    let run = run_three(|index| {
         if index == 1 {
             failed(HostError::WorkerCrashed)
         } else {
             failed(HostError::InvalidManifest)
         }
     })?;
+    assert_eq!(run.seen, [1, 4]);
+    let found = failures(stopped(run)?)?;
+    let order: Vec<usize> = found
+        .iter()
+        .map(CommunityPassWorkFailureV1::roster_index)
+        .collect();
+    assert_eq!(order, [1]);
+    Ok(())
+}
+
+#[test]
+fn a_launch_refusal_first_is_returned_alone() -> TestResult {
+    let run = run_three(|_| failed(HostError::InvalidManifest))?;
+    assert_eq!(run.seen, [1]);
     assert!(matches!(
         stopped(run)?,
-        CommunityPassWorkStopV1::Refused(refused) if refused.roster_index() == 4
+        CommunityPassWorkStopV1::Refused(refused) if refused.roster_index() == 1
     ));
+    Ok(())
+}
+
+#[test]
+fn several_failed_invocations_before_a_refusal_are_all_kept() -> TestResult {
+    let run = run_three(|index| {
+        if index == 6 {
+            failed(HostError::InvalidManifest)
+        } else {
+            failed(HostError::WorkerCrashed)
+        }
+    })?;
+    assert_eq!(run.seen, [1, 4, 6]);
+    let found = failures(stopped(run)?)?;
+    assert_eq!(found.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_context_closing_failure_drops_the_recorded_failures() -> TestResult {
+    let run = run_three(|index| {
+        if index == 1 {
+            failed(HostError::WorkerCrashed)
+        } else {
+            failed(HostError::OperationalWatchdogStop)
+        }
+    })?;
+    assert_eq!(run.seen, [1, 4]);
+    assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
+    Ok(())
+}
+
+#[test]
+fn a_gate_that_fails_before_delivery_invokes_nothing() -> TestResult {
+    let run = run_members(2, |index| Ok(output(index)), &mut closes_at(1))?;
+    assert!(run.seen.is_empty());
+    assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
+    Ok(())
+}
+
+#[test]
+fn a_gate_that_fails_after_a_result_discards_it() -> TestResult {
+    let run = run_members(2, |index| Ok(output(index)), &mut closes_at(2))?;
+    assert_eq!(run.seen, [1]);
+    assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
+    Ok(())
+}
+
+#[test]
+fn a_gate_that_fails_after_a_failure_does_not_record_it() -> TestResult {
+    let run = run_members(2, |_| failed(HostError::WorkerCrashed), &mut closes_at(2))?;
+    assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
+    Ok(())
+}
+
+#[test]
+fn a_gate_that_fails_before_a_later_delivery_discards_earlier_outputs() -> TestResult {
+    let run = run_members(2, |index| Ok(output(index)), &mut closes_at(3))?;
+    assert_eq!(run.seen, [1]);
+    assert_eq!(stopped(run)?, CommunityPassWorkStopV1::ContextClosing);
+    Ok(())
+}
+
+#[test]
+fn the_gate_is_asked_around_every_member() -> TestResult {
+    let mut asked = 0;
+    let mut gate = || {
+        asked += 1;
+        true
+    };
+    let run = run_members(2, |index| Ok(output(index)), &mut gate)?;
+    assert!(run.result.is_ok());
+    assert_eq!(asked, 4);
     Ok(())
 }
 
@@ -468,11 +580,165 @@ fn startup_and_call_fuel_together_are_held_to_the_fuel_limit() -> TestResult {
     Ok(())
 }
 
+fn over_memory(mut metering: MeteringV1) -> MeteringV1 {
+    metering.memory_bytes = MEMORY_LIMIT + 1;
+    metering
+}
+
+fn over_calls(mut metering: MeteringV1) -> MeteringV1 {
+    metering.host_calls = CALL_LIMIT + 1;
+    metering
+}
+
 #[test]
-fn the_first_broken_limit_in_the_check_order_is_the_failure() -> TestResult {
-    let mut both = metering(FUEL_LIMIT + 1, 0);
-    both.host_calls = CALL_LIMIT + 1;
+fn memory_is_checked_before_host_calls() -> TestResult {
+    let both = over_memory(over_calls(metering(1, 2)));
+    let found = limit_failure(output_with(1, hash(5), both))?;
+    assert_eq!(found, Some(HostError::MemoryLimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn host_calls_are_checked_before_fuel() -> TestResult {
+    let both = over_calls(metering(FUEL_LIMIT + 1, 0));
     let found = limit_failure(output_with(1, hash(5), both))?;
     assert_eq!(found, Some(HostError::HostCallLimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn fuel_is_checked_before_the_schema() -> TestResult {
+    let found = limit_failure(output_with(1, hash(6), metering(FUEL_LIMIT + 1, 0)))?;
+    assert_eq!(found, Some(HostError::FuelExhausted));
+    Ok(())
+}
+
+#[test]
+fn the_schema_is_checked_before_the_state_size() -> TestResult {
+    let found = limit_failure(output_with(STATE_LIMIT + 1, hash(6), metering(1, 2)))?;
+    assert_eq!(found, Some(HostError::InvalidGuestOutput));
+    Ok(())
+}
+
+#[test]
+fn a_zero_output_digest_is_an_invalid_output() -> TestResult {
+    let zero = CommunityPassWorkerOutputV1 {
+        validated_output_digest: Hash::zero(),
+        ..output(1)
+    };
+    assert_eq!(limit_failure(zero)?, Some(HostError::InvalidGuestOutput));
+    Ok(())
+}
+
+#[test]
+fn a_zero_output_digest_is_checked_before_the_state_size() -> TestResult {
+    let zero = CommunityPassWorkerOutputV1 {
+        validated_output_digest: Hash::zero(),
+        ..output(STATE_LIMIT + 1)
+    };
+    assert_eq!(limit_failure(zero)?, Some(HostError::InvalidGuestOutput));
+    Ok(())
+}
+
+#[test]
+fn more_annotations_than_the_manifest_holds_is_an_output_limit_failure() -> TestResult {
+    let most = MAX_COMMUNITY_ANNOTATION_ITEMS_V1 as u64;
+    let at = CommunityPassWorkerOutputV1 {
+        validated_annotation_count: most,
+        ..output(1)
+    };
+    assert_eq!(limit_failure(at)?, None);
+    let over = CommunityPassWorkerOutputV1 {
+        validated_annotation_count: most + 1,
+        ..output(1)
+    };
+    assert_eq!(limit_failure(over)?, Some(HostError::OutputLimitExceeded));
+    Ok(())
+}
+
+#[test]
+fn a_guest_error_with_an_invalid_capability_id_is_an_invalid_output() -> TestResult {
+    let error = GuestPluginErrorV1 {
+        code: PluginErrorCodeV1::CapabilityRequired("Bad ID!".to_owned()),
+        canonical_coordinate: None,
+        related_digest: None,
+    };
+    let failure = member_failure(Err(CommunityWorkerFailureV1::guest_declared(error)))?;
+    let observed = failure.observed(None).ok_or("observable")?;
+    assert_eq!(observed.host_failure, HostError::InvalidGuestOutput);
+    assert!(observed.guest_error.is_none());
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Class {
+    Invocation,
+    Launch,
+    Closing,
+}
+
+fn class_of(host: HostError) -> Result<Class, Box<dyn std::error::Error>> {
+    let failure = member_failure(failed(host))?;
+    Ok(match failure.observed(None) {
+        None => Class::Closing,
+        Some(observed) if observed.invocation_id.is_some() => Class::Invocation,
+        Some(_) => Class::Launch,
+    })
+}
+
+#[test]
+fn every_host_failure_has_the_class_its_code_gives() -> TestResult {
+    let table = [
+        (HostError::InvalidManifest, Class::Launch),
+        (
+            HostError::ArtifactTrustDenied {
+                basis: TrustDenialBasisV1::Expired,
+            },
+            Class::Launch,
+        ),
+        (
+            HostError::ArtifactRevoked {
+                basis: RevocationBasisV1::Artifact,
+            },
+            Class::Closing,
+        ),
+        (HostError::IncompatibleAbi, Class::Launch),
+        (HostError::MissingFeature { index: 0 }, Class::Launch),
+        (HostError::CapabilityDenied { index: 0 }, Class::Launch),
+        (HostError::InvalidInvocation, Class::Invocation),
+        (HostError::InvalidGuestOutput, Class::Invocation),
+        (HostError::UnsupportedSchema, Class::Invocation),
+        (HostError::StateMigrationFailed, Class::Closing),
+        (HostError::GuestDeclaredFailure, Class::Closing),
+        (
+            HostError::ComponentTrap {
+                class: ComponentTrapClassV1::Unreachable,
+                reproduction: TrapReproductionV1::Unverified,
+            },
+            Class::Invocation,
+        ),
+        (HostError::WorkerCrashed, Class::Invocation),
+        (HostError::FuelExhausted, Class::Invocation),
+        (HostError::MemoryLimitExceeded, Class::Invocation),
+        (HostError::HostCallLimitExceeded, Class::Invocation),
+        (HostError::OutputLimitExceeded, Class::Invocation),
+        (HostError::DeterministicDeadlineExceeded, Class::Closing),
+        (HostError::OperationalWatchdogStop, Class::Closing),
+        (
+            HostError::AtomicCommitFailed {
+                failure: AtomicCommitFailureV1::Operational,
+            },
+            Class::Invocation,
+        ),
+        (
+            HostError::InvalidBundleContent {
+                reason: BundleContentReasonV1::Malformed,
+            },
+            Class::Launch,
+        ),
+    ];
+    for (host, class) in table {
+        assert_eq!(class_of(host)?, class, "{host:?}");
+    }
     Ok(())
 }
