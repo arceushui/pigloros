@@ -15,8 +15,7 @@ use pos_core::community_lifecycle::{
     CommunityReservationInputV1, CommunityReservationV1, CommunitySealedResultInputV1,
     CommunitySealedResultV1, CommunitySharedCountsV1, CommunityTypedInputRefV1 as Typed,
     COMMUNITY_CONTROL_OPERATIONS_V1, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1,
-    COMMUNITY_MAXIMUM_ROSTER_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
+    COMMUNITY_MAXIMUM_ROSTER_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
     MAX_COMMUNITY_EXPANDED_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
 };
 use pos_core::community_lifecycle::{
@@ -33,9 +32,10 @@ use pos_core::{
 use ulid::Ulid;
 
 use super::super::erasure_budget::CommunityPendingReservationV1;
+use super::super::pass_planner::CommunityPassReadPortV1;
 use super::super::pass_record::{
     CommunityPassMemberDigestsV1, CommunityPassRecordV1, CommunityPassStatusV1,
-    CommunityReservedPassV1,
+    CommunityReservedPassV1, CommunityTraceCohortsV1,
 };
 use super::super::pass_state::{CommunityGenerationCountsV1, CommunityPassStateV1};
 use super::super::private_hash::private_digest;
@@ -196,6 +196,12 @@ fn record(trace_rows: u64) -> Result<CommunityPassRecordV1, Error> {
             members: vec![member(1), member(2)],
             metadata_key: [0x90; 16],
             failure_cohort_key: [0x91; 16],
+            trace_cohorts: Some(CommunityTraceCohortsV1 {
+                presentation_key: [0x92; 16],
+                annotation_key: None,
+                horizon_micros: HORIZON,
+            }),
+            key_demand: 0,
             generation_horizon_micros: 10_000,
             outcome_horizon_micros: HORIZON,
         },
@@ -681,13 +687,10 @@ fn the_dependency_bundle_and_the_reservation_must_be_valid() -> TestResult {
 }
 
 #[test]
-fn a_trace_needs_one_more_live_key() -> TestResult {
+fn a_trace_is_admitted_only_when_its_keys_were_provisioned() -> TestResult {
     let inputs = refs(11..13);
     let records = Records::stage(&context(1)?, &[item(&inputs)])?.ok_or("records")?;
-    for (keys, fits) in [
-        (COMMUNITY_MAXIMUM_STORE_KEYS_V1 - 1, true),
-        (COMMUNITY_MAXIMUM_STORE_KEYS_V1, false),
-    ] {
+    for provisioned in [true, false] {
         let room = SealRoom {
             prior: counts(100),
             materialization: counts(10),
@@ -695,9 +698,9 @@ fn a_trace_needs_one_more_live_key() -> TestResult {
             operations: 0,
             trace_rows: 2,
             graph: graph_counts(),
-            keys,
+            trace_keys_provisioned: provisioned,
         };
-        assert_eq!(room.admits(counts(1_000), &records), fits);
+        assert_eq!(room.admits(counts(1_000), &records), provisioned);
     }
     Ok(())
 }
@@ -932,6 +935,30 @@ fn an_invocation_context_must_match_the_pass() -> TestResult {
 }
 
 #[test]
+fn an_annotation_context_is_bound_by_the_trace_horizon() -> TestResult {
+    let mut domain = domain(1)?;
+    domain
+        .pass_records
+        .entry((id(), OPERATION))
+        .and_modify(|record| {
+            record.reserved.trace_cohorts = Some(CommunityTraceCohortsV1 {
+                presentation_key: [0x92; 16],
+                annotation_key: None,
+                horizon_micros: HORIZON - 1,
+            });
+        });
+    let inputs = refs(11..13);
+    let at = |horizon: u64| -> Result<bool, Error> {
+        let mut call = invocation(1, vec![item(&inputs)])?;
+        call.context.evidence_not_after_micros = horizon;
+        Ok(seal(&domain, &input(vec![call])).is_ok())
+    };
+    assert!(!at(HORIZON)?);
+    assert!(at(HORIZON - 1)?);
+    Ok(())
+}
+
+#[test]
 fn the_invocations_must_be_in_roster_order() -> TestResult {
     let domain = domain(1)?;
     for members in [[2, 1], [1, 1]] {
@@ -1034,12 +1061,60 @@ fn provisioned_key(byte: u8) -> Result<VaultKeyV1, Error> {
 }
 
 #[test]
-fn the_room_reads_the_store_wide_live_key_count() -> TestResult {
+fn the_room_reads_whether_the_trace_cohort_key_was_provisioned() -> TestResult {
     let mut domain = domain(1)?;
+    let cohorts = CommunityTraceCohortsV1 {
+        presentation_key: [0x92; 16],
+        annotation_key: Some([0x93; 16]),
+        horizon_micros: HORIZON,
+    };
+    for trace in [Some(cohorts), None] {
+        domain
+            .pass_records
+            .entry((id(), OPERATION))
+            .and_modify(|record| record.reserved.trace_cohorts = trace);
+        let record = domain.pass_record(id(), OPERATION).ok_or("record")?;
+        assert_eq!(
+            domain
+                .seal_room(record, graph_counts())
+                .trace_keys_provisioned,
+            trace.is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unprovisioned_trace_cohort_omits_every_annotation() -> TestResult {
+    let mut domain = domain(1)?;
+    domain
+        .pass_records
+        .entry((id(), OPERATION))
+        .and_modify(|record| record.reserved.trace_cohorts = None);
+    let inputs = refs(11..13);
+    let staged = seal(&domain, &input(vec![invocation(1, vec![item(&inputs)])?]))?;
+    assert!(staged.sealed().trace_root.is_none());
+    assert!(staged.sealed().omissions[0] == only(Omission::AnnotationBudget));
+    Ok(())
+}
+
+#[test]
+fn a_seal_replays_after_the_live_key_count_grows() -> TestResult {
+    let mut domain = domain(1)?;
+    let inputs = refs(11..13);
+    let call = input(vec![invocation(1, vec![item(&inputs)])?]);
+    let original = seal(&domain, &call)?;
+    assert!(original.sealed().trace_root.is_some());
+    domain.apply_seal(&SEAL, &original)?;
+    let live = domain.live_keys();
     domain.keys.insert([0x40; 16], provisioned_key(0x40)?);
     domain.keys.insert([0x41; 16], provisioned_key(0x41)?);
-    let record = domain.pass_record(id(), OPERATION).ok_or("record")?;
-    assert_eq!(domain.seal_room(record, graph_counts()).keys, 2);
+    assert_eq!(domain.live_keys(), live + 2);
+    let replay = seal(&domain, &call)?;
+    assert_eq!(
+        replay.sealed().result_digest,
+        original.sealed().result_digest
+    );
     Ok(())
 }
 
