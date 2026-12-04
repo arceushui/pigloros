@@ -143,6 +143,10 @@ impl BootstrapRecordV1 {
     }
 }
 
+/// The sealed `Disposed` CCI1 of each retired cell, by copy identity.
+#[cfg(target_os = "linux")]
+type DisposedCellsV1 = Vec<([u8; 16], SealedMetadataV1)>;
+
 /// Sealed retained-Memory community domain.
 ///
 /// It exposes no key, material, record or State getter. Every operation
@@ -229,6 +233,10 @@ pub struct MemoryCommunityDomainV1 {
     /// under its pass metadata key (R15.1(2)).
     #[cfg(target_os = "linux")]
     pub(super) reserve_publications: BTreeMap<(TimelineId, [u8; 16]), CommittedReserveV1>,
+    /// The `Disposed` CCI1 of each retired cell of a committed pass, by
+    /// copy identity, sealed under the pass metadata key.
+    #[cfg(target_os = "linux")]
+    pub(super) disposed_cells: BTreeMap<(TimelineId, [u8; 16]), DisposedCellsV1>,
     /// The installed horizon inputs of the Reserve writer (R13.4(2)).
     #[cfg(target_os = "linux")]
     pub(super) pass_horizons: Option<CommunityHorizonPolicyV1>,
@@ -302,6 +310,8 @@ impl MemoryCommunityDomainV1 {
                 pass_records: BTreeMap::new(),
                 #[cfg(target_os = "linux")]
                 reserve_publications: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                disposed_cells: BTreeMap::new(),
                 #[cfg(target_os = "linux")]
                 pass_horizons: None,
                 #[cfg(target_os = "linux")]

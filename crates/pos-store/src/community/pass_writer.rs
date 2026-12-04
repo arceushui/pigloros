@@ -852,9 +852,9 @@ impl MemoryCommunityDomainV1 {
                 let counts = state.generations.entry(state.generation).or_default();
                 counts.annotations = counts.annotations.saturating_add(input.annotations);
             });
-            for id in pending.keys {
-                self.close_pass_metadata_key(id);
-            }
+            let [metadata_key, failure_key] = pending.keys;
+            self.close_pass_metadata_key_for_disposal(metadata_key);
+            self.close_pass_metadata_key(failure_key);
             self.close_reserve_cohort_keys(key);
         })
     }
