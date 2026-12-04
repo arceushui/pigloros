@@ -61,7 +61,7 @@
 //! What Seal re-checks of the trusted input (journal 23071, item 8): the
 //! invocations' context facts it can bind to the pass record, namely the
 //! CPK1, the native producer ordinal, the evidence horizon (at most the
-//! outcome horizon), the member's CMB1, the CPI1 and the store incarnation,
+//! trace horizon, or the outcome horizon without trace cohorts), the member's CMB1, the CPI1 and the store incarnation,
 //! and that the invocations are in roster order. The Annotation CPN1's node
 //! ordinal and its scope, authorization and provenance digests stay trusted,
 //! as the CPN1 codec says. A defect of the input, including a guest index
@@ -450,8 +450,8 @@ impl MemoryCommunityDomainV1 {
     /// pass (journal 23071, item 8): the invocations are in roster order,
     /// and each names this pass's CPK1, native producer (its own and its
     /// step's: the pass producer mints both), store incarnation, member and
-    /// the CPI1 at the member's position, and a horizon within the outcome
-    /// horizon (R13.2(4a): the trace horizon is at most `H_r`).
+    /// the CPI1 at the member's position, and a horizon within the trace
+    /// cohorts' horizon, or the outcome horizon when the pass has none.
     fn check_contexts(
         &self,
         record: &CommunityPassRecordV1,
@@ -460,6 +460,11 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<(), Error> {
         let reserved = &record.reserved;
         let reservation = reserved.reservation;
+        let horizon = reserved
+            .trace_cohorts
+            .map_or(reserved.outcome_horizon_micros, |trace| {
+                trace.horizon_micros
+            });
         invocations
             .iter()
             .try_fold(None, |previous: Option<usize>, invocation| {
@@ -477,7 +482,7 @@ impl MemoryCommunityDomainV1 {
                     == Some(context.invocation_step_digest);
                 let bound = same_pass
                     && context.producer_ordinal == producer
-                    && context.evidence_not_after_micros <= reserved.outcome_horizon_micros
+                    && context.evidence_not_after_micros <= horizon
                     && context.step.store_incarnation == self.store_incarnation
                     && context.step.producer_ordinal == producer
                     && named_step

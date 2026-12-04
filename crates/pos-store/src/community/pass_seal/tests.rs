@@ -935,6 +935,30 @@ fn an_invocation_context_must_match_the_pass() -> TestResult {
 }
 
 #[test]
+fn an_annotation_context_is_bound_by_the_trace_horizon() -> TestResult {
+    let mut domain = domain(1)?;
+    domain
+        .pass_records
+        .entry((id(), OPERATION))
+        .and_modify(|record| {
+            record.reserved.trace_cohorts = Some(CommunityTraceCohortsV1 {
+                presentation_key: [0x92; 16],
+                annotation_key: None,
+                horizon_micros: HORIZON - 1,
+            });
+        });
+    let inputs = refs(11..13);
+    let at = |horizon: u64| -> Result<bool, Error> {
+        let mut call = invocation(1, vec![item(&inputs)])?;
+        call.context.evidence_not_after_micros = horizon;
+        Ok(seal(&domain, &input(vec![call])).is_ok())
+    };
+    assert!(!at(HORIZON)?);
+    assert!(at(HORIZON - 1)?);
+    Ok(())
+}
+
+#[test]
 fn the_invocations_must_be_in_roster_order() -> TestResult {
     let domain = domain(1)?;
     for members in [[2, 1], [1, 1]] {

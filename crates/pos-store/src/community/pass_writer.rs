@@ -434,8 +434,9 @@ impl MemoryCommunityDomainV1 {
             })
     }
 
-    /// The keys the unresolved passes of Timelines other than `timeline` have
-    /// yet to provision.
+    /// An upper bound on the keys the unresolved passes of Timelines other
+    /// than `timeline` have yet to provision: each pass's key demand less the
+    /// keys its Reserve published.
     fn other_timelines_pending_keys(&self, timeline: TimelineId) -> u64 {
         self.pass_records
             .iter()

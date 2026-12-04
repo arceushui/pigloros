@@ -18,8 +18,13 @@
 //!   the pass CRI1's request digest, with the due members' roster indices as
 //!   its slots. It stays encryption-open for the failure records an Abort
 //!   protects with it;
-//! - the CRI1 and the CPR1 and each key's CCI1, sealed under the metadata
-//!   key as CNE1 records over the CSM1 cover of every pass metadata record:
+//! - the trace cohort keys, when the key headroom allows them: a presentation
+//!   trace cohort key and, unless the annotation records share the
+//!   generation cohort, an annotation cohort key, both with the trace
+//!   horizon and the failure cohort's scope set and slots, each
+//!   encryption-open until the pass resolves;
+//! - the CRI1 and the CPR1 and each key's CCI1 (the trace keys' after the
+//!   failure key's), sealed under the metadata key as CNE1 records over the CSM1 cover of every pass metadata record:
 //!   the CMA1 anchor `(T, G)`, the key's protection ID, no scope members and
 //!   the metadata horizon;
 //! - the successor CSI1 (annex §4, "Identity floor"), sealed under the same
@@ -111,14 +116,14 @@ pub(super) struct CommittedReserveV1 {
     /// is expired at or after it (R13.2(4)).
     evidence_not_after_micros: u64,
     /// The sealed CRI1, the CPR1, the metadata key's CCI1 and the failure
-    /// cohort key's CCI1, the trace cohort key's CCI1 when it is
+    /// cohort key's CCI1, the CCI1 of each trace cohort key when they are
     /// provisioned, then, for a minted materialization, its CSB1, CPV1 and
     /// CAU1, each CMI1 and each cohort key's CCI1.
     records: Vec<SealedMetadataV1>,
     /// The COA1 of each record of the minted materialization, if any.
     admissions: Vec<CommunityArtifactAdmissionV1>,
     /// The protection IDs of the minted materialization's cohort keys and the
-    /// trace cohort key, which the pass's Abort and Commit close.
+    /// trace cohort keys, which the pass's Abort and Commit close.
     cohort_keys: Vec<[u8; 16]>,
 }
 
@@ -385,7 +390,8 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// The pass metadata key, the failure cohort key and, when the record
-    /// has one, the trace cohort key, under the installed horizons.
+    /// has trace cohorts, their one or two keys, under the installed
+    /// horizons.
     fn reserve_keys(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -472,8 +478,8 @@ impl MemoryCommunityDomainV1 {
         Ok(())
     }
 
-    /// Every key's protection ID, the two keys' and the materialization's
-    /// cohort keys', is distinct and none is in the vault already: a reused
+    /// Every key's protection ID, the two keys', the trace cohort keys' and
+    /// the materialization's cohort keys', is distinct and none is in the vault already: a reused
     /// host-allocated ID would overwrite a live key, and with it an earlier
     /// pass's records (`Conflict`).
     fn check_fresh_keys(&self, prepared: &PreparedReserveV1) -> Result<(), Error> {
