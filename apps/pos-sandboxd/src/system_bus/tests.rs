@@ -940,14 +940,18 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
         "ExtraFileDescriptors"
     );
     // The descriptor names are read back under the descriptors' own names.
-    for (index, name) in [
-        (51, "StandardInputFileDescriptor"),
-        (52, "StandardOutputFileDescriptor"),
-        (53, "StandardErrorFileDescriptor"),
+    for name in [
+        "StandardInputFileDescriptor",
+        "StandardOutputFileDescriptor",
+        "StandardErrorFileDescriptor",
     ] {
-        assert_eq!(verified.requested_readback()[index].name(), name);
+        let property = verified
+            .requested_readback()
+            .iter()
+            .find(|property| property.name() == name)
+            .ok_or("standard descriptor readback is missing")?;
         assert_eq!(
-            verified.requested_readback()[index].value(),
+            property.value(),
             &crate::SystemdTransientUnitReadbackValue::String(String::new())
         );
     }

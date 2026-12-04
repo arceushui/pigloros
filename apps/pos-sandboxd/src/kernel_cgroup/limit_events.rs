@@ -343,10 +343,24 @@ impl BoundAttemptCgroup {
         const PROCS: &str = "cgroup.procs";
         self.verify_limit_event_identity()?;
         let raw = self.read_cgroup_source(PROCS)?;
-        let processes = if raw.is_empty() || raw.ends_with(b"\n") {
-            std::str::from_utf8(&raw)
-                .ok()
-                .and_then(|text| text.lines().map(|line| line.parse().ok()).collect())
+        let processes = if raw.is_empty() {
+            Some(Vec::new())
+        } else if raw.ends_with(b"\n") {
+            raw[..raw.len() - 1]
+                .split(|byte| *byte == b'\n')
+                .map(|line| {
+                    if line.is_empty() || line[0] == b'0' {
+                        return None;
+                    }
+                    line.iter().try_fold(0_u32, |process, byte| {
+                        if byte.is_ascii_digit() {
+                            process.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect()
         } else {
             None
         };
@@ -639,12 +653,30 @@ mod tests {
         let pid = NonZeroU32::new(42).ok_or("control PID")?;
         let reads = std::cell::Cell::new(0);
         let read_work = || reads.set(reads.get() + 1);
-        for row in [b"".as_slice(), b"43\n", b"42\n42\n", b"+42\n"] {
+        for row in [b"".as_slice(), b"43\n", b"42\n42\n"] {
             fs::write(&processes, row)?;
             fs::write(&stat, b"nr_descendants 0\n")?;
             assert!(matches!(
                 bound.capture_terminal_events(pid, read_work),
                 Err(AttemptCgroupError::ControlProcessNotAlone)
+            ));
+        }
+        for row in [
+            b"+42\n".as_slice(),
+            b"042\n",
+            b"0\n",
+            b"\n",
+            b"42x\n",
+            b"4294967296\n",
+            b"9999999999\n",
+        ] {
+            fs::write(&processes, row)?;
+            fs::write(&stat, b"nr_descendants 0\n")?;
+            assert!(matches!(
+                bound.capture_terminal_events(pid, read_work),
+                Err(AttemptCgroupError::CgroupSourceMalformed {
+                    property: "cgroup.procs"
+                })
             ));
         }
         fs::write(&processes, b"42")?;
