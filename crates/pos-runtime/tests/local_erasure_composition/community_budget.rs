@@ -203,7 +203,7 @@ fn the_counted_targets_are_the_closure_the_authority_admits() -> TestResult {
 ///
 /// The test stops at the freeze. Driving the request to its receipt signs one
 /// acknowledgement step per target, about 4,000 here, which does not finish
-/// within a CI job, and the frozen inventory has no read path of its own. The
+/// within a CI job; `frozen_obligations_for_test` reads the frozen set. The
 /// receipt form, where every community row is an Artifact obligation, and the
 /// form that reaches the line by passes up to the first refusal (14 or 19),
 /// remain obligations of the A5 Commit slice.
@@ -234,5 +234,48 @@ fn a_request_freezes_at_the_community_line() -> TestResult {
             .len(),
         affected
     );
+    Ok(())
+}
+
+/// The frozen obligation set is readable through the test-support read: none
+/// before the submission, empty once submitted and not yet frozen, and after
+/// the freeze the community rows among this file's private rows are exactly
+/// the rows bound to the actor's affected Timelines (its own and their Forks).
+#[test]
+fn the_frozen_obligation_set_is_readable_after_the_freeze() -> TestResult {
+    let mut host = memory_host(budget_store(FIXTURE_TARGETS)?, &driver_case()?)?;
+    let request = request_of(1)?;
+    assert_eq!(
+        host.command_sender()?
+            .frozen_obligations_for_test(request)?,
+        None
+    );
+    submitted(&mut host, 1, ErasureScopeV1::PrivateSubjectData)?;
+    assert_eq!(
+        host.command_sender()?
+            .frozen_obligations_for_test(request)?,
+        Some(Vec::new())
+    );
+    driven_steps(&mut host, |step| *step == LocalErasureStepV1::Frozen)?;
+    let obligations = host
+        .command_sender()?
+        .frozen_obligations_for_test(request)?
+        .ok_or("no frozen obligations")?;
+    let digest_of = |seed| ErasureReferenceV1::from_digest(*row_digest(seed).as_bytes());
+    let universe = [1, 2, 3, 10, 11, 12, 13].map(digest_of);
+    let frozen = obligations
+        .iter()
+        .filter(|obligation| {
+            obligation.category() == ErasureInventoryCategoryV1::Artifact
+                && obligation.target().artifact_class == ROW_CLASS
+                && universe.contains(&obligation.target().artifact_digest)
+        })
+        .map(|obligation| obligation.target().artifact_digest)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected = [1, 2, 3, 10, 11, 12]
+        .into_iter()
+        .map(digest_of)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(frozen, expected);
     Ok(())
 }
