@@ -1,10 +1,12 @@
 #![cfg(any(test, feature = "test-support"))]
 //! The lease generation fence of a Gateway consent append.
 
+use std::sync::Arc;
+
 use pos_core::{
     ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
-    ConsentGrantedV1, ConsentLeaseGenerationV1, CoreError, EntityId, EventDraft, EventStore, Kind,
-    TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1, MODALITY_LOCATION,
+    ConsentGrantedV1, ConsentLeaseGenerationV1, CoreError, EntityId, ErasureContainmentGateV1,
+    EventDraft, EventStore, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1, MODALITY_LOCATION,
 };
 
 use crate::sqlite::SqliteStore;
@@ -45,6 +47,7 @@ fn bound_store(
     stored: Option<i64>,
 ) -> Result<(SqliteStore, TimelineId), Box<dyn std::error::Error>> {
     let mut store = SqliteStore::open_in_memory()?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     if let Some(generation) = stored {
         store.conn.execute(
             "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
@@ -110,6 +113,7 @@ fn an_unshared_permit_appends_without_a_lease_row() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
     let permit =
         ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.bind_consent_authority(permit)?;
     let timeline = store.create_timeline("write-fence-unshared")?.id();
     let committed = append(&mut store, timeline, permit)?;
