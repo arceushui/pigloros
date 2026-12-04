@@ -14,13 +14,27 @@ use pos_crypto::community_cipher::{CommunityArtifactCipherV1, MAX_COMMUNITY_KEY_
 use rand::{rngs::SysRng, TryRng};
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+use pos_core::community_lifecycle::{CommunityCopyInventoryV1, CommunityCopyStateV1};
+
 use super::sealer::{open_metadata, seal_metadata, SealedMetadataV1};
+
+/// Whether a vault key still takes new records.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EncryptionV1 {
+    Open,
+    DisposalOnly,
+    Closed,
+}
 
 /// One retained operation key; it has no material getter.
 pub(super) struct VaultKeyV1 {
     intent: CommunityKeyIntentV1,
     credits: CommunityKeyUseV1,
     cipher: CommunityArtifactCipherV1,
+    #[cfg(target_os = "linux")]
+    encryption: EncryptionV1,
 }
 
 impl VaultKeyV1 {
@@ -42,6 +56,8 @@ impl VaultKeyV1 {
                         intent,
                         credits,
                         cipher,
+                        #[cfg(target_os = "linux")]
+                        encryption: EncryptionV1::Open,
                     })
                 })
             })
@@ -54,10 +70,34 @@ impl VaultKeyV1 {
         schema: CommunityMetadataSchemaV1,
         plaintext: &[u8],
     ) -> Result<SealedMetadataV1, Error> {
+        #[cfg(target_os = "linux")]
+        let ready = self.refuse_disposal_only();
+        #[cfg(not(target_os = "linux"))]
+        let ready: Result<(), Error> = Ok(());
+        ready.and_then(|()| self.seal_committed(scope, schema, plaintext))
+    }
+
+    fn seal_committed(
+        &mut self,
+        scope: &CommunityMetadataScopeV1<'_>,
+        schema: CommunityMetadataSchemaV1,
+        plaintext: &[u8],
+    ) -> Result<SealedMetadataV1, Error> {
         self.credits.next_credit().and_then(|credits| {
             self.credits = credits;
             seal_metadata(&mut self.cipher, scope, schema, plaintext)
         })
+    }
+
+    /// A disposal-only key takes no ordinary record, and refuses before a
+    /// credit is spent.
+    #[cfg(target_os = "linux")]
+    fn refuse_disposal_only(&self) -> Result<(), Error> {
+        if self.encryption == EncryptionV1::DisposalOnly {
+            Err(Error::CapacityExhausted)
+        } else {
+            Ok(())
+        }
     }
 
     /// Commit the next credit, then encrypt `plaintext` under `header` into
@@ -68,21 +108,27 @@ impl VaultKeyV1 {
         header: CommunityArtifactHeaderV1,
         plaintext: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.credits.next_credit().and_then(|credits| {
-            self.credits = credits;
-            self.cipher
-                .seal(plaintext, header.associated_data_digest().as_bytes())
-                .ok()
-                .ok_or(Error::CapacityExhausted)
-                .and_then(|sealed| {
-                    CommunityEncryptedEnvelopeV1::new(
-                        header,
-                        *sealed.nonce(),
-                        sealed.ciphertext_and_tag(),
-                    )
-                    .map(|envelope| envelope.to_canonical_cbor())
-                })
-        })
+        #[cfg(target_os = "linux")]
+        let ready = self.refuse_disposal_only();
+        #[cfg(not(target_os = "linux"))]
+        let ready: Result<(), Error> = Ok(());
+        ready
+            .and_then(|()| self.credits.next_credit())
+            .and_then(|credits| {
+                self.credits = credits;
+                self.cipher
+                    .seal(plaintext, header.associated_data_digest().as_bytes())
+                    .ok()
+                    .ok_or(Error::CapacityExhausted)
+                    .and_then(|sealed| {
+                        CommunityEncryptedEnvelopeV1::new(
+                            header,
+                            *sealed.nonce(),
+                            sealed.ciphertext_and_tag(),
+                        )
+                        .map(|envelope| envelope.to_canonical_cbor())
+                    })
+            })
     }
 
     /// Authenticate one canonical COE1 under this key, as the community
@@ -103,6 +149,10 @@ impl VaultKeyV1 {
     /// Make this operation key permanently decryption-only.
     pub(super) const fn close(&mut self) {
         self.cipher.close_encryption();
+        #[cfg(target_os = "linux")]
+        {
+            self.encryption = EncryptionV1::Closed;
+        }
     }
 
     /// Authenticate one sealed record under this key.
@@ -129,7 +179,19 @@ impl VaultKeyV1 {
                 intent,
                 credits,
                 cipher: self.cipher,
+                #[cfg(target_os = "linux")]
+                encryption: self.encryption,
             })
+        })
+    }
+
+    /// Set the highest burned credit, so tests reach exhaustion without
+    /// sealing the whole budget.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn with_burned_credits(mut self, highest: u32) -> Result<Self, Error> {
+        CommunityKeyUseV1::new(&self.intent, highest).map(|credits| {
+            self.credits = credits;
+            self
         })
     }
 
@@ -137,6 +199,42 @@ impl VaultKeyV1 {
     #[cfg(test)]
     pub(super) const fn burned_credits(&self) -> u32 {
         self.credits.highest_encryption_ordinal()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl VaultKeyV1 {
+    /// Seal one CCI1 that records a `Disposed` copy: the one record a
+    /// disposal-only key still takes.
+    pub(super) fn seal_disposal(
+        &mut self,
+        scope: &CommunityMetadataScopeV1<'_>,
+        copy: &CommunityCopyInventoryV1,
+    ) -> Result<SealedMetadataV1, Error> {
+        if copy.as_input().state != CommunityCopyStateV1::Disposed {
+            return Err(Error::InvalidBinding);
+        }
+        if self.encryption == EncryptionV1::Closed {
+            return Err(Error::CapacityExhausted);
+        }
+        self.seal_committed(
+            scope,
+            CommunityMetadataSchemaV1::Cci1,
+            &copy.to_canonical_cbor(),
+        )
+    }
+
+    /// Close this key for every record except the `Disposed` CCI1s of
+    /// [`Self::seal_disposal`].
+    pub(super) const fn close_for_disposal(&mut self) {
+        if matches!(self.encryption, EncryptionV1::Open) {
+            self.encryption = EncryptionV1::DisposalOnly;
+        }
+    }
+
+    /// Whether this key takes only disposal records.
+    pub(super) const fn is_disposal_only(&self) -> bool {
+        matches!(self.encryption, EncryptionV1::DisposalOnly)
     }
 }
 
