@@ -7,6 +7,11 @@ use std::num::NonZeroU32;
 
 use rustix::fs::{openat2, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::process::pidfd_open;
+use rustix::process::pidfd_send_signal;
+use rustix::process::Pid;
+use rustix::process::PidfdFlags;
+use rustix::process::Signal;
 use rustix::time::{clock_gettime, ClockId};
 
 use super::{
@@ -303,8 +308,8 @@ impl BoundAttemptCgroup {
     /// Read the terminal counters and the retained work mount while the verified
     /// control process occupies the original cgroup alone.
     ///
-    /// The caller identifies the control process and keeps its pidfd alive
-    /// throughout the manager observations that bracket this capture.
+    /// The caller identifies the control process from the manager; the membership checks
+    /// before and after the reads prove it alone in the cgroup.
     ///
     /// # Errors
     /// Rejects an unreadable source, a changed cgroup identity, another process,
@@ -321,16 +326,67 @@ impl BoundAttemptCgroup {
         Ok((terminal, work))
     }
 
-    fn require_sole_process(&self, control_pid: NonZeroU32) -> Result<(), AttemptCgroupError> {
+    /// The process IDs `cgroup.procs` lists for the bound cgroup.
+    fn listed_processes(&self) -> Result<Vec<u32>, AttemptCgroupError> {
+        const PROCS: &str = "cgroup.procs";
+        self.verify_limit_event_identity()?;
+        let raw = self.read_cgroup_source(PROCS)?;
+        std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| text.lines().map(|line| line.parse().ok()).collect())
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: PROCS })
+    }
+
+    /// How many descendant cgroups the bound cgroup has.
+    fn descendant_count(&self) -> Result<u64, AttemptCgroupError> {
         const STAT: &str = "cgroup.stat";
         self.verify_limit_event_identity()?;
         let stat = self.read_cgroup_source(STAT)?;
-        let counters = parse_flat_counters(&stat, STAT)?;
-        let descendants = counters
+        parse_flat_counters(&stat, STAT)?
             .get("nr_descendants")
-            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: STAT })?;
+            .copied()
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: STAT })
+    }
+
+    /// Whether the bound cgroup has no descendant and lists no process other than `held`.
+    pub(super) fn is_empty_except_process(
+        &self,
+        held: NonZeroU32,
+    ) -> Result<bool, AttemptCgroupError> {
+        let alone = self
+            .listed_processes()?
+            .iter()
+            .all(|process| *process == held.get());
+        Ok(alone && self.descendant_count()? == 0)
+    }
+
+    /// SIGKILL every listed process other than `held`. A pidfd is opened for each while it is
+    /// listed, and only the processes still listed on the second read are signalled, so a
+    /// recycled process ID is never hit.
+    pub(super) fn kill_other_processes(&self, held: NonZeroU32) -> Result<(), AttemptCgroupError> {
+        let opened: Vec<_> = self
+            .listed_processes()?
+            .into_iter()
+            .filter(|process| *process != held.get())
+            .filter_map(|process| {
+                let pid = i32::try_from(process).ok().and_then(Pid::from_raw)?;
+                Some((process, pidfd_open(pid, PidfdFlags::empty()).ok()?))
+            })
+            .collect();
+        self.listed_processes().map(|listed| {
+            opened
+                .iter()
+                .filter(|(process, _)| listed.contains(process))
+                .for_each(|(_, pidfd)| {
+                    pidfd_send_signal(pidfd, Signal::KILL).ok();
+                });
+        })
+    }
+
+    fn require_sole_process(&self, control_pid: NonZeroU32) -> Result<(), AttemptCgroupError> {
+        let descendants = self.descendant_count()?;
         let processes = self.read_cgroup_source("cgroup.procs")?;
-        if *descendants != 0 || processes != format!("{control_pid}\n").into_bytes() {
+        if descendants != 0 || processes != format!("{control_pid}\n").into_bytes() {
             return Err(AttemptCgroupError::ControlProcessNotAlone);
         }
         self.verify_limit_event_identity()

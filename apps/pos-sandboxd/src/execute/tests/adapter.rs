@@ -694,6 +694,14 @@ async fn a_cgroup_still_busy_after_one_termination_call_aborts_the_capture() -> 
     let (elapsed, execution) = hung(lingering).await?;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
     assert_eq!(execution.adapter.output().capture(), ABORTED);
+    // Nothing holds the unit, so the reap pass kills nothing however long it waits.
+    assert_eq!(
+        execution
+            .cgroup
+            .kills
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
     // D (200 ms) and G (1 s) pass before the kill, then one 1 s call.
     let call = Duration::from_secs(1);
     assert!(elapsed >= Duration::from_millis(200) + ESCALATION_GRACE + call);

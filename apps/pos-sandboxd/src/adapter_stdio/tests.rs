@@ -303,6 +303,18 @@ fn the_launcher_never_touches_stdin_or_stdout() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_drain_reads_what_is_queued_then_stops_at_the_empty_pipe() -> TestResult {
+    let (read, write) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC)?;
+    let mut writer = std::fs::File::from(write);
+    writer.write_all(b"abc")?;
+    let channel = Receiver::from_owned_fd_unchecked(read)?;
+    let mut bytes = Vec::new();
+    assert_eq!(drain(&channel, 16, &mut bytes), CaptureStop::EndOfStream);
+    assert_eq!(bytes, b"abc");
+    Ok(())
+}
+
 #[test]
 fn each_read_outcome_has_its_capture_stop() {
     let mut bytes = Vec::new();
