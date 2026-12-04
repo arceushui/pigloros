@@ -116,7 +116,7 @@ pub(super) struct CommittedReserveV1 {
     /// The COA1 of each record of the minted materialization, if any.
     admissions: Vec<CommunityArtifactAdmissionV1>,
     /// The protection IDs of the minted materialization's cohort keys, which
-    /// the pass's Abort closes; none for a Reserve that reuses.
+    /// the pass's Abort and Commit close; none for a Reserve that reuses.
     cohort_keys: Vec<[u8; 16]>,
 }
 
@@ -509,6 +509,11 @@ impl MemoryCommunityDomainV1 {
         let (admissions, cohort_keys) = self.retain_cohorts(prepared.observation);
         self.selection = Some((metadata_id, prepared.selection));
         self.inventory_generation += 1;
+        let registered: Vec<Hash> = admissions
+            .iter()
+            .map(|admission| admission.as_input().registration_address)
+            .collect();
+        let timeline = staged.key.0;
         self.reserve_publications.insert(
             staged.key,
             CommittedReserveV1 {
@@ -524,6 +529,9 @@ impl MemoryCommunityDomainV1 {
             },
         );
         self.publish_reserve(staged);
+        self.pass_states
+            .entry(timeline)
+            .and_modify(|state| state.registrations.extend(registered));
     }
 
     /// The pass is terminal: the cohort keys its Reserve published never

@@ -152,6 +152,7 @@ fn pass_state(operations: u64) -> CommunityPassStateV1 {
             artifact_bytes: 6,
         },
         closure: std::collections::BTreeSet::new(),
+        registrations: std::collections::BTreeSet::new(),
         observations: BTreeMap::new(),
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::from([(
