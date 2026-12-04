@@ -47,7 +47,7 @@ async fn granted(gateway: &Gateway) -> Result<(String, ConsentRevokedV1), Box<dy
         subject_id: token.subject_id(),
         grantee_id: token.grantee_id(),
         grant_seq: token.grant_seq(),
-        fence_seq: 2,
+        fence_seq: 1,
     };
     Ok((timeline, revocation))
 }

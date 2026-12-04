@@ -23,7 +23,7 @@ const PLAINTEXT: &str = concat!(
     "33333333333333333333333333333333",
     "03010001001e00000e106464656d6f",
 );
-const REQUEST_MAC: &str = "d606c78e08c5e9c9c6dca0cacc15aaa1435cf511a9e7ba0074f533871e8cf611";
+const REQUEST_MAC: &str = "fc11c5c68f5ec252fb788423bfe44db4088658f4a4cd496fe937a49ef6468360";
 const RETRY_IDENTITY: &str = "97828b6a10a37f057dae2ef859ad7bb9e22f75d36713109a3d23b9aa0eb8dec4";
 const OPERATION_KEY: &str = "9e110236feb940366b2e73efed4e9584e0dd2248fc12f75ae369072936a98fd3";
 
@@ -53,10 +53,19 @@ const fn terms() -> ConsentGrantTermsV1 {
     }
 }
 
-/// A key file of constant bytes, so the request MAC has a literal expected value.
+/// Distinct, non-repeating bytes for one seed.
+fn pattern<const N: usize>(seed: u8) -> [u8; N] {
+    let mut next = seed;
+    std::array::from_fn(|_| {
+        next = next.wrapping_mul(31).wrapping_add(17);
+        next
+    })
+}
+
+/// A key file of derived bytes, so the request MAC has a fixed expected value.
 fn fixed_mac_key(directory: &std::path::Path) -> TestResult<SubjectAppendMacKeyV1> {
     let path = directory.join(APPEND_MAC_KEY_FILE_NAME);
-    std::fs::write(&path, [7; 32])?;
+    std::fs::write(&path, pattern::<32>(7))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     Ok(SubjectAppendMacKeyV1::load_or_create(directory)?)
 }
