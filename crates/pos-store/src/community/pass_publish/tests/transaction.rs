@@ -17,19 +17,20 @@ use pos_core::community_lifecycle::{
     CommunityMemberSlotsV1, CommunityMetadataSchemaV1 as Schema, CommunityNativeNodeReferenceV1,
     CommunityNativeNodeReferencesV1, CommunityOriginalProvenanceInputV1,
     CommunityOriginalProvenanceV1, CommunityPassFrontierV1, CommunityProfileMemberV1,
-    CommunityProgressReferenceV1, CommunityRecordKindsV1, CommunityReservationV1,
-    CommunityScopeBindingInputV1, CommunityScopeBindingV1, CommunityScopeCoverageRowsV1,
-    CommunityScopeMembersV1, CommunitySealedResultInputV1, CommunitySealedResultV1,
-    CommunitySelectedHeadInputV1, CommunitySelectedHeadV1, CommunitySelectionInputV1,
-    CommunitySelectionV1, CommunitySharedCountsV1, CommunityTimelineFloorV1,
-    CommunityTimelineFloorsV1, CommunityTrustViewRowV1, CommunityTypedInputRefsV1,
+    CommunityProgressReferenceV1, CommunityRecordKindsV1, CommunityReservationInputV1,
+    CommunityReservationV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
+    CommunityScopeCoverageRowsV1, CommunityScopeMembersV1, CommunitySealedResultInputV1,
+    CommunitySealedResultV1, CommunitySelectedHeadInputV1, CommunitySelectedHeadV1,
+    CommunitySelectionInputV1, CommunitySelectionV1, CommunitySharedCountsV1,
+    CommunityTimelineFloorV1, CommunityTimelineFloorsV1, CommunityTrustViewRowV1,
+    CommunityTypedInputRefsV1,
 };
 use pos_core::{ErasureArtifactClassV1, Hash, Seq, TimelineId};
 
 use super::super::super::pass_commit::{
     build_commit_records, CommunityCommitFactsV1, CommunityCommitRecordsV1,
 };
-use super::super::super::pass_record::CommunityPassStatusV1;
+use super::super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassStatusV1};
 use super::super::super::pass_transaction::{community_commit_selection_v1, minted_state_ref};
 use super::super::super::private_hash::private_digest;
 use super::super::super::protection::{
@@ -426,7 +427,6 @@ fn current_head_ref(case: &Case<'_>) -> Fallible<CommunityMaterializationReferen
         .head_ref)
 }
 
-#[allow(clippy::too_many_lines)]
 fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
     let profile_digest = case.profile.digest();
     let domain = &mut case.domain.world.domain;
@@ -441,6 +441,82 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
     let incarnation = domain.store_incarnation;
     let operation = CommunityArtifactOperationV1::Pass(pass_key);
 
+    let (quote, scope, provenance) =
+        documents(spec, (incarnation, generation, operation), profile_digest)?;
+    let (progress, mut listed, heads) = member_progress(&members)?;
+    if let Some(first) = listed.first_mut() {
+        *first = spec.listed_progress.unwrap_or(*first);
+    }
+    let (host, host_digest) = host_bytes(spec.host_timeline, generation)?;
+    let frontier = if spec.head_timeline == target() {
+        CommunityPassFrontierV1::Committed(pass_key)
+    } else {
+        CommunityPassFrontierV1::Initial
+    };
+    let head = head_bytes(
+        (spec.head_timeline, generation),
+        (frontier, spec.head_host_digest.unwrap_or(host_digest)),
+        (heads, reservation.profile_digest),
+    )?;
+    let (root, bundle, sealed) = sealed_chain(spec, (&reservation, incarnation), (&head, &listed))?;
+    let view = current_view(domain, generation)?;
+    let batch = CommunityArtifactBatchV1::assembled_for_test(
+        (target(), generation),
+        records(generation, operation, members.len())?,
+        Some(root.1),
+        vec![hash(0x78)],
+    );
+    let copies = copy_rows(operation, generation)?;
+    seal_pass_record(domain, quote.1, sealed.1)?;
+    let mut presented = Presented {
+        quote: quote.0,
+        scope,
+        provenance,
+        sealed: sealed.0,
+        bundle,
+        root: root.0,
+        progress: Box::leak(
+            progress
+                .into_iter()
+                .map(leak)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+        host,
+        head,
+        batch,
+        names: names(
+            incarnation,
+            &members
+                .iter()
+                .map(|member| state_of(member.roster_index))
+                .collect::<Vec<_>>(),
+        ),
+        view,
+        copies,
+        metadata: Some(CommunityCommitMetadataV1 {
+            row: row(30),
+            expires_at_micros: EXPIRES,
+        }),
+        effects: default_effects(),
+        sealed_digest: sealed.1,
+        evidence_horizon: reservation.evidence_not_after_micros,
+        generation,
+        operation,
+    };
+    presented.effects.head_ref = head_ref_of(case, &presented)?;
+    Ok(presented)
+}
+
+/// A canonical encoding and its digest.
+type Encoded = (Vec<u8>, Hash);
+
+/// The budget quote, scope binding and provenance of the pass.
+fn documents(
+    spec: &Spec,
+    (incarnation, generation, operation): ([u8; 16], [u8; 16], CommunityArtifactOperationV1),
+    profile_digest: Hash,
+) -> Fallible<(Encoded, Vec<u8>, Vec<u8>)> {
     let quote = CommunityBudgetQuoteV1::new(CommunityBudgetQuoteInputV1 {
         timeline: target(),
         generation,
@@ -477,16 +553,26 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
         budget_identity: spec.budget_identity.unwrap_or_else(|| quote.digest()),
         evidence_not_after_micros: HORIZON,
     })?;
+    Ok((
+        (quote.to_canonical_cbor().to_vec(), quote.digest()),
+        scope.to_canonical_cbor().to_vec(),
+        provenance.to_canonical_cbor().to_vec(),
+    ))
+}
 
+/// The progress bytes, their digests and the member heads they give.
+type MemberProgress = (Vec<Vec<u8>>, Vec<Hash>, Vec<CommunityMemberHeadV1>);
+
+fn member_progress(members: &[CommunityPassMemberDigestsV1]) -> Fallible<MemberProgress> {
     let progress = members
         .iter()
         .map(|member| progress_bytes(member.cmb1_digest, state_of(member.roster_index)))
         .collect::<Fallible<Vec<_>>>()?;
-    let mut listed: Vec<Hash> = progress
+    let listed: Vec<Hash> = progress
         .iter()
         .map(|bytes| progress_digest(bytes))
         .collect();
-    let heads: Vec<CommunityMemberHeadV1> = members
+    let heads = members
         .iter()
         .zip(&listed)
         .map(|(member, digest)| CommunityMemberHeadV1 {
@@ -494,20 +580,17 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
             member_progress_digest: *digest,
         })
         .collect();
-    if let Some(first) = listed.first_mut() {
-        *first = spec.listed_progress.unwrap_or(*first);
-    }
-    let (host, host_digest) = host_bytes(spec.host_timeline, generation)?;
-    let frontier = if spec.head_timeline == target() {
-        CommunityPassFrontierV1::Committed(pass_key)
-    } else {
-        CommunityPassFrontierV1::Initial
-    };
-    let head = head_bytes(
-        (spec.head_timeline, generation),
-        (frontier, spec.head_host_digest.unwrap_or(host_digest)),
-        (heads, reservation.profile_digest),
-    )?;
+    Ok((progress, listed, heads))
+}
+
+/// The graph root, dependency bundle and sealed result over the head.
+fn sealed_chain(
+    spec: &Spec,
+    (reservation, incarnation): (&CommunityReservationInputV1, [u8; 16]),
+    (head, listed): (&[u8], &[Hash]),
+) -> Fallible<(Encoded, Vec<u8>, Encoded)> {
+    let pass_key = reservation.pass_key;
+    let generation = pass_key.generation();
     let roots = [CommunityNativeNodeReferenceV1 {
         store_incarnation: incarnation,
         producer_ordinal: reservation.native_producer_ordinal,
@@ -519,7 +602,7 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
         timeline: target(),
         generation,
         profile_digest: reservation.profile_digest,
-        selected_head_digest: head_digest(&head),
+        selected_head_digest: head_digest(head),
         roots: CommunityNativeNodeReferencesV1::from_references(&roots),
         graph_counts: graph_counts(),
         evidence_not_after_micros: reservation.evidence_not_after_micros,
@@ -540,21 +623,33 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
     })?;
     let sealed = CommunitySealedResultV1::new(CommunitySealedResultInputV1 {
         pass_key,
-        reservation_digest: CommunityReservationV1::new(reservation)?.digest(),
+        reservation_digest: CommunityReservationV1::new(*reservation)?.digest(),
         invocation_step_digests: Digests::from_digests(&STEPS),
         event_draft_vector_digest: hash(0x60),
         event_draft_manifest_digest: hash(0x61),
         new_revision_digests: Digests::from_digests(&REVISIONS),
-        new_member_progress_digests: Digests::from_digests(&listed),
-        candidate_head_digest: spec.sealed_head.unwrap_or_else(|| head_digest(&head)),
+        new_member_progress_digests: Digests::from_digests(listed),
+        candidate_head_digest: spec.sealed_head.unwrap_or_else(|| head_digest(head)),
         dependency_bundle_digest: spec.sealed_bundle.unwrap_or_else(|| bundle.digest()),
         annotation_manifest_digest: None,
         replay_recording_digest: hash(0x63),
         evidence_not_after_micros: reservation.evidence_not_after_micros,
     })?;
+    Ok((
+        (root.to_canonical_cbor().to_vec(), root.digest()),
+        bundle.to_canonical_cbor().to_vec(),
+        (sealed.to_canonical_cbor().to_vec(), sealed.digest()),
+    ))
+}
 
+/// The pass's current view of the domain.
+fn current_view(
+    domain: &MemoryCommunityDomainV1,
+    generation: [u8; 16],
+) -> Fallible<CommunityCurrentViewV1> {
+    let incarnation = domain.store_incarnation;
     let selected = domain.agreed_view(target()).copied().ok_or("view")?;
-    let view = CommunityCurrentViewV1::new(CommunityCurrentViewInputV1 {
+    Ok(CommunityCurrentViewV1::new(CommunityCurrentViewInputV1 {
         store_incarnation: incarnation,
         timeline: target(),
         generation,
@@ -578,14 +673,15 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
             overrun_count: 0,
             latched: false,
         },
-    })?;
-    let batch = CommunityArtifactBatchV1::assembled_for_test(
-        (target(), generation),
-        records(generation, operation, members.len())?,
-        Some(root.digest()),
-        vec![hash(0x78)],
-    );
-    let copies = vec![CommunityCopyInventoryV1::new(
+    })?)
+}
+
+/// The copy rows a Commit presents.
+fn copy_rows(
+    operation: CommunityArtifactOperationV1,
+    generation: [u8; 16],
+) -> Fallible<Vec<CommunityCopyInventoryV1>> {
+    Ok(vec![CommunityCopyInventoryV1::new(
         CommunityCopyInventoryInputV1 {
             copy_id: [7; 16],
             revision: 2,
@@ -601,8 +697,12 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
             state: CommunityCopyStateV1::DisposalPending,
             deadline_micros: HORIZON,
         },
-    )?];
-    let effects = CommunityCommitEffectsV1 {
+    )?])
+}
+
+/// The effects a Commit declares, before the head ref is known.
+fn default_effects() -> CommunityCommitEffectsV1 {
+    CommunityCommitEffectsV1 {
         graph: graph_counts(),
         additions: CommunitySharedCountsV1::default(),
         annotations: 0,
@@ -611,53 +711,23 @@ fn build(case: &mut Case<'_>, spec: &Spec) -> Fallible<Presented> {
         scope_rows: Vec::new(),
         head_ref: placeholder_head_ref(),
         host_tick: 4,
-    };
+    }
+}
 
+/// Latch the pass Sealed over the quote and sealed result.
+fn seal_pass_record(
+    domain: &mut MemoryCommunityDomainV1,
+    quote_digest: Hash,
+    sealed_digest: Hash,
+) -> TestResult {
     let record = domain
         .pass_records
         .get_mut(&(target(), OPERATION))
         .ok_or("record")?;
-    record.reserved.cbq1_digest = quote.digest();
-    record.sealed_result_digest = Some(sealed.digest());
+    record.reserved.cbq1_digest = quote_digest;
+    record.sealed_result_digest = Some(sealed_digest);
     record.status = CommunityPassStatusV1::Sealed;
-    let mut presented = Presented {
-        quote: quote.to_canonical_cbor().to_vec(),
-        scope: scope.to_canonical_cbor().to_vec(),
-        provenance: provenance.to_canonical_cbor().to_vec(),
-        sealed: sealed.to_canonical_cbor().to_vec(),
-        bundle: bundle.to_canonical_cbor().to_vec(),
-        root: root.to_canonical_cbor().to_vec(),
-        progress: Box::leak(
-            progress
-                .into_iter()
-                .map(leak)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
-        host,
-        head,
-        batch,
-        names: names(
-            incarnation,
-            &members
-                .iter()
-                .map(|member| state_of(member.roster_index))
-                .collect::<Vec<_>>(),
-        ),
-        view,
-        copies,
-        metadata: Some(CommunityCommitMetadataV1 {
-            row: row(30),
-            expires_at_micros: EXPIRES,
-        }),
-        effects,
-        sealed_digest: sealed.digest(),
-        evidence_horizon: reservation.evidence_not_after_micros,
-        generation,
-        operation,
-    };
-    presented.effects.head_ref = head_ref_of(case, &presented)?;
-    Ok(presented)
+    Ok(())
 }
 
 /// Stage `presented` against the case.
@@ -950,6 +1020,7 @@ fn presented_records_that_do_not_decode_are_refused() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
+    publish(&mut case)?;
     let corruptions: [fn(&mut Presented); 7] = [
         |presented| presented.bundle = b"junk".to_vec(),
         |presented| presented.provenance = b"junk".to_vec(),
