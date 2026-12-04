@@ -9,14 +9,12 @@ use pos_core::community_lifecycle::{
     community_recipient_identity_digest_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityAuthorityEvidenceInputV1, CommunityAuthorityEvidenceV1, CommunityClockBoundV1,
     CommunityCurrentViewV1, CommunityKeyIntentV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMaterializationInputV1, CommunityMaterializationReferenceV1,
-    CommunityMaterializationV1, CommunityObjectBindingV1, CommunityPassKeyV1,
-    CommunityProducerBindingV1, CommunityQuarantineControlInputV1,
-    CommunityQuarantineControlKindV1, CommunityQuarantineControlV1, CommunityQuarantineDeltaRowV1,
-    CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1, CommunityQuarantineOutcomeInputV1,
-    CommunityQuarantineOutcomeV1, CommunityQuarantineReasonEvidenceV1, CommunityQuarantineReasonV1,
-    CommunityQuarantineReasonsV1, CommunityQuarantineRevisionInputV1,
-    CommunityQuarantineRevisionV1,
+    CommunityObjectBindingV1, CommunityPassKeyV1, CommunityProducerBindingV1,
+    CommunityQuarantineControlInputV1, CommunityQuarantineControlKindV1,
+    CommunityQuarantineControlV1, CommunityQuarantineDeltaRowV1, CommunityQuarantineDispositionV1,
+    CommunityQuarantineKeyV1, CommunityQuarantineOutcomeInputV1, CommunityQuarantineOutcomeV1,
+    CommunityQuarantineReasonEvidenceV1, CommunityQuarantineReasonV1, CommunityQuarantineReasonsV1,
+    CommunityQuarantineRevisionInputV1, CommunityQuarantineRevisionV1,
 };
 use pos_core::{ArtifactChildEdgeV1, AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
@@ -28,6 +26,7 @@ use super::super::super::extractor::{
 };
 use super::super::super::lifecycle_authority::CommunityLifecycleAuthorityV1;
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
+use super::super::super::pass_commit::{materialize, CommunityCommitRecordNameV1};
 use super::super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassRecordV1};
 use super::super::super::protection::{
     CommunityArtifactProtectorV1, CommunityProtectedRecordV1, CommunityRecordEvidenceV1,
@@ -502,31 +501,20 @@ pub(super) fn named_records(derived: &DerivedFailureV1) -> Vec<NamedRecordV1> {
 /// COA1 address (R15.1(5)).
 pub(super) fn materialization(
     store_incarnation: [u8; 16],
-    (timeline, generation): (TimelineId, [u8; 16]),
+    coordinates: (TimelineId, [u8; 16]),
     abort_digest: Hash,
     name: &NamedRecordV1,
-    (record, attestation_address): (&CommunityProtectedRecordV1, Hash),
+    produced: (&CommunityProtectedRecordV1, Hash),
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let registration = record.registration();
-    let pass = registration.fields();
-    CommunityMaterializationV1::new(CommunityMaterializationInputV1 {
+    materialize(
         store_incarnation,
-        timeline,
-        generation,
-        record_magic: name.magic,
-        logical_record_digest: name.logical_digest,
-        plaintext_length: name.length as u64,
-        materialization: CommunityMaterializationReferenceV1 {
-            owner_reference: pass.owner_reference,
-            artifact_class: pass.artifact_class,
-            object_address: record.object_address(),
-            artifact_digest: pass.artifact_digest,
-            registration_address: registration.address(),
-            attestation_address,
-        },
-        producer: CommunityProducerBindingV1::Control(abort_digest),
-        scope_binding_digest: record.scope_cover_digest(),
-        evidence_not_after_micros: record.evidence_not_after_micros(),
-    })
-    .map(|materialization| materialization.to_canonical_cbor())
+        coordinates,
+        &CommunityCommitRecordNameV1::bound(
+            name.magic,
+            name.logical_digest,
+            name.length as u64,
+            CommunityProducerBindingV1::Control(abort_digest),
+        ),
+        produced,
+    )
 }
