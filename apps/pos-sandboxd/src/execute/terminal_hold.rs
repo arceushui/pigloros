@@ -59,8 +59,7 @@ type Refresh = Result<Option<RunningTimeoutWitness>, TerminalCaptureError>;
 type SystemdExecution =
     AttemptExecution<SystemdVerifiedStart, BoundAttemptCgroup, ResourceEvidence>;
 type SystemdFailure = ExecuteFailure<BoundAttemptCgroup, ResourceEvidence, SystemdVerifiedStart>;
-type TerminalHoldOutcome =
-    Result<(TerminalResources, NetworkEvidence, AdapterIo, Option<bool>), TerminalCaptureError>;
+type TerminalHoldOutcome = Result<SettledTerminalHold, TerminalCaptureError>;
 
 struct TerminalWorkers {
     network: tokio::task::JoinHandle<Result<TerminalNetworkResult, crate::ServeError>>,
@@ -70,7 +69,41 @@ struct TerminalWorkers {
 
 struct TerminalNetworkResult {
     evidence: NetworkEvidence,
-    protocol_failure_killed: Option<bool>,
+    main_process_kill: MainProcessKill,
+}
+
+struct SettledTerminalHold {
+    terminal: TerminalResources,
+    network: NetworkEvidence,
+    adapter: AdapterIo,
+    main_process_kill: MainProcessKill,
+}
+
+struct TerminalNetworkControl {
+    manager: SystemdTransientUnitTransport,
+    unit: crate::TransientServiceUnitName,
+    call: Duration,
+    cancel: CancelSignal,
+}
+
+#[derive(Clone, Copy)]
+enum MainProcessKill {
+    NotRequested,
+    Acknowledged,
+    Unacknowledged,
+}
+
+impl MainProcessKill {
+    const fn ending(self, cancelled: bool) -> AttemptEnding {
+        if cancelled {
+            return AttemptEnding::Cancelled { watchdog: None };
+        }
+        match self {
+            Self::NotRequested => AttemptEnding::CgroupEmpty,
+            Self::Acknowledged => AttemptEnding::ProtocolFailureKilled,
+            Self::Unacknowledged => AttemptEnding::ProtocolFailureKillFailed,
+        }
+    }
 }
 
 impl TerminalWorkers {
@@ -78,9 +111,7 @@ impl TerminalWorkers {
         bound: Bound<C>,
         store: std::sync::Arc<pos_reference::sandbox_provider_protocol::NetworkCaptureStore>,
         end: Instant,
-        manager: SystemdTransientUnitTransport,
-        unit: crate::TransientServiceUnitName,
-        call: Duration,
+        control: TerminalNetworkControl,
         channels: crate::adapter_stdio::AdapterChannels,
     ) -> (Self, tokio::sync::watch::Receiver<bool>)
     where
@@ -88,9 +119,7 @@ impl TerminalWorkers {
     {
         let (ended, on_end) = tokio::sync::watch::channel(None);
         let (failure, proxy_failed) = tokio::sync::watch::channel(false);
-        let network = tokio::spawn(terminal_network(
-            bound, store, end, manager, unit, call, failure,
-        ));
+        let network = tokio::spawn(terminal_network(bound, store, end, control, failure));
         let adapter = tokio::spawn(channels.run(on_end));
         (
             Self {
@@ -190,9 +219,12 @@ impl SystemdTransientUnitTransport {
             bound,
             store,
             bounds.deadline,
-            self.clone(),
-            active.unit_name().clone(),
-            bounds.call,
+            TerminalNetworkControl {
+                manager: self.clone(),
+                unit: active.unit_name().clone(),
+                call: bounds.call,
+                cancel: cancel.clone(),
+            },
             channels,
         );
         let owner = TerminalOwner {
@@ -214,26 +246,18 @@ impl SystemdTransientUnitTransport {
         let mut resources = ResourceEvidence::new(Some(evidence), release);
         resources.record_terminal_deadlines(deadlines.cleanup());
         match outcome {
-            Ok((terminal, network, adapter, protocol_failure_killed)) => {
+            Ok(settled) => {
                 use crate::UnitCgroup as _;
                 let identity = cgroup.invocation_id().map(|id| (id, cgroup.identity()));
-                resources.conclude(identity, terminal);
+                resources.conclude(identity, settled.terminal);
                 Ok(AttemptExecution {
                     attempt_id: active.attempt_id(),
                     started,
                     cgroup,
-                    ending: if cancel.is_requested() {
-                        AttemptEnding::Cancelled { watchdog: None }
-                    } else {
-                        match protocol_failure_killed {
-                            Some(true) => AttemptEnding::ProtocolFailureKilled,
-                            Some(false) => AttemptEnding::ProtocolFailureKillFailed,
-                            None => AttemptEnding::CgroupEmpty,
-                        }
-                    },
-                    network,
+                    ending: settled.main_process_kill.ending(cancel.is_requested()),
+                    network: settled.network,
                     evidence: resources,
-                    adapter,
+                    adapter: settled.adapter,
                     network_removal: None,
                 })
             }
@@ -332,12 +356,12 @@ impl SystemdTransientUnitTransport {
         .with_timeout_proof(proof);
         let network = network.map_err(TerminalCaptureError::Observer)??;
         let adapter = adapter.map_err(TerminalCaptureError::Observer)?;
-        Ok((
-            resources,
-            network.evidence,
+        Ok(SettledTerminalHold {
+            terminal: resources,
+            network: network.evidence,
             adapter,
-            network.protocol_failure_killed,
-        ))
+            main_process_kill: network.main_process_kill,
+        })
     }
 }
 
@@ -383,9 +407,7 @@ async fn terminal_network<C: NetworkEndpointConnector + Send + 'static>(
     bound: Bound<C>,
     store: std::sync::Arc<pos_reference::sandbox_provider_protocol::NetworkCaptureStore>,
     end: Instant,
-    manager: SystemdTransientUnitTransport,
-    unit: crate::TransientServiceUnitName,
-    call: Duration,
+    control: TerminalNetworkControl,
     failure: tokio::sync::watch::Sender<bool>,
 ) -> Result<TerminalNetworkResult, crate::ServeError> {
     let (result, protocol_failure) = match bound {
@@ -403,18 +425,25 @@ async fn terminal_network<C: NetworkEndpointConnector + Send + 'static>(
     let failed = result.is_err();
     failure.send_replace(failed);
     let evidence = result?;
-    let protocol_failure_killed = if protocol_failure {
-        let kill_by = end.min(Instant::now() + call);
-        Some(matches!(
-            by(kill_by, manager.kill_main(unit)).await,
-            Ok(Ok(()))
-        ))
+    let main_process_kill = if protocol_failure {
+        let kill_by = end.min(Instant::now() + control.call);
+        tokio::select! {
+            biased;
+            () = control.cancel.clone().requested() => MainProcessKill::NotRequested,
+            result = by(kill_by, control.manager.kill_main(control.unit.clone())) => {
+                if matches!(result, Ok(Ok(()))) {
+                    MainProcessKill::Acknowledged
+                } else {
+                    MainProcessKill::Unacknowledged
+                }
+            }
+        }
     } else {
-        None
+        MainProcessKill::NotRequested
     };
     Ok(TerminalNetworkResult {
         evidence,
-        protocol_failure_killed,
+        main_process_kill,
     })
 }
 

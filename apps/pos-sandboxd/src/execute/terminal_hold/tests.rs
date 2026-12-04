@@ -38,6 +38,8 @@ enum Finish {
     TimeoutWithoutWitness,
     PayloadPidfdUnavailable,
     LocalProtocolFailure,
+    LocalProtocolFailureKillFails,
+    CancelledLocalProtocolFailure,
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +110,7 @@ struct FinishScenario {
     fixture: FixtureMode,
     service: ServiceMode,
     cancel_before_capture: bool,
+    fail_main_kill: bool,
     hide_stop_post_helper: bool,
     processes: ProcessObservation,
     capture: CaptureObservation,
@@ -119,6 +122,7 @@ impl FinishScenario {
         fixture: FixtureMode::Standard,
         service: ServiceMode::Success,
         cancel_before_capture: false,
+        fail_main_kill: false,
         hide_stop_post_helper: false,
         processes: ProcessObservation::RetirePayload { await_stop: false },
         capture: CaptureObservation::None,
@@ -202,6 +206,18 @@ impl FinishScenario {
                 processes: ProcessObservation::ProtocolFailureKill,
                 ..Self::STANDARD
             },
+            Finish::LocalProtocolFailureKillFails => Self {
+                network: NetworkObservation::LocalProtocolFailure,
+                processes: ProcessObservation::ProtocolFailureKill,
+                fail_main_kill: true,
+                ..Self::STANDARD
+            },
+            Finish::CancelledLocalProtocolFailure => Self {
+                network: NetworkObservation::LocalProtocolFailure,
+                processes: ProcessObservation::RetirePayload { await_stop: true },
+                cancel_before_capture: true,
+                ..Self::STANDARD
+            },
         }
     }
 }
@@ -240,11 +256,15 @@ struct SupervisorRun {
     completed_at: Instant,
     stop_seen: Option<Instant>,
     running: Option<RunningTimeoutWitness>,
+    main_kill_calls: usize,
 }
 
 async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestResult<SupervisorRun> {
     let scenario = FinishScenario::for_finish(finish);
     let mut fixture = fixture_for(scenario, settled_invocation).await?;
+    if scenario.fail_main_kill {
+        fixture.processes.fail_main_kill();
+    }
     if matches!(scenario.network, NetworkObservation::LocalProtocolFailure) {
         fixture.attempt = local_attempt(&fixture.attempt)?;
     }
@@ -323,6 +343,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     let cgroup_killed = processes.cgroup_kill_requested()?;
     let cgroup_empty = processes.cgroup_empty()?;
     let stop_calls = processes.stop_calls();
+    let main_kill_calls = processes.main_kill_calls();
     let completed_at = Instant::now();
     drop(store_root);
     Ok(SupervisorRun {
@@ -335,6 +356,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         completed_at,
         stop_seen,
         running,
+        main_kill_calls,
     })
 }
 
@@ -448,6 +470,7 @@ async fn a_local_protocol_failure_kills_main_and_keeps_terminal_capture() -> Tes
     assert!(run.cgroup_empty);
     assert!(!run.cgroup_killed);
     assert!(run.unpinned);
+    assert_eq!(run.main_kill_calls, 1);
     let execution = run.execution?;
     assert_eq!(execution.ending, AttemptEnding::ProtocolFailureKilled);
     assert_eq!(
@@ -459,6 +482,62 @@ async fn a_local_protocol_failure_kills_main_and_keeps_terminal_capture() -> Tes
         .evidence
         .terminal()
         .ok_or("the Local protocol failure lost terminal evidence")?;
+    assert!(terminal.terminal().is_ok());
+    assert!(terminal.unpinned().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_local_protocol_kill_is_reported_with_terminal_capture() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        Finish::LocalProtocolFailureKillFails,
+        INVOCATION,
+    ))
+    .await?;
+    assert!(run.cgroup_empty);
+    assert!(!run.cgroup_killed);
+    assert!(run.unpinned);
+    assert_eq!(run.main_kill_calls, 1);
+    let execution = run.execution?;
+    assert_eq!(execution.ending, AttemptEnding::ProtocolFailureKillFailed);
+    assert_eq!(
+        execution.network.termination(),
+        Some(LocalNetworkTermination::ProtocolFailure)
+    );
+    let terminal = execution
+        .evidence
+        .terminal()
+        .ok_or("the failed Local kill lost terminal evidence")?;
+    assert!(terminal.terminal().is_ok());
+    assert!(terminal.unpinned().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_before_local_protocol_failure_uses_stop_without_a_main_kill() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        Finish::CancelledLocalProtocolFailure,
+        INVOCATION,
+    ))
+    .await?;
+    assert!(run.cgroup_empty);
+    assert!(!run.cgroup_killed);
+    assert!(run.unpinned);
+    assert_eq!(run.stop_calls, 1);
+    assert_eq!(run.main_kill_calls, 0);
+    let execution = run.execution?;
+    assert_eq!(
+        execution.ending,
+        AttemptEnding::Cancelled { watchdog: None }
+    );
+    assert_eq!(
+        execution.network.termination(),
+        Some(LocalNetworkTermination::ProtocolFailure)
+    );
+    let terminal = execution
+        .evidence
+        .terminal()
+        .ok_or("cancellation lost terminal evidence")?;
     assert!(terminal.terminal().is_ok());
     assert!(terminal.unpinned().is_ok());
     Ok(())

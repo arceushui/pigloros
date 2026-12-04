@@ -27,6 +27,8 @@ struct Manager {
     escalation: Arc<Escalation>,
     subscribed: Arc<AtomicBool>,
     main_killed: Arc<Notify>,
+    main_kill_calls: Arc<AtomicUsize>,
+    fail_main_kill: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
     unpin_calls: Arc<AtomicUsize>,
@@ -68,8 +70,13 @@ impl Manager {
         }
         match whom {
             "main" => {
+                self.main_kill_calls.fetch_add(1, Ordering::AcqRel);
                 self.main_killed.notify_one();
-                Ok(())
+                if self.fail_main_kill.load(Ordering::Acquire) {
+                    Err(fdo::Error::Failed("injected main kill failure".to_owned()))
+                } else {
+                    Ok(())
+                }
             }
             "all" => {
                 self.escalation.requested.notify_one();
@@ -356,6 +363,8 @@ pub(crate) struct FixtureProcesses {
     payload: Sleeper,
     escalation: Arc<Escalation>,
     main_killed: Arc<Notify>,
+    main_kill_calls: Arc<AtomicUsize>,
+    fail_main_kill: Arc<AtomicBool>,
     phase: Phase,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
@@ -421,6 +430,14 @@ impl FixtureProcesses {
             .await
             .map_err(std::io::Error::other)?;
         self.finish_after_retirement(false, limit).await
+    }
+
+    pub(crate) fn fail_main_kill(&self) {
+        self.fail_main_kill.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn main_kill_calls(&self) -> usize {
+        self.main_kill_calls.load(Ordering::Acquire)
     }
 
     pub(crate) fn stop_calls(&self) -> usize {
@@ -578,6 +595,8 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let escalation = Arc::clone(&peer.escalation);
     let subscribed = Arc::clone(&peer.subscribed);
     let main_killed = Arc::clone(&peer.main_killed);
+    let main_kill_calls = Arc::clone(&peer.main_kill_calls);
+    let fail_main_kill = Arc::clone(&peer.fail_main_kill);
     let stopped = Arc::clone(&peer.stopped);
     let stop_calls = Arc::clone(&peer.stop_calls);
     let unpin_calls = Arc::clone(&peer.unpin_calls);
@@ -645,6 +664,8 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             payload,
             escalation,
             main_killed,
+            main_kill_calls,
+            fail_main_kill,
             phase,
             stopped,
             stop_calls,
