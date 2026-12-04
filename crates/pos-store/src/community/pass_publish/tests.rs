@@ -44,6 +44,7 @@ mod abort;
 mod adoption;
 mod commit;
 mod materialization;
+mod transaction;
 
 /// The reservation identity of the first Reserve.
 const OPERATION: [u8; 16] = [0x30; 16];

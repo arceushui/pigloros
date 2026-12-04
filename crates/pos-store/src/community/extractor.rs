@@ -209,6 +209,26 @@ impl CommunityArtifactBatchV1 {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl CommunityArtifactBatchV1 {
+    /// A pass batch assembled from protected records without the extractor's
+    /// checks. Test seam.
+    pub(super) const fn assembled_for_test(
+        (timeline, generation): (TimelineId, [u8; 16]),
+        records: Vec<CommunityProtectedRecordV1>,
+        graph_root_digest: Option<Hash>,
+        closure_index: Vec<Hash>,
+    ) -> Self {
+        Self {
+            timeline,
+            generation,
+            records,
+            graph_root_digest,
+            closure_index,
+        }
+    }
+}
+
 /// One ref per record's registration with its derived `required`, sorted by
 /// class, then digest, then address.
 pub(super) fn inventory_refs(
