@@ -40,6 +40,7 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 type TestResult = Fallible<()>;
 
 mod abort;
+mod commit;
 mod materialization;
 
 /// The reservation identity of the first Reserve.

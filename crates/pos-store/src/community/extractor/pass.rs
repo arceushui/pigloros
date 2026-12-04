@@ -115,7 +115,8 @@ pub struct CommunityPassBatchInputV1<'a> {
     pub selected_head: &'a [u8],
     /// The records the batch lists as children without republishing them.
     pub retained: &'a [CommunityRetainedRecordV1],
-    /// The registration addresses of the selected closure.
+    /// The registration addresses of the selected closure and of every
+    /// materialization a Reserve published, selected or not.
     pub closure_index: &'a [Hash],
     /// The registration addresses the pass's Reserve registered.
     pub reserve_registered: &'a [Hash],
