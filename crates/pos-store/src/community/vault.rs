@@ -70,8 +70,11 @@ impl VaultKeyV1 {
         schema: CommunityMetadataSchemaV1,
         plaintext: &[u8],
     ) -> Result<SealedMetadataV1, Error> {
-        self.refuse_disposal_only()
-            .and_then(|()| self.seal_committed(scope, schema, plaintext))
+        #[cfg(target_os = "linux")]
+        let ready = self.refuse_disposal_only();
+        #[cfg(not(target_os = "linux"))]
+        let ready: Result<(), Error> = Ok(());
+        ready.and_then(|()| self.seal_committed(scope, schema, plaintext))
     }
 
     fn seal_committed(
@@ -97,12 +100,6 @@ impl VaultKeyV1 {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    #[allow(clippy::unused_self)]
-    const fn refuse_disposal_only(&self) -> Result<(), Error> {
-        Ok(())
-    }
-
     /// Commit the next credit, then encrypt `plaintext` under `header` into
     /// one canonical COE1. The caller derives the header from this key's
     /// own intent.
@@ -111,22 +108,27 @@ impl VaultKeyV1 {
         header: CommunityArtifactHeaderV1,
         plaintext: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.refuse_disposal_only()?;
-        self.credits.next_credit().and_then(|credits| {
-            self.credits = credits;
-            self.cipher
-                .seal(plaintext, header.associated_data_digest().as_bytes())
-                .ok()
-                .ok_or(Error::CapacityExhausted)
-                .and_then(|sealed| {
-                    CommunityEncryptedEnvelopeV1::new(
-                        header,
-                        *sealed.nonce(),
-                        sealed.ciphertext_and_tag(),
-                    )
-                    .map(|envelope| envelope.to_canonical_cbor())
-                })
-        })
+        #[cfg(target_os = "linux")]
+        let ready = self.refuse_disposal_only();
+        #[cfg(not(target_os = "linux"))]
+        let ready: Result<(), Error> = Ok(());
+        ready
+            .and_then(|()| self.credits.next_credit())
+            .and_then(|credits| {
+                self.credits = credits;
+                self.cipher
+                    .seal(plaintext, header.associated_data_digest().as_bytes())
+                    .ok()
+                    .ok_or(Error::CapacityExhausted)
+                    .and_then(|sealed| {
+                        CommunityEncryptedEnvelopeV1::new(
+                            header,
+                            *sealed.nonce(),
+                            sealed.ciphertext_and_tag(),
+                        )
+                        .map(|envelope| envelope.to_canonical_cbor())
+                    })
+            })
     }
 
     /// Authenticate one canonical COE1 under this key, as the community

@@ -5,7 +5,8 @@ use pos_core::community_lifecycle::{
     CommunityArtifactHeaderInputV1, CommunityArtifactHeaderV1, CommunityArtifactKindV1,
     CommunityArtifactOperationV1, CommunityArtifactPurposeV1, CommunityCopyHolderV1,
     CommunityCopyInventoryInputV1, CommunityCopyInventoryV1, CommunityCopyStateV1,
-    CommunityLifecycleErrorV1 as Error, CommunityMetadataScopeV1, CommunityPassFrontierV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1, CommunityMetadataScopeV1,
+    CommunityPassFrontierV1,
 };
 use pos_core::community_lifecycle::{
     CommunityMetadataScopeInputV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
@@ -272,10 +273,18 @@ fn the_disposal_only_key_seals_disposed_cells_and_nothing_else() -> TestResult {
         scope_cover_digest: hash(1),
         evidence_not_after_micros: HORIZON,
     })?;
+    let burned = vault.burned_credits();
+    assert_eq!(
+        vault
+            .seal(&scope, CommunityMetadataSchemaV1::Csi1, b"x")
+            .err(),
+        Some(Error::CapacityExhausted)
+    );
     assert_eq!(
         vault.seal_envelope(header, b"x").err(),
         Some(Error::CapacityExhausted)
     );
+    assert_eq!(vault.burned_credits(), burned);
     Ok(())
 }
 
@@ -439,6 +448,7 @@ fn disposal_needs_a_committed_pass_and_a_disposal_only_key() -> TestResult {
     vault.close();
     vault.close_for_disposal();
     assert!(!vault.is_disposal_only());
+    let burned = vault.burned_credits();
     assert_eq!(
         domain
             .seal_disposed_cells(target(), OPERATION, &scope, std::slice::from_ref(&copy))
@@ -450,6 +460,7 @@ fn disposal_needs_a_committed_pass_and_a_disposal_only_key() -> TestResult {
         vault.seal_disposal(&scope, &copy).err(),
         Some(Error::CapacityExhausted)
     );
+    assert_eq!(vault.burned_credits(), burned);
     domain.keys.remove(&METADATA);
     assert_eq!(
         domain
