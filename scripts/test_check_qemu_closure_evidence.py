@@ -220,6 +220,8 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
     for name in ("start", "nonzero-exit", "signal", "straggler", "runtime-timeout", "cancelled",
                  "pre-release-input", "provider-death"):
         files.update(daemon_files(name))
+    # The provider conformance cases are judged by scripts/check_provider_conformance.py.
+    files["guest/provider-cases/filesystem-escape/leftovers"] = "clean\n"
     for pid, exe, environ in (
         ("310", DAEMON, b"LANG=C.UTF-8\0NOTIFY_SOCKET=/run/systemd/notify\0"),
         ("311", WORKER, b"LANG=C.UTF-8\0MOUNTFS_FIXED_WORKER=1\0"),
@@ -968,6 +970,7 @@ class EvidenceTests(unittest.TestCase):
             files.pop("guest/status")
         changes = [
             lambda f: f.pop("guest/verity-d"),
+            lambda f: f.pop("guest/provider-cases/filesystem-escape/leftovers"),
             lambda f: f.pop("host/qemu-argv"),
             lambda f: f.update({"guest/fabricated": "x"}),
             lambda f: f.update({"host/extra": "x"}),

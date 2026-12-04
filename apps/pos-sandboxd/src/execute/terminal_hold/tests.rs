@@ -229,8 +229,9 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         crate::launcher::clock::monotonic_ns()?,
         cgroup.capture_limit_events()?,
         cgroup.read_effective_limits()?,
+        None,
     )
-    .with_running(running);
+    .with_runtime_timeout(running);
     let (_, stdio, channels) = recheck_and_open(&attempt, || Ok(checked_root(&attempt)))?;
     drop(stdio);
     if matches!(scenario.capture, CaptureObservation::HoldSettledResult) {

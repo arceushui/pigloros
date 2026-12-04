@@ -205,6 +205,17 @@ mod cases {
         async fn kill(&self, unit: TransientServiceUnitName) -> Result<(), Self::Error> {
             self.act("kill", unit, self.kill).await
         }
+
+        async fn kill_main(&self, unit: TransientServiceUnitName) -> Result<(), Self::Error> {
+            self.act("kill_main", unit, self.kill).await
+        }
+
+        async fn control_pid(
+            &self,
+            _unit: &TransientServiceUnitName,
+        ) -> Option<std::num::NonZeroU32> {
+            None
+        }
     }
 
     fn deadlines() -> Result<AttemptShutdownDeadlines, AttemptShutdownError> {

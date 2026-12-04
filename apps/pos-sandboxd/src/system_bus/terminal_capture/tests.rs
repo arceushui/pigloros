@@ -868,7 +868,9 @@ async fn a_qualified_start_requires_a_running_witness_before_release() -> TestRe
     let (activated, resources) =
         crate::UnitHost::release_evidence(&manager, &started, &cgroup).await?;
     let after = crate::launcher::clock::monotonic_ns()?;
-    let running = resources.running().ok_or("missing running witness")?;
+    let running = resources
+        .runtime_timeout()
+        .ok_or("missing running witness")?;
     assert_eq!(activated, ACTIVATED_MICROS * 1_000);
     assert_eq!(resources.activated_monotonic_ns(), activated);
     assert!(before <= running.started_at.get());

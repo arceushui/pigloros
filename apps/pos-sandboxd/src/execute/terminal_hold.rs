@@ -186,7 +186,7 @@ impl SystemdTransientUnitTransport {
             proxy_failed,
             cleanup_budget,
             enforcement: bounds.deadline,
-            running: evidence.running(),
+            running: evidence.runtime_timeout(),
         };
         let decision = owner.capture().await;
         let unit = active.unit_name();

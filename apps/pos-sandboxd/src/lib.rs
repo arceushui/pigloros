@@ -65,8 +65,6 @@ mod namespace_network;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod network_removal;
-// Public so that its crate-visible readers stay `pub(crate)` without Clippy's
-// `redundant_pub_crate`; it exports nothing.
 #[cfg(target_os = "linux")]
 mod provider_barrier;
 #[cfg(target_os = "linux")]
@@ -365,8 +363,8 @@ pub use adapter_stdio::{AdapterIo, FencedOutput, ReleasedOutput, StdioChannelErr
 pub use attempt::{ActiveAttempt, AdmittedAttempt};
 #[cfg(target_os = "linux")]
 pub use attempt_evidence::{
-    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, TerminalResources,
-    TerminalServiceError,
+    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, RunningObservation,
+    TerminalResources, TerminalServiceError,
 };
 #[cfg(target_os = "linux")]
 pub use attempt_records::{
@@ -485,11 +483,12 @@ pub use kernel_cgroup::{
 #[cfg(target_os = "linux")]
 pub use kernel_cgroup::{AttemptShutdownDeadlines, AttemptShutdownError};
 pub use system_bus::{
-    SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation, SystemdJobFailure,
-    SystemdMainExit, SystemdServiceResult, SystemdStartJob, SystemdStopJobCompleted,
-    SystemdStopPostObservation, SystemdTransientUnitTransport, SystemdTransientUnitTransportError,
-    SystemdUnitOutcome, SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
-    TransientServiceUnitName, TransientServiceUnitNameError,
+    StopPostObservation, SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation,
+    SystemdJobFailure, SystemdMainExit, SystemdServiceResult, SystemdStartJob,
+    SystemdStopJobCompleted, SystemdStopPostObservation, SystemdTransientUnitTransport,
+    SystemdTransientUnitTransportError, SystemdUnitOutcome, SystemdUnitResultError,
+    SystemdUnitResultObservation, SystemdVerifiedStart, TransientServiceUnitName,
+    TransientServiceUnitNameError,
 };
 #[cfg(target_os = "linux")]
 pub use system_bus::{SystemdAttemptUnitTeardownError, SystemdAttemptUnitTeardownObservation};
@@ -572,7 +571,7 @@ enum SystemdDynamicPropertyKind {
     TemporaryFileSystem,
     ExecStart,
     ExecStopPost,
-    TimeoutStop,
+    TimeoutStopUSec,
     StandardInputFileDescriptor,
     StandardOutputFileDescriptor,
     StandardErrorFileDescriptor,
@@ -609,19 +608,19 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// Commands, stop timeout and standard descriptors.
+    /// The final requested systemd properties.
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",
             Self::ExecStopPost => "ExecStopPost",
-            Self::TimeoutStop => "TimeoutStopUSec",
-            descriptor => descriptor.standard_descriptor_name(),
+            later => later.final_name(),
         }
     }
 
-    /// The three standard descriptors have separate property names.
-    const fn standard_descriptor_name(self) -> &'static str {
+    /// The stop timeout and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
+    const fn final_name(self) -> &'static str {
         match self {
+            Self::TimeoutStopUSec => "TimeoutStopUSec",
             Self::StandardInputFileDescriptor => "StandardInputFileDescriptor",
             Self::StandardOutputFileDescriptor => "StandardOutputFileDescriptor",
             _ => "StandardErrorFileDescriptor",

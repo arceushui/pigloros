@@ -28,15 +28,16 @@ use pos_reference::sandbox_provider_protocol::{
     KernelObservationEvidenceFields, KernelObservationStatus, LaunchFailure, LocalNetworkRecord,
     RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
     RequestedConfigurationStatus, RuntimeTimeoutProof, SandboxExecutionMode,
-    SandboxProviderProtocolError, ServiceFacts, StartJobResult, TerminalClassification,
-    TerminationEvidence, TerminationEvidenceFields, TransferRecord, UnitIdentity, WorkMountFacts,
-    WorkStatfsFacts,
+    SandboxProviderProtocolError, ServiceFacts, ServiceResultCode, StartJobResult,
+    TerminalClassification, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
+    UnitIdentity, WorkMountFacts, WorkStatfsFacts,
 };
 
 use crate::{
     AdapterIo, AttemptLimitEventSnapshot, AttemptLimitEventSource, AttemptProgress, DeviceNumber,
-    EndedAttempt, ExecuteError, IssuedGrant, NetworkEvidence, RequestedConfiguration,
-    ResourceEvidence, UnitState, UnverifiedStart,
+    EndedAttempt, ExecuteError, IssuedGrant, NetworkEvidence, ReleaseResources,
+    RequestedConfiguration, ResourceEvidence, SystemdUnitResultObservation, UnitState,
+    UnverifiedStart,
 };
 
 #[cfg(feature = "test-support")]
@@ -207,6 +208,37 @@ impl AttemptRecords {
         } else {
             Err(EvidenceFault::NotReissuable)
         }
+    }
+}
+
+/// The manager proof that a released attempt's timeout is the runtime limit, from the `running`
+/// observation taken at the release and the stop-post observation of the terminal read; present
+/// only for a released attempt whose unit ended with a timeout.
+fn runtime_timeout_proof(
+    evidence: Option<&ResourceEvidence>,
+    fields: &TerminationEvidenceFields,
+) -> Option<RuntimeTimeoutProof> {
+    let timed_out = fields.progress == AttemptProgressCode::Released
+        && fields
+            .service
+            .is_some_and(|service| service.result == ServiceResultCode::Timeout);
+    let evidence = evidence.filter(|_| timed_out)?;
+    let service = evidence
+        .terminal()
+        .and_then(|terminal| terminal.service().as_ref().ok());
+    let stop_post = service.and_then(SystemdUnitResultObservation::stop_post);
+    let running = evidence.resources().and_then(ReleaseResources::running);
+    match (service, stop_post, running, fields.unit) {
+        (Some(service), Some(stop_post), Some(running), Some(unit)) => Some(RuntimeTimeoutProof {
+            invocation_id: unit.invocation_id,
+            running_started_at: running.started_at_ns,
+            running_checked_at: running.checked_at_ns,
+            stop_post_checked_at: stop_post.checked_at_ns,
+            control_pid: stop_post.control_pid,
+            stop_post_service: ServiceFacts::from(service),
+            active_exit: stop_post.active_exit_ns,
+        }),
+        _ => None,
     }
 }
 
@@ -593,7 +625,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         )
         .and_then(|observed| {
             let fields = self.termination_fields(&reached, observed.digest())?;
-            evidence_format(profile, &reached)
+            evidence_format(profile, &reached, &fields)
                 .and_then(|format| classified(requested, observed, fields, format))
         })
     }
@@ -700,6 +732,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
 fn evidence_format<S>(
     profile: AttemptEvidenceProfile,
     reached: &Reached<'_, S>,
+    fields: &TerminationEvidenceFields,
 ) -> Result<EvidenceFormat, EvidenceFault> {
     let terminal = reached.evidence.and_then(ResourceEvidence::terminal);
     let qualified = reached
@@ -714,7 +747,9 @@ fn evidence_format<S>(
     }
     Ok(EvidenceFormat {
         profile,
-        timeout: terminal.and_then(crate::TerminalResources::timeout_proof),
+        timeout: terminal
+            .and_then(crate::TerminalResources::timeout_proof)
+            .or_else(|| runtime_timeout_proof(reached.evidence, fields)),
     })
 }
 

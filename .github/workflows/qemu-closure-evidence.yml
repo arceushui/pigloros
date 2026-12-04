@@ -20,7 +20,9 @@ on:
       - apps/pos-sandbox-evidence-adapter/**
       - apps/pos-sandboxd/**
       - crates/pos-reference/**
+      - crates/pos-conformance/tests/vectors/provider-cases-v1.json
       - fixtures/conformance/**
+      - scripts/check_provider_conformance.py
       - scripts/check_qemu_closure_evidence.py
       - scripts/test_check_qemu_closure_evidence.py
       - scripts/qemu_timeout_proof.py
@@ -165,6 +167,14 @@ jobs:
           --flake-lock deploy/nixos/flake.lock
           --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"
           "${RUNNER_TEMP}/qemu-closure-evidence"
+      # The control, admission and concurrent guest case runners are not built yet, so their cases may stay
+      # `not run`; a case that ran is judged without any allowance.
+      - name: Judge the provider conformance cases
+        run: >
+          python scripts/check_provider_conformance.py
+          --allow-not-run control,admission,concurrent
+          crates/pos-conformance/tests/vectors/provider-cases-v1.json
+          "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"
       - name: Hash every evidence file
         run: bash scripts/qemu-closure-evidence.sh seal "${RUNNER_TEMP}/qemu-closure-evidence"
       - name: Publish the hashed evidence

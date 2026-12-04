@@ -217,7 +217,7 @@ pub(crate) async fn prove_empty(
     let poll = async {
         loop {
             let (observed, empty) = kernel_read(cutoff, move || {
-                let empty = cgroup.is_empty()?;
+                let empty = cgroup.is_empty_except(None)?;
                 Ok((cgroup, empty))
             })
             .await?;
