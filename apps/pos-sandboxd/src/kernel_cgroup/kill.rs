@@ -69,6 +69,7 @@ mod tests {
             fs::create_dir(&directory)?;
             fs::write(directory.join("cgroup.events"), b"populated 1\n")?;
             fs::write(directory.join("cgroup.kill"), b"0")?;
+            fs::write(directory.join("cgroup.stat"), b"nr_descendants 0\n")?;
             let bound = BoundAttemptCgroup::open(
                 CgroupRoot::for_test(File::open(root.path())?),
                 TransientServiceUnitName::from_attempt_id([9; 16])?,
@@ -111,15 +112,15 @@ mod tests {
         use crate::UnitCgroup;
 
         let mut fixture = Fixture::new()?;
-        assert!(!UnitCgroup::is_empty(&mut fixture.bound)?);
-        UnitCgroup::kill_all(&mut fixture.bound)?;
+        assert!(!UnitCgroup::is_empty_except(&mut fixture.bound, None)?);
+        UnitCgroup::kill_except(&mut fixture.bound, None)?;
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
         fs::write(fixture.directory.join("cgroup.events"), b"populated 0\n")?;
-        assert!(UnitCgroup::is_empty(&mut fixture.bound)?);
+        assert!(UnitCgroup::is_empty_except(&mut fixture.bound, None)?);
         // Anything but populated or empty is a failure, never emptiness.
         fs::write(fixture.directory.join("cgroup.events"), b"populated 2\n")?;
         assert!(matches!(
-            UnitCgroup::is_empty(&mut fixture.bound),
+            UnitCgroup::is_empty_except(&mut fixture.bound, None),
             Err(AttemptCgroupError::MalformedEvents)
         ));
         Ok(())
@@ -216,6 +217,93 @@ mod tests {
         assert!(matches!(
             fixture.bound.kill_all(),
             Err(AttemptCgroupError::PathReused)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_held_process_alone_makes_the_cgroup_empty_of_the_attempt() -> Result<(), Box<dyn Error>>
+    {
+        use crate::UnitCgroup;
+        use std::num::NonZeroU32;
+
+        let mut fixture = Fixture::new()?;
+        let held = NonZeroU32::new(41).ok_or("zero")?;
+        let procs = fixture.directory.join("cgroup.procs");
+        fs::write(&procs, b"41\n")?;
+        assert!(UnitCgroup::is_empty_except(&mut fixture.bound, Some(held))?);
+        fs::write(&procs, b"41\n42\n")?;
+        assert!(!UnitCgroup::is_empty_except(
+            &mut fixture.bound,
+            Some(held)
+        )?);
+        fs::write(&procs, b"41\n")?;
+        let stat = fixture.directory.join("cgroup.stat");
+        fs::write(&stat, b"nr_descendants 1\n")?;
+        assert!(!UnitCgroup::is_empty_except(
+            &mut fixture.bound,
+            Some(held)
+        )?);
+        fs::write(&stat, b"nr_dying_descendants 0\n")?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceMalformed { .. })
+        ));
+        fs::write(&stat, b"nr_descendants 0\n")?;
+        fs::write(&procs, b"not a pid\n")?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceMalformed { .. })
+        ));
+        fs::write(&procs, b"41\n")?;
+        fs::remove_file(&stat)?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceOpen { .. })
+        ));
+        fs::remove_file(&procs)?;
+        assert!(matches!(
+            UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceOpen { .. })
+        ));
+        fs::remove_file(fixture.directory.join("cgroup.events"))?;
+        fs::remove_file(fixture.directory.join("cgroup.kill"))?;
+        fs::remove_dir(&fixture.directory)?;
+        assert!(UnitCgroup::is_empty_except(&mut fixture.bound, Some(held)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn killing_except_the_held_process_signals_every_other_listed_process(
+    ) -> Result<(), Box<dyn Error>> {
+        use crate::UnitCgroup;
+        use std::num::NonZeroU32;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                self.0.kill().ok();
+                self.0.wait().ok();
+            }
+        }
+
+        let mut fixture = Fixture::new()?;
+        let mut child = Reaped(Command::new("sleep").arg("30").spawn()?);
+        let held = NonZeroU32::new(41).ok_or("zero")?;
+        fs::write(
+            fixture.directory.join("cgroup.procs"),
+            format!("41\n999999999\n4294967295\n{}\n", child.0.id()),
+        )?;
+        UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
+        assert_eq!(child.0.wait()?.signal(), Some(9));
+        fs::write(fixture.directory.join("cgroup.procs"), b"")?;
+        UnitCgroup::kill_except(&mut fixture.bound, Some(held))?;
+        fs::write(fixture.directory.join("cgroup.procs"), b"x\n")?;
+        assert!(matches!(
+            UnitCgroup::kill_except(&mut fixture.bound, Some(held)),
+            Err(AttemptCgroupError::CgroupSourceMalformed { .. })
         ));
         Ok(())
     }

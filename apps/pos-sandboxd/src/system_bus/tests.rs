@@ -33,7 +33,7 @@ const UNRELATED_UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/unrelated_2ese
 const CONTROL_GROUP_PATH: &str = "/system.slice/pigloros-attempt-test.service";
 const ROOT_DIRECTORY: &str = "/run/pigloros/attempt-381/root";
 const ROOT_IMAGE_POLICY: &str = "root=verity+signed";
-const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 50] = [
+const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 54] = [
     ("Type", "s"),
     ("RootDirectory", "s"),
     ("BindReadOnlyPaths", "a(ssbt)"),
@@ -62,10 +62,12 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 50] = [
     ("RestrictRealtime", "b"),
     ("LockPersonality", "b"),
     ("SystemCallArchitectures", "as"),
+    ("SystemCallErrorNumber", "i"),
     ("SystemCallFilter", "(bas)"),
     ("RestrictAddressFamilies", "(bas)"),
     ("UMask", "u"),
     ("KillMode", "s"),
+    ("KillSignal", "i"),
     ("SendSIGKILL", "b"),
     ("StandardInput", "s"),
     ("StandardOutput", "s"),
@@ -81,6 +83,8 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 50] = [
     ("ExtraFileDescriptors", "a(hs)"),
     ("TemporaryFileSystem", "a(ss)"),
     ("ExecStart", "a(sasb)"),
+    ("ExecStopPost", "a(sasb)"),
+    ("TimeoutStopUSec", "t"),
     ("StandardInputFileDescriptor", "h"),
     ("StandardOutputFileDescriptor", "h"),
     ("StandardErrorFileDescriptor", "h"),
@@ -458,6 +462,7 @@ struct RecordingService {
     service_limits: [u64; 7],
     temporary_file_system: Vec<(String, String)>,
     exec_start: ExecCommands,
+    exec_stop_post: ExecCommands,
     main_pid: u32,
     invocation_id: Vec<u8>,
     failing_identity: Vec<&'static str>,
@@ -493,7 +498,8 @@ impl RecordingService {
                 "/work".to_owned(),
                 "size=1000,nosuid,nodev,noexec".to_owned(),
             )],
-            exec_start: expected_exec_start().unwrap_or_default(),
+            exec_start: expected_exec_commands(0).unwrap_or_default(),
+            exec_stop_post: expected_exec_commands(1).unwrap_or_default(),
             main_pid: 4242,
             invocation_id: vec![0x11; 16],
             failing_identity: Vec::new(),
@@ -699,6 +705,11 @@ impl RecordingService {
         self.fixed(vec!["native".to_owned()])
     }
 
+    #[zbus(property, name = "SystemCallErrorNumber")]
+    fn system_call_error_number(&self) -> i32 {
+        self.fixed(1)
+    }
+
     #[zbus(property, name = "SystemCallFilter")]
     fn system_call_filter(&self) -> (bool, Vec<String>) {
         self.record_read();
@@ -718,6 +729,11 @@ impl RecordingService {
     #[zbus(property, name = "KillMode")]
     fn kill_mode(&self) -> &'static str {
         self.fixed("control-group")
+    }
+
+    #[zbus(property, name = "KillSignal")]
+    fn kill_signal(&self) -> i32 {
+        self.fixed(9)
     }
 
     #[zbus(property, name = "SendSIGKILL")]
@@ -819,6 +835,17 @@ impl RecordingService {
         exec_records(&self.exec_start)
     }
 
+    #[zbus(property, name = "ExecStopPost")]
+    fn exec_stop_post(&self) -> Vec<ExecStartRecord> {
+        self.record_read();
+        exec_records(&self.exec_stop_post)
+    }
+
+    #[zbus(property, name = "TimeoutStopUSec")]
+    fn timeout_stop_u_sec(&self) -> u64 {
+        self.fixed(60_000_000)
+    }
+
     #[zbus(property, name = "MainPID")]
     fn main_pid(&self) -> fdo::Result<u32> {
         if self.failing_identity.contains(&"MainPID") {
@@ -874,6 +901,12 @@ fn descriptor_names(value: OwnedVariant) -> fdo::Result<Vec<String>> {
         .collect()
 }
 
+#[test]
+fn a_value_that_is_no_integer_converts_by_the_general_rule() {
+    let variant = integer_dbus_value(SystemdHardeningValue::Bool(true));
+    assert_eq!(variant.value_signature().to_string(), "b");
+}
+
 #[tokio::test]
 async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dyn Error>> {
     let observed = Arc::new(Mutex::new(None));
@@ -900,17 +933,17 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
     assert_eq!(verified.unit_name(), &name);
     assert_eq!(verified.job().as_str(), JOB_PATH);
     assert_eq!(verified.unit_path(), UNIT_PATH);
-    assert_eq!(verified.requested_readback().len(), 50);
+    assert_eq!(verified.requested_readback().len(), 54);
     assert_eq!(verified.requested_readback()[0].name(), "Type");
     assert_eq!(
-        verified.requested_readback()[44].name(),
+        verified.requested_readback()[46].name(),
         "ExtraFileDescriptors"
     );
     // The descriptor names are read back under the descriptors' own names.
     for (index, name) in [
-        (47, "StandardInputFileDescriptor"),
-        (48, "StandardOutputFileDescriptor"),
-        (49, "StandardErrorFileDescriptor"),
+        (51, "StandardInputFileDescriptor"),
+        (52, "StandardOutputFileDescriptor"),
+        (53, "StandardErrorFileDescriptor"),
     ] {
         assert_eq!(verified.requested_readback()[index].name(), name);
         assert_eq!(
@@ -1524,20 +1557,21 @@ async fn the_execute_path_port_delegates_to_the_typed_transport() -> Result<(), 
     calls.lock().map_err(|error| error.to_string())?.clear();
     UnitHost::stop(&transport, name.clone()).await?;
     UnitHost::kill(&transport, name.clone()).await?;
+    UnitHost::kill_main(&transport, name.clone()).await?;
     // The handle an execution falls back on when it is dropped kills, then stops.
     UnitKiller::kill(UnitHost::killer(&transport), name.clone()).await;
     let stop = ObservedControl::Stop {
         name: name.as_str().to_owned(),
         mode: "replace".to_owned(),
     };
-    let kill = ObservedControl::Kill {
+    let kill = |whom: &str| ObservedControl::Kill {
         name: name.as_str().to_owned(),
-        whom: "all".to_owned(),
+        whom: whom.to_owned(),
         signal: 9,
     };
     assert_eq!(
         calls.lock().map_err(|error| error.to_string())?.as_slice(),
-        &[stop.clone(), kill.clone(), kill, stop]
+        &[stop.clone(), kill("all"), kill("main"), kill("all"), stop]
     );
     Ok(())
 }
@@ -2036,16 +2070,17 @@ fn exec_records(commands: &ExecCommands) -> Vec<ExecStartRecord> {
         .collect()
 }
 
-/// The `ExecStart=` command the fixture request asks for.
-fn expected_exec_start() -> Result<ExecCommands, Box<dyn Error>> {
+/// The `index`th command property the fixture request asks for: `ExecStart=`, then `ExecStopPost=`.
+fn expected_exec_commands(index: usize) -> Result<ExecCommands, Box<dyn Error>> {
     let request = request(LaunchMode::AirGapped)?;
     Ok(request
         .requested_properties()
         .iter()
-        .find_map(|property| match property.value() {
+        .filter_map(|property| match property.value() {
             SystemdTransientUnitValue::ExecCommands(commands) => Some(commands.clone()),
             _other => None,
         })
+        .nth(index)
         .unwrap_or_default())
 }
 
@@ -2375,6 +2410,7 @@ async fn stop_and_kill_proxy_failures_are_classified() {
     let kill = force_kill_with_proxy(
         Err(zbus::Error::Failure("test kill proxy failure".to_owned())),
         TransientServiceUnitName("pigloros-attempt-test.service".to_owned()),
+        "all",
     )
     .await;
     assert!(matches!(
