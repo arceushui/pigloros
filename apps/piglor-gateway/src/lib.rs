@@ -14,6 +14,7 @@ pub mod authorization;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_quarantine_tests;
+pub mod consent_read;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod decision_preview;
@@ -2393,28 +2394,24 @@ impl Gateway {
         timeline: TimelineId,
     ) -> Result<(), GatewayError> {
         self.consent_authority.require_serving()?;
-        self.restore_consent_history_from_store(timeline).await
+        let bounds = EventReadBounds::new(
+            MAX_EVENT_PAYLOAD_BYTES,
+            MAX_EVENT_TYPE_BYTES,
+            MAX_FORK_DEPTH,
+            usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
+        );
+        let items = self.store.read_consent_history(timeline, bounds).await?;
+        self.restore_history_items(timeline, &items)
     }
 
-    async fn restore_consent_history_from_store(
+    fn restore_history_items(
         &self,
         timeline: TimelineId,
+        items: &[consent_read::ConsentHistoryItem],
     ) -> Result<(), GatewayError> {
-        let events = self
-            .store
-            .read(
-                timeline,
-                SeqRange::from_seq(Seq::from_u64(1)),
-                EventReadBounds::new(
-                    MAX_EVENT_PAYLOAD_BYTES,
-                    MAX_EVENT_TYPE_BYTES,
-                    MAX_FORK_DEPTH,
-                    usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
-                ),
-            )
-            .await?;
+        let entries = consent_read::history_entries(items)?;
         self.consent_authority
-            .restore_from_history(timeline, &events)
+            .restore_from_history_entries(timeline, &entries)
             .map_err(GatewayError::ConsentCodec)
     }
 

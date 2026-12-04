@@ -654,9 +654,14 @@ fn a_moved_head_aborts_the_row_and_returns_a_successor() -> TestResult {
     let (operation_id, fence) = world.intent(&request)?;
     world.grant_to(world.timeline, EntityId::new())?;
     let outcome = world.append(&request, operation_id, fence)?;
-    let Ok(ConsentRevocationAppendV1::CoordinateChanged { successor }) = outcome else {
+    let Ok(ConsentRevocationAppendV1::CoordinateChanged {
+        successor,
+        requested_fence,
+    }) = outcome
+    else {
         return Err("no successor".into());
     };
+    assert_eq!(requested_fence, fence + 1);
     assert_eq!(world.rows()?, vec![(3, Some(1)), (1, None)]);
     assert_eq!(world.revoked_events()?, 0);
     let again = world.append(&request, operation_id, fence)?;

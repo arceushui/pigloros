@@ -563,7 +563,12 @@ fn abort_with_successor(
         .map_err(Refusal::from)
     })
     .and_then(|_| insert_pending_row(conn, &row.request, generation, successor, fence))
-    .map(|()| Decision::Done(ConsentRevocationAppendV1::CoordinateChanged { successor }))
+    .map(|()| {
+        Decision::Done(ConsentRevocationAppendV1::CoordinateChanged {
+            successor,
+            requested_fence: fence,
+        })
+    })
 }
 
 /// How many journal rows `filter` selects, with `bound` bound as `?1`, `?2` and so on.

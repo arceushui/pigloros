@@ -64,6 +64,10 @@ fn every_journal_refusal_has_one_fixed_text() {
             Journal::InventoryIncomplete,
             "consent revocation inventory incomplete",
         ),
+        (
+            Journal::ContainmentUnavailable,
+            "consent revocation containment unavailable",
+        ),
         (Journal::Corrupt, "consent revocation journal corrupt"),
     ] {
         assert_eq!(error.to_string(), text);
@@ -79,10 +83,14 @@ fn an_authority_refusal_converts_into_the_journal_error() {
 }
 
 #[test]
-fn a_store_or_sqlite_failure_is_indeterminate() {
+fn a_store_or_sqlite_failure_is_indeterminate_unless_containment_is_unavailable() {
     assert_eq!(
         Journal::from(pos_core::CoreError::Storage("x".to_owned())),
         Journal::Indeterminate
+    );
+    assert_eq!(
+        Journal::from(pos_core::CoreError::ErasureContainmentUnavailable),
+        Journal::ContainmentUnavailable
     );
     assert_eq!(
         Journal::from(rusqlite::Error::InvalidQuery),
