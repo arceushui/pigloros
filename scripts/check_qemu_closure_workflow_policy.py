@@ -35,7 +35,7 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}"
 # imported policy modules are pinned too: they supply EXPECTED's headroom step
 # (with the CI stage conditions that module imports) and the graph comparison.
 PRODUCER_SHA256 = {
-    "scripts/qemu_timeout_proof.py": "c75295d980ddfb926e494e8d0ba187b2d142f5b6f188d4106abb97ae30dc5402",
+    "scripts/qemu_timeout_proof.py": "4732b666a2f5fafc63689e58422595ba46cc5b0a89ec14daefe4027896e93bab",
     "scripts/check_asan_ci_policy.py": "674ce3755997d42bb5095e529c584d51fa1296fd975fba0cd90c563dd8133865",
     "scripts/ci_stage_policy.py": "1ff0e611958501bfef1bfb54ea4016c129ed717d01de23a51cf8f7bf2cfd373e",
     "scripts/check_owner_runtime_custody_policy.py": "944afcaf83ff40b05c867c1ef59aeae124824b1e2cc3ca605f901cbf0f1a1563",
