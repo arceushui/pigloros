@@ -343,28 +343,8 @@ impl BoundAttemptCgroup {
         const PROCS: &str = "cgroup.procs";
         self.verify_limit_event_identity()?;
         let raw = self.read_cgroup_source(PROCS)?;
-        let processes = if raw.is_empty() {
-            Some(Vec::new())
-        } else if raw.ends_with(b"\n") {
-            raw[..raw.len() - 1]
-                .split(|byte| *byte == b'\n')
-                .map(|line| {
-                    if line.is_empty() || line[0] == b'0' {
-                        return None;
-                    }
-                    line.iter().try_fold(0_u32, |process, byte| {
-                        if byte.is_ascii_digit() {
-                            process.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .collect()
-        } else {
-            None
-        };
-        processes.ok_or(AttemptCgroupError::CgroupSourceMalformed { property: PROCS })
+        parse_process_list(&raw)
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: PROCS })
     }
 
     /// How many descendant cgroups the bound cgroup has.
@@ -505,6 +485,27 @@ fn parse_flat_counters<'a>(
         }
     }
     Ok(counters)
+}
+
+fn parse_process_list(raw: &[u8]) -> Option<Vec<u32>> {
+    if raw.is_empty() {
+        return Some(Vec::new());
+    }
+    raw.strip_suffix(b"\n")?
+        .split(|byte| *byte == b'\n')
+        .map(parse_process_id)
+        .collect()
+}
+
+fn parse_process_id(line: &[u8]) -> Option<u32> {
+    if matches!(line.first(), None | Some(b'0')) {
+        return None;
+    }
+    line.iter().try_fold(0_u32, |process, byte| {
+        byte.is_ascii_digit()
+            .then(|| process.checked_mul(10)?.checked_add(u32::from(byte - b'0')))
+            .flatten()
+    })
 }
 
 #[cfg(test)]

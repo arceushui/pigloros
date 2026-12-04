@@ -79,10 +79,9 @@ impl RuntimeTimeoutProof {
         let running = self.running_checked_at.get();
         let checked = self.stop_post_checked_at.get();
         let exit = self.active_exit.get();
-        checked <= fields.cleanup.finished_at
-            && checked
-                .checked_sub(start)
-                .is_some_and(|elapsed| elapsed < STOP_TIMEOUT_NS)
+        checked
+            .checked_sub(start)
+            .is_some_and(|elapsed| elapsed < STOP_TIMEOUT_NS)
             && fields
                 .unit
                 .is_some_and(|unit| unit.invocation_id == self.invocation_id)

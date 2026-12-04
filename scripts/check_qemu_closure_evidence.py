@@ -190,12 +190,16 @@ NETWORK_ENTRIES = {"boot-sysctl", "init-netns", "init-links", "modules", *NETWOR
 # got as far as writing them, so a failed case still has an explaining record.
 NETWORK_RUN_FILES = {"sysctl", "status", "stderr", "journal"}
 NETWORK_PROBE_FILES = {"netns", "links", "addrs", "routes4", "routes6"}
-# The composed provider runtime: started as the staged provider binary, then stopped.
-# The unit is not the production `pigloros-provider-runtime-<hex32>.service` (R11 D7) and
-# carries no confinement beyond the R11 5.2 common property set; the shared confinement set
-# is later work. These rows are the ones R11 5.2 lists, and `Result` after the stop is read
-# from the journal, because the unit is collected (CollectMode=inactive-or-failed) once it
-# stops.
+# The attempt unit's result as PID 1 reports it, and the TME2 service result code it must match.
+# "Deactivated successfully" is what systemd v260.5 says for Result=success.
+JOURNAL_SERVICE_RESULTS = {
+    "Deactivated successfully.": 0,
+    "Failed with result 'exit-code'.": 4,
+    "Failed with result 'signal'.": 5,
+    "Failed with result 'timeout'.": 3,
+}
+
+
 class ExecuteCase(NamedTuple):
     expected_outcome: str
     terminal_code: str | None
@@ -219,6 +223,7 @@ DAEMON_STAGE_FILES = {"stage-report", "stage-stderr", "stage-status", "start-sta
                       "start-stderr", "launcher-sha256", "launcher-program-headers", "fb-tunnels-sysctl"}
 # `start-state` and `start-journal` are diagnostics: required to exist, and read only to explain
 # a failed start.
+DAEMON_LEFTOVER_FILES = {"leftover-mounts", "leftover-umount-failures"}
 DAEMON_RUNTIME_FILES = {"runtime-properties", "runtime-credentials", "runtime-exe", "runtime-tree",
                         "runtime-log", "provider-sha256", "start-state", "start-journal",
                         "execute-report", "execute-stderr", "execute-status", "attempt-journal",
@@ -247,15 +252,19 @@ RUNTIME_STOPPED = re.compile(
 # authenticated digest, `raw agr1` the BLAKE3 of the raw signed bytes: different lines). These
 # are the selector's own observations. The pidfd-anchored /proc procedure that observed the
 # attempt unit is proven only by ReleaseV1 having been sent, a barrier that needed it; nothing
-# more is claimed. TME2 and KOE1 are provided separately from the selector report.
+# more is claimed. The report carries the digests of RQE1, KOE1 and TME2 ("termination"); the
+# guest verifier's per-record hashes bind the bundle records to them.
 EXECUTE_DIGESTS = ("rqe1", "koe1", "termination", "agr1")
 EXECUTE_RAW = ("agr1", "spr1", "spy1")
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 # A Completed SPY1 has exactly the ReadyV1 and ReleaseV1 events, in that order.
 RELEASED_EVENTS = ("11", "12")
-# PID 1's line for the exact attempt unit derived from the SPY1 identity.
-# "Deactivated successfully" is what systemd v260.5 says for Result=success.
 PROVIDER_BINARY_PATH = re.compile(r"/var/lib/pigloros/sandbox/providers/[0-9a-f]{64}")
+# The composed provider runtime: started as the staged provider binary, then stopped. The unit
+# is not the production `pigloros-provider-runtime-<hex32>.service` and carries no confinement
+# beyond the common property set; the shared confinement set is later work. `Result` after the
+# stop is read from the journal, because the unit is collected (CollectMode=inactive-or-failed)
+# once it stops.
 RUNTIME_UNIT_PROPERTIES = {
     "Id": "piglor-sandbox-runtime.service", "ActiveState": "active", "SubState": "running",
     "Type": "notify", "NotifyAccess": "main", "ExitType": "main", "KillMode": "control-group",
@@ -540,7 +549,8 @@ class Evidence:
         for name in DAEMON_CASES:
             found = {path.name for path in (daemon / name).iterdir()}
             extra = DAEMON_RECOVERY_FILES if name == "provider-death" else set()
-            if found not in (DAEMON_STAGE_FILES, DAEMON_STAGE_FILES | DAEMON_RUNTIME_FILES | extra):
+            if found not in (DAEMON_STAGE_FILES, DAEMON_STAGE_FILES | DAEMON_LEFTOVER_FILES,
+                             DAEMON_STAGE_FILES | DAEMON_RUNTIME_FILES | extra):
                 raise EvidenceError(
                     f"malformed daemon record {name}: missing {sorted(DAEMON_STAGE_FILES - found)}, "
                     f"unexpected {sorted(found - DAEMON_STAGE_FILES - DAEMON_RUNTIME_FILES - extra)}, "
@@ -1545,26 +1555,33 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
         raise EvidenceError(f"the {name} execute report has no valid attempt identity")
     if seen.get(("bundle",)) != ["verified"]:
         raise EvidenceError(f"the {name} selector did not verify the terminal bundle")
-    check_execute_bundle(evidence, base, seen, len(expected_events), released, name == "runtime-timeout")
+    check_execute_bundle(evidence, base, seen, len(expected_events), released, name == "runtime-timeout",
+                         journal_result)
     unit = f"pigloros-attempt-{attempt[0]}.service"
     prefix = rf"^\[[^\]]+\] \S+ systemd\[1\]: {re.escape(unit)}: "
     journal = evidence.text(f"{base}/attempt-journal")
     if journal_result is None:
-        unit_on_manager_line = (
-            rf"^\[[^\]]+\] \S+ systemd\[1\]: [^\n]*"
-            rf"(?<![a-zA-Z0-9_.-]){re.escape(unit)}(?![a-zA-Z0-9_-])"
-        )
-        if re.search(unit_on_manager_line, journal, re.M):
+        if names_unit_on_manager_line(journal, unit):
             raise EvidenceError(f"the {name} failure started an attempt unit")
     elif not re.search(prefix + re.escape(journal_result) + "$", journal, re.M):
         raise EvidenceError(f"the {name} attempt unit {unit} has no {journal_result.removesuffix('.')} line from systemd[1]")
     return {"outcome": expected_outcome, "events": events[0]}
 
 
+def names_unit_on_manager_line(journal: str, unit: str) -> bool:
+    """Whether a line from PID 1 names the unit."""
+    pattern = (
+        rf"^\[[^\]]+\] \S+ systemd\[1\]: [^\n]*"
+        rf"(?<![a-zA-Z0-9_.-]){re.escape(unit)}(?![a-zA-Z0-9_-])"
+    )
+    return re.search(pattern, journal, re.M) is not None
+
+
 def check_execute_bundle(evidence: Evidence, base: str, observations: dict,
-                         audit_count: int, released: bool, expect_timeout: bool) -> None:
+                         audit_count: int, released: bool, expect_timeout: bool,
+                         journal_result: str | None) -> None:
     # The certificate extraction CLI runs with Python's isolated mode.
-    from qemu_timeout_proof import MAX_RECORD_BYTES, TimeoutProofError, check_timeout_proof
+    from qemu_timeout_proof import MAX_RECORD_BYTES, TimeoutProofError, check_timeout_proof, tme2_binding
 
     path = f"{base}/execute-bundle"
     directory = evidence.root / path
@@ -1586,10 +1603,18 @@ def check_execute_bundle(evidence: Evidence, base: str, observations: dict,
         records[name] = raw
     try:
         timed_out = check_timeout_proof(records["tme2"])
+        attempt_id, service_result, termination = tme2_binding(records["tme2"])
     except TimeoutProofError as error:
         raise EvidenceError(f"the execute bundle has invalid TME2 timeout evidence: {error}") from error
     if timed_out != expect_timeout:
         raise EvidenceError("the TME2 timeout proof does not match the execute fixture")
+    if [attempt_id.hex()] != observations.get(("attempt",)):
+        raise EvidenceError("the TME2 attempt identity differs from the execute report's attempt")
+    if [termination.hex()] != observations.get(("termination",)):
+        raise EvidenceError("the TME2 digest differs from the execute report's termination digest")
+    if service_result != JOURNAL_SERVICE_RESULTS.get(journal_result):
+        raise EvidenceError(f"the TME2 service result {service_result} differs from the attempt unit's "
+                            f"journal result {journal_result!r}")
 
 
 def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: str) -> dict:
@@ -1602,8 +1627,12 @@ def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: 
             or attempt == "0" * 32 or not HEX_DIGEST.fullmatch(digest) or digest == "0" * 64
             or len(report[("agr1",)]) != 1):
         raise EvidenceError("the provider-death report did not bind interrupted execution to AGR1")
-    if any((evidence.root / base / "execute-bundle").iterdir()):
-        raise EvidenceError("the dead provider emitted a terminal bundle")
+    bundle = evidence.root / base / "execute-bundle"
+    if not bundle.is_dir() or any(bundle.iterdir()):
+        raise EvidenceError("the dead provider emitted a terminal bundle or left no empty bundle directory")
+    unit = f"pigloros-attempt-{attempt}.service"
+    if not names_unit_on_manager_line(evidence.text(f"{base}/attempt-journal"), unit):
+        raise EvidenceError(f"the journal never shows the attempt unit {unit} from systemd[1]")
     killed = re.search(
         r"^\[[^\]]+\] \S+ systemd\[1\]: piglor-sandbox-runtime\.service: Main process exited, code=killed, status=9/KILL$",
         log, re.M,
@@ -1632,7 +1661,8 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
         raise EvidenceError(f"the {name} stager did not stage and unstage the provider: {report}; "
                             f"stderr: {evidence.text(f'{base}/stage-stderr').strip()[:400]!r}")
     binary = fields[1]
-    if evidence.line(f"{base}/start-status") != "0" or evidence.line(f"{base}/stop-status") != "0":
+    started = (evidence.root / base / "runtime-log").exists()
+    if not started or evidence.line(f"{base}/start-status") != "0" or evidence.line(f"{base}/stop-status") != "0":
         log = evidence.text(f"{base}/runtime-log") if (evidence.root / base / "runtime-log").exists() else ""
         start_journal = evidence.text(f"{base}/start-journal") \
             if (evidence.root / base / "start-journal").exists() else ""

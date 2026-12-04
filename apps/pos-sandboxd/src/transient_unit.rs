@@ -656,6 +656,7 @@ fn tail_properties(
     descriptors: Vec<(OwnedFd, String)>,
     service_limits: &SystemdServiceLimits,
     invocation: &LauncherInvocation,
+    terminal_hold: Vec<SystemdTransientUnitProperty>,
     stdio: UnitStdio,
 ) -> Vec<SystemdTransientUnitProperty> {
     let standard = |kind, descriptor| {
@@ -682,6 +683,7 @@ fn tail_properties(
             SystemdTransientUnitValue::ExecCommands(invocation.exec_start()),
         ),
     ];
+    properties.extend(terminal_hold);
     properties.extend([
         standard(
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
@@ -699,9 +701,12 @@ fn tail_properties(
     properties
 }
 
-/// The stop-post helper command and timeout submitted for the terminal-hold profile.
-fn terminal_hold_properties() -> [SystemdTransientUnitProperty; 2] {
-    [
+/// The stop-post helper command and timeout the terminal-hold profile submits; none otherwise.
+fn terminal_hold_properties(profile: AttemptEvidenceProfile) -> Vec<SystemdTransientUnitProperty> {
+    if profile != AttemptEvidenceProfile::SystemdTerminalHold {
+        return Vec::new();
+    }
+    vec![
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
             SystemdTransientUnitValue::ExecCommands(vec![
@@ -1114,11 +1119,9 @@ impl TransientUnitRequest {
             descriptors,
             service_limits,
             &invocation,
+            terminal_hold_properties(profile),
             stdio,
         ));
-        if profile == AttemptEvidenceProfile::SystemdTerminalHold {
-            properties.extend(terminal_hold_properties());
-        }
         Self {
             properties,
             system_call_filter,

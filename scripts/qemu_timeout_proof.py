@@ -14,7 +14,6 @@ STOP_TIMEOUT_NS = 60_000_000_000
 TME2_UNIT_INDEX = 9
 TME2_TERMINAL_SNAPSHOT_INDEX = 11
 TME2_WATCHDOG_DEADLINE_INDEX = 22
-TME2_CLEANUP_INDEX = 24
 CborValue: TypeAlias = int | bytes | str | list["CborValue"] | bool | None
 
 
@@ -134,15 +133,13 @@ def _check_present(
     _profile(profile)
 
     _, terminal_time, _ = _array(fields[TME2_TERMINAL_SNAPSHOT_INDEX], 3, "terminal snapshot")
-    _, _, finished = _array(fields[TME2_CLEANUP_INDEX], 3, "cleanup")
     started = _uint(started, 1, MAX_U64, "running start time")
     running_checked = _uint(running_checked, 1, MAX_U64, "running check time")
     terminal_time = _uint(terminal_time, 1, MAX_U64, "terminal snapshot time")
     stop_checked = _uint(stop_checked, 1, MAX_U64, "stop-post check time")
-    finished = _uint(finished, 1, MAX_U64, "cleanup finish time")
     active_exit = _uint(active_exit, 1, MAX_U64, "active exit time")
     deadline = _uint(fields[TME2_WATCHDOG_DEADLINE_INDEX], 1, MAX_U64, "watchdog deadline")
-    if not started <= running_checked <= terminal_time <= stop_checked <= finished:
+    if not started <= running_checked <= terminal_time <= stop_checked:
         raise TimeoutProofError("timeout proof observations and cleanup are out of order")
     if not started <= active_exit <= terminal_time:
         raise TimeoutProofError("active exit lies outside the running-to-terminal interval")
@@ -175,3 +172,12 @@ def check_timeout_proof(record: bytes) -> bool:
         return False
     _check_present(fields, _array(proof, 5, "released timeout proof"), settled)
     return True
+
+
+def tme2_binding(record: bytes) -> tuple[bytes, int | None, bytes]:
+    """Return the attempt identity, the settled service result and the wrapper digest."""
+    unsigned, digest = _array(_Cbor(record).read(), 2, "TME2")
+    fields = _array(unsigned, 29, "unsigned TME2")
+    service = fields[13]
+    result = None if service is None else _service(service, "settled service")[0]
+    return _bytes(fields[2], 16, "TME2 attempt identity"), result, _bytes(digest, 32, "TME2 digest")

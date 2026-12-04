@@ -119,9 +119,10 @@ let
     meta.mainProgram = "pos-sandboxd";
   };
 
-  # The canonical SPI1 file of the staged provider installation: R11 §11
-  # SPI1-A (256 attempt slots, the key file runtime-attestation.ed25519), as
-  # the provider's own tests read it.
+  # The canonical SPI1 file of the staged provider installation: 256 attempt
+  # slots, the key file runtime-attestation.ed25519 and the watchdog budgets
+  # 4000, 4250, 4500, 4750 and 5000 ms. The budgets are the QEMU guest's own;
+  # production uses the vector of the provider's runtime specification.
   spi1 = pkgs.runCommand "piglor-qemu-evidence-spi1" { nativeBuildInputs = [ pkgs.xxd ]; } ''
     printf '%s' 828764535049310184440a5800001650fd7069676c6f72000000000000000000187782440a59fffc199c401a4000000085190fa019109a19119419128e191388781b72756e74696d652d6174746573746174696f6e2e6564323535313958207f86cb86496e0965d97e3ead459b5d67e6d01755b5936ba844d5e66240a15e54 \
       | xxd -r -p >"$out"

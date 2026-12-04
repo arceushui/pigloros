@@ -71,11 +71,11 @@ const EXPECTED_PROPERTY_NAMES: [&str; 54] = [
     "ExtraFileDescriptors",
     "TemporaryFileSystem",
     "ExecStart",
+    "ExecStopPost",
+    "TimeoutStopUSec",
     "StandardInputFileDescriptor",
     "StandardOutputFileDescriptor",
     "StandardErrorFileDescriptor",
-    "ExecStopPost",
-    "TimeoutStopUSec",
 ];
 
 #[test]

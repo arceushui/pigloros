@@ -236,12 +236,17 @@ Each `qemu-closure-evidence-<architecture>-<sha>-<attempt>` artifact uses
 
 - that commit, `git rev-parse HEAD`, the pull request head and the merge
   commit's two parents (the second must be the pull request head);
-- the SHA-256 of the checker, the producer script, the flake files, the module,
-  the guest, the collector and the certificate.
+- the SHA-256 of the checker, the timeout proof oracle, the producer script, the
+  QMP KVM query script, the flake files, the module, the guest, the collector and
+  the certificate.
 
 The checker verifies these against its own checkout, so re-checking an artifact
 needs the repository at the tested commit. It puts its own SHA-256 in
 `checker-verdict.json`. `SHA256SUMS` hashes every file.
+
+The guest's SPI1 file sets the five watchdog budgets 4000, 4250, 4500, 4750 and
+5000 ms. That is a QEMU-only budget that fits the emulated guest's timing;
+production uses the vector in the provider's runtime specification.
 
 The manifest has no signed provenance, such as a Sigstore attestation. The
 workflow runs with `contents: read` only, and attestations need

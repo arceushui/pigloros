@@ -3483,4 +3483,21 @@ mod cases {
             assert_eq!(ended.agr1_digest(), None);
         }
     }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn qualification_artifacts_are_exported_only_to_the_given_directory() -> TestResult {
+        let (response, _, _) = crate::RetainedResponse::qualified_input_failure_for_test()
+            .map_err(|error| error.to_string())?;
+        let temp = tempfile::tempdir()?;
+        let response = retention::export_qualification_to(response, None)?;
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        let response = retention::export_qualification_to(response, Some(temp.path()))?;
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        assert!(matches!(
+            retention::export_qualification_to(response, Some(temp.path())),
+            Err(ResponseFault::QualificationArtifact(_))
+        ));
+        Ok(())
+    }
 }

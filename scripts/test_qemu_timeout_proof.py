@@ -8,6 +8,7 @@ from qemu_timeout_proof import (
     CborValue,
     TimeoutProofError,
     check_timeout_proof,
+    tme2_binding,
 )
 
 
@@ -139,7 +140,9 @@ def timeout_fields() -> list[CborValue]:
     return fields
 
 
-def record(changes: dict[tuple[int, ...], CborValue] | None = None) -> bytes:
+def record(
+    changes: dict[tuple[int, ...], CborValue] | None = None, digest: bytes = bytes(32)
+) -> bytes:
     fields = timeout_fields()
     for path, value in (changes or {}).items():
         target = fields
@@ -148,7 +151,7 @@ def record(changes: dict[tuple[int, ...], CborValue] | None = None) -> bytes:
             assert isinstance(child, list)
             target = child
         target[path[-1]] = value
-    return encode([fields, bytes(32)])
+    return encode([fields, digest])
 
 
 class TimeoutProofTests(unittest.TestCase):
@@ -199,19 +202,27 @@ class TimeoutProofTests(unittest.TestCase):
 
     def test_each_temporal_constraint_is_enforced(self):
         cases = (
-            (PROOF_STOP_POST_CHECKED_AT_PATH, RUNNING_START + STOP_WINDOW),
-            (PROOF_RUNNING_CHECKED_AT_PATH, RUNNING_START - 1),
-            (PROOF_RUNNING_CHECKED_AT_PATH, TERMINAL_TIME + 1),
-            (PROOF_STOP_POST_CHECKED_AT_PATH, TERMINAL_TIME - 1),
-            (CLEANUP_FINISHED_PATH, STOP_CHECKED - 1),
-            (PROOF_ACTIVE_EXIT_PATH, RUNNING_START - 1),
-            (PROOF_ACTIVE_EXIT_PATH, TERMINAL_TIME + 1),
-            (PROOF_ACTIVE_EXIT_PATH, ACTIVE_EXIT - 1),
-            (WATCHDOG_DEADLINE_PATH, 0),
+            ({PROOF_STOP_POST_CHECKED_AT_PATH: RUNNING_START + STOP_WINDOW}, "stop timeout"),
+            ({PROOF_RUNNING_CHECKED_AT_PATH: RUNNING_START - 1}, "out of order"),
+            ({PROOF_RUNNING_CHECKED_AT_PATH: TERMINAL_TIME + 1}, "out of order"),
+            ({PROOF_STOP_POST_CHECKED_AT_PATH: TERMINAL_TIME - 1}, "out of order"),
+            (
+                {PROOF_ACTIVE_EXIT_PATH: RUNNING_START - 1, WATCHDOG_DEADLINE_PATH: RUNNING_START},
+                "running-to-terminal",
+            ),
+            ({PROOF_ACTIVE_EXIT_PATH: TERMINAL_TIME + 1}, "running-to-terminal"),
+            ({PROOF_ACTIVE_EXIT_PATH: ACTIVE_EXIT - 1}, "corroborate"),
+            ({WATCHDOG_DEADLINE_PATH: 0}, "watchdog deadline"),
         )
-        for path, value in cases:
-            with self.subTest(path=path, value=value), self.assertRaises(TimeoutProofError):
-                check_timeout_proof(record({path: value}))
+        for changes, message in cases:
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                TimeoutProofError, message
+            ):
+                check_timeout_proof(record(changes))
+
+    def test_cleanup_may_finish_before_the_stop_post_observation(self):
+        self.assertTrue(check_timeout_proof(record({CLEANUP_FINISHED_PATH: STOP_CHECKED - 1})))
+        self.assertTrue(check_timeout_proof(record({CLEANUP_FINISHED_PATH: 1})))
 
     def test_timeout_before_the_watchdog_deadline_is_rejected(self):
         with self.assertRaisesRegex(TimeoutProofError, "watchdog deadline"):
@@ -220,7 +231,7 @@ class TimeoutProofTests(unittest.TestCase):
             }))
 
     def test_deadline_corroboration_rejects_unsigned_addition_overflow(self):
-        with self.assertRaisesRegex(TimeoutProofError, "watchdog deadline"):
+        with self.assertRaisesRegex(TimeoutProofError, "corroborate"):
             check_timeout_proof(record({
                 PROOF_RUNNING_STARTED_AT_PATH: MAX_U64 - 5,
                 PROOF_RUNNING_CHECKED_AT_PATH: MAX_U64 - 4,
@@ -230,6 +241,20 @@ class TimeoutProofTests(unittest.TestCase):
                 CLEANUP_FINISHED_PATH: MAX_U64,
                 WATCHDOG_DEADLINE_PATH: MAX_U64,
             }))
+
+    def test_binding_reads_the_attempt_service_result_and_digest(self):
+        digest = bytes(range(32))
+        self.assertEqual(
+            tme2_binding(record({(2,): INVOCATION}, digest)), (INVOCATION, 3, digest)
+        )
+        self.assertEqual(
+            tme2_binding(record({SERVICE_FACTS_PATH: None}))[1], None
+        )
+        for changes in ({(2,): b"short"}, {SERVICE_FACTS_PATH: [11, 0, 0]}):
+            with self.subTest(changes=changes), self.assertRaises(TimeoutProofError):
+                tme2_binding(record(changes))
+        with self.assertRaises(TimeoutProofError):
+            tme2_binding(encode([timeout_fields(), bytes(31)]))
 
     def test_decoder_refuses_invalid_or_unbounded_cbor(self):
         encoded = record()

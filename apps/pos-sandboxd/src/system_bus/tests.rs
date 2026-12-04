@@ -83,11 +83,11 @@ const EXPECTED_PROPERTY_SHAPE: [(&str, &str); 54] = [
     ("ExtraFileDescriptors", "a(hs)"),
     ("TemporaryFileSystem", "a(ss)"),
     ("ExecStart", "a(sasb)"),
+    ("ExecStopPost", "a(sasb)"),
+    ("TimeoutStopUSec", "t"),
     ("StandardInputFileDescriptor", "h"),
     ("StandardOutputFileDescriptor", "h"),
     ("StandardErrorFileDescriptor", "h"),
-    ("ExecStopPost", "a(sasb)"),
-    ("TimeoutStopUSec", "t"),
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]

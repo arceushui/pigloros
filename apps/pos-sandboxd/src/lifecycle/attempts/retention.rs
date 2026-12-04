@@ -344,11 +344,20 @@ impl<I> AttemptLifecycle<I> {
 
 #[cfg(feature = "test-support")]
 fn export_qualification(response: RetainedResponse) -> Result<RetainedResponse, ResponseFault> {
-    if crate::QUALIFY_TERMINAL_EVIDENCE {
+    let directory = crate::QUALIFY_TERMINAL_EVIDENCE.then_some(std::path::Path::new(
+        crate::TERMINAL_QUALIFICATION_DIRECTORY,
+    ));
+    export_qualification_to(response, directory)
+}
+
+#[cfg(feature = "test-support")]
+pub(super) fn export_qualification_to(
+    response: RetainedResponse,
+    directory: Option<&std::path::Path>,
+) -> Result<RetainedResponse, ResponseFault> {
+    if let Some(directory) = directory {
         response
-            .export_qualification(std::path::Path::new(
-                crate::TERMINAL_QUALIFICATION_DIRECTORY,
-            ))
+            .export_qualification(directory)
             .map_err(ResponseFault::QualificationArtifact)?;
     }
     Ok(response)

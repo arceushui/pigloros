@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use zbus::{fdo, OwnedObjectPath};
@@ -21,6 +21,8 @@ use zbus::{fdo, OwnedObjectPath};
 const UNIT: &str = "/org/freedesktop/systemd1/unit/capture";
 const ACTIVATED_MICROS: u64 = 1_234_567;
 pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
+pub(crate) const EXIT_CODE: u8 = 1;
+pub(crate) const SIGNALLED: u8 = 2;
 
 #[derive(Default)]
 struct Manager {
@@ -31,6 +33,7 @@ struct Manager {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
+    stall_main_kill: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
     unpin_calls: Arc<AtomicUsize>,
@@ -74,6 +77,9 @@ impl Manager {
             "main" => {
                 self.main_kill_calls.fetch_add(1, Ordering::AcqRel);
                 self.main_kill_attempted.notify_one();
+                if self.stall_main_kill.load(Ordering::Acquire) {
+                    std::future::pending::<()>().await;
+                }
                 if self.fail_main_kill.load(Ordering::Acquire) {
                     self.main_kill_failed.notify_one();
                     Err(fdo::Error::Failed("injected main kill failure".to_owned()))
@@ -105,6 +111,7 @@ struct Phase {
     settled: Arc<AtomicBool>,
     active_exit: Option<Arc<AtomicU64>>,
     timeout_after_settle: Arc<AtomicBool>,
+    exit_kind: Arc<AtomicU8>,
 }
 
 impl Phase {
@@ -261,13 +268,18 @@ impl Service {
         if self.timed_out() {
             "timeout".to_owned()
         } else {
-            "success".to_owned()
+            let result = match self.phase.exit_kind.load(Ordering::Acquire) {
+                EXIT_CODE => "exit-code",
+                SIGNALLED => "signal",
+                _ => "success",
+            };
+            result.to_owned()
         }
     }
 
     #[zbus(property, name = "ExecMainCode")]
     fn exec_main_code(&self) -> i32 {
-        if self.timed_out() {
+        if self.timed_out() || self.phase.exit_kind.load(Ordering::Acquire) == SIGNALLED {
             2
         } else {
             1
@@ -279,7 +291,11 @@ impl Service {
         if self.timed_out() {
             15
         } else {
-            0
+            match self.phase.exit_kind.load(Ordering::Acquire) {
+                EXIT_CODE => 1,
+                SIGNALLED => 9,
+                _ => 0,
+            }
         }
     }
 
@@ -406,6 +422,7 @@ pub(crate) struct FixtureProcesses {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
+    stall_main_kill: Arc<AtomicBool>,
     phase: Phase,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
@@ -473,21 +490,34 @@ impl FixtureProcesses {
         self.finish_after_retirement(false, limit).await
     }
 
+    pub(crate) async fn await_failed_kill_fallback(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, async {
+            self.main_kill_attempted.notified().await;
+            self.main_kill_failed.notified().await;
+            self.stopped.notified().await;
+        })
+        .await
+        .map_err(std::io::Error::other)
+    }
+
     pub(crate) async fn exit_payload_after_failed_kill(
         &mut self,
         limit: Duration,
     ) -> std::io::Result<()> {
-        tokio::time::timeout(limit, async {
-            self.main_kill_attempted.notified().await;
-            self.main_kill_failed.notified().await;
-        })
-        .await
-        .map_err(std::io::Error::other)?;
+        self.await_failed_kill_fallback(limit).await?;
         self.finish_after_retirement(false, limit).await
     }
 
     pub(crate) fn fail_main_kill(&self) {
         self.fail_main_kill.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stall_main_kill(&self) {
+        self.stall_main_kill.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn exit_with(&self, kind: u8) {
+        self.phase.exit_kind.store(kind, Ordering::Release);
     }
 
     pub(crate) fn main_kill_calls(&self) -> usize {
@@ -658,6 +688,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let main_kill_failed = Arc::clone(&peer.main_kill_failed);
     let main_kill_calls = Arc::clone(&peer.main_kill_calls);
     let fail_main_kill = Arc::clone(&peer.fail_main_kill);
+    let stall_main_kill = Arc::clone(&peer.stall_main_kill);
     let stopped = Arc::clone(&peer.stopped);
     let stop_calls = Arc::clone(&peer.stop_calls);
     let unpin_calls = Arc::clone(&peer.unpin_calls);
@@ -665,6 +696,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
         settled: Arc::new(AtomicBool::new(false)),
         active_exit: runtime_timeout.then(|| Arc::new(AtomicU64::new(0))),
         timeout_after_settle: Arc::new(AtomicBool::new(false)),
+        exit_kind: Arc::new(AtomicU8::new(0)),
     };
     let unit = Unit {
         activated_micros: ACTIVATED_MICROS,
@@ -731,6 +763,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             main_kill_failed,
             main_kill_calls,
             fail_main_kill,
+            stall_main_kill,
             phase,
             stopped,
             stop_calls,
@@ -1005,5 +1038,50 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
     ));
     std::fs::write(processes.cgroup_file("cgroup.events"), b"populated 0\n")?;
     prove_empty(&cgroup, cutoff).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_helper_lease_requires_the_released_invocation_cgroup_and_unit() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let cgroup = cgroup.invoked([0x44; 16]);
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await,
+        Err(TerminalCaptureError::ReleasedInvocation)
+    ));
+    let other_root = tempfile::tempdir()?;
+    let other_cgroup =
+        cgroup_fixture(other_root.path(), processes.helper.0.id(), &started)?.invoked(INVOCATION);
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &other_cgroup, &attempt, &release, cutoff)
+            .await,
+        Err(TerminalCaptureError::ReleasedInvocation)
+    ));
+    let other_unit = SystemdVerifiedStart::for_test(
+        TransientServiceUnitName::from_attempt_id([0x42; 16])?,
+        UNIT,
+    )?;
+    let cgroup = cgroup.invoked(INVOCATION);
+    assert!(matches!(
+        manager
+            .terminal_helper(&other_unit, &cgroup, &attempt, &release, cutoff)
+            .await,
+        Err(TerminalCaptureError::ReleasedInvocation)
+    ));
+    assert!(manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await?
+        .is_none());
     Ok(())
 }

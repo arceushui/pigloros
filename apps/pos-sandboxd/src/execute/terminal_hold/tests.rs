@@ -6,14 +6,14 @@ use super::super::{recheck_and_open, AttemptCancel, Bounds};
 use super::*;
 use crate::terminal_capture::custody_tests::{
     terminal_fixture, terminal_fixture_with_delayed_helper_exec,
-    terminal_fixture_without_payload_pidfd, TerminalFixture, INVOCATION,
+    terminal_fixture_without_payload_pidfd, TerminalFixture, EXIT_CODE, INVOCATION, SIGNALLED,
 };
-use crate::test_fixtures::{capture_store, checked_root, LoopbackConnector, TestResult, ATTEMPT};
+use crate::test_fixtures::{capture_store, checked_root, TestResult, ATTEMPT, REQUEST};
 use crate::{
     ActiveAttempt, AdmittedAttempt, AttemptCgroupError, AttemptLimitEventSource, ReleaseResources,
     SystemdUnitResultError, TerminalServiceError,
 };
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -22,6 +22,7 @@ use std::sync::{
 
 const LIMIT: Duration = Duration::from_secs(10);
 const GRACE: Duration = Duration::from_secs(6);
+const PAUSED_LIMIT: Duration = Duration::from_mins(2);
 
 #[derive(Clone, Copy)]
 enum Finish {
@@ -42,6 +43,18 @@ enum Finish {
     CancelledLocalProtocolFailure,
     WatchdogKill,
     WatchdogKillFails,
+    WatchdogKillStalls,
+    CancelledAfterFailedWatchdogKill,
+    LocalServeFailure,
+    NonzeroExit,
+    Signalled,
+}
+
+#[derive(Clone, Copy)]
+enum MainKill {
+    Acknowledged,
+    Fails,
+    Stalls,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +70,8 @@ enum ServiceMode {
     TimeoutAfterCapture,
     RuntimeTimeoutWithWitness,
     RuntimeTimeoutWithoutWitness,
+    NonzeroExit,
+    Signalled,
 }
 
 impl ServiceMode {
@@ -80,6 +95,8 @@ enum ProcessObservation {
     ProtocolFailureKill,
     MainProcessKill,
     IndependentExitAfterKillFailure,
+    CancelAfterFailedKillFallback,
+    Untouched,
     Escalate {
         wait_for_stop: bool,
         start_helper_during_kill: bool,
@@ -90,8 +107,8 @@ impl ProcessObservation {
     const fn expects_stop_call(self) -> bool {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
-            Self::ProtocolFailureKill | Self::MainProcessKill => false,
-            Self::IndependentExitAfterKillFailure => true,
+            Self::ProtocolFailureKill | Self::MainProcessKill | Self::Untouched => false,
+            Self::IndependentExitAfterKillFailure | Self::CancelAfterFailedKillFallback => true,
             Self::Escalate { wait_for_stop, .. } => wait_for_stop,
         }
     }
@@ -108,6 +125,7 @@ enum CaptureObservation {
 enum NetworkObservation {
     None,
     LocalProtocolFailure,
+    LocalServeFailure,
 }
 
 #[derive(Clone, Copy)]
@@ -115,7 +133,7 @@ struct FinishScenario {
     fixture: FixtureMode,
     service: ServiceMode,
     cancel_before_capture: bool,
-    fail_main_kill: bool,
+    main_kill: MainKill,
     hide_stop_post_helper: bool,
     processes: ProcessObservation,
     capture: CaptureObservation,
@@ -127,12 +145,50 @@ impl FinishScenario {
         fixture: FixtureMode::Standard,
         service: ServiceMode::Success,
         cancel_before_capture: false,
-        fail_main_kill: false,
+        main_kill: MainKill::Acknowledged,
         hide_stop_post_helper: false,
         processes: ProcessObservation::RetirePayload { await_stop: false },
         capture: CaptureObservation::None,
         network: NetworkObservation::None,
     };
+
+    const fn for_late_finish(finish: Finish) -> Self {
+        match finish {
+            Finish::WatchdogKill => Self {
+                processes: ProcessObservation::MainProcessKill,
+                ..Self::STANDARD
+            },
+            Finish::WatchdogKillFails => Self {
+                main_kill: MainKill::Fails,
+                processes: ProcessObservation::IndependentExitAfterKillFailure,
+                ..Self::STANDARD
+            },
+            Finish::WatchdogKillStalls => Self {
+                main_kill: MainKill::Stalls,
+                processes: ProcessObservation::Untouched,
+                ..Self::STANDARD
+            },
+            Finish::CancelledAfterFailedWatchdogKill => Self {
+                main_kill: MainKill::Fails,
+                processes: ProcessObservation::CancelAfterFailedKillFallback,
+                ..Self::STANDARD
+            },
+            Finish::LocalServeFailure => Self {
+                network: NetworkObservation::LocalServeFailure,
+                processes: ProcessObservation::Untouched,
+                ..Self::STANDARD
+            },
+            Finish::NonzeroExit => Self {
+                service: ServiceMode::NonzeroExit,
+                ..Self::STANDARD
+            },
+            Finish::Signalled => Self {
+                service: ServiceMode::Signalled,
+                ..Self::STANDARD
+            },
+            _ => Self::STANDARD,
+        }
+    }
 
     const fn for_finish(finish: Finish) -> Self {
         match finish {
@@ -214,7 +270,7 @@ impl FinishScenario {
             Finish::LocalProtocolFailureKillFails => Self {
                 network: NetworkObservation::LocalProtocolFailure,
                 processes: ProcessObservation::IndependentExitAfterKillFailure,
-                fail_main_kill: true,
+                main_kill: MainKill::Fails,
                 ..Self::STANDARD
             },
             Finish::CancelledLocalProtocolFailure => Self {
@@ -223,15 +279,7 @@ impl FinishScenario {
                 cancel_before_capture: true,
                 ..Self::STANDARD
             },
-            Finish::WatchdogKill => Self {
-                processes: ProcessObservation::MainProcessKill,
-                ..Self::STANDARD
-            },
-            Finish::WatchdogKillFails => Self {
-                fail_main_kill: true,
-                processes: ProcessObservation::IndependentExitAfterKillFailure,
-                ..Self::STANDARD
-            },
+            late => Self::for_late_finish(late),
         }
     }
 }
@@ -243,18 +291,61 @@ fn local_attempt(attempt: &AdmittedAttempt) -> TestResult<AdmittedAttempt> {
     )
 }
 
-fn network_bound(observation: NetworkObservation) -> TestResult<Bound<LoopbackConnector>> {
+struct TestConnector {
+    panics: bool,
+}
+
+impl crate::NetworkReadback for TestConnector {
+    fn readback(
+        &self,
+        _deadline: std::time::Instant,
+    ) -> Result<pos_reference::sandbox_provider_protocol::LocalNetworkReadback, crate::ReadbackError>
+    {
+        Err(crate::ReadbackError::Transport)
+    }
+}
+
+impl crate::RemoveNetwork for TestConnector {
+    fn remove(&mut self) -> Result<(), crate::NetworkRemovalFailure> {
+        Ok(())
+    }
+}
+
+impl NetworkEndpointConnector for TestConnector {
+    fn connect(
+        &mut self,
+        endpoint: std::net::SocketAddr,
+        timeout: Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        if self.panics {
+            std::panic::resume_unwind(Box::new("the connector failed"));
+        }
+        std::net::TcpStream::connect_timeout(&endpoint, timeout)
+    }
+}
+
+fn network_bound(observation: NetworkObservation) -> TestResult<Bound<TestConnector>> {
+    let panics = matches!(observation, NetworkObservation::LocalServeFailure);
     match observation {
         NetworkObservation::None => Ok(Bound::None),
-        NetworkObservation::LocalProtocolFailure => {
+        NetworkObservation::LocalProtocolFailure | NetworkObservation::LocalServeFailure => {
+            let plan = crate::test_fixtures::plan()?;
             let (adapter, binding, connector) = crate::test_fixtures::bound_proxy(
-                crate::test_fixtures::plan()?,
+                plan.clone(),
                 std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
-                LoopbackConnector,
+                TestConnector { panics },
             )?;
             let mut adapter = UnixStream::from(OwnedFd::from(adapter));
-            adapter.write_all(&[0, 0, 0, 0])?;
-            drop(adapter);
+            if panics {
+                pos_reference::sandbox_provider_protocol::NetworkExchangeRequest::new(
+                    &plan, REQUEST,
+                )?
+                .write_to(&mut adapter)?;
+                std::thread::spawn(move || adapter.read_to_end(&mut Vec::new()));
+            } else {
+                adapter.write_all(&[0, 0, 0, 0])?;
+                drop(adapter);
+            }
             Ok(Bound::Local(Box::new(binding), connector))
         }
     }
@@ -276,10 +367,12 @@ struct SupervisorRun {
 async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestResult<SupervisorRun> {
     let scenario = FinishScenario::for_finish(finish);
     let mut fixture = fixture_for(scenario, settled_invocation).await?;
-    if scenario.fail_main_kill {
-        fixture.processes.fail_main_kill();
+    match scenario.main_kill {
+        MainKill::Acknowledged => {}
+        MainKill::Fails => fixture.processes.fail_main_kill(),
+        MainKill::Stalls => fixture.processes.stall_main_kill(),
     }
-    if matches!(scenario.network, NetworkObservation::LocalProtocolFailure) {
+    if !matches!(scenario.network, NetworkObservation::None) {
         fixture.attempt = local_attempt(&fixture.attempt)?;
     }
     let TerminalFixture {
@@ -332,7 +425,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         store,
         bounds: Bounds {
             deadline,
-            call: Duration::from_secs(1),
+            call: call_limit(finish),
         },
         cancel: signal,
         channels,
@@ -342,8 +435,8 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     let started_at = Instant::now();
     let (execution, stop_seen, observation) = tokio::join!(
         Box::pin(manager.supervise_terminal_hold(released, release, cleanup)),
-        observe_processes(scenario.processes, &mut processes),
-        observe_capture(scenario.capture, cancel, control_pid_reads, result_gate),
+        observe_processes(scenario.processes, &mut processes, &cancel),
+        observe_capture(scenario.capture, &cancel, control_pid_reads, result_gate),
     );
     observation?;
     if scenario.processes.expects_stop_call() {
@@ -370,10 +463,24 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     })
 }
 
+fn call_limit(finish: Finish) -> Duration {
+    if matches!(finish, Finish::WatchdogKillStalls) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
 fn attempt_limit(finish: Finish) -> Duration {
     if matches!(finish, Finish::HelperTimeout) {
         Duration::from_secs(2)
-    } else if matches!(finish, Finish::WatchdogKill | Finish::WatchdogKillFails) {
+    } else if matches!(
+        finish,
+        Finish::WatchdogKill
+            | Finish::WatchdogKillFails
+            | Finish::WatchdogKillStalls
+            | Finish::CancelledAfterFailedWatchdogKill
+    ) {
         Duration::from_millis(100)
     } else {
         LIMIT
@@ -406,14 +513,28 @@ async fn fixture_for(
     if matches!(scenario.service, ServiceMode::TimeoutAfterCapture) {
         fixture.processes.timeout_after_settle();
     }
+    match scenario.service {
+        ServiceMode::NonzeroExit => fixture.processes.exit_with(EXIT_CODE),
+        ServiceMode::Signalled => fixture.processes.exit_with(SIGNALLED),
+        _ => {}
+    }
     Ok(fixture)
 }
 
 async fn observe_processes(
     observation: ProcessObservation,
     processes: &mut crate::terminal_capture::custody_tests::FixtureProcesses,
+    cancel: &AttemptCancel,
 ) -> std::io::Result<Option<Instant>> {
     match observation {
+        ProcessObservation::Untouched => Ok(None),
+        ProcessObservation::CancelAfterFailedKillFallback => {
+            processes.await_failed_kill_fallback(LIMIT).await?;
+            cancel.cancel(CancelSource::CancelRequest);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            processes.finish_after_retirement(false, LIMIT).await?;
+            Ok(None)
+        }
         ProcessObservation::RetirePayload { await_stop } => processes
             .finish_after_retirement(await_stop, LIMIT)
             .await
@@ -440,7 +561,7 @@ async fn observe_processes(
 
 async fn observe_capture(
     observation: CaptureObservation,
-    cancel: AttemptCancel,
+    cancel: &AttemptCancel,
     control_pid_reads: Arc<AtomicUsize>,
     result_gate: Arc<crate::terminal_capture::custody_tests::SettledResultGate>,
 ) -> std::io::Result<()> {
@@ -515,7 +636,7 @@ async fn a_local_protocol_failure_kills_main_and_keeps_terminal_capture() -> Tes
 }
 
 #[tokio::test]
-async fn a_failed_local_protocol_kill_is_reported_with_terminal_capture() -> TestResult {
+async fn a_failed_local_protocol_kill_falls_back_before_the_payload_exits() -> TestResult {
     let run = Box::pin(run_supervisor(
         Finish::LocalProtocolFailureKillFails,
         INVOCATION,
@@ -620,6 +741,7 @@ async fn a_settled_result_from_another_invocation_yields_no_terminal_evidence() 
     let Err(failure) = run.execution else {
         return Err("another invocation cannot settle the attempt".into());
     };
+    assert_eq!(failure.unit, UnitState::KillFailed);
     let ExecuteError::TerminalCapture(error) = failure.error else {
         return Err("the qualified owner did not reject the terminal capture".into());
     };
@@ -786,7 +908,8 @@ async fn cancellation_after_capture_entry_keeps_terminal_custody() -> TestResult
 }
 
 #[tokio::test]
-async fn a_successful_payload_with_a_helper_that_never_execs_is_drained() -> TestResult {
+async fn a_successful_payload_with_a_helper_that_never_execs_forfeits_capture_and_kills_the_cgroup(
+) -> TestResult {
     let run = Box::pin(run_supervisor(Finish::HelperTimeout, INVOCATION)).await?;
     assert!(run.cgroup_killed);
     assert!(run.cgroup_empty);
@@ -816,10 +939,11 @@ async fn a_stop_phase_timeout_first_seen_after_capture_fails_closed() -> TestRes
     ))
     .await?;
     assert!(run.cgroup_empty);
-    assert!(!run.cgroup_killed);
+    assert!(run.cgroup_killed);
     let Err(failure) = run.execution else {
         return Err("a changed stop-phase result cannot produce terminal evidence".into());
     };
+    assert_eq!(failure.unit, UnitState::KillFailed);
     let ExecuteError::TerminalCapture(error) = failure.error else {
         return Err("the owner did not reject the changed stop-phase result".into());
     };
@@ -887,6 +1011,7 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
     let enforcement = Instant::now() + Duration::from_secs(26);
     let cancel = AttemptCancel::new();
     let (_proxy_failure, proxy_failed) = tokio::sync::watch::channel(false);
+    let (_kill_failure, kill_failed) = tokio::sync::watch::channel(false);
     let owner = TerminalOwner {
         manager: &manager,
         started: &started,
@@ -895,6 +1020,7 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
         release: &release,
         cancel: cancel.signal(),
         proxy_failed,
+        kill_failed,
         cleanup_budget: CleanupBudget::new(
             Duration::from_secs(4),
             Duration::from_millis(4_250),
@@ -906,9 +1032,9 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
         call: Duration::from_secs(1),
         running: Some(release_witness),
     };
-    let start_stop_post = async { processes.finish_after_main_kill(LIMIT).await };
+    let start_stop_post = async { processes.finish_after_main_kill(PAUSED_LIMIT).await };
     let release_control_pid = async {
-        control_pid_gate.wait_until_entered(LIMIT).await?;
+        control_pid_gate.wait_until_entered(PAUSED_LIMIT).await?;
         tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
         control_pid_gate.release();
         Ok::<_, std::io::Error>(())
@@ -956,5 +1082,92 @@ async fn a_settled_timeout_without_a_running_witness_cannot_produce_terminal_evi
     assert!(evidence.release().release().is_some());
     assert!(evidence.terminal().is_none());
     assert!(!run.unpinned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_watchdog_kill_is_bounded_by_the_helper_schedule() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::WatchdogKillStalls, INVOCATION)).await?;
+    assert_eq!(run.main_kill_calls, 1);
+    assert!(run.completed_at < run.started_at + Duration::from_secs(8));
+    assert!(run.cgroup_killed);
+    let Err(failure) = run.execution else {
+        return Err("a stalled kill cannot produce terminal evidence".into());
+    };
+    assert_eq!(failure.unit, UnitState::KillFailed);
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not fail closed on the stalled kill".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::Deadline)
+    ));
+    assert!(failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal()
+        .is_none());
+    assert!(!run.unpinned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_after_an_unacknowledged_watchdog_kill_sends_no_further_stop() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        Finish::CancelledAfterFailedWatchdogKill,
+        INVOCATION,
+    ))
+    .await?;
+    assert_eq!(run.stop_calls, 1);
+    assert_eq!(run.main_kill_calls, 1);
+    assert!(run.unpinned);
+    let execution = run.execution?;
+    assert_eq!(
+        execution.ending,
+        AttemptEnding::Cancelled {
+            watchdog: Some(false)
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_local_proxy_forfeits_capture_and_kills_the_unit() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::LocalServeFailure, INVOCATION)).await?;
+    assert!(run.cgroup_killed);
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err("a failed proxy cannot produce terminal evidence".into());
+    };
+    assert_eq!(failure.unit, UnitState::KillFailed);
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not report the proxy failure".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::ProxyFailed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_nonzero_exit_and_a_signal_are_settled_through_the_owner() -> TestResult {
+    for (finish, result) in [
+        (Finish::NonzeroExit, SystemdServiceResult::ExitCode),
+        (Finish::Signalled, SystemdServiceResult::Signal),
+    ] {
+        let run = Box::pin(run_supervisor(finish, INVOCATION)).await?;
+        assert!(run.cgroup_empty);
+        assert!(!run.cgroup_killed);
+        assert!(run.unpinned);
+        let execution = run.execution?;
+        assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+        let terminal = execution
+            .evidence
+            .terminal()
+            .ok_or("missing terminal evidence")?;
+        let service = terminal.service().as_ref().map_err(ToString::to_string)?;
+        assert_eq!(service.result(), result);
+    }
     Ok(())
 }

@@ -56,6 +56,10 @@ impl TerminalDeadlines {
             .min(self.terminal_ceiling)
     }
 
+    pub(crate) fn abort_cutoff(self, start: Instant, earlier: Instant) -> Instant {
+        self.half_grace_after(start).min(earlier)
+    }
+
     pub(crate) const fn cleanup(self) -> AttemptCleanupDeadlines {
         self.cleanup
     }
@@ -419,6 +423,20 @@ mod tests {
         assert_eq!(
             deadlines.handoff_cutoff(anchor + at(39), anchor + at(50)),
             anchor + at(50)
+        );
+        assert_eq!(
+            runtime_deadlines.abort_cutoff(
+                anchor + Duration::from_millis(950),
+                anchor + Duration::from_secs(3),
+            ),
+            anchor + Duration::from_millis(2_475)
+        );
+        assert_eq!(
+            runtime_deadlines.abort_cutoff(
+                anchor + Duration::from_millis(950),
+                anchor + Duration::from_secs(1)
+            ),
+            anchor + Duration::from_secs(1)
         );
         assert_eq!(
             deadlines.cleanup().shutdown().grace().into_std(),

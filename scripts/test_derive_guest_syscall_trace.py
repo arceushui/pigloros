@@ -120,6 +120,7 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
             self.assertTrue(extras.isdisjoint(others | omitted), architecture)
             listed = names(f"guest-syscalls-{architecture}.txt")
             self.assertEqual(listed, others | extras, architecture)
+            self.assertLessEqual({"clock_nanosleep", "exit_group", "execve"}, listed, architecture)
 
     def test_a_malformed_table_line_fails(self) -> None:
         for line in ["", "12", "12 a b", "x read"]:
