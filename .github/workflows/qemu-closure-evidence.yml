@@ -180,7 +180,7 @@ jobs:
       - name: Publish the hashed evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qemu-closure-evidence-${{ matrix.architecture }}-${{ github.sha }}
+          name: qemu-closure-evidence-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qemu-closure-evidence/
           if-no-files-found: error
           retention-days: 90
@@ -188,7 +188,7 @@ jobs:
         if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qemu-closure-diagnostics-${{ matrix.architecture }}-${{ github.sha }}
+          name: qemu-closure-diagnostics-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qemu-closure-evidence/
           if-no-files-found: ignore
           retention-days: 7

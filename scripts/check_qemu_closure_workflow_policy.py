@@ -30,7 +30,8 @@ RELEASE_ENV = {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.reposit
 KERNEL_CACHE_DIR = '"${RUNNER_TEMP}/qemu-kernel-cache"'
 EVIDENCE = '"${RUNNER_TEMP}/qemu-closure-evidence"'
 # github.sha is the merge commit that the pull_request run actually tests.
-ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}"
+# github.run_attempt keeps artifacts distinct across reruns of that commit.
+ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}"
 # Universal newlines keep the same program across LF and CRLF checkouts. The
 # imported policy modules are pinned too: they supply EXPECTED's headroom step
 # (with the CI stage conditions that module imports) and the graph comparison.
