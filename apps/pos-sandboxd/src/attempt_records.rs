@@ -247,12 +247,11 @@ impl EvidenceFormat {
         &self,
         fields: &TerminationEvidenceFields,
     ) -> Result<TerminationEvidence, SandboxProviderProtocolError> {
-        match self.profile {
-            AttemptEvidenceProfile::Historical => TerminationEvidence::new(fields),
-            AttemptEvidenceProfile::SystemdTerminalHold => {
-                TerminationEvidence::new_systemd(fields, self.timeout)
-            }
-        }
+        crate::evidence_profile::choose(
+            self.profile,
+            || TerminationEvidence::new(fields),
+            || TerminationEvidence::new_systemd(fields, self.timeout),
+        )
     }
 }
 
@@ -464,12 +463,11 @@ fn encode_unrequested(
     fields: &RequestedConfigurationEvidenceFields,
     profile: AttemptEvidenceProfile,
 ) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
-    match profile {
-        AttemptEvidenceProfile::Historical => RequestedConfigurationEvidence::new(fields),
-        AttemptEvidenceProfile::SystemdTerminalHold => {
-            RequestedConfigurationEvidence::new_systemd(fields)
-        }
-    }
+    crate::evidence_profile::choose(
+        profile,
+        || RequestedConfigurationEvidence::new(fields),
+        || RequestedConfigurationEvidence::new_systemd(fields),
+    )
 }
 
 /// The attempt's KOE1: the frozen status-0 record, or a status-1 or

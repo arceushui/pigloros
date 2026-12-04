@@ -103,6 +103,7 @@ pub use evidence::{
     ReadbackFirewallRule, ReadbackPrefix, ReadbackRoute, ReadbackVethEnd,
     RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields, RootMount,
     RuntimeTimeoutProof, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
+    TERMINAL_STOP_TIMEOUT_USEC,
 };
 pub use execution::{
     AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, ExecuteAuthority,

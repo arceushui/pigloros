@@ -35,7 +35,7 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}"
 # imported policy modules are pinned too: they supply EXPECTED's headroom step
 # (with the CI stage conditions that module imports) and the graph comparison.
 PRODUCER_SHA256 = {
-    "scripts/qemu_timeout_proof.py": "36afd2a4369a8b3f998c5a9a53fc34e5f35570701d8e62593e021c3fdaf29805",
+    "scripts/qemu_timeout_proof.py": "c75295d980ddfb926e494e8d0ba187b2d142f5b6f188d4106abb97ae30dc5402",
     "scripts/check_asan_ci_policy.py": "674ce3755997d42bb5095e529c584d51fa1296fd975fba0cd90c563dd8133865",
     "scripts/ci_stage_policy.py": "1ff0e611958501bfef1bfb54ea4016c129ed717d01de23a51cf8f7bf2cfd373e",
     "scripts/check_owner_runtime_custody_policy.py": "944afcaf83ff40b05c867c1ef59aeae124824b1e2cc3ca605f901cbf0f1a1563",
@@ -48,7 +48,7 @@ PRODUCER_SHA256 = {
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
     "deploy/nixos/qemu-evidence/guest.nix": "4921dd9f4fce042bd510c5389fe6e7612305a06e6d3199f708e066ecbe791b41",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "4de44c4c3ecb8cd612aaaf6d611076427a68e4d2a44dd3f3f4fbd8e30f93d2c6",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "3bd76310834a54c57a675bdca855fa89d2372a0de528e28ab0f1e661c66c5361",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",

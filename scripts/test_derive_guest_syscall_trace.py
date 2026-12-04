@@ -110,7 +110,6 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
 
     def test_the_guest_allow_lists_are_exactly_the_reviewed_sets(self) -> None:
         """The same arithmetic as the Rust test of that name, so it is pinned without a build."""
-        hold = {"clock_nanosleep", "exit_group", "execve"}
         default = names("guest-syscalls-systemd-default.txt")
         for architecture in DERIVE.ARCHITECTURES:
             trace = names(f"guest-syscall-trace-{architecture}.txt")
@@ -120,7 +119,7 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
             others = trace | (default - omitted)
             self.assertTrue(extras.isdisjoint(others | omitted), architecture)
             listed = names(f"guest-syscalls-{architecture}.txt")
-            self.assertEqual(listed, others | extras | hold, architecture)
+            self.assertEqual(listed, others | extras, architecture)
 
     def test_a_malformed_table_line_fails(self) -> None:
         for line in ["", "12", "12 a b", "x read"]:

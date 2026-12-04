@@ -15,6 +15,8 @@ use crate::{
     SystemdUnitResultError, SystemdVerifiedStart, UnitCgroup, WorkUsage,
 };
 
+const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
+
 /// The cleanup schedule anchored at the first post-release stop, entry into
 /// capture, or forfeiture. The lifecycle keeps this value until teardown.
 #[derive(Clone, Copy, Debug)]
@@ -240,10 +242,10 @@ impl SystemdTransientUnitTransport {
         release: &ReleaseOutcome,
         cutoff: Instant,
     ) -> Result<Option<VerifiedTerminalHelper<'a>>, TerminalCaptureError> {
-        let observed = release
+        let released = release
             .released_observation()
             .ok_or(TerminalCaptureError::ReleasedInvocation)?;
-        let original = observed.observation();
+        let original = released.observation();
         let invocation = original.invocation_id();
         let (device, inode) = cgroup.identity();
         if Some(invocation) != cgroup.invocation_id()
@@ -252,30 +254,44 @@ impl SystemdTransientUnitTransport {
         {
             return Err(TerminalCaptureError::ReleasedInvocation);
         }
-        if !observed.main_has_exited()? {
+        if !released.main_has_exited()? {
             return Ok(None);
         }
-        let Some(observation) = by(cutoff, self.read_stop_post(started, invocation)).await?? else {
-            return Ok(None);
+        let stop_post = by(cutoff, self.read_stop_post(started, invocation)).await?;
+        let observation = match stop_post {
+            Ok(Some(observation)) => observation,
+            Ok(None) | Err(SystemdUnitResultError::MissingStopPostControlPid) => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
-        let cgroup = cgroup.retain_for_observation()?;
         let launcher = attempt.launcher().clone();
-        let work = observed
-            .work()
-            .map(File::try_clone)
-            .transpose()
-            .map_err(TerminalCaptureError::RetainWork)?;
-        let kernel = kernel_read(cutoff, move || {
-            let helper = MainProcess::open_terminal_helper(observation.control_pid, &launcher)?;
-            cgroup.require_sole_process(observation.control_pid)?;
-            Ok(Arc::new(TerminalKernel {
-                launcher,
-                helper,
-                cgroup,
-                work,
-            }))
-        })
-        .await?;
+        let kernel = loop {
+            let cgroup = cgroup.retain_for_observation()?;
+            let work = released
+                .work()
+                .map(File::try_clone)
+                .transpose()
+                .map_err(TerminalCaptureError::RetainWork)?;
+            let helper_launcher = launcher.clone();
+            let opened = kernel_read(cutoff, move || {
+                let helper =
+                    MainProcess::open_terminal_helper(observation.control_pid, &helper_launcher)?;
+                cgroup.require_sole_process(observation.control_pid)?;
+                Ok(Arc::new(TerminalKernel {
+                    launcher: helper_launcher,
+                    helper,
+                    cgroup,
+                    work,
+                }))
+            })
+            .await;
+            match opened {
+                Ok(kernel) => break kernel,
+                Err(TerminalCaptureError::Process(KernelObservationError::Executable)) => {
+                    by(cutoff, tokio::time::sleep(HELPER_EXEC_POLL)).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let verified = VerifiedTerminalHelper {
             manager: self,
             started,
@@ -330,8 +346,13 @@ mod tests {
         let budget = CleanupBudget::new(at(81), at(90), at(110), at(120), at(150))?;
         let anchor = Instant::now() + Duration::from_secs(1);
         let deadlines = TerminalDeadlines::anchored(anchor, budget);
-        let cutoff = deadlines.capture_cutoff(anchor + at(81));
-        assert_eq!(cutoff, Some(anchor + at(40)));
+        let cutoff = anchor + at(40);
+        let before_cutoff = cutoff
+            .checked_sub(at(1))
+            .ok_or("the cutoff has no prior tick")?;
+        assert_eq!(deadlines.capture_cutoff(anchor + at(81)), Some(cutoff));
+        assert_eq!(deadlines.capture_cutoff(cutoff), Some(cutoff));
+        assert_eq!(deadlines.capture_cutoff(before_cutoff), Some(before_cutoff));
         assert_eq!(
             deadlines.capture_cutoff(anchor + at(23)),
             Some(anchor + at(23))

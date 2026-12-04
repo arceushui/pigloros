@@ -569,7 +569,7 @@ fn verify_stop_post_configuration(
     let commands: Vec<ExecCommandReadback> = take(service, "ExecStopPost")?;
     let timeout: u64 = take(service, "TimeoutStopUSec")?;
     if requested_commands(commands) != [TransientUnitRequest::terminal_hold_command()]
-        || timeout != TransientUnitRequest::TERMINAL_STOP_TIMEOUT_USEC
+        || timeout != pos_reference::sandbox_provider_protocol::TERMINAL_STOP_TIMEOUT_USEC
     {
         return Err(SystemdUnitResultError::StopPostConfigurationMismatch);
     }

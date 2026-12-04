@@ -77,8 +77,8 @@ pub(super) fn execute(
         }
         Ok([
             "execute\tprovider-died".to_owned(),
-            format!("attempt\t{}", crate::lower_hex(&request.attempt_id)),
-            format!("agr1\t{}", crate::lower_hex(&agr1_digest)),
+            format!("attempt\t{}", crate::hex::lower_hex(&request.attempt_id)),
+            format!("agr1\t{}", crate::hex::lower_hex(&agr1_digest)),
         ])
     })
 }

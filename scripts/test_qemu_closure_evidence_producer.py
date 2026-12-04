@@ -1459,9 +1459,31 @@ ROOT_MOUNT_POINTS = {point for points in HARDENING_MOUNT_POINTS.values() for poi
 class ImageMountPointTests(unittest.TestCase):
     def test_the_evidence_image_holds_exactly_the_mount_points_of_the_unit(self):
         script = (ROOT / "deploy/nixos/qemu-evidence/build-images.sh").read_text()
-        created = set(re.findall(r'"\$\{work\}/tree/([^"]+)"', script))
-        # Exact paths, not substrings: "tmp" is not satisfied by "var/tmp".
-        self.assertEqual(ROOT_MOUNT_POINTS - created, set())
+        created_directories = set()
+        created_files = set()
+        in_mkdir = False
+        for line in script.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("mkdir -p "):
+                in_mkdir = True
+            if in_mkdir:
+                created_directories.update(
+                    re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
+                )
+                in_mkdir = stripped.endswith("\\")
+            if stripped.startswith(": >"):
+                created_files.update(
+                    re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
+                )
+
+        launcher = ".pigloros/release-launcher"
+        mount_directories = ROOT_MOUNT_POINTS - {launcher}
+        support_directories = {"usr/lib", "usr/share/pigloros", ".pigloros"}
+        self.assertEqual(
+            created_directories,
+            mount_directories | support_directories,
+        )
+        self.assertEqual(created_files, {launcher})
 
     def test_every_hardening_property_is_classified(self):
         source = (ROOT / "apps/pos-sandboxd/src/hardening.rs").read_text()

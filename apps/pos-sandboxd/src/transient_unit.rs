@@ -338,7 +338,7 @@ impl LauncherInvocation {
         parameters: &LaunchParameters,
     ) -> Result<Self, SandboxProviderProtocolError> {
         parameters.to_canonical_cbor().map(|bytes| Self {
-            lpv1_hex: crate::lower_hex(&bytes),
+            lpv1_hex: crate::hex::lower_hex(&bytes),
         })
     }
 
@@ -988,9 +988,6 @@ pub struct TransientUnitRequest {
 }
 
 impl TransientUnitRequest {
-    /// The qualified systemd stop phase timeout, in microseconds.
-    pub(crate) const TERMINAL_STOP_TIMEOUT_USEC: u64 = 60_000_000;
-
     /// The exact stop-post command tuple, including its ignore-failure flag.
     pub(crate) fn terminal_hold_command() -> (String, Vec<String>, bool) {
         (
@@ -1127,7 +1124,7 @@ impl TransientUnitRequest {
                         SystemdDynamicPropertyKind::TimeoutStop,
                     ),
                     SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
-                        Self::TERMINAL_STOP_TIMEOUT_USEC,
+                        pos_reference::sandbox_provider_protocol::TERMINAL_STOP_TIMEOUT_USEC,
                     )),
                 ),
             ]

@@ -306,7 +306,7 @@ fn verify_input_failure(
 }
 
 fn hash_line(name: &str, bytes: &[u8]) -> String {
-    let digest = crate::lower_hex(&Sha256::digest(bytes));
+    let digest = crate::hex::lower_hex(&Sha256::digest(bytes));
     format!("bundle-record\t{name}\t{digest}")
 }
 

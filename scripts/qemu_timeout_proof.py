@@ -1,4 +1,4 @@
-"""Independently recompute the ADR-069 R9 Amendment 2 timeout proof."""
+"""Independently recompute the encoded systemd timeout proof."""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ MAX_DEPTH = 12
 MAX_U64 = (1 << 64) - 1
 WATCHDOG_GRACE_NS = 1_000_000_000
 STOP_TIMEOUT_NS = 60_000_000_000
+TME2_UNIT_INDEX = 9
+TME2_TERMINAL_SNAPSHOT_INDEX = 11
+TME2_WATCHDOG_DEADLINE_INDEX = 22
+TME2_CLEANUP_INDEX = 24
 CborValue: TypeAlias = int | bytes | str | list["CborValue"] | bool | None
 
 
@@ -114,7 +118,7 @@ def _check_present(
     fields: list[CborValue], proof: list[CborValue], settled: tuple[int, int, int]
 ) -> None:
     invocation, running, stop_post, active_exit, profile = proof
-    unit_invocation, _ = _array(fields[9], 2, "unit")
+    unit_invocation, _ = _array(fields[TME2_UNIT_INDEX], 2, "unit")
     if _bytes(invocation, 16, "proof invocation") != _bytes(unit_invocation, 16, "unit invocation"):
         raise TimeoutProofError("timeout proof invocation differs from the bound unit")
     started, running_checked, running_state, running_result = _array(running, 4, "running proof")
@@ -127,15 +131,15 @@ def _check_present(
         raise TimeoutProofError("stop-post service differs from the settled service")
     _profile(profile)
 
-    _, terminal_time, _ = _array(fields[11], 3, "terminal snapshot")
-    _, _, finished = _array(fields[24], 3, "cleanup")
+    _, terminal_time, _ = _array(fields[TME2_TERMINAL_SNAPSHOT_INDEX], 3, "terminal snapshot")
+    _, _, finished = _array(fields[TME2_CLEANUP_INDEX], 3, "cleanup")
     started = _uint(started, 1, MAX_U64, "running start time")
     running_checked = _uint(running_checked, 1, MAX_U64, "running check time")
     terminal_time = _uint(terminal_time, 1, MAX_U64, "terminal snapshot time")
     stop_checked = _uint(stop_checked, 1, MAX_U64, "stop-post check time")
     finished = _uint(finished, 1, MAX_U64, "cleanup finish time")
     active_exit = _uint(active_exit, 1, MAX_U64, "active exit time")
-    deadline = _uint(fields[22], 1, MAX_U64, "watchdog deadline")
+    deadline = _uint(fields[TME2_WATCHDOG_DEADLINE_INDEX], 1, MAX_U64, "watchdog deadline")
     if not started <= running_checked <= terminal_time <= stop_checked <= finished:
         raise TimeoutProofError("timeout proof observations and cleanup are out of order")
     if not started <= active_exit <= terminal_time:

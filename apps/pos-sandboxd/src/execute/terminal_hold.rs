@@ -48,6 +48,11 @@ pub(super) struct TerminalCaptureDecision {
     pub(super) running: Option<RunningTimeoutWitness>,
 }
 
+struct TerminalRunWitness {
+    invocation_id: Option<[u8; 16]>,
+    running_timeout: Option<RunningTimeoutWitness>,
+}
+
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type Refresh = Result<Option<RunningTimeoutWitness>, TerminalCaptureError>;
 
@@ -196,7 +201,10 @@ impl SystemdTransientUnitTransport {
                     Ok(()) => {
                         self.settle_terminal_hold(
                             &started,
-                            (cgroup.invocation_id(), decision.running),
+                            TerminalRunWitness {
+                                invocation_id: cgroup.invocation_id(),
+                                running_timeout: decision.running,
+                            },
                             capture,
                             settle_by,
                             &mut workers.network,
@@ -257,13 +265,13 @@ impl SystemdTransientUnitTransport {
     async fn settle_terminal_hold(
         &self,
         started: &SystemdVerifiedStart,
-        witness: (Option<[u8; 16]>, Option<RunningTimeoutWitness>),
+        witness: TerminalRunWitness,
         capture: RetiredTerminalSnapshot,
         settle_by: Instant,
         network: &mut tokio::task::JoinHandle<Result<NetworkEvidence, crate::ServeError>>,
         adapter: &mut tokio::task::JoinHandle<AdapterIo>,
     ) -> Result<(TerminalResources, NetworkEvidence, AdapterIo), TerminalCaptureError> {
-        let unit = witness.0.map(|id| (started, id));
+        let unit = witness.invocation_id.map(|id| (started, id));
         let service = self.settled_result(unit, settle_by.into());
         let (network, adapter, service) =
             by(settle_by, async { tokio::join!(network, adapter, service) }).await?;
@@ -273,7 +281,7 @@ impl SystemdTransientUnitTransport {
         {
             return Err(TerminalCaptureError::Changed);
         }
-        let proof = timeout_proof(&capture, &service, witness.1)?;
+        let proof = timeout_proof(&capture, &service, witness.running_timeout)?;
         by(settle_by, self.unpin(started.unit_name())).await??;
         let resources = TerminalResources::new(
             Ok(capture.terminal),

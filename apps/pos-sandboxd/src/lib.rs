@@ -33,9 +33,19 @@ mod attempt_evidence;
 mod attempt_records;
 #[cfg(target_os = "linux")]
 mod attempt_registry;
+// Public module reachability keeps this crate-shared helper `pub(crate)` without
+// Clippy's `redundant_pub_crate` lint; it exports nothing.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod evidence_profile;
 #[cfg(target_os = "linux")]
 mod execute;
 mod hardening;
+// Public module reachability keeps this crate-shared helper `pub(crate)` without
+// Clippy's `redundant_pub_crate` lint; it exports nothing.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod hex;
 #[cfg(target_os = "linux")]
 mod image_activator;
 mod kernel_cgroup;
@@ -199,16 +209,6 @@ impl ExecutionOwnership {
             .map(|_| ())
             .map_err(|_| ExecuteError::AttemptAlreadyClaimed)
     }
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        // Writing to a `String` cannot fail.
-        write!(hex, "{byte:02x}").ok();
-        hex
-    })
 }
 
 /// Facts copied only from the authenticated, retained SIC1 provider binary.

@@ -601,7 +601,7 @@ daemon_case runtime-timeout "${images}/positive.raw" "${images}/positive.der" "$
 daemon_case cancelled "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 daemon_case provider-death "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 
-# ADR-069 R10 I13: the launcher and stop-post helper share the unit's stdio.
+# Observe the stop-post helper's inherited standard streams after a refused start.
 terminal_i13() {
   local launcher="$1" directory unit runner input_write output_read observer_status=0
   [[ "${launcher}" =~ ^/[[:alnum:]/._-]+$ ]] || return 1

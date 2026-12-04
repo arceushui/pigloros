@@ -34,7 +34,8 @@ const STOP_POST: &str = "ExecStopPost";
 const STOP_TIMEOUT: &str = "TimeoutStopUSec";
 const LAUNCHER_PATH: &str = "/.pigloros/release-launcher";
 const HOLD_MODE: &str = "terminal-hold";
-const STOP_TIMEOUT_USEC: u64 = 60_000_000;
+/// The terminal-hold stop-phase timeout in microseconds.
+pub const TERMINAL_STOP_TIMEOUT_USEC: u64 = 60_000_000;
 /// Read back as `ExtraFileDescriptorNames` (`as`) under this name.
 const EXTRA_FILE_DESCRIPTORS: &str = "ExtraFileDescriptors";
 /// The three R10 stdio descriptors: requested as `h` (code 10), and each
@@ -514,7 +515,8 @@ fn contains_terminal_hold(properties: &[DbusProperty]) -> bool {
     };
     matches!(commands.as_slice(), [(path, argv, true)] if path == LAUNCHER_PATH
         && argv.iter().map(String::as_str).eq([LAUNCHER_PATH, HOLD_MODE]))
-        && property_value(properties, STOP_TIMEOUT) == Some(&DbusValue::U64(STOP_TIMEOUT_USEC))
+        && property_value(properties, STOP_TIMEOUT)
+            == Some(&DbusValue::U64(TERMINAL_STOP_TIMEOUT_USEC))
 }
 
 fn property_value<'a>(properties: &'a [DbusProperty], name: &str) -> Option<&'a DbusValue> {

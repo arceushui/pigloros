@@ -3,7 +3,12 @@
 
 import unittest
 
-from qemu_timeout_proof import CborValue, TimeoutProofError, check_timeout_proof
+from qemu_timeout_proof import (
+    WATCHDOG_GRACE_NS,
+    CborValue,
+    TimeoutProofError,
+    check_timeout_proof,
+)
 
 
 INVOCATION = bytes(range(16))
@@ -119,6 +124,12 @@ class TimeoutProofTests(unittest.TestCase):
         for path, value in cases:
             with self.subTest(path=path, value=value), self.assertRaises(TimeoutProofError):
                 check_timeout_proof(record({path: value}))
+
+    def test_timeout_before_the_watchdog_deadline_is_rejected(self):
+        with self.assertRaisesRegex(TimeoutProofError, "watchdog deadline"):
+            check_timeout_proof(record({
+                (22,): ACTIVE_EXIT + WATCHDOG_GRACE_NS + 1,
+            }))
 
     def test_deadline_corroboration_rejects_unsigned_addition_overflow(self):
         with self.assertRaisesRegex(TimeoutProofError, "watchdog deadline"):

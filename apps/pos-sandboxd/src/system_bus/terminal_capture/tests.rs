@@ -12,8 +12,8 @@ use pos_reference::sandbox_provider_protocol::{
 use std::io::Write as _;
 use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
-use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use zbus::{fdo, OwnedObjectPath};
@@ -83,6 +83,7 @@ fn require_attempt(name: &str) -> fdo::Result<()> {
 struct Phase {
     settled: Arc<AtomicBool>,
     active_exit: Option<Arc<AtomicU64>>,
+    timeout_after_settle: Arc<AtomicBool>,
 }
 
 impl Phase {
@@ -141,9 +142,34 @@ impl Unit {
 }
 
 struct Service {
-    pid: u32,
+    control_pid: Arc<AtomicU32>,
+    control_pid_reads: Arc<AtomicUsize>,
+    result_gate: Arc<SettledResultGate>,
     phase: Phase,
     settings: TimeoutSettings,
+}
+
+pub(crate) struct SettledResultGate {
+    hold: AtomicBool,
+    entered: Notify,
+    released: Notify,
+}
+
+impl SettledResultGate {
+    fn new() -> Self {
+        Self {
+            hold: AtomicBool::new(false),
+            entered: Notify::new(),
+            released: Notify::new(),
+        }
+    }
+
+    pub(crate) async fn wait_until_entered(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.entered.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
 }
 
 struct TimeoutSettings {
@@ -160,6 +186,8 @@ struct TimeoutSettings {
 impl Service {
     fn timed_out(&self) -> bool {
         self.phase.active_exit().is_some_and(|micros| micros != 0)
+            || (self.phase.settled.load(Ordering::Acquire)
+                && self.phase.timeout_after_settle.load(Ordering::Acquire))
     }
 }
 type CommandReadback = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
@@ -168,15 +196,22 @@ type CommandReadback = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32,
 impl Service {
     #[zbus(property, name = "ControlPID")]
     fn control_pid(&self) -> u32 {
-        self.pid
+        self.control_pid_reads.fetch_add(1, Ordering::AcqRel);
+        self.control_pid.load(Ordering::Acquire)
     }
 
     #[zbus(property, name = "Result")]
-    fn result(&self) -> &str {
+    async fn result(&self) -> String {
+        if self.phase.settled.load(Ordering::Acquire)
+            && self.result_gate.hold.load(Ordering::Acquire)
+        {
+            self.result_gate.entered.notify_one();
+            self.result_gate.released.notified().await;
+        }
         if self.timed_out() {
-            "timeout"
+            "timeout".to_owned()
         } else {
-            "success"
+            "success".to_owned()
         }
     }
 
@@ -209,7 +244,7 @@ impl Service {
             0,
             0,
             0,
-            self.pid,
+            self.control_pid.load(Ordering::Acquire),
             0,
             0,
         )]
@@ -343,6 +378,11 @@ pub(crate) struct FixtureProcesses {
     _server: zbus::Connection,
     root: tempfile::TempDir,
     helper: Sleeper,
+    helper_exec_gate: Option<std::process::ChildStdin>,
+    helper_executable_identity: (u64, u64),
+    control_pid: Arc<AtomicU32>,
+    control_pid_reads: Arc<AtomicUsize>,
+    result_gate: Arc<SettledResultGate>,
     payload: Sleeper,
     escalation: Arc<Escalation>,
     phase: Phase,
@@ -376,6 +416,10 @@ impl FixtureProcesses {
                 self.stopped.notified().await;
             }
             self.exit_payload()?;
+            if let Some(mut gate) = self.helper_exec_gate.take() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                gate.write_all(b"exec\n")?;
+            }
             let status = loop {
                 if let Some(status) = self.helper.0.try_wait()? {
                     break status;
@@ -393,6 +437,7 @@ impl FixtureProcesses {
                 .write(true)
                 .open(self.cgroup_file("cgroup.events"))?
                 .write_all(b"populated 0\n")?;
+            std::fs::write(self.cgroup_file("cgroup.procs"), b"")?;
             self.phase.settled.store(true, Ordering::Release);
             Ok::<_, std::io::Error>(())
         })
@@ -416,23 +461,103 @@ impl FixtureProcesses {
         self.phase.settled.store(true, Ordering::Release);
     }
 
-    pub(crate) async fn observe_fallback(&mut self, limit: Duration) -> std::io::Result<Instant> {
+    pub(crate) fn timeout_after_settle(&self) {
+        self.phase
+            .timeout_after_settle
+            .store(true, Ordering::Release);
+    }
+
+    pub(crate) fn hide_stop_post_helper(&self) {
+        self.control_pid.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn control_pid_reads(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.control_pid_reads)
+    }
+
+    pub(crate) fn settled_result_gate(&self) -> Arc<SettledResultGate> {
+        Arc::clone(&self.result_gate)
+    }
+
+    pub(crate) fn hold_settled_result(&self) {
+        self.result_gate.hold.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn cgroup_kill_requested(&self) -> std::io::Result<bool> {
+        std::fs::read(self.cgroup_file("cgroup.kill")).map(|bytes| bytes == b"1")
+    }
+
+    pub(crate) fn cgroup_empty(&self) -> std::io::Result<bool> {
+        let events = std::fs::read(self.cgroup_file("cgroup.events"))?;
+        let processes = std::fs::read(self.cgroup_file("cgroup.procs"))?;
+        Ok(events == b"populated 0\n" && processes.is_empty())
+    }
+
+    pub(crate) async fn observe_fallback(
+        &mut self,
+        limit: Duration,
+        wait_for_stop: bool,
+        start_helper_during_kill: bool,
+        unreadable_counters: bool,
+    ) -> std::io::Result<Instant> {
         tokio::time::timeout(limit, async {
-            self.stopped.notified().await;
+            if wait_for_stop {
+                self.stopped.notified().await;
+            }
             let stop_seen = Instant::now();
-            let membership = format!("{}\n{}\n", self.helper.0.id(), std::process::id());
+            let membership = if self.helper_exec_gate.is_some() && start_helper_during_kill {
+                format!("{}\n", std::process::id())
+            } else {
+                format!("{}\n{}\n", self.helper.0.id(), std::process::id())
+            };
             std::fs::write(self.cgroup_file("cgroup.procs"), membership)?;
             self.exit_payload()?;
+            if unreadable_counters {
+                std::fs::remove_file(self.cgroup_file("pids.events.local"))?;
+            }
 
             self.escalation.requested.notified().await;
             assert!(self.helper.0.try_wait()?.is_none());
             assert_eq!(std::fs::read(self.cgroup_file("cgroup.kill"))?, b"0");
+            if start_helper_during_kill {
+                let Some(mut gate) = self.helper_exec_gate.take() else {
+                    return Err(std::io::Error::other("the delayed helper had no exec gate"));
+                };
+                self.control_pid
+                    .store(self.helper.0.id(), Ordering::Release);
+                std::fs::write(
+                    self.cgroup_file("cgroup.procs"),
+                    format!("{}\n{}\n", self.helper.0.id(), std::process::id()),
+                )?;
+                gate.write_all(b"exec\n")?;
+                let executable_deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    assert_eq!(std::fs::read(self.cgroup_file("cgroup.kill"))?, b"0");
+                    let executable =
+                        std::fs::metadata(format!("/proc/{}/exe", self.helper.0.id()))?;
+                    if (executable.dev(), executable.ino()) == self.helper_executable_identity {
+                        break;
+                    }
+                    if Instant::now() >= executable_deadline {
+                        return Err(std::io::Error::other(
+                            "helper did not exec the admitted launcher before cgroup.kill",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
             self.escalation.acknowledge.notify_one();
 
             while std::fs::read(self.cgroup_file("cgroup.kill"))? != b"1" {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            assert!(self.helper.0.try_wait()?.is_none());
+            self.helper.0.kill()?;
+            assert_eq!(
+                self.helper.0.wait()?.signal(),
+                Some(rustix::process::Signal::KILL.as_raw())
+            );
+            std::fs::write(self.cgroup_file("cgroup.procs"), b"")?;
+            std::fs::write(self.cgroup_file("cgroup.events"), b"populated 0\n")?;
             Ok(stop_seen)
         })
         .await
@@ -444,8 +569,20 @@ pub(crate) async fn terminal_fixture(
     settled_invocation: [u8; 16],
     runtime_timeout: bool,
 ) -> TestResult<TerminalFixture> {
-    let helper = Sleeper(Command::new("sleep").arg("90").spawn()?);
+    terminal_fixture_with_delayed_helper_exec(settled_invocation, runtime_timeout, false).await
+}
+
+pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
+    settled_invocation: [u8; 16],
+    runtime_timeout: bool,
+    delay_exec: bool,
+) -> TestResult<TerminalFixture> {
+    let (helper, helper_exec_gate, executable_metadata) = helper_process(delay_exec)?;
+    let helper_executable_identity = (executable_metadata.dev(), executable_metadata.ino());
     let pid = helper.0.id();
+    let control_pid = Arc::new(AtomicU32::new(pid));
+    let control_pid_reads = Arc::new(AtomicUsize::new(0));
+    let result_gate = Arc::new(SettledResultGate::new());
     let peer = Manager::default();
     let escalation = Arc::clone(&peer.escalation);
     let subscribed = Arc::clone(&peer.subscribed);
@@ -455,6 +592,7 @@ pub(crate) async fn terminal_fixture(
     let phase = Phase {
         settled: Arc::new(AtomicBool::new(false)),
         active_exit: runtime_timeout.then(|| Arc::new(AtomicU64::new(0))),
+        timeout_after_settle: Arc::new(AtomicBool::new(false)),
     };
     let unit = Unit {
         activated_micros: ACTIVATED_MICROS,
@@ -462,7 +600,9 @@ pub(crate) async fn terminal_fixture(
         settled_invocation,
     };
     let service = Service {
-        pid,
+        control_pid: Arc::clone(&control_pid),
+        control_pid_reads: Arc::clone(&control_pid_reads),
+        result_gate: Arc::clone(&result_gate),
         phase: phase.clone(),
         settings: TimeoutSettings {
             service_type: "exec",
@@ -488,12 +628,11 @@ pub(crate) async fn terminal_fixture(
         SystemdVerifiedStart::for_test(TransientServiceUnitName::from_attempt_id(ATTEMPT)?, UNIT)?;
     let root = tempfile::tempdir()?;
     let cgroup = cgroup_fixture(root.path(), pid, &started)?.invoked(INVOCATION);
-    let metadata = std::fs::metadata(format!("/proc/{pid}/exe"))?;
     let launcher = LauncherFacts {
         path: String::new(),
         digest: [0; 32],
-        length: metadata.len(),
-        identity: (metadata.dev(), metadata.ino()),
+        length: executable_metadata.len(),
+        identity: (executable_metadata.dev(), executable_metadata.ino()),
     };
     let attempt = AdmittedAttempt::for_test(ATTEMPT, authority(), SandboxExecutionMode::AirGapped)?
         .with_launcher(launcher);
@@ -513,6 +652,11 @@ pub(crate) async fn terminal_fixture(
             _server: server,
             root,
             helper,
+            helper_exec_gate,
+            helper_executable_identity,
+            control_pid,
+            control_pid_reads,
+            result_gate,
             payload,
             escalation,
             phase,
@@ -521,6 +665,174 @@ pub(crate) async fn terminal_fixture(
             unpin_calls,
         },
     })
+}
+
+fn helper_process(
+    delay_exec: bool,
+) -> TestResult<(Sleeper, Option<std::process::ChildStdin>, std::fs::Metadata)> {
+    if delay_exec {
+        let executable = executable_path("sleep").ok_or("sleep is not on PATH")?;
+        let mut child = Command::new("sh")
+            .args(["-c", "read -r _; exec \"$1\" 90", "terminal-helper"])
+            .arg(&executable)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let gate = child.stdin.take().ok_or("helper stdin was not piped")?;
+        Ok((Sleeper(child), Some(gate), std::fs::metadata(executable)?))
+    } else {
+        let helper = Sleeper(Command::new("sleep").arg("90").spawn()?);
+        let metadata = std::fs::metadata(format!("/proc/{}/exe", helper.0.id()))?;
+        Ok((helper, None, metadata))
+    }
+}
+
+fn executable_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|path| path.is_file())
+}
+
+#[tokio::test]
+async fn terminal_capture_waits_for_the_control_pid_to_exec_the_admitted_launcher() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture_with_delayed_helper_exec(INVOCATION, false, true).await?;
+    processes.exit_payload()?;
+    let mut gate = processes
+        .helper_exec_gate
+        .take()
+        .ok_or("the delayed helper had no exec gate")?;
+    let control_pid_reads = Arc::clone(&processes.control_pid_reads);
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let (helper, gate_result) = tokio::join!(
+        manager.terminal_helper(&started, &cgroup, &attempt, &release, cutoff),
+        async {
+            while control_pid_reads.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            gate.write_all(b"exec\n")
+        }
+    );
+    gate_result?;
+    let helper = helper?.ok_or("the admitted helper was not observed after exec")?;
+    helper.capture(cutoff).await?.retire(cutoff).await?;
+    assert_eq!(
+        processes.helper.0.wait()?.signal(),
+        Some(rustix::process::Signal::KILL.as_raw())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successful_payload_with_a_helper_that_never_execs_times_out_closed() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture_with_delayed_helper_exec(INVOCATION, false, true).await?;
+    processes.exit_payload()?;
+    let cutoff = Instant::now() + Duration::from_millis(100);
+    let observed = manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await;
+    match observed {
+        Err(TerminalCaptureError::Deadline) => {
+            assert!(processes.control_pid_reads.load(Ordering::Acquire) > 0);
+        }
+        Err(error) => return Err(format!("unexpected helper failure: {error}").into()),
+        Ok(_) => return Err("a helper that never execs cannot be admitted for capture".into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_foreign_control_pid_cannot_name_a_process_outside_the_original_cgroup() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    let foreign = Sleeper(Command::new("sleep").arg("90").spawn()?);
+    processes
+        .control_pid
+        .store(foreign.0.id(), Ordering::Release);
+    processes.exit_payload()?;
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await,
+        Err(TerminalCaptureError::Cgroup(
+            crate::AttemptCgroupError::ControlProcessNotAlone
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_descendant_cgroup_forfeits_terminal_capture() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    std::fs::write(processes.cgroup_file("cgroup.stat"), b"nr_descendants 1\n")?;
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await,
+        Err(TerminalCaptureError::Cgroup(
+            crate::AttemptCgroupError::ControlProcessNotAlone
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_terminal_counters_forfeit_the_capture() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let helper = manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await?
+        .ok_or("the terminal helper was not observed")?;
+    std::fs::remove_file(processes.cgroup_file("pids.events.local"))?;
+    assert!(matches!(
+        helper.capture(cutoff).await,
+        Err(TerminalCaptureError::Cgroup(
+            crate::AttemptCgroupError::CgroupSourceOpen {
+                property: "pids.events.local",
+                ..
+            }
+        ))
+    ));
+    Ok(())
 }
 
 #[tokio::test]

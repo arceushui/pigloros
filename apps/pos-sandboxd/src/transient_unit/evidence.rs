@@ -73,12 +73,11 @@ fn encode_requested_configuration(
     fields: &RequestedConfigurationEvidenceFields,
     profile: AttemptEvidenceProfile,
 ) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
-    match profile {
-        AttemptEvidenceProfile::Historical => RequestedConfigurationEvidence::new(fields),
-        AttemptEvidenceProfile::SystemdTerminalHold => {
-            RequestedConfigurationEvidence::new_systemd(fields)
-        }
-    }
+    crate::evidence_profile::choose(
+        profile,
+        || RequestedConfigurationEvidence::new(fields),
+        || RequestedConfigurationEvidence::new_systemd(fields),
+    )
 }
 
 /// The status-2 or status-3 RQE1 of a start that was requested and not
