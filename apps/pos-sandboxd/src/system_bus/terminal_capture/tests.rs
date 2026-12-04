@@ -26,7 +26,9 @@ pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
 struct Manager {
     escalation: Arc<Escalation>,
     subscribed: Arc<AtomicBool>,
-    main_killed: Arc<Notify>,
+    main_kill_attempted: Arc<Notify>,
+    main_kill_acknowledged: Arc<Notify>,
+    main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
     stopped: Arc<Notify>,
@@ -71,10 +73,12 @@ impl Manager {
         match whom {
             "main" => {
                 self.main_kill_calls.fetch_add(1, Ordering::AcqRel);
-                self.main_killed.notify_one();
+                self.main_kill_attempted.notify_one();
                 if self.fail_main_kill.load(Ordering::Acquire) {
+                    self.main_kill_failed.notify_one();
                     Err(fdo::Error::Failed("injected main kill failure".to_owned()))
                 } else {
+                    self.main_kill_acknowledged.notify_one();
                     Ok(())
                 }
             }
@@ -362,7 +366,9 @@ pub(crate) struct FixtureProcesses {
     result_gate: Arc<SettledResultGate>,
     payload: Sleeper,
     escalation: Arc<Escalation>,
-    main_killed: Arc<Notify>,
+    main_kill_attempted: Arc<Notify>,
+    main_kill_acknowledged: Arc<Notify>,
+    main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
     phase: Phase,
@@ -426,9 +432,22 @@ impl FixtureProcesses {
     }
 
     pub(crate) async fn finish_after_main_kill(&mut self, limit: Duration) -> std::io::Result<()> {
-        tokio::time::timeout(limit, self.main_killed.notified())
+        tokio::time::timeout(limit, self.main_kill_acknowledged.notified())
             .await
             .map_err(std::io::Error::other)?;
+        self.finish_after_retirement(false, limit).await
+    }
+
+    pub(crate) async fn exit_payload_after_failed_kill(
+        &mut self,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        tokio::time::timeout(limit, async {
+            self.main_kill_attempted.notified().await;
+            self.main_kill_failed.notified().await;
+        })
+        .await
+        .map_err(std::io::Error::other)?;
         self.finish_after_retirement(false, limit).await
     }
 
@@ -594,7 +613,9 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let peer = Manager::default();
     let escalation = Arc::clone(&peer.escalation);
     let subscribed = Arc::clone(&peer.subscribed);
-    let main_killed = Arc::clone(&peer.main_killed);
+    let main_kill_attempted = Arc::clone(&peer.main_kill_attempted);
+    let main_kill_acknowledged = Arc::clone(&peer.main_kill_acknowledged);
+    let main_kill_failed = Arc::clone(&peer.main_kill_failed);
     let main_kill_calls = Arc::clone(&peer.main_kill_calls);
     let fail_main_kill = Arc::clone(&peer.fail_main_kill);
     let stopped = Arc::clone(&peer.stopped);
@@ -663,7 +684,9 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             result_gate,
             payload,
             escalation,
-            main_killed,
+            main_kill_attempted,
+            main_kill_acknowledged,
+            main_kill_failed,
             main_kill_calls,
             fail_main_kill,
             phase,

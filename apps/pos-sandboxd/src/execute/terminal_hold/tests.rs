@@ -76,6 +76,7 @@ enum ProcessObservation {
         await_stop: bool,
     },
     ProtocolFailureKill,
+    IndependentExitAfterKillFailure,
     Escalate {
         wait_for_stop: bool,
         start_helper_during_kill: bool,
@@ -86,7 +87,7 @@ impl ProcessObservation {
     const fn expects_stop_call(self) -> bool {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
-            Self::ProtocolFailureKill => false,
+            Self::ProtocolFailureKill | Self::IndependentExitAfterKillFailure => false,
             Self::Escalate { wait_for_stop, .. } => wait_for_stop,
         }
     }
@@ -208,7 +209,7 @@ impl FinishScenario {
             },
             Finish::LocalProtocolFailureKillFails => Self {
                 network: NetworkObservation::LocalProtocolFailure,
-                processes: ProcessObservation::ProtocolFailureKill,
+                processes: ProcessObservation::IndependentExitAfterKillFailure,
                 fail_main_kill: true,
                 ..Self::STANDARD
             },
@@ -401,6 +402,10 @@ async fn observe_processes(
         ProcessObservation::ProtocolFailureKill => {
             processes.finish_after_main_kill(LIMIT).await.map(|()| None)
         }
+        ProcessObservation::IndependentExitAfterKillFailure => processes
+            .exit_payload_after_failed_kill(LIMIT)
+            .await
+            .map(|()| None),
         ProcessObservation::Escalate {
             wait_for_stop,
             start_helper_during_kill,
