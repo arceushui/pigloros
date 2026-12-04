@@ -27,12 +27,10 @@
 //! gate and the payload check are new.
 
 use pos_core::{
-    CanonicalBytes, EntityId, Event, EventDraft, EventStore, KeyRegistryStateV1, Kind,
-    OwnerConsentPermitV1, TimelineEventEnvelopeInputV1,
+    CanonicalBytes, ConsentGrantPolicyV1, EntityId, Event, EventDraft, EventStore,
+    KeyRegistryStateV1, Kind, OwnerConsentPermitV1, TimelineEventEnvelopeInputV1,
 };
-use pos_crypto::consent_grant::{
-    ConsentGrantPayloadV1, ConsentGrantPolicyV1, CONSENT_GRANTED_V1_EVENT_TYPE,
-};
+use pos_crypto::consent_grant::{ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use pos_crypto::subject_key::subject_owner_id;
 

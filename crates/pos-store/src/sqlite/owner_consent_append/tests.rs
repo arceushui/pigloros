@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
-    ConsentAuthority, ConsentAuthorityOriginV1, ErasureContainmentGateV1, EventId,
-    GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRoleV1, OwnerIdV1, PreparedSubjectAppendAuthorizationV1, Seq, Signature,
-    TimelineEventEnvelopeV1, TimelineId,
+    ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantPolicyV1, ErasureContainmentGateV1,
+    EventId, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1, PreparedSubjectAppendAuthorizationV1,
+    Seq, Signature, TimelineEventEnvelopeV1, TimelineId,
 };
 use pos_crypto::consent_grant::{
-    consent_purpose_digest, consent_purpose_plaintext, ConsentGrantPolicyV1,
+    consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
@@ -1103,7 +1103,7 @@ fn grant_ciphertext(
         &bootstrap_subkey(policy.subject_id, epoch)?,
         1,
         context,
-        &policy.public_header()?,
+        &consent_policy_public_header(policy)?,
         "purpose",
         purpose,
     )?)

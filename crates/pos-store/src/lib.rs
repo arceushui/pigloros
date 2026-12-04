@@ -85,6 +85,8 @@ pub mod erasure_budget_rows;
 
 pub mod community;
 pub mod composition_fallback_registry;
+#[cfg(any(test, feature = "test-support"))]
+pub mod consent_seed;
 
 // Test-only. The shared composition fallback registry fixtures under `tests/support` serve the
 // public vectors and the `SQLite` adapter's fault-injection tests; the items are `pub` for the
@@ -923,6 +925,21 @@ pub(crate) fn ensure_non_geographic_events(
     }) {
         Some(_) => Err(CoreError::TimelineNotFound(timeline)),
         None => Ok(()),
+    }
+}
+
+/// The admission screen an append applies to its committed Events.
+pub(crate) trait AppendScreenV1 {
+    /// Refuse the batch before any state changes.
+    fn screen(events: &[Event], timeline: TimelineId) -> Result<(), CoreError>;
+}
+
+/// The screen every public append uses.
+pub(crate) struct GenericAppendScreenV1;
+
+impl AppendScreenV1 for GenericAppendScreenV1 {
+    fn screen(events: &[Event], timeline: TimelineId) -> Result<(), CoreError> {
+        ensure_non_geographic_events(events, timeline)
     }
 }
 
