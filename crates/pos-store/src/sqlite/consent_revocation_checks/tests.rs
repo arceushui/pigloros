@@ -2,10 +2,10 @@
 //! I1 binding digest and I3 step 5 stitched checks.
 
 use pos_core::{
-    CanonicalBytes, ConsentGrantedV1, ConsentRevokedV1, EntityId, EventStore, TimelineId,
-    EVENT_TYPE_CONSENT_GRANTED_V1,
+    CanonicalBytes, ConsentGrantPolicyV1, ConsentGrantedV1, ConsentRevokedV1, EntityId, EventStore,
+    TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_crypto::consent_grant::{ConsentGrantPayloadV1, ConsentGrantPolicyV1};
+use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use ulid::Ulid;
 

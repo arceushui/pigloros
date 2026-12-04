@@ -8,6 +8,7 @@ use crate::{
         DenialEvidenceBatch, DenialEvidenceReceipt, GatewayAuthorization,
         GatewayAuthorizationDecision, GatewayAuthorizationError,
     },
+    consent_read::ConsentHistoryItem,
     host_timelines::HostTimelinesV1,
     AdmittedAction, EventNotice,
 };
@@ -56,8 +57,10 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 mod action_admission;
+mod consent_history;
 
 use action_admission::GatewayActionAdmission;
+use consent_history::ConsentHistoryCommand;
 
 pub(crate) const QUEUE_CAPACITY: usize = 64;
 pub(crate) const RESERVED_WRITE_CAPACITY: usize = 8;
@@ -1810,6 +1813,19 @@ impl StoreExecutor {
             expected_generation,
             reply,
         })
+    }
+    pub(crate) async fn read_consent_history(
+        &self,
+        timeline: TimelineId,
+        bounds: EventReadBounds,
+    ) -> Result<Vec<ConsentHistoryItem>, StoreExecutorError> {
+        submit!(self, |reply| Command::Action(Box::new(
+            ConsentHistoryCommand {
+                timeline,
+                bounds,
+                reply
+            }
+        )))
     }
     pub(crate) async fn append(
         &self,
