@@ -66,6 +66,8 @@ pub enum ConsentRevocationAppendV1 {
     CoordinateChanged {
         /// The new operation to run I3 on.
         successor: ConsentRevocationOperationIdV1,
+        /// The head the successor's Event must land after, plus one.
+        requested_fence: u64,
     },
 }
 
