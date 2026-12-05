@@ -357,7 +357,6 @@ pub fn exhaust_memory(bytes: u64) -> u64 {
 }
 
 #[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
