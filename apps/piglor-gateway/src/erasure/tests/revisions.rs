@@ -183,7 +183,7 @@ fn serve_actors(
 /// replay claim weakened.
 async fn assert_erasure_projection(served: &Served, actor: EntityId) -> TestResult {
     let last = erase_privately(served, actor, "private-subject-data").await?;
-    assert_eq!(last["state"], "partial-failure");
+    assert_eq!(last["state"], "complete");
     assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
     assert_eq!(last["replay_claim"], "structural-only");
     Ok(())
