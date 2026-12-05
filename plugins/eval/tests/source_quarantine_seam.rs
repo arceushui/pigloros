@@ -12,7 +12,7 @@ use pos_core::{
     ids::{EntityId, EventId, PluginId, TimelineId},
     store::SeqRange,
     Capability, ConsentAuthority, ConsentAuthorityOriginV1, ConsentCapabilityToken,
-    ConsentGrantedV1, ErasureContainmentGateV1, Plugin, MODALITY_PERSONA,
+    ConsentGrantPolicyV1, ErasureContainmentGateV1, Plugin, MODALITY_PERSONA,
 };
 use pos_plugin_eval::{
     EvalDerivationConfigV1, EvalDerivationDriver, EvalDiagnosticsV1,
@@ -160,10 +160,10 @@ fn persona_token(
 ) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
-            purpose: "eval-source-quarantine-seam".to_owned(),
+            purpose_digest: [0; 32],
             modalities: MODALITY_PERSONA,
             min_geo_resolution: 0,
             fork_permitted: false,

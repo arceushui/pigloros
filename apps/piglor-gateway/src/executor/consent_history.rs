@@ -51,7 +51,7 @@ impl WorkerCommandV1 for ConsentHistoryCommand {
 
 const HISTORY_RANGE: SeqRange = SeqRange::from_seq(Seq::from_u64(1));
 
-fn host_history(
+pub(super) fn host_history(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
     bounds: EventReadBounds,

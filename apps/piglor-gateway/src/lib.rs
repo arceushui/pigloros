@@ -103,7 +103,7 @@ use pos_core::{
     store::{AppendDedupScope, EventReadBounds, PurgeOutcome, SeqRange},
     timeline::Timeline,
     ActionRejected, Capability, ConsentAuthority, ConsentCapabilityToken, ConsentCodecError,
-    ConsentError, ConsentGrantedV1, ConsentRevokedV1, CoreError, ErasureGate, ErasureReferenceV1,
+    ConsentError, ConsentRevokedV1, CoreError, ErasureGate, ErasureReferenceV1,
     FactualDependencyErrorV1, PipelineCommitReceiptV1, PipelineOutcomeV1, Plugin, PluginId,
     ProposedAction,
 };
@@ -215,14 +215,15 @@ mod coverage_tests {
 
     use super::{
         gateway_output_binding, gateway_output_binding_with_profile, Gateway, GatewayActionPlugin,
-        OwnTracksOwnerKey, EVENT_TYPE_ACTION,
+        GatewayError, OwnTracksOwnerKey, EVENT_TYPE_ACTION,
     };
     use pos_core::{
         geo_admission::{
             GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
         },
-        CanonicalBytes, Capability, ConsentGrantedV1, EntityId, EventDraft, EventStore, Kind,
-        OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Plugin, PluginId, Seq,
+        CanonicalBytes, Capability, ConsentError, ConsentGrantPolicyV1, ConsentRevokedV1, EntityId,
+        EventDraft, EventStore, Kind, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
+        Plugin, PluginId, Seq,
     };
     use pos_runtime::{
         DomainImplementationKindV1, HostCatalogueEntryV1, InstalledPluginFactoryV1,
@@ -253,11 +254,11 @@ mod coverage_tests {
         }
     }
 
-    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantedV1 {
-        ConsentGrantedV1 {
+    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
-            purpose: "coverage-contract".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 1,
             fork_permitted: false,
@@ -999,10 +1000,7 @@ mod coverage_tests {
             .test_ok();
         let gateway = Gateway::new_with_geo_location_admission(store);
         let mut notices = gateway.subscribe();
-        let (_, token) = gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(entity, 1))
-            .await
-            .test_ok();
+        let token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
         let request = || {
             GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
                 timeline.id(),
@@ -1060,10 +1058,7 @@ mod coverage_tests {
             ))
             .test_ok();
         let gateway = Gateway::new_with_geo_location_admission(store);
-        let (_, token) = gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(entity, 1))
-            .await
-            .test_ok();
+        let token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
         let request = || {
             GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
                 timeline.id(),
@@ -1114,10 +1109,7 @@ mod coverage_tests {
             ))
             .test_ok();
         let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
-        gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(entity, 1))
-            .await
-            .test_ok();
+        let _token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
         let payload = || CanonicalBytes::from_static(b"existing-v1-geo-location-payload");
         assert!(!gateway
             .admit_owntracks_ingress(HANDLE, SECRET, payload())
@@ -1159,6 +1151,61 @@ mod coverage_tests {
     }
 
     #[tokio::test]
+    async fn privileged_geographic_admission_refuses_a_revoked_grant() {
+        for revoked in [false, true] {
+            let mut store = MemoryStore::default();
+            let timeline = store.create_timeline("geo-revocation-fence").test_ok();
+            let entity = EntityId::new();
+            store
+                .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
+                    timeline.id(),
+                    entity,
+                    GeoLocationAdmissionFenceV1::new(7, ([1; 32], 8, [2; 32]), (1, false, 9)),
+                    [42; 32],
+                ))
+                .test_ok();
+            let gateway = Gateway::new_with_geo_location_admission(store);
+            let token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
+            if revoked {
+                gateway
+                    .issue_consent_revocation(
+                        &timeline.id().to_string(),
+                        ConsentRevokedV1 {
+                            subject_id: entity,
+                            grantee_id: token.grantee_id(),
+                            grant_seq: token.grant_seq(),
+                            fence_seq: 1,
+                        },
+                    )
+                    .await
+                    .test_ok();
+            }
+            let input = GeoLocationAdmissionInputV1::new(
+                timeline.id(),
+                entity,
+                CanonicalBytes::from_static(b"geo-payload"),
+                7,
+                ([1; 32], 8, [2; 32]),
+                (1, false, 10),
+                ([4; 32], [5; 32]),
+            );
+            let request = GeoLocationAdmissionRequestV1::from_input(input);
+            let admitted = gateway
+                .admit_geo_location_with_consent(request, &token, 0)
+                .await;
+            if revoked {
+                assert!(matches!(
+                    admitted,
+                    Err(GatewayError::Consent(ConsentError::Revoked))
+                ));
+            } else {
+                assert!(admitted.test_ok().is_accepted());
+            }
+            drop(gateway);
+        }
+    }
+
+    #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn owntracks_ingress_rate_limits_after_authentication_and_notifies_only_acceptance() {
         const OWNER_KEY: [u8; 32] = [17; 32];
@@ -1181,10 +1228,7 @@ mod coverage_tests {
             ))
             .test_ok();
         let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
-        gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(entity, 1))
-            .await
-            .test_ok();
+        let _token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity, 1));
         gateway
             .create_timeline("owntracks-generic-event-store", None)
             .await
@@ -1932,9 +1976,6 @@ pub enum GatewayError {
     /// Consent payload did not meet its closed V1 contract.
     #[error(transparent)]
     ConsentCodec(#[from] ConsentCodecError),
-    /// A host grant must bind the sequence it is about to commit.
-    #[error("consent grant sequence does not match the current Timeline position")]
-    ConsentGrantSequenceMismatch,
     /// A host revocation must bind the sequence it is about to commit.
     #[error("consent revocation fence does not match the current Timeline position")]
     ConsentRevocationFenceMismatch,
@@ -2422,6 +2463,16 @@ impl Gateway {
         self.consent_authority
             .restore_from_history_entries(timeline, &entries)
             .map_err(GatewayError::ConsentCodec)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_grant_for_test(
+        &self,
+        timeline: TimelineId,
+        policy: &pos_core::ConsentGrantPolicyV1,
+    ) -> ConsentCapabilityToken {
+        self.consent_authority
+            .record_grant_on_timeline(timeline, policy)
     }
 
     fn from_host_components(
@@ -3092,51 +3143,6 @@ impl Gateway {
         } else {
             Ok(timeline)
         }
-    }
-
-    /// Append one Gateway-owned consent grant and issue its enforcement token.
-    ///
-    /// No Plugin or HTTP action route can construct this event type.
-    ///
-    /// # Errors
-    /// Returns a closed codec, Timeline, or grant-sequence error.
-    pub async fn issue_consent_grant(
-        &self,
-        timeline_id: &str,
-        grant: ConsentGrantedV1,
-    ) -> Result<(Event, ConsentCapabilityToken), GatewayError> {
-        let (timeline, _consent_timeline_guard, permit) =
-            self.lock_consent_append(timeline_id).await?;
-        grant.encode()?;
-        let event = match self
-            .store
-            .append_consent_grant(
-                timeline,
-                grant.clone(),
-                permit,
-                self.limits.max_events_per_timeline,
-            )
-            .await
-        {
-            Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
-                if message == "consent grant sequence mismatch" =>
-            {
-                return Err(GatewayError::ConsentGrantSequenceMismatch)
-            }
-            Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
-                if message == "event limit reached" =>
-            {
-                return Err(GatewayError::EventLimitReached {
-                    maximum: self.limits.max_events_per_timeline,
-                })
-            }
-            Err(error) => return Err(self.fence_consent_append_failure(error)),
-            Ok(event) => event,
-        };
-        let token = self
-            .consent_authority
-            .record_grant_on_timeline(timeline, &grant);
-        Ok((event, token))
     }
 
     /// Append one Gateway-owned consent revocation at its durable fence.
@@ -4810,7 +4816,8 @@ mod tests {
         ids::EventId,
         store::{export_timeline_own, import_timeline_with_id},
         timeline::TimelineMeta,
-        ErasureContainmentGateV1, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+        ConsentGrantPolicyV1, ErasureContainmentGateV1, EVENT_TYPE_CONSENT_GRANTED_V1,
+        EVENT_TYPE_CONSENT_REVOKED_V1,
     };
     use pos_store::{open_store, StoreConfig};
     use std::{
@@ -4848,11 +4855,11 @@ mod tests {
         drop(gateway);
     }
 
-    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantedV1 {
-        ConsentGrantedV1 {
+    fn consent_grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
+        ConsentGrantPolicyV1 {
             subject_id,
             grantee_id: EntityId::new(),
-            purpose: "contract-test".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 1,
             fork_permitted: false,
@@ -4866,12 +4873,6 @@ mod tests {
     #[tokio::test]
     async fn gateway_consent_operations_reject_invalid_timeline_ids() {
         let gateway = memory_gw();
-        let grant_error = gateway
-            .issue_consent_grant("not-a-timeline", consent_grant(EntityId::new(), 1))
-            .await
-            .test_err();
-        assert!(matches!(grant_error, GatewayError::InvalidId(_)));
-
         let revocation_error = gateway
             .issue_consent_revocation(
                 "not-a-timeline",
@@ -5935,7 +5936,6 @@ mod tests {
         EmptyAppend,
         FailAppend,
         FailConsentRevocationAppend,
-        FenceConsentGrantAppend,
         FenceConsentRevocationAppend,
         FailRead,
         ReadPayloadTooLarge,
@@ -6013,26 +6013,11 @@ mod tests {
             self.append(timeline, drafts).map(Some)
         }
 
-        fn append_consent_bounded(
-            &mut self,
-            timeline: TimelineId,
-            drafts: &[EventDraft],
-            _permit: pos_core::ConsentAppendPermit,
-            max_owned_events: u64,
-        ) -> Result<Option<Vec<Event>>, CoreError> {
-            if matches!(self.mode, ScriptMode::FenceConsentGrantAppend) {
-                return Err(CoreError::ConsentAuthority(
-                    pos_core::ConsentAuthorityErrorV1::LeaseFenced,
-                ));
-            }
-            self.append_bounded(timeline, drafts, max_owned_events)
-        }
-
         fn append_consent_revocation_bounded(
             &mut self,
             timeline: TimelineId,
             drafts: &[EventDraft],
-            permit: pos_core::ConsentAppendPermit,
+            _permit: pos_core::ConsentAppendPermit,
             max_owned_events: u64,
             _cleanup_scope: AppendDedupScope,
         ) -> Result<Option<Vec<Event>>, CoreError> {
@@ -6041,7 +6026,7 @@ mod tests {
                     pos_core::ConsentAuthorityErrorV1::LeaseFenced,
                 ));
             }
-            self.append_consent_bounded(timeline, drafts, permit, max_owned_events)
+            self.append_bounded(timeline, drafts, max_owned_events)
         }
 
         fn read(&self, timeline: TimelineId, _range: SeqRange) -> Result<Vec<Event>, CoreError> {
@@ -6241,9 +6226,14 @@ mod tests {
         ));
         assert!(matches!(
             gateway
-                .issue_consent_grant(
+                .issue_consent_revocation(
                     &TimelineId::new().to_string(),
-                    consent_grant(EntityId::new(), 1)
+                    ConsentRevokedV1 {
+                        subject_id: EntityId::new(),
+                        grantee_id: EntityId::new(),
+                        grant_seq: 1,
+                        fence_seq: 1,
+                    },
                 )
                 .await,
             Err(GatewayError::StoreExecutorClosed)
@@ -6357,38 +6347,22 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn gateway_issues_only_canonical_consent_events_at_the_bound_sequence() {
+    async fn gateway_issues_only_canonical_revocation_events_at_the_bound_sequence() {
         let gateway = memory_gw();
         let timeline = gateway
             .create_timeline("consent-host", None)
             .await
             .test_ok();
         let mut notices = gateway.subscribe();
-        let grant = consent_grant(EntityId::new(), 1);
-
-        let (grant_event, token) = gateway
-            .issue_consent_grant(&timeline.id().to_string(), grant.clone())
-            .await
-            .test_ok();
-        assert_eq!(
-            grant_event.event_type.as_str(),
-            pos_core::EVENT_TYPE_CONSENT_GRANTED_V1
-        );
-        assert_eq!(
-            ConsentGrantedV1::decode(&grant_event.payload).test_ok(),
-            grant
-        );
+        let token =
+            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
         assert_eq!(token.grant_seq(), 1);
-        assert!(matches!(
-            notices.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
 
         let revocation = ConsentRevokedV1 {
             subject_id: token.subject_id(),
             grantee_id: token.grantee_id(),
             grant_seq: token.grant_seq(),
-            fence_seq: 2,
+            fence_seq: 1,
         };
         let revocation_event = gateway
             .issue_consent_revocation(&timeline.id().to_string(), revocation.clone())
@@ -6467,10 +6441,7 @@ mod tests {
             .await
             .test_ok();
         let timeline_id = timeline.id().to_string();
-        let (_grant_event, token) = gateway
-            .issue_consent_grant(&timeline_id, consent_grant(subject, 1))
-            .await
-            .test_ok();
+        let token = gateway.record_grant_for_test(timeline.id(), &consent_grant(subject, 1));
         let first =
             submit_subject_action(&gateway, &timeline_id, (subject, body), 0, "device-1:42").await;
         assert!(!first.duplicate());
@@ -6603,115 +6574,23 @@ mod tests {
         drop(gateway);
     }
 
-    #[tokio::test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn gateway_rejects_a_consent_grant_with_a_stale_sequence_before_append() {
-        let gateway = memory_gw();
-        let timeline = gateway
-            .create_timeline("consent-sequence", None)
-            .await
-            .test_ok();
-        let error = gateway
-            .issue_consent_grant(
-                &timeline.id().to_string(),
-                consent_grant(EntityId::new(), 0),
-            )
-            .await
-            .test_err();
-        assert!(matches!(error, GatewayError::ConsentGrantSequenceMismatch));
-        let page = gateway
-            .read_events_page(&timeline.id().to_string(), 0, 1)
-            .await
-            .test_ok();
-        assert!(page.events.is_empty());
-        drop(gateway);
-    }
-
-    #[tokio::test]
-    async fn gateway_preserves_an_unclassified_consent_grant_append_error() {
-        let gateway = Gateway::new(Box::new(ScriptedStore {
-            mode: ScriptMode::FailAppend,
-        }));
-        let timeline = gateway
-            .create_timeline("consent-grant-append-error", None)
-            .await
-            .test_ok();
-        let error = gateway
-            .issue_consent_grant(
-                &timeline.id().to_string(),
-                consent_grant(EntityId::new(), 1),
-            )
-            .await
-            .test_err();
-        assert!(matches!(
-            error,
-            GatewayError::Store(CoreError::Storage(message))
-                if message == "append failed"
-        ));
-        drop(gateway);
-    }
-
-    #[tokio::test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn gateway_consent_grant_preserves_codec_and_event_ceiling_errors() {
+    async fn gateway_with_consent_grant(
+        max_events_per_timeline: u64,
+    ) -> (Gateway, Timeline, ConsentCapabilityToken) {
         let gateway = Gateway::with_limits(
             open_store(StoreConfig::Memory).test_ok(),
             GatewayLimits {
                 max_timelines: 1,
-                max_events_per_timeline: 1,
-            },
-        );
-        let timeline = gateway
-            .create_timeline("consent-grant-errors", None)
-            .await
-            .test_ok();
-        let subject = EntityId::new();
-        let mut invalid = consent_grant(EntityId::new(), 1);
-        invalid.modalities = 0x10;
-        let codec_error = gateway
-            .issue_consent_grant(&timeline.id().to_string(), invalid)
-            .await
-            .test_err();
-        assert!(matches!(
-            codec_error,
-            GatewayError::ConsentCodec(ConsentCodecError::FieldOutOfBounds)
-        ));
-
-        gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(subject, 1))
-            .await
-            .test_ok();
-        let ceiling_error = gateway
-            .issue_consent_grant(&timeline.id().to_string(), consent_grant(subject, 2))
-            .await
-            .test_err();
-        assert!(matches!(
-            ceiling_error,
-            GatewayError::EventLimitReached { maximum: 1 }
-        ));
-        drop(gateway);
-    }
-
-    async fn gateway_with_consent_grant() -> (Gateway, Timeline, Event, ConsentCapabilityToken) {
-        let gateway = Gateway::with_limits(
-            open_store(StoreConfig::Memory).test_ok(),
-            GatewayLimits {
-                max_timelines: 1,
-                max_events_per_timeline: 1,
+                max_events_per_timeline,
             },
         );
         let timeline = gateway
             .create_timeline("consent-revocation-test", None)
             .await
             .test_ok();
-        let (grant_event, token) = gateway
-            .issue_consent_grant(
-                &timeline.id().to_string(),
-                consent_grant(EntityId::new(), 1),
-            )
-            .await
-            .test_ok();
-        (gateway, timeline, grant_event, token)
+        let token =
+            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
+        (gateway, timeline, token)
     }
 
     #[tokio::test]
@@ -6755,7 +6634,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn gateway_revocation_rejects_stale_fence_before_append() {
-        let (gateway, timeline, grant_event, token) = gateway_with_consent_grant().await;
+        let (gateway, timeline, token) = gateway_with_consent_grant(1).await;
         let fence_error = gateway
             .issue_consent_revocation(
                 &timeline.id().to_string(),
@@ -6763,7 +6642,7 @@ mod tests {
                     subject_id: token.subject_id(),
                     grantee_id: token.grantee_id(),
                     grant_seq: token.grant_seq(),
-                    fence_seq: grant_event.seq.as_u64(),
+                    fence_seq: 2,
                 },
             )
             .await
@@ -6784,7 +6663,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn gateway_revocation_rejects_event_ceiling_after_fence_validation() {
-        let (gateway, timeline, grant_event, token) = gateway_with_consent_grant().await;
+        let (gateway, timeline, token) = gateway_with_consent_grant(0).await;
         let stale_fence = gateway
             .issue_consent_revocation(
                 &timeline.id().to_string(),
@@ -6792,7 +6671,7 @@ mod tests {
                     subject_id: token.subject_id(),
                     grantee_id: token.grantee_id(),
                     grant_seq: token.grant_seq(),
-                    fence_seq: grant_event.seq.as_u64(),
+                    fence_seq: 2,
                 },
             )
             .await
@@ -6808,14 +6687,14 @@ mod tests {
                     subject_id: token.subject_id(),
                     grantee_id: token.grantee_id(),
                     grant_seq: token.grant_seq(),
-                    fence_seq: grant_event.seq.as_u64().saturating_add(1),
+                    fence_seq: 1,
                 },
             )
             .await
             .test_err();
         assert!(matches!(
             ceiling_error,
-            GatewayError::EventLimitReached { maximum: 1 }
+            GatewayError::EventLimitReached { maximum: 0 }
         ));
         drop(gateway);
     }
@@ -6830,17 +6709,23 @@ mod tests {
             .id();
         let guard = gateway.lock_consent_timeline(timeline).await;
         let clone = gateway.clone();
-        let grant_task = tokio::spawn(async move {
+        let revocation = ConsentRevokedV1 {
+            subject_id: EntityId::new(),
+            grantee_id: EntityId::new(),
+            grant_seq: 1,
+            fence_seq: 1,
+        };
+        let revoke_task = tokio::spawn(async move {
             clone
-                .issue_consent_grant(&timeline.to_string(), consent_grant(EntityId::new(), 1))
+                .issue_consent_revocation(&timeline.to_string(), revocation)
                 .await
         });
 
         tokio::task::yield_now().await;
-        assert!(!grant_task.is_finished());
+        assert!(!revoke_task.is_finished());
         drop(guard);
-        let (event, _) = grant_task.await.test_ok().test_ok();
-        assert_eq!(event.event_type.as_str(), EVENT_TYPE_CONSENT_GRANTED_V1);
+        let error = revoke_task.await.test_ok().test_err();
+        assert!(matches!(error, GatewayError::Store(CoreError::Storage(_))));
         drop(gateway);
     }
 
@@ -6854,13 +6739,8 @@ mod tests {
             .create_timeline("consent-revocation-append-error", None)
             .await
             .test_ok();
-        let (_, token) = gateway
-            .issue_consent_grant(
-                &timeline.id().to_string(),
-                consent_grant(EntityId::new(), 1),
-            )
-            .await
-            .test_ok();
+        let token =
+            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
         let error = gateway
             .issue_consent_revocation(
                 &timeline.id().to_string(),
@@ -6904,45 +6784,6 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn a_fenced_consent_grant_quarantines_the_authority() {
-        let gateway = Gateway::new(Box::new(ScriptedStore {
-            mode: ScriptMode::FenceConsentGrantAppend,
-        }));
-        let timeline = gateway
-            .create_timeline("consent-grant-fenced", None)
-            .await
-            .test_ok()
-            .id()
-            .to_string();
-        assert_eq!(
-            gateway.consent_authority.state(),
-            pos_core::ConsentAuthorityStateV1::Serving
-        );
-        let error = gateway
-            .issue_consent_grant(&timeline, consent_grant(EntityId::new(), 1))
-            .await
-            .test_err();
-        assert!(matches!(
-            error,
-            GatewayError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced)
-        ));
-        assert_eq!(
-            gateway.consent_authority.state(),
-            pos_core::ConsentAuthorityStateV1::Quarantined
-        );
-        let refused = gateway
-            .issue_consent_grant(&timeline, consent_grant(EntityId::new(), 1))
-            .await
-            .test_err();
-        assert!(matches!(
-            refused,
-            GatewayError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::Quarantined)
-        ));
-        drop(gateway);
-    }
-
-    #[tokio::test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     async fn a_fenced_consent_revocation_quarantines_the_authority() {
         let gateway = Gateway::new(Box::new(ScriptedStore {
             mode: ScriptMode::FenceConsentRevocationAppend,
@@ -6951,13 +6792,8 @@ mod tests {
             .create_timeline("consent-revocation-fenced", None)
             .await
             .test_ok();
-        let (_, token) = gateway
-            .issue_consent_grant(
-                &timeline.id().to_string(),
-                consent_grant(EntityId::new(), 1),
-            )
-            .await
-            .test_ok();
+        let token =
+            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
         assert_eq!(
             gateway.consent_authority.state(),
             pos_core::ConsentAuthorityStateV1::Serving
@@ -6995,13 +6831,8 @@ mod tests {
             .create_timeline("consent-keyed-revocation-fenced", None)
             .await
             .test_ok();
-        let (_, token) = gateway
-            .issue_consent_grant(
-                &timeline.id().to_string(),
-                consent_grant(EntityId::new(), 1),
-            )
-            .await
-            .test_ok();
+        let token =
+            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
         assert_eq!(
             gateway.consent_authority.state(),
             pos_core::ConsentAuthorityStateV1::Serving
@@ -8749,10 +8580,10 @@ mod coverage_entrypoints {
                 .len(),
             2
         );
-        let grant = ConsentGrantedV1 {
+        let grant = pos_core::ConsentGrantPolicyV1 {
             subject_id: entity,
             grantee_id: EntityId::new(),
-            purpose: "host-owned-gateway".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_LOCATION,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -8761,9 +8592,7 @@ mod coverage_entrypoints {
             expiry_secs: 0,
             grant_seq: 3,
         };
-        gateway
-            .issue_consent_grant(&timeline.id().to_string(), grant.clone())
-            .await?;
+        let _token = gateway.record_grant_for_test(timeline.id(), &grant);
         gateway
             .issue_consent_revocation(
                 &timeline.id().to_string(),
@@ -8771,7 +8600,7 @@ mod coverage_entrypoints {
                     subject_id: grant.subject_id,
                     grantee_id: grant.grantee_id,
                     grant_seq: grant.grant_seq,
-                    fence_seq: 4,
+                    fence_seq: 3,
                 },
             )
             .await?;

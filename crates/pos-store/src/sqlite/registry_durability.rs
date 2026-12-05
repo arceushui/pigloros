@@ -100,7 +100,7 @@ fn restore(connection: &Connection, level: i64) -> bool {
 
 fn begin<E: DurabilityErrorV1>(connection: &Connection) -> Result<(), E> {
     connection
-        .execute_batch(super::begin_immediate_sql())
+        .execute_batch(super::immediate_begin_sql())
         .map_err(|error| E::storage(&error))
 }
 

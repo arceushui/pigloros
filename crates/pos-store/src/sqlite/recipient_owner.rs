@@ -33,7 +33,7 @@ use rustix::fs::{
 use zeroize::Zeroizing;
 
 use super::{
-    begin_immediate_sql, finish_immediate_transaction, finish_transaction, parse_timeline_id,
+    finish_immediate_transaction, finish_transaction, immediate_begin_sql, parse_timeline_id,
     sqlite_load_key_registry, CoreError, PublishedRecipientExportV1,
     RecipientExportDecryptionErrorV1, RecipientExportPublicationErrorV1, RecipientExportRequestV1,
     SqliteRollbackOnDrop, SqliteStore,
@@ -733,7 +733,7 @@ impl SqliteStore {
     ) -> Result<RecipientKeyDescriptorV1, CoreError> {
         let owner_id = recipient_owner_id_from_grantee(owner.grantee_id).map_err(storage_error)?;
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = (|| {
             validate_owner_directory(owner)?;
@@ -794,7 +794,7 @@ impl SqliteStore {
         owner: &RecipientKeyOwnerV1,
     ) -> Result<Vec<RecipientKeyDescriptorV1>, CoreError> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = validate_owner_directory(owner)
             .and_then(|()| ensure_recipient_custody_tables(&self.conn))
@@ -896,7 +896,7 @@ impl SqliteStore {
             })
             .and_then(|()| {
                 connection
-                    .execute_batch(begin_immediate_sql())
+                    .execute_batch(immediate_begin_sql())
                     .map_err(|_| RECIPIENT_REGISTRY_UNAVAILABLE)
             })
             .and_then(|()| {
@@ -1115,7 +1115,7 @@ impl SqliteStore {
         self.recover_recipient_exports_under_writer(owner)?;
         let export_id = self.reserve_recipient_export_id(owner)?;
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let (mut registry, identity, registered_digest, logical_head) = match self
             .pre_authorize_recipient_export_publication(
@@ -1324,7 +1324,7 @@ impl SqliteStore {
         owner: &RecipientKeyOwnerV1,
     ) -> Result<[u8; 16], RecipientExportPublicationErrorV1> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = (|| -> Result<[u8; 16], RecipientExportPublicationErrorV1> {
             validate_owner_directory(owner)?;
@@ -1361,7 +1361,7 @@ impl SqliteStore {
         owner: &RecipientKeyOwnerV1,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
         self.conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result =
             (|| -> Result<RecipientExportRecoveryProgressV1, RecipientExportPublicationErrorV1> {
@@ -1612,7 +1612,7 @@ impl SqliteStore {
                     epoch,
                 );
                 self.conn
-                    .execute_batch(begin_immediate_sql())
+                    .execute_batch(immediate_begin_sql())
                     .map_err(storage_error)
                     .and_then(|()| ensure_recipient_custody_tables(&self.conn))
                     .and_then(|()| claim_recipient_custody_directory(&self.conn, owner))
@@ -1666,7 +1666,7 @@ impl SqliteStore {
     ) -> Result<(), CoreError> {
         let result = self
             .conn
-            .execute_batch(begin_immediate_sql())
+            .execute_batch(immediate_begin_sql())
             .map_err(storage_error)
             .and_then(|()| ensure_recipient_custody_tables(&self.conn))
             .and_then(|()| claim_recipient_custody_directory(&self.conn, owner))
@@ -3273,10 +3273,11 @@ mod tests {
     use pos_core::{
         ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
         ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
-        ConsentCapabilityToken, ConsentGrantedV1, ErasureArtifactClassV1, ErasureContainmentGateV1,
-        ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventId, Hash, Kind,
-        RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq,
-        Timeline, TimelineExport, TimelineId, TimelineMeta, TimelineMode, WallTime,
+        ConsentCapabilityToken, ConsentGrantPolicyV1, ErasureArtifactClassV1,
+        ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
+        EventId, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
+        SchemaVersion, Seq, Timeline, TimelineExport, TimelineId, TimelineMeta, TimelineMode,
+        WallTime,
     };
     use pos_crypto::recipient_export::encrypt_timeline_export_v1;
     use rand::{rngs::StdRng, SeedableRng};
@@ -3360,10 +3361,10 @@ mod tests {
         store.bind_consent_authority(authority.serving_append_permit()?)?;
         let token = authority.record_grant_on_timeline(
             timeline.id(),
-            &ConsentGrantedV1 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: owner.grantee_id,
-                purpose: "recipient-publication-coverage".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: pos_core::MODALITY_EXPORT,
                 min_geo_resolution: 0,
                 fork_permitted: false,
@@ -4390,7 +4391,7 @@ mod tests {
                             .map_err(storage_error)
                             .and_then(|()| {
                                 connection
-                                    .execute_batch(begin_immediate_sql())
+                                    .execute_batch(immediate_begin_sql())
                                     .map_err(storage_error)
                             })
                     });
@@ -4565,10 +4566,10 @@ mod tests {
             SqliteStore::logical_head_unchecked_on(&fixture.store.conn, fixture.timeline)?;
         let wrong_owner_token = fixture.authority.record_grant_on_timeline(
             fixture.timeline,
-            &ConsentGrantedV1 {
+            &ConsentGrantPolicyV1 {
                 subject_id: EntityId::new(),
                 grantee_id: fixture.owner.grantee_id,
-                purpose: "wrong-recipient-publication-owner".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: pos_core::MODALITY_EXPORT,
                 min_geo_resolution: 0,
                 fork_permitted: false,

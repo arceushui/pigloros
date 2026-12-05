@@ -78,6 +78,10 @@ pub struct CommunityReservedPassV1 {
     pub reservation: CommunityReservationInputV1,
     /// `H(CBQ1)`, the pass quote.
     pub cbq1_digest: Hash,
+    /// `H(CSB1)`, the pass scope binding.
+    pub csb1_digest: Hash,
+    /// `H(CPV1)`, the pass host provenance.
+    pub cpv1_digest: Hash,
     /// The quote's maximum required nodes, edges and bytes.
     pub quote_maxima: [u64; 3],
     /// The trace rows held in the pass's entry: `n_due + 1`, the `F_p`

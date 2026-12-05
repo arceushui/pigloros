@@ -1,8 +1,8 @@
 use pos_core::geo_admission::GeoLocationAdmissionStore;
 use pos_core::{
-    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantedV1, ConsentRevokedV1,
-    CoreError, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, SchemaVersion,
-    Seq, SeqRange, Timeline, TimelineMeta, WallTime,
+    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentRevokedV1, CoreError,
+    EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, SchemaVersion, Seq,
+    SeqRange, Timeline, TimelineMeta, WallTime,
 };
 use pos_store::{
     import_timeline, import_timeline_with_id, memory::MemoryStore, AppendDedupKey,
@@ -179,7 +179,7 @@ fn assert_generic_consent_admission_is_closed(store: &mut dyn EventStore) {
         .is_err());
 
     assert!(store
-        .append_consent_bounded(
+        .append_consent_revocation_bounded(
             timeline.id(),
             &[EventDraft::new(
                 entity,
@@ -190,6 +190,7 @@ fn assert_generic_consent_admission_is_closed(store: &mut dyn EventStore) {
                 .serving_append_permit()
                 .test_ok(),
             10,
+            AppendDedupScope::from_keyed_hash([5; 32]),
         )
         .is_err());
 }
@@ -211,46 +212,10 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
         Seq::from_u64(0)
     );
     let subject = EntityId::new();
-    let grant = ConsentGrantedV1 {
-        subject_id: subject,
-        grantee_id: EntityId::new(),
-        purpose: "coordinate-check".to_owned(),
-        modalities: pos_core::MODALITY_LOCATION,
-        min_geo_resolution: 1,
-        fork_permitted: false,
-        export_permitted: false,
-        retention_days: 1,
-        expiry_secs: 0,
-        grant_seq: 1,
-    };
-    let grant_draft = EventDraft::new(
-        EntityId::new(),
-        Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-        grant.encode().test_ok(),
-    );
-    let foreign_permit = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
-        .serving_append_permit()
-        .test_ok();
-    assert!(store
-        .append_consent_bounded(
-            timeline.id(),
-            std::slice::from_ref(&grant_draft),
-            foreign_permit,
-            10,
-        )
-        .test_err()
-        .to_string()
-        .contains("does not match the bound authority"));
-    assert!(store
-        .append_consent_bounded(timeline.id(), &[grant_draft], permit, 10,)
-        .test_err()
-        .to_string()
-        .contains("coordinate mismatch"));
-
     let revocation = ConsentRevokedV1 {
         subject_id: subject,
-        grantee_id: grant.grantee_id,
-        grant_seq: grant.grant_seq,
+        grantee_id: EntityId::new(),
+        grant_seq: 1,
         fence_seq: 1,
     };
     let revocation_draft = EventDraft::new(
@@ -258,8 +223,23 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
         Kind::new(pos_core::EVENT_TYPE_CONSENT_REVOKED_V1),
         revocation.encode().test_ok(),
     );
+    let scope = AppendDedupScope::from_keyed_hash([6; 32]);
+    let foreign_permit = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+        .serving_append_permit()
+        .test_ok();
     assert!(store
-        .append_consent_bounded(timeline.id(), &[revocation_draft], permit, 10,)
+        .append_consent_revocation_bounded(
+            timeline.id(),
+            std::slice::from_ref(&revocation_draft),
+            foreign_permit,
+            10,
+            scope,
+        )
+        .test_err()
+        .to_string()
+        .contains("does not match the bound authority"));
+    assert!(store
+        .append_consent_revocation_bounded(timeline.id(), &[revocation_draft], permit, 10, scope)
         .test_err()
         .to_string()
         .contains("coordinate mismatch"));

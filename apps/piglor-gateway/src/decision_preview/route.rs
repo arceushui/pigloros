@@ -585,4 +585,4 @@ pub(crate) async fn read_decision_preview_route(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;

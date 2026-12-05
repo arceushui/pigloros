@@ -8,8 +8,8 @@ use pos_core::{
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
     ids::{EntityId, EventId, TimelineId},
     ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentAuthorityOriginV1,
-    ConsentGrantedV1, ConsentRevokedV1, ErasureContainmentGateV1, Plugin, PluginId, ProposedAction,
-    Reducer, State, EVENT_TYPE_CONSENT_REVOKED_V1, GEOGRAPHIC_EVENT_TYPE,
+    ConsentGrantPolicyV1, ConsentRevokedV1, ErasureContainmentGateV1, Plugin, PluginId,
+    ProposedAction, Reducer, State, EVENT_TYPE_CONSENT_REVOKED_V1, GEOGRAPHIC_EVENT_TYPE,
     HOST_CONSENT_CLOSED_EVENT_TYPE,
 };
 use pos_runtime::{
@@ -428,11 +428,11 @@ fn entity_state_projection_is_not_admitted() {
     );
 }
 
-fn grant(subject_id: EntityId) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id: EntityId::new(),
-        purpose: "staged-candidate-parity".to_owned(),
+        purpose_digest: [0; 32],
         modalities: pos_core::MODALITY_LOCATION,
         min_geo_resolution: 0,
         fork_permitted: false,

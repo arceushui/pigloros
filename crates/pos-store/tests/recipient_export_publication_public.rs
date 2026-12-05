@@ -7,7 +7,7 @@ use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
-    ConsentGate, ConsentGrantedV1, CoreError, EntityId, ErasureArtifactClassV1,
+    ConsentGate, ConsentGrantPolicyV1, CoreError, EntityId, ErasureArtifactClassV1,
     ErasureContainmentGateV1, ErasureErrorV1, ErasureInventoryPersistencePortV1,
     ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventStore, Hash,
     KeyDestructionRequestV1, KeyRegistryErrorV1, Kind, OwnerIdV1, RecipientExportPublicationRowV1,
@@ -54,11 +54,15 @@ fn evaluation() -> TestResult<pos_core::ReplayClaimEvaluationV1> {
     .map_err(|error| error.to_string().into())
 }
 
-fn grant(subject_id: EntityId, grantee_id: EntityId, export_permitted: bool) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+const fn grant(
+    subject_id: EntityId,
+    grantee_id: EntityId,
+    export_permitted: bool,
+) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id,
-        purpose: "recipient-export-public-contract".to_owned(),
+        purpose_digest: [0; 32],
         modalities: pos_core::MODALITY_EXPORT,
         min_geo_resolution: 0,
         fork_permitted: false,

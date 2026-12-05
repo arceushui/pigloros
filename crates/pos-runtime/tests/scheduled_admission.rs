@@ -17,7 +17,7 @@ use pos_core::{
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes, Capability,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
     CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentAuthorityOriginV1,
-    ConsentGrantedV1, ConsentRevokedV1, CoreError, CounterfactualDependencyErrorV1,
+    ConsentGrantPolicyV1, ConsentRevokedV1, CoreError, CounterfactualDependencyErrorV1,
     DelegateClassV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId,
     ErasureContainmentGateV1, Event, EventDraft, EventStore, FactualDependencyErrorV1,
     FactualEventRefV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHostOwnerV1,
@@ -1055,11 +1055,11 @@ fn nested_fork_pass_commits_in_stitched_timeline_order() {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn consent_grant(subject_id: EntityId) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn consent_grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id: entity(77),
-        purpose: "scheduled-admission".to_owned(),
+        purpose_digest: [0; 32],
         modalities: pos_core::MODALITY_LOCATION,
         min_geo_resolution: 0,
         fork_permitted: false,

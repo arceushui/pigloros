@@ -17,7 +17,7 @@ use std::sync::{
 
 use pos_core::{
     ActionApprover, ConsentAuthority, ConsentAuthorityOriginV1, ConsentCapabilityToken,
-    ConsentGrantedV1, EntityId, Hash, Kind, TimelineId,
+    ConsentGrantPolicyV1, EntityId, Hash, Kind, TimelineId,
 };
 use pos_runtime::{
     DomainImplementationKindV1, Driver, ManifestSlotV1, ObservationView, OutputAdmissionErrorV1,
@@ -361,10 +361,10 @@ fn bare_token(
 ) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
-            purpose: "pipeline-conformance".to_owned(),
+            purpose_digest: [0; 32],
             modalities: 0,
             min_geo_resolution: 0,
             fork_permitted: false,
