@@ -5,10 +5,10 @@ use pos_core::{
     crypto::Hash,
     event::{CanonicalBytes, Event, EventDraft, Kind, SchemaVersion},
     ids::{EntityId, EventId, TimelineId},
-    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentCapabilityToken,
-    ConsentError, ConsentGate, ConsentGrantPolicyV1, ErasureContainmentGateV1,
-    PipelineCommitReceiptV1, PipelineSecurityRevisionsV1, Plugin, PluginId, ProposedAction,
-    Reducer, State,
+    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentCapabilityToken, ConsentError, ConsentGate, ConsentGrantPolicyV1,
+    ErasureContainmentGateV1, PipelineCommitReceiptV1, PipelineSecurityRevisionsV1, Plugin,
+    PluginId, ProposedAction, Reducer, State,
 };
 use pos_runtime::{
     schema::EventTypeSchema, ActionRejectionOriginV1, ActionSubmissionError, Driver,
@@ -617,7 +617,7 @@ fn protected_public_seam_checks_timeline_and_rechecks_at_commit_head() {
     let mut store = admission_store();
     let timeline = test_ok(store.create_timeline("protected-commit-head")).id();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let grant = grant(subject);
     let token = authority.record_grant_on_timeline(timeline, &grant);
     let mut registry = PluginRegistry::new().with_consent_authority(authority.clone());
@@ -678,7 +678,7 @@ fn protected_public_seam_checks_timeline_and_rechecks_at_commit_head() {
 fn protected_public_seam_fails_closed_without_a_bound_gate() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new();
     register_output_driver(
@@ -736,9 +736,9 @@ impl ConsentGate for MismatchedDraftGate {
 fn protected_public_seam_rejects_a_gate_that_returns_a_different_token() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
-    let issuing_authority = ConsentAuthority::new();
+    let issuing_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = issuing_authority.record_grant_on_timeline(timeline, &grant(subject));
-    let other_authority = ConsentAuthority::new();
+    let other_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let returned = other_authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry =
         PluginRegistry::new().with_consent_gate(Arc::new(MismatchedDraftGate { returned }));
@@ -767,7 +767,7 @@ fn protected_public_seam_rejects_a_draft_for_a_different_subject() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
     let other_subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new().with_consent_authority(authority);
     register_output_driver(
@@ -796,7 +796,7 @@ fn protected_public_seam_rejects_a_draft_for_a_different_subject() {
 fn protected_public_seam_rejects_a_retention_draft_for_a_different_subject() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new().with_consent_authority(authority);
     register_output_driver(
@@ -906,7 +906,7 @@ fn protected_public_seam_revalidates_at_the_fresh_commit_fence_time() {
     let mut store = admission_store();
     let timeline = test_ok(store.create_timeline("protected-fresh-time")).id();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let observed_now_secs = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(CommitFenceGate {
@@ -949,7 +949,7 @@ fn protected_append_fence_rejects_before_store_append() {
     let mut store = admission_store();
     let timeline = test_ok(store.create_timeline("protected-fence"));
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline.id(), &grant(subject));
     let observed_now_secs = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(CommitFenceGate {
@@ -989,7 +989,7 @@ fn protected_append_fence_rejects_before_store_append() {
 fn protected_public_seam_aborts_when_the_gate_rejects_a_draft() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new().with_consent_gate(Arc::new(RejectingDraftGate));
     register_output_driver(
@@ -1017,7 +1017,7 @@ fn protected_public_seam_aborts_when_the_gate_rejects_a_draft() {
 fn ordinary_step_and_tick_enforce_projection_and_draft_boundaries() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
 
     let mut step_with_projection = PluginRegistry::new().with_consent_authority(authority.clone());
@@ -1076,7 +1076,7 @@ fn protected_cadenced_public_seam_stages_and_commits() {
     let mut store = admission_store();
     let timeline = test_ok(store.create_timeline("protected-cadence")).id();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new().with_consent_authority(authority);
     register_output_driver(
@@ -1301,7 +1301,7 @@ fn public_registry_distinguishes_public_and_protected_projection_events() {
 fn public_registry_rejects_a_protected_driver_without_matching_consent() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut protected = PluginRegistry::new().with_consent_authority(authority);
     register_output_driver(
@@ -1330,7 +1330,7 @@ fn public_registry_rechecks_revocation_when_committing() {
     let mut store = admission_store();
     let timeline = test_ok(store.create_timeline("revocation-commit")).id();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let consent_grant = grant(subject);
     let token = authority.record_grant_on_timeline(timeline, &consent_grant);
     let mut revoked = PluginRegistry::new().with_consent_authority(authority.clone());
@@ -1373,7 +1373,7 @@ fn public_registry_rechecks_revocation_when_committing() {
 #[test]
 fn public_registry_requires_a_gate_for_protected_projection_state() {
     let timeline = TimelineId::new();
-    let projection_authority = ConsentAuthority::new();
+    let projection_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let projection_subject = EntityId::new();
     let projection_token =
         projection_authority.record_grant_on_timeline(timeline, &grant(projection_subject));
@@ -1617,7 +1617,7 @@ fn public_registry_rejects_unknown_actions_in_live_and_replay_modes() {
 fn public_registry_requires_a_gate_for_protected_admission() {
     let mut store = admission_store();
     let timeline = test_ok(store.create_timeline("protected-missing-gate")).id();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(EntityId::new()));
     let mut protected_missing_gate = PluginRegistry::new().with_consent_authority(authority);
     let revisions = observe(&protected_missing_gate, &mut store, timeline);
@@ -1686,7 +1686,7 @@ fn public_cadence_executes_driver_output_through_the_consent_boundary() {
 fn public_registry_gate_projection_and_control_marker_seams_are_distinguishable() {
     let mut unbound = PluginRegistry::new().without_consent_gate();
     assert!(unbound.clone_consent_gate().is_none());
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let protected_token =
         authority.record_grant_on_timeline(TimelineId::new(), &grant(EntityId::new()));
     let unbound_timeline = TimelineId::new();
@@ -1705,7 +1705,7 @@ fn public_registry_gate_projection_and_control_marker_seams_are_distinguishable(
     let timeline = TimelineId::new();
     let subject = EntityId::new();
     let unrelated = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new().with_consent_authority(authority);
     test_ok(registry.register_generated(
@@ -1776,7 +1776,7 @@ fn protected_projection_seams_reject_foreign_subjects_and_missing_or_foreign_gat
     let timeline = TimelineId::new();
     let subject = EntityId::new();
     let foreign_subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut foreign_projection = PluginRegistry::new().with_consent_authority(authority);
     foreign_projection.register_test_driver(Box::new(SubscribedDriver {
@@ -1814,7 +1814,7 @@ fn protected_projection_seams_reject_foreign_subjects_and_missing_or_foreign_gat
         Err(RuntimeError::ConsentOperationUnavailable)
     ));
 
-    let foreign_authority = ConsentAuthority::new();
+    let foreign_authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let foreign_gate = PluginRegistry::new().with_consent_authority(foreign_authority);
     assert!(matches!(
         foreign_gate.into_authorized_projections(timeline, Seq::ZERO, 1, Some(&token), None),
@@ -1826,7 +1826,7 @@ fn protected_projection_seams_reject_foreign_subjects_and_missing_or_foreign_gat
 fn protected_draft_seam_rejects_a_modality_not_in_the_presented_token() {
     let timeline = TimelineId::new();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new().with_consent_authority(authority);
     register_output_driver(
@@ -2038,7 +2038,9 @@ fn public_registry_reports_registered_plugin_metadata() {
     assert_eq!(composition.plugins[0].version, "0.1.0");
     assert!(PluginRegistry::new_replay().is_empty());
     assert!(PluginRegistry::new()
-        .with_consent_gate(Arc::new(ConsentAuthority::new()))
+        .with_consent_gate(Arc::new(ConsentAuthority::new(
+            ConsentAuthorityOriginV1::Unshared
+        )))
         .clone_consent_gate()
         .is_some());
 }
@@ -2295,7 +2297,7 @@ fn protected_recovery_fails_closed_after_the_consent_gate_is_unbound() {
     let mut store = admission_store();
     let timeline = test_ok(store.create_timeline("protected-recovery-missing-gate")).id();
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut registry = PluginRegistry::new().with_consent_authority(authority);
     register_output_driver(

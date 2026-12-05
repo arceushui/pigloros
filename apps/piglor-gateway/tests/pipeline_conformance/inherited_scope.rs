@@ -12,8 +12,8 @@ use std::sync::{
 };
 
 use pos_core::{
-    ConsentAuthority, CoreError, EntityId, ErasureContainmentErrorV1, ErasureContainmentGateV1,
-    Event, EventReadBounds, Seq, SeqRange, TimelineId, TimelineMeta,
+    ConsentAuthority, ConsentAuthorityOriginV1, CoreError, EntityId, ErasureContainmentErrorV1,
+    ErasureContainmentGateV1, Event, EventReadBounds, Seq, SeqRange, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     LocalScheduledAdmissionHostV1, PluginRegistry, RuntimeError, ScheduledAdmissionStoreV1,
@@ -147,7 +147,7 @@ pub fn frozen_ancestor_fails_pass_and_read() -> Capture {
     .test_ok();
     for mut lineage in lineages() {
         let store = lineage.store;
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (mut registry, steps) = signalling_registry(&lineage, &authority);
         let child_chain = ancestry(lineage.backend.as_ref(), lineage.child);
         let grandchild_chain = ancestry(lineage.backend.as_ref(), lineage.grandchild);
@@ -207,7 +207,7 @@ pub fn completed_ancestor_follows_persisted_state() -> Capture {
     let mut capture = Capture::default();
     for lineage in lineages() {
         let store = lineage.store;
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (mut registry, _) = signalling_registry(&lineage, &authority);
         let child_chain = ancestry(lineage.backend.as_ref(), lineage.child);
         let unrelated_chain = ancestry(lineage.backend.as_ref(), lineage.unrelated_fork);
@@ -274,7 +274,7 @@ pub fn export_and_projection_fail_closed() -> Capture {
 
 fn record_export_and_projection(capture: &mut Capture, scope: &str, lineage: &Lineage) {
     let store = lineage.store;
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let subject = EntityId::new();
     let token = persona_token(&authority, lineage.child, subject);
     let (mut registry, _) = signalling_registry(lineage, &authority);
@@ -329,7 +329,7 @@ pub fn unanchored_step_all_fails_closed() -> Capture {
     .test_ok();
     for mut lineage in lineages() {
         let store = lineage.store;
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let (mut registry, steps) = signalling_registry(&lineage, &authority);
         let child_chain: Vec<TimelineMeta> = ancestry(lineage.backend.as_ref(), lineage.child);
         let revisions = host

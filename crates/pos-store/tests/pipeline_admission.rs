@@ -13,23 +13,23 @@ use pos_core::{
     AppendDedupScope, AppendIdentity, AuthorityGranteeV1, AuthorityPersistenceHostV1,
     AuthorityPersistencePortV1, AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentRevokedV1, CoreError,
-    CounterfactualDependencyReadPortV1, DelegateClassV1, DependencyEdgeRecordV1,
-    DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageRequestV1,
-    DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, Event, EventDraft,
-    EventNodeBindingV1, EventStore, FactualCutV1, FactualDriverStepV1, FactualFoldBindingV1,
-    FactualFoldSourceV1, FactualHeadV1, FactualIngressEventV1, FactualInputV1, FactualNodeKeyV1,
-    FactualOutputV1, FactualOwnerIdV1, FactualPrefixReadPortV1, FactualPriorNodeV1,
-    FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1, FactualTickShapeV1,
-    GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, Kind,
-    OutputNodeBindingV1, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
-    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
-    PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1, PipelineCommitReceiptV1,
-    PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1, PipelineObservationAnchorV1,
-    PipelineOutcomeV1, PipelinePreconditionV1, PipelineReceiptLookupV1,
-    PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, PrincipalRefV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq, SeqRange,
-    TentativePipelineResultV1, TickDependencyRecordV1, TimelineId, WallTime,
+    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentRevokedV1, CoreError, CounterfactualDependencyReadPortV1, DelegateClassV1,
+    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
+    DependencyPageRequestV1, DependencyReadScopeV1, EntityId, ErasureContainmentGateV1, Event,
+    EventDraft, EventNodeBindingV1, EventStore, FactualCutV1, FactualDriverStepV1,
+    FactualFoldBindingV1, FactualFoldSourceV1, FactualHeadV1, FactualIngressEventV1,
+    FactualInputV1, FactualNodeKeyV1, FactualOutputV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
+    FactualPriorNodeV1, FactualScheduledTickV1, FactualTickContextV1, FactualTickDependenciesV1,
+    FactualTickShapeV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
+    GatewayModeProfileRefV1, Hash, Kind, OutputNodeBindingV1, PipelineAdmissionBasisDraftV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
+    PipelineAdmissionPortV1, PipelineAttemptDraftV1, PipelineAttemptIdV1, PipelineAttemptV1,
+    PipelineCommitReceiptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
+    PipelineObservationAnchorV1, PipelineOutcomeV1, PipelinePreconditionV1,
+    PipelineReceiptLookupV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1,
+    PrincipalRefV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, Seq,
+    SeqRange, TentativePipelineResultV1, TickDependencyRecordV1, TimelineId, WallTime,
     APPEND_IDENTITY_RETENTION_MICROS, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
     FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
     MAX_DEPENDENCY_NODE_INPUTS_V1, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_RECORDED_DEPENDENCY_NODES_V1,
@@ -3068,7 +3068,7 @@ fn bound_seqs(declaration: &FactualTickDependenciesV1) -> Vec<u64> {
 /// goes through the Gateway's consent seam, which requires its entity to be
 /// its subject and its payload well formed.
 fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64) {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
     let subject = entity(50);
     let marker = EventDraft::new(

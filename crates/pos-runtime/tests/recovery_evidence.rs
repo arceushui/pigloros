@@ -356,7 +356,7 @@ fn scheduler_skips_metadata_only_plugins_and_rejects_cadence_overflow() {
 
     let mut cadenced = gated_registry();
     let key = ProjectionKey::new(EntityId::new());
-    let authority = pos_core::ConsentAuthority::new();
+    let authority = pos_core::ConsentAuthority::new(pos_core::ConsentAuthorityOriginV1::Unshared);
     let grant = pos_core::ConsentGrantPolicyV1 {
         subject_id: key.entity_id().to_owned(),
         grantee_id: EntityId::new(),

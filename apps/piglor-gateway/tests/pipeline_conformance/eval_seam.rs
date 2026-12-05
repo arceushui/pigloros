@@ -4,7 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use pos_core::{ConsentAuthority, EntityId, Event, EventDraft, ScheduledObservationProfileV1};
+use pos_core::{
+    ConsentAuthority, ConsentAuthorityOriginV1, EntityId, Event, EventDraft,
+    ScheduledObservationProfileV1,
+};
 use pos_experiment::{
     CalibrationReportEvaluatorV1, Experiment, ExperimentConfig, PipelineEvaluationOutcomeV1,
     StopCondition, TickOutcome,
@@ -166,7 +169,7 @@ pub fn unowned_output_parity() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("unowned-output").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = persona_token(&authority, timeline, entity);
         let intruder = || {
             ScriptedDriver::new(
@@ -234,7 +237,7 @@ pub fn derivation_units() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("persona-eval").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = persona_token(&authority, timeline, entity);
         let diagnostics = EvalDiagnosticsV1::default();
         let mut registry = persona_and_eval(&authority, entity, &diagnostics);
@@ -287,7 +290,7 @@ pub fn exactly_once_across_restart_discard_and_fork() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("restart").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         append_sources(
             backend.as_mut(),
             timeline,
@@ -344,7 +347,7 @@ pub fn budget_never_splits_a_pair() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("capped").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = append_sources(
             backend.as_mut(),
             timeline,
@@ -390,7 +393,7 @@ pub fn subscriptions_are_consent_gated() -> Capture {
         let timeline = backend.create_timeline("consent-gated").test_ok().id();
         let subject = EntityId::new();
         let other = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         append_sources(
             backend.as_mut(),
             timeline,
@@ -437,7 +440,7 @@ pub fn replay_never_derives() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("replay").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         append_sources(
             backend.as_mut(),
             timeline,
@@ -485,7 +488,7 @@ pub fn predictor_supplied_label() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("label").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         append_sources(
             backend.as_mut(),
             timeline,
@@ -528,7 +531,7 @@ pub fn injected_orphan_outcome() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("orphan").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = append_sources(
             backend.as_mut(),
             timeline,
@@ -800,7 +803,7 @@ pub fn legacy_history() -> Capture {
         append_sources(backend.as_mut(), timeline, &history.drafts);
         let committed = events(backend.as_ref(), timeline);
         let head = backend.logical_head(timeline).test_ok();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut registry = gated_registry(Some(&authority));
         registry
             .register_generated(
@@ -907,7 +910,7 @@ pub fn derived_evaluation_profile_tag() -> Capture {
             )
             .test_ok();
         let session = experiment.start().test_ok();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = persona_token(&authority, session.timeline().id(), entity);
         let mut session = session
             .with_consent_authority(authority)

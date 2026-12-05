@@ -21,10 +21,10 @@ use pos_core::{
     crypto::Hash,
     event::{CanonicalBytes, Event, EventDraft, Kind, SchemaVersion},
     ids::{EntityId, EventId, PluginId, TimelineId},
-    is_subject_controlled_event_type, Capability, ConsentAuthority, ConsentCapabilityToken,
-    ConsentGrantPolicyV1, ErasureContainmentGateV1, Plugin, EVENT_TYPE_CONSENT_GRANTED_V1,
-    HOST_CONSENT_CLOSED_EVENT_TYPE, MODALITY_EXPORT, MODALITY_LOCATION, MODALITY_MODEL_FIT,
-    MODALITY_PERSONA,
+    is_subject_controlled_event_type, Capability, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentCapabilityToken, ConsentGrantPolicyV1, ErasureContainmentGateV1, Plugin,
+    EVENT_TYPE_CONSENT_GRANTED_V1, HOST_CONSENT_CLOSED_EVENT_TYPE, MODALITY_EXPORT,
+    MODALITY_LOCATION, MODALITY_MODEL_FIT, MODALITY_PERSONA,
 };
 use pos_runtime::{
     Driver, ObservationView, OutputPolicyBindingV1, OutputPolicySourceV1, PluginCompositionErrorV1,
@@ -275,7 +275,11 @@ fn verified_fixture(authority: &ConsentAuthority, subject: EntityId, other: Enti
 fn a_public_pass_sees_no_consent_sensitive_event() {
     let subject = EntityId::new();
     let other = EntityId::new();
-    let mut fixture = verified_fixture(&ConsentAuthority::new(), subject, other);
+    let mut fixture = verified_fixture(
+        &ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
+        subject,
+        other,
+    );
 
     assert_eq!(fixture.public_view(), vec![(ORDINARY.to_owned(), other)]);
 }
@@ -284,7 +288,7 @@ fn a_public_pass_sees_no_consent_sensitive_event() {
 fn a_protected_pass_sees_only_its_subject_within_the_granted_modalities() {
     let subject = EntityId::new();
     let other = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let mut fixture = verified_fixture(&authority, subject, other);
     let persona =
         authority.record_grant_on_timeline(fixture.timeline, &grant(subject, MODALITY_PERSONA));
@@ -308,7 +312,7 @@ fn a_protected_pass_sees_only_its_subject_within_the_granted_modalities() {
 fn a_later_grant_delivers_every_earlier_hidden_event() {
     let subject = EntityId::new();
     let other = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let mut fixture = verified_fixture(&authority, subject, other);
     let ordinary_only = vec![(ORDINARY.to_owned(), other)];
 
@@ -329,7 +333,7 @@ fn a_later_grant_delivers_every_earlier_hidden_event() {
 #[test]
 fn a_consent_event_never_reaches_a_driver_even_for_its_own_subject() {
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let seen = Seen::default();
     let mut fixture = Fixture::new(
         authority.clone(),
@@ -351,7 +355,7 @@ fn a_consent_event_never_reaches_a_driver_even_for_its_own_subject() {
 #[test]
 fn driver_visibility_agrees_with_the_shared_subject_controlled_predicate() {
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let table = [
         PERSONA,
         "geo.location.v1",
@@ -440,7 +444,7 @@ fn assert_rejected_everywhere(event_type: &str) {
     let plugin = DriverPlugin {
         id: PluginId::new(),
     };
-    let mut registry = consent_registry(ConsentAuthority::new());
+    let mut registry = consent_registry(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared));
 
     let generated = registry.register_generated(&plugin, None, Some(cursor()));
     let verified = registry.register_test_driver_with_verified_output_policy(
@@ -487,7 +491,7 @@ fn a_cursor_subscription_to_a_fork_or_retention_type_is_rejected_at_registration
 #[test]
 fn the_panicking_test_support_path_rejects_a_cursor_subscription_too() {
     let seen = Seen::default();
-    let mut registry = consent_registry(ConsentAuthority::new());
+    let mut registry = consent_registry(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared));
     let driver = RecordingDriver::new(&[PERSONA], false, &seen);
     let register = AssertUnwindSafe(|| registry.register_test_driver(Box::new(driver)));
     let message = std::panic::catch_unwind(register)
@@ -503,7 +507,7 @@ fn the_panicking_test_support_path_rejects_a_cursor_subscription_too() {
 #[test]
 fn a_cursor_based_subscriber_to_ordinary_types_keeps_its_view() {
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let seen = Seen::default();
     let subscriptions = [
         ORDINARY,
@@ -536,7 +540,7 @@ fn a_cursor_based_subscriber_to_ordinary_types_keeps_its_view() {
 #[test]
 fn a_later_change_of_a_cursor_drivers_declarations_has_no_effect() {
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let seen = Seen::default();
     let mut driver = RecordingDriver::new(&[ORDINARY], false, &seen);
     driver.changed_subscriptions = kinds(&[ORDINARY, LATER, PERSONA]);
@@ -567,7 +571,7 @@ fn a_later_change_of_a_cursor_drivers_declarations_has_no_effect() {
 #[test]
 fn a_later_change_of_a_verified_drivers_declarations_has_no_effect() {
     let subject = EntityId::new();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let seen = Seen::default();
     let mut driver = RecordingDriver::new(&[PERSONA, ORDINARY], true, &seen);
     driver.changed_subscriptions = Vec::new();

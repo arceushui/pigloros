@@ -7,9 +7,10 @@ use pos_core::{
     crypto::Hash,
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
     ids::{EntityId, EventId, TimelineId},
-    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentGrantPolicyV1,
-    ConsentRevokedV1, ErasureContainmentGateV1, Plugin, PluginId, ProposedAction, Reducer, State,
-    EVENT_TYPE_CONSENT_REVOKED_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    ActionApprover, ActionRejected, Capability, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentGrantPolicyV1, ConsentRevokedV1, ErasureContainmentGateV1, Plugin, PluginId,
+    ProposedAction, Reducer, State, EVENT_TYPE_CONSENT_REVOKED_V1, GEOGRAPHIC_EVENT_TYPE,
+    HOST_CONSENT_CLOSED_EVENT_TYPE,
 };
 use pos_runtime::{
     fold_detached_candidate_v1, is_reviewed_staged_factory, HostProjectionProviderV1,
@@ -462,7 +463,7 @@ fn revocation(subject: EntityId, seq: u64) -> Event {
 /// A default registry keeps its erasure containment fail-closed, so the
 /// fixture binds the open test gate before any projection read.
 fn live_fold_state(timeline: TimelineId, subject: EntityId, events: &[Event]) -> Option<State> {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(timeline, &grant(subject));
     let mut live = PluginRegistry::new()
         .with_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))

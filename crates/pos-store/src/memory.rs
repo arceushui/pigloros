@@ -14095,8 +14095,9 @@ mod coverage_entrypoints {
         WorldRecordingReceiptV1, WorldReplayHandleInputV1, WorldReplayHandleV1,
     };
     use pos_core::{
-        ConsentAuthority, ErasureVerifiedEmptyInventoryQueryV1, ErasureVerifiedInventoryQueryV1,
-        KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, PublicKey, ERASURE_MAX_INVENTORY_TIMELINES,
+        ConsentAuthority, ConsentAuthorityOriginV1, ErasureVerifiedEmptyInventoryQueryV1,
+        ErasureVerifiedInventoryQueryV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, PublicKey,
+        ERASURE_MAX_INVENTORY_TIMELINES,
     };
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -14918,7 +14919,7 @@ mod coverage_entrypoints {
     fn consent_append_rejects_a_missing_permit_after_authority_binding() {
         let mut store = new_store();
         let timeline = ok(store.create_timeline("coverage-missing-permit"));
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
         expect_err(store.append_bounded_with_boundary(timeline.id(), &[], 10, true, None, None));
     }
@@ -14939,7 +14940,7 @@ mod coverage_entrypoints {
             Kind::new(pos_core::EVENT_TYPE_CONSENT_REVOKED_V1),
             ok(revocation.encode()),
         );
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let permit = ok(authority.serving_append_permit());
         ok(store.bind_consent_authority(permit));
         let consent_scope = AppendDedupScope::from_keyed_hash([101; 32]);
