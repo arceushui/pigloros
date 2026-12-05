@@ -79,7 +79,7 @@ fn session_token(
 
 #[test]
 fn the_policy_form_records_a_session_for_its_clear_fields() {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     let token = authority.record_grant_on_timeline(timeline, &policy);
@@ -97,7 +97,7 @@ fn the_policy_form_records_a_session_for_its_clear_fields() {
 
 #[test]
 fn a_policy_outside_the_grant_bounds_is_refused_and_restores_nothing() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let valid = policy();
     let nil = EntityId::from_ulid(ulid::Ulid::nil());
@@ -136,7 +136,7 @@ fn a_policy_outside_the_grant_bounds_is_refused_and_restores_nothing() -> TestRe
 
 #[test]
 fn entries_restore_a_verified_grant_and_apply_a_revocation_event() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
@@ -162,7 +162,7 @@ fn entries_restore_a_verified_grant_and_apply_a_revocation_event() -> TestResult
 
 #[test]
 fn an_unmatched_revocation_leaves_the_restored_sessions_unchanged() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
@@ -186,7 +186,7 @@ fn an_unmatched_revocation_leaves_the_restored_sessions_unchanged() -> TestResul
 
 #[test]
 fn entries_replace_only_the_restored_timeline() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let restored = TimelineId::new();
     let untouched = TimelineId::new();
     let policy = policy();
@@ -202,7 +202,7 @@ fn entries_replace_only_the_restored_timeline() -> TestResult {
 
 #[test]
 fn the_history_limit_applies_to_entries() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let count = MAX_CONSENT_HISTORY_EVENTS + 1;
     let grant = ConsentHistoryEntry::Grant(policy());
@@ -215,7 +215,7 @@ fn the_history_limit_applies_to_entries() -> TestResult {
 
 #[test]
 fn a_grant_event_handed_over_undecoded_is_refused() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
@@ -236,7 +236,7 @@ fn a_grant_event_handed_over_undecoded_is_refused() -> TestResult {
 
 #[test]
 fn revocation_events_must_decode_and_name_their_own_coordinates() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
@@ -284,7 +284,7 @@ fn revocation_events_must_decode_and_name_their_own_coordinates() -> TestResult 
 
 #[test]
 fn events_outside_the_consent_namespace_are_ignored() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     let other = event(

@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use pos_core::{
-    CanonicalBytes, ConsentAuthority, ConsentCapabilityToken, EntityId, ErasureContainmentGateV1,
-    Event, EventDraft, EventId, Kind, TimelineId,
+    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentCapabilityToken, EntityId,
+    ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, TimelineId,
 };
 use pos_plugin_eval::{
     draft_outcome, draft_prediction, EvalDerivationConfigV1, EvalDerivationDriver,
@@ -235,7 +235,7 @@ pub fn bad_eligible_sources_are_quarantined() -> Capture {
         ] {
             let timeline = backend.create_timeline(kind).test_ok().id();
             let entity = EntityId::new();
-            let authority = ConsentAuthority::new();
+            let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
             let sources = append(
                 backend.as_mut(),
                 timeline,
@@ -279,7 +279,7 @@ pub fn invalid_probabilities_are_quarantined() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("probabilities").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let drafts: Vec<EventDraft> = [
             f64::NAN,
             f64::INFINITY,
@@ -313,7 +313,7 @@ pub fn later_mapping_derives_once() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("later-mapping").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = append(
             backend.as_mut(),
             timeline,
@@ -353,7 +353,7 @@ pub fn mapping_rollback_never_rederives() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("rollback").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = append(
             backend.as_mut(),
             timeline,
@@ -387,7 +387,7 @@ pub fn precedence_and_bounded_decoding() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("precedence").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = append(
             backend.as_mut(),
             timeline,
@@ -431,7 +431,7 @@ pub fn invalid_prefix_discards_the_pass() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("invalid-prefix").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         append(
             backend.as_mut(),
             timeline,
@@ -473,7 +473,7 @@ pub fn erased_sources_never_reach_eval() -> Capture {
     let mut capture = Capture::default();
     for (store, mut backend) in stores() {
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let drafts = [good(entity, true), unreadable(entity)];
         let frozen = backend.create_timeline("frozen").test_ok().id();
         let open = backend.create_timeline("open").test_ok().id();

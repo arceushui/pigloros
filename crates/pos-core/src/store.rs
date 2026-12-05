@@ -1810,6 +1810,7 @@ mod tests {
     use crate::{
         clock::{Seq, WallTime},
         consent::ConsentAuthority,
+        consent_authority::ConsentAuthorityOriginV1,
         crypto::Hash,
         event::{CanonicalBytes, EventDraft, Kind, SchemaVersion},
         ids::{EntityId, EventId, TimelineId},
@@ -2688,7 +2689,8 @@ mod tests {
             .append_consent_revocation_bounded(
                 id,
                 &[],
-                ConsentAuthority::new().serving_append_permit()?,
+                ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+                    .serving_append_permit()?,
                 1,
                 AppendDedupScope::from_keyed_hash([8; 32]),
             )

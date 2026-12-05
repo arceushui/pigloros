@@ -1,8 +1,8 @@
 use pos_core::geo_admission::GeoLocationAdmissionStore;
 use pos_core::{
-    CanonicalBytes, ConsentAuthority, ConsentRevokedV1, CoreError, EntityId,
-    ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, SchemaVersion, Seq, SeqRange,
-    Timeline, TimelineMeta, WallTime,
+    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentRevokedV1, CoreError,
+    EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, SchemaVersion, Seq,
+    SeqRange, Timeline, TimelineMeta, WallTime,
 };
 use pos_store::{
     import_timeline, import_timeline_with_id, memory::MemoryStore, AppendDedupKey,
@@ -186,7 +186,9 @@ fn assert_generic_consent_admission_is_closed(store: &mut dyn EventStore) {
                 Kind::new("ordinary.event"),
                 CanonicalBytes::from_static(b"not-consent"),
             )],
-            ConsentAuthority::new().serving_append_permit().test_ok(),
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+                .serving_append_permit()
+                .test_ok(),
             10,
             AppendDedupScope::from_keyed_hash([5; 32]),
         )
@@ -200,7 +202,7 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
     let timeline = store
         .create_timeline("consent-coordinate-mismatch")
         .test_ok();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     store
         .bind_consent_authority(authority.serving_append_permit().test_ok())
         .test_ok();
@@ -222,7 +224,9 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
         revocation.encode().test_ok(),
     );
     let scope = AppendDedupScope::from_keyed_hash([6; 32]);
-    let foreign_permit = ConsentAuthority::new().serving_append_permit().test_ok();
+    let foreign_permit = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+        .serving_append_permit()
+        .test_ok();
     assert!(store
         .append_consent_revocation_bounded(
             timeline.id(),

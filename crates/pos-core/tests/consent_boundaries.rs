@@ -2,8 +2,8 @@ use pos_core::{
     clock::WallTime,
     consent::{ConsentGate, EVENT_TYPE_CONSENT_REVOKED_V1},
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
-    ConsentAuthority, ConsentError, ConsentGrantPolicyV1, ConsentHistoryEntry, ConsentRevokedV1,
-    EntityId, EventId, Hash, TimelineId,
+    ConsentAuthority, ConsentAuthorityOriginV1, ConsentError, ConsentGrantPolicyV1,
+    ConsentHistoryEntry, ConsentRevokedV1, EntityId, EventId, Hash, TimelineId,
 };
 
 fn test_ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -47,7 +47,7 @@ fn grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
 
 #[test]
 fn durable_revocation_decode_and_timeline_fence_are_public_seams() {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let subject = EntityId::new();
     let durable_grant = grant(subject, 1);

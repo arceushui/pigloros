@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use pos_core::{
     clock::WallTime, AppendDedupScope, CanonicalBytes, ConsentAppendPermit, ConsentAuthority,
-    ConsentGrantPolicyV1, ConsentLeaseGenerationV1, ConsentRevokedV1, CoreError, EntityId,
-    ErasureContainmentGateV1, EventDraft, EventId, EventStore, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, Kind, Seq, Signature, TimelineEventEnvelopeInputV1,
-    TimelineEventEnvelopeV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1,
+    ConsentAuthorityOriginV1, ConsentGrantPolicyV1, ConsentLeaseGenerationV1, ConsentRevokedV1,
+    CoreError, EntityId, ErasureContainmentGateV1, EventDraft, EventId, EventStore, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, Seq, Signature,
+    TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, TimelineId,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
@@ -997,7 +997,8 @@ fn only_the_bound_permit_appends() -> TestResult {
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
     let mut append = world.append_request(&request, operation_id, fence)?;
-    append.permit = ConsentAuthority::new().serving_append_permit()?;
+    append.permit =
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
     assert_eq!(world.append_as(&append, world.g1), Err(LEASED));
     let unbound = World::new()?;
     let mut foreign = world.append_request(&request, operation_id, fence)?;
