@@ -1121,6 +1121,10 @@ struct Leased {
 }
 
 async fn leased() -> TestResult<Leased> {
+    leased_settling(INVOCATION).await
+}
+
+async fn leased_settling(settled_invocation: [u8; 16]) -> TestResult<Leased> {
     let TerminalFixture {
         manager,
         started,
@@ -1128,7 +1132,7 @@ async fn leased() -> TestResult<Leased> {
         attempt,
         release,
         mut processes,
-    } = terminal_fixture(INVOCATION, false).await?;
+    } = terminal_fixture(settled_invocation, false).await?;
     processes.exit_payload()?;
     let cutoff = Instant::now() + Duration::from_secs(10);
     let helper = manager
@@ -1198,7 +1202,7 @@ fn a_helper_lease_needs_a_duplicable_work_handle() -> TestResult {
 
 #[tokio::test]
 async fn a_changed_or_unreadable_stop_post_forfeits_the_recheck() -> TestResult {
-    let leased = leased().await?;
+    let leased = leased_settling([0x55; 16]).await?;
     let Leased {
         helper,
         processes,
@@ -1353,9 +1357,9 @@ async fn emptiness_proofs_surface_retention_and_cgroup_read_failures() -> TestRe
                 .is_err()
         );
     }
-    std::fs::remove_file(processes.cgroup_file("cgroup.events"))?;
+    std::fs::write(processes.cgroup_file("cgroup.events"), b"nonsense\n")?;
     assert!(matches!(
-        prove_empty(&cgroup, cutoff).await,
+        prove_empty(&cgroup, Instant::now() + Duration::from_secs(2)).await,
         Err(TerminalCaptureError::Cgroup(_))
     ));
     Ok(())
@@ -1401,7 +1405,7 @@ async fn the_stop_post_read_is_bounded_and_only_a_missing_control_pid_means_no_h
         attempt,
         release,
         mut processes,
-    } = terminal_fixture(INVOCATION, false).await?;
+    } = terminal_fixture([0x55; 16], false).await?;
     processes.exit_payload()?;
     assert!(matches!(
         manager
@@ -1417,5 +1421,25 @@ async fn the_stop_post_read_is_bounded_and_only_a_missing_control_pid_means_no_h
             .await,
         Err(TerminalCaptureError::Manager(_))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_unit_settled_before_the_helper_lease_has_no_helper() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    processes.settle_for_custody();
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    assert!(manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await?
+        .is_none());
     Ok(())
 }

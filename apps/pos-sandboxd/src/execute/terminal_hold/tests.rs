@@ -467,7 +467,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         channels,
     };
     let seconds = Duration::from_secs;
-    let cleanup = CleanupBudget::new(GRACE, seconds(7), seconds(8), seconds(9), LIMIT)?;
+    let cleanup = CleanupBudget::new(grace_of(finish), seconds(7), seconds(8), seconds(9), LIMIT)?;
     let started_at = Instant::now();
     let (execution, stop_seen, observation) = tokio::join!(
         Box::pin(manager.settle_release(Ok(released), release, cleanup)),
@@ -497,6 +497,14 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         running,
         main_kill_calls,
     })
+}
+
+fn grace_of(finish: Finish) -> Duration {
+    if matches!(finish, Finish::CgroupStaysPopulated) {
+        Duration::from_millis(1_500)
+    } else {
+        GRACE
+    }
 }
 
 fn call_limit(finish: Finish) -> Duration {
@@ -1499,7 +1507,7 @@ async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResu
         timeout_proof(&capture, &settled, Some(running)),
         Err(TerminalCaptureError::TimeoutProof)
     ));
-    let success = crate::SystemdUnitResultObservation::for_test(&started, "success", 0, 0)?;
+    let success = crate::SystemdUnitResultObservation::for_test(&started, "success", 1, 0)?;
     assert!(matches!(
         timeout_proof(&capture, &success, Some(running)),
         Ok(None)
