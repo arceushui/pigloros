@@ -21,7 +21,7 @@ use std::sync::{
 };
 
 const LIMIT: Duration = Duration::from_secs(10);
-const GRACE: Duration = Duration::from_secs(6);
+const GRACE: Duration = Duration::from_secs(3);
 const READ_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
