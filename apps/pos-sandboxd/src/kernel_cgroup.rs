@@ -346,7 +346,14 @@ impl BoundAttemptCgroup {
     /// Duplicate only this binding for bounded observation work. The observer
     /// uses checked directory-relative reads and never moves the events offset.
     pub(crate) fn retain_for_observation(&self) -> Result<Self, AttemptCgroupError> {
-        let duplicate = |file: &File| file.try_clone().map_err(AttemptCgroupError::Metadata);
+        self.retain_with(File::try_clone)
+    }
+
+    fn retain_with(
+        &self,
+        clone: impl Fn(&File) -> std::io::Result<File>,
+    ) -> Result<Self, AttemptCgroupError> {
+        let duplicate = |file: &File| clone(file).map_err(AttemptCgroupError::Metadata);
         Ok(Self {
             root: CgroupRoot(duplicate(&self.root.0)?),
             directory: duplicate(&self.directory)?,
@@ -727,6 +734,37 @@ mod tests {
         assert_eq!(deleted.basis(), AttemptCgroupEmptyBasis::Deleted);
         assert_eq!(deleted.raw_events(), None);
         assert_eq!(deleted.cgroup_identity(), original_identity);
+        Ok(())
+    }
+
+    #[test]
+    fn every_retained_handle_must_duplicate() -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let relative = "system.slice/test.service";
+        let directory = temporary.path().join(relative);
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join("cgroup.events"), b"populated 1\n")?;
+        let bound = BoundAttemptCgroup::open(
+            CgroupRoot::for_test(File::open(temporary.path())?),
+            TransientServiceUnitName::from_attempt_id([1; 16])?,
+            OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/test")?,
+            format!("/{relative}"),
+        )?;
+        let retained = bound.retain_for_observation()?;
+        assert_eq!(retained.identity, bound.identity);
+        for failing in 0..3 {
+            let calls = std::cell::Cell::new(0);
+            let result = bound.retain_with(|file| {
+                calls.set(calls.get() + 1);
+                if calls.get() == failing + 1 {
+                    Err(std::io::Error::other("no descriptor"))
+                } else {
+                    file.try_clone()
+                }
+            });
+            assert!(matches!(result, Err(AttemptCgroupError::Metadata(_))));
+            assert_eq!(calls.get(), failing + 1);
+        }
         Ok(())
     }
 

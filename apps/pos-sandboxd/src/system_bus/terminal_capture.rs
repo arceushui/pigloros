@@ -46,7 +46,9 @@ impl TerminalDeadlines {
     }
 
     pub(crate) fn capture_cutoff(self, started: Instant) -> Option<Instant> {
-        let budget_cutoff = started.checked_add(TERMINAL_CAPTURE_BUDGET)?;
+        let budget_cutoff = started
+            .checked_add(TERMINAL_CAPTURE_BUDGET)
+            .unwrap_or(started);
         let cutoff = budget_cutoff.min(self.latest_terminal_time());
         (started < cutoff && cutoff < self.cleanup.shutdown().grace().into_std()).then_some(cutoff)
     }

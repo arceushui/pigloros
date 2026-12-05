@@ -1232,6 +1232,52 @@ mod tests {
         Ok(())
     }
 
+    /// A unit that serves no `ActiveExitTimestampMonotonic`.
+    struct NoExitUnit(UnitFixture);
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
+    impl NoExitUnit {
+        #[zbus(property, name = "ActiveState")]
+        fn active_state(&self) -> String {
+            self.0.state(&self.0.state_reads).0.clone()
+        }
+
+        #[zbus(property, name = "InvocationID")]
+        fn invocation_id(&self) -> Vec<u8> {
+            self.0.state(&self.0.invocation_reads).1.clone()
+        }
+
+        #[zbus(property, name = "SubState")]
+        fn sub_state(&self) -> String {
+            let read = self.0.sub_state_reads.fetch_add(1, Ordering::SeqCst);
+            self.0.sub_states[read.min(self.0.sub_states.len() - 1)].to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_timeout_needs_the_active_exit_property() -> TestResult {
+        let service = ServiceFixture {
+            result: "timeout".to_owned(),
+            ..exited_service()
+        };
+        let (_server, client) = peer_connections(|server| {
+            server
+                .serve_at(UNIT_PATH, NoExitUnit(stopping()))
+                .serve_at(UNIT_PATH, service)
+        })
+        .await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let observed = transport.read_stop_post(&started()?, INVOCATION).await;
+        assert!(matches!(
+            observed,
+            Err(SystemdUnitResultError::PropertyRead {
+                property: "ActiveExitTimestampMonotonic",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     async fn read_running_witness(
         unit: UnitFixture,
