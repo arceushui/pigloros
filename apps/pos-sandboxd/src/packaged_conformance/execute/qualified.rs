@@ -638,8 +638,8 @@ mod tests {
     fn the_input_failure_case_refuses_another_termination() -> TestResult {
         let fixture = Fixture::new()?;
         let mut records = fixture.records()?;
-        let released = AttemptRecords::released_cancelled_for_qualification_test()?;
-        records.tme2 = released.termination().canonical_bytes().to_vec();
+        let completed = crate::RetainedResponse::qualified_completed_for_test()?;
+        records.tme2 = completed.records().termination().canonical_bytes().to_vec();
         let basis = fixture.basis()?;
         let attempt = fixture.retained.records().termination().fields().attempt_id;
         let context = context(&basis, None, attempt);

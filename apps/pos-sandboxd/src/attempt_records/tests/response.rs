@@ -31,6 +31,15 @@ pub(super) fn sign(ended: EndedAttempt<String>) -> Result<RetainedResponse, Resp
 }
 
 impl RetainedResponse {
+    /// The signed response of a qualified attempt that ran to completion.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn qualified_completed_for_test() -> TestResult<Self> {
+        let (ended, namespaces) = completed_qualified()?;
+        let public = signing_key().verifying_key();
+        let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
+        Ok(ended.signed_response(&signer(), admitted, Some(namespaces))?)
+    }
+
     /// The signed response of an attempt that a revocation withdrew: SPY1 `Cancelled`.
     #[cfg(feature = "test-support")]
     pub(crate) fn withdrawn_for_test() -> TestResult<Self> {
