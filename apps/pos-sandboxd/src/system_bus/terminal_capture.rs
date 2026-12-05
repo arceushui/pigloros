@@ -295,7 +295,8 @@ impl SystemdTransientUnitTransport {
         release: &ReleaseOutcome,
         cutoff: Instant,
     ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
-        let (released, invocation) = verify_release(started, cgroup, attempt, release)?;
+        let (released, invocation) =
+            verify_release(started, cgroup, attempt, cgroup.identity(), release)?;
         let Some(observation) = self
             .exited_stop_post(started, released, invocation, cutoff)
             .await?
@@ -339,13 +340,14 @@ fn verify_release<'a>(
     started: &SystemdVerifiedStart,
     cgroup: &BoundAttemptCgroup,
     attempt: &AdmittedAttempt,
+    identity: (u64, u64),
     release: &'a ReleaseOutcome,
 ) -> Result<(&'a ObservedUnit, [u8; 16]), TerminalCaptureError> {
     let released = release
         .released_observation()
         .ok_or(TerminalCaptureError::ReleasedInvocation)?;
     let invocation = released.observation().invocation_id();
-    if same_invocation(released, cgroup, cgroup.identity(), started, attempt)? {
+    if same_invocation(released, cgroup, identity, started, attempt)? {
         Ok((released, invocation))
     } else {
         Err(TerminalCaptureError::ReleasedInvocation)

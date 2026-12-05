@@ -28,31 +28,16 @@ pub(super) fn check(
     provider_pid: u32,
     action: SignedCase,
 ) -> Result<Vec<String>, ConformanceError> {
-    let received = ReceivedResponse {
-        grant: execution.agr1_bytes(),
-        receipt: execution.spr1_bytes(),
-        result: execution.spy1_bytes(),
-        audit: execution.sau1_frames(),
-    };
-    let namespaces = ProviderNamespaces::observe_process(provider_pid).map_err(refused)?;
-    let basis = ProviderBasis {
-        agr1_digest: execution.agr1_digest(),
-        elm1_digest: commitment.commitment.effective_limits_digest(),
-        limits: commitment.commitment.effective_limit_record(admitted),
-        architecture: admitted.host_profile().architecture,
-        negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
-        public: admitted.runtime_attestation_key(),
-        namespaces: namespaces
-            .namespaces()
-            .identities()
-            .map(KernelIdentity::namespace),
-    };
-    check_exchange(
-        Path::new(crate::TERMINAL_QUALIFICATION_DIRECTORY),
-        &received,
-        &basis,
-        action,
-    )
+    ProviderNamespaces::observe_process(provider_pid)
+        .map_err(refused)
+        .and_then(|namespaces| {
+            check_exchange(
+                Path::new(crate::TERMINAL_QUALIFICATION_DIRECTORY),
+                &ReceivedResponse::of(execution),
+                &ProviderBasis::of(admitted, commitment, execution, &namespaces),
+                action,
+            )
+        })
 }
 
 struct ProviderBasis<'a> {
@@ -63,6 +48,32 @@ struct ProviderBasis<'a> {
     negative_probe_evidence: [u8; 32],
     public: &'a ed25519_dalek::VerifyingKey,
     namespaces: [NamespaceIdentity; 6],
+}
+
+impl<'a> ProviderBasis<'a> {
+    fn of(
+        admitted: &'a AdmittedSandboxProvider,
+        commitment: &'a GuestCommitment,
+        execution: &GuestExecution,
+        namespaces: &ProviderNamespaces,
+    ) -> Self {
+        Self {
+            agr1_digest: execution.agr1_digest(),
+            elm1_digest: commitment.commitment.effective_limits_digest(),
+            limits: commitment.commitment.effective_limit_record(admitted),
+            architecture: admitted.host_profile().architecture,
+            negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
+            public: admitted.runtime_attestation_key(),
+            namespaces: namespace_identities(namespaces),
+        }
+    }
+}
+
+fn namespace_identities(namespaces: &ProviderNamespaces) -> [NamespaceIdentity; 6] {
+    namespaces
+        .namespaces()
+        .identities()
+        .map(KernelIdentity::namespace)
 }
 
 fn check_exchange(
@@ -137,6 +148,17 @@ struct ReceivedResponse<'a> {
     receipt: &'a [u8],
     result: &'a [u8],
     audit: &'a [Vec<u8>],
+}
+
+impl<'a> ReceivedResponse<'a> {
+    fn of(execution: &'a GuestExecution) -> Self {
+        Self {
+            grant: execution.agr1_bytes(),
+            receipt: execution.spr1_bytes(),
+            result: execution.spy1_bytes(),
+            audit: execution.sau1_frames(),
+        }
+    }
 }
 
 struct ExportedRecords {
@@ -419,11 +441,7 @@ mod tests {
                 architecture,
                 negative_probe_evidence: grant.negative_probe_evidence(),
                 public: &self.public,
-                namespaces: self
-                    .namespaces
-                    .namespaces()
-                    .identities()
-                    .map(KernelIdentity::namespace),
+                namespaces: namespace_identities(&self.namespaces),
             })
         }
 

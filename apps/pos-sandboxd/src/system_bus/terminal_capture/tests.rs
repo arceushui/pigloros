@@ -1443,3 +1443,50 @@ async fn a_unit_settled_before_the_helper_lease_has_no_helper() -> TestResult {
         .is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_capture_forfeits_when_the_stop_post_changed_after_the_terminal_reads() -> TestResult {
+    let Leased {
+        helper,
+        processes,
+        cutoff,
+        ..
+    } = leased().await?;
+    processes
+        .control_pid
+        .store(std::process::id(), Ordering::Release);
+    assert!(matches!(
+        helper.capture(cutoff).await,
+        Err(TerminalCaptureError::Changed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_release_needs_an_observed_unit_and_a_representable_cgroup_device() -> TestResult {
+    let TerminalFixture {
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+        ..
+    } = terminal_fixture(INVOCATION, false).await?;
+    let unobserved = ReleaseOutcome::new(None, None, None);
+    assert!(matches!(
+        verify_release(&started, &cgroup, &attempt, cgroup.identity(), &unobserved),
+        Err(TerminalCaptureError::ReleasedInvocation)
+    ));
+    assert!(matches!(
+        verify_release(&started, &cgroup, &attempt, (u64::MAX, 0), &release),
+        Err(TerminalCaptureError::Process(
+            KernelObservationError::Device
+        ))
+    ));
+    assert_eq!(
+        verify_release(&started, &cgroup, &attempt, cgroup.identity(), &release)?.1,
+        INVOCATION
+    );
+    processes.exit_payload()?;
+    Ok(())
+}
