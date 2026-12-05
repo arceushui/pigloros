@@ -162,12 +162,18 @@ A consent governs the granted operations whose purpose is its `purpose` (`operat
 most one consent, and at least one operation by none. No consent governs `session.read`,
 `consent.revoke` or `gateway.network.v1`: the owner's exempt set keeps reading the Session
 available, revoking must stay possible after any revocation, and the network capability
-authorizes no data operation. Provisioning records each consent as one `consent.granted.v1`
-Event on the Principal's consent Timeline, a root Timeline under a fixed identity that no client
-can create, read or append, and gives each consent its own consent-bound grant of exactly the
-operations it governs. All consents of one Principal share one subject and one grantee, the
-subject of its one consent Timeline. Provisioning checks before it writes anything: a store that
-holds another Principal, or other consents, refuses the document. An exact retry records nothing.
+authorizes no data operation. A document with consents provisions in two phases. The first run
+of `provision-local-principal` records the root grant and opens the Principal's consent Timeline,
+a root Timeline under a fixed identity that no client can create, read or append; until the
+second phase, every operation a consent governs is refused. Between the phases the owner process
+records one encrypted, owner-signed `consent.granted.v1` Event per consent on that Timeline: the
+Gateway never writes a grant. The second run reads and verifies those grants, requires them to be
+the document's consents in count and order, with its export permissions and the digests of its
+purposes, and gives each consent its own consent-bound grant of exactly the operations it
+governs. All consents of one Principal share one subject and one grantee, the subject of its one
+consent Timeline. Provisioning checks before it writes anything: a store that holds another
+Principal, or grants that are not the document's, refuses the document. An exact retry of either
+phase records nothing.
 
 `POST /v1/me/consent-revocations` revokes one consent the Session lists, named by its
 `consent_ref`, under the `consent.revoke` grant. The host appends its `consent.revoked.v1` Event

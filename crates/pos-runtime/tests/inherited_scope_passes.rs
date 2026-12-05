@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use pos_core::{
-    fork_ancestry, CanonicalBytes, ConsentAuthority, ConsentCapabilityToken, ConsentGrantedV1,
+    fork_ancestry, CanonicalBytes, ConsentAuthority, ConsentCapabilityToken, ConsentGrantPolicyV1,
     EntityId, ErasureContainmentErrorV1, ErasureContainmentGateV1, ErasureHostErrorV1,
     ErasureProtectedOperationV1, ErasureRecoveryLimitsV1, EventDraft, EventStore, Kind,
     SchemaVersion, Seq, TimelineId, TimelineMeta,
@@ -61,10 +61,10 @@ fn draft() -> EventDraft {
 fn grant(timeline: TimelineId, authority: &ConsentAuthority) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
-            purpose: "inherited-scope".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_PERSONA,
             min_geo_resolution: 0,
             fork_permitted: false,

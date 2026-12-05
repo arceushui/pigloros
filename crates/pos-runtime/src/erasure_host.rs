@@ -5437,25 +5437,6 @@ impl ErasureCommandSenderV1<'_> {
             .map_store_error()
     }
 
-    /// Append a Gateway-owned consent Event inside the current fence.
-    ///
-    /// # Errors
-    /// Returns only payload-free host errors.
-    pub fn append_consent_bounded(
-        &mut self,
-        timeline: TimelineId,
-        drafts: &[EventDraft],
-        permit: ConsentAppendPermit,
-        maximum: u64,
-    ) -> Result<Option<Vec<Event>>, ErasureHostErrorV1> {
-        self.host.ensure_generation(self.generation)?;
-        self.host
-            .store
-            .host_store()
-            .append_consent_bounded(timeline, drafts, permit, maximum)
-            .map_store_error()
-    }
-
     /// Append a consent revocation and its cleanup marker atomically.
     ///
     /// # Errors
@@ -6451,18 +6432,18 @@ mod tests {
     use pos_core::trusted_clock::ScriptedGuardMonotonicSourceV1;
     use pos_core::{
         geo_admission::GeoLocationAdmissionInputV1, AppendDedupKey, CanonicalBytes,
-        ConsentAuthority, ConsentGrantedV1, ConsentRevokedV1, EntityId,
-        ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementProvenanceInputV1,
-        ErasureAdministrativeResolutionActionV1, ErasureAdministrativeResolutionInputV1,
-        ErasureApplicabilityDecisionV1, ErasureArtifactClassV1,
-        ErasureAtomicFreezeAdmissionInputV1, ErasureAtomicFreezeAdmissionV1,
-        ErasureCorrectionProvenanceInputV1, ErasureForkAdmissionInputV1,
-        ErasureFreezeAdmissionEvidenceInputV1, ErasureFreezeApplicabilityRowV1,
-        ErasureFreezeAuthorizationEvidenceInputV1, ErasureInventoryCategoryV1, ErasureKeyRoleV1,
-        ErasureObligationSetInputV1, ErasureObligationSetV1, ErasurePersistenceInventorySnapshotV1,
-        ErasureReceiptInventoriesV1, ErasureRequiredTargetV1, ErasureRetryAdmissionInputV1,
-        ErasureScopeCommitmentInputV1, ErasureScopeCommitmentV1, ErasureScopeExtensionInputV1,
-        EventStore, Kind, TimelineMeta, TimelineMode, MODALITY_LOCATION,
+        ConsentAuthority, ConsentRevokedV1, EntityId, ErasureAcknowledgementOutcomeV1,
+        ErasureAcknowledgementProvenanceInputV1, ErasureAdministrativeResolutionActionV1,
+        ErasureAdministrativeResolutionInputV1, ErasureApplicabilityDecisionV1,
+        ErasureArtifactClassV1, ErasureAtomicFreezeAdmissionInputV1,
+        ErasureAtomicFreezeAdmissionV1, ErasureCorrectionProvenanceInputV1,
+        ErasureForkAdmissionInputV1, ErasureFreezeAdmissionEvidenceInputV1,
+        ErasureFreezeApplicabilityRowV1, ErasureFreezeAuthorizationEvidenceInputV1,
+        ErasureInventoryCategoryV1, ErasureKeyRoleV1, ErasureObligationSetInputV1,
+        ErasureObligationSetV1, ErasurePersistenceInventorySnapshotV1, ErasureReceiptInventoriesV1,
+        ErasureRequiredTargetV1, ErasureRetryAdmissionInputV1, ErasureScopeCommitmentInputV1,
+        ErasureScopeCommitmentV1, ErasureScopeExtensionInputV1, EventStore, Kind, TimelineMeta,
+        TimelineMode,
     };
 
     use pos_store::memory::MemoryStore;
@@ -12080,39 +12061,11 @@ mod tests {
         subject: EntityId,
         authority: &ConsentAuthority,
     ) -> AppendDedupScope {
-        let grant = ConsentGrantedV1 {
-            subject_id: subject,
-            grantee_id: EntityId::new(),
-            purpose: "host-parity".to_owned(),
-            modalities: MODALITY_LOCATION,
-            min_geo_resolution: 0,
-            fork_permitted: false,
-            export_permitted: false,
-            retention_days: 1,
-            expiry_secs: 0,
-            grant_seq: 3,
-        };
-        let grant_draft = EventDraft::new(
-            subject,
-            Kind::new(pos_core::EVENT_TYPE_CONSENT_GRANTED_V1),
-            grant
-                .encode()
-                .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}")))),
-        );
-        assert!(host
-            .command_sender()
-            .and_then(|mut sender| sender.append_consent_bounded(
-                timeline,
-                &[grant_draft],
-                serving_permit(authority),
-                8,
-            ))
-            .is_ok());
         let revocation = ConsentRevokedV1 {
             subject_id: subject,
-            grantee_id: grant.grantee_id,
-            grant_seq: grant.grant_seq,
-            fence_seq: 4,
+            grantee_id: EntityId::new(),
+            grant_seq: 1,
+            fence_seq: 3,
         };
         let revocation_draft = EventDraft::new(
             subject,
@@ -12609,10 +12562,6 @@ mod tests {
             sender.generation = stale;
             assert_eq!(
                 sender.append_bounded(root.id(), &[], 1),
-                Err(ErasureHostErrorV1::StaleGeneration)
-            );
-            assert_eq!(
-                sender.append_consent_bounded(root.id(), &[], serving_permit(&authority), 1),
                 Err(ErasureHostErrorV1::StaleGeneration)
             );
             assert_eq!(

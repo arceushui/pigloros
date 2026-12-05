@@ -543,7 +543,7 @@ pub trait EventStore: Send {
     /// Concrete adapters should reject a second, different binding and reject
     /// consent appends until one is installed.  The default keeps third-party
     /// adapters source-compatible; such adapters must still enforce their own
-    /// host boundary before overriding [`Self::append_consent_bounded`].
+    /// host boundary before overriding [`Self::append_consent_revocation_bounded`].
     ///
     /// # Errors
     /// Returns a binding error when the adapter rejects the supplied authority.
@@ -629,37 +629,10 @@ pub trait EventStore: Send {
         ))
     }
 
-    /// Append Gateway-owned V1 consent Events through the dedicated host seam.
-    ///
-    /// Generic [`Self::append`] and [`Self::append_bounded`] paths reject
-    /// `consent.*` drafts. Only the Gateway executor should use this method;
-    /// adapters must still validate that every draft is a known V1 consent
-    /// contract before bypassing the generic boundary.
-    ///
-    /// # Errors
-    ///
-    /// The default rejects the operation. Protected adapters must override it
-    /// and validate the V1 contract before bypassing the generic boundary; a
-    /// third-party adapter cannot accidentally turn generic append authority
-    /// into Gateway-owned consent authority.
-    fn append_consent_bounded(
-        &mut self,
-        _timeline: TimelineId,
-        _drafts: &[EventDraft],
-        _permit: ConsentAppendPermit,
-        _max_owned_events: u64,
-    ) -> Result<Option<Vec<Event>>, CoreError> {
-        Err(CoreError::Storage(
-            "Gateway-owned consent append is unsupported by this EventStore".to_owned(),
-        ))
-    }
-
     /// Atomically append one Gateway-owned V1 consent revocation and persist
     /// its bounded append-identity cleanup marker in the same adapter commit.
     ///
-    /// The separate grant seam remains available above; revocations use this
-    /// stronger operation so a committed revocation is always restart-visible
-    /// to cleanup recovery.
+    /// A committed revocation is always restart-visible to cleanup recovery.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the backend does not implement the
@@ -2617,23 +2590,6 @@ mod tests {
             )
             .test_err()?;
         assert!(bounded_withdrawal_error.to_string().contains("bounded"));
-
-        let consent_draft = EventDraft::new(
-            EntityId::new(),
-            Kind::new("consent.granted.v1"),
-            CanonicalBytes::from_static(b"bounded-default"),
-        );
-        let default_error = store
-            .append_consent_bounded(
-                TimelineId::new(),
-                &[consent_draft],
-                crate::ConsentAuthority::new().serving_append_permit()?,
-                1,
-            )
-            .test_err()?;
-        assert!(default_error
-            .to_string()
-            .contains("Gateway-owned consent append is unsupported"));
 
         Ok(())
     }

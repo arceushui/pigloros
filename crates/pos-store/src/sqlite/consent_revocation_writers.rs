@@ -897,9 +897,6 @@ impl SqliteStore {
             Self::timeline_owner_in_transaction(conn, request.timeline).map_err(Refusal::from)
         })
         .and_then(|existing_owner| {
-            // A V1 grant's append stored the owner (a Fork copies it). A V2 grant writes no
-            // owner row, so on a V2-only Timeline `existing_owner` is `None` and no owner is
-            // recorded here; the future owner-process V2 writer owns that persist.
             crate::ensure_gateway_consent_drafts(
                 std::slice::from_ref(&request.draft),
                 request.timeline,

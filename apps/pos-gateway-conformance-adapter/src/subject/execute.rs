@@ -33,6 +33,7 @@ use tower::ServiceExt;
 use ulid::Ulid;
 
 use super::erasure_fixture::{hold_subject, local_erasure};
+use super::owner_fixture::record_owner_grants;
 use super::payload::{
     CaptureV2, CompositionV2, ExchangeV2, MethodV2, RouteV2, RouterV2, SubCaseV2, CONSENT_SLOT,
     ERASURE_SLOT, ROOM_SLOT, TIMELINE_SLOT,
@@ -359,7 +360,8 @@ type FixtureDocument = (
 );
 
 /// Provision the fixture Local Principal of `composition` into `store`. Only its document is
-/// fixture data.
+/// fixture data. A document with consents provisions in two phases, the fixture owner recording
+/// its consents between them.
 fn provision_store(store: &ScratchStore, composition: CompositionV2) -> Option<()> {
     fixture_principal()
         .zip(entity(ACTOR_ENTITY_ID))
@@ -373,11 +375,22 @@ fn provision_store(store: &ScratchStore, composition: CompositionV2) -> Option<(
                 governance,
             )
             .ok()
+            .map(|provision| (provision, consent))
         })
-        .and_then(|provision| {
-            store_host(store, &ErasureCoordinatorCompositionV1::closed())
-                .and_then(|mut host| provision_on_host(&mut host, &provision).ok())
+        .and_then(|(provision, consent)| {
+            provision_phase(store, &provision).and_then(|()| {
+                consent.map_or(Some(()), |consent| {
+                    record_owner_grants(&store.path_text(), &consent)
+                        .and_then(|()| provision_phase(store, &provision))
+                })
+            })
         })
+}
+
+/// Run the next provisioning phase of `provision` in `store`.
+fn provision_phase(store: &ScratchStore, provision: &LocalPrincipalProvisionV1) -> Option<()> {
+    store_host(store, &ErasureCoordinatorCompositionV1::closed())
+        .and_then(|mut host| provision_on_host(&mut host, provision).ok())
 }
 
 /// One sub-case's `SQLite` file in the temporary directory, removed with its journal files when

@@ -37,9 +37,16 @@
 //! `401 unauthenticated`. A store holds at most one Local Principal; a
 //! different document is refused before anything is written.
 //!
-//! A document with a `[consent]` table (owner decisions 1(a) and 2(b) on
-//! #309) records each consent as one `consent.granted.v1` Event on the
-//! Principal's one consent Timeline, [`local_principal_consent_timeline`].
+//! A document with a `[consent]` table provisions in two phases. The first
+//! run records the root grant and opens the Principal's one consent Timeline,
+//! [`local_principal_consent_timeline`]. Between the phases the owner process
+//! records one encrypted `consent.granted.v1` Event per consent on that
+//! Timeline; the Gateway never writes a grant. The second run reads and
+//! verifies those grants, requires them to equal the document's clear fields
+//! in count and order and its purposes by their digests, and commits the
+//! consent-bound grants. Until then the Principal holds only the root grant,
+//! so every operation a consent governs is refused.
+//!
 //! A consent governs the granted operations whose purpose is its `purpose`
 //! (the ADR-059 purpose an operation is evaluated for: `operation`, `read`
 //! or `action`) and whose resource is one of its `data_categories`; every
@@ -49,10 +56,10 @@
 //! operations no consent governs, and each consent has its own consent-bound
 //! root grant on its own authority Timeline that covers exactly the
 //! operations it governs, names the consent subject and references exactly
-//! that consent, by the BLAKE3 derivation of its canonical
-//! `consent.granted.v1` payload, so the document alone fixes every grant. The
-//! consents of one document share one subject and one grantee, the subject of
-//! the Principal's one consent Timeline.
+//! that consent, by the BLAKE3 derivation of its stored
+//! `consent.granted.v1` payload. The consents of one document share one
+//! subject and one grantee, the subject of the Principal's one consent
+//! Timeline.
 //!
 //! `serve` reads the record through its one erasure host and never writes
 //! authority at startup, so starting with or without it never rewrites a
@@ -68,12 +75,12 @@ use pos_core::{
     AuthorityPersistenceHostV1, AuthorityPersistencePortV1, AuthorityPersistenceStateV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, AuthorityTrustRootSealV1, AuthorityViewV1,
     CanonicalBytes, CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1,
-    CapabilityScopeV1, ConsentAuthority, ConsentGrantRefDraftV1, ConsentGrantRefV1,
-    ConsentGrantStatusV1, ConsentGrantedV1, ConsentRevokedV1, EntityId, Event, EventDraft,
-    EventReadBounds, Hash, Kind, PersistedAuthorityV1, PrincipalRefV1, Seq, SeqRange, TimelineId,
-    WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    CapabilityScopeV1, ConsentGrantPolicyV1, ConsentGrantRefDraftV1, ConsentGrantRefV1,
+    ConsentGrantStatusV1, ConsentRevokedV1, EntityId, EventReadBounds, Hash, PersistedAuthorityV1,
+    PrincipalRefV1, Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_REVOKED_V1,
     MAX_CAPABILITY_CONSENT_REFERENCES, MAX_CONSENT_HISTORY_EVENTS,
 };
+use pos_crypto::consent_grant::{consent_purpose_digest, consent_purpose_plaintext};
 use pos_local_erasure_loader::local_principal::{
     derived_hash, derived_timeline, local_principal_authority_timeline, local_principal_grant_id,
 };
@@ -83,8 +90,11 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use crate::{
-    startup::erasure_host_failure, Gateway, GatewayAuthorityRecordV1, GatewayAuthoritySourceV1,
-    GatewayAuthorization, GatewayConsentRecordV1, GatewayConsentRevocationV1, GatewayConsentV1,
+    consent_read::{history_entries, ConsentHistoryItem},
+    executor::host_consent_history,
+    startup::erasure_host_failure,
+    Gateway, GatewayAuthorityRecordV1, GatewayAuthoritySourceV1, GatewayAuthorization,
+    GatewayConsentRecordV1, GatewayConsentRevocationV1, GatewayConsentV1,
     GatewayConsentedAuthorityV1, GatewayConsentsV1, GatewayOperationV1, GatewayPinnedAuthorityV1,
     LocalAuthenticationAdapter, OwnTracksOwnerKey,
 };
@@ -187,14 +197,62 @@ pub struct LocalConsentDraftV1 {
     pub grants: Vec<LocalConsentGrantDraftV1>,
 }
 
-/// One validated Local Principal provisioning: its root capability grant,
-/// each consent's consent-bound grant and `consent.granted.v1` record, and
-/// the authority registry snapshot that attests them.
+/// The clear terms and purpose digest the owner's grant of one consent must
+/// carry; it grants no modality, geographic floor, Fork, retention or expiry
+/// beyond what the Local Principal's consent records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ExpectedConsentV1 {
+    subject: EntityId,
+    grantee: EntityId,
+    export_permitted: bool,
+    purpose_digest: [u8; 32],
+}
+
+impl ExpectedConsentV1 {
+    fn matches(&self, policy: &ConsentGrantPolicyV1) -> bool {
+        policy.subject_id == self.subject
+            && policy.grantee_id == self.grantee
+            && policy.export_permitted == self.export_permitted
+            && policy.purpose_digest == self.purpose_digest
+            && policy.modalities == 0
+            && policy.min_geo_resolution == 0
+            && !policy.fork_permitted
+            && policy.retention_days == 0
+            && policy.expiry_secs == 0
+    }
+}
+
+/// What the second phase needs to build the consent-bound grants once the
+/// owner's grants exist.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConsentPlanV1 {
+    principal: PrincipalRefV1,
+    actors: Vec<EntityId>,
+    governed: Vec<Vec<GatewayOperationV1>>,
+    registry_digest: Hash,
+    expected: Vec<ExpectedConsentV1>,
+}
+
+/// The consent-bound grants of a provisioning and the registry snapshot that
+/// attests them with the root grant.
+struct ConsentedV1 {
+    grants: Vec<CapabilityGrantV1>,
+    registry: AuthorityRegistrySnapshotV1,
+}
+
+/// One grant of the consent Timeline as stored: its payload and clear policy.
+type StoredGrantV1 = (CanonicalBytes, ConsentGrantPolicyV1);
+
+/// One validated Local Principal provisioning.
+///
+/// It holds the root capability grant and the registry snapshot that attests
+/// it, and, for a document with consents, the plan that builds each
+/// consent-bound grant from the owner's grants.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalPrincipalProvisionV1 {
     grant: CapabilityGrantV1,
-    consents: Vec<(CapabilityGrantV1, ConsentGrantedV1)>,
     registry: AuthorityRegistrySnapshotV1,
+    consent: Option<ConsentPlanV1>,
 }
 
 impl LocalPrincipalProvisionV1 {
@@ -232,7 +290,7 @@ impl LocalPrincipalProvisionV1 {
 
     /// The complete provisioning: [`Self::try_new_with_consent`], also
     /// recording `governance_record` as the host's single-participant
-    /// Scenario Room governance record (#303 decision 1a): one scope
+    /// Scenario Room governance record: one scope
     /// resource of the root grant,
     /// [`crate::authorization::GOVERNANCE_RESOURCE_PREFIX`] followed by the
     /// record's ULID. That resource names no operation.
@@ -249,63 +307,37 @@ impl LocalPrincipalProvisionV1 {
         let mut actors = actor_entity_ids.into_iter().collect::<Vec<_>>();
         actors.sort_unstable();
         actors.dedup();
-        let operations = sorted_operations(operations);
+        Self::assemble(
+            principal,
+            actors,
+            &sorted_operations(operations),
+            consent,
+            governance_record,
+        )
+    }
+
+    fn assemble(
+        principal: &PrincipalRefV1,
+        actors: Vec<EntityId>,
+        operations: &[GatewayOperationV1],
+        consent: Option<&LocalConsentDraftV1>,
+        governance_record: Option<EntityId>,
+    ) -> Result<Self, LocalPrincipalErrorV1> {
         let registry_digest =
-            registry_digest(principal, &actors, &operations, consent, governance_record);
-        consent
-            .map_or(Ok(Vec::new()), |consent| {
-                governed(consent, &actors, &operations)
-            })
-            .and_then(|governed| {
-                let ungoverned = operations
-                    .iter()
-                    .copied()
-                    .filter(|operation| !governed.iter().flatten().any(|g| g == operation))
-                    .collect::<Vec<_>>();
-                root_grant(
-                    principal,
-                    LocalGrantKindV1::Root,
-                    (actors.as_slice(), ungoverned.as_slice()),
-                    (None, governance_record),
-                    registry_digest,
-                )
-                .map_err(|_| LocalPrincipalErrorV1::Invalid)
-                .and_then(|grant| {
-                    consent
-                        .map_or(Ok(Vec::new()), |consent| {
-                            consented_grants(
-                                principal,
-                                &actors,
-                                consent,
-                                &governed,
-                                registry_digest,
-                            )
-                        })
-                        .map(|consents| (grant, consents))
-                })
-            })
-            .and_then(|(grant, consents)| {
-                consents
-                    .iter()
-                    .map(|(consented, record)| {
-                        consent_reference(consented, record)
-                            .map(|reference| reference.binding_digest())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .and_then(|bindings| {
-                        let consented = consents
-                            .iter()
-                            .map(|(consented, _)| (consented, consented))
-                            .collect::<Vec<_>>();
-                        authority_for((&grant, &grant), &consented, bindings)
-                    })
-                    .map(|(_, registry)| Self {
-                        grant,
-                        consents,
-                        registry,
-                    })
-                    .map_err(|_| LocalPrincipalErrorV1::Invalid)
-            })
+            registry_digest(principal, &actors, operations, consent, governance_record);
+        let (governed, ungoverned) = split_governed(consent, &actors, operations)?;
+        let (grant, registry) = root_authority(
+            principal,
+            (&actors, &ungoverned),
+            governance_record,
+            registry_digest,
+        )?;
+        let consent = consent_plan(consent, principal, actors, governed, registry_digest)?;
+        Ok(Self {
+            grant,
+            registry,
+            consent,
+        })
     }
 
     /// Parse and validate the operator's TOML provisioning document.
@@ -464,6 +496,64 @@ fn root_grant(
     })
 }
 
+/// The governed operation sets of `consent` and the operations left ungoverned.
+fn split_governed(
+    consent: Option<&LocalConsentDraftV1>,
+    actors: &[EntityId],
+    operations: &[GatewayOperationV1],
+) -> Result<(Vec<Vec<GatewayOperationV1>>, Vec<GatewayOperationV1>), LocalPrincipalErrorV1> {
+    let governed = consent.map_or(Ok(Vec::new()), |consent| {
+        governed(consent, actors, operations)
+    })?;
+    let ungoverned = operations
+        .iter()
+        .copied()
+        .filter(|operation| !governed.iter().flatten().any(|g| g == operation))
+        .collect();
+    Ok((governed, ungoverned))
+}
+
+/// The root grant over `ungoverned` operations and the registry that attests it.
+fn root_authority(
+    principal: &PrincipalRefV1,
+    (actors, ungoverned): (&[EntityId], &[GatewayOperationV1]),
+    governance_record: Option<EntityId>,
+    registry_digest: Hash,
+) -> Result<(CapabilityGrantV1, AuthorityRegistrySnapshotV1), LocalPrincipalErrorV1> {
+    let grant = root_grant(
+        principal,
+        LocalGrantKindV1::Root,
+        (actors, ungoverned),
+        (None, governance_record),
+        registry_digest,
+    )
+    .map_err(|_| LocalPrincipalErrorV1::Invalid)?;
+    let (_, registry) =
+        authority_for((&grant, &grant), &[], Vec::new()).or(Err(LocalPrincipalErrorV1::Invalid))?;
+    Ok((grant, registry))
+}
+
+/// The consent plan of a provisioning that carries a consent draft.
+fn consent_plan(
+    consent: Option<&LocalConsentDraftV1>,
+    principal: &PrincipalRefV1,
+    actors: Vec<EntityId>,
+    governed: Vec<Vec<GatewayOperationV1>>,
+    registry_digest: Hash,
+) -> Result<Option<ConsentPlanV1>, LocalPrincipalErrorV1> {
+    consent
+        .map(|consent| {
+            expected_consents(consent).map(|expected| ConsentPlanV1 {
+                principal: principal.clone(),
+                actors,
+                governed,
+                registry_digest,
+                expected,
+            })
+        })
+        .transpose()
+}
+
 /// The granted operations each consent of `consent` governs, in consent
 /// order, when the consent is in contract: its subject and grantee act, it
 /// has 1 to [`MAX_CAPABILITY_CONSENT_REFERENCES`] grants, and each grant
@@ -506,183 +596,234 @@ fn governed(
         .ok_or(LocalPrincipalErrorV1::Invalid)
 }
 
-/// Each consent's consent-bound grant of the operations it governs, and its
-/// `consent.granted.v1` record, the `n`-th at consent Timeline sequence `n`.
-fn consented_grants(
-    principal: &PrincipalRefV1,
-    actors: &[EntityId],
+/// The owner grant each consent of `consent` must have, in document order.
+fn expected_consents(
     consent: &LocalConsentDraftV1,
-    governed: &[Vec<GatewayOperationV1>],
-    registry_digest: Hash,
-) -> Result<Vec<(CapabilityGrantV1, ConsentGrantedV1)>, LocalPrincipalErrorV1> {
+) -> Result<Vec<ExpectedConsentV1>, LocalPrincipalErrorV1> {
     consent
         .grants
         .iter()
-        .zip(governed)
-        .zip(1_u64..)
-        .enumerate()
-        .map(|(position, ((grant, operations), grant_seq))| {
-            let record = ConsentGrantedV1 {
-                subject_id: consent.subject,
-                grantee_id: consent.grantee,
-                purpose: grant.purpose.clone(),
-                modalities: 0,
-                min_geo_resolution: 0,
-                fork_permitted: false,
-                export_permitted: grant.export_permitted,
-                retention_days: 0,
-                expiry_secs: 0,
-                grant_seq,
-            };
-            record
-                .encode()
-                .map_err(|_| LocalPrincipalErrorV1::Invalid)
-                .and_then(|payload| {
-                    root_grant(
-                        principal,
-                        LocalGrantKindV1::Consented(position),
-                        (actors, operations.as_slice()),
-                        (Some((consent.subject, vec![consent_id(&payload)])), None),
-                        registry_digest,
-                    )
-                    .map_err(|_| LocalPrincipalErrorV1::Invalid)
+        .map(|grant| {
+            consent_purpose_plaintext(&grant.purpose)
+                .map(|purpose| ExpectedConsentV1 {
+                    subject: consent.subject,
+                    grantee: consent.grantee,
+                    export_permitted: grant.export_permitted,
+                    purpose_digest: consent_purpose_digest(
+                        consent.subject,
+                        consent.grantee,
+                        &purpose,
+                    ),
                 })
-                .map(|grant| (grant, record))
+                .or(Err(LocalPrincipalErrorV1::Invalid))
         })
         .collect()
 }
 
-/// Record the consents of `provision` on the Principal's consent Timeline.
-///
-/// The Timeline belongs to the store `host` owns; it must hold no other
-/// consents, and a provisioning that binds none records nothing.
-///
-/// The consent Timeline is opened under its well-known identity and each
-/// consent is appended as one `consent.granted.v1` Event, in document order,
-/// in one bounded commit. An exact retry finds the same grants (and any
-/// revocation recorded since) and records nothing.
-///
-/// # Errors
-/// Returns [`LocalPrincipalErrorV1::Conflict`] when the consent Timeline
-/// holds other consents, including any for a provisioning that binds none,
-/// and [`LocalPrincipalErrorV1::Unavailable`] when the host cannot open,
-/// read or append it, including a consent Timeline the store records but
-/// its erasure fence refuses to read (contained, erased or unclassified):
-/// nothing is written then.
-pub fn provision_local_consents(
-    host: &mut ErasureExecutionHostV1,
-    provision: &LocalPrincipalProvisionV1,
-) -> Result<(), LocalPrincipalErrorV1> {
-    let timeline = local_principal_consent_timeline();
-    let records = provision
-        .consents
-        .iter()
-        .map(|(_, record)| record.clone())
-        .collect::<Vec<_>>();
-    // Whether the store records the consent Timeline at all, whatever its
-    // erasure classification; one it records is read under its fence, so a
-    // contained or unclassified consent Timeline is refused as unavailable.
-    let existing = host
-        .command_sender()
-        .and_then(|mut sender| sender.records_timeline(timeline))
-        .map_err(|_| LocalPrincipalErrorV1::Unavailable);
-    let recorded = existing.and_then(|existing| {
-        if existing {
-            host.read_sender()
-                .and_then(|mut reads| {
-                    reads.read_bounded(timeline, SeqRange::all(), consent_bounds())
-                })
-                .map_err(|_| LocalPrincipalErrorV1::Unavailable)
-        } else {
-            Ok(Vec::new())
-        }
-    });
-    recorded.and_then(|recorded| {
-        if !recorded.is_empty() || records.is_empty() {
-            return recorded_grants_are(&recorded, &records)
-                .then_some(())
-                .ok_or(LocalPrincipalErrorV1::Conflict);
-        }
-        append_consents(host, timeline, &records)
-    })
-}
-
-/// Open the consent Timeline and append `records` as its first Events.
-fn append_consents(
-    host: &mut ErasureExecutionHostV1,
-    timeline: TimelineId,
-    records: &[ConsentGrantedV1],
-) -> Result<(), LocalPrincipalErrorV1> {
-    let authority = ConsentAuthority::new();
-    let drafts = records
-        .iter()
-        .map(|record| {
-            record.encode().map(|payload| {
-                EventDraft::new(
-                    record.subject_id,
-                    Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
-                    payload,
+impl ConsentPlanV1 {
+    /// Each consent-bound grant of the operations its consent governs, and
+    /// the registry that attests them with `root`, built from the owner's
+    /// `stored` grants in Timeline order.
+    fn consented(
+        &self,
+        root: &CapabilityGrantV1,
+        stored: &[StoredGrantV1],
+    ) -> Result<ConsentedV1, LocalPrincipalErrorV1> {
+        let grants = self
+            .governed
+            .iter()
+            .zip(stored)
+            .enumerate()
+            .map(|(position, (operations, (payload, policy)))| {
+                root_grant(
+                    &self.principal,
+                    LocalGrantKindV1::Consented(position),
+                    (&self.actors, operations.as_slice()),
+                    (Some((policy.subject_id, vec![consent_id(payload)])), None),
+                    self.registry_digest,
                 )
             })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| LocalPrincipalErrorV1::Invalid);
-    let bound = drafts.and_then(|drafts| {
-        authority
-            .serving_append_permit()
-            .ok()
-            .ok_or(LocalPrincipalErrorV1::Unavailable)
-            .and_then(|permit| {
-                host.bind_consent_authority(permit)
-                    .map(|()| (drafts, permit))
-                    .map_err(|_| LocalPrincipalErrorV1::Unavailable)
+            .collect::<Result<Vec<_>, _>>();
+        grants
+            .and_then(|grants| {
+                grants
+                    .iter()
+                    .zip(stored)
+                    .map(|(grant, (payload, policy))| {
+                        consent_reference_of(
+                            grant,
+                            (consent_id(payload), policy.subject_id, policy.grantee_id),
+                            Seq::from_u64(policy.grant_seq),
+                            None,
+                        )
+                        .map(|reference| reference.binding_digest())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .and_then(|bindings| {
+                        let pairs = grants
+                            .iter()
+                            .map(|grant| (grant, grant))
+                            .collect::<Vec<_>>();
+                        authority_for((root, root), &pairs, bindings)
+                    })
+                    .map(|(_, registry)| ConsentedV1 { grants, registry })
             })
-    });
-    bound.and_then(|(drafts, permit)| {
-        host.command_sender()
-            .and_then(|mut sender| {
-                sender
-                    .open_root_timeline(timeline, CONSENT_TIMELINE_NAME)
-                    .and_then(|_| {
-                        sender.append_consent_bounded(
-                            timeline,
-                            &drafts,
-                            permit,
-                            u64::try_from(MAX_CONSENT_HISTORY_EVENTS).unwrap_or(u64::MAX),
+            .or(Err(LocalPrincipalErrorV1::Invalid))
+    }
+
+    /// The owner's grants of `items` when they are exactly the document's
+    /// consents, in count and order, with its clear fields and purpose
+    /// digests.
+    fn stored_grants(
+        &self,
+        items: &[ConsentHistoryItem],
+    ) -> Result<Vec<StoredGrantV1>, LocalPrincipalErrorV1> {
+        let grants = items
+            .iter()
+            .filter_map(ConsentHistoryItem::grant)
+            .collect::<Vec<_>>();
+        let exact = grants.len() == self.expected.len()
+            && self
+                .expected
+                .iter()
+                .zip(&grants)
+                .all(|(expected, (_, policy))| expected.matches(policy));
+        exact
+            .then(|| {
+                grants
+                    .iter()
+                    .map(|(event, policy)| (event.payload.clone(), **policy))
+                    .collect()
+            })
+            .ok_or(LocalPrincipalErrorV1::Conflict)
+    }
+}
+
+/// The consent-bound grants `plan` builds from the grants of `items`, after
+/// every grant's coordinates were checked.
+fn consent_commit(
+    provision: &LocalPrincipalProvisionV1,
+    plan: &ConsentPlanV1,
+    items: &[ConsentHistoryItem],
+) -> Result<ConsentedV1, LocalPrincipalErrorV1> {
+    history_entries(items)
+        .map_err(|_| LocalPrincipalErrorV1::Conflict)
+        .and_then(|_| plan.stored_grants(items))
+        .and_then(|stored| plan.consented(&provision.grant, &stored))
+        .and_then(|consented| {
+            local_consents(&consented.grants, items)
+                .map(|_| consented)
+                .ok_or(LocalPrincipalErrorV1::Conflict)
+        })
+}
+
+/// The consent Timeline's verified history, empty when the store does not
+/// record it.
+///
+/// A Timeline the store records but its erasure fence refuses to read
+/// (contained, erased or unclassified) is unavailable, never absent.
+fn recorded_history(
+    host: &mut ErasureExecutionHostV1,
+) -> Result<Vec<ConsentHistoryItem>, LocalPrincipalErrorV1> {
+    let timeline = local_principal_consent_timeline();
+    host.command_sender()
+        .and_then(|mut sender| sender.records_timeline(timeline))
+        .or(Err(LocalPrincipalErrorV1::Unavailable))
+        .and_then(|recorded| {
+            if recorded {
+                host_consent_history(host, timeline, consent_bounds())
+                    .map_err(|_| LocalPrincipalErrorV1::Unavailable)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+}
+
+/// Run the next phase of `provision` in the store `host` owns.
+///
+/// A store whose consent Timeline is empty or absent takes the first phase: a
+/// document without consents commits its root grant, and a document with
+/// consents commits its root grant and opens the consent Timeline until the
+/// owner's grants exist. A store whose consent Timeline holds Events takes
+/// the second phase, which commits the consent-bound grants of a document
+/// with consents and refuses a document without. Every phase is an exact
+/// retry of itself.
+///
+/// # Errors
+/// Returns an error when the consent Timeline cannot be read, the owner's
+/// grants do not verify or are not the document's, the Timeline holds
+/// anything else, or the store cannot commit; nothing is written for the
+/// grants then.
+pub(crate) fn provision_next_phase(
+    host: &mut ErasureExecutionHostV1,
+    provision: &LocalPrincipalProvisionV1,
+) -> io::Result<()> {
+    let items = recorded_history(host).map_err(io::Error::other)?;
+    match (&provision.consent, items.is_empty()) {
+        (None, true) => commit_root(host, provision),
+        (Some(_), true) => open_consent_timeline(host).and_then(|()| commit_root(host, provision)),
+        (Some(plan), false) => commit_consented(host, provision, plan, &items),
+        (None, false) => Err(io::Error::other(LocalPrincipalErrorV1::Conflict)),
+    }
+}
+
+/// Open the Principal's consent Timeline under its well-known identity.
+fn open_consent_timeline(host: &mut ErasureExecutionHostV1) -> io::Result<()> {
+    host.command_sender()
+        .and_then(|mut sender| {
+            sender.open_root_timeline(local_principal_consent_timeline(), CONSENT_TIMELINE_NAME)
+        })
+        .map(drop)
+        .map_err(erasure_host_failure)
+}
+
+/// Commit the root grant of `provision`.
+fn commit_root(
+    host: &mut ErasureExecutionHostV1,
+    provision: &LocalPrincipalProvisionV1,
+) -> io::Result<()> {
+    host.command_sender()
+        .and_then(|mut sender| {
+            sender
+                .with_scheduled_admission(|ports| provision_local_principal(&mut *ports, provision))
+        })
+        .map_err(erasure_host_failure)
+        .and_then(|provisioned| provisioned.map(drop).map_err(io::Error::other))
+}
+
+/// Commit the root grant and the consent-bound grants built from `items`.
+fn commit_consented(
+    host: &mut ErasureExecutionHostV1,
+    provision: &LocalPrincipalProvisionV1,
+    plan: &ConsentPlanV1,
+    items: &[ConsentHistoryItem],
+) -> io::Result<()> {
+    consent_commit(provision, plan, items)
+        .map_err(io::Error::other)
+        .and_then(|consented| {
+            host.command_sender()
+                .and_then(|mut sender| {
+                    sender.with_scheduled_admission(|ports| {
+                        commit_grants(
+                            &mut *ports,
+                            &consented.registry,
+                            (&provision.grant, &consented.grants),
                         )
                     })
-            })
-            .ok()
-            .flatten()
-            .map(drop)
-            .ok_or(LocalPrincipalErrorV1::Unavailable)
-    })
+                })
+                .map_err(erasure_host_failure)
+                .and_then(|committed| committed.map(drop).map_err(io::Error::other))
+        })
 }
 
-/// Whether the `consent.granted.v1` Events of `recorded` are exactly
-/// `records`, in order; revocations may follow them.
-fn recorded_grants_are(recorded: &[Event], records: &[ConsentGrantedV1]) -> bool {
-    let granted = recorded
-        .iter()
-        .filter(|event| event.event_type.as_str() == EVENT_TYPE_CONSENT_GRANTED_V1)
-        .map(|event| ConsentGrantedV1::decode(&event.payload).ok())
-        .collect::<Vec<_>>();
-    granted.len() == records.len()
-        && granted
-            .iter()
-            .zip(records)
-            .all(|(granted, record)| granted.as_ref() == Some(record))
-}
-
-/// Persist `provision` as the store's one Local Principal.
+/// Persist the root grant of `provision` as the store's Local Principal.
 ///
-/// Its root capability grant commits first and each consent-bound grant
-/// after it, every one under a permit of the [`AuthorityPersistenceHostV1`]
-/// its registry snapshot attests. The root grant commits to the whole
-/// document, so a store that holds another Principal refuses the root grant
-/// before any consent-bound grant is written. An exact retry is
-/// [`AuthorityCommitOutcomeV1::Unchanged`]. Record the consents first with
-/// [`provision_local_consents`].
+/// It commits under a permit of the [`AuthorityPersistenceHostV1`] its
+/// registry snapshot attests. The root grant commits to the whole document,
+/// so a store that holds another Principal refuses it. An exact retry is
+/// [`AuthorityCommitOutcomeV1::Unchanged`]. The consent-bound grants of a
+/// document with consents commit in the second phase of
+/// [`provision_on_host`].
 ///
 /// # Errors
 /// Returns [`LocalPrincipalErrorV1::Conflict`] when the store already holds
@@ -695,18 +836,29 @@ pub fn provision_local_principal<S>(
 where
     S: AuthorityPersistencePortV1 + ?Sized,
 {
-    let host = AuthorityPersistenceHostV1::new(&provision.registry);
+    commit_grants(store, &provision.registry, (&provision.grant, &[]))
+}
+
+/// Commit `root` and then each of `consented` under the permits of `registry`.
+fn commit_grants<S>(
+    store: &mut S,
+    registry: &AuthorityRegistrySnapshotV1,
+    (root, consented): (&CapabilityGrantV1, &[CapabilityGrantV1]),
+) -> Result<AuthorityCommitOutcomeV1, LocalPrincipalErrorV1>
+where
+    S: AuthorityPersistencePortV1 + ?Sized,
+{
+    let host = AuthorityPersistenceHostV1::new(registry);
     store
         .bind_authority_persistence(host.persistence_binding())
-        .and_then(|()| host.authorize_grant(&provision.grant))
-        .and_then(|permit| store.issue_capability_grant(permit, &provision.grant))
+        .and_then(|()| host.authorize_grant(root))
+        .and_then(|permit| store.issue_capability_grant(permit, root))
         .and_then(|outcome| {
-            provision
-                .consents
+            consented
                 .iter()
-                .try_for_each(|(consented, _)| {
-                    host.authorize_grant(consented)
-                        .and_then(|permit| store.issue_capability_grant(permit, consented))
+                .try_for_each(|grant| {
+                    host.authorize_grant(grant)
+                        .and_then(|permit| store.issue_capability_grant(permit, grant))
                         .map(drop)
                 })
                 .map(|()| outcome)
@@ -784,16 +936,18 @@ pub fn provision_local_principal_from_credentials(
 /// Provision `provision` into the store `host` owns, as an offline writer.
 ///
 /// It attaches the offline writer, refuses a Principal its mode does not
-/// allow or a store that holds another Principal, then records the consents
-/// and persists the Principal.
+/// allow or a store that holds another Principal, then runs the next phase
+/// of the provisioning (`provision_next_phase`): run it again after
+/// the owner recorded the document's consents to commit the consent-bound
+/// grants.
 ///
 /// Nothing is written before every check passed: the store's recorded root
-/// grant must be this document's, and its consent Timeline must hold no
-/// other consents.
+/// grant must be this document's.
 ///
 /// # Errors
 /// Returns an error when the store is unbound or bound to a mode that
-/// refuses the Principal, it holds another Principal, or provisioning fails.
+/// refuses the Principal, it holds another Principal, the owner's grants are
+/// not the document's, or provisioning fails.
 pub fn provision_on_host(
     host: &mut ErasureExecutionHostV1,
     provision: &LocalPrincipalProvisionV1,
@@ -809,17 +963,7 @@ pub fn provision_on_host(
                 .map_err(erasure_host_failure)
                 .and_then(|checked| checked.map_err(io::Error::other))
         })
-        .and_then(|()| provision_local_consents(host, provision).map_err(io::Error::other))
-        .and_then(|()| {
-            host.command_sender()
-                .and_then(|mut sender| {
-                    sender.with_scheduled_admission(|ports| {
-                        provision_local_principal(&mut *ports, provision)
-                    })
-                })
-                .map_err(erasure_host_failure)
-                .and_then(|provisioned| provisioned.map(drop).map_err(io::Error::other))
-        })
+        .and_then(|()| provision_next_phase(host, provision))
 }
 
 /// ADR-134 §4 and D6: a store bound to a mode without network refuses a
@@ -1188,7 +1332,10 @@ type ReplayedConsentV1<'a> = (GatewayConsentV1, Hash, &'a CapabilityGrantV1);
 /// sequence of an earlier grant (a later revocation of a revoked consent
 /// keeps the first fence); every grant's consent is granted. Anything else
 /// is refused.
-fn local_consents(grants: &[CapabilityGrantV1], events: &[Event]) -> Option<GatewayConsentsV1> {
+fn local_consents(
+    grants: &[CapabilityGrantV1],
+    items: &[ConsentHistoryItem],
+) -> Option<GatewayConsentsV1> {
     grants
         .first()
         .and_then(|grant| grant.scope().subject_ids().first().copied())
@@ -1198,32 +1345,32 @@ fn local_consents(grants: &[CapabilityGrantV1], events: &[Event]) -> Option<Gate
                 .all(|grant| grant.scope().subject_ids() == [*subject])
         })
         .and_then(|subject| {
-            events
+            items
                 .iter()
-                .try_fold(Vec::new(), |consents, event| {
-                    replay_consent_event(consents, grants, subject, event)
+                .try_fold(Vec::new(), |consents, item| {
+                    replay_consent_event(consents, grants, subject, item)
                 })
                 .and_then(|consents| {
-                    let head = events.last().map_or(Seq::ZERO, |event| event.seq);
+                    let head = items.last().map_or(Seq::ZERO, |item| item.event().seq);
                     consent_state(grants.len(), subject, head, consents)
                 })
         })
 }
 
-/// `consents` after the consent Timeline Event `event` of `subject`.
+/// `consents` after the verified consent Timeline item `item` of `subject`.
 fn replay_consent_event<'a>(
     mut consents: Vec<ReplayedConsentV1<'a>>,
     grants: &'a [CapabilityGrantV1],
     subject: EntityId,
-    event: &Event,
+    item: &ConsentHistoryItem,
 ) -> Option<Vec<ReplayedConsentV1<'a>>> {
+    let event = item.event();
     let own = |entity: EntityId, seq: u64| {
         event.entity == subject && entity == subject && seq == event.seq.as_u64()
     };
-    match event.event_type.as_str() {
-        EVENT_TYPE_CONSENT_GRANTED_V1 => ConsentGrantedV1::decode(&event.payload)
-            .ok()
-            .filter(|granted| own(granted.subject_id, granted.grant_seq))
+    match item {
+        ConsentHistoryItem::Grant(_, granted) => own(granted.subject_id, granted.grant_seq)
+            .then_some(granted)
             .and_then(|granted| {
                 let id = consent_id(&event.payload);
                 grants
@@ -1244,28 +1391,32 @@ fn replay_consent_event<'a>(
                         consents
                     })
             }),
-        EVENT_TYPE_CONSENT_REVOKED_V1 => ConsentRevokedV1::decode(&event.payload)
-            .ok()
-            .filter(|revoked| own(revoked.subject_id, revoked.fence_seq))
-            .and_then(|revoked| {
-                consents
-                    .iter_mut()
-                    .find(|(consent, _, _)| {
-                        consent.grant_seq().as_u64() == revoked.grant_seq
-                            && consent.grantee() == revoked.grantee_id
-                    })
-                    .map(|(consent, _, _)| {
-                        if consent.revocation().is_none() {
-                            *consent = consent.revoked_by(GatewayConsentRevocationV1::new(
-                                event.id,
-                                event.seq,
-                                event.correlation_id,
-                            ));
-                        }
-                    })
-            })
-            .map(|()| consents),
-        _ => None,
+        ConsentHistoryItem::Other(_)
+            if event.event_type.as_str() == EVENT_TYPE_CONSENT_REVOKED_V1 =>
+        {
+            ConsentRevokedV1::decode(&event.payload)
+                .ok()
+                .filter(|revoked| own(revoked.subject_id, revoked.fence_seq))
+                .and_then(|revoked| {
+                    consents
+                        .iter_mut()
+                        .find(|(consent, _, _)| {
+                            consent.grant_seq().as_u64() == revoked.grant_seq
+                                && consent.grantee() == revoked.grantee_id
+                        })
+                        .map(|(consent, _, _)| {
+                            if consent.revocation().is_none() {
+                                *consent = consent.revoked_by(GatewayConsentRevocationV1::new(
+                                    event.id,
+                                    event.seq,
+                                    event.correlation_id,
+                                ));
+                            }
+                        })
+                })
+                .map(|()| consents)
+        }
+        ConsentHistoryItem::Other(_) => None,
     }
 }
 
@@ -1305,24 +1456,6 @@ fn consent_state(
         })
 }
 
-/// The ADR-059 record of the provisioned, active `record`.
-fn consent_reference(
-    grant: &CapabilityGrantV1,
-    record: &ConsentGrantedV1,
-) -> Result<ConsentGrantRefV1, AuthorityErrorV1> {
-    record
-        .encode()
-        .map_err(|_| AuthorityErrorV1::InvalidEncoding)
-        .and_then(|payload| {
-            consent_reference_of(
-                grant,
-                (consent_id(&payload), record.subject_id, record.grantee_id),
-                Seq::from_u64(record.grant_seq),
-                None,
-            )
-        })
-}
-
 /// The ADR-059 record of the consent `(consent_id, subject, grantee)` the
 /// consent-bound `grant` references: it covers exactly the grant's
 /// resources, actions, purposes and audiences, has no wall-clock expiry and
@@ -1358,8 +1491,8 @@ fn consent_reference_of(
     })
 }
 
-/// The ADR-059 identity of the consent whose canonical
-/// `consent.granted.v1` payload is `payload`.
+/// The identity of the consent whose stored `consent.granted.v1` payload is
+/// `payload`.
 fn consent_id(payload: &CanonicalBytes) -> Hash {
     Hash::from_bytes(blake3::derive_key(
         "pigloros gateway local consent v1",
@@ -1594,6 +1727,133 @@ pub(crate) fn provision_erasure_host_timeline(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+pub mod owner_seed {
+    //! The owner's signed grants of a provisioned consent document, recorded
+    //! between the two provisioning phases.
+
+    use super::*;
+    use pos_core::{
+        store::EventStore, ErasureContainmentGateV1, SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
+    };
+    use pos_store::sqlite::SqliteStore;
+
+    use crate::consent_read::fixtures::{grant_payload, signer, Ledger, Signer, OWNER};
+
+    pub(crate) type SeedResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// A boxed fixture error, which is `Send` and `Sync`.
+    pub(crate) fn flat<T>(result: Result<T, Box<dyn std::error::Error>>) -> SeedResult<T> {
+        result.map_err(|error| error.to_string().into())
+    }
+
+    /// The owner's grant of the consent `expected` at position `index`.
+    fn owner_policy(
+        expected: &ExpectedConsentV1,
+        index: usize,
+    ) -> SeedResult<ConsentGrantPolicyV1> {
+        Ok(ConsentGrantPolicyV1 {
+            subject_id: expected.subject,
+            grantee_id: expected.grantee,
+            purpose_digest: expected.purpose_digest,
+            modalities: 0,
+            min_geo_resolution: 0,
+            fork_permitted: false,
+            export_permitted: expected.export_permitted,
+            retention_days: 0,
+            expiry_secs: 0,
+            grant_seq: u64::try_from(index)? + 1,
+        })
+    }
+
+    /// The owner's grants of the document of `provision`, in document order.
+    pub(crate) fn documented_grants(
+        provision: &LocalPrincipalProvisionV1,
+    ) -> SeedResult<Vec<ConsentGrantPolicyV1>> {
+        provision
+            .consent
+            .as_ref()
+            .ok_or("a provisioning with consents")?
+            .expected
+            .iter()
+            .enumerate()
+            .map(|(index, expected)| owner_policy(expected, index))
+            .collect()
+    }
+
+    /// The store at `path` as an offline writer, attached to its binding when
+    /// it has one.
+    fn offline_store(path: &str) -> SeedResult<SqliteStore> {
+        let mut store = SqliteStore::open(path)?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        if pos_core::GatewayModeBindingPortV1::load_mode_binding(&store)?.is_some() {
+            crate::mode_profile::attach_offline_writer_v1(&mut store)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        Ok(store)
+    }
+
+    fn ledger_over(mut store: SqliteStore, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
+        let mut registry = store.load_key_registry()?.unwrap_or_default();
+        registry.register_key(owner.registration())?;
+        store.save_key_registry(&registry)?;
+        Ok(Ledger {
+            store,
+            registry,
+            timeline: local_principal_consent_timeline(),
+        })
+    }
+
+    /// The owner's signing key of the store at `path` as a ledger of the
+    /// consent Timeline.
+    pub(crate) fn consent_ledger(path: &str, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
+        ledger_over(offline_store(path)?, owner)
+    }
+
+    /// Record `policies` as owner-signed grants on the consent Timeline of
+    /// the store at `path`, once: a store whose Timeline holds grants is left
+    /// alone.
+    pub(crate) fn seed_grants(
+        path: &str,
+        owner: &Signer,
+        policies: &[ConsentGrantPolicyV1],
+    ) -> SeedResult {
+        let store = offline_store(path)?;
+        if !store
+            .read(local_principal_consent_timeline(), SeqRange::all())?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let mut ledger = ledger_over(store, owner)?;
+        for policy in policies {
+            let payload = flat(grant_payload(*policy))?;
+            flat(ledger.append(
+                owner,
+                policy.subject_id,
+                EVENT_TYPE_CONSENT_GRANTED_V1,
+                payload,
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Record the documented grants of `provision`, signed by the owner; a
+    /// document without consents records none.
+    pub(crate) fn seed_owner_grants(
+        path: &str,
+        provision: &LocalPrincipalProvisionV1,
+    ) -> io::Result<()> {
+        if provision.consent.is_none() {
+            return Ok(());
+        }
+        documented_grants(provision)
+            .and_then(|policies| seed_grants(path, &signer(OWNER, 1), &policies))
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use axum::{
@@ -1604,7 +1864,7 @@ mod tests {
     use piglor_ledger::LedgerView;
     use pos_core::{
         AuthorityViewV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-        ErasureRecoveryLimitsV1,
+        ErasureRecoveryLimitsV1, Event, Kind, SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
     };
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
@@ -1613,6 +1873,10 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::{
+        consent_read::fixtures::{grant_payload, signer, Signer, OWNER},
+        local_principal::owner_seed::{
+            consent_ledger, documented_grants, flat, seed_grants, seed_owner_grants,
+        },
         operation::{CreateTimelineOperation, OperationAuthority, ACTOR_ENTITY_HEADER},
         router,
         startup::{open_recovered_erasure_host, GatewayHostStoreV1},
@@ -3313,15 +3577,19 @@ mod tests {
         Ok((gateway.clone(), app_of(gateway)))
     }
 
-    /// A Local store at `path` provisioned with `provision` through the
-    /// production host path, and a Gateway over it that requires its
+    /// Provision `provision` into the Local store at `path` through both
+    /// phases, with the owner's grants recorded between them.
+    fn provision_consented(path: &str, provision: &LocalPrincipalProvisionV1) -> TestResult {
+        provision_on_host(&mut sqlite_host(path)?, provision)?;
+        seed_owner_grants(path, provision)?;
+        provision_on_host(&mut sqlite_host(path)?, provision)?;
+        Ok(())
+    }
+
+    /// A Gateway over the provisioned Local store at `path` that requires its
     /// recorded Principal, as `serve` composes it, with a World action
     /// catalogue that knows the actor's body, so an admitted action commits.
-    fn consented_gateway(
-        path: &str,
-        provision: &LocalPrincipalProvisionV1,
-    ) -> TestResult<(Gateway, Router)> {
-        provision_on_host(&mut sqlite_host(path)?, provision)?;
+    fn served_consented(path: &str) -> TestResult<(Gateway, Router)> {
         let mode = crate::mode_profile::test_binding(
             crate::mode_profile::GatewayModeProfileIdV1::Local,
             [],
@@ -3332,6 +3600,16 @@ mod tests {
         let gateway =
             crate::gateway_with_erasure_host_and_authorization(host, [actor()?], authorization)?;
         Ok((gateway.clone(), app_of(gateway)))
+    }
+
+    /// A Local store at `path` provisioned with `provision` through the
+    /// production host path, and a Gateway over it.
+    fn consented_gateway(
+        path: &str,
+        provision: &LocalPrincipalProvisionV1,
+    ) -> TestResult<(Gateway, Router)> {
+        provision_consented(path, provision)?;
+        served_consented(path)
     }
 
     /// Submit one World action numbered `marker` on `timeline` as `actor`,
@@ -4123,58 +4401,439 @@ mod tests {
         Ok(())
     }
 
-    /// A store's consent Timeline holds one provisioning's consents: other
-    /// consents, or consents for a provisioning that binds none, conflict.
-    #[test]
-    fn a_consent_timeline_holds_one_provisioning() -> TestResult {
-        let mut host = memory_host()?;
-        provision_local_consents(&mut host, &served_provision()?)?;
-        provision_local_consents(&mut host, &consented_provision()?)?;
-        provision_local_consents(&mut host, &consented_provision()?)?;
-        for conflicting in [
-            served_provision()?,
-            LocalPrincipalProvisionV1::try_new_with_consent(
-                &principal()?,
-                [actor()?],
-                CONSENTED_OPERATIONS,
-                Some(&consent_of(vec![grant_draft(
-                    "operation",
-                    &["timeline"],
-                    true,
-                )])?),
-            )?,
-        ] {
-            assert_eq!(
-                provision_local_consents(&mut host, &conflicting),
-                Err(LocalPrincipalErrorV1::Conflict)
-            );
+    /// The first phase records the root grant and the consent Timeline and
+    /// binds no consent; the owner's grants complete the second phase, which
+    /// then retries exactly.
+    #[tokio::test]
+    async fn the_first_phase_binds_no_consent_until_the_owner_grants() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        let provision = consented_provision()?;
+        let actor = actor()?;
+        for _ in 0..2 {
+            provision_on_host(&mut sqlite_host(&path)?, &provision)?;
+        }
+        let recorded = |kind| -> TestResult<bool> {
+            Ok(load_chain(&SqliteStore::open(&path)?, kind)?.is_some())
+        };
+        assert!(recorded(LocalGrantKindV1::Root)?);
+        assert!(!recorded(LocalGrantKindV1::Consented(0))?);
+        assert!(sqlite_host(&path)?
+            .command_sender()?
+            .records_timeline(local_principal_consent_timeline())?);
+        let request = |operation| {
+            crate::GatewayAuthorizationRequest::operation(actor, operation, None, WallTime::now())
+        };
+        let first =
+            load_local_principal(&SqliteStore::open(&path)?)?.ok_or("the root grant recomposes")?;
+        assert!(first
+            .authorize(request(GatewayOperationV1::READ_SESSION))
+            .is_ok());
+        assert!(matches!(
+            first.authorize(request(GatewayOperationV1::CREATE_TIMELINE)),
+            Err(crate::GatewayAuthorizationError::Denied(_))
+        ));
+
+        seed_owner_grants(&path, &provision)?;
+        for _ in 0..2 {
+            provision_on_host(&mut sqlite_host(&path)?, &provision)?;
+        }
+        assert!(recorded(LocalGrantKindV1::Consented(2))?);
+        assert!(!recorded(LocalGrantKindV1::Consented(3))?);
+        let (gateway, app) = served_consented(&path)?;
+        assert_eq!(create(&app, Some(actor)).await?.0, StatusCode::CREATED);
+        gateway.shutdown().await?;
+        drop((gateway, app));
+        Ok(())
+    }
+
+    /// The refusal text of `result`, or `Ok` for a commit.
+    fn refusal(result: io::Result<()>) -> Result<(), String> {
+        result.map_err(|error| error.to_string())
+    }
+
+    /// The text of the refusal `expected` names, `Ok` for none.
+    fn refusal_of(expected: Option<LocalPrincipalErrorV1>) -> Result<(), String> {
+        expected.map_or(Ok(()), |error| Err(error.to_string()))
+    }
+
+    /// Append one owner-signed Event of the actor to the consent Timeline of
+    /// the store at `path`.
+    fn append_consent_event(path: &str, kind: &str, body: Vec<u8>) -> TestResult {
+        let owner = signer(OWNER, 1);
+        let mut ledger = consent_ledger(path, &owner)?;
+        flat(ledger.append(&owner, actor()?, kind, body))?;
+        Ok(())
+    }
+
+    /// The revocation of the consent granted at `grant_seq`, at the fence
+    /// after the three grants.
+    fn revocation_body(grant_seq: u64) -> TestResult<Vec<u8>> {
+        let revoked = ConsentRevokedV1 {
+            subject_id: actor()?,
+            grantee_id: actor()?,
+            grant_seq,
+            fence_seq: 4,
+        };
+        Ok(revoked.encode()?.as_slice().to_vec())
+    }
+
+    /// Whether the store at `path` records the chain of `kind`.
+    fn grant_recorded(path: &str, kind: LocalGrantKindV1) -> TestResult<bool> {
+        let chain = load_chain(&SqliteStore::open(path)?, kind)?;
+        Ok(chain.is_some())
+    }
+
+    /// Provision the first phase, record `policies` signed by `author` and
+    /// run the second phase: it commits exactly when `expected` is `None`,
+    /// and otherwise refuses with `expected` and writes nothing.
+    fn assert_second_phase(
+        provision: &LocalPrincipalProvisionV1,
+        (label, author, policies): (&str, Signer, Vec<ConsentGrantPolicyV1>),
+        expected: Option<LocalPrincipalErrorV1>,
+    ) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        provision_on_host(&mut sqlite_host(&path)?, provision)?;
+        seed_grants(&path, &author, &policies)?;
+        let before = recorded_state(&path)?;
+        let committed = provision_on_host(&mut sqlite_host(&path)?, provision);
+        assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+        if expected.is_some() {
+            assert_eq!(recorded_state(&path)?, before, "{label}");
+            assert!(!grant_recorded(&path, LocalGrantKindV1::Consented(0))?);
         }
         Ok(())
     }
 
-    /// The consent-bound grants of `provision` and its consents as Events of
-    /// the consent Timeline at sequences 1, 2, ...
-    fn consent_events(
-        provision: &LocalPrincipalProvisionV1,
-    ) -> TestResult<(Vec<CapabilityGrantV1>, Vec<Event>)> {
-        let grants = provision
-            .consents
-            .iter()
-            .map(|(grant, _)| grant.clone())
-            .collect();
-        let events = provision
-            .consents
-            .iter()
-            .map(|(_, record)| -> TestResult<Event> {
-                Ok(consent_event(
-                    record.subject_id,
-                    EVENT_TYPE_CONSENT_GRANTED_V1,
-                    record.encode()?,
-                    record.grant_seq,
+    /// The second phase commits only the document's grants, in count and
+    /// order, with its clear fields and purpose digests, verified against
+    /// the registered owner; anything else is refused and writes nothing.
+    #[test]
+    fn the_second_phase_refuses_grants_that_are_not_the_documents() -> TestResult {
+        let provision = consented_provision()?;
+        let documented = documented_grants(&provision)?;
+        let owner = || signer(OWNER, 1);
+        let with = |change: &dyn Fn(&mut Vec<ConsentGrantPolicyV1>)| {
+            let mut policies = documented.clone();
+            change(&mut policies);
+            policies
+        };
+        let swapped = |policies: &mut Vec<ConsentGrantPolicyV1>| {
+            policies.swap(0, 1);
+            policies[0].grant_seq = 1;
+            policies[1].grant_seq = 2;
+        };
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, author, policies, expected) in [
+            ("the documented grants", owner(), documented.clone(), None),
+            (
+                "a missing grant",
+                owner(),
+                with(&|p| p.truncate(2)),
+                conflict,
+            ),
+            (
+                "an extra grant",
+                owner(),
+                with(&|p| {
+                    p.push(ConsentGrantPolicyV1 {
+                        grant_seq: 4,
+                        ..p[0]
+                    });
+                }),
+                conflict,
+            ),
+            ("another order", owner(), with(&swapped), conflict),
+            (
+                "a grant naming another sequence",
+                owner(),
+                with(&|p| p[0].grant_seq = 5),
+                conflict,
+            ),
+            (
+                "another purpose digest",
+                owner(),
+                with(&|p| p[0].purpose_digest = [9; 32]),
+                conflict,
+            ),
+            (
+                "another export permission",
+                owner(),
+                with(&|p| p[0].export_permitted = !p[0].export_permitted),
+                conflict,
+            ),
+            (
+                "another subject",
+                owner(),
+                with(&|p| p[0].subject_id = EntityId::new()),
+                conflict,
+            ),
+            (
+                "another grantee",
+                owner(),
+                with(&|p| p[0].grantee_id = EntityId::new()),
+                conflict,
+            ),
+        ] {
+            assert_second_phase(&provision, (label, author, policies), expected)?;
+        }
+        Ok(())
+    }
+
+    /// A grant that carries a modality, a geographic floor, a Fork
+    /// permission, a retention bound or an expiry, or that another key than
+    /// the owner's signed, is refused by the second phase.
+    #[test]
+    fn the_second_phase_refuses_grants_with_other_terms() -> TestResult {
+        let provision = consented_provision()?;
+        let documented = documented_grants(&provision)?;
+        let with = |change: &dyn Fn(&mut Vec<ConsentGrantPolicyV1>)| {
+            let mut policies = documented.clone();
+            change(&mut policies);
+            policies
+        };
+        let owner = || signer(OWNER, 1);
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, author, policies, expected) in [
+            ("the documented grants", owner(), documented.clone(), None),
+            (
+                "a modality",
+                owner(),
+                with(&|p| p[0].modalities = 1),
+                conflict,
+            ),
+            (
+                "a geographic floor",
+                owner(),
+                with(&|p| p[0].min_geo_resolution = 1),
+                conflict,
+            ),
+            (
+                "a Fork permission",
+                owner(),
+                with(&|p| p[0].fork_permitted = true),
+                conflict,
+            ),
+            (
+                "a retention bound",
+                owner(),
+                with(&|p| p[0].retention_days = 30),
+                conflict,
+            ),
+            (
+                "an expiry",
+                owner(),
+                with(&|p| p[0].expiry_secs = 60),
+                conflict,
+            ),
+            (
+                "a registered signer that is not the owner",
+                signer("someone-else", 1),
+                documented.clone(),
+                Some(LocalPrincipalErrorV1::Unavailable),
+            ),
+        ] {
+            assert_second_phase(&provision, (label, author, policies), expected)?;
+        }
+        Ok(())
+    }
+
+    /// The first phase of a document with consents runs only on an empty
+    /// consent Timeline, and the second only on the document's grants:
+    /// every other Event is refused, a revocation of a documented consent
+    /// excepted.
+    #[test]
+    fn other_consent_events_are_refused_in_both_phases() -> TestResult {
+        let provision = consented_provision()?;
+        let revoked = EVENT_TYPE_CONSENT_REVOKED_V1;
+        let note = || ("note.v1", b"note".to_vec());
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, seeded, extra, expected) in [
+            ("the documented grants only", true, None, None),
+            (
+                "a revocation of a documented consent",
+                true,
+                Some((revoked, revocation_body(1)?)),
+                None,
+            ),
+            ("a note after the grants", true, Some(note()), conflict),
+            (
+                "an unmatched revocation",
+                true,
+                Some((revoked, revocation_body(9)?)),
+                conflict,
+            ),
+            (
+                "a garbled revocation",
+                true,
+                Some((revoked, b"garbled".to_vec())),
+                conflict,
+            ),
+            ("a note before any grant", false, Some(note()), conflict),
+            (
+                "a revocation before any grant",
+                false,
+                Some((revoked, revocation_body(1)?)),
+                conflict,
+            ),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = sqlite_path(&directory)?;
+            bind_local(&path)?;
+            provision_on_host(&mut sqlite_host(&path)?, &provision)?;
+            if seeded {
+                seed_owner_grants(&path, &provision)?;
+            }
+            if let Some((kind, body)) = extra {
+                append_consent_event(&path, kind, body)?;
+            }
+            let committed = provision_on_host(&mut sqlite_host(&path)?, &provision);
+            assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+            let consented = grant_recorded(&path, LocalGrantKindV1::Consented(0))?;
+            assert_eq!(consented, expected.is_none(), "{label}");
+        }
+        Ok(())
+    }
+
+    /// A document without consents runs only on a store whose consent
+    /// Timeline holds no Event, and a Timeline the erasure fence refuses is
+    /// unavailable.
+    #[test]
+    fn a_document_without_consents_refuses_a_consent_timeline_that_holds_events() -> TestResult {
+        let provision = served_provision()?;
+        let conflict = Some(LocalPrincipalErrorV1::Conflict);
+        for (label, grants, expected) in [
+            ("an empty consent Timeline", false, None),
+            ("recorded grants", true, conflict),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = sqlite_path(&directory)?;
+            bind_local(&path)?;
+            open_consent_timeline(&mut sqlite_host(&path)?)?;
+            if grants {
+                seed_owner_grants(&path, &consented_provision()?)?;
+            }
+            let committed = provision_next_phase(&mut sqlite_host(&path)?, &provision);
+            assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+            let root = grant_recorded(&path, LocalGrantKindV1::Root)?;
+            assert_eq!(root, expected.is_none(), "{label}");
+        }
+        let mut host = memory_host()?;
+        open_consent_timeline(&mut host)?;
+        host.freeze_timeline_for_test(local_principal_consent_timeline());
+        let frozen = provision_next_phase(&mut host, &provision);
+        assert_eq!(
+            refusal(frozen),
+            refusal_of(Some(LocalPrincipalErrorV1::Unavailable))
+        );
+        Ok(())
+    }
+
+    /// A grant the owner cannot have written, one typed as a grant that does
+    /// not decode as one, is an integrity failure, never a fallback.
+    #[test]
+    fn an_undecodable_grant_is_refused_by_the_second_phase() -> TestResult {
+        let provision = consented_provision()?;
+        for (label, undecodable) in [
+            ("the documented grants", false),
+            ("an undecodable grant", true),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = sqlite_path(&directory)?;
+            bind_local(&path)?;
+            provision_on_host(&mut sqlite_host(&path)?, &provision)?;
+            seed_owner_grants(&path, &provision)?;
+            if undecodable {
+                let body = b"not a grant".to_vec();
+                append_consent_event(&path, EVENT_TYPE_CONSENT_GRANTED_V1, body)?;
+            }
+            let committed = provision_on_host(&mut sqlite_host(&path)?, &provision);
+            let expected = undecodable.then_some(LocalPrincipalErrorV1::Unavailable);
+            assert_eq!(refusal(committed), refusal_of(expected), "{label}");
+            let consented = grant_recorded(&path, LocalGrantKindV1::Consented(0))?;
+            assert_eq!(consented, !undecodable, "{label}");
+        }
+        Ok(())
+    }
+
+    /// The owner's stored grants of the document of `provision`.
+    fn stored_of(provision: &LocalPrincipalProvisionV1) -> TestResult<Vec<StoredGrantV1>> {
+        documented_grants(provision)?
+            .into_iter()
+            .map(|policy| -> TestResult<StoredGrantV1> {
+                Ok((
+                    CanonicalBytes::from_vec(flat(grant_payload(policy))?),
+                    policy,
                 ))
             })
-            .collect::<TestResult<Vec<_>>>()?;
-        Ok((grants, events))
+            .collect()
+    }
+
+    /// The consent-bound grants and registry of `provision` over the owner's
+    /// documented grants.
+    fn consented_of(provision: &LocalPrincipalProvisionV1) -> TestResult<ConsentedV1> {
+        consented_over(provision, &stored_of(provision)?)
+    }
+
+    /// The consent-bound grants of `provision` over exactly `stored`.
+    fn consented_over(
+        provision: &LocalPrincipalProvisionV1,
+        stored: &[StoredGrantV1],
+    ) -> TestResult<ConsentedV1> {
+        let plan = provision
+            .consent
+            .as_ref()
+            .ok_or("a provisioning with consents")?;
+        Ok(plan.consented(&provision.grant, stored)?)
+    }
+
+    /// The consent-bound grants of `provision` and the owner's grants as
+    /// verified items of the consent Timeline at sequences 1, 2, ...
+    fn consent_events(
+        provision: &LocalPrincipalProvisionV1,
+    ) -> TestResult<(Vec<CapabilityGrantV1>, Vec<ConsentHistoryItem>)> {
+        let stored = stored_of(provision)?;
+        let grants = consented_over(provision, &stored)?.grants;
+        let items = stored
+            .into_iter()
+            .map(|(payload, policy)| {
+                let event = consent_event(
+                    policy.subject_id,
+                    EVENT_TYPE_CONSENT_GRANTED_V1,
+                    payload,
+                    policy.grant_seq,
+                );
+                ConsentHistoryItem::Grant(event, policy)
+            })
+            .collect();
+        Ok((grants, items))
+    }
+
+    /// `item` with its Event changed by `change`.
+    fn changed_item(
+        mut item: ConsentHistoryItem,
+        change: impl FnOnce(&mut Event),
+    ) -> ConsentHistoryItem {
+        match &mut item {
+            ConsentHistoryItem::Grant(event, _) | ConsentHistoryItem::Other(event) => {
+                change(event);
+            }
+        }
+        item
+    }
+
+    /// `items` with the Event at `index` changed by `change`.
+    fn changed(
+        items: &[ConsentHistoryItem],
+        index: usize,
+        change: impl FnOnce(&mut Event),
+    ) -> Vec<ConsentHistoryItem> {
+        let mut items = items.to_vec();
+        items[index] = changed_item(items[index].clone(), change);
+        items
     }
 
     fn consent_event(
@@ -4200,29 +4859,32 @@ mod tests {
         }
     }
 
-    /// A consent Timeline this host cannot reproduce exactly is refused; an
-    /// exact duplicate revocation keeps the first fence (L3).
+    /// The revocation Event of the consent granted at `grant_seq`, at `seq`.
+    fn revocation_item(grant_seq: u64, seq: u64) -> TestResult<ConsentHistoryItem> {
+        Ok(ConsentHistoryItem::Other(consent_event(
+            actor()?,
+            EVENT_TYPE_CONSENT_REVOKED_V1,
+            ConsentRevokedV1 {
+                subject_id: actor()?,
+                grantee_id: actor()?,
+                grant_seq,
+                fence_seq: seq,
+            }
+            .encode()?,
+            seq,
+        )))
+    }
+
+    /// The consents of the owner's grants replay, and an exact duplicate
+    /// revocation keeps the first fence.
     #[test]
-    fn a_consent_timeline_out_of_contract_is_refused() -> TestResult {
-        let (grants, events) = consent_events(&consented_provision()?)?;
-        let consents = local_consents(&grants, &events).ok_or("the recorded consents replay")?;
+    fn a_consent_timeline_in_contract_replays() -> TestResult {
+        let (grants, items) = consent_events(&consented_provision()?)?;
+        let consents = local_consents(&grants, &items).ok_or("the recorded consents replay")?;
         assert_eq!(consents.disclosed().len(), 3);
         assert_eq!(consents.head(), Seq::from_u64(3));
-        let revocation = |grant_seq: u64, seq: u64| -> TestResult<Event> {
-            Ok(consent_event(
-                actor()?,
-                EVENT_TYPE_CONSENT_REVOKED_V1,
-                ConsentRevokedV1 {
-                    subject_id: actor()?,
-                    grantee_id: actor()?,
-                    grant_seq,
-                    fence_seq: seq,
-                }
-                .encode()?,
-                seq,
-            ))
-        };
-        let duplicated = [events.clone(), vec![revocation(1, 4)?, revocation(1, 5)?]].concat();
+        let revocations = vec![revocation_item(1, 4)?, revocation_item(1, 5)?];
+        let duplicated = [items, revocations].concat();
         let replayed =
             local_consents(&grants, &duplicated).ok_or("a duplicate revocation replays")?;
         assert_eq!(
@@ -4232,49 +4894,116 @@ mod tests {
             Some(Seq::from_u64(4))
         );
         assert!(replayed.disclosed()[1].revocation().is_none());
-        let mut foreign = events.clone();
-        foreign[0].entity = EntityId::new();
-        let mut shifted = events.clone();
-        shifted[1].seq = Seq::from_u64(4);
-        let mut unknown = events.clone();
-        unknown[0].event_type = Kind::new("consent.renewed.v1");
-        let mut garbled = events.clone();
-        garbled[1].payload = CanonicalBytes::from_static(b"garbled");
-        let mut late_revocation = revocation(1, 4)?;
-        late_revocation.seq = Seq::from_u64(5);
-        let mut foreign_revocation = revocation(1, 4)?;
-        foreign_revocation.entity = EntityId::new();
+        Ok(())
+    }
+
+    /// An Event that is not a grant of the document or a revocation of an
+    /// earlier one is refused.
+    #[test]
+    fn a_consent_timeline_out_of_contract_is_refused() -> TestResult {
+        let (grants, items) = consent_events(&consented_provision()?)?;
+        let revocation = revocation_item;
+        let foreign = changed(&items, 0, |event| event.entity = EntityId::new());
+        let shifted = changed(&items, 1, |event| event.seq = Seq::from_u64(4));
+        let unreferenced = changed(&items, 1, |event| {
+            event.payload = CanonicalBytes::from_static(b"unreferenced");
+        });
+        let unverified = ConsentHistoryItem::Other(consent_event(
+            actor()?,
+            EVENT_TYPE_CONSENT_GRANTED_V1,
+            CanonicalBytes::from_static(b"unverified"),
+            4,
+        ));
+        let note = changed_item(revocation(1, 4)?, |event| {
+            event.event_type = Kind::new("consent.renewed.v1");
+        });
+        let late_revocation = changed_item(revocation(1, 4)?, |event| {
+            event.seq = Seq::from_u64(5);
+        });
+        let foreign_revocation = changed_item(revocation(1, 4)?, |event| {
+            event.entity = EntityId::new();
+        });
+        let garbled_revocation = changed_item(revocation(1, 4)?, |event| {
+            event.payload = CanonicalBytes::from_static(b"garbled");
+        });
         let mixed = vec![grants[0].clone(), local_grant_without_subject(&grants[1])?];
-        for (label, grants, events) in [
+        for (label, grants, items) in [
             ("a foreign entity", &grants, foreign),
             ("a grant at another sequence", &grants, shifted),
-            ("an unknown event type", &grants, unknown),
-            ("a garbled payload", &grants, garbled),
-            ("a missing grant", &grants, events[..2].to_vec()),
+            (
+                "a grant no consent-bound grant references",
+                &grants,
+                unreferenced,
+            ),
+            (
+                "an unknown event type",
+                &grants,
+                [items.clone(), vec![note]].concat(),
+            ),
+            (
+                "a grant-typed Event that did not verify",
+                &grants,
+                [items.clone(), vec![unverified]].concat(),
+            ),
+            ("a missing grant", &grants, items[..2].to_vec()),
             (
                 "a repeated grant",
                 &grants,
-                [events.clone(), vec![events[0].clone()]].concat(),
+                [items.clone(), vec![items[0].clone()]].concat(),
             ),
             (
                 "a revocation of no grant",
                 &grants,
-                [events.clone(), vec![revocation(7, 4)?]].concat(),
+                [items.clone(), vec![revocation(7, 4)?]].concat(),
             ),
             (
                 "a revocation at another sequence",
                 &grants,
-                [events.clone(), vec![late_revocation]].concat(),
+                [items.clone(), vec![late_revocation]].concat(),
             ),
             (
                 "a revocation by a foreign entity",
                 &grants,
-                [events.clone(), vec![foreign_revocation]].concat(),
+                [items.clone(), vec![foreign_revocation]].concat(),
             ),
-            ("grants without one subject", &mixed, events.clone()),
+            (
+                "a garbled revocation",
+                &grants,
+                [items.clone(), vec![garbled_revocation]].concat(),
+            ),
+            ("grants without one subject", &mixed, items.clone()),
         ] {
-            assert!(local_consents(grants, &events).is_none(), "{label}");
+            assert!(local_consents(grants, &items).is_none(), "{label}");
         }
+        Ok(())
+    }
+
+    fn verifier_that_fails(
+        _: pos_core::store::SeqRange,
+        _: &[Event],
+        _: &[(pos_core::KeyIdentityV1, pos_core::PublicKey)],
+    ) -> Result<pos_store::TimelineSignedRangeReportV1, pos_core::CoreError> {
+        Err(pos_core::CoreError::Storage("verifier ran".to_owned()))
+    }
+
+    /// A grant-typed Event that does not decode is an integrity failure when
+    /// the history is classified, before any verification runs.
+    #[test]
+    fn a_grant_typed_event_that_does_not_decode_fails_classification() -> TestResult {
+        let (_, items) = consent_events(&consented_provision()?)?;
+        let decodable = items[0].event().clone();
+        let mut undecodable = decodable.clone();
+        undecodable.payload = CanonicalBytes::from_static(b"not a grant");
+        let history =
+            |event| crate::consent_read::verified_history(vec![event], None, verifier_that_fails);
+        assert!(matches!(
+            history(decodable),
+            Err(pos_core::CoreError::Storage(message)) if message == "verifier ran"
+        ));
+        assert!(matches!(
+            history(undecodable),
+            Err(pos_core::CoreError::SignatureVerificationFailed)
+        ));
         Ok(())
     }
 
@@ -4386,11 +5115,9 @@ mod tests {
             let path = sqlite_path(&directory)?;
             bind_local(&path)?;
             let actor = actor()?;
-            let before = {
-                provision_on_host(&mut sqlite_host(&path)?, &provision)?;
-                recorded_state(&path)?
-            };
-            let (gateway, app) = consented_gateway(&path, &provision)?;
+            provision_consented(&path, &provision)?;
+            let before = recorded_state(&path)?;
+            let (gateway, app) = served_consented(&path)?;
             let (created, timeline) = create(&app, Some(actor)).await?;
             assert_eq!(created, StatusCode::CREATED);
             let timeline = timeline["id"].as_str().unwrap_or_default().to_owned();
@@ -4416,7 +5143,17 @@ mod tests {
     /// root grant still decides the operations no consent governs.
     #[test]
     fn unread_consents_bind_nothing() -> TestResult {
-        let authorization = loaded(&consented_provision()?)?;
+        let provision = consented_provision()?;
+        let consented = consented_of(&provision)?;
+        let mut store = MemoryStore::new();
+        commit_grants(
+            &mut store,
+            &consented.registry,
+            (&provision.grant, &consented.grants),
+        )?;
+        assert!(load_chain(&store, LocalGrantKindV1::Consented(0))?.is_some());
+        let authorization =
+            load_local_principal(&store)?.ok_or("a provisioned store recomposes")?;
         let actor = actor()?;
         let request = |operation| {
             crate::GatewayAuthorizationRequest::operation(actor, operation, None, WallTime::now())
@@ -4493,16 +5230,15 @@ mod tests {
                 ErasureRecoveryLimitsV1::compiled_maximum(),
             )
         };
-        // Provisioning binds its own consent authority to the host it
-        // writes through; the Gateway binds another, so it opens a fresh host.
-        provision_local_consents(&mut unbound_host()?, &provision)?;
+        // Each phase binds its own authority persistence to the host it
+        // writes through, so every phase and the Gateway open a fresh host.
+        provision_next_phase(&mut unbound_host()?, &provision)?;
+        seed_owner_grants(&path, &provision)?;
+        provision_next_phase(&mut unbound_host()?, &provision)?;
         let mut host = unbound_host()?;
         let authorization = host
             .command_sender()?
-            .with_scheduled_admission(|ports| {
-                provision_local_principal(&mut *ports, &provision)
-                    .and_then(|_| load_local_principal(&*ports))
-            })??
+            .with_scheduled_admission(|ports| load_local_principal(&*ports))??
             .ok_or("a provisioned store recomposes")?;
         let granted = host.read_sender()?.read_bounded(
             local_principal_consent_timeline(),
@@ -4545,22 +5281,21 @@ mod tests {
         Ok(())
     }
 
-    /// L1: a consent Timeline the store records but its erasure fence
-    /// refuses to read is never treated as absent: provisioning, with or
-    /// without consents, is refused as unavailable before it appends.
+    /// A consent Timeline the store records but its erasure fence refuses to
+    /// read is never treated as absent: the next phase is refused as
+    /// unavailable before it writes.
     #[test]
     fn a_consent_timeline_the_fence_refuses_is_never_absent() -> TestResult {
         let mut host = memory_host()?;
-        provision_local_consents(&mut host, &consented_provision()?)?;
+        provision_next_phase(&mut host, &consented_provision()?)?;
         let timeline = local_principal_consent_timeline();
         assert!(host.command_sender()?.records_timeline(timeline)?);
         host.freeze_timeline_for_test(timeline);
-        for provision in [consented_provision()?, served_provision()?] {
-            assert_eq!(
-                provision_local_consents(&mut host, &provision),
-                Err(LocalPrincipalErrorV1::Unavailable)
-            );
-        }
+        let refused = refusal(provision_next_phase(&mut host, &consented_provision()?));
+        assert_eq!(
+            refused,
+            refusal_of(Some(LocalPrincipalErrorV1::Unavailable))
+        );
         assert!(host.command_sender()?.records_timeline(timeline)?);
         Ok(())
     }

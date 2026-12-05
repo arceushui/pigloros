@@ -28,7 +28,7 @@
 use std::{convert::Infallible, future::Future, marker::PhantomData, sync::Arc};
 
 use axum::{extract::FromRequestParts, http::request::Parts};
-use pos_core::{EntityId, Hash, SeqRange, TimelineId, WallTime};
+use pos_core::{EntityId, Hash, TimelineId, WallTime};
 use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::{
@@ -671,11 +671,7 @@ impl Gateway {
         };
         let read = self
             .store
-            .read(
-                timeline,
-                SeqRange::all(),
-                crate::local_principal::consent_bounds(),
-            )
+            .read_consent_history(timeline, crate::local_principal::consent_bounds())
             .await
             .map_err(|_| GatewayAuthorizationError::AuthorityUnavailable);
         record.and_then(|record| {
