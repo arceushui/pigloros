@@ -699,3 +699,43 @@ fn the_adapter_of_an_exited_process_is_not_observed() -> TestResult {
 }
 
 mod network;
+
+/// A main process that was killed and reaped, still anchored by its pidfd.
+fn dead_main_process() -> TestResult<MainProcess> {
+    let mut child = Command::new("sleep")
+        .arg("90")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let process = MainProcess::open(child.id())?;
+    child.kill()?;
+    child.wait()?;
+    Ok(process)
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn an_exited_process_has_no_provider_namespaces() -> TestResult {
+    let mut child = short_lived()?;
+    let anchor = ProcessAnchor::open(PROC_PATHS.proc, child.id())?;
+    exited(&anchor.pidfd)?;
+    assert_eq!(
+        ProviderNamespaces::observe_process(child.id()),
+        Err(KernelObservationError::Exited)
+    );
+    child.wait()?;
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn an_exited_process_is_not_observed_or_signalled_by_the_qualification_guest() -> TestResult {
+    let process = dead_main_process()?;
+    assert!(process.catches_termination().is_err());
+    assert!(process.qualification_stdio().is_err());
+    assert!(process.signal_qualification_kill().is_err());
+    Ok(())
+}

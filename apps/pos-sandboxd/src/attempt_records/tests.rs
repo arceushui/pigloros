@@ -1084,6 +1084,32 @@ impl crate::RetainedResponse {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "test-support"
+))]
+impl AttemptRecords {
+    /// The records of a released attempt that a cancel request ended.
+    pub(crate) fn released_cancelled_for_qualification_test() -> TestResult<Self> {
+        Released {
+            cancel: Some(CancelSource::CancelRequest),
+            ending: AttemptEnding::Cancelled { watchdog: None },
+            ..Released::default()
+        }
+        .records()
+    }
+
+    /// The records of a released attempt whose adapter `signal` killed.
+    pub(crate) fn released_signalled_for_qualification_test(signal: i32) -> TestResult<Self> {
+        Released {
+            service: Some(("signal", 2, signal)),
+            ..Released::default()
+        }
+        .records()
+    }
+}
+
 #[test]
 fn a_qualified_input_failure_signs_only_with_the_admitted_evidence_context() -> TestResult {
     let (response, _, _) = crate::RetainedResponse::qualified_input_failure_for_test()?;

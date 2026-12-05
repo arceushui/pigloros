@@ -697,20 +697,57 @@ pub mod test_support {
     pub fn remove_stale_provider_endpoints() -> Result<(), SelectorBoundaryError> {
         InstalledSelectorState::open_fixed()
             .map_err(SelectorBoundaryError::from)
-            .and_then(|installation| match installation {
-                FixedInstallation::Admissible(installed) => installed
-                    .authenticate_bootstrap()
-                    .map_err(SelectorBoundaryError::from)
-                    .and_then(|bootstrap| {
-                        bootstrap
-                            .admit_provider()
-                            .map_err(SelectorBoundaryError::from)
-                    })
-                    .and_then(|admitted| runtime_start::remove_stale_endpoints(&admitted)),
-                FixedInstallation::RecoveryPending(_) => {
-                    Err(SelectorBoundaryError::ArtifactInvalid)
-                }
-            })
+            .and_then(remove_stale_endpoints_of)
+    }
+
+    fn remove_stale_endpoints_of(
+        installation: FixedInstallation,
+    ) -> Result<(), SelectorBoundaryError> {
+        match installation {
+            FixedInstallation::Admissible(installed) => installed
+                .authenticate_bootstrap()
+                .map_err(SelectorBoundaryError::from)
+                .and_then(|bootstrap| {
+                    bootstrap
+                        .admit_provider()
+                        .map_err(SelectorBoundaryError::from)
+                })
+                .and_then(|admitted| runtime_start::remove_stale_endpoints(&admitted)),
+            FixedInstallation::RecoveryPending(_) => Err(SelectorBoundaryError::ArtifactInvalid),
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    mod tests {
+        use super::*;
+        use crate::selector::installation::tests::admitted_state;
+
+        #[test]
+        fn a_host_without_the_fixed_installation_refuses_stale_endpoint_removal() {
+            assert!(remove_stale_provider_endpoints().is_err());
+        }
+
+        #[test]
+        fn a_pending_recovery_refuses_stale_endpoint_removal(
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let result =
+                remove_stale_endpoints_of(FixedInstallation::RecoveryPending(admitted_state()?));
+            assert!(matches!(
+                result,
+                Err(SelectorBoundaryError::ArtifactInvalid)
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn an_admissible_installation_refuses_endpoints_under_a_missing_directory(
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let result =
+                remove_stale_endpoints_of(FixedInstallation::Admissible(admitted_state()?));
+            assert!(result.is_err());
+            Ok(())
+        }
     }
 }
 

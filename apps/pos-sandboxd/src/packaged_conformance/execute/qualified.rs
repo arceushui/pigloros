@@ -10,9 +10,10 @@ use pos_reference::provider_transport::guest::{GuestCommitment, GuestExecution};
 use pos_reference::sandbox_provider_protocol::{
     AdmissionGrant, AdmittedSandboxProvider, AttemptEvidence, AttemptEvidenceContext,
     AttemptEvidenceProfile, AttemptProgressCode, AttemptResponse, CancelSource, CleanupResult,
-    EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode,
-    RequestedConfigurationEvidence, SandboxProviderProtocolError, SandboxProviderResult,
-    ServiceResultCode, TerminalCode, TerminationEvidence,
+    EffectiveLimitRecord, EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode,
+    NamespaceIdentity, RequestedConfigurationEvidence, SandboxArchitecture, SandboxExecutionMode,
+    SandboxProviderProtocolError, SandboxProviderResult, ServiceResultCode, TerminalCode,
+    TerminationEvidence,
 };
 
 use super::{refused, ConformanceError, SignedCase};
@@ -33,31 +34,62 @@ pub(super) fn check(
         result: execution.spy1_bytes(),
         audit: execution.sau1_frames(),
     };
-    let root = Path::new(crate::TERMINAL_QUALIFICATION_DIRECTORY);
-    let (grant, records) = read_exchange(root, &received, action)?;
-    let ready = records.launcher_ready()?;
     let namespaces = ProviderNamespaces::observe_process(provider_pid).map_err(refused)?;
-    let namespaces = namespaces
-        .namespaces()
-        .identities()
-        .map(KernelIdentity::namespace);
-    let context = AttemptEvidenceContext {
-        provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
-        attempt_id: grant.attempt_id,
+    let basis = ProviderBasis {
         agr1_digest: execution.agr1_digest(),
         elm1_digest: commitment.commitment.effective_limits_digest(),
         limits: commitment.commitment.effective_limit_record(admitted),
-        mode: pos_reference::sandbox_provider_protocol::SandboxExecutionMode::AirGapped,
         architecture: admitted.host_profile().architecture,
+        negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
+        public: admitted.runtime_attestation_key(),
+        namespaces: namespaces
+            .namespaces()
+            .identities()
+            .map(KernelIdentity::namespace),
+    };
+    check_exchange(
+        Path::new(crate::TERMINAL_QUALIFICATION_DIRECTORY),
+        &received,
+        &basis,
+        action,
+    )
+}
+
+struct ProviderBasis<'a> {
+    agr1_digest: [u8; 32],
+    elm1_digest: [u8; 32],
+    limits: EffectiveLimitRecord<'a>,
+    architecture: SandboxArchitecture,
+    negative_probe_evidence: [u8; 32],
+    public: &'a ed25519_dalek::VerifyingKey,
+    namespaces: [NamespaceIdentity; 6],
+}
+
+fn check_exchange(
+    root: &Path,
+    received: &ReceivedResponse<'_>,
+    basis: &ProviderBasis<'_>,
+    action: SignedCase,
+) -> Result<Vec<String>, ConformanceError> {
+    let (grant, records) = read_exchange(root, received, action)?;
+    let ready = records.launcher_ready()?;
+    let context = AttemptEvidenceContext {
+        provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+        attempt_id: grant.attempt_id,
+        agr1_digest: basis.agr1_digest,
+        elm1_digest: basis.elm1_digest,
+        limits: basis.limits,
+        mode: SandboxExecutionMode::AirGapped,
+        architecture: basis.architecture,
         ready: ready.as_ref(),
-        provider_namespaces: &namespaces,
+        provider_namespaces: &basis.namespaces,
         planned_endpoints: &[],
     };
     records.verify_response(
         &context,
         action,
-        admitted.host_profile().negative_probe_evidence,
-        admitted.runtime_attestation_key(),
+        basis.negative_probe_evidence,
+        basis.public,
     )?;
     Ok(records.hash_report())
 }
@@ -79,7 +111,15 @@ fn result_for_case(
     result: &[u8],
     action: SignedCase,
 ) -> Result<SandboxProviderResult, ConformanceError> {
-    let result = SandboxProviderResult::from_canonical_cbor(result).map_err(refused)?;
+    SandboxProviderResult::from_canonical_cbor(result)
+        .map_err(refused)
+        .and_then(|result| refuse_signed_output(result, action))
+}
+
+fn refuse_signed_output(
+    result: SandboxProviderResult,
+    action: SignedCase,
+) -> Result<SandboxProviderResult, ConformanceError> {
     if action == SignedCase::SignalAdapter && result.output.is_some() {
         Err(refused("the signalled adapter returned signed output"))
     } else {
@@ -333,66 +373,279 @@ fn optional_record(directory: &Path, name: &str) -> io::Result<Option<Vec<u8>>> 
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use pos_reference::sandbox_provider_protocol::SandboxExecutionMode;
+    use crate::AttemptRecords;
+    use pos_reference::sandbox_provider_protocol::PayloadDescriptor;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        retained: crate::RetainedResponse,
+        namespaces: crate::ProviderNamespaces,
+        public: ed25519_dalek::VerifyingKey,
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let (retained, namespaces, public) =
+                crate::RetainedResponse::qualified_input_failure_for_test()?;
+            let root = tempfile::tempdir()?;
+            retained.export_qualification(root.path())?;
+            Ok(Self {
+                root,
+                retained,
+                namespaces,
+                public,
+            })
+        }
+
+        fn received(&self) -> ReceivedResponse<'_> {
+            let wire = self.retained.response();
+            ReceivedResponse {
+                grant: wire.grant,
+                receipt: wire.receipt,
+                result: wire.result,
+                audit: wire.audit,
+            }
+        }
+
+        fn basis(&self) -> TestResult<ProviderBasis<'_>> {
+            let grant = self.retained.grant();
+            let (architecture, limits) = grant.evidence_authority().ok_or("missing authority")?;
+            Ok(ProviderBasis {
+                agr1_digest: grant.digest(),
+                elm1_digest: grant.effective_limits_digest(),
+                limits,
+                architecture,
+                negative_probe_evidence: grant.negative_probe_evidence(),
+                public: &self.public,
+                namespaces: self
+                    .namespaces
+                    .namespaces()
+                    .identities()
+                    .map(KernelIdentity::namespace),
+            })
+        }
+
+        fn directory(&self) -> TestResult<PathBuf> {
+            let attempt = self.retained.records().termination().fields().attempt_id;
+            evidence_directory(self.root.path(), attempt).map_err(|error| error.to_string().into())
+        }
+
+        fn records(&self) -> TestResult<ExportedRecords> {
+            let audit = self.retained.response().audit.len();
+            Ok(ExportedRecords::read(&self.directory()?, audit)?)
+        }
+
+        fn check(&self, action: SignedCase) -> TestResult<Result<Vec<String>, ConformanceError>> {
+            Ok(check_exchange(
+                self.root.path(),
+                &self.received(),
+                &self.basis()?,
+                action,
+            ))
+        }
+    }
+
+    fn context<'a>(
+        basis: &'a ProviderBasis<'a>,
+        ready: Option<&'a LauncherReady>,
+        attempt_id: [u8; 16],
+    ) -> AttemptEvidenceContext<'a> {
+        AttemptEvidenceContext {
+            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
+            attempt_id,
+            agr1_digest: basis.agr1_digest,
+            elm1_digest: basis.elm1_digest,
+            limits: basis.limits,
+            mode: SandboxExecutionMode::AirGapped,
+            architecture: basis.architecture,
+            ready,
+            provider_namespaces: &basis.namespaces,
+            planned_endpoints: &[],
+        }
+    }
 
     #[test]
-    fn the_signed_input_failure_bundle_is_bound_to_the_received_response(
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let (retained, namespaces, public) =
-            crate::RetainedResponse::qualified_input_failure_for_test()?;
-        let root = tempfile::tempdir()?;
-        retained.export_qualification(root.path())?;
-        let attempt = retained.records().termination().fields().attempt_id;
-        let wire = retained.response();
-        let received = ReceivedResponse {
-            grant: wire.grant,
-            receipt: wire.receipt,
-            result: wire.result,
-            audit: wire.audit,
-        };
-        let (observed_grant, mut records) =
-            read_exchange(root.path(), &received, SignedCase::FailInput)?;
-        assert_eq!(observed_grant.attempt_id, attempt);
-        let namespaces = namespaces
-            .namespaces()
-            .identities()
-            .map(KernelIdentity::namespace);
-        let grant = retained.grant();
-        let (architecture, limits) = grant.evidence_authority().ok_or("missing authority")?;
-        let ready = records.launcher_ready()?;
-        let context = AttemptEvidenceContext {
-            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
-            attempt_id: attempt,
-            agr1_digest: grant.digest(),
-            elm1_digest: grant.effective_limits_digest(),
-            limits,
-            mode: SandboxExecutionMode::AirGapped,
-            architecture,
-            ready: ready.as_ref(),
-            provider_namespaces: &namespaces,
-            planned_endpoints: &[],
-        };
-        records.verify_response(
-            &context,
-            SignedCase::FailInput,
-            grant.negative_probe_evidence(),
-            &public,
-        )?;
-        assert_eq!(records.hash_report().len(), 6 + wire.audit.len());
+    fn the_signed_input_failure_bundle_is_bound_to_the_received_response() -> TestResult {
+        let fixture = Fixture::new()?;
+        let report = fixture
+            .check(SignedCase::FailInput)?
+            .map_err(|error| error.to_string())?;
+        assert_eq!(report.len(), 6 + fixture.received().audit.len());
+        assert!(report[0].starts_with("bundle-record\tagr1\t"));
+        assert!(report[1].starts_with("bundle-record\trqe1\t"));
+
+        let mut records = fixture.records()?;
+        let attempt = fixture.retained.records().termination().fields().attempt_id;
+        let basis = fixture.basis()?;
+        let context = context(&basis, None, attempt);
+        let probe = basis.negative_probe_evidence;
+        records.verify_response(&context, SignedCase::FailInput, probe, basis.public)?;
 
         records.spy1.push(0);
-        assert!(records.check_wire(&received).is_err());
+        assert!(records.check_wire(&fixture.received()).is_err());
         records.spy1.pop();
-        records.tme2.push(0);
+        let tampers: [fn(&mut ExportedRecords); 3] = [
+            |records| records.tme2.push(0),
+            |records| records.rqe1.push(0),
+            |records| records.koe1.push(0),
+        ];
+        for tamper in tampers {
+            let mut tampered = fixture.records()?;
+            tamper(&mut tampered);
+            assert!(tampered
+                .verify_response(&context, SignedCase::FailInput, probe, basis.public)
+                .is_err());
+        }
         assert!(records
-            .verify_response(
-                &context,
-                SignedCase::FailInput,
-                grant.negative_probe_evidence(),
-                &public,
-            )
+            .verify_response(&context, SignedCase::FailInput, [0; 32], basis.public)
             .is_err());
         Ok(())
+    }
+
+    #[test]
+    fn an_exchange_for_another_case_is_refused() -> TestResult {
+        let fixture = Fixture::new()?;
+        for action in [SignedCase::Cancel, SignedCase::SignalAdapter] {
+            assert!(fixture.check(action)?.is_err());
+        }
+        let mut basis = fixture.basis()?;
+        basis.negative_probe_evidence = [0; 32];
+        assert!(check_exchange(
+            fixture.root.path(),
+            &fixture.received(),
+            &basis,
+            SignedCase::FailInput
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_exchange_is_refused_before_any_verification() -> TestResult {
+        let fixture = Fixture::new()?;
+        let basis = fixture.basis()?;
+        let good = fixture.received();
+        let rejected = |received: &ReceivedResponse<'_>, root: &Path| {
+            check_exchange(root, received, &basis, SignedCase::FailInput).is_err()
+        };
+        let grant = ReceivedResponse {
+            grant: b"not a grant",
+            ..fixture.received()
+        };
+        assert!(rejected(&grant, fixture.root.path()));
+        let result = ReceivedResponse {
+            result: b"not a result",
+            ..fixture.received()
+        };
+        assert!(rejected(&result, fixture.root.path()));
+        let receipt = ReceivedResponse {
+            receipt: b"another receipt",
+            ..fixture.received()
+        };
+        assert!(rejected(&receipt, fixture.root.path()));
+        let empty = tempfile::tempdir()?;
+        assert!(rejected(&good, empty.path()));
+        let garbage = fixture.directory()?.join("ready1");
+        std::fs::write(garbage, b"not a ready record")?;
+        assert!(rejected(&good, fixture.root.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn every_mandatory_record_and_audit_frame_must_exist() -> TestResult {
+        let fixture = Fixture::new()?;
+        let directory = fixture.directory()?;
+        let audit = fixture.retained.response().audit.len();
+        assert!(audit > 0);
+        let mut names: Vec<String> = ["agr1", "rqe1", "koe1", "tme2", "spr1", "spy1"]
+            .map(str::to_owned)
+            .into();
+        names.extend((0..audit).map(|index| format!("sau1-{index}")));
+        for name in names {
+            let path = directory.join(&name);
+            let bytes = std::fs::read(&path)?;
+            std::fs::remove_file(&path)?;
+            assert!(ExportedRecords::read(&directory, audit).is_err(), "{name}");
+            std::fs::write(&path, bytes)?;
+        }
+        ExportedRecords::read(&directory, audit)?;
+        for optional in ["ready1", "release1"] {
+            let path = directory.join(optional);
+            std::fs::create_dir(&path)?;
+            assert!(
+                ExportedRecords::read(&directory, audit).is_err(),
+                "{optional}"
+            );
+            std::fs::remove_dir(&path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optional_records_are_hashed_in_the_report() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut records = fixture.records()?;
+        let without = records.hash_report();
+        records.ready = Some(b"ready".to_vec());
+        records.release = Some(b"release".to_vec());
+        let with = records.hash_report();
+        assert_eq!(with.len(), without.len() + 2);
+        let digest = crate::hex::lower_hex(&Sha256::digest(b"release"));
+        assert!(with.contains(&format!("bundle-record\trelease1\t{digest}")));
+        assert_eq!(records.response().release, Some(b"release".as_slice()));
+        assert!(records.launcher_ready().is_err());
+        records.ready = None;
+        assert!(records.launcher_ready()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_released_cancel_request_and_a_killed_adapter_qualify() -> TestResult {
+        let cancelled = AttemptRecords::released_cancelled_for_qualification_test()?;
+        let killed = AttemptRecords::released_signalled_for_qualification_test(9)?;
+        let crashed = AttemptRecords::released_signalled_for_qualification_test(11)?;
+        assert!(released_cancellation(cancelled.termination()));
+        assert!(!released_cancellation(killed.termination()));
+        assert!(released_signal(killed.termination()));
+        assert!(!released_signal(cancelled.termination()));
+        assert!(!released_signal(crashed.termination()));
+        Ok(())
+    }
+
+    #[test]
+    fn an_input_failure_is_only_an_unstarted_attempt_with_no_accepted_input() -> TestResult {
+        let fixture = Fixture::new()?;
+        verify_input_failure(fixture.retained.records().termination())?;
+        let released = AttemptRecords::released_cancelled_for_qualification_test()?;
+        assert!(verify_input_failure(released.termination()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_signalled_adapter_may_not_return_signed_output() -> TestResult {
+        let fixture = Fixture::new()?;
+        let bytes = fixture.received().result;
+        let decoded = result_for_case(bytes, SignedCase::SignalAdapter)?;
+        assert!(decoded.output.is_none());
+        assert!(result_for_case(b"not a result", SignedCase::SignalAdapter).is_err());
+        let mut with_output = decoded;
+        with_output.output = Some(PayloadDescriptor {
+            byte_length: 1,
+            digest: [1; 32],
+        });
+        assert!(refuse_signed_output(with_output.clone(), SignedCase::SignalAdapter).is_err());
+        let kept = refuse_signed_output(with_output.clone(), SignedCase::Run)?;
+        assert_eq!(kept, with_output);
+        Ok(())
+    }
+
+    #[test]
+    fn a_zero_attempt_has_no_evidence_directory() {
+        assert!(evidence_directory(Path::new("/"), [0; 16]).is_err());
+        let directory = evidence_directory(Path::new("/root"), [1; 16]);
+        assert!(directory.is_ok_and(|path| path.starts_with("/root/")));
     }
 
     #[test]

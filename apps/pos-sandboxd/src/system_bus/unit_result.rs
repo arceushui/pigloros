@@ -1232,6 +1232,52 @@ mod tests {
         Ok(())
     }
 
+    /// A unit that serves no `ActiveExitTimestampMonotonic`.
+    struct NoExitUnit(UnitFixture);
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
+    impl NoExitUnit {
+        #[zbus(property, name = "ActiveState")]
+        fn active_state(&self) -> String {
+            self.0.state(&self.0.state_reads).0.clone()
+        }
+
+        #[zbus(property, name = "InvocationID")]
+        fn invocation_id(&self) -> Vec<u8> {
+            self.0.state(&self.0.invocation_reads).1.clone()
+        }
+
+        #[zbus(property, name = "SubState")]
+        fn sub_state(&self) -> String {
+            let read = self.0.sub_state_reads.fetch_add(1, Ordering::SeqCst);
+            self.0.sub_states[read.min(self.0.sub_states.len() - 1)].to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_timeout_needs_the_active_exit_property() -> TestResult {
+        let service = ServiceFixture {
+            result: "timeout".to_owned(),
+            ..exited_service()
+        };
+        let (_server, client) = peer_connections(|server| {
+            server
+                .serve_at(UNIT_PATH, NoExitUnit(stopping()))
+                .serve_at(UNIT_PATH, service)
+        })
+        .await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let observed = transport.read_stop_post(&started()?, INVOCATION).await;
+        assert!(matches!(
+            observed,
+            Err(SystemdUnitResultError::PropertyRead {
+                property: "ActiveExitTimestampMonotonic",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     async fn read_running_witness(
         unit: UnitFixture,
@@ -1296,6 +1342,59 @@ mod tests {
                 property: "ActiveState",
                 ..
             })
+        ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn witness_with(
+        unit: UnitFixture,
+        clock: impl Fn() -> std::io::Result<u64>,
+    ) -> TestResult<Result<Option<crate::RunningTimeoutWitness>, SystemdUnitResultError>> {
+        let (_server, client) = peer_connections(|server| server.serve_at(UNIT_PATH, unit)).await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let properties = transport.attempt_properties(&started()?).await;
+        let witness = runtime_timeout::running_witness(properties, INVOCATION, clock).await;
+        Ok(witness)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_witness_records_the_clock_before_and_after_the_readings() -> TestResult {
+        let ticks = std::sync::atomic::AtomicU64::new(4);
+        let witness = witness_with(running(), || Ok(ticks.fetch_add(5, Ordering::SeqCst)))
+            .await??
+            .ok_or("no running proof returned")?;
+        assert_eq!(witness.started_at.get(), 4);
+        assert_eq!(witness.checked_at.get(), 9);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_witness_needs_a_usable_clock_and_proxy() -> TestResult {
+        let unusable = || Err(std::io::Error::other("no clock"));
+        assert!(matches!(
+            witness_with(running(), unusable).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        assert!(matches!(
+            witness_with(running(), || Ok(0)).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let second_fails = || match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(1),
+            _ => Err(std::io::Error::other("no clock")),
+        };
+        assert!(matches!(
+            witness_with(running(), second_fails).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        let missing = Err(zbus::Error::Failure("no proxy".to_owned()));
+        assert!(matches!(
+            runtime_timeout::running_witness(missing, INVOCATION, || Ok(1)).await,
+            Err(SystemdUnitResultError::Proxy(_))
         ));
         Ok(())
     }

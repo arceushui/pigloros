@@ -105,4 +105,57 @@ mod tests {
         observed?.retire_helper()?;
         Ok(())
     }
+
+    fn dead_helper() -> TestResult<MainProcess> {
+        let mut child = std::process::Command::new("sleep").arg("90").spawn()?;
+        let helper = MainProcess::open(child.id())?;
+        child.kill()?;
+        child.wait()?;
+        Ok(helper)
+    }
+
+    fn own_launcher() -> TestResult<LauncherFacts> {
+        let metadata = std::fs::File::open("/proc/self/exe")?.metadata()?;
+        Ok(LauncherFacts {
+            path: String::new(),
+            digest: [0; 32],
+            length: metadata.len(),
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    #[test]
+    fn a_helper_that_exited_is_not_the_admitted_executable() -> TestResult {
+        let helper = dead_helper()?;
+        assert_eq!(
+            helper.verify_helper_executable(&own_launcher()?),
+            Err(KernelObservationError::Exited)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_exited_has_already_retired() -> TestResult {
+        let helper = dead_helper()?;
+        helper.retire_helper()?;
+        helper.wait_for_helper_exit().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_executable_or_signal_refusal_is_not_hidden() -> TestResult {
+        if rustix::process::getuid().is_root() {
+            return Ok(());
+        }
+        let init = MainProcess::open(1)?;
+        assert_eq!(
+            init.verify_helper_executable(&own_launcher()?),
+            Err(KernelObservationError::Executable)
+        );
+        assert_eq!(
+            init.retire_helper(),
+            Err(KernelObservationError::ControlSignal(Errno::PERM))
+        );
+        Ok(())
+    }
 }
