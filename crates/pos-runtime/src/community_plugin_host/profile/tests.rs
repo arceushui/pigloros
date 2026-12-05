@@ -4,7 +4,7 @@ type TestResult = Result<(), String>;
 
 /// The profile digest of the constant runtime under the V1 ceilings, from the
 /// independent EPF1 computation in `generate_plugin_conformance_fixtures.py`.
-const CONSTANT_DIGEST: &str = "2343121ea21b7f1e4224ea708c85f34711811707032ab12ccb0e04358367f047";
+const CONSTANT_DIGEST: &str = "44aaed1ef0520352fb12d9ffa7ac4588cd47d072a6695bc42a028c15b83b40ab";
 
 /// The ADR-061 revision 7 vector R7-D1 digest.
 const R7_D1_DIGEST: &str = "9df81ceb0d029665c3317e72736385b21af951200babd30cbbfc7d0a8d11e100";
@@ -65,7 +65,7 @@ fn the_constant_runtime_passes_the_validating_constructor() -> TestResult {
     )
     .map_err(|error| format!("{error:?}"))?;
     assert_eq!(constant, rebuilt, "the constant violates its own table");
-    assert_eq!(constant.wasmtime_version(), "51.0.0");
+    assert_eq!(constant.wasmtime_version(), "51.0.1");
     assert_eq!(constant.resolved_features().len(), 6);
     assert_eq!(constant.engine().max_wasm_stack, 524_288);
     assert_eq!(constant.trap_table().len(), 56, "one row per trap code");
