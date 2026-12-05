@@ -463,6 +463,7 @@ mod cases {
             attempt: AdmittedAttempt,
             recheck: RootRecheck<'a>,
             cancel: CancelSignal,
+            _budget: CleanupBudget,
         ) -> impl Future<Output = Executed<(), BoundAttemptCgroup>> + Send + 'a {
             let attempt_id = attempt.attempt_id();
             let started = self.start(&attempt, recheck);

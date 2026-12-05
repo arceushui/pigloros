@@ -10,7 +10,7 @@ use crate::{
 };
 use pos_conformance::SandboxSyscallSetV1;
 use pos_reference::sandbox_provider_protocol::{
-    LaunchParameters, SandboxArchitecture, SandboxLimit,
+    AttemptEvidenceProfile, LaunchParameters, SandboxArchitecture, SandboxLimit,
 };
 use zbus::{
     wire::{serialized::Context, to_bytes, LE},
@@ -81,7 +81,7 @@ const EXPECTED_PROPERTY_NAMES: [&str; 54] = [
 #[test]
 fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
 ) -> Result<(), Box<dyn Error>> {
-    let request = request(LaunchMode::Local {
+    let request = systemd_request(LaunchMode::Local {
         host_service: descriptor()?,
     })?;
     let properties = request.requested_properties();
@@ -274,12 +274,20 @@ fn the_launcher_argument_is_exactly_the_lpv1_record() -> Result<(), Box<dyn Erro
 
 #[test]
 fn exec_stop_post_runs_the_terminal_hold() -> Result<(), Box<dyn Error>> {
-    let request = request(LaunchMode::AirGapped)?;
+    let request = systemd_request(LaunchMode::AirGapped)?;
     let properties = request.requested_properties();
-    assert_eq!(properties[49].dbus_signature(), "a(sasb)");
-    assert_eq!(properties[50].dbus_signature(), "t");
+    let exec_stop_post = properties
+        .iter()
+        .find(|property| property.name() == "ExecStopPost")
+        .ok_or("ExecStopPost property is missing")?;
+    let timeout_stop = properties
+        .iter()
+        .find(|property| property.name() == "TimeoutStopUSec")
+        .ok_or("TimeoutStopUSec property is missing")?;
+    assert_eq!(exec_stop_post.dbus_signature(), "a(sasb)");
+    assert_eq!(timeout_stop.dbus_signature(), "t");
     assert!(matches!(
-        properties[49].value(),
+        exec_stop_post.value(),
         SystemdTransientUnitValue::ExecCommands(commands)
             if commands == &[(
                 "/.pigloros/release-launcher".to_owned(),
@@ -291,7 +299,7 @@ fn exec_stop_post_runs_the_terminal_hold() -> Result<(), Box<dyn Error>> {
             )]
     ));
     assert!(matches!(
-        properties[50].value(),
+        timeout_stop.value(),
         SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(60_000_000))
     ));
     Ok(())
@@ -837,12 +845,29 @@ fn request_with_limits(
     mode: LaunchMode,
     effective_limits: &[SandboxLimit],
 ) -> Result<TransientUnitRequest, Box<dyn Error>> {
+    request_with_profile(mode, effective_limits, AttemptEvidenceProfile::Historical)
+}
+
+fn request_with_profile(
+    mode: LaunchMode,
+    effective_limits: &[SandboxLimit],
+    profile: AttemptEvidenceProfile,
+) -> Result<TransientUnitRequest, Box<dyn Error>> {
     let limits = SystemdServiceLimits::from_effective_limits(effective_limits)?;
     Ok(TransientUnitRequest::compile(
         inputs(mode)?,
         filter()?,
         &limits,
+        profile,
     ))
+}
+
+fn systemd_request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
+    request_with_profile(
+        mode,
+        &complete_effective_limits(),
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )
 }
 
 fn complete_effective_limits() -> Vec<SandboxLimit> {
@@ -1108,7 +1133,7 @@ fn the_two_name_list_kinds_clone_as_themselves() -> Result<(), zbus::Error> {
 #[test]
 fn the_requested_configuration_is_the_submitted_values_with_descriptor_names_only(
 ) -> Result<(), Box<dyn Error>> {
-    let request = request(LaunchMode::Local {
+    let request = systemd_request(LaunchMode::Local {
         host_service: descriptor()?,
     })?;
     let requested_names = filter()?.requested_property().1;
@@ -1162,7 +1187,7 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
         } else {
             LaunchMode::AirGapped
         };
-        let request = request(mode)?;
+        let request = systemd_request(mode)?;
         let readback = exact_readback(&request, &authority.expected_effective_names);
         request.verify_readback(&readback)?;
         let manager = SystemdManagerReadback::new(
@@ -1175,6 +1200,7 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
             &request.requested_configuration(),
             &readback,
             &manager,
+            AttemptEvidenceProfile::SystemdTerminalHold,
         )?;
         let decoded = RequestedConfigurationEvidence::from_systemd_canonical_cbor(
             evidence.canonical_bytes(),
@@ -1270,10 +1296,11 @@ fn a_start_with_no_requested_properties_is_no_rqe1() -> Result<(), Box<dyn Error
 /// submission: afterwards the request holds no unit end (ADR-069 R10 §4.1).
 #[test]
 fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn Error>> {
-    let mut request = request(LaunchMode::AirGapped)?;
+    let mut request = systemd_request(LaunchMode::AirGapped)?;
     let standard = |properties: &[SystemdTransientUnitProperty]| {
-        properties[51..]
+        properties
             .iter()
+            .filter(|property| property.name().ends_with("FileDescriptor"))
             .map(|property| match property.value() {
                 SystemdTransientUnitValue::StandardDescriptor(descriptor) => {
                     Some(descriptor.is_some())
@@ -1283,7 +1310,11 @@ fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn
             .collect::<Vec<_>>()
     };
     assert_eq!(standard(request.requested_properties()), [Some(true); 3]);
-    for property in &request.requested_properties()[51..] {
+    for property in request
+        .requested_properties()
+        .iter()
+        .filter(|property| property.name().ends_with("FileDescriptor"))
+    {
         assert_eq!(property.dbus_signature(), "h");
     }
     let submitted = request.requested_properties_for_submission()?;
@@ -1305,7 +1336,7 @@ fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn
 #[test]
 fn the_verifier_rejects_any_other_stdio_readback() -> Result<(), Box<dyn Error>> {
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
-    let request = request(LaunchMode::AirGapped)?;
+    let request = systemd_request(LaunchMode::AirGapped)?;
     let exact = exact_readback(&request, &authority.expected_effective_names);
     assert_eq!(request.verify_readback(&exact), Ok(()));
     for (index, name) in [
@@ -1328,11 +1359,18 @@ fn the_verifier_rejects_any_other_stdio_readback() -> Result<(), Box<dyn Error>>
             );
         }
     }
-    for index in 51..54 {
-        let name = exact[index].name().to_owned();
+    for name in [
+        "StandardInputFileDescriptor",
+        "StandardOutputFileDescriptor",
+        "StandardErrorFileDescriptor",
+    ] {
+        let index = exact
+            .iter()
+            .position(|property| property.name() == name)
+            .ok_or("standard descriptor readback is missing")?;
         let mut named = exact.clone();
         named[index] = SystemdTransientUnitReadback::new(
-            name.clone(),
+            name,
             SystemdTransientUnitReadbackValue::String("stdin".to_owned()),
         );
         let mut mistyped = exact.clone();
@@ -1357,7 +1395,7 @@ fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Err
         },
         LaunchMode::AirGapped,
     ] {
-        let request = request(mode)?;
+        let request = systemd_request(mode)?;
         let names = request
             .requested_properties()
             .iter()
@@ -1382,7 +1420,7 @@ fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Err
 fn a_verified_start_records_the_stdio_rows() -> Result<(), Box<dyn Error>> {
     use pos_reference::sandbox_provider_protocol::DbusValue;
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
-    let request = request(LaunchMode::AirGapped)?;
+    let request = systemd_request(LaunchMode::AirGapped)?;
     let readback = exact_readback(&request, &authority.expected_effective_names);
     request.verify_readback(&readback)?;
     let evidence = crate::verified_requested_configuration(
@@ -1394,6 +1432,7 @@ fn a_verified_start_records_the_stdio_rows() -> Result<(), Box<dyn Error>> {
             SystemdManagerReadbackOnlyProperty::RootImagePolicy,
             "root=verity+signed+absent",
         ),
+        AttemptEvidenceProfile::SystemdTerminalHold,
     )?;
     let fields = evidence.fields();
     let requested = fields.requested.as_ref().ok_or("requested")?;

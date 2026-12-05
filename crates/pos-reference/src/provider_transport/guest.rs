@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use super::{
     process_start_time_ticks, provider_transport, require_root_owned_endpoint,
     AuthenticatedProviderExecution, AuthenticatedProviderTerminal, PostAdmissionProviderFailure,
-    ProviderControlError, ProviderControlRefusal, ProviderTransport, ProviderTransportError,
-    SelectedProviderEndpoint, UnfencedProviderRequest, ROOT_UID,
+    ProviderControlError, ProviderControlRefusal, ProviderRequestAdmission, ProviderTransport,
+    ProviderTransportError, SelectedProviderEndpoint, UnfencedProviderRequest, ROOT_UID,
 };
 use crate::evaluator_protocol::EvaluationRequest;
 use crate::root_selector::selected_image_and_launch;
@@ -70,18 +70,40 @@ impl GuestProviderClient {
         Self::for_provider_process(admitted.selected_provider_sockets().0, main_pid)
     }
 
+    /// Bind both SIC1 endpoints to the admitted provider process.
+    ///
+    /// # Errors
+    /// Fails closed when either endpoint or the process identity cannot be verified.
+    pub fn for_admitted_provider_with_control(
+        admitted: &AdmittedSelectorProvider,
+        main_pid: NonZeroU64,
+    ) -> Result<Self, SelectorBoundaryError> {
+        Self::bound_to_endpoints(
+            admitted.selected_provider_sockets(),
+            ROOT_UID,
+            require_root_owned_endpoint,
+            main_pid,
+        )
+    }
+
     fn bound_to_process<'a>(
         execute_socket: &'a Path,
         owner: u32,
         validate: impl Fn(&'a Path) -> Result<&'a Path, SelectorBoundaryError>,
         main_pid: NonZeroU64,
     ) -> Result<Self, SelectorBoundaryError> {
+        Self::bound_to_endpoints((execute_socket, execute_socket), owner, validate, main_pid)
+    }
+
+    fn bound_to_endpoints<'a>(
+        sockets: (&'a Path, &'a Path),
+        owner: u32,
+        validate: impl Fn(&'a Path) -> Result<&'a Path, SelectorBoundaryError>,
+        main_pid: NonZeroU64,
+    ) -> Result<Self, SelectorBoundaryError> {
         process_start_time_ticks(main_pid).and_then(|ticks| {
             SelectedProviderEndpoint::from_paths_with_validation(
-                execute_socket,
-                execute_socket,
-                owner,
-                validate,
+                sockets.0, sockets.1, owner, validate,
             )
             .map(|(execute, control)| {
                 Self(provider_transport(execute, control).expecting(main_pid.get(), ticks))
@@ -102,15 +124,34 @@ impl GuestProviderClient {
         input: &mut (impl Read + Seek),
         watchdog: Duration,
     ) -> Result<GuestTerminal, GuestExecuteError> {
+        self.execute_staged(
+            admitted,
+            commitment,
+            &GuestExecuteJob { evaluation, spx1 },
+            input,
+            watchdog,
+            &mut UnfencedProviderRequest,
+        )
+    }
+
+    fn execute_staged(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        commitment: &SelectorGrantCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        watchdog: Duration,
+        admission: &mut impl ProviderRequestAdmission,
+    ) -> Result<GuestTerminal, GuestExecuteError> {
         self.0
             .execute_staged(
                 admitted,
                 commitment,
-                evaluation,
-                spx1,
+                job.evaluation,
+                job.spx1,
                 input,
                 watchdog,
-                &mut UnfencedProviderRequest,
+                admission,
             )
             .map(GuestTerminal::from)
             .map_err(GuestExecuteError::from)
@@ -157,59 +198,6 @@ impl GuestProviderClient {
         })
     }
 
-    /// Run one SPX1 exchange. A `SandboxUnavailable` (SPE1 `11`) refusal
-    /// checked before `window` expires on `clock` can trigger a retry after
-    /// a pause. That retry can begin after the window ends.
-    ///
-    /// # Errors
-    /// [`GuestWaitError`]: a transport failure, or the last refusal once the window is over or
-    /// for any other refusal.
-    pub fn execute_when_open(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        grant: &GuestCommitment,
-        job: &GuestExecuteJob<'_>,
-        input: &mut (impl Read + Seek),
-        clock: &impl GuestClock,
-        window: Duration,
-    ) -> Result<GuestExecution, GuestWaitError> {
-        until_open(
-            || {
-                self.execute(
-                    admitted,
-                    &grant.commitment,
-                    job.evaluation,
-                    job.spx1,
-                    &mut *input,
-                    grant.watchdog,
-                )
-                .map(classify)
-            },
-            clock,
-            window,
-        )
-    }
-
-    /// [`Self::execute_when_open`] reported as text: the lines of [`GuestExecution::report`], or
-    /// the one `execute` line of an exchange that produced no execution.
-    ///
-    /// An execution whose records cannot be reported is the one line `execute unreportable`, which
-    /// the guest checker refuses.
-    pub fn execute_report(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        grant: &GuestCommitment,
-        job: &GuestExecuteJob<'_>,
-        input: &mut (impl Read + Seek),
-        clock: &impl GuestClock,
-        window: Duration,
-    ) -> Vec<String> {
-        match self.execute_when_open(admitted, grant, job, input, clock, window) {
-            Ok(execution) => executed_lines(execution),
-            Err(error) => vec![failure_line(error)],
-        }
-    }
-
     /// Status: one SDQ1 whose runtime-signed SDY1 proves that the provider
     /// has activated the admitted policy (the selector's own revocation
     /// synchronisation).
@@ -226,24 +214,6 @@ impl GuestProviderClient {
     ) -> Result<(), SelectorBoundaryError> {
         self.0
             .synchronize_revocation(admitted, request_id, nonce, timeout)
-    }
-
-    /// Send one SCQ1 and authenticate its SCY1.
-    ///
-    /// # Errors
-    /// [`GuestControlError`] for an unreachable provider, a refusal, or an
-    /// answer that fails authentication.
-    pub fn cancel(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        request: &SandboxCancelRequest,
-        bytes: &[u8],
-        accepted_spy1_digest: Option<[u8; 32]>,
-        timeout: Duration,
-    ) -> Result<AuthenticatedCancellation, GuestControlError> {
-        self.0
-            .cancel(admitted, request, bytes, accepted_spy1_digest, timeout)
-            .map_err(GuestControlError::from)
     }
 
     /// Send one SRQ1 and authenticate its SRY1, recomputing the tuple when
@@ -263,6 +233,136 @@ impl GuestProviderClient {
         self.0
             .reconcile(admitted, request, bytes, accepted, timeout)
             .map_err(GuestControlError::from)
+    }
+}
+
+/// The selector-side calls of one guest exchange, which a test can stand in for.
+///
+/// [`GuestProviderClient`] is the only implementation outside tests.
+pub trait GuestExchange {
+    /// Run one SPX1 exchange. A `SandboxUnavailable` (SPE1 `11`) refusal
+    /// checked before `window` expires on `clock` can trigger a retry after
+    /// a pause. That retry can begin after the window ends.
+    ///
+    /// # Errors
+    /// [`GuestWaitError`]: a transport failure, or the last refusal once the window is over or
+    /// for any other refusal.
+    fn execute_when_open(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        clock: &impl GuestClock,
+        window: Duration,
+    ) -> Result<GuestExecution, GuestWaitError> {
+        self.execute_observing_grant(admitted, grant, job, input, (clock, window), |_| {})
+    }
+
+    /// Execute as in [`Self::execute_when_open`] and notify `granted` after
+    /// authenticating AGR1, before sending EAI1. The notification must return
+    /// promptly so the exchange can proceed while an observer waits for release.
+    ///
+    /// # Errors
+    /// As [`Self::execute_when_open`].
+    fn execute_observing_grant(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        wait: (&impl GuestClock, Duration),
+        granted: impl FnMut([u8; 32]),
+    ) -> Result<GuestExecution, GuestWaitError>;
+
+    /// [`Self::execute_when_open`] reported as text: the lines of [`GuestExecution::report`], or
+    /// the one `execute` line of an exchange that produced no execution.
+    ///
+    /// An execution whose records cannot be reported is the one line `execute unreportable`, which
+    /// the guest checker refuses.
+    fn execute_report(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        clock: &impl GuestClock,
+        window: Duration,
+    ) -> Vec<String> {
+        match self.execute_when_open(admitted, grant, job, input, clock, window) {
+            Ok(execution) => executed_lines(execution),
+            Err(error) => vec![failure_line(error)],
+        }
+    }
+
+    /// Send one SCQ1 and authenticate its SCY1.
+    ///
+    /// # Errors
+    /// [`GuestControlError`] for an unreachable provider, a refusal, or an
+    /// answer that fails authentication.
+    fn cancel(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request: &SandboxCancelRequest,
+        bytes: &[u8],
+        accepted_spy1_digest: Option<[u8; 32]>,
+        timeout: Duration,
+    ) -> Result<AuthenticatedCancellation, GuestControlError>;
+}
+
+impl GuestExchange for GuestProviderClient {
+    fn execute_observing_grant(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        wait: (&impl GuestClock, Duration),
+        granted: impl FnMut([u8; 32]),
+    ) -> Result<GuestExecution, GuestWaitError> {
+        let mut observer = GrantObserver(granted);
+        until_open(
+            || {
+                self.execute_staged(
+                    admitted,
+                    &grant.commitment,
+                    job,
+                    &mut *input,
+                    grant.watchdog,
+                    &mut observer,
+                )
+                .map(classify)
+            },
+            wait.0,
+            wait.1,
+        )
+    }
+
+    fn cancel(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request: &SandboxCancelRequest,
+        bytes: &[u8],
+        accepted_spy1_digest: Option<[u8; 32]>,
+        timeout: Duration,
+    ) -> Result<AuthenticatedCancellation, GuestControlError> {
+        self.0
+            .cancel(admitted, request, bytes, accepted_spy1_digest, timeout)
+            .map_err(GuestControlError::from)
+    }
+}
+
+struct GrantObserver<F>(F);
+
+impl<F: FnMut([u8; 32])> ProviderRequestAdmission for GrantObserver<F> {
+    fn begin(&mut self) -> Result<(), ProviderTransportError> {
+        Ok(())
+    }
+
+    fn entered(&mut self) {}
+
+    fn granted(&mut self, digest: [u8; 32]) {
+        self.0(digest);
     }
 }
 
@@ -420,6 +520,23 @@ impl From<AuthenticatedProviderTerminal> for GuestTerminal {
 #[derive(Debug)]
 pub struct GuestExecution(AuthenticatedProviderExecution);
 
+#[cfg(feature = "test-support")]
+impl GuestExecution {
+    /// An execution of the given frames that no provider produced, for tests
+    /// of the code that reads one. Its digests are fixed filler.
+    #[must_use]
+    pub fn from_frames_for_test(
+        grant: Vec<u8>,
+        receipt: Vec<u8>,
+        result: Vec<u8>,
+        audit: Vec<Vec<u8>>,
+    ) -> Self {
+        Self(AuthenticatedProviderExecution::from_test_frames(
+            grant, receipt, result, audit, None,
+        ))
+    }
+}
+
 impl GuestExecution {
     /// The AGR1 self-digest.
     #[must_use]
@@ -469,12 +586,25 @@ impl GuestExecution {
     /// # Errors
     /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
     pub fn report(&mut self) -> Result<Vec<String>, GuestReportError> {
+        self.report_rows(false)
+    }
+
+    /// The report of a qualification run: [`Self::report`] with the attempt identity row and
+    /// the termination digest under the name `termination`.
+    ///
+    /// # Errors
+    /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
+    pub fn qualified_report(&mut self) -> Result<Vec<String>, GuestReportError> {
+        self.report_rows(true)
+    }
+
+    fn report_rows(&mut self, qualified: bool) -> Result<Vec<String>, GuestReportError> {
         let result =
             SandboxProviderResult::from_canonical_cbor(self.spy1_bytes()).map_err(unreportable)?;
         let receipt =
             SandboxProviderReceipt::from_canonical_cbor(self.spr1_bytes()).map_err(unreportable)?;
         let mut lines = vec!["execute\texecuted".to_owned()];
-        lines.extend(outcome_lines(&result, &receipt));
+        lines.extend(outcome_lines(&result, &receipt, qualified));
         lines.extend(raw_lines(self));
         lines.extend(self.output_line()?);
         Ok(lines)
@@ -534,9 +664,16 @@ fn presence(digest: Option<&[u8; 32]>) -> &'static str {
     digest.map_or("absent", |_| "present")
 }
 
-fn outcome_lines(result: &SandboxProviderResult, receipt: &SandboxProviderReceipt) -> Vec<String> {
-    vec![
-        format!("outcome\t{:?}", result.outcome),
+fn outcome_lines(
+    result: &SandboxProviderResult,
+    receipt: &SandboxProviderReceipt,
+    qualified: bool,
+) -> Vec<String> {
+    let attempt = qualified.then(|| format!("attempt\t{}", lower_hex(&result.attempt_id)));
+    let termination = if qualified { "termination" } else { "tme1" };
+    let mut lines = vec![format!("outcome\t{:?}", result.outcome)];
+    lines.extend(attempt);
+    lines.extend([
         format!(
             "events\t{}",
             result
@@ -553,8 +690,12 @@ fn outcome_lines(result: &SandboxProviderResult, receipt: &SandboxProviderReceip
             lower_hex(&receipt.requested_configuration_evidence)
         ),
         format!("koe1\t{}", lower_hex(&receipt.kernel_observation_evidence)),
-        format!("tme1\t{}", lower_hex(&receipt.termination_evidence)),
-    ]
+        format!(
+            "{termination}\t{}",
+            lower_hex(&receipt.termination_evidence)
+        ),
+    ]);
+    lines
 }
 
 fn raw_lines(execution: &GuestExecution) -> Vec<String> {

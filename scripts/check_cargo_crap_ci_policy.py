@@ -123,6 +123,8 @@ TEST_ONLY_EXCLUSIONS = (
     "src/execute/tests/ownership.rs",
     "src/provider_barrier/tests.rs",
     "src/execute/tests.rs",
+    "src/execute/terminal_hold/tests.rs",
+    "src/system_bus/terminal_capture/tests.rs",
     "src/attempt_records/tests.rs",
     "src/execute/tests/ownership/abandonment.rs",
     "src/execute/tests/adapter.rs",

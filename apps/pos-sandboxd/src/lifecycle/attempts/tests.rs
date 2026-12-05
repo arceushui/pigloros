@@ -335,6 +335,7 @@ mod cases {
             attempt: AdmittedAttempt,
             _recheck: RootRecheck<'a>,
             cancel: CancelSignal,
+            _budget: CleanupBudget,
         ) -> impl Future<Output = Executed<(), BoundAttemptCgroup>> + Send + 'a {
             let ownership = attempt.execution_for_test();
             let attempt_id = attempt.attempt_id();
@@ -2273,7 +2274,12 @@ mod cases {
             barrier: Opening,
         ) -> TestResult<EndedAttempt<SystemdVerifiedStart>> {
             let (_store_root, store) = crate::test_fixtures::capture_store()?;
-            let steps = SystemdAttemptSteps::new(transport, &FailClosedLocalNetwork, store);
+            let steps = SystemdAttemptSteps::new(
+                transport,
+                &FailClosedLocalNetwork,
+                store,
+                pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
+            );
             let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
             let budget = budget()?;
             let ended = Box::pin(owned.run_with(&steps, launch(barrier), budget)).await;
@@ -2366,8 +2372,12 @@ mod cases {
             assert_eq!(ledger.usage().attempts, 1);
             let fixture = manager(1).await?;
             let (_store_root, store) = crate::test_fixtures::capture_store()?;
-            let steps =
-                SystemdAttemptSteps::new(&fixture.transport, &FailClosedLocalNetwork, store);
+            let steps = SystemdAttemptSteps::new(
+                &fixture.transport,
+                &FailClosedLocalNetwork,
+                store,
+                pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
+            );
             let ended = Box::pin(owned.run(&steps, launch(Opening::default()), budget()?)).await;
             assert_eq!(ended.attempt_id(), request.attempt_id);
             // No mountfsd serves the container: nothing was mounted or started.
@@ -2501,6 +2511,7 @@ mod cases {
     mod evidence {
         use super::*;
         use crate::{ReleaseOutcome, ResourceEvidence, TerminalServiceError};
+        use std::io::Read as _;
 
         fn unreleased() -> ResourceEvidence {
             ResourceEvidence::new(None, ReleaseOutcome::new(None, None, None))
@@ -2625,7 +2636,6 @@ mod cases {
         /// read end sees EOF exactly once no descriptor of it is open.
         #[tokio::test]
         async fn conclude_closes_the_work_handle_before_teardown() -> TestResult {
-            use std::io::Read as _;
             for bound in [true, false] {
                 let fixture = manager(1).await?;
                 let (reader, writer) = std::io::pipe()?;
@@ -2671,20 +2681,139 @@ mod cases {
                 };
                 assert!(evidence.release().work().is_none());
                 assert_eq!(evidence.terminal().is_some(), bound);
-                // A concurrent test can fork while the writer is open. Its
-                // close-on-exec copy may keep EOF pending briefly.
-                let bytes_read = tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        match reader.read(&mut byte) {
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                tokio::time::sleep(Duration::from_millis(1)).await;
-                            }
-                            result => return result,
-                        }
-                    }
-                })
-                .await??;
+                let bytes_read = read_after_work_closed(&mut reader).await?;
                 assert_eq!(bytes_read, 0, "bound: {bound}");
+            }
+            Ok(())
+        }
+
+        async fn read_after_work_closed(reader: &mut std::io::PipeReader) -> TestResult<usize> {
+            // A concurrent test can fork while the writer is open. Its
+            // close-on-exec copy may keep EOF pending briefly.
+            Ok(tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match reader.read(&mut [0; 1]) {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        result => return result,
+                    }
+                }
+            })
+            .await??)
+        }
+
+        fn captured_counter(identity: (u64, u64)) -> TestResult<crate::AttemptLimitEventSnapshot> {
+            // A historical read of the fixture cgroup would report max 0.
+            Ok(crate::AttemptLimitEventSnapshot::for_test(
+                identity,
+                [
+                    b"max 0\noom_kill 0\n".to_vec(),
+                    b"max 0\n".to_vec(),
+                    b"max 1\n".to_vec(),
+                    b"nr_throttled 0\nthrottled_usec 0\n".to_vec(),
+                ],
+                (1, 0),
+            )
+            .map_err(|error| error.to_string())?)
+        }
+
+        #[tokio::test]
+        async fn qualified_teardown_closes_work_without_rereading_terminal_evidence() -> TestResult
+        {
+            use crate::terminal_capture::custody_tests::{
+                terminal_fixture, TerminalFixture, INVOCATION,
+            };
+            use crate::{AttemptLimitEventSource, TerminalResources};
+
+            for captured in [true, false] {
+                let TerminalFixture {
+                    manager,
+                    started,
+                    cgroup,
+                    release,
+                    processes,
+                    ..
+                } = terminal_fixture(INVOCATION, false)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let unit = started.unit_name().clone();
+                let (mut reader, writer) = std::io::pipe()?;
+                rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK)?;
+                let observation = release.observation().ok_or("missing live observation")?;
+                let observed = crate::ObservedUnit::with_work_for_test(
+                    observation,
+                    File::from(std::os::fd::OwnedFd::from(writer)),
+                );
+                let koe1 = release
+                    .kernel_observation_evidence()
+                    .ok_or("missing KOE1")?;
+                let mut evidence = ResourceEvidence::new(
+                    None,
+                    ReleaseOutcome::new(
+                        release.ready1_digest(),
+                        Some((observed, koe1.clone())),
+                        release.release().cloned(),
+                    ),
+                );
+                let now = Instant::now();
+                let deadlines = budget()?.deadlines(now);
+                evidence.record_terminal_deadlines(deadlines);
+                let settle_by = now + Duration::from_secs(5);
+                if captured {
+                    processes.settle_for_custody();
+                    let service = manager
+                        .settled_result(Some((&started, INVOCATION)), settle_by)
+                        .await?;
+                    manager.unpin(&unit).await?;
+                    let binding = (INVOCATION, crate::UnitCgroup::identity(&cgroup));
+                    let terminal = captured_counter(binding.1)?;
+                    evidence.conclude(
+                        Some(binding),
+                        TerminalResources::new(Ok(terminal), None, Ok(service), Ok(())),
+                    );
+                }
+                assert_eq!(processes.unpin_calls(), usize::from(captured));
+                assert!(matches!(
+                    reader.read(&mut [0; 1]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
+                let mut progress = if captured {
+                    AttemptProgress::Executed {
+                        started,
+                        ending: AttemptEnding::CgroupEmpty,
+                        network: NetworkEvidence::None,
+                        evidence,
+                        adapter: crate::test_fixtures::adapter_io().ok_or("no empty charge")?,
+                    }
+                } else {
+                    AttemptProgress::Failed {
+                        error: ExecuteError::HostTimeout,
+                        unit: UnitState::Killed,
+                        started: Some(started),
+                        evidence: Some(evidence),
+                    }
+                };
+                conclude_for_profile(&manager, &mut progress, &unit, Some(&cgroup), settle_by)
+                    .await;
+                let (_, evidence) = progress.reached().ok_or("missing qualified evidence")?;
+                assert!(evidence.release().work().is_none());
+                assert_eq!(read_after_work_closed(&mut reader).await?, 0);
+                assert_eq!(processes.unpin_calls(), 1);
+                if captured {
+                    let snapshot = evidence
+                        .terminal()
+                        .ok_or("the qualified capture was lost")?
+                        .terminal()
+                        .as_ref()
+                        .map_err(ToString::to_string)?;
+                    assert_eq!(
+                        snapshot.raw(AttemptLimitEventSource::PidsEventsLocal),
+                        b"max 1\n"
+                    );
+                } else {
+                    assert!(evidence.terminal().is_none());
+                }
             }
             Ok(())
         }
@@ -3353,5 +3482,22 @@ mod cases {
             // A claim has no AGR1 yet.
             assert_eq!(ended.agr1_digest(), None);
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn qualification_artifacts_are_exported_only_to_the_given_directory() -> TestResult {
+        let (response, _, _) = crate::RetainedResponse::qualified_input_failure_for_test()
+            .map_err(|error| error.to_string())?;
+        let temp = tempfile::tempdir()?;
+        let response = retention::export_qualification_to(response, None)?;
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        let response = retention::export_qualification_to(response, Some(temp.path()))?;
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        assert!(matches!(
+            retention::export_qualification_to(response, Some(temp.path())),
+            Err(ResponseFault::QualificationArtifact(_))
+        ));
+        Ok(())
     }
 }

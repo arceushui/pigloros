@@ -250,8 +250,7 @@ impl ProviderRequestAdmission for UnfencedProviderRequest {
 }
 
 impl AuthenticatedProviderExecution {
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn from_test_frames(
         grant_frame: Vec<u8>,
         receipt_frame: Vec<u8>,

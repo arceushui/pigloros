@@ -3,18 +3,25 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
-use super::{run_execute, unix_seconds, ExecuteCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE};
+use super::{
+    run_execute, unix_seconds, ExecuteAction, ExecuteCase, SignedCase, EVALUATION_FILE, INPUT_FILE,
+    SPX1_FILE,
+};
 use crate::packaged_conformance::ConformanceError;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// An export directory holding a decodable evaluation, an SPX1 and an input.
 fn export() -> TestResult<tempfile::TempDir> {
+    export_with(b"spx1 bytes")
+}
+
+fn export_with(spx1: &[u8]) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     let corpus = pos_reference::selector_test_support::air_gapped_corpus()?;
     for (name, bytes) in [
         (EVALUATION_FILE, corpus.request.as_slice()),
-        (SPX1_FILE, b"spx1 bytes"),
+        (SPX1_FILE, spx1),
         (INPUT_FILE, b"input bytes"),
     ] {
         std::fs::write(directory.path().join(name), bytes)?;
@@ -33,10 +40,34 @@ fn the_case_reads_the_exported_files_and_the_provider_process() -> TestResult {
     assert_eq!(case.spx1, b"spx1 bytes");
     assert_eq!(case.input, b"input bytes");
     assert_eq!(case.main_pid.get(), 4242);
+    assert_eq!(case.action, None);
     assert_eq!(
         case.evaluation.to_canonical_cbor()?,
         pos_reference::selector_test_support::air_gapped_corpus()?.request
     );
+    Ok(())
+}
+
+#[test]
+fn the_case_selects_only_explicit_qualification_options() -> TestResult {
+    let directory = export()?;
+    for (flag, action) in [
+        ("--qualify", ExecuteAction::Signed(SignedCase::Run)),
+        ("--cancel", ExecuteAction::Signed(SignedCase::Cancel)),
+        ("--fail-input", ExecuteAction::Signed(SignedCase::FailInput)),
+        ("--provider-death", ExecuteAction::ProviderDeath),
+        (
+            "--signal-adapter",
+            ExecuteAction::Signed(SignedCase::SignalAdapter),
+        ),
+    ] {
+        let mut arguments = arguments(directory.path(), "4242");
+        arguments.push(flag.into());
+        assert_eq!(
+            ExecuteCase::from_arguments(&arguments)?.action,
+            Some(action)
+        );
+    }
     Ok(())
 }
 
@@ -102,8 +133,766 @@ fn execute_stops_at_the_installation_that_is_not_there() -> TestResult {
 }
 
 #[test]
+fn each_signed_case_reports_its_own_marker() {
+    assert_eq!(
+        SignedCase::Cancel.report_marker(),
+        Some("cancel\tcancelled-and-cleaned")
+    );
+    assert_eq!(
+        SignedCase::SignalAdapter.report_marker(),
+        Some("signal\tadapter-killed")
+    );
+    assert_eq!(SignedCase::Run.report_marker(), None);
+    assert_eq!(SignedCase::FailInput.report_marker(), None);
+}
+
+#[test]
 fn the_clock_reads_seconds_since_the_epoch() {
     // 2023-11-14 is long past, and the value is seconds, not milliseconds.
     assert!(unix_seconds() > 1_700_000_000);
     assert!(unix_seconds() < 100_000_000_000);
+}
+
+mod host {
+    use std::ffi::OsString;
+    use std::io::{self, Write};
+    use std::num::NonZeroU64;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use pos_reference::provider_admission::test_support::admitted_execution;
+    use pos_reference::provider_transport::guest::{GuestExecuteError, GuestWaitError};
+    use pos_reference::sandbox_provider_protocol::SandboxExecuteRequest;
+
+    use super::super::{
+        admit_case, run_with, Environment as _, ExecuteCase, Installed, SignedCase,
+    };
+    use super::fake_exchange::{
+        ends, execution, runtime_child, Case, ChildGuard, FakeExchange, FakeHost, Frames,
+    };
+    use super::{arguments, export_with, EVALUATION_FILE};
+    use crate::packaged_conformance::{report_line, ConformanceError};
+    use crate::TransientServiceUnitName;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const GRANT: [u8; 32] = [0x7e; 32];
+
+    /// An export directory whose evaluation is the one the fake installation admits.
+    fn admitted_export(spx1: &[u8]) -> TestResult<tempfile::TempDir> {
+        let directory = export_with(spx1)?;
+        let (evaluation, _) = admitted_execution().map_err(|error| error.to_string())?;
+        std::fs::write(
+            directory.path().join(EVALUATION_FILE),
+            evaluation.to_canonical_cbor()?,
+        )?;
+        Ok(directory)
+    }
+
+    fn flagged(directory: &std::path::Path, pid: &str, flag: &str) -> Vec<OsString> {
+        let mut arguments = arguments(directory, pid);
+        arguments.push(flag.into());
+        arguments
+    }
+
+    fn rows(lines: &[String]) -> Vec<u8> {
+        let mut written = Vec::new();
+        for line in lines {
+            report_line(&mut written, line).ok();
+        }
+        written
+    }
+
+    fn written(error: Result<(), ConformanceError>) -> String {
+        error
+            .err()
+            .map_or_else(|| "succeeded".to_owned(), |error| error.to_string())
+    }
+
+    fn refusal(text: &str) -> String {
+        format!("the provider exchange could not be set up: {text}")
+    }
+
+    fn replying(frames: &Arc<Frames>) -> FakeExchange {
+        let frames = Arc::clone(frames);
+        FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            Ok(frames.execution())
+        })
+    }
+
+    fn run(
+        host: &FakeHost,
+        qualified: bool,
+        arguments: &[OsString],
+    ) -> (Result<(), ConformanceError>, Vec<u8>) {
+        let mut report = Vec::new();
+        let outcome = run_with(host, qualified, arguments, &mut report);
+        (outcome, report)
+    }
+
+    #[test]
+    fn the_historical_run_writes_the_report_of_the_exchange() -> TestResult {
+        let directory = admitted_export(b"spx1 bytes")?;
+        let frames = Arc::new(Frames::new()?);
+        let host = FakeHost::serving(replying(&frames));
+        let (outcome, report) = run(&host, false, &arguments(directory.path(), "4242"));
+        assert!(outcome.is_ok());
+        let expected = frames
+            .execution()
+            .report()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(report, rows(&expected));
+        assert_eq!(host.controls(), vec![false]);
+
+        let refused_run = FakeHost::serving(FakeExchange::running(|_, _| {
+            Err(GuestWaitError::Refused(None))
+        }));
+        let (outcome, report) = run(&refused_run, false, &arguments(directory.path(), "4242"));
+        assert!(outcome.is_ok());
+        assert_eq!(report, b"execute\trefused\tundecodable\n");
+        let unreportable =
+            FakeHost::serving(FakeExchange::running(|_, _| Ok(execution(b"not a result"))));
+        let (_, report) = run(&unreportable, false, &arguments(directory.path(), "4242"));
+        assert_eq!(report, b"execute\tunreportable\n");
+        Ok(())
+    }
+
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_asked_or_reported_ends_with_its_first_failure() -> TestResult {
+        let directory = admitted_export(b"spx1 bytes")?;
+        let frames = Arc::new(Frames::new()?);
+        let arguments = arguments(directory.path(), "4242");
+        let mut uninstalled = FakeHost::serving(replying(&frames));
+        uninstalled.admits = false;
+        let (outcome, report) = run(&uninstalled, false, &arguments);
+        assert_eq!(written(outcome), refusal("no installation"));
+        assert!(report.is_empty());
+
+        let host = FakeHost::serving(replying(&frames));
+        host.exchange.lock().map(|mut slot| slot.take()).ok();
+        let (outcome, _) = run(&host, false, &arguments);
+        assert_eq!(written(outcome), refusal("no client"));
+
+        let host = FakeHost::serving(replying(&frames));
+        let outcome = run_with(&host, false, &arguments, &mut Closed);
+        assert!(matches!(outcome, Err(ConformanceError::Io(_))));
+
+        let mut case = ExecuteCase::from_arguments(&arguments)?;
+        case.evaluation.sandbox_requirement = None;
+        let host = FakeHost::serving(replying(&frames));
+        assert!(matches!(
+            admit_case(&host, &case, false),
+            Err(ConformanceError::Execute(_))
+        ));
+        assert!(host.controls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_qualified_case_is_refused_unless_the_profile_is_qualified() -> TestResult {
+        let directory = admitted_export(b"spx1 bytes")?;
+        let frames = Arc::new(Frames::new()?);
+        let host = FakeHost::serving(replying(&frames));
+        let (outcome, report) = run(
+            &host,
+            false,
+            &flagged(directory.path(), "4242", "--qualify"),
+        );
+        assert_eq!(
+            written(outcome),
+            refusal("the selected case requires the qualified evidence profile")
+        );
+        assert!(report.is_empty());
+        assert!(host.controls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_case_reports_the_exchange_the_evidence_and_the_case_marker() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = admitted_export(&spx1)?;
+        let frames = Arc::new(Frames::new()?);
+        for flag in ["--qualify", "--fail-input"] {
+            let host = FakeHost::serving(replying(&frames));
+            let (outcome, report) = run(&host, true, &flagged(directory.path(), "4242", flag));
+            assert!(outcome.is_ok(), "{flag}");
+            let mut expected = frames
+                .execution()
+                .qualified_report()
+                .map_err(|error| error.to_string())?;
+            expected.push("bundle-record\tagr1\t00".to_owned());
+            expected.push("bundle\tverified".to_owned());
+            assert_eq!(report, rows(&expected), "{flag}");
+            assert_eq!(host.controls(), vec![false]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_signal_case_reports_its_marker_after_killing_the_released_adapter() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = admitted_export(&spx1)?;
+        let frames = Arc::new(Frames::new()?);
+        let (child, pid) = runtime_child()?;
+        let child: Arc<Mutex<ChildGuard>> = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let replies = Arc::clone(&frames);
+        let mut host = FakeHost::serving(FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            assert!(ends(&watched));
+            Ok(replies.execution())
+        }));
+        host.runtime = (pid, [0; 32]);
+        let (outcome, report) = run(
+            &host,
+            true,
+            &flagged(directory.path(), &pid.to_string(), "--signal-adapter"),
+        );
+        assert!(outcome.is_ok());
+        let mut expected = frames
+            .execution()
+            .qualified_report()
+            .map_err(|error| error.to_string())?;
+        expected.extend([
+            "bundle-record\tagr1\t00".to_owned(),
+            "signal\tadapter-killed".to_owned(),
+            "bundle\tverified".to_owned(),
+        ]);
+        assert_eq!(report, rows(&expected));
+        Ok(())
+    }
+
+    #[test]
+    fn the_cancel_case_asks_for_the_control_client_and_needs_a_cancellation() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = admitted_export(&spx1)?;
+        let frames = Arc::new(Frames::new()?);
+        let (_child, pid) = runtime_child()?;
+        let mut host = FakeHost::serving(replying(&frames));
+        host.runtime = (pid, [0; 32]);
+        let (outcome, report) = run(
+            &host,
+            true,
+            &flagged(directory.path(), &pid.to_string(), "--cancel"),
+        );
+        assert!(outcome.is_err());
+        assert!(report.is_empty());
+        assert_eq!(host.controls(), vec![true]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_case_fails_with_the_evidence_or_the_report_that_does_not_hold() -> TestResult {
+        let directory = admitted_export(b"spx1 bytes")?;
+        let frames = Arc::new(Frames::new()?);
+        let mut mismatched = FakeHost::serving(replying(&frames));
+        mismatched.verified = Err("evidence mismatch".to_owned());
+        let (outcome, report) = run(
+            &mismatched,
+            true,
+            &flagged(directory.path(), "4242", "--qualify"),
+        );
+        assert_eq!(written(outcome), refusal("evidence mismatch"));
+        assert!(report.is_empty());
+
+        let garbled = FakeHost::serving(FakeExchange::running(|_, granted| {
+            granted(GRANT);
+            Ok(execution(b"not a result"))
+        }));
+        let (outcome, report) = run(
+            &garbled,
+            true,
+            &flagged(directory.path(), "4242", "--qualify"),
+        );
+        assert!(matches!(outcome, Err(ConformanceError::Execute(_))));
+        assert!(report.is_empty());
+
+        let host = FakeHost::serving(replying(&frames));
+        let huge = u64::MAX.to_string();
+        let (outcome, _) = run(&host, true, &flagged(directory.path(), &huge, "--qualify"));
+        assert_eq!(
+            written(outcome),
+            refusal("out of range integral type conversion attempted")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_provider_death_case_reports_the_interrupted_exchange() -> TestResult {
+        let attempt = [0x71; 16];
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
+        let directory = admitted_export(&spx1)?;
+        let (child, pid) = runtime_child()?;
+        let digest = *blake3::hash(&std::fs::read(format!("/proc/{pid}/exe"))?).as_bytes();
+        let child: Arc<Mutex<ChildGuard>> = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let mut host = FakeHost::serving(FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            assert!(ends(&watched));
+            Err(GuestWaitError::Execute(
+                GuestExecuteError::TerminalUnavailable { agr1_digest: GRANT },
+            ))
+        }));
+        host.runtime = (pid, digest);
+        let (outcome, report) = run(
+            &host,
+            true,
+            &flagged(directory.path(), &pid.to_string(), "--provider-death"),
+        );
+        assert!(outcome.is_ok());
+        assert_eq!(
+            report,
+            rows(&[
+                "execute\tprovider-died".to_owned(),
+                format!("attempt\t{}", crate::hex::lower_hex(&attempt)),
+                format!("agr1\t{}", crate::hex::lower_hex(&GRANT)),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_installed_environment_hands_each_step_to_the_host() -> TestResult {
+        assert!(matches!(
+            Installed.admit(),
+            Err(ConformanceError::Admission(_))
+        ));
+        assert!(Installed.now() > 1_700_000_000);
+        let case = Case::new([0x71; 16])?;
+        for with_control in [true, false] {
+            assert!(Installed
+                .client(&case.selector, NonZeroU64::MIN, with_control)
+                .is_err());
+        }
+        assert_eq!(
+            Installed.runtime_digest(&case.selector),
+            case.provider().manifest().binary_digest
+        );
+        assert!(Installed.observe_runtime().is_err());
+        let unit = TransientServiceUnitName::from_attempt_id([0x71; 16])?;
+        assert!(Installed
+            .wait_for_adapter(&unit, &AtomicBool::new(true))
+            .is_err());
+        let frames = Frames::new()?;
+        assert!(Installed
+            .check(
+                &case.selector,
+                &case.grant,
+                &frames.execution(),
+                std::process::id(),
+                SignedCase::Run
+            )
+            .is_err());
+        Ok(())
+    }
+}
+
+mod signed {
+    use std::io::Cursor;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use super::super::{refused, run_signed, SignedCase};
+    use super::fake_exchange::{
+        ends, execution, runtime_child, Case, ChildGuard, FakeExchange, TestResult,
+    };
+    use crate::{MainProcess, TransientServiceUnitName};
+
+    fn run(
+        fake: &FakeExchange,
+        case: &Case,
+        action: SignedCase,
+        pid: u32,
+    ) -> Result<Vec<u8>, String> {
+        run_signed(
+            fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            Cursor::new(b"input".to_vec()),
+            action,
+            move |_: &TransientServiceUnitName, _: &AtomicBool| {
+                MainProcess::open(pid).map_err(refused)
+            },
+        )
+        .map(|executed| executed.spy1_bytes().to_vec())
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn the_plain_and_input_failure_cases_return_the_exchange_unchanged() -> TestResult {
+        let case = Case::new([0x51; 16])?;
+        let fake = FakeExchange::running(|_, granted| {
+            granted([2; 32]);
+            Ok(execution(b"plain"))
+        });
+        for action in [SignedCase::Run, SignedCase::FailInput] {
+            assert_eq!(run(&fake, &case, action, 1), Ok(b"plain".to_vec()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_signal_case_kills_the_released_adapter_through_its_process() -> TestResult {
+        let case = Case::new([0x51; 16])?;
+        let (child, pid) = runtime_child()?;
+        let child: Arc<Mutex<ChildGuard>> = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let fake = FakeExchange::running(move |_, granted| {
+            granted([3; 32]);
+            let ended = ends(&watched);
+            assert!(ended);
+            Ok(execution(b"killed"))
+        });
+        assert_eq!(
+            run(&fake, &case, SignedCase::SignalAdapter, pid),
+            Ok(b"killed".to_vec())
+        );
+        let status = child
+            .lock()
+            .map(|mut child| child.0.wait())
+            .ok()
+            .transpose()?;
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(rustix::process::Signal::KILL.as_raw())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_cancel_case_needs_an_authenticated_cancellation() -> TestResult {
+        let case = Case::new([0x51; 16])?;
+        let (_child, pid) = runtime_child()?;
+        let fake = FakeExchange::running(|_, granted| {
+            granted([4; 32]);
+            Ok(execution(b"not an spy1"))
+        });
+        assert!(run(&fake, &case, SignedCase::Cancel, pid).is_err());
+        Ok(())
+    }
+}
+
+/// A stand-in for the guest client's exchange calls, and the host fixtures the driver tests share.
+pub(super) mod fake_exchange {
+    use std::error::Error;
+    use std::io::{BufRead as _, Read, Seek};
+    use std::num::NonZeroU64;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use pos_reference::evaluator_protocol::EvaluationRequest;
+    use pos_reference::provider_admission::test_support::admitted_execution;
+    use pos_reference::provider_transport::guest::{
+        GuestClock, GuestCommitment, GuestControlError, GuestExchange, GuestExecuteJob,
+        GuestExecution, GuestProviderClient, GuestRefusal, GuestWaitError,
+    };
+    use pos_reference::sandbox_provider_protocol::{
+        AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelRequest,
+        SandboxExecuteRequest,
+    };
+    use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
+
+    use super::super::provider_death::ManagerIdentity;
+    use super::super::{refused, ConformanceError, Environment, SignedCase};
+    use crate::{MainProcess, TransientServiceUnitName};
+
+    pub(in super::super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+
+    pub(in super::super) trait Staged: Read + Seek {}
+
+    impl<T: Read + Seek> Staged for T {}
+
+    type Run = dyn Fn(&mut dyn Staged, &mut dyn FnMut([u8; 32])) -> Result<GuestExecution, GuestWaitError>
+        + Send
+        + Sync;
+    type Cancel = dyn Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
+        + Send
+        + Sync;
+
+    pub(in super::super) struct FakeExchange {
+        run: Box<Run>,
+        cancel: Box<Cancel>,
+    }
+
+    impl FakeExchange {
+        /// An exchange that runs `run` and refuses every cancellation.
+        pub(in super::super) fn running(
+            run: impl Fn(
+                    &mut dyn Staged,
+                    &mut dyn FnMut([u8; 32]),
+                ) -> Result<GuestExecution, GuestWaitError>
+                + Send
+                + Sync
+                + 'static,
+        ) -> Self {
+            Self {
+                run: Box::new(run),
+                cancel: Box::new(|_| Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))),
+            }
+        }
+
+        pub(in super::super) fn cancelling(
+            mut self,
+            cancel: impl Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
+                + Send
+                + Sync
+                + 'static,
+        ) -> Self {
+            self.cancel = Box::new(cancel);
+            self
+        }
+    }
+
+    impl GuestExchange for FakeExchange {
+        fn execute_observing_grant(
+            &self,
+            _: &AdmittedSandboxProvider,
+            _: &GuestCommitment,
+            _: &GuestExecuteJob<'_>,
+            input: &mut (impl Read + Seek),
+            _: (&impl GuestClock, Duration),
+            mut granted: impl FnMut([u8; 32]),
+        ) -> Result<GuestExecution, GuestWaitError> {
+            (self.run)(input, &mut granted)
+        }
+
+        fn cancel(
+            &self,
+            _: &AdmittedSandboxProvider,
+            request: &SandboxCancelRequest,
+            _: &[u8],
+            _: Option<[u8; 32]>,
+            _: Duration,
+        ) -> Result<AuthenticatedCancellation, GuestControlError> {
+            (self.cancel)(request)
+        }
+    }
+
+    /// An admitted provider, its commitment and an SPX1 for one attempt, all held in memory.
+    pub(in super::super) struct Case {
+        pub(in super::super) selector: AdmittedSelectorProvider,
+        pub(in super::super) grant: GuestCommitment,
+        pub(in super::super) evaluation: EvaluationRequest,
+        pub(in super::super) spx1: Vec<u8>,
+    }
+
+    impl Case {
+        pub(in super::super) fn new(attempt_id: [u8; 16]) -> Result<Self, String> {
+            let (evaluation, selector) = admitted_execution().map_err(|error| error.to_string())?;
+            let grant = GuestProviderClient::commitment(&selector, &evaluation, 0, 1_800_000_000)
+                .map_err(|error| error.to_string())?;
+            let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt_id)
+                .map_err(|error| error.to_string())?;
+            Ok(Self {
+                selector,
+                grant,
+                evaluation,
+                spx1,
+            })
+        }
+
+        pub(in super::super) fn job(&self) -> GuestExecuteJob<'_> {
+            GuestExecuteJob {
+                evaluation: &self.evaluation,
+                spx1: &self.spx1,
+            }
+        }
+
+        pub(in super::super) fn provider(&self) -> &AdmittedSandboxProvider {
+            self.selector.provider()
+        }
+    }
+
+    pub(in super::super) fn execution(result: &[u8]) -> GuestExecution {
+        GuestExecution::from_frames_for_test(
+            b"agr1".to_vec(),
+            b"spr1".to_vec(),
+            result.to_vec(),
+            vec![b"sau1".to_vec()],
+        )
+    }
+
+    pub(in super::super) struct ChildGuard(pub(in super::super) Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                self.0.kill().ok();
+            }
+            self.0.wait().ok();
+        }
+    }
+
+    /// A running process that exits on SIGTERM and otherwise waits on its stdin.
+    pub(in super::super) fn runtime_child() -> Result<(ChildGuard, u32), String> {
+        let mut child = ChildGuard(
+            Command::new("/bin/sh")
+                .args(["-c", "trap 'exit 0' TERM; printf 'ready\n'; read -r unused"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|error| error.to_string())?,
+        );
+        let stdout = child.0.stdout.take().ok_or("missing child stdout")?;
+        let mut ready = String::new();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut ready)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(ready, "ready\n");
+        let pid = child.0.id();
+        Ok((child, pid))
+    }
+
+    /// Whether `child` ends within a few seconds.
+    pub(in super::super) fn ends(child: &Mutex<ChildGuard>) -> bool {
+        (0..200).any(|_| {
+            let ended = child
+                .lock()
+                .is_ok_and(|mut child| child.0.try_wait().ok().flatten().is_some());
+            if !ended {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            ended
+        })
+    }
+
+    /// The signed frames of one withdrawn attempt, which decode as a complete execution.
+    pub(in super::super) struct Frames {
+        grant: Vec<u8>,
+        receipt: Vec<u8>,
+        result: Vec<u8>,
+        audit: Vec<Vec<u8>>,
+    }
+
+    impl Frames {
+        pub(in super::super) fn new() -> Result<Self, String> {
+            let retained =
+                crate::RetainedResponse::withdrawn_for_test().map_err(|error| error.to_string())?;
+            let wire = retained.response();
+            Ok(Self {
+                grant: wire.grant.to_vec(),
+                receipt: wire.receipt.to_vec(),
+                result: wire.result.to_vec(),
+                audit: wire.audit.to_vec(),
+            })
+        }
+
+        pub(in super::super) fn execution(&self) -> GuestExecution {
+            GuestExecution::from_frames_for_test(
+                self.grant.clone(),
+                self.receipt.clone(),
+                self.result.clone(),
+                self.audit.clone(),
+            )
+        }
+    }
+
+    /// The installation and host of one execute run, served from memory and one child process.
+    pub(in super::super) struct FakeHost {
+        pub(in super::super) now: u64,
+        pub(in super::super) admits: bool,
+        pub(in super::super) exchange: Mutex<Option<FakeExchange>>,
+        pub(in super::super) controls: Mutex<Vec<bool>>,
+        pub(in super::super) runtime: (u32, [u8; 32]),
+        pub(in super::super) verified: Result<Vec<String>, String>,
+    }
+
+    impl FakeHost {
+        pub(in super::super) fn serving(exchange: FakeExchange) -> Self {
+            Self {
+                now: 1_800_000_000,
+                admits: true,
+                exchange: Mutex::new(Some(exchange)),
+                controls: Mutex::new(Vec::new()),
+                runtime: (1, [0; 32]),
+                verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
+            }
+        }
+
+        pub(in super::super) fn controls(&self) -> Vec<bool> {
+            self.controls
+                .lock()
+                .map(|seen| seen.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Environment for FakeHost {
+        type Client = FakeExchange;
+
+        fn admit(&self) -> Result<AdmittedSelectorProvider, ConformanceError> {
+            if self.admits {
+                admitted_execution()
+                    .map(|(_, admitted)| admitted)
+                    .map_err(refused)
+            } else {
+                Err(refused("no installation"))
+            }
+        }
+
+        fn now(&self) -> u64 {
+            self.now
+        }
+
+        fn client(
+            &self,
+            _: &AdmittedSelectorProvider,
+            _: NonZeroU64,
+            with_control: bool,
+        ) -> Result<FakeExchange, ConformanceError> {
+            self.controls
+                .lock()
+                .map(|mut seen| seen.push(with_control))
+                .ok();
+            self.exchange
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .ok_or_else(|| refused("no client"))
+        }
+
+        fn runtime_digest(&self, _: &AdmittedSelectorProvider) -> [u8; 32] {
+            self.runtime.1
+        }
+
+        fn observe_runtime(&self) -> Result<ManagerIdentity, ConformanceError> {
+            ManagerIdentity::for_test(self.runtime.0, 5).map_err(refused)
+        }
+
+        fn wait_for_adapter(
+            &self,
+            _: &TransientServiceUnitName,
+            _: &AtomicBool,
+        ) -> Result<MainProcess, ConformanceError> {
+            MainProcess::open(self.runtime.0).map_err(refused)
+        }
+
+        fn check(
+            &self,
+            _: &AdmittedSelectorProvider,
+            _: &GuestCommitment,
+            _: &GuestExecution,
+            _: u32,
+            _: SignedCase,
+        ) -> Result<Vec<String>, ConformanceError> {
+            self.verified.clone().map_err(refused)
+        }
+    }
 }

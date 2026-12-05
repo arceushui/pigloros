@@ -10,7 +10,7 @@ publish.workspace = true
 # Builds the #444 QEMU evidence guest's driver around the pos-reference
 # installation-staging fixture. Never enabled in deployable builds
 # (scripts/check_test_support_features.py); its test-only keys grant nothing.
-test-support = ["pos-reference/test-support"]
+test-support = ["dep:sha2", "pos-reference/test-support"]
 
 # The provider binary, `src/main.rs`.
 [[bin]]
@@ -62,6 +62,7 @@ rustix = { version = "1.1.4", default-features = false, features = [
 sd-listen-fds = "=0.2.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { version = "1", default-features = false, features = [
   "macros",

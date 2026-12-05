@@ -63,6 +63,8 @@ class Shell:
         environment = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
         # writeShellApplication runs the collector with the same options.
         prelude = "set -o errexit -o nounset -o pipefail\n" if source == COLLECTOR else ""
+        if source == COLLECTOR:
+            script = f'TERMINAL_QUALIFICATION_ROOT="{self.bin.parent}/terminal-qualification"\n{script}'
         return subprocess.run(["bash", "-c", f'{prelude}source "{source}"\n{script}'], env=environment,
                               capture_output=True, text=True, check=False)
 
@@ -410,7 +412,7 @@ class ProducerShellTests(unittest.TestCase):
                 f'FB_TUNNELS_SYSCTL="{sysctl}"',
                 f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
                 f'cd "{out}"; rm -rf daemon; mkdir daemon',
-                'daemon_case start image.raw signer.der "CN: 01"',
+                'daemon_case start image.raw signer.der "CN: 01" honest',
                 'echo reached-the-end',
             ]), COLLECTOR)
 
@@ -461,6 +463,100 @@ class ProducerShellTests(unittest.TestCase):
                     "--property=TimeoutStartSec=30s", "--property=CollectMode=inactive-or-failed",
                     "--property=UMask=0077", "--property=StandardInput=null"]))
 
+    def test_provider_death_recovery_cleans_endpoints_before_restarting(self):
+        calls = self.base / "calls"
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance",
+                        f'printf "pos-sandboxd-conformance %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemd-run", f'printf "systemd-run %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+        self.shell.stub("journalctl", 'echo "pos-sandboxd: restart reconciliation finished"')
+
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+
+        self.assertEqual((case / "recovery-reconcile").read_text(), "0\n")
+        steps = calls.read_text().splitlines()
+        cleanup = steps.index("pos-sandboxd-conformance recover-endpoints")
+        restart = next(index for index, step in enumerate(steps) if step.startswith("systemd-run "))
+        self.assertLess(cleanup, restart, steps)
+        self.assertEqual((case / "recovery-status").read_text(), "0\n")
+
+    def recovery_reconcile(self, journal):
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance", "true")
+        self.shell.stub("systemd-run", "true")
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+        self.shell.stub("journalctl", f'echo "$*" >>"{self.base}/journal-args"; printf "%s" \'{journal}\'')
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            "RECOVERY_WAIT_ATTEMPTS=2; RECOVERY_WAIT_STEP=0",
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+        return (case / "recovery-reconcile").read_text()
+
+    def test_provider_death_recovery_fails_closed_when_the_runtime_reports_nothing(self):
+        self.assertEqual(self.recovery_reconcile(""), "1\n")
+
+    def test_provider_death_recovery_does_not_end_on_the_retired_line_alone(self):
+        self.assertEqual(self.recovery_reconcile(
+            "retired held attempt unit pigloros-attempt-01010101010101010101010101018000.service"), "1\n")
+
+    def test_provider_death_recovery_ends_on_the_real_failure_wording(self):
+        self.assertEqual(
+            self.recovery_reconcile("pos-sandboxd: restart reconciliation failed: x"), "0\n")
+
+    def test_provider_death_recovery_ends_on_the_finished_line_since_the_restart(self):
+        self.assertEqual(
+            self.recovery_reconcile("pos-sandboxd: restart reconciliation finished"), "0\n")
+        arguments = (self.base / "journal-args").read_text()
+        self.assertRegex(arguments, r"--since=@\d+ ")
+        self.assertIn("--unit=piglor-sandbox-runtime.service", arguments)
+
+    def test_provider_death_recovery_ignores_another_units_retirement_failure(self):
+        self.assertEqual(self.recovery_reconcile(
+            "could not retire held attempt unit pigloros-attempt-other.service"), "1\n")
+
+    def test_provider_death_recovery_does_not_restart_after_endpoint_refusal(self):
+        calls = self.base / "calls"
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance",
+                        f'printf "pos-sandboxd-conformance %s\\n" "$*" >>"{calls}"\nexit 18')
+        self.shell.stub("systemd-run", f'printf "systemd-run %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=0\\nActiveState=failed\\nSubState=failed\\nResult=exit-code\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+
+        self.assertEqual(calls.read_text().splitlines(),
+                         ["pos-sandboxd-conformance recover-endpoints"])
+        self.assertEqual((case / "recovery-status").read_text(), "18\n")
+
     def test_daemon_case_records_what_the_checker_judges_in_order(self):
         import check_qemu_closure_evidence as checker
         calls = self.base / "calls"
@@ -495,7 +591,7 @@ class ProducerShellTests(unittest.TestCase):
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
             f'FB_TUNNELS_SYSCTL="{self.base}/fb_tunnels"',
             f'cd "{out}"; mkdir daemon',
-            'daemon_case start image.raw signer.der "CN: 01"',
+            'daemon_case start image.raw signer.der "CN: 01" honest',
         ])
         self.shell.out(script, COLLECTOR)
         case = out / "daemon" / "start"
@@ -1016,7 +1112,7 @@ class ProducerShellTests(unittest.TestCase):
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
             f'FB_TUNNELS_SYSCTL="{self.base}/fb_tunnels"',
             f'cd "{out}"; mkdir daemon',
-            'daemon_case start image.raw signer.der "CN: 01"',
+            'daemon_case start image.raw signer.der "CN: 01" honest',
         ])
         self.shell.out(script, COLLECTOR)
         case = out / "daemon" / "start"
@@ -1028,6 +1124,55 @@ class ProducerShellTests(unittest.TestCase):
         lines = (case / "runtime-credentials").read_text().splitlines()
         self.assertEqual(lines[2], "LoadCredential\t")
         self.assertEqual(len(lines), len(checker.CREDENTIAL_PROPERTIES))
+
+    def test_the_bundle_is_copied_without_changing_ownership_on_the_share(self):
+        attempt = "8" * 32
+        source = self.base / "terminal-qualification" / attempt
+        source.mkdir(parents=True)
+        encoded = bytes((0x82, 0x00, 0xF6))
+        (source / "tme2").write_bytes(encoded)
+        case = self.base / "daemon" / "pre-release-input"
+        case.mkdir(parents=True)
+
+        self.shell.stub("systemctl", "echo 42")
+        self.shell.stub("journalctl", "true")
+        self.shell.stub("pos-sandboxd-conformance", f'printf "attempt\t{attempt}\n"')
+        cp = shutil.which("cp")
+        self.assertIsNotNone(cp)
+        self.shell.stub("cp", f"""
+if [[ " $* " != *" --no-preserve=ownership "* ]]; then
+  echo 'the 9p share rejected ownership preservation' >&2
+  exit 1
+fi
+exec "{cp}" "$@"
+""")
+        self.shell.out(f'cd "{self.base}"\nexecute_case daemon/pre-release-input . 0', COLLECTOR)
+        self.assertEqual((case / "execute-bundle" / "tme2").read_bytes(), encoded)
+        self.assertFalse(source.exists())
+        self.assertTrue((case / "attempt-journal").exists())
+
+    def test_each_daemon_case_runs_one_qualification_option(self):
+        expected = {"daemon/start": "--qualify", "daemon/signal": "--signal-adapter",
+                    "daemon/cancelled": "--cancel", "daemon/pre-release-input": "--fail-input",
+                    "daemon/provider-death": "--provider-death"}
+        for case_id, option in expected.items():
+            with self.subTest(case=case_id):
+                case = self.base / case_id
+                case.mkdir(parents=True, exist_ok=True)
+                log = self.base / "execute-arguments"
+                self.shell.stub("systemctl", "echo 42")
+                self.shell.stub("journalctl", "true")
+                self.shell.stub("pos-sandboxd-conformance", f'printf "%s\\n" "$*" >"{log}"')
+                self.shell.out(f'cd "{self.base}"\nexecute_case {case_id} . 0', COLLECTOR)
+                self.assertEqual(log.read_text(), f"execute . 42 {option}\n")
+
+    def test_a_provider_case_starts_with_an_empty_qualification_directory(self):
+        stale = self.base / "terminal-qualification" / ("1" * 32)
+        stale.mkdir(parents=True)
+        (stale / "agr1").write_bytes(b"left by the last case")
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out), COLLECTOR)
+        self.assertEqual(list((self.base / "terminal-qualification").iterdir()), [])
 
     def test_the_unit_runs_an_absolute_bash_because_a_unit_path_has_none(self):
         sysctl = self.base / "fb_tunnels"
@@ -1874,9 +2019,31 @@ ROOT_MOUNT_POINTS = {point for points in HARDENING_MOUNT_POINTS.values() for poi
 class ImageMountPointTests(unittest.TestCase):
     def test_the_evidence_image_holds_exactly_the_mount_points_of_the_unit(self):
         script = (ROOT / "deploy/nixos/qemu-evidence/build-images.sh").read_text()
-        created = set(re.findall(r'"\$\{work\}/tree/([^"]+)"', script))
-        # Exact paths, not substrings: "tmp" is not satisfied by "var/tmp".
-        self.assertEqual(ROOT_MOUNT_POINTS - created, set())
+        created_directories = set()
+        created_files = set()
+        in_mkdir = False
+        for line in script.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("mkdir -p "):
+                in_mkdir = True
+            if in_mkdir:
+                created_directories.update(
+                    re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
+                )
+                in_mkdir = stripped.endswith("\\")
+            if stripped.startswith(": >"):
+                created_files.update(
+                    re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
+                )
+
+        launcher = ".pigloros/release-launcher"
+        mount_directories = ROOT_MOUNT_POINTS - {launcher}
+        support_directories = {"usr/lib", "usr/share/pigloros", ".pigloros"}
+        self.assertEqual(
+            created_directories,
+            mount_directories | support_directories,
+        )
+        self.assertEqual(created_files, {launcher})
 
     def test_every_hardening_property_is_classified(self):
         source = (ROOT / "apps/pos-sandboxd/src/hardening.rs").read_text()

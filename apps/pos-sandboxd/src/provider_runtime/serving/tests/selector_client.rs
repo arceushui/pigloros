@@ -9,7 +9,7 @@
 use std::num::NonZeroU64;
 
 use pos_reference::provider_transport::guest::{
-    GuestControlError, GuestProviderClient, GuestRefusal,
+    GuestControlError, GuestExchange, GuestProviderClient, GuestRefusal,
 };
 use pos_reference::sandbox_provider_protocol::{
     AdmittedSandboxProvider, ReconciliationEvidence, ReconciliationEvidenceFields,

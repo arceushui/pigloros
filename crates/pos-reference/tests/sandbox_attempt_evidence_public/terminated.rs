@@ -270,6 +270,12 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
         integer(BASELINE_AT + 59_999_999_999),
     )?;
     assert!(TerminationEvidence::from_systemd_canonical_cbor(&within_bound).is_ok());
+    let after_cleanup = with(
+        record.canonical_bytes(),
+        &[28, 2, 0],
+        integer(fields.cleanup.finished_at + 1),
+    )?;
+    assert!(TerminationEvidence::from_systemd_canonical_cbor(&after_cleanup).is_ok());
     let overflow = edit(record.canonical_bytes(), |encoded| {
         set(encoded, &[28, 1, 0], integer(u64::MAX - 1))?;
         set(encoded, &[28, 1, 1], integer(u64::MAX - 1))?;

@@ -5,7 +5,8 @@ use std::os::unix::ffi::OsStringExt as _;
 
 use super::{
     describe, exercise, exit_status, release, removal_line, report_line, run, runtime,
-    ConformanceCase, ConformanceError, ImageActivationError, Release, SystemdAttemptRegistryError,
+    ConformanceCase, ConformanceError, ImageActivationError, Release, SynchronousMode,
+    SystemdAttemptRegistryError,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -307,6 +308,12 @@ fn every_error_names_its_stage() {
             "provider image admission failed: ",
         ),
         (
+            ConformanceError::RuntimeRecovery(
+                pos_reference::selector::SelectorBoundaryError::ArtifactInvalid,
+            ),
+            "stale provider endpoint recovery failed: sandbox selector identity or artifact is invalid",
+        ),
+        (
             ConformanceError::Registry(SystemdAttemptRegistryError::UnsafeRegistry),
             "the attempt registry failed: unsafe systemd attempt registry",
         ),
@@ -347,4 +354,10 @@ fn the_runtime_has_a_time_driver() -> TestResult {
     // The timer is created inside the runtime, which must drive it.
     runtime()?.block_on(async { tokio::time::sleep(std::time::Duration::ZERO).await });
     Ok(())
+}
+
+#[test]
+fn endpoint_recovery_without_arguments_asks_the_production_recovery() {
+    let outcome = SynchronousMode::RecoverEndpoints.run(&[], io::empty(), &mut Vec::new());
+    assert!(matches!(outcome, Err(ConformanceError::RuntimeRecovery(_))));
 }

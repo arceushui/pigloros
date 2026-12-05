@@ -22,8 +22,9 @@ use std::{convert::Infallible, fs::File, io, os::unix::net::UnixStream, sync::Ar
 use crate::{
     evaluator::CaseAttempt,
     sandbox_provider_protocol::{
-        AdmissionLedger, LaunchFailure, LocalNetworkAdmission, PayloadDescriptor,
-        SandboxExecutionMode, SandboxLimit, SelectorGrantCommitment, TransferRecord,
+        AdmissionLedger, EffectiveLimitRecord, LaunchFailure, LocalNetworkAdmission,
+        PayloadDescriptor, SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
+        SelectorGrantCommitment, TransferRecord,
     },
     selector::InstallationError,
 };
@@ -256,7 +257,7 @@ pub struct IssuedGrant {
 }
 
 /// The admitted facts an [`IssuedGrant`] retains.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct GrantedFacts {
     limits: Vec<SandboxLimit>,
     limits_digest: [u8; 32],
@@ -265,6 +266,32 @@ struct GrantedFacts {
     local: Option<LocalNetworkAdmission>,
     provider_binary_digest: [u8; 32],
     negative_probe_evidence: [u8; 32],
+    evidence: Option<GrantEvidenceAuthority>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GrantEvidenceAuthority {
+    architecture: SandboxArchitecture,
+    broker_caps_digest: [u8; 32],
+    apt1_digest: [u8; 32],
+    lps1_digest: [u8; 32],
+    execution_profile_digest: [u8; 32],
+    fixture_digest: [u8; 32],
+    runtime_attestation_key_id: String,
+}
+
+impl GrantEvidenceAuthority {
+    fn of(architecture: SandboxArchitecture, limits: EffectiveLimitRecord<'_>) -> Self {
+        Self {
+            architecture,
+            broker_caps_digest: limits.broker_caps_digest,
+            apt1_digest: limits.apt1_digest,
+            lps1_digest: limits.lps1_digest,
+            execution_profile_digest: limits.execution_profile_digest,
+            fixture_digest: limits.fixture_digest,
+            runtime_attestation_key_id: limits.runtime_attestation_key_id.to_owned(),
+        }
+    }
 }
 
 impl IssuedGrant {
@@ -306,6 +333,23 @@ impl IssuedGrant {
     #[must_use]
     pub fn effective_limits_digest(&self) -> [u8; 32] {
         self.admitted.limits_digest
+    }
+
+    /// The admitted architecture and ELM1 inputs for verifying terminal evidence.
+    /// Grants built solely from fixtures do not supply verification authority.
+    #[must_use]
+    pub fn evidence_authority(&self) -> Option<(SandboxArchitecture, EffectiveLimitRecord<'_>)> {
+        let trusted = self.admitted.evidence.as_ref()?;
+        let limits = EffectiveLimitRecord {
+            limits: &self.admitted.limits,
+            broker_caps_digest: trusted.broker_caps_digest,
+            apt1_digest: trusted.apt1_digest,
+            lps1_digest: trusted.lps1_digest,
+            execution_profile_digest: trusted.execution_profile_digest,
+            fixture_digest: trusted.fixture_digest,
+            runtime_attestation_key_id: &trusted.runtime_attestation_key_id,
+        };
+        Some((trusted.architecture, limits))
     }
 
     /// The admitted execution mode.
@@ -404,8 +448,25 @@ impl IssuedGrant {
                 local: None,
                 provider_binary_digest: [0xb1; 32],
                 negative_probe_evidence: [0x97; 32],
+                evidence: None,
             }),
         }
+    }
+
+    /// Supply the ELM1 context retained by a real issued grant in evidence tests.
+    ///
+    /// # Errors
+    /// Returns the protocol error if the limits cannot be encoded.
+    pub fn with_evidence_authority(
+        mut self,
+        architecture: SandboxArchitecture,
+        limits: EffectiveLimitRecord<'_>,
+    ) -> Result<Self, crate::sandbox_provider_protocol::SandboxProviderProtocolError> {
+        let facts = Arc::make_mut(&mut self.admitted);
+        facts.limits = limits.limits.to_vec();
+        facts.limits_digest = limits.digest()?;
+        facts.evidence = Some(GrantEvidenceAuthority::of(architecture, limits));
+        Ok(self)
     }
 
     /// The same grant carrying the Local `admission`, for tests that serve a
@@ -420,6 +481,7 @@ impl IssuedGrant {
             local: Some(admission),
             provider_binary_digest: facts.provider_binary_digest,
             negative_probe_evidence: facts.negative_probe_evidence,
+            evidence: facts.evidence.clone(),
         });
         self
     }
