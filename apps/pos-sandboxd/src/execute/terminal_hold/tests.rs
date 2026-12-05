@@ -1542,6 +1542,31 @@ async fn a_helper_lookup_passes_through_everything_but_a_deadline() -> TestResul
 }
 
 #[tokio::test]
+async fn a_found_helper_is_handed_back_by_the_event_and_a_missing_one_is_not() -> TestResult {
+    let mut fixture = terminal_fixture(INVOCATION, false).await?;
+    fixture.processes.exit_payload()?;
+    let cancel = AttemptCancel::new();
+    let mut owner = owner_of(&mut fixture, &cancel)?;
+    let mut wait = HelperWait::default();
+    let cutoff = Instant::now() + LIMIT;
+    let helper = owner.find_sole_helper(cutoff).await?;
+    assert!(helper.is_some());
+    assert!(matches!(
+        owner
+            .handle_event(&mut wait, cutoff, HelperEvent::Helper(Box::new(Ok(helper))))
+            .await,
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        owner
+            .handle_event(&mut wait, cutoff, HelperEvent::Helper(Box::new(Ok(None))))
+            .await,
+        Ok(None)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> TestResult {
     let TerminalFixture {
         manager,
