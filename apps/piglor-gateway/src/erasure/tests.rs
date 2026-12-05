@@ -1295,3 +1295,7 @@ in_every_serve_mode!(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod acceptance;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod revisions;
