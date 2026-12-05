@@ -1,5 +1,6 @@
 //! Witness the authenticated attempt's adapter after `ReleaseV1`.
 
+use std::fmt::Display;
 use std::future::Future;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +31,7 @@ pub(super) fn execute<T: Send>(
         + Send,
     effect: impl FnOnce(MainProcess, [u8; 16], [u8; 32]) -> Result<T, ConformanceError> + Send,
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
-    let staged = SandboxExecuteRequest::from_canonical_cbor(job.spx1).map_err(refused)?;
-    let attempt_id = staged.attempt_id;
-    let unit = TransientServiceUnitName::from_attempt_id(attempt_id).map_err(refused)?;
+    let (attempt_id, unit) = staged_unit(job.spx1)?;
     let (notify, authenticated_grant) = sync_channel(1);
     let exchanged = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -63,31 +62,58 @@ pub(super) fn execute<T: Send>(
     })
 }
 
+fn staged_unit(spx1: &[u8]) -> Result<([u8; 16], TransientServiceUnitName), ConformanceError> {
+    SandboxExecuteRequest::from_canonical_cbor(spx1)
+        .map_err(refused)
+        .and_then(|staged| {
+            TransientServiceUnitName::from_attempt_id(staged.attempt_id)
+                .map_err(refused)
+                .map(|unit| (staged.attempt_id, unit))
+        })
+}
+
 /// Wait for the released adapter until `RELEASE_WINDOW` passes or `exchanged` is set, which
 /// ends the wait: the exchange's own result then explains why no adapter appeared.
 pub(super) fn wait_for_adapter(
     unit: &TransientServiceUnitName,
     exchanged: &AtomicBool,
 ) -> Result<MainProcess, ConformanceError> {
-    let runtime = crate::packaged_conformance::runtime()?;
-    runtime.block_on(async {
-        tokio::time::timeout(RELEASE_WINDOW, poll_for_adapter(unit, exchanged))
-            .await
-            .map_err(|_| refused("the released adapter did not appear in its attempt unit"))?
+    crate::packaged_conformance::runtime().and_then(|runtime| {
+        runtime.block_on(within(
+            RELEASE_WINDOW,
+            poll_connected(
+                SystemdTransientUnitTransport::connect_system(),
+                unit,
+                exchanged,
+            ),
+        ))
     })
 }
 
-async fn poll_for_adapter(
+async fn within<T>(
+    window: Duration,
+    future: impl Future<Output = Result<T, ConformanceError>>,
+) -> Result<T, ConformanceError> {
+    tokio::time::timeout(window, future)
+        .await
+        .map_err(|_| refused("the released adapter did not appear in its attempt unit"))
+        .and_then(std::convert::identity)
+}
+
+async fn poll_connected<Transport: UnitIdentitySource + Sync, Failure: Display>(
+    connect: impl Future<Output = Result<Transport, Failure>>,
     unit: &TransientServiceUnitName,
     exchanged: &AtomicBool,
 ) -> Result<MainProcess, ConformanceError> {
-    let transport = SystemdTransientUnitTransport::connect_system()
-        .await
-        .map_err(refused)?;
-    let found = poll_until_exchanged(exchanged, || {
-        adapter_is_main_process(&transport, unit, ADAPTER_PATH)
-    })
-    .await;
+    let found = match connect.await {
+        Ok(transport) => {
+            poll_until_exchanged(exchanged, || {
+                adapter_is_main_process(&transport, unit, ADAPTER_PATH)
+            })
+            .await
+        }
+        Err(error) => Err(refused(error)),
+    };
     found
 }
 
@@ -148,6 +174,7 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
+    use super::super::tests::fake_exchange::{execution, runtime_child, Case, FakeExchange};
     use super::*;
     use crate::test_fixtures::TestResult;
 
@@ -207,11 +234,10 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn only_the_same_released_invocation_supplies_a_signal_target() -> TestResult {
+    fn spawn_ready(script: &str) -> TestResult<(ChildGuard, u32)> {
         let mut child = ChildGuard(
             Command::new("/bin/sh")
-                .args(["-c", "trap 'exit 0' TERM; printf 'ready\n'; read -r unused"])
+                .args(["-c", script])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?,
@@ -221,6 +247,12 @@ mod tests {
         BufReader::new(stdout).read_line(&mut ready)?;
         assert_eq!(ready, "ready\n");
         let pid = child.0.id();
+        Ok((child, pid))
+    }
+
+    #[tokio::test]
+    async fn only_the_same_released_invocation_supplies_a_signal_target() -> TestResult {
+        let (mut child, pid) = spawn_ready("trap 'exit 0' TERM; printf 'ready\n'; read -r unused")?;
         let executable = std::fs::read_link(format!("/proc/{pid}/exe"))?;
         let executable = executable.to_str().ok_or("invalid test executable path")?;
         let name = TransientServiceUnitName::from_attempt_id([3; 16])?;
@@ -244,6 +276,216 @@ mod tests {
         assert_eq!(
             child.0.wait()?.signal(),
             Some(rustix::process::Signal::KILL.as_raw()),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_process_that_is_not_the_signalling_adapter_is_not_a_target() -> TestResult {
+        let (_child, pid) = spawn_ready("printf 'ready\n'; read -r unused")?;
+        let executable = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+        let executable = executable.to_str().ok_or("invalid test executable path")?;
+        let name = TransientServiceUnitName::from_attempt_id([3; 16])?;
+        let unit = Unit {
+            pid,
+            invocations: Mutex::new([[1; 16]; 2].into_iter()),
+        };
+        assert!(adapter_is_main_process(&unit, &name, executable)
+            .await
+            .is_none());
+        let again = Unit {
+            pid,
+            invocations: Mutex::new([[1; 16]; 2].into_iter()),
+        };
+        assert!(adapter_is_main_process(&again, &name, "/another/adapter")
+            .await
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_connection_is_polled_until_the_exchange_ends_or_it_fails() -> TestResult {
+        let name = TransientServiceUnitName::from_attempt_id([3; 16])?;
+        let unit = Unit {
+            pid: std::process::id(),
+            invocations: Mutex::new([[1; 16]; 2].into_iter()),
+        };
+        let exchanged = AtomicBool::new(false);
+        let (polled, ()) = tokio::join!(
+            poll_connected(std::future::ready(Ok::<_, String>(unit)), &name, &exchanged),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                exchanged.store(true, Ordering::Release);
+            }
+        );
+        assert_eq!(
+            polled.err().map(|error| error.to_string()),
+            Some(refusal(
+                "the exchange ended before the released adapter appeared"
+            ))
+        );
+        let unreachable = poll_connected(
+            std::future::ready(Err::<Unit, _>("no bus")),
+            &name,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(
+            unreachable.err().map(|error| error.to_string()),
+            Some(refusal("no bus"))
+        );
+        Ok(())
+    }
+
+    fn refusal(text: &str) -> String {
+        format!("the provider exchange could not be set up: {text}")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_is_bounded_by_its_window() {
+        let late = within(
+            Duration::from_secs(1),
+            std::future::pending::<Result<u8, ConformanceError>>(),
+        )
+        .await;
+        assert_eq!(
+            late.err().map(|error| error.to_string()),
+            Some(refusal(
+                "the released adapter did not appear in its attempt unit"
+            ))
+        );
+        let found = within(Duration::from_secs(1), async { Ok(4_u8) }).await;
+        assert_eq!(found.ok(), Some(4));
+        let failed = within(Duration::from_secs(1), async {
+            Err::<u8, _>(refused("lost"))
+        })
+        .await;
+        assert_eq!(
+            failed.err().map(|error| error.to_string()),
+            Some(refusal("lost"))
+        );
+    }
+
+    #[test]
+    fn the_production_wait_ends_with_an_exchange_that_already_ended() -> TestResult {
+        let name = TransientServiceUnitName::from_attempt_id([3; 16])?;
+        assert!(wait_for_adapter(&name, &AtomicBool::new(true)).is_err());
+        Ok(())
+    }
+
+    fn released_job() -> TestResult<(Case, FakeExchange)> {
+        let case = Case::new([0x61; 16])?;
+        let fake = FakeExchange::running(|_, granted| {
+            granted([9; 32]);
+            Ok(execution(b"spy1"))
+        });
+        Ok((case, fake))
+    }
+
+    #[test]
+    fn the_effect_receives_the_released_adapter_the_attempt_and_the_grant() -> TestResult {
+        let (case, fake) = released_job()?;
+        let (_child, pid) = runtime_child()?;
+        let units = Mutex::new(Vec::new());
+        let (executed, effected, attempt) = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            |unit: &TransientServiceUnitName, _: &AtomicBool| {
+                units.lock().map(|mut seen| seen.push(unit.clone())).ok();
+                MainProcess::open(pid).map_err(refused)
+            },
+            |_, attempt, digest| Ok((attempt, digest)),
+        )?;
+        assert_eq!(executed.spy1_bytes(), b"spy1");
+        assert_eq!(effected, ([0x61; 16], [9; 32]));
+        assert_eq!(attempt, [0x61; 16]);
+        assert_eq!(
+            units.lock().map(|seen| seen.clone()).ok(),
+            Some(vec![TransientServiceUnitName::from_attempt_id([0x61; 16])?])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_staged_request_that_is_not_an_spx1_is_refused_before_the_exchange() -> TestResult {
+        let (case, fake) = released_job()?;
+        let job = GuestExecuteJob {
+            evaluation: &case.evaluation,
+            spx1: b"not an spx1",
+        };
+        let refused_job = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &job,
+            &mut Cursor::new(Vec::new()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("never waited")),
+            |_, _, _| Ok(()),
+        );
+        assert!(refused_job.is_err());
+        let (attempt, unit) = staged_unit(&case.spx1)?;
+        assert_eq!(attempt, [0x61; 16]);
+        assert_eq!(unit, TransientServiceUnitName::from_attempt_id(attempt)?);
+        assert!(staged_unit(b"not an spx1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_adapter_that_never_appears_or_an_effect_that_fails_ends_the_run() -> TestResult {
+        let (case, fake) = released_job()?;
+        let missing = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("no adapter")),
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(
+            missing.err().map(|error| error.to_string()),
+            Some(refusal("no adapter"))
+        );
+        let (_child, pid) = runtime_child()?;
+        let failing = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
+            |_, _, _| Err::<(), _>(refused("effect failed")),
+        );
+        assert_eq!(
+            failing.err().map(|error| error.to_string()),
+            Some(refusal("effect failed"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_that_stops_is_reported() -> TestResult {
+        let (case, fake) = released_job()?;
+        let (_child, pid) = runtime_child()?;
+        let stopped = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
+            |_, _, _| -> Result<(), ConformanceError> {
+                std::panic::resume_unwind(Box::new("the effect panicked"))
+            },
+        );
+        assert_eq!(
+            stopped.err().map(|error| error.to_string()),
+            Some(refusal(
+                "the released adapter observer stopped unexpectedly"
+            ))
         );
         Ok(())
     }

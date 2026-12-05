@@ -198,26 +198,6 @@ impl GuestProviderClient {
         })
     }
 
-    /// [`GuestExchange::execute_when_open`] reported as text: the lines of [`GuestExecution::report`], or
-    /// the one `execute` line of an exchange that produced no execution.
-    ///
-    /// An execution whose records cannot be reported is the one line `execute unreportable`, which
-    /// the guest checker refuses.
-    pub fn execute_report(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        grant: &GuestCommitment,
-        job: &GuestExecuteJob<'_>,
-        input: &mut (impl Read + Seek),
-        clock: &impl GuestClock,
-        window: Duration,
-    ) -> Vec<String> {
-        match self.execute_when_open(admitted, grant, job, input, clock, window) {
-            Ok(execution) => executed_lines(execution),
-            Err(error) => vec![failure_line(error)],
-        }
-    }
-
     /// Status: one SDQ1 whose runtime-signed SDY1 proves that the provider
     /// has activated the admitted policy (the selector's own revocation
     /// synchronisation).
@@ -294,6 +274,26 @@ pub trait GuestExchange {
         wait: (&impl GuestClock, Duration),
         granted: impl FnMut([u8; 32]),
     ) -> Result<GuestExecution, GuestWaitError>;
+
+    /// [`Self::execute_when_open`] reported as text: the lines of [`GuestExecution::report`], or
+    /// the one `execute` line of an exchange that produced no execution.
+    ///
+    /// An execution whose records cannot be reported is the one line `execute unreportable`, which
+    /// the guest checker refuses.
+    fn execute_report(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        clock: &impl GuestClock,
+        window: Duration,
+    ) -> Vec<String> {
+        match self.execute_when_open(admitted, grant, job, input, clock, window) {
+            Ok(execution) => executed_lines(execution),
+            Err(error) => vec![failure_line(error)],
+        }
+    }
 
     /// Send one SCQ1 and authenticate its SCY1.
     ///

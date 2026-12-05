@@ -232,6 +232,17 @@ pub(super) struct ManagerIdentity {
 }
 
 impl ManagerIdentity {
+    #[cfg(test)]
+    pub(super) fn for_test(pid: u32, invocation: u8) -> Result<Self, String> {
+        OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/qualified")
+            .map_err(|error| error.to_string())
+            .map(|path| Self {
+                path,
+                pid,
+                invocation: [invocation; 16],
+            })
+    }
+
     fn require_pid(&self, pid: u32) -> Result<(), ConformanceError> {
         if self.pid == pid {
             Ok(())
@@ -281,14 +292,44 @@ async fn read_over<Transport>(
 async fn read_manager_runtime(
     connection: &zbus::Connection,
 ) -> Result<ManagerIdentity, ConformanceError> {
-    let manager = ManagerProxy::new(connection).await.map_err(refused)?;
+    let manager = ManagerProxy::new(connection).await.map_err(refused);
+    let identity = and_then_async(manager, |manager| read_unit(connection, manager)).await;
+    identity
+}
+
+async fn read_unit(
+    connection: &zbus::Connection,
+    manager: ManagerProxy<'_>,
+) -> Result<ManagerIdentity, ConformanceError> {
     let path = manager
         .get_unit(RUNTIME_UNIT.to_owned())
         .await
-        .map_err(refused)?;
-    let proxies = RuntimeProxies::new(connection, &path).await?;
-    let identity = proxies.stable_identity(&manager, path).await;
+        .map_err(refused);
+    let identity = and_then_async(path, |path| read_proxies(connection, &manager, path)).await;
     identity
+}
+
+async fn read_proxies(
+    connection: &zbus::Connection,
+    manager: &ManagerProxy<'_>,
+    path: OwnedObjectPath,
+) -> Result<ManagerIdentity, ConformanceError> {
+    let proxies = RuntimeProxies::new(connection, &path).await;
+    let identity = and_then_async(proxies, |proxies| async move {
+        proxies.stable_identity(manager, path).await
+    })
+    .await;
+    identity
+}
+
+async fn and_then_async<Value, Next: Future<Output = Result<Answer, ConformanceError>>, Answer>(
+    first: Result<Value, ConformanceError>,
+    next: impl FnOnce(Value) -> Next,
+) -> Result<Answer, ConformanceError> {
+    match first {
+        Ok(value) => next(value).await,
+        Err(error) => Err(error),
+    }
 }
 
 struct RuntimeProxies<'a> {
@@ -306,14 +347,14 @@ impl<'a> RuntimeProxies<'a> {
             .cache_properties(CacheProperties::No)
             .build()
             .await
-            .map_err(refused)?;
+            .map_err(refused);
         let service = ServiceProxy::builder(connection)
             .path(path.clone())
             .cache_properties(CacheProperties::No)
             .build()
             .await
-            .map_err(refused)?;
-        Ok(Self { unit, service })
+            .map_err(refused);
+        unit.and_then(|unit| service.map(|service| Self { unit, service }))
     }
 
     async fn sample(&self) -> Result<(u32, [u8; 16], String), ConformanceError> {
@@ -371,7 +412,9 @@ mod tests {
     use super::*;
     use crate::test_fixtures::{peer_connections, TestResult};
     use std::cell::Cell;
+    use std::collections::VecDeque;
     use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::RecvTimeoutError;
     use std::sync::{Arc, Mutex};
 
@@ -381,12 +424,14 @@ mod tests {
 
     struct Manager {
         path: OwnedObjectPath,
+        lookups: AtomicUsize,
+        allowed: usize,
     }
 
     #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
     impl Manager {
         fn get_unit(&self, name: &str) -> zbus::fdo::Result<OwnedObjectPath> {
-            if name == RUNTIME_UNIT {
+            if name == RUNTIME_UNIT && self.lookups.fetch_add(1, Ordering::AcqRel) < self.allowed {
                 Ok(self.path.clone())
             } else {
                 Err(zbus::fdo::Error::UnknownObject(name.to_owned()))
@@ -395,8 +440,8 @@ mod tests {
     }
 
     struct Unit {
-        invocations: Mutex<std::array::IntoIter<Vec<u8>, 2>>,
-        active: &'static str,
+        invocations: Mutex<VecDeque<Vec<u8>>>,
+        active: Option<&'static str>,
     }
 
     #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
@@ -406,15 +451,17 @@ mod tests {
             self.invocations
                 .lock()
                 .map_err(|_| zbus::fdo::Error::Failed("fixture identity lock poisoned".to_owned()))?
-                .next()
+                .pop_front()
                 .ok_or_else(|| {
                     zbus::fdo::Error::Failed("fixture has no more invocations".to_owned())
                 })
         }
 
         #[zbus(property)]
-        fn active_state(&self) -> &str {
+        fn active_state(&self) -> zbus::fdo::Result<String> {
             self.active
+                .map(str::to_owned)
+                .ok_or_else(|| zbus::fdo::Error::Failed("fixture has no active state".to_owned()))
         }
     }
 
@@ -434,24 +481,46 @@ mod tests {
         connection
     }
 
-    async fn observed(
-        first: Vec<u8>,
-        last: Vec<u8>,
+    /// What the served manager, unit and service answer.
+    struct Served {
+        invocations: Vec<Vec<u8>>,
         pid: u32,
-        active: &'static str,
-    ) -> TestResult<Result<ManagerIdentity, ConformanceError>> {
+        active: Option<&'static str>,
+        service: bool,
+        lookups: usize,
+    }
+
+    impl Served {
+        fn stable(pid: u32) -> Self {
+            Self {
+                invocations: vec![vec![0x22; 16]; 2],
+                pid,
+                active: Some("active"),
+                service: true,
+                lookups: 2,
+            }
+        }
+    }
+
+    async fn observed(served: Served) -> TestResult<Result<ManagerIdentity, ConformanceError>> {
         let manager = Manager {
             path: OwnedObjectPath::try_from(PATH)?,
+            lookups: AtomicUsize::new(0),
+            allowed: served.lookups,
         };
         let unit = Unit {
-            invocations: Mutex::new([first, last].into_iter()),
-            active,
+            invocations: Mutex::new(served.invocations.into()),
+            active: served.active,
         };
         let (_server, connection) = peer_connections(|server| {
-            server
+            let manager_and_unit = server
                 .serve_at("/org/freedesktop/systemd1", manager)
-                .serve_at(PATH, unit)
-                .serve_at(PATH, Service { pid })
+                .serve_at(PATH, unit);
+            if served.service {
+                manager_and_unit.serve_at(PATH, Service { pid: served.pid })
+            } else {
+                manager_and_unit
+            }
         })
         .await?;
         let identity = read_over(Ok(connection), itself).await;
@@ -460,23 +529,80 @@ mod tests {
 
     #[tokio::test]
     async fn the_runtime_target_requires_the_same_active_invocation() -> TestResult {
-        let valid = vec![0x22; 16];
-        let stable = observed(valid.clone(), valid.clone(), 42, "active").await??;
+        let stable = observed(Served::stable(42)).await??;
         assert_eq!(stable.pid, 42);
         assert_eq!(stable.invocation, [0x22; 16]);
         assert!(stable.require_pid(42).is_ok());
         assert!(stable.require_pid(43).is_err());
 
-        for (first, last, pid, state) in [
-            (valid.clone(), vec![0x33; 16], 42, "active"),
-            (vec![1], valid.clone(), 42, "active"),
-            (vec![0; 16], vec![0; 16], 42, "active"),
-            (valid.clone(), valid.clone(), 0, "active"),
-            (valid.clone(), valid, 42, "deactivating"),
+        let valid = vec![0x22; 16];
+        for (invocations, pid, state) in [
+            (vec![valid.clone(), vec![0x33; 16]], 42, "active"),
+            (vec![vec![1], valid.clone()], 42, "active"),
+            (vec![vec![0; 16], vec![0; 16]], 42, "active"),
+            (vec![valid.clone(), valid.clone()], 0, "active"),
+            (vec![valid.clone(), valid], 42, "deactivating"),
         ] {
-            assert!(observed(first, last, pid, state).await?.is_err());
+            let served = Served {
+                invocations,
+                active: Some(state),
+                ..Served::stable(pid)
+            };
+            assert!(observed(served).await?.is_err());
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_step_of_the_manager_read_that_fails_is_the_failed_observation() -> TestResult {
+        let broken = [
+            Served {
+                lookups: 0,
+                ..Served::stable(42)
+            },
+            Served {
+                lookups: 1,
+                ..Served::stable(42)
+            },
+            Served {
+                invocations: Vec::new(),
+                ..Served::stable(42)
+            },
+            Served {
+                invocations: vec![vec![0x22; 16]],
+                ..Served::stable(42)
+            },
+            Served {
+                service: false,
+                ..Served::stable(42)
+            },
+            Served {
+                active: None,
+                ..Served::stable(42)
+            },
+        ];
+        for served in broken {
+            let failed = failure(observed(served).await?);
+            assert!(
+                failed.starts_with(&refusal("")) && failed.len() > refusal("").len(),
+                "{failed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_chained_step_runs_only_after_the_step_before_it_succeeded() {
+        let ran = Cell::new(false);
+        let skipped = and_then_async(Err::<u8, _>(refused("first")), |_| async {
+            ran.set(true);
+            Ok(1_u8)
+        })
+        .await;
+        assert_eq!(failure(skipped), refusal("first"));
+        assert!(!ran.get());
+        let chained = and_then_async(Ok(2_u8), |value| async move { Ok(value + 1) }).await;
+        assert_eq!(chained.ok(), Some(3));
     }
 
     #[tokio::test]
@@ -903,6 +1029,38 @@ mod tests {
         child.0.kill()?;
         child.0.wait()?;
         assert!(target.confirm_current().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_anchor_is_refused_when_the_manager_fails_while_confirming_the_process() -> TestResult {
+        let (child, pid) = runtime_child()?;
+        let digest = installed_digest(pid)?;
+        let reads = Cell::new(0_u8);
+        let failing = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 {
+                identity_of(pid, 5).map_err(refused)
+            } else {
+                Err(refused("manager gone"))
+            }
+        };
+        assert_eq!(
+            failure(RuntimeTarget::anchor(pid, digest, failing)),
+            refusal("manager gone")
+        );
+        assert_eq!(reads.get(), 2);
+        drop(child);
+        Ok(())
+    }
+
+    #[test]
+    fn an_executable_that_cannot_be_read_does_not_match_its_installation() -> TestResult {
+        let (mut child, pid) = runtime_child()?;
+        let process = MainProcess::open(pid).map_err(refused)?;
+        child.0.kill()?;
+        child.0.wait()?;
+        assert!(installed_executable(&process, [0; 32]).is_err());
         Ok(())
     }
 

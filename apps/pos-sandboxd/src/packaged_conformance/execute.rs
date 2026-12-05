@@ -164,6 +164,97 @@ fn refused(error: impl Display) -> ConformanceError {
     ConformanceError::Execute(error.to_string())
 }
 
+/// What one execute run needs of the installed provider and of the host around it.
+trait Environment: Sync {
+    type Client: GuestExchange + Sync;
+
+    fn admit(&self) -> Result<AdmittedSelectorProvider, ConformanceError>;
+
+    fn now(&self) -> u64;
+
+    fn client(
+        &self,
+        admitted: &AdmittedSelectorProvider,
+        main_pid: NonZeroU64,
+        with_control: bool,
+    ) -> Result<Self::Client, ConformanceError>;
+
+    fn runtime_digest(&self, admitted: &AdmittedSelectorProvider) -> [u8; 32];
+
+    fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError>;
+
+    fn wait_for_adapter(
+        &self,
+        unit: &TransientServiceUnitName,
+        exchanged: &AtomicBool,
+    ) -> Result<MainProcess, ConformanceError>;
+
+    fn check(
+        &self,
+        admitted: &AdmittedSelectorProvider,
+        grant: &GuestCommitment,
+        execution: &GuestExecution,
+        provider_pid: u32,
+        action: SignedCase,
+    ) -> Result<Vec<String>, ConformanceError>;
+}
+
+/// The installed provider and the systemd host that run it.
+struct Installed;
+
+impl Environment for Installed {
+    type Client = GuestProviderClient;
+
+    fn admit(&self) -> Result<AdmittedSelectorProvider, ConformanceError> {
+        admit_provider()
+    }
+
+    fn now(&self) -> u64 {
+        unix_seconds()
+    }
+
+    fn client(
+        &self,
+        admitted: &AdmittedSelectorProvider,
+        main_pid: NonZeroU64,
+        with_control: bool,
+    ) -> Result<GuestProviderClient, ConformanceError> {
+        if with_control {
+            GuestProviderClient::for_admitted_provider_with_control(admitted, main_pid)
+        } else {
+            GuestProviderClient::for_admitted_provider(admitted, main_pid)
+        }
+        .map_err(refused)
+    }
+
+    fn runtime_digest(&self, admitted: &AdmittedSelectorProvider) -> [u8; 32] {
+        admitted.provider().manifest().binary_digest
+    }
+
+    fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError> {
+        provider_death::observe_runtime()
+    }
+
+    fn wait_for_adapter(
+        &self,
+        unit: &TransientServiceUnitName,
+        exchanged: &AtomicBool,
+    ) -> Result<MainProcess, ConformanceError> {
+        released::wait_for_adapter(unit, exchanged)
+    }
+
+    fn check(
+        &self,
+        admitted: &AdmittedSelectorProvider,
+        grant: &GuestCommitment,
+        execution: &GuestExecution,
+        provider_pid: u32,
+        action: SignedCase,
+    ) -> Result<Vec<String>, ConformanceError> {
+        qualified::check(admitted.provider(), grant, execution, provider_pid, action)
+    }
+}
+
 /// Run one execute exchange against the provider `arguments` name and write
 /// its report.
 ///
@@ -175,11 +266,25 @@ pub(super) fn run_execute(
     arguments: &[OsString],
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
+    run_with(
+        &Installed,
+        crate::QUALIFY_TERMINAL_EVIDENCE,
+        arguments,
+        report,
+    )
+}
+
+fn run_with<Host: Environment>(
+    host: &Host,
+    qualified: bool,
+    arguments: &[OsString],
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
     let case = ExecuteCase::from_arguments(arguments)?;
     match case.action {
-        None => run_historical(case, report),
-        Some(action) if crate::QUALIFY_TERMINAL_EVIDENCE => {
-            QualifiedExecute::admit(&case, action)?.write_report(case, action, report)
+        None => run_historical(host, case, report),
+        Some(action) if qualified => {
+            QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
         }
         Some(_) => Err(refused(
             "the selected case requires the qualified evidence profile",
@@ -193,13 +298,25 @@ fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
         .and_then(AuthenticatedSelectorBootstrap::admit_provider)?)
 }
 
-fn run_historical(case: ExecuteCase, report: &mut impl Write) -> Result<(), ConformanceError> {
-    let admitted = admit_provider()?;
+fn admit_case<Host: Environment>(
+    host: &Host,
+    case: &ExecuteCase,
+    with_control: bool,
+) -> Result<(AdmittedSelectorProvider, GuestCommitment, Host::Client), ConformanceError> {
+    let admitted = host.admit()?;
     let grant =
-        GuestProviderClient::commitment(&admitted, &case.evaluation, CASE_ORDINAL, unix_seconds())
+        GuestProviderClient::commitment(&admitted, &case.evaluation, CASE_ORDINAL, host.now())
             .map_err(refused)?;
-    let client =
-        GuestProviderClient::for_admitted_provider(&admitted, case.main_pid).map_err(refused)?;
+    let client = host.client(&admitted, case.main_pid, with_control)?;
+    Ok((admitted, grant, client))
+}
+
+fn run_historical<Host: Environment>(
+    host: &Host,
+    case: ExecuteCase,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    let (admitted, grant, client) = admit_case(host, &case, false)?;
     client
         .execute_report(
             admitted.provider(),
@@ -216,29 +333,26 @@ fn run_historical(case: ExecuteCase, report: &mut impl Write) -> Result<(), Conf
         .try_for_each(|line| report_line(report, line))
 }
 
-struct QualifiedExecute {
+struct QualifiedExecute<'host, Host: Environment> {
+    host: &'host Host,
     admitted: AdmittedSelectorProvider,
     grant: GuestCommitment,
-    client: GuestProviderClient,
+    client: Host::Client,
 }
 
-impl QualifiedExecute {
-    fn admit(case: &ExecuteCase, action: ExecuteAction) -> Result<Self, ConformanceError> {
-        let admitted = admit_provider()?;
-        let grant = GuestProviderClient::commitment(
-            &admitted,
-            &case.evaluation,
-            CASE_ORDINAL,
-            unix_seconds(),
+impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
+    fn admit(
+        host: &'host Host,
+        case: &ExecuteCase,
+        action: ExecuteAction,
+    ) -> Result<Self, ConformanceError> {
+        admit_case(
+            host,
+            case,
+            action == ExecuteAction::Signed(SignedCase::Cancel),
         )
-        .map_err(refused)?;
-        let client = if action == ExecuteAction::Signed(SignedCase::Cancel) {
-            GuestProviderClient::for_admitted_provider_with_control(&admitted, case.main_pid)
-        } else {
-            GuestProviderClient::for_admitted_provider(&admitted, case.main_pid)
-        }
-        .map_err(refused)?;
-        Ok(Self {
+        .map(|(admitted, grant, client)| Self {
+            host,
             admitted,
             grant,
             client,
@@ -276,9 +390,9 @@ impl QualifiedExecute {
             &self.grant,
             job,
             &mut input,
-            (pid, self.admitted.provider().manifest().binary_digest),
-            provider_death::observe_runtime,
-            released::wait_for_adapter,
+            (pid, self.host.runtime_digest(&self.admitted)),
+            || self.host.observe_runtime(),
+            |unit, exchanged| self.host.wait_for_adapter(unit, exchanged),
         )?;
         lines.iter().try_for_each(|line| report_line(report, line))
     }
@@ -298,15 +412,11 @@ impl QualifiedExecute {
             job,
             input,
             action,
-            released::wait_for_adapter,
+            |unit, exchanged| self.host.wait_for_adapter(unit, exchanged),
         )?;
-        let verified = qualified::check(
-            self.admitted.provider(),
-            &self.grant,
-            &execution,
-            pid,
-            action,
-        )?;
+        let verified = self
+            .host
+            .check(&self.admitted, &self.grant, &execution, pid, action)?;
         write_verified_report(&mut execution, verified, action, report)
     }
 }

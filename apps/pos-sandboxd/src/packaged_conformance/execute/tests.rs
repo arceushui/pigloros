@@ -13,11 +13,15 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// An export directory holding a decodable evaluation, an SPX1 and an input.
 fn export() -> TestResult<tempfile::TempDir> {
+    export_with(b"spx1 bytes")
+}
+
+fn export_with(spx1: &[u8]) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     let corpus = pos_reference::selector_test_support::air_gapped_corpus()?;
     for (name, bytes) in [
         (EVALUATION_FILE, corpus.request.as_slice()),
-        (SPX1_FILE, b"spx1 bytes"),
+        (SPX1_FILE, spx1),
         (INPUT_FILE, b"input bytes"),
     ] {
         std::fs::write(directory.path().join(name), bytes)?;
@@ -135,6 +139,341 @@ fn the_clock_reads_seconds_since_the_epoch() {
     assert!(unix_seconds() < 100_000_000_000);
 }
 
+mod host {
+    use std::ffi::OsString;
+    use std::io::{self, Write};
+    use std::num::NonZeroU64;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use pos_reference::provider_transport::guest::{GuestExecuteError, GuestWaitError};
+    use pos_reference::sandbox_provider_protocol::SandboxExecuteRequest;
+
+    use super::super::{
+        admit_case, run_with, Environment as _, ExecuteCase, Installed, SignedCase,
+    };
+    use super::fake_exchange::{
+        ends, execution, runtime_child, Case, ChildGuard, FakeExchange, FakeHost, Frames,
+    };
+    use super::{arguments, export, export_with};
+    use crate::packaged_conformance::{report_line, ConformanceError};
+    use crate::TransientServiceUnitName;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const GRANT: [u8; 32] = [0x7e; 32];
+
+    fn flagged(directory: &std::path::Path, pid: &str, flag: &str) -> Vec<OsString> {
+        let mut arguments = arguments(directory, pid);
+        arguments.push(flag.into());
+        arguments
+    }
+
+    fn rows(lines: &[String]) -> Vec<u8> {
+        let mut written = Vec::new();
+        for line in lines {
+            report_line(&mut written, line).ok();
+        }
+        written
+    }
+
+    fn written(error: Result<(), ConformanceError>) -> String {
+        error
+            .err()
+            .map_or_else(|| "succeeded".to_owned(), |error| error.to_string())
+    }
+
+    fn refusal(text: &str) -> String {
+        format!("the provider exchange could not be set up: {text}")
+    }
+
+    fn replying(frames: &Arc<Frames>) -> FakeExchange {
+        let frames = Arc::clone(frames);
+        FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            Ok(frames.execution())
+        })
+    }
+
+    fn run(
+        host: &FakeHost,
+        qualified: bool,
+        arguments: &[OsString],
+    ) -> (Result<(), ConformanceError>, Vec<u8>) {
+        let mut report = Vec::new();
+        let outcome = run_with(host, qualified, arguments, &mut report);
+        (outcome, report)
+    }
+
+    #[test]
+    fn the_historical_run_writes_the_report_of_the_exchange() -> TestResult {
+        let directory = export()?;
+        let frames = Arc::new(Frames::new()?);
+        let host = FakeHost::serving(replying(&frames));
+        let (outcome, report) = run(&host, false, &arguments(directory.path(), "4242"));
+        assert!(outcome.is_ok());
+        let expected = frames
+            .execution()
+            .report()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(report, rows(&expected));
+        assert_eq!(host.controls(), vec![false]);
+
+        let refused_run = FakeHost::serving(FakeExchange::running(|_, _| {
+            Err(GuestWaitError::Refused(None))
+        }));
+        let (outcome, report) = run(&refused_run, false, &arguments(directory.path(), "4242"));
+        assert!(outcome.is_ok());
+        assert_eq!(report, b"execute\trefused\tundecodable\n");
+        let unreportable =
+            FakeHost::serving(FakeExchange::running(|_, _| Ok(execution(b"not a result"))));
+        let (_, report) = run(&unreportable, false, &arguments(directory.path(), "4242"));
+        assert_eq!(report, b"execute\tunreportable\n");
+        Ok(())
+    }
+
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_asked_or_reported_ends_with_its_first_failure() -> TestResult {
+        let directory = export()?;
+        let frames = Arc::new(Frames::new()?);
+        let arguments = arguments(directory.path(), "4242");
+        let mut uninstalled = FakeHost::serving(replying(&frames));
+        uninstalled.admits = false;
+        let (outcome, report) = run(&uninstalled, false, &arguments);
+        assert_eq!(written(outcome), refusal("no installation"));
+        assert!(report.is_empty());
+
+        let host = FakeHost::serving(replying(&frames));
+        host.exchange.lock().map(|mut slot| slot.take()).ok();
+        let (outcome, _) = run(&host, false, &arguments);
+        assert_eq!(written(outcome), refusal("no client"));
+
+        let host = FakeHost::serving(replying(&frames));
+        let outcome = run_with(&host, false, &arguments, &mut Closed);
+        assert!(matches!(outcome, Err(ConformanceError::Io(_))));
+
+        let mut case = ExecuteCase::from_arguments(&arguments)?;
+        case.evaluation.sandbox_requirement = None;
+        let host = FakeHost::serving(replying(&frames));
+        assert!(matches!(
+            admit_case(&host, &case, false),
+            Err(ConformanceError::Execute(_))
+        ));
+        assert!(host.controls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_qualified_case_is_refused_unless_the_profile_is_qualified() -> TestResult {
+        let directory = export()?;
+        let frames = Arc::new(Frames::new()?);
+        let host = FakeHost::serving(replying(&frames));
+        let (outcome, report) = run(
+            &host,
+            false,
+            &flagged(directory.path(), "4242", "--qualify"),
+        );
+        assert_eq!(
+            written(outcome),
+            refusal("the selected case requires the qualified evidence profile")
+        );
+        assert!(report.is_empty());
+        assert!(host.controls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_case_reports_the_exchange_the_evidence_and_the_case_marker() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = export_with(&spx1)?;
+        let frames = Arc::new(Frames::new()?);
+        for flag in ["--qualify", "--fail-input"] {
+            let host = FakeHost::serving(replying(&frames));
+            let (outcome, report) = run(&host, true, &flagged(directory.path(), "4242", flag));
+            assert!(outcome.is_ok(), "{flag}");
+            let mut expected = frames
+                .execution()
+                .qualified_report()
+                .map_err(|error| error.to_string())?;
+            expected.push("bundle-record\tagr1\t00".to_owned());
+            expected.push("bundle\tverified".to_owned());
+            assert_eq!(report, rows(&expected), "{flag}");
+            assert_eq!(host.controls(), vec![false]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_signal_case_reports_its_marker_after_killing_the_released_adapter() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = export_with(&spx1)?;
+        let frames = Arc::new(Frames::new()?);
+        let (child, pid) = runtime_child()?;
+        let child: Arc<Mutex<ChildGuard>> = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let replies = Arc::clone(&frames);
+        let mut host = FakeHost::serving(FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            assert!(ends(&watched));
+            Ok(replies.execution())
+        }));
+        host.runtime = (pid, [0; 32]);
+        let (outcome, report) = run(
+            &host,
+            true,
+            &flagged(directory.path(), &pid.to_string(), "--signal-adapter"),
+        );
+        assert!(outcome.is_ok());
+        let mut expected = frames
+            .execution()
+            .qualified_report()
+            .map_err(|error| error.to_string())?;
+        expected.extend([
+            "bundle-record\tagr1\t00".to_owned(),
+            "signal\tadapter-killed".to_owned(),
+            "bundle\tverified".to_owned(),
+        ]);
+        assert_eq!(report, rows(&expected));
+        Ok(())
+    }
+
+    #[test]
+    fn the_cancel_case_asks_for_the_control_client_and_needs_a_cancellation() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = export_with(&spx1)?;
+        let frames = Arc::new(Frames::new()?);
+        let (_child, pid) = runtime_child()?;
+        let mut host = FakeHost::serving(replying(&frames));
+        host.runtime = (pid, [0; 32]);
+        let (outcome, report) = run(
+            &host,
+            true,
+            &flagged(directory.path(), &pid.to_string(), "--cancel"),
+        );
+        assert!(outcome.is_err());
+        assert!(report.is_empty());
+        assert_eq!(host.controls(), vec![true]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_case_fails_with_the_evidence_or_the_report_that_does_not_hold() -> TestResult {
+        let directory = export()?;
+        let frames = Arc::new(Frames::new()?);
+        let mut mismatched = FakeHost::serving(replying(&frames));
+        mismatched.verified = Err("evidence mismatch".to_owned());
+        let (outcome, report) = run(
+            &mismatched,
+            true,
+            &flagged(directory.path(), "4242", "--qualify"),
+        );
+        assert_eq!(written(outcome), refusal("evidence mismatch"));
+        assert!(report.is_empty());
+
+        let garbled = FakeHost::serving(FakeExchange::running(|_, granted| {
+            granted(GRANT);
+            Ok(execution(b"not a result"))
+        }));
+        let (outcome, report) = run(
+            &garbled,
+            true,
+            &flagged(directory.path(), "4242", "--qualify"),
+        );
+        assert!(matches!(outcome, Err(ConformanceError::Execute(_))));
+        assert!(report.is_empty());
+
+        let host = FakeHost::serving(replying(&frames));
+        let huge = u64::MAX.to_string();
+        let (outcome, _) = run(&host, true, &flagged(directory.path(), &huge, "--qualify"));
+        assert_eq!(
+            written(outcome),
+            refusal("out of range integral type conversion attempted")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_provider_death_case_reports_the_interrupted_exchange() -> TestResult {
+        let attempt = [0x71; 16];
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
+        let directory = export_with(&spx1)?;
+        let (child, pid) = runtime_child()?;
+        let digest = *blake3::hash(&std::fs::read(format!("/proc/{pid}/exe"))?).as_bytes();
+        let child: Arc<Mutex<ChildGuard>> = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let mut host = FakeHost::serving(FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            assert!(ends(&watched));
+            Err(GuestWaitError::Execute(
+                GuestExecuteError::TerminalUnavailable { agr1_digest: GRANT },
+            ))
+        }));
+        host.runtime = (pid, digest);
+        let (outcome, report) = run(
+            &host,
+            true,
+            &flagged(directory.path(), &pid.to_string(), "--provider-death"),
+        );
+        assert!(outcome.is_ok());
+        assert_eq!(
+            report,
+            rows(&[
+                "execute\tprovider-died".to_owned(),
+                format!("attempt\t{}", crate::hex::lower_hex(&attempt)),
+                format!("agr1\t{}", crate::hex::lower_hex(&GRANT)),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_installed_environment_hands_each_step_to_the_host() -> TestResult {
+        assert!(matches!(
+            Installed.admit(),
+            Err(ConformanceError::Admission(_))
+        ));
+        assert!(Installed.now() > 1_700_000_000);
+        let case = Case::new([0x71; 16])?;
+        for with_control in [true, false] {
+            assert!(Installed
+                .client(&case.selector, NonZeroU64::MIN, with_control)
+                .is_err());
+        }
+        assert_eq!(
+            Installed.runtime_digest(&case.selector),
+            case.provider().manifest().binary_digest
+        );
+        assert!(Installed.observe_runtime().is_err());
+        let unit = TransientServiceUnitName::from_attempt_id([0x71; 16])?;
+        assert!(Installed
+            .wait_for_adapter(&unit, &AtomicBool::new(true))
+            .is_err());
+        let frames = Frames::new()?;
+        assert!(Installed
+            .check(
+                &case.selector,
+                &case.grant,
+                &frames.execution(),
+                std::process::id(),
+                SignedCase::Run
+            )
+            .is_err());
+        Ok(())
+    }
+}
+
 mod signed {
     use std::io::Cursor;
     use std::os::unix::process::ExitStatusExt as _;
@@ -226,7 +565,9 @@ mod signed {
 pub(super) mod fake_exchange {
     use std::error::Error;
     use std::io::{BufRead as _, Read, Seek};
+    use std::num::NonZeroU64;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -241,6 +582,10 @@ pub(super) mod fake_exchange {
         SandboxExecuteRequest,
     };
     use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
+
+    use super::super::provider_death::ManagerIdentity;
+    use super::super::{refused, ConformanceError, Environment, SignedCase};
+    use crate::{MainProcess, TransientServiceUnitName};
 
     pub(in super::super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -400,5 +745,128 @@ pub(super) mod fake_exchange {
             }
             ended
         })
+    }
+
+    /// The signed frames of one withdrawn attempt, which decode as a complete execution.
+    pub(in super::super) struct Frames {
+        grant: Vec<u8>,
+        receipt: Vec<u8>,
+        result: Vec<u8>,
+        audit: Vec<Vec<u8>>,
+    }
+
+    impl Frames {
+        pub(in super::super) fn new() -> Result<Self, String> {
+            let retained =
+                crate::RetainedResponse::withdrawn_for_test().map_err(|error| error.to_string())?;
+            let wire = retained.response();
+            Ok(Self {
+                grant: wire.grant.to_vec(),
+                receipt: wire.receipt.to_vec(),
+                result: wire.result.to_vec(),
+                audit: wire.audit.to_vec(),
+            })
+        }
+
+        pub(in super::super) fn execution(&self) -> GuestExecution {
+            GuestExecution::from_frames_for_test(
+                self.grant.clone(),
+                self.receipt.clone(),
+                self.result.clone(),
+                self.audit.clone(),
+            )
+        }
+    }
+
+    /// The installation and host of one execute run, served from memory and one child process.
+    pub(in super::super) struct FakeHost {
+        pub(in super::super) now: u64,
+        pub(in super::super) admits: bool,
+        pub(in super::super) exchange: Mutex<Option<FakeExchange>>,
+        pub(in super::super) controls: Mutex<Vec<bool>>,
+        pub(in super::super) runtime: (u32, [u8; 32]),
+        pub(in super::super) verified: Result<Vec<String>, String>,
+    }
+
+    impl FakeHost {
+        pub(in super::super) fn serving(exchange: FakeExchange) -> Self {
+            Self {
+                now: 1_800_000_000,
+                admits: true,
+                exchange: Mutex::new(Some(exchange)),
+                controls: Mutex::new(Vec::new()),
+                runtime: (1, [0; 32]),
+                verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
+            }
+        }
+
+        pub(in super::super) fn controls(&self) -> Vec<bool> {
+            self.controls
+                .lock()
+                .map(|seen| seen.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Environment for FakeHost {
+        type Client = FakeExchange;
+
+        fn admit(&self) -> Result<AdmittedSelectorProvider, ConformanceError> {
+            if self.admits {
+                admitted_execution()
+                    .map(|(_, admitted)| admitted)
+                    .map_err(refused)
+            } else {
+                Err(refused("no installation"))
+            }
+        }
+
+        fn now(&self) -> u64 {
+            self.now
+        }
+
+        fn client(
+            &self,
+            _: &AdmittedSelectorProvider,
+            _: NonZeroU64,
+            with_control: bool,
+        ) -> Result<FakeExchange, ConformanceError> {
+            self.controls
+                .lock()
+                .map(|mut seen| seen.push(with_control))
+                .ok();
+            self.exchange
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .ok_or_else(|| refused("no client"))
+        }
+
+        fn runtime_digest(&self, _: &AdmittedSelectorProvider) -> [u8; 32] {
+            self.runtime.1
+        }
+
+        fn observe_runtime(&self) -> Result<ManagerIdentity, ConformanceError> {
+            ManagerIdentity::for_test(self.runtime.0, 5).map_err(refused)
+        }
+
+        fn wait_for_adapter(
+            &self,
+            _: &TransientServiceUnitName,
+            _: &AtomicBool,
+        ) -> Result<MainProcess, ConformanceError> {
+            MainProcess::open(self.runtime.0).map_err(refused)
+        }
+
+        fn check(
+            &self,
+            _: &AdmittedSelectorProvider,
+            _: &GuestCommitment,
+            _: &GuestExecution,
+            _: u32,
+            _: SignedCase,
+        ) -> Result<Vec<String>, ConformanceError> {
+            self.verified.clone().map_err(refused)
+        }
     }
 }

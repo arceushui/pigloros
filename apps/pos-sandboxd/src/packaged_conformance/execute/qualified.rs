@@ -112,8 +112,10 @@ fn read_exchange(
 ) -> Result<(AdmissionGrant, ExportedRecords), ConformanceError> {
     let grant = AdmissionGrant::from_canonical_cbor(received.grant).map_err(refused)?;
     let result = result_for_case(received.result, action)?;
-    let directory = evidence_directory(root, grant.attempt_id)?;
-    let records = ExportedRecords::read(&directory, result.operational_events.len())?;
+    let records = evidence_directory(root, grant.attempt_id).and_then(|directory| {
+        ExportedRecords::read(&directory, result.operational_events.len())
+            .map_err(ConformanceError::Io)
+    })?;
     records.check_wire(received)?;
     Ok((grant, records))
 }
@@ -629,6 +631,25 @@ mod tests {
         assert!(released_signal(killed.termination()));
         assert!(!released_signal(cancelled.termination()));
         assert!(!released_signal(crashed.termination()));
+        Ok(())
+    }
+
+    #[test]
+    fn the_input_failure_case_refuses_another_termination() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut records = fixture.records()?;
+        let released = AttemptRecords::released_cancelled_for_qualification_test()?;
+        records.tme2 = released.termination().canonical_bytes().to_vec();
+        let basis = fixture.basis()?;
+        let attempt = fixture.retained.records().termination().fields().attempt_id;
+        let context = context(&basis, None, attempt);
+        assert_eq!(
+            records
+                .verify_evidence(&context, SignedCase::FailInput)
+                .err()
+                .map(|error| error.to_string()),
+            Some(refused(SandboxProviderProtocolError::InconsistentFields).to_string())
+        );
         Ok(())
     }
 
