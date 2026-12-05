@@ -7,7 +7,7 @@ use ciborium::value::Value;
 
 use super::{
     code, code_value, consistent, digest, digest_value, open, optional, optional_value, seal,
-    Result, STOP_TIMEOUT_USEC,
+    Result,
 };
 use crate::sandbox_provider_protocol::codec::{
     array, bool_value, bytes_value, id16, require_canonical_order, text, text_value, uint,
@@ -558,7 +558,7 @@ fn holds_stop_post_helper(properties: &[DbusProperty]) -> bool {
 }
 
 fn holds_stop_limits(properties: &[DbusProperty]) -> bool {
-    property_value(properties, STOP_TIMEOUT) == Some(&DbusValue::U64(STOP_TIMEOUT_USEC))
+    property_value(properties, STOP_TIMEOUT) == Some(&DbusValue::U64(TERMINAL_STOP_TIMEOUT_USEC))
         && property_value(properties, SYSTEM_CALL_ERROR_NUMBER) == Some(&DbusValue::I32(1))
         && property_value(properties, KILL_SIGNAL) == Some(&DbusValue::I32(SIGKILL))
 }

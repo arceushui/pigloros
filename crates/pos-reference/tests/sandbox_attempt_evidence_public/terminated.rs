@@ -263,11 +263,10 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
             Err(ProtocolError::FieldOutOfBounds)
         );
     }
-    let within_bound = with(
-        record.canonical_bytes(),
-        &[28, 2, 0],
-        integer(BASELINE_AT + 59_999_999_999),
-    )?;
+    let within_bound = edit(record.canonical_bytes(), |encoded| {
+        set(encoded, &[24, 2], integer(BASELINE_AT + 60_000_000_000))?;
+        set(encoded, &[28, 2, 0], integer(BASELINE_AT + 59_999_999_999))
+    })?;
     assert!(TerminationEvidence::from_systemd_canonical_cbor(&within_bound).is_ok());
     let at_timeout = with(
         &within_bound,

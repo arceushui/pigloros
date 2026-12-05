@@ -70,7 +70,6 @@ pub use terminated::{
 type Result<T> = std::result::Result<T, SandboxProviderProtocolError>;
 
 const TERMINAL_HOLD_SERVICE_TYPE: &str = "exec";
-const STOP_TIMEOUT_USEC: u64 = 60_000_000;
 
 /// ELM1 limit IDs the verifier reads (ADR-069 §8).
 const OUTPUT_BYTES_LIMIT: u8 = 8;
