@@ -96,11 +96,16 @@ EXPECTED = {
             "scripts/test_qemu_closure_evidence_producer.py",
             "scripts/qemu-kernel-cache.sh",
         ]},
-        "push": {"branches": ["main"], "paths": [
+        "push": {"branches": ["main", "diag/1605-qemu"], "paths": [
             WORKFLOW,
             "deploy/nixos/**",
             "scripts/install-pinned-nix.sh",
             "scripts/qemu-kernel-cache.sh",
+            "apps/pos-sandbox-evidence-adapter/**",
+            "apps/pos-sandboxd/**",
+            "crates/pos-reference/**",
+            "scripts/qemu-closure-evidence.sh",
+            "scripts/check_qemu_closure_evidence.py",
         ]},
     },
     "permissions": {"contents": "read"},
@@ -125,7 +130,7 @@ EXPECTED = {
         "evidence": {
             "name": "evidence (${{ matrix.architecture }})",
             "needs": "policy",
-            "if": "${{ github.event_name == 'pull_request' }}",
+            "if": "${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/diag/1605-qemu' }}",
             "strategy": ARCHITECTURES,
             "runs-on": "${{ matrix.runner }}",
             "timeout-minutes": 345,
@@ -133,6 +138,11 @@ EXPECTED = {
                     "EVIDENCE_PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
             "steps": [
                 CHECKOUT_STEP,
+                {"name": "Take the pull request head from the second merge parent",
+                 "if": "${{ github.event_name == 'push' }}",
+                 "run": "head_sha=\"$(git cat-file commit HEAD | awk '/^$/ { body = 1 } !body && $1 == \"parent\" { n++; if (n == 2) print $2 }')\"\n"
+                        'test -n "${head_sha}"\n'
+                        'echo "EVIDENCE_PR_HEAD_SHA=${head_sha}" >>"${GITHUB_ENV}"\n'},
                 EXPECTED_SDK_HEADROOM_STEP,
                 INSTALL_NIX_STEP,
                 {"name": "Fetch the signed kernel built on main", "id": "kernel-cache", "env": RELEASE_ENV,
@@ -201,7 +211,7 @@ EXPECTED = {
         "kernel-cache": {
             "name": "kernel cache",
             "needs": "policy",
-            "if": "${{ github.event_name != 'pull_request' }}",
+            "if": "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
             "environment": "qemu-kernel-cache",
             "permissions": {"contents": "write"},
             "strategy": ARCHITECTURES,

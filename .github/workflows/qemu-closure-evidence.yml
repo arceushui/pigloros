@@ -41,12 +41,17 @@ on:
   # the kernel's inputs change. Release assets are never evicted, so no
   # scheduled refresh is needed.
   push:
-    branches: [main]
+    branches: [main, diag/1605-qemu]
     paths:
       - .github/workflows/qemu-closure-evidence.yml
       - deploy/nixos/**
       - scripts/install-pinned-nix.sh
       - scripts/qemu-kernel-cache.sh
+      - apps/pos-sandbox-evidence-adapter/**
+      - apps/pos-sandboxd/**
+      - crates/pos-reference/**
+      - scripts/qemu-closure-evidence.sh
+      - scripts/check_qemu_closure_evidence.py
 
 permissions:
   contents: read
@@ -80,7 +85,7 @@ jobs:
     name: evidence (${{ matrix.architecture }})
     needs: policy
     # The evidence binds the pull request's merge commit and head.
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/diag/1605-qemu' }}
     strategy:
       fail-fast: false
       matrix:
@@ -99,6 +104,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Take the pull request head from the second merge parent
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          head_sha="$(git cat-file commit HEAD | awk '/^$/ { body = 1 } !body && $1 == "parent" { n++; if (n == 2) print $2 }')"
+          test -n "${head_sha}"
+          echo "EVIDENCE_PR_HEAD_SHA=${head_sha}" >>"${GITHUB_ENV}"
       - &sdk-headroom
         name: Reclaim unused SDK headroom
         if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
@@ -218,7 +229,7 @@ jobs:
   kernel-cache:
     name: kernel cache
     needs: policy
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     environment: qemu-kernel-cache
     permissions:
       contents: write
