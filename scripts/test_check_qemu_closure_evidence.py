@@ -1790,11 +1790,19 @@ class EvidenceTests(unittest.TestCase):
         def with_log(change):
             return lambda files: files.update({log: change(files[log])})
 
-        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring"):
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
             self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "")))
-        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring"):
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
             self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "").replace(
                 "Starting", RECOVERY_RETIRED + "Starting", 1)))
+        stopped = RECOVERY_RETIRED.replace("retired held", "stopped surviving")
+        self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, stopped)))
+        for wrong in (RECOVERY_RETIRED.replace("0123", "4567"), stopped.replace("0123", "4567")):
+            with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
+                self.verdict(change=with_log(lambda text, wrong=wrong: text.replace(RECOVERY_RETIRED, wrong)))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "").replace(
+                "Starting", stopped + "Starting", 1)))
         with self.assertRaisesRegex(checker.EvidenceError, "never shows the provider restarting"):
             self.verdict(change=with_log(lambda text: text.replace("Started", "Starting")))
         with self.assertRaisesRegex(checker.EvidenceError, "restart reconciliation failed"):

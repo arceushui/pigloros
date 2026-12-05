@@ -301,9 +301,10 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
 # The restarted runtime reports READY before its reconciliation runs, so what it did to the dead
 # provider's attempt unit is observed, not assumed: wait, bounded, until its journal (from SINCE on)
 # records that reconciliation finished or ended otherwise. Everything it cleans is done by then.
-# A timeout is recorded and fails the case.
+# A timeout is recorded and fails the case. Reconciliation may wait up to 70 s for a recent
+# activation, so the bound is 150 s.
 wait_for_recovery() { # ATTEMPT_UNIT SINCE
-  local attempts="${RECOVERY_WAIT_ATTEMPTS:-120}" log
+  local attempts="${RECOVERY_WAIT_ATTEMPTS:-300}" log
   while ((attempts-- > 0)); do
     log="$(journalctl --boot --since="@$2" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
     if grep -Eq '^pos-sandboxd: restart reconciliation (finished|failed|could not start)' <<<"${log}" \

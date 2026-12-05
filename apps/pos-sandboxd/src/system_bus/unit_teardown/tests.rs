@@ -474,6 +474,21 @@ pub(super) mod cases {
         Ok(())
     }
 
+    #[test]
+    fn only_a_stopped_unit_is_reported() -> TestResult {
+        let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+        let mut line = Vec::new();
+        super::super::report_stopped(&mut line, &unit, &Ok::<(), ()>(()));
+        assert_eq!(
+            String::from_utf8(line)?,
+            format!("stopped surviving attempt unit {}\n", unit.as_str())
+        );
+        let mut none = Vec::new();
+        super::super::report_stopped(&mut none, &unit, &Err::<(), _>("not stopped"));
+        assert!(none.is_empty());
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_helper_started_by_the_first_kill_is_killed_again() -> TestResult {
         let mut fixture = Fixture::new(2, Stop::LeavesPopulated, Reset::Unload).await?;
