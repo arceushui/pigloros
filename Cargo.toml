@@ -69,7 +69,7 @@ serde_bytes = "0.11"
 # Crypto
 blake3 = { version = "1", features = ["zeroize"] }
 ed25519-dalek = { version = "3", features = ["serde", "rand_core", "zeroize"] }
-hpke = { version = "=0.15.1", default-features = false, features = [
+hpke = { version = "=0.15.2", default-features = false, features = [
   "alloc",
   "getrandom",
   "x25519",
