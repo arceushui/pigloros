@@ -30,6 +30,21 @@ pub(super) fn sign(ended: EndedAttempt<String>) -> Result<RetainedResponse, Resp
     ended.signed_response(&signer(), AdmittedRuntimeKey::new(KEY_ID, &public), None)
 }
 
+impl RetainedResponse {
+    /// The signed response of an attempt that a revocation withdrew: SPY1 `Cancelled`.
+    pub(crate) fn withdrawn_for_test() -> TestResult<Self> {
+        let grant: SignedGrant = signed_grant()?;
+        let ended = EndedAttempt::<String>::for_test(
+            ATTEMPT,
+            admission_of(Some(&grant), SandboxExecutionMode::Local, Some(input(true))),
+            Some(CancelSource::Revocation),
+            AttemptProgress::Withdrawn,
+            (Ok(None), Some(CLEANED_AT)),
+        );
+        Ok(sign(ended)?)
+    }
+}
+
 /// Authenticate `retained` with the verifier every selector and auditor
 /// runs, and return its SPY1 and the event codes of its SAU1 chain.
 pub(super) fn verified(

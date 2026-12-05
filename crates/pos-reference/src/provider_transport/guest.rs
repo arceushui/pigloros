@@ -494,6 +494,23 @@ impl From<AuthenticatedProviderTerminal> for GuestTerminal {
 #[derive(Debug)]
 pub struct GuestExecution(AuthenticatedProviderExecution);
 
+#[cfg(feature = "test-support")]
+impl GuestExecution {
+    /// An execution of the given frames that no provider produced, for tests
+    /// of the code that reads one. Its digests are fixed filler.
+    #[must_use]
+    pub fn from_frames_for_test(
+        grant: Vec<u8>,
+        receipt: Vec<u8>,
+        result: Vec<u8>,
+        audit: Vec<Vec<u8>>,
+    ) -> Self {
+        Self(AuthenticatedProviderExecution::from_test_frames(
+            grant, receipt, result, audit, None,
+        ))
+    }
+}
+
 impl GuestExecution {
     /// The AGR1 self-digest.
     #[must_use]

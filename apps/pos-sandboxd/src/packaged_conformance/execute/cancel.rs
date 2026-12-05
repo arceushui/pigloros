@@ -1,5 +1,6 @@
 //! Cancel the exact running adapter witnessed by the guest selector.
 
+use std::fmt::Display;
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -7,8 +8,8 @@ use pos_reference::provider_transport::guest::{
     GuestCommitment, GuestExecuteJob, GuestExecution, GuestProviderClient,
 };
 use pos_reference::sandbox_provider_protocol::{
-    AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancellationResult,
-    SandboxProviderResult, SandboxTerminalOutcome,
+    AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelResponse,
+    SandboxCancellationResult, SandboxProviderResult, SandboxTerminalOutcome,
 };
 
 use super::{refused, released, ConformanceError};
@@ -29,7 +30,7 @@ pub(super) fn execute(
         input,
         |_, attempt_id, agr1_digest| cancel(client, admitted, attempt_id, agr1_digest),
     )?;
-    check_cancelled(&execution, &cancellation, attempt_id)?;
+    check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id)?;
     Ok(execution)
 }
 
@@ -39,25 +40,36 @@ fn cancel(
     attempt_id: [u8; 16],
     agr1_digest: [u8; 32],
 ) -> Result<AuthenticatedCancellation, ConformanceError> {
+    let (request_id, nonce) = fixture_ids(attempt_id);
+    submit(
+        admitted.cancel_request(request_id, nonce, attempt_id, agr1_digest),
+        |request, bytes| client.cancel(admitted, request, bytes, None, CONTROL_WINDOW),
+    )
+}
+
+fn fixture_ids(attempt_id: [u8; 16]) -> ([u8; 16], [u8; 16]) {
     let identity = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &attempt_id);
-    let request_id = std::array::from_fn(|index| identity[index]);
-    let nonce = std::array::from_fn(|index| identity[index + 16]);
-    let (request, bytes) = admitted
-        .cancel_request(request_id, nonce, attempt_id, agr1_digest)
-        .map_err(refused)?;
-    client
-        .cancel(admitted, &request, &bytes, None, CONTROL_WINDOW)
+    (
+        std::array::from_fn(|index| identity[index]),
+        std::array::from_fn(|index| identity[index + 16]),
+    )
+}
+
+fn submit<Request, Answer, Refusal: Display, Failure: Display>(
+    request: Result<(Request, Vec<u8>), Refusal>,
+    send: impl FnOnce(&Request, &[u8]) -> Result<Answer, Failure>,
+) -> Result<Answer, ConformanceError> {
+    request
         .map_err(refused)
+        .and_then(|(request, bytes)| send(&request, &bytes).map_err(refused))
 }
 
 fn check_cancelled(
-    execution: &GuestExecution,
-    cancellation: &AuthenticatedCancellation,
+    spy1: &[u8],
+    cancelled: &SandboxCancelResponse,
     attempt_id: [u8; 16],
 ) -> Result<(), ConformanceError> {
-    let result =
-        SandboxProviderResult::from_canonical_cbor(execution.spy1_bytes()).map_err(refused)?;
-    let cancelled = cancellation.response();
+    let result = SandboxProviderResult::from_canonical_cbor(spy1).map_err(refused)?;
     let observed = (
         cancelled.result,
         cancelled.terminal_spy1_digest,
@@ -76,4 +88,122 @@ fn check_cancelled(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::cell::Cell;
+    use std::error::Error;
+
+    use super::*;
+    use crate::RetainedResponse;
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+
+    fn answer(
+        result: SandboxCancellationResult,
+        terminal_spy1_digest: [u8; 32],
+        attempt_id: [u8; 16],
+    ) -> SandboxCancelResponse {
+        SandboxCancelResponse {
+            request_id: [1; 16],
+            attempt_id,
+            result,
+            terminal_spy1_digest,
+            runtime_attestation_key_id: String::new(),
+            response_digest: [2; 32],
+            signature: [3; 64],
+        }
+    }
+
+    #[test]
+    fn the_request_and_nonce_are_the_halves_of_one_derived_identity() {
+        let attempt = [9; 16];
+        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &attempt);
+        let (request_id, nonce) = fixture_ids(attempt);
+        assert_eq!(request_id[..], derived[..16]);
+        assert_eq!(nonce[..], derived[16..]);
+        assert_ne!(fixture_ids([8; 16]), (request_id, nonce));
+    }
+
+    #[test]
+    fn a_refused_request_is_never_sent_and_a_failed_send_is_refused() {
+        let calls = Cell::new(0);
+        let send = |request: &u8, bytes: &[u8]| {
+            calls.set(calls.get() + 1);
+            if bytes == b"send fails" {
+                Err("transport down")
+            } else {
+                Ok((*request, bytes.len()))
+            }
+        };
+        let no_request: Result<(u8, Vec<u8>), &str> = Err("no request");
+        assert_eq!(
+            submit(no_request, send)
+                .err()
+                .map(|error| error.to_string()),
+            Some("the provider exchange could not be set up: no request".to_owned())
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            submit(Ok::<_, &str>((7, b"send fails".to_vec())), send)
+                .err()
+                .map(|error| error.to_string()),
+            Some("the provider exchange could not be set up: transport down".to_owned())
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            submit(Ok::<_, &str>((7, b"bytes".to_vec())), send).ok(),
+            Some((7, 5))
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn only_the_cancellation_of_the_cancelled_attempt_is_accepted() -> TestResult {
+        let retained = RetainedResponse::withdrawn_for_test()?;
+        let spy1 = retained.response().result;
+        let result = SandboxProviderResult::from_canonical_cbor(spy1)?;
+        assert_eq!(result.outcome, SandboxTerminalOutcome::Cancelled);
+        let (attempt, digest) = (result.attempt_id, result.result_digest());
+        let cancelled = SandboxCancellationResult::CancelledAndCleaned;
+        check_cancelled(spy1, &answer(cancelled, digest, attempt), attempt)?;
+        for (response, expected) in [
+            (
+                answer(SandboxCancellationResult::AlreadyTerminal, digest, attempt),
+                attempt,
+            ),
+            (answer(cancelled, [0x11; 32], attempt), attempt),
+            (answer(cancelled, digest, attempt), [0x22; 16]),
+        ] {
+            assert_eq!(
+                check_cancelled(spy1, &response, expected)
+                    .err()
+                    .map(|error| error.to_string()),
+                Some(
+                    "the provider exchange could not be set up: the authenticated cancellation \
+                     did not bind the cancelled attempt"
+                        .to_owned()
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_that_is_not_cancelled_or_not_a_result_is_refused() -> TestResult {
+        let (failed, _, _) = RetainedResponse::qualified_input_failure_for_test()?;
+        let spy1 = failed.response().result;
+        let result = SandboxProviderResult::from_canonical_cbor(spy1)?;
+        assert_ne!(result.outcome, SandboxTerminalOutcome::Cancelled);
+        let matching = answer(
+            SandboxCancellationResult::CancelledAndCleaned,
+            result.result_digest(),
+            result.attempt_id,
+        );
+        assert!(check_cancelled(spy1, &matching, result.attempt_id).is_err());
+        assert!(check_cancelled(b"not an spy1", &matching, result.attempt_id).is_err());
+        Ok(())
+    }
 }

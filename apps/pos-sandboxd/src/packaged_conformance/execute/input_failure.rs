@@ -38,21 +38,30 @@ pub(super) fn execute(
     job: &GuestExecuteJob<'_>,
     input: Cursor<Vec<u8>>,
 ) -> Result<GuestExecution, ConformanceError> {
+    withheld_after_grant(input, |input, granted| {
+        client
+            .execute_observing_grant(
+                admitted,
+                grant,
+                job,
+                input,
+                (&GuestInstantClock::start(), EXECUTE_WINDOW),
+                granted,
+            )
+            .map_err(refused)
+    })
+}
+
+fn withheld_after_grant<T>(
+    input: Cursor<Vec<u8>>,
+    exchange: impl FnOnce(&mut WithheldInput<'_>, &mut dyn FnMut([u8; 32])) -> T,
+) -> T {
     let authenticated = Cell::new(false);
     let mut input = WithheldInput {
         authenticated: &authenticated,
         staged: input,
     };
-    client
-        .execute_observing_grant(
-            admitted,
-            grant,
-            job,
-            &mut input,
-            (&GuestInstantClock::start(), EXECUTE_WINDOW),
-            |_| authenticated.set(true),
-        )
-        .map_err(refused)
+    exchange(&mut input, &mut |_| authenticated.set(true))
 }
 
 #[cfg(test)]
@@ -74,6 +83,34 @@ mod tests {
         input.seek(SeekFrom::Start(0))?;
         assert_eq!(input.read(&mut [0; 5])?, 0);
         assert_eq!(input.staged.position(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_input_is_served_until_the_grant_is_authenticated_and_then_ends() -> io::Result<()> {
+        let outcome =
+            withheld_after_grant(Cursor::new(b"staged input".to_vec()), |input, granted| {
+                let mut before = [0; 6];
+                input.read_exact(&mut before)?;
+                granted([9; 32]);
+                let mut after = [0; 6];
+                let ended = input.read(&mut after)?;
+                input.seek(SeekFrom::Start(0))?;
+                let mut again = [0; 6];
+                let still_ended = input.read(&mut again)?;
+                Ok::<_, io::Error>((before, ended, after, still_ended, input.staged.position()))
+            })?;
+        assert_eq!(outcome, (*b"staged", 0, [0; 6], 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn an_exchange_that_never_authenticates_reads_all_of_its_input() -> io::Result<()> {
+        let bytes = withheld_after_grant(Cursor::new(b"all of it".to_vec()), |input, _| {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes).map(|_| bytes)
+        })?;
+        assert_eq!(bytes, b"all of it");
         Ok(())
     }
 }
