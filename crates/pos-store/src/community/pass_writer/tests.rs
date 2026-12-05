@@ -326,6 +326,8 @@ fn request_input() -> CommunityReservationRequestInputV1 {
 fn facts() -> CommunityReservePassFactsV1 {
     CommunityReservePassFactsV1 {
         cbq1_digest: hash(84),
+        csb1_digest: hash(0x84),
+        cpv1_digest: hash(0x85),
         quote_maxima: [1, 2, 3],
         trace_rows: 2,
         members: vec![CommunityPassMemberDigestsV1 {
@@ -1201,6 +1203,8 @@ fn a_reserve_indexes_its_pass_reserved_and_live() -> TestResult {
     assert!(counters.materialization.ok_or("additions")? == counts(10));
     let record = domain.pass_record(id(1), OPERATION).ok_or("record")?;
     assert_eq!(record.reserved.cbq1_digest, hash(84));
+    assert_eq!(record.reserved.csb1_digest, hash(0x84));
+    assert_eq!(record.reserved.cpv1_digest, hash(0x85));
     assert_eq!(record.reserved.quote_maxima, [1, 2, 3]);
     assert_eq!(record.reserved.trace_rows, 2);
     assert!(record.reserved.members == facts().members);
