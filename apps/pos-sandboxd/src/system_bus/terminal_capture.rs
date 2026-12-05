@@ -441,6 +441,10 @@ async fn kernel_read<T: Send + 'static>(
         .map_err(TerminalCaptureError::Observer)?
 }
 
+fn before(now: Instant, cutoff: Instant) -> bool {
+    now < cutoff
+}
+
 pub(crate) async fn by<T>(
     cutoff: Instant,
     future: impl Future<Output = T>,
@@ -448,7 +452,7 @@ pub(crate) async fn by<T>(
     let value = timeout_at(cutoff.into(), future)
         .await
         .map_err(|_| TerminalCaptureError::Deadline)?;
-    if Instant::now() < cutoff {
+    if before(Instant::now(), cutoff) {
         Ok(value)
     } else {
         Err(TerminalCaptureError::Deadline)
@@ -466,6 +470,29 @@ mod tests {
     use super::*;
     use std::future::{pending, ready};
     use std::time::Duration;
+
+    #[test]
+    fn a_deadline_is_met_only_strictly_before_the_cutoff() {
+        let earlier = Instant::now() + Duration::from_secs(1);
+        let cutoff = earlier + Duration::from_nanos(1);
+        let later = cutoff + Duration::from_nanos(1);
+        assert!(before(earlier, cutoff));
+        assert!(!before(cutoff, cutoff));
+        assert!(!before(later, cutoff));
+    }
+
+    #[test]
+    fn a_capture_cannot_start_when_its_cutoff_reaches_the_grace() -> crate::test_fixtures::TestResult
+    {
+        let at = Duration::from_nanos;
+        let budget = CleanupBudget::new(at(0), at(1), at(2), at(3), at(4))?;
+        let started = Instant::now();
+        let anchor = started + Duration::from_millis(1);
+        let deadlines = TerminalDeadlines::bounded(anchor, budget, anchor + Duration::from_secs(9));
+        assert_eq!(deadlines.helper_cutoff(), None);
+        assert_eq!(deadlines.capture_cutoff(started), None);
+        Ok(())
+    }
 
     #[test]
     fn helper_and_capture_deadlines_respect_grace_and_absolute_ceiling(

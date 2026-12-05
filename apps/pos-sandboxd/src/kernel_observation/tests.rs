@@ -824,6 +824,28 @@ mod qualification_reads {
         Ok(())
     }
 
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn socket_descriptors_are_observed_without_opening_them() -> TestResult {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let mut child = Command::new("sleep")
+            .arg("90")
+            .stdin(Stdio::from(OwnedFd::from(socket.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(socket.try_clone()?)))
+            .stderr(Stdio::from(OwnedFd::from(socket.try_clone()?)))
+            .spawn()?;
+        let observed = MainProcess::open(child.id())?.qualification_stdio();
+        child.kill()?;
+        child.wait()?;
+        let inode = std::fs::File::from(OwnedFd::from(socket)).metadata()?.ino();
+        let observed = observed?;
+        assert_eq!(observed.map(|entry| entry.ino()), [inode; 3]);
+        Ok(())
+    }
+
     #[test]
     fn a_live_process_reports_its_own_standard_descriptors() -> TestResult {
         let live = MainProcess::open(own_pid())?;

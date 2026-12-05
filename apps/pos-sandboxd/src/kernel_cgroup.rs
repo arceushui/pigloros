@@ -1042,6 +1042,8 @@ mod tests {
             Ok(vec![b'x'; 4097])
         });
         assert!(matches!(long, Err(AttemptCgroupError::EventsTooLong)));
+        let full = vec![b'x'; MAX_EVENTS_BYTES];
+        assert_eq!(bound.read_events(|_| Ok(full.clone()))?, full);
         Ok(())
     }
 

@@ -165,6 +165,21 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn waiting_for_a_helper_returns_only_once_it_has_exited() -> TestResult {
+        let mut child = std::process::Command::new("sleep").arg("90").spawn()?;
+        let helper = MainProcess::open(child.id())?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), helper.wait_for_helper_exit())
+                .await
+                .is_err()
+        );
+        child.kill()?;
+        child.wait()?;
+        assert_eq!(helper.wait_for_helper_exit().await, Ok(()));
+        Ok(())
+    }
+
     #[test]
     fn a_helper_that_has_exited_is_not_opened() -> TestResult {
         let mut child = std::process::Command::new("true").spawn()?;
