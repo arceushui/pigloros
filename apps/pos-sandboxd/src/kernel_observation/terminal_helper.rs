@@ -172,7 +172,7 @@ mod tests {
         child.wait()?;
         assert!(matches!(
             MainProcess::open_terminal_helper(pid, &own_launcher()?),
-            Err(KernelObservationError::Pidfd(_) | KernelObservationError::Exited)
+            Err(KernelObservationError::Pidfd(Errno::SRCH))
         ));
         Ok(())
     }

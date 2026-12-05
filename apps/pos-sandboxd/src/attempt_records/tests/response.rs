@@ -617,13 +617,14 @@ fn a_qualified_response_must_be_signed_under_the_admitted_key_with_the_provider_
     ));
     let (ended, namespaces) = completed_qualified()?;
     let other = other_key();
-    assert!(ended
-        .signed_response(
+    assert!(matches!(
+        ended.signed_response(
             &signer(),
             AdmittedRuntimeKey::new(KEY_ID, &other),
             Some(namespaces)
-        )
-        .is_err());
+        ),
+        Err(ResponseFault::Sign(RuntimeSignerError::Unverified))
+    ));
     Ok(())
 }
 
@@ -652,15 +653,20 @@ fn a_successor_must_chain_to_its_predecessor() -> TestResult {
     let first = ended.signed_response(&signer(), admitted, Some(namespaces))?;
     let (_, grant) = qualified_grant(None)?;
     let records = first.records();
-    assert!(records.verify_successor(records.clone(), &grant).is_err());
+    assert!(matches!(
+        records.verify_successor(records.clone(), &grant),
+        Err(EvidenceFault::Record(
+            SandboxProviderProtocolError::InconsistentFields
+        ))
+    ));
     let other = other_key();
-    assert!(
+    assert!(matches!(
         crate::attempt_records::response::authenticate_qualification(
             first,
             AdmittedRuntimeKey::new(KEY_ID, &other),
-        )
-        .is_err()
-    );
+        ),
+        Err(SandboxProviderProtocolError::SignatureInvalid)
+    ));
     Ok(())
 }
 

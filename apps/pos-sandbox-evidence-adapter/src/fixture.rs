@@ -357,7 +357,6 @@ pub fn exhaust_memory(bytes: u64) -> u64 {
 }
 
 #[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -371,7 +370,7 @@ mod tests {
 
     #[test]
     fn a_second_stop_handler_cannot_be_installed() {
-        assert!(ctrlc::set_handler(|| {}).is_ok());
+        assert!(ctrlc::set_handler(std::thread::yield_now).is_ok());
         assert_eq!(wait_for_terminal_stop(), Err(AdapterRunError::Escaped));
     }
 }
