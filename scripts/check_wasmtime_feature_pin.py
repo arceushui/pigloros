@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fail unless Wasmtime resolves to the proposed ADR-061 R15 pin and features.
+"""Fail unless Wasmtime resolves to the exact pin and feature set.
 
-ADR-061 revision 15 proposes the Wasmtime pin with an exact `=` version and
+The pinned Wasmtime release uses an exact `=` version and
 `default-features = false`, enabling
 `component-model`, `cranelift` and `runtime` plus only what Cargo needs them
 to imply. `runtime` is the feature that lets a Component be instantiated and
@@ -25,8 +25,8 @@ from pathlib import Path
 
 CRATE = "wasmtime"
 HOST_PACKAGE = "pos-plugin-host"
-VERSION = "51.0.0"
-REQUIREMENT = "=51.0.0"
+VERSION = "51.0.1"
+REQUIREMENT = "=51.0.1"
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 REQUESTED_FEATURES = ["component-model", "cranelift", "runtime"]
 RESOLVED_FEATURES = [
