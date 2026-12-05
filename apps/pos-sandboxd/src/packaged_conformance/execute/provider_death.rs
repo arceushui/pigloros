@@ -9,7 +9,7 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::time::{Duration, Instant};
 
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExecuteError, GuestExecuteJob, GuestInstantClock, GuestProviderClient,
+    GuestCommitment, GuestExchange, GuestExecuteError, GuestExecuteJob, GuestInstantClock,
     GuestWaitError,
 };
 use pos_reference::sandbox_provider_protocol::{AdmittedSandboxProvider, SandboxExecuteRequest};
@@ -17,30 +17,32 @@ use zbus::proxy::CacheProperties;
 use zbus::OwnedObjectPath;
 use zbus_systemd::systemd1::{ManagerProxy, ServiceProxy, UnitProxy};
 
-use super::{refused, released, ConformanceError, EXECUTE_WINDOW};
+use super::{refused, ConformanceError, EXECUTE_WINDOW};
 use crate::{MainProcess, SystemdTransientUnitTransport, TransientServiceUnitName};
 
 const RUNTIME_UNIT: &str = "piglor-sandbox-runtime.service";
 const MANAGER_WINDOW: Duration = Duration::from_secs(5);
 
-pub(super) fn execute(
-    client: &GuestProviderClient,
+pub(super) fn execute<Adapter>(
+    client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
     input: &mut Cursor<Vec<u8>>,
-    provider_pid: u32,
+    (provider_pid, binary_digest): (u32, [u8; 32]),
+    observe: impl Fn() -> Result<ManagerIdentity, ConformanceError> + Send,
+    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError>
+        + Send,
 ) -> Result<[String; 3], ConformanceError> {
-    let binary_digest = admitted.manifest().binary_digest;
     SandboxExecuteRequest::from_canonical_cbor(job.spx1)
         .map_err(refused)
         .and_then(|request| {
             interrupt_exchange(
                 request.attempt_id,
                 EXECUTE_WINDOW.saturating_add(grant.watchdog),
-                || RuntimeTarget::anchor(provider_pid, binary_digest, observe_runtime),
+                || RuntimeTarget::anchor(provider_pid, binary_digest, observe),
                 RuntimeTarget::interrupt,
-                released::wait_for_adapter,
+                wait,
                 |granted| {
                     client.execute_observing_grant(
                         admitted,
@@ -223,7 +225,7 @@ fn installed_executable(
 }
 
 #[derive(PartialEq, Eq)]
-struct ManagerIdentity {
+pub(super) struct ManagerIdentity {
     path: OwnedObjectPath,
     pid: u32,
     invocation: [u8; 16],
@@ -239,7 +241,7 @@ impl ManagerIdentity {
     }
 }
 
-fn observe_runtime() -> Result<ManagerIdentity, ConformanceError> {
+pub(super) fn observe_runtime() -> Result<ManagerIdentity, ConformanceError> {
     observe_within(MANAGER_WINDOW, read_runtime())
 }
 
@@ -364,14 +366,14 @@ fn require_active_invocation(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::super::fake_exchange::{ends, execution, runtime_child, Case, FakeExchange};
+    use super::super::released;
     use super::*;
     use crate::test_fixtures::{peer_connections, TestResult};
     use std::cell::Cell;
-    use std::io::BufRead as _;
     use std::os::unix::process::ExitStatusExt as _;
-    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::RecvTimeoutError;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     const PATH: &str = "/org/freedesktop/systemd1/unit/qualified";
     const ATTEMPT: [u8; 16] = [0x21; 16];
@@ -823,33 +825,6 @@ mod tests {
         );
     }
 
-    struct ChildGuard(Child);
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                self.0.kill().ok();
-            }
-            self.0.wait().ok();
-        }
-    }
-
-    fn runtime_child() -> TestResult<(ChildGuard, u32)> {
-        let mut child = ChildGuard(
-            Command::new("/bin/sh")
-                .args(["-c", "trap 'exit 0' TERM; printf 'ready\n'; read -r unused"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
-        let stdout = child.0.stdout.take().ok_or("missing child stdout")?;
-        let mut ready = String::new();
-        std::io::BufReader::new(stdout).read_line(&mut ready)?;
-        assert_eq!(ready, "ready\n");
-        let pid = child.0.id();
-        Ok((child, pid))
-    }
-
     fn installed_digest(pid: u32) -> TestResult<[u8; 32]> {
         Ok(*blake3::hash(&std::fs::read(format!("/proc/{pid}/exe"))?).as_bytes())
     }
@@ -970,6 +945,87 @@ mod tests {
             refusal("the staged runtime changed before interruption")
         );
         drop(child);
+        Ok(())
+    }
+
+    #[test]
+    fn the_staged_runtime_is_killed_after_its_release_and_the_exchange_reports_it() -> TestResult {
+        let case = Case::new(ATTEMPT)?;
+        let (child, pid) = runtime_child()?;
+        let digest = installed_digest(pid)?;
+        let child = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let fake = FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            assert!(ends(&watched));
+            Err(unavailable(GRANT))
+        });
+        let rows = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            (pid, digest),
+            observing(pid),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
+        )?;
+        assert_eq!(rows, report_lines(ATTEMPT, GRANT));
+        let status = child
+            .lock()
+            .map(|mut child| child.0.wait())
+            .ok()
+            .transpose()?;
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(rustix::process::Signal::KILL.as_raw())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_that_is_not_an_spx1_is_never_exchanged() -> TestResult {
+        let case = Case::new(ATTEMPT)?;
+        let exchanged = Arc::new(AtomicBool::new(false));
+        let witness = Arc::clone(&exchanged);
+        let fake = FakeExchange::running(move |_, _| {
+            witness.store(true, Ordering::Release);
+            Ok(execution(b"unused"))
+        });
+        let job = GuestExecuteJob {
+            evaluation: &case.evaluation,
+            spx1: b"not an spx1",
+        };
+        let failed = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &job,
+            &mut Cursor::new(Vec::new()),
+            (1, [0; 32]),
+            || Err(refused("unused")),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
+        );
+        assert!(failed.is_err());
+        assert!(!exchanged.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_without_the_staged_runtime_stops_before_the_exchange() -> TestResult {
+        let case = Case::new(ATTEMPT)?;
+        let fake = FakeExchange::running(|_, _| Ok(execution(b"unused")));
+        let failed = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            (std::process::id(), case.provider().manifest().binary_digest),
+            observe_runtime,
+            released::wait_for_adapter,
+        );
+        assert!(failed.is_err());
         Ok(())
     }
 }

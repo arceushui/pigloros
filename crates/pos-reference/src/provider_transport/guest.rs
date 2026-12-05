@@ -198,59 +198,7 @@ impl GuestProviderClient {
         })
     }
 
-    /// Run one SPX1 exchange. A `SandboxUnavailable` (SPE1 `11`) refusal
-    /// checked before `window` expires on `clock` can trigger a retry after
-    /// a pause. That retry can begin after the window ends.
-    ///
-    /// # Errors
-    /// [`GuestWaitError`]: a transport failure, or the last refusal once the window is over or
-    /// for any other refusal.
-    pub fn execute_when_open(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        grant: &GuestCommitment,
-        job: &GuestExecuteJob<'_>,
-        input: &mut (impl Read + Seek),
-        clock: &impl GuestClock,
-        window: Duration,
-    ) -> Result<GuestExecution, GuestWaitError> {
-        self.execute_observing_grant(admitted, grant, job, input, (clock, window), |_| {})
-    }
-
-    /// Execute as in [`Self::execute_when_open`] and notify `granted` after
-    /// authenticating AGR1, before sending EAI1. The notification must return
-    /// promptly so the exchange can proceed while an observer waits for release.
-    ///
-    /// # Errors
-    /// As [`Self::execute_when_open`].
-    pub fn execute_observing_grant(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        grant: &GuestCommitment,
-        job: &GuestExecuteJob<'_>,
-        input: &mut (impl Read + Seek),
-        wait: (&impl GuestClock, Duration),
-        granted: impl FnMut([u8; 32]),
-    ) -> Result<GuestExecution, GuestWaitError> {
-        let mut observer = GrantObserver(granted);
-        until_open(
-            || {
-                self.execute_staged(
-                    admitted,
-                    &grant.commitment,
-                    job,
-                    &mut *input,
-                    grant.watchdog,
-                    &mut observer,
-                )
-                .map(classify)
-            },
-            wait.0,
-            wait.1,
-        )
-    }
-
-    /// [`Self::execute_when_open`] reported as text: the lines of [`GuestExecution::report`], or
+    /// [`GuestExchange::execute_when_open`] reported as text: the lines of [`GuestExecution::report`], or
     /// the one `execute` line of an exchange that produced no execution.
     ///
     /// An execution whose records cannot be reported is the one line `execute unreportable`, which
@@ -288,24 +236,6 @@ impl GuestProviderClient {
             .synchronize_revocation(admitted, request_id, nonce, timeout)
     }
 
-    /// Send one SCQ1 and authenticate its SCY1.
-    ///
-    /// # Errors
-    /// [`GuestControlError`] for an unreachable provider, a refusal, or an
-    /// answer that fails authentication.
-    pub fn cancel(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        request: &SandboxCancelRequest,
-        bytes: &[u8],
-        accepted_spy1_digest: Option<[u8; 32]>,
-        timeout: Duration,
-    ) -> Result<AuthenticatedCancellation, GuestControlError> {
-        self.0
-            .cancel(admitted, request, bytes, accepted_spy1_digest, timeout)
-            .map_err(GuestControlError::from)
-    }
-
     /// Send one SRQ1 and authenticate its SRY1, recomputing the tuple when
     /// `accepted` is given.
     ///
@@ -322,6 +252,102 @@ impl GuestProviderClient {
     ) -> Result<AuthenticatedReconciliation, GuestControlError> {
         self.0
             .reconcile(admitted, request, bytes, accepted, timeout)
+            .map_err(GuestControlError::from)
+    }
+}
+
+/// The selector-side calls of one guest exchange, which a test can stand in for.
+///
+/// [`GuestProviderClient`] is the only implementation outside tests.
+pub trait GuestExchange {
+    /// Run one SPX1 exchange. A `SandboxUnavailable` (SPE1 `11`) refusal
+    /// checked before `window` expires on `clock` can trigger a retry after
+    /// a pause. That retry can begin after the window ends.
+    ///
+    /// # Errors
+    /// [`GuestWaitError`]: a transport failure, or the last refusal once the window is over or
+    /// for any other refusal.
+    fn execute_when_open(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        clock: &impl GuestClock,
+        window: Duration,
+    ) -> Result<GuestExecution, GuestWaitError> {
+        self.execute_observing_grant(admitted, grant, job, input, (clock, window), |_| {})
+    }
+
+    /// Execute as in [`Self::execute_when_open`] and notify `granted` after
+    /// authenticating AGR1, before sending EAI1. The notification must return
+    /// promptly so the exchange can proceed while an observer waits for release.
+    ///
+    /// # Errors
+    /// As [`Self::execute_when_open`].
+    fn execute_observing_grant(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        wait: (&impl GuestClock, Duration),
+        granted: impl FnMut([u8; 32]),
+    ) -> Result<GuestExecution, GuestWaitError>;
+
+    /// Send one SCQ1 and authenticate its SCY1.
+    ///
+    /// # Errors
+    /// [`GuestControlError`] for an unreachable provider, a refusal, or an
+    /// answer that fails authentication.
+    fn cancel(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request: &SandboxCancelRequest,
+        bytes: &[u8],
+        accepted_spy1_digest: Option<[u8; 32]>,
+        timeout: Duration,
+    ) -> Result<AuthenticatedCancellation, GuestControlError>;
+}
+
+impl GuestExchange for GuestProviderClient {
+    fn execute_observing_grant(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        grant: &GuestCommitment,
+        job: &GuestExecuteJob<'_>,
+        input: &mut (impl Read + Seek),
+        wait: (&impl GuestClock, Duration),
+        granted: impl FnMut([u8; 32]),
+    ) -> Result<GuestExecution, GuestWaitError> {
+        let mut observer = GrantObserver(granted);
+        until_open(
+            || {
+                self.execute_staged(
+                    admitted,
+                    &grant.commitment,
+                    job,
+                    &mut *input,
+                    grant.watchdog,
+                    &mut observer,
+                )
+                .map(classify)
+            },
+            wait.0,
+            wait.1,
+        )
+    }
+
+    fn cancel(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request: &SandboxCancelRequest,
+        bytes: &[u8],
+        accepted_spy1_digest: Option<[u8; 32]>,
+        timeout: Duration,
+    ) -> Result<AuthenticatedCancellation, GuestControlError> {
+        self.0
+            .cancel(admitted, request, bytes, accepted_spy1_digest, timeout)
             .map_err(GuestControlError::from)
     }
 }

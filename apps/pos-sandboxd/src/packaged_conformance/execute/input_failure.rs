@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExecuteJob, GuestExecution, GuestInstantClock, GuestProviderClient,
+    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution, GuestInstantClock,
 };
 use pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider;
 
@@ -32,7 +32,7 @@ impl Seek for WithheldInput<'_> {
 }
 
 pub(super) fn execute(
-    client: &GuestProviderClient,
+    client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
@@ -67,6 +67,9 @@ fn withheld_after_grant<T>(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::super::fake_exchange::{execution, Case, FakeExchange, TestResult};
     use super::*;
 
     #[test]
@@ -111,6 +114,61 @@ mod tests {
             input.read_to_end(&mut bytes).map(|_| bytes)
         })?;
         assert_eq!(bytes, b"all of it");
+        Ok(())
+    }
+
+    #[test]
+    fn the_exchange_loses_its_input_once_the_grant_is_authenticated() -> TestResult {
+        let case = Case::new([0x41; 16])?;
+        let seen = Arc::new(Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        let fake = FakeExchange::running(move |input, granted| {
+            let mut before = [0; 4];
+            input.read_exact(&mut before).ok();
+            granted([1; 32]);
+            let mut after = [0; 4];
+            let ended = input.read(&mut after).ok();
+            recorded
+                .lock()
+                .map(|mut seen| *seen = Some((before, ended)))
+                .ok();
+            Ok(execution(b"result"))
+        });
+        let executed = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            Cursor::new(b"staged".to_vec()),
+        )?;
+        assert_eq!(executed.spy1_bytes(), b"result");
+        assert_eq!(
+            seen.lock().map(|seen| *seen).ok().flatten(),
+            Some((*b"stag", Some(0)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_exchange_is_refused() -> TestResult {
+        let case = Case::new([0x41; 16])?;
+        let fake = FakeExchange::running(|_, _| {
+            Err(pos_reference::provider_transport::guest::GuestWaitError::Refused(None))
+        });
+        let failed = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            Cursor::new(Vec::new()),
+        );
+        assert_eq!(
+            failed.err().map(|error| error.to_string()),
+            Some(
+                "the provider exchange could not be set up: provider refused the execute: None"
+                    .to_owned()
+            )
+        );
         Ok(())
     }
 }

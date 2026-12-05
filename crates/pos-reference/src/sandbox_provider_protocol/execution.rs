@@ -363,6 +363,51 @@ impl SandboxExecuteRequest {
         })
     }
 
+    /// Canonical SPX1 bytes for `attempt_id` over filler authority, for tests of
+    /// code that reads only the request's attempt identity.
+    ///
+    /// # Errors
+    /// A zero `attempt_id`.
+    #[cfg(feature = "test-support")]
+    pub fn canonical_for_attempt_test(
+        attempt_id: [u8; 16],
+    ) -> Result<Vec<u8>, SandboxProviderProtocolError> {
+        let digest = [7; 32];
+        Self::for_selector(
+            RequestAuthority {
+                request_id: [1; 16],
+                apt1_digest: digest,
+                policy_epoch: 1,
+                nonce: [2; 16],
+            },
+            attempt_id,
+            ExecuteAuthority {
+                evr1_digest: digest,
+                cpf1_digest: digest,
+                cfb1_digest: digest,
+                fixture_contract_digest: digest,
+                fixture_digest: digest,
+                execution_profile_digest: digest,
+                lps1_digest: digest,
+                sim1_digest: digest,
+                apt1_digest: digest,
+                trs1_digest: digest,
+                rvs1_digest: digest,
+                spm1_digest: digest,
+                pcf1_digest: digest,
+                pcr1_digest: digest,
+                hcp1_digest: digest,
+            },
+            Vec::new(),
+            PayloadDescriptor {
+                byte_length: 1,
+                digest,
+            },
+            Vec::new(),
+        )
+        .and_then(|request| request.to_canonical_cbor())
+    }
+
     /// Encode exact canonical SPX1 bytes after revalidating every binding.
     pub(crate) fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxProviderProtocolError> {
         let unsigned = self.unsigned_value();

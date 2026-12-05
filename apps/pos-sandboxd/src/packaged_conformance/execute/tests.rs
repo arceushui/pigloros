@@ -134,3 +134,90 @@ fn the_clock_reads_seconds_since_the_epoch() {
     assert!(unix_seconds() > 1_700_000_000);
     assert!(unix_seconds() < 100_000_000_000);
 }
+
+mod signed {
+    use std::io::Cursor;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use super::super::fake_exchange::{
+        ends, execution, runtime_child, Case, ChildGuard, FakeExchange, TestResult,
+    };
+    use super::super::{refused, run_signed, SignedCase};
+    use crate::{MainProcess, TransientServiceUnitName};
+
+    fn run(
+        fake: &FakeExchange,
+        case: &Case,
+        action: SignedCase,
+        pid: u32,
+    ) -> Result<Vec<u8>, String> {
+        run_signed(
+            fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            Cursor::new(b"input".to_vec()),
+            action,
+            move |_: &TransientServiceUnitName, _: &AtomicBool| {
+                MainProcess::open(pid).map_err(refused)
+            },
+        )
+        .map(|executed| executed.spy1_bytes().to_vec())
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn the_plain_and_input_failure_cases_return_the_exchange_unchanged() -> TestResult {
+        let case = Case::new([0x51; 16])?;
+        let fake = FakeExchange::running(|_, granted| {
+            granted([2; 32]);
+            Ok(execution(b"plain"))
+        });
+        for action in [SignedCase::Run, SignedCase::FailInput] {
+            assert_eq!(run(&fake, &case, action, 1), Ok(b"plain".to_vec()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_signal_case_kills_the_released_adapter_through_its_process() -> TestResult {
+        let case = Case::new([0x51; 16])?;
+        let (child, pid) = runtime_child()?;
+        let child: Arc<Mutex<ChildGuard>> = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let fake = FakeExchange::running(move |_, granted| {
+            granted([3; 32]);
+            let ended = ends(&watched);
+            assert!(ended);
+            Ok(execution(b"killed"))
+        });
+        assert_eq!(
+            run(&fake, &case, SignedCase::SignalAdapter, pid),
+            Ok(b"killed".to_vec())
+        );
+        let status = child
+            .lock()
+            .map(|mut child| child.0.wait())
+            .ok()
+            .transpose()?;
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(rustix::process::Signal::KILL.as_raw())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_cancel_case_needs_an_authenticated_cancellation() -> TestResult {
+        let case = Case::new([0x51; 16])?;
+        let (_child, pid) = runtime_child()?;
+        let fake = FakeExchange::running(|_, granted| {
+            granted([4; 32]);
+            Ok(execution(b"not an spy1"))
+        });
+        assert!(run(&fake, &case, SignedCase::Cancel, pid).is_err());
+        Ok(())
+    }
+}

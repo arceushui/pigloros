@@ -7,7 +7,7 @@ use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExecuteJob, GuestExecution, GuestInstantClock, GuestProviderClient,
+    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution, GuestInstantClock,
 };
 use pos_reference::sandbox_provider_protocol::{AdmittedSandboxProvider, SandboxExecuteRequest};
 
@@ -21,11 +21,13 @@ const RELEASE_WINDOW: Duration = Duration::from_mins(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(super) fn execute<T: Send>(
-    client: &GuestProviderClient,
+    client: &(impl GuestExchange + Sync),
     admitted: &AdmittedSandboxProvider,
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
     input: &mut Cursor<Vec<u8>>,
+    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
+        + Send,
     effect: impl FnOnce(MainProcess, [u8; 16], [u8; 32]) -> Result<T, ConformanceError> + Send,
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
     let staged = SandboxExecuteRequest::from_canonical_cbor(job.spx1).map_err(refused)?;
@@ -39,7 +41,7 @@ pub(super) fn execute<T: Send>(
             let agr1_digest = authenticated_grant
                 .recv_timeout(EXECUTE_WINDOW.saturating_add(grant.watchdog))
                 .map_err(refused)?;
-            let process = wait_for_adapter(&unit, ended)?;
+            let process = wait(&unit, ended)?;
             effect(process, attempt_id, agr1_digest)
         });
         let execution = client.execute_observing_grant(
