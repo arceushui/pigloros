@@ -684,4 +684,66 @@ mod tests {
         assert!(optional_record(path, "ready1").is_err());
         Ok(())
     }
+
+    fn host_execution() -> GuestExecution {
+        GuestExecution::from_frames_for_test(
+            b"grant".to_vec(),
+            b"receipt".to_vec(),
+            b"result".to_vec(),
+            vec![b"first".to_vec(), b"second".to_vec()],
+        )
+    }
+
+    #[test]
+    fn the_received_response_is_the_execution_frames() {
+        let execution = host_execution();
+        let received = ReceivedResponse::of(&execution);
+        assert_eq!(received.grant, b"grant");
+        assert_eq!(received.receipt, b"receipt");
+        assert_eq!(received.result, b"result");
+        assert_eq!(received.audit, [b"first".to_vec(), b"second".to_vec()]);
+    }
+
+    #[test]
+    fn the_basis_is_the_admitted_provider_and_the_commitment() -> TestResult {
+        let (evaluation, selector) =
+            pos_reference::provider_admission::test_support::admitted_execution()
+                .map_err(|error| error.to_string())?;
+        let provider = selector.provider();
+        let commitment = pos_reference::provider_transport::guest::GuestProviderClient::commitment(
+            &selector,
+            &evaluation,
+            0,
+            1_800_000_000,
+        )?;
+        let execution = host_execution();
+        let namespaces = ProviderNamespaces::observe_process(std::process::id())?;
+        let basis = ProviderBasis::of(provider, &commitment, &execution, &namespaces);
+        assert_eq!(basis.agr1_digest, execution.agr1_digest());
+        assert_eq!(
+            basis.elm1_digest,
+            commitment.commitment.effective_limits_digest()
+        );
+        assert_eq!(basis.architecture, provider.host_profile().architecture);
+        assert_eq!(
+            basis.negative_probe_evidence,
+            provider.host_profile().negative_probe_evidence
+        );
+        assert_eq!(basis.public, provider.runtime_attestation_key());
+        assert_eq!(basis.namespaces.len(), 6);
+
+        let error = check(
+            provider,
+            &commitment,
+            &execution,
+            std::process::id(),
+            SignedCase::Run,
+        )
+        .err()
+        .map(|error| error.to_string());
+        assert!(
+            error.is_some_and(|text| text.starts_with("the provider exchange could not be set up"))
+        );
+        Ok(())
+    }
 }
