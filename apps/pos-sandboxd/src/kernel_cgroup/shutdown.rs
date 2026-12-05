@@ -196,8 +196,14 @@ impl BoundAttemptCgroup {
                 Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => {}
                 result => return result,
             }
-            drop(timeout(EMPTY_POLL, host.kill(unit_name.clone())).await);
-            let _rekilled = self.kill_all();
+            let diag_kill = timeout(EMPTY_POLL, host.kill(unit_name.clone())).await;
+            let rekilled = self.kill_all();
+            crate::report(&format!(
+                "diag rekill {} manager={:?} cgroup={:?}",
+                unit_name.as_str(),
+                diag_kill.as_ref().map(Result::is_ok),
+                rekilled
+            ));
             let _wake = timeout_at(deadline, sleep(EMPTY_POLL)).await;
         }
     }

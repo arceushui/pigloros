@@ -195,6 +195,10 @@ impl SystemdTransientUnitTransport {
             .stop_attempt_unit(&mut cgroup, shutdown, deadline)
             .await
             .map(drop);
+        if let Err(error) = &stopped {
+            crate::report(&format!("diag stop failed {error:?}"));
+            diag_dump(unit_name.as_str());
+        }
         stopped
     }
 
@@ -359,3 +363,51 @@ pub use tests::cases::{
     Fixture as TeardownFixture, ManagerCalls as TeardownManagerCalls, Reset as TeardownReset,
     Stop as TeardownStop,
 };
+
+fn diag_dump(unit: &str) {
+    let path = format!("/sys/fs/cgroup/system.slice/{unit}");
+    for name in ["cgroup.procs", "cgroup.events", "cgroup.type"] {
+        crate::report(&format!(
+            "diag {name}: {:?}",
+            std::fs::read_to_string(format!("{path}/{name}"))
+        ));
+    }
+    if let Ok(procs) = std::fs::read_to_string(format!("{path}/cgroup.procs")) {
+        for pid in procs.lines() {
+            for file in ["comm", "stat", "wchan", "cmdline"] {
+                crate::report(&format!(
+                    "diag pid {pid} {file}: {:?}",
+                    std::fs::read(format!("/proc/{pid}/{file}"))
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                ));
+            }
+            crate::report(&format!(
+                "diag pid {pid} status: {:?}",
+                std::fs::read_to_string(format!("/proc/{pid}/status")).map(|text| text
+                    .lines()
+                    .filter(|line| line.starts_with("State")
+                        || line.starts_with("Sig")
+                        || line.starts_with("PPid"))
+                    .collect::<Vec<_>>()
+                    .join("|"))
+            ));
+        }
+    }
+    for args in [
+        vec![
+            "show",
+            unit,
+            "-p",
+            "ActiveState,SubState,ControlPID,MainPID,Result,ExecStopPost,KillMode,NRestarts",
+        ],
+        vec!["list-jobs"],
+    ] {
+        crate::report(&format!(
+            "diag systemctl {args:?}: {:?}",
+            std::process::Command::new("/run/current-system/sw/bin/systemctl")
+                .args(&args)
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        ));
+    }
+}
