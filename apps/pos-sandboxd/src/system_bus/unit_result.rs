@@ -1300,6 +1300,59 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    async fn witness_with(
+        unit: UnitFixture,
+        clock: impl Fn() -> std::io::Result<u64>,
+    ) -> TestResult<Result<Option<crate::RunningTimeoutWitness>, SystemdUnitResultError>> {
+        let (_server, client) = peer_connections(|server| server.serve_at(UNIT_PATH, unit)).await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let properties = transport.attempt_properties(&started()?).await;
+        let witness = runtime_timeout::running_witness(properties, INVOCATION, clock).await;
+        Ok(witness)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_witness_records_the_clock_before_and_after_the_readings() -> TestResult {
+        let ticks = std::sync::atomic::AtomicU64::new(4);
+        let witness = witness_with(running(), || Ok(ticks.fetch_add(5, Ordering::SeqCst)))
+            .await??
+            .ok_or("no running proof returned")?;
+        assert_eq!(witness.started_at.get(), 4);
+        assert_eq!(witness.checked_at.get(), 9);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_witness_needs_a_usable_clock_and_proxy() -> TestResult {
+        let unusable = || Err(std::io::Error::other("no clock"));
+        assert!(matches!(
+            witness_with(running(), unusable).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        assert!(matches!(
+            witness_with(running(), || Ok(0)).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let second_fails = || match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(1),
+            _ => Err(std::io::Error::other("no clock")),
+        };
+        assert!(matches!(
+            witness_with(running(), second_fails).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        let missing = Err(zbus::Error::Failure("no proxy".to_owned()));
+        assert!(matches!(
+            runtime_timeout::running_witness(missing, INVOCATION, || Ok(1)).await,
+            Err(SystemdUnitResultError::Proxy(_))
+        ));
+        Ok(())
+    }
+
     fn assert_property(read: &Read, expected: &str) {
         assert!(
             matches!(read, Err(SystemdUnitResultError::PropertyRead { property, .. }) if *property == expected),

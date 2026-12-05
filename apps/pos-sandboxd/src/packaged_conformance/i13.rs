@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
+use std::future::Future;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::os::fd::AsFd;
@@ -16,7 +17,7 @@ use zbus::OwnedObjectPath;
 use zbus_systemd::systemd1::{ManagerProxy, ServiceProxy, UnitProxy};
 
 use super::{report_line, ConformanceError};
-use crate::{MainProcess, SystemdTransientUnitTransport};
+use crate::{MainProcess, SystemdTransientUnitTransport, SystemdTransientUnitTransportError};
 
 const OBSERVATION_LIMIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(10);
@@ -26,14 +27,50 @@ pub(super) async fn run(
     arguments: &[OsString],
     report: &mut (impl Write + Send),
 ) -> Result<(), ConformanceError> {
-    if !crate::QUALIFY_TERMINAL_EVIDENCE {
+    let collector = Collector {
+        connect: SystemdTransientUnitTransport::connect_system(),
+        input: Path::new("/proc/self/fd/3"),
+        output: io::stdin(),
+        limit: OBSERVATION_LIMIT,
+    };
+    run_with(
+        crate::QUALIFY_TERMINAL_EVIDENCE,
+        arguments,
+        report,
+        collector,
+    )
+    .await
+}
+
+/// What the collector process holds: the system bus, the provider-side ends of
+/// the stdio pipes and the time it observes for.
+struct Collector<'a, C, O> {
+    connect: C,
+    input: &'a Path,
+    output: O,
+    limit: Duration,
+}
+
+async fn run_with<C, O>(
+    qualified: bool,
+    arguments: &[OsString],
+    report: &mut (impl Write + Send),
+    collector: Collector<'_, C, O>,
+) -> Result<(), ConformanceError>
+where
+    C: Future<Output = Result<SystemdTransientUnitTransport, SystemdTransientUnitTransportError>>
+        + Send,
+    O: AsFd + Send + Sync,
+{
+    if !qualified {
         return Err(refused(
             "terminal-i13 requires a packaged qualification guest",
         ));
     }
     let (unit, launcher) = fixture_arguments(arguments)?;
-    let descriptors = FixtureDescriptors::open(launcher)?;
-    let (pid, stdio) = observe_stop_post(unit, &descriptors).await?;
+    let descriptors = FixtureDescriptors::open(launcher, collector.input, collector.output)?;
+    let transport = collector.connect.await.map_err(refused)?;
+    let (pid, stdio) = observe_stop_post(unit, &descriptors, &transport, collector.limit).await?;
     write_report(report, pid, stdio)
 }
 
@@ -56,35 +93,34 @@ fn fixture_unit(name: &str) -> bool {
         .is_some_and(|pid| pid.parse::<NonZeroU32>().is_ok())
 }
 
-struct FixtureDescriptors {
+struct FixtureDescriptors<O> {
     binary: Metadata,
     null: Metadata,
     input: Metadata,
-    output: io::Stdin,
+    output: O,
 }
 
-impl FixtureDescriptors {
-    fn open(launcher: &Path) -> io::Result<Self> {
+impl<O> FixtureDescriptors<O> {
+    /// The collector passes the two provider-side ends as `input` and `output`.
+    fn open(launcher: &Path, input: &Path, output: O) -> io::Result<Self> {
         Ok(Self {
             binary: fs::metadata(launcher)?,
             null: fs::metadata("/dev/null")?,
-            // The collector passes the two provider-side ends as fd 3 and fd 0.
-            input: fs::metadata("/proc/self/fd/3")?,
-            output: io::stdin(),
+            input: fs::metadata(input)?,
+            output,
         })
     }
 }
 
 async fn observe_stop_post(
     unit: &str,
-    descriptors: &FixtureDescriptors,
+    descriptors: &FixtureDescriptors<impl AsFd + Sync>,
+    transport: &SystemdTransientUnitTransport,
+    limit: Duration,
 ) -> Result<(NonZeroU32, StdioWitness), ConformanceError> {
-    let transport = SystemdTransientUnitTransport::connect_system()
-        .await
-        .map_err(refused)?;
     let connection = transport.connection();
     let manager = ManagerProxy::new(connection).await.map_err(refused)?;
-    let observation = tokio::time::timeout(OBSERVATION_LIMIT, async {
+    let observation = tokio::time::timeout(limit, async {
         let (witness, helper) =
             wait_for_helper(&manager, connection, unit, &descriptors.binary).await;
         let stdio = observe_stdio(&helper, descriptors)?;
@@ -156,7 +192,7 @@ struct StdioWitness {
 
 fn observe_stdio(
     helper: &MainProcess,
-    fixture: &FixtureDescriptors,
+    fixture: &FixtureDescriptors<impl AsFd>,
 ) -> Result<StdioWitness, ConformanceError> {
     let inherited = helper.qualification_stdio()?;
     let witness = check_stdio(&inherited, fixture)?;
@@ -169,7 +205,7 @@ fn observe_stdio(
 
 fn check_stdio(
     [stdin, stdout, stderr]: &[Metadata; 3],
-    fixture: &FixtureDescriptors,
+    fixture: &FixtureDescriptors<impl AsFd>,
 ) -> Result<StdioWitness, ConformanceError> {
     let input_inode = matching_input(stdin, &fixture.input)?;
     let output_inode = matching_pipe(stdout, &fixture.output)?;
@@ -308,9 +344,398 @@ fn refused(error: impl std::fmt::Display) -> ConformanceError {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zbus::fdo;
 
     use super::*;
+    use crate::test_fixtures::{peer_connections, TestResult};
+
+    const UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/piglor_i13";
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    struct Manager {
+        unit: String,
+        subscriptions: AtomicUsize,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl Manager {
+        fn subscribe(&self) {
+            self.subscriptions.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn get_unit(&self, name: &str) -> fdo::Result<OwnedObjectPath> {
+            if name == self.unit {
+                OwnedObjectPath::try_from(UNIT_PATH).map_err(|e| fdo::Error::Failed(e.to_string()))
+            } else {
+                Err(fdo::Error::UnknownObject(name.to_owned()))
+            }
+        }
+    }
+
+    struct Unit {
+        changing: bool,
+        reads: AtomicUsize,
+        sub_state: &'static str,
+        failing: Option<&'static str>,
+    }
+
+    impl Unit {
+        fn stopping() -> Self {
+            Self {
+                changing: false,
+                reads: AtomicUsize::new(0),
+                sub_state: "stop-post",
+                failing: None,
+            }
+        }
+
+        fn check(&self, property: &str) -> fdo::Result<()> {
+            if self.failing == Some(property) {
+                Err(fdo::Error::Failed(format!("{property} is unreadable")))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
+    impl Unit {
+        #[zbus(property, name = "ActiveState")]
+        fn active_state(&self) -> fdo::Result<String> {
+            self.check("ActiveState")
+                .map(|()| "deactivating".to_owned())
+        }
+
+        #[zbus(property, name = "SubState")]
+        fn sub_state(&self) -> fdo::Result<String> {
+            self.check("SubState").map(|()| self.sub_state.to_owned())
+        }
+
+        #[zbus(property, name = "InvocationID")]
+        fn invocation_id(&self) -> fdo::Result<Vec<u8>> {
+            self.check("InvocationID").map(|()| {
+                let read = self.reads.fetch_add(1, Ordering::SeqCst);
+                let fill = if self.changing {
+                    u8::try_from(read + 1).unwrap_or(u8::MAX)
+                } else {
+                    7
+                };
+                vec![fill; 16]
+            })
+        }
+    }
+
+    struct Service {
+        pid: u32,
+        result: &'static str,
+        code: i32,
+        status: i32,
+        failing: Option<&'static str>,
+    }
+
+    impl Service {
+        fn aborted(pid: u32) -> Self {
+            Self {
+                pid,
+                result: "exit-code",
+                code: 1,
+                status: ABORT_STATUS,
+                failing: None,
+            }
+        }
+
+        fn read<T>(&self, property: &str, value: T) -> fdo::Result<T> {
+            if self.failing == Some(property) {
+                Err(fdo::Error::Failed(format!("{property} is unreadable")))
+            } else {
+                Ok(value)
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Service")]
+    impl Service {
+        #[zbus(property, name = "ControlPID")]
+        fn control_pid(&self) -> fdo::Result<u32> {
+            self.read("ControlPID", self.pid)
+        }
+
+        #[zbus(property, name = "Result")]
+        fn result(&self) -> fdo::Result<String> {
+            self.read("Result", self.result.to_owned())
+        }
+
+        #[zbus(property, name = "ExecMainCode")]
+        fn exec_main_code(&self) -> fdo::Result<i32> {
+            self.read("ExecMainCode", self.code)
+        }
+
+        #[zbus(property, name = "ExecMainStatus")]
+        fn exec_main_status(&self) -> fdo::Result<i32> {
+            self.read("ExecMainStatus", self.status)
+        }
+    }
+
+    async fn peers(
+        name: &str,
+        unit: Unit,
+        service: Service,
+    ) -> TestResult<(zbus::Connection, zbus::Connection)> {
+        let manager = Manager {
+            unit: name.to_owned(),
+            subscriptions: AtomicUsize::new(0),
+        };
+        Ok(peer_connections(|server| {
+            server
+                .serve_at("/org/freedesktop/systemd1", manager)
+                .serve_at(UNIT_PATH, unit)
+                .serve_at(UNIT_PATH, service)
+        })
+        .await?)
+    }
+
+    async fn read(unit: Unit, service: Service) -> TestResult<Option<StopPost>> {
+        let (_server, client) = peers("piglor-i13-1.service", unit, service).await?;
+        let manager = ManagerProxy::new(&client).await?;
+        let observed = read_manager(&manager, &client, "piglor-i13-1.service").await;
+        Ok(observed)
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_helper_is_read_from_the_manager() -> TestResult {
+        let post = read(Unit::stopping(), Service::aborted(4242))
+            .await?
+            .ok_or("the aborted launcher was not read")?;
+        assert_eq!(post.path.as_str(), UNIT_PATH);
+        assert_eq!(post.pid, NonZeroU32::new(4242).ok_or("zero")?);
+        assert_eq!(post.invocation, [7; 16]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_or_unqualified_unit_is_not_a_stop_post_helper() -> TestResult {
+        for property in ["ActiveState", "SubState", "InvocationID"] {
+            let unit = Unit {
+                failing: Some(property),
+                ..Unit::stopping()
+            };
+            assert!(
+                read(unit, Service::aborted(4242)).await?.is_none(),
+                "{property}"
+            );
+        }
+        for property in ["ControlPID", "Result", "ExecMainCode", "ExecMainStatus"] {
+            let service = Service {
+                failing: Some(property),
+                ..Service::aborted(4242)
+            };
+            assert!(
+                read(Unit::stopping(), service).await?.is_none(),
+                "{property}"
+            );
+        }
+        let running = Unit {
+            sub_state: "running",
+            ..Unit::stopping()
+        };
+        assert!(read(running, Service::aborted(4242)).await?.is_none());
+        assert!(read(Unit::stopping(), Service::aborted(0)).await?.is_none());
+        let (_server, client) = peers(
+            "piglor-i13-1.service",
+            Unit::stopping(),
+            Service::aborted(4242),
+        )
+        .await?;
+        let manager = ManagerProxy::new(&client).await?;
+        assert!(read_manager(&manager, &client, "another.service")
+            .await
+            .is_none());
+        Ok(())
+    }
+
+    struct Helper(Child);
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    fn sleep_binary() -> TestResult<PathBuf> {
+        let path = std::env::var_os("PATH").ok_or("no PATH")?;
+        std::env::split_paths(&path)
+            .map(|directory| directory.join("sleep"))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| "no sleep binary".into())
+    }
+
+    struct Rig {
+        _server: zbus::Connection,
+        transport: SystemdTransientUnitTransport,
+        helper: Helper,
+        writer: io::PipeWriter,
+        output: OwnedFd,
+        inode: u64,
+    }
+
+    impl Rig {
+        async fn new(unit: Unit, stdout_to_pipe: bool) -> TestResult<Self> {
+            let (reader, writer) = io::pipe()?;
+            let stdout = if stdout_to_pipe {
+                Stdio::from(writer.try_clone()?)
+            } else {
+                Stdio::null()
+            };
+            let child = Command::new(sleep_binary()?)
+                .arg("30")
+                .stdin(reader.try_clone()?)
+                .stdout(stdout)
+                .stderr(Stdio::null())
+                .spawn()?;
+            let helper = Helper(child);
+            let name = format!("piglor-i13-{}.service", helper.0.id());
+            let (server, client) = peers(&name, unit, Service::aborted(helper.0.id())).await?;
+            let inode = fstat(&reader)?.st_ino;
+            let transport = SystemdTransientUnitTransport::from_connection(client).await?;
+            Ok(Self {
+                _server: server,
+                transport,
+                helper,
+                writer,
+                output: OwnedFd::from(reader),
+                inode,
+            })
+        }
+
+        fn unit_name(&self) -> String {
+            format!("piglor-i13-{}.service", self.helper.0.id())
+        }
+
+        async fn run(
+            self,
+            unit: String,
+            limit: Duration,
+        ) -> TestResult<(Result<(), ConformanceError>, String)> {
+            let arguments = [OsString::from(unit), sleep_binary()?.into_os_string()];
+            let input = PathBuf::from(format!("/proc/self/fd/{}", self.writer.as_raw_fd()));
+            let transport = self.transport;
+            let collector = Collector {
+                connect: async move { Ok(transport) },
+                input: &input,
+                output: self.output,
+                limit,
+            };
+            let mut report = Vec::new();
+            let result = run_with(true, &arguments, &mut report, collector).await;
+            Ok((result, String::from_utf8(report)?))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_helper_that_inherited_the_aborted_launcher_stdio_is_reported() -> TestResult {
+        let rig = Rig::new(Unit::stopping(), true).await?;
+        let (inode, pid) = (rig.inode, rig.helper.0.id());
+        let unit = rig.unit_name();
+        let (result, report) = rig.run(unit, LIMIT).await?;
+        result?;
+        assert_eq!(
+            report,
+            format!(
+                "i13\tverified\nlauncher-exit\t64\ncontrol-pid\t{pid}\n\
+                 stdin-pipe\t{inode}\t{inode}\nstdout-pipe\t{inode}\t{inode}\n\
+                 stderr\t/dev/null\nstdout-queue\t0\teagain\n"
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_helper_with_other_stdio_or_a_changing_unit_is_not_reported() -> TestResult {
+        let stdout = Rig::new(Unit::stopping(), false).await?;
+        let unit = stdout.unit_name();
+        assert!(stdout.run(unit, LIMIT).await?.0.is_err());
+        let changing = Unit {
+            changing: true,
+            ..Unit::stopping()
+        };
+        let changed = Rig::new(changing, true).await?;
+        let unit = changed.unit_name();
+        assert!(changed.run(unit, LIMIT).await?.0.is_err());
+        let mut queued = Rig::new(Unit::stopping(), true).await?;
+        queued.writer.write_all(b"x")?;
+        let unit = queued.unit_name();
+        assert!(queued.run(unit, LIMIT).await?.0.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unknown_helper_unit_times_out() -> TestResult {
+        let rig = Rig::new(Unit::stopping(), true).await?;
+        let (result, report) = rig
+            .run(
+                "piglor-i13-1.service".to_owned(),
+                Duration::from_millis(200),
+            )
+            .await?;
+        assert!(result.is_err());
+        assert!(report.is_empty());
+        Ok(())
+    }
+
+    async fn refusal(
+        qualified: bool,
+        arguments: &[&str],
+        input: &str,
+    ) -> TestResult<ConformanceError> {
+        let (output, _writer) = io::pipe()?;
+        let collector = Collector {
+            connect: std::future::ready(Err(SystemdTransientUnitTransportError::Connect(
+                zbus::Error::Failure("no bus".to_owned()),
+            ))),
+            input: Path::new(input),
+            output,
+            limit: LIMIT,
+        };
+        let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+        let result = run_with(qualified, &arguments, &mut Vec::new(), collector).await;
+        result
+            .err()
+            .ok_or_else(|| "the collector was not refused".into())
+    }
+
+    #[tokio::test]
+    async fn the_collector_refuses_what_it_cannot_observe() -> TestResult {
+        let arguments = ["piglor-i13-5.service", "/dev/null"];
+        let error = refusal(false, &arguments, "/dev/null").await?;
+        assert!(matches!(
+            error,
+            ConformanceError::Execute(ref message)
+                if message == "I13: terminal-i13 requires a packaged qualification guest"
+        ));
+        let error = refusal(true, &[], "/dev/null").await?;
+        assert!(matches!(
+            error,
+            ConformanceError::Execute(ref message)
+                if message == "I13: terminal-i13 needs the fixture unit and launcher path"
+        ));
+        let missing_launcher = ["piglor-i13-5.service", "/nonexistent-launcher"];
+        let error = refusal(true, &missing_launcher, "/dev/null").await?;
+        assert!(matches!(error, ConformanceError::Io(_)));
+        let error = refusal(true, &arguments, "/nonexistent-input").await?;
+        assert!(matches!(error, ConformanceError::Io(_)));
+        let error = refusal(true, &arguments, "/dev/null").await?;
+        assert!(matches!(
+            error,
+            ConformanceError::Execute(ref message) if message.starts_with("I13: ")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn only_fixture_unit_names_are_accepted() {
