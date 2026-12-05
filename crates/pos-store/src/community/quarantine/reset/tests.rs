@@ -1008,6 +1008,8 @@ fn unresolved_pass(head: Hash) -> Fallible<CommunityPassRecordV1> {
                 evidence_not_after_micros: HORIZON,
             },
             cbq1_digest: hash(84),
+            csb1_digest: hash(0x84),
+            cpv1_digest: hash(0x85),
             quote_maxima: [1, 2, 3],
             trace_rows: 2,
             members: Vec::new(),
