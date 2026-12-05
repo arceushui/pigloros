@@ -1,5 +1,6 @@
-//! The served Decision Preview routes (ADR-140 C3 test plan): the problem of
-//! every refusal, the request grammar, and both routes on the production
+//! The served Decision Preview routes.
+//!
+//! The problem of every refusal, the request grammar, and both routes on the production
 //! composition with the release and the seam installed-profile ports.
 
 use axum::{
@@ -388,7 +389,8 @@ async fn get_preview(app: &Router, preview_id: &str, actor: &str) -> TestResult<
 }
 
 /// The body of `request`.
-fn body_of(request: &PreviewRequestV1) -> Value {
+#[must_use]
+pub fn body_of(request: &PreviewRequestV1) -> Value {
     json!({
         "schema_version": 1,
         "scenario_room": revision_ref_json(&request.scenario_room),

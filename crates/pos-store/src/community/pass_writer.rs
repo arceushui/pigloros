@@ -168,8 +168,8 @@ pub struct CommunityReserveInputV1 {
     /// Its `prepared_input_set_digest` must be the identity of the pass
     /// facts' `[cmb1, cin1]` pairs, strictly ordered by member digest (3).
     pub request: CommunityReservationRequestInputV1,
-    /// What the pass record keeps beyond the CPR1: the quote and the digests
-    /// of its members (R8.1(7), R15.3(2)).
+    /// What the pass record keeps beyond the CPR1: the quote, scope binding
+    /// and provenance digests and the digests of its members.
     pub pass: CommunityReservePassFactsV1,
 }
 
@@ -179,6 +179,10 @@ pub struct CommunityReserveInputV1 {
 pub struct CommunityReservePassFactsV1 {
     /// `H(CBQ1)`, the pass quote.
     pub cbq1_digest: Hash,
+    /// `H(CSB1)`, the pass scope binding.
+    pub csb1_digest: Hash,
+    /// `H(CPV1)`, the pass host provenance.
+    pub cpv1_digest: Hash,
     /// The quote's maximum required nodes, edges and bytes.
     pub quote_maxima: [u64; 3],
     /// The trace rows held in the pass's entry: `n_due + 1` (R15.5).
@@ -374,6 +378,8 @@ impl MemoryCommunityDomainV1 {
                 reserved: CommunityReservedPassV1 {
                     reservation,
                     cbq1_digest: facts.cbq1_digest,
+                    csb1_digest: facts.csb1_digest,
+                    cpv1_digest: facts.cpv1_digest,
                     quote_maxima: facts.quote_maxima,
                     trace_rows: facts.trace_rows,
                     members: facts.members,

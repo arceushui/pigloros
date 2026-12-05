@@ -6099,25 +6099,6 @@ impl EventStore for MemoryStore {
         })
     }
 
-    fn append_consent_bounded(
-        &mut self,
-        timeline: TimelineId,
-        drafts: &[EventDraft],
-        permit: ConsentAppendPermit,
-        max_owned_events: u64,
-    ) -> Result<Option<Vec<Event>>, CoreError> {
-        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
-            store.append_bounded_with_boundary(
-                timeline,
-                drafts,
-                max_owned_events,
-                true,
-                Some(permit),
-                None,
-            )
-        })
-    }
-
     fn append_consent_revocation_bounded(
         &mut self,
         timeline: TimelineId,

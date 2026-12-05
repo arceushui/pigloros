@@ -15,7 +15,7 @@ use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactRedactionStateV1,
     ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityCommitOutcomeV1, AuthorityMutationPermitV1,
     AuthorityPersistenceBindingV1, AuthorityPersistenceErrorV1, AuthorityPersistencePortV1,
-    CapabilityGrantV1, CapabilityRevocationV1, ConsentAuthority, ConsentGrantedV1, CoreError,
+    CapabilityGrantV1, CapabilityRevocationV1, ConsentAuthority, ConsentGrantPolicyV1, CoreError,
     ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureKeyRoleV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Hash, PersistedAuthorityV1, PipelineAdmissionBasisV1,
     PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
@@ -781,10 +781,10 @@ fn evaluator_inputs_withhold_protected_committed_events() {
     let authority = ConsentAuthority::new();
     let token = authority.record_grant_on_timeline(
         session.timeline().id(),
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: fixture.actor,
             grantee_id: EntityId::new(),
-            purpose: "pipeline-protected-evidence".to_owned(),
+            purpose_digest: [0; 32],
             modalities: MODALITY_PERSONA,
             min_geo_resolution: 0,
             fork_permitted: false,

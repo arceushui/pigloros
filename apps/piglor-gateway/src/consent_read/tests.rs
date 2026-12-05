@@ -149,23 +149,34 @@ fn a_missing_registry_rejects_a_grant() -> TestResult {
 }
 
 #[test]
-fn only_events_that_decode_as_a_grant_are_verified() -> TestResult {
+fn only_events_of_the_grant_type_are_verified() -> TestResult {
     let owner = signer(OWNER, 1);
     let mut ledger = memory_ledger(&[&owner])?;
     let subject = EntityId::new();
     let note = ledger.append(&owner, subject, "world.note.v1", b"note".to_vec())?;
     let grant = append_grant(&mut ledger, &owner, subject, 2)?;
-    let mut opaque = note.clone();
-    opaque.event_type = Kind::new(GRANT);
     let mut retyped = grant.clone();
     retyped.event_type = Kind::new("world.note.v1");
 
     let calls = Cell::new(0);
     let verify = verifier(&ledger.store, ledger.timeline, &calls);
-    let events = vec![note, opaque, retyped, grant];
+    let events = vec![note, retyped, grant];
     let items = verified_history(events, Some(&ledger.registry), verify)?;
     assert_eq!(calls.get(), 1);
-    assert_eq!(grant_flags(&items), [false, false, false, true]);
+    assert_eq!(grant_flags(&items), [false, false, true]);
+    Ok(())
+}
+
+#[test]
+fn a_grant_typed_event_that_does_not_decode_is_an_integrity_failure() -> TestResult {
+    let owner = signer(OWNER, 1);
+    let mut ledger = memory_ledger(&[&owner])?;
+    let subject = EntityId::new();
+    let valid = append_grant(&mut ledger, &owner, subject, 1)?;
+    let opaque = ledger.append(&owner, subject, GRANT, b"not a grant".to_vec())?;
+    assert!(verified(&ledger, vec![valid.clone()]).is_ok());
+    assert!(is_rejected(&verified(&ledger, vec![opaque.clone()])));
+    assert!(is_rejected(&verified(&ledger, vec![valid, opaque])));
     Ok(())
 }
 
@@ -430,5 +441,36 @@ async fn a_revocation_after_a_verified_grant_fences_it() -> TestResult {
     );
     let fenced = authority.validate_on_timeline(timeline, &token, 2, 0);
     assert_eq!(fenced, Err(ConsentError::Revoked));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fresh_gateway_reloads_a_durable_grant_before_revoking_it() -> TestResult {
+    let owner = signer(OWNER, 1);
+    let mut ledger = memory_ledger(&[&owner])?;
+    let (subject, grantee) = (EntityId::new(), EntityId::new());
+    let payload = grant_payload(policy(subject, grantee, 1))?;
+    ledger.append(&owner, subject, GRANT, payload)?;
+    let timeline = ledger.timeline.to_string();
+    let gateway = Gateway::new(Box::new(ledger.store));
+    let revocation = |subject_id| ConsentRevokedV1 {
+        subject_id,
+        grantee_id: grantee,
+        grant_seq: 1,
+        fence_seq: 2,
+    };
+    let unknown = gateway
+        .issue_consent_revocation(&timeline, revocation(EntityId::new()))
+        .await;
+    assert!(matches!(
+        unknown,
+        Err(GatewayError::Store(CoreError::Storage(message)))
+            if message == "consent revocation did not name an active grant"
+    ));
+    let recorded = gateway
+        .issue_consent_revocation(&timeline, revocation(subject))
+        .await?;
+    assert_eq!(recorded.seq.as_u64(), 2);
+    drop(gateway);
     Ok(())
 }

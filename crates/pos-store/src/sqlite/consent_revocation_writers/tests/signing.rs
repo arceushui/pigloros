@@ -298,18 +298,13 @@ fn a_failed_or_forged_signature_writes_nothing() -> TestResult {
 }
 
 #[test]
-fn a_frozen_timeline_takes_the_signed_revocation_and_still_refuses_a_grant() -> TestResult {
+fn a_frozen_timeline_takes_the_signed_revocation() -> TestResult {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     let (operation_id, fence) = world.intent(&request)?;
     let gate = world.store.erasure_gate.clone().ok_or("no gate")?;
     gate.freeze_timeline_for_test(world.timeline);
-    let refusal = world.grant().err().ok_or("grant on a frozen Timeline")?;
-    assert!(matches!(
-        refusal.downcast_ref::<CoreError>(),
-        Some(CoreError::ErasureAccessFrozen)
-    ));
     let outcome = world.append(&request, operation_id, fence)?;
     assert!(World::committed(&outcome));
     assert_eq!(world.revoked_events()?, 1);

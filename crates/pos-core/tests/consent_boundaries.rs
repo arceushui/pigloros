@@ -1,9 +1,9 @@
 use pos_core::{
     clock::WallTime,
-    consent::{ConsentGate, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1},
+    consent::{ConsentGate, EVENT_TYPE_CONSENT_REVOKED_V1},
     event::{CanonicalBytes, Event, Kind, SchemaVersion},
-    ConsentAuthority, ConsentError, ConsentGrantedV1, ConsentRevokedV1, EntityId, EventId, Hash,
-    TimelineId,
+    ConsentAuthority, ConsentError, ConsentGrantPolicyV1, ConsentHistoryEntry, ConsentRevokedV1,
+    EntityId, EventId, Hash, TimelineId,
 };
 
 fn test_ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -30,11 +30,11 @@ fn event(event_type: &str, entity: EntityId, payload: CanonicalBytes, seq: u64) 
     }
 }
 
-fn grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn grant(subject_id: EntityId, grant_seq: u64) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id,
         grantee_id: EntityId::new(),
-        purpose: "public-consent-boundary".to_owned(),
+        purpose_digest: [3; 32],
         modalities: 0,
         min_geo_resolution: 0,
         fork_permitted: true,
@@ -59,22 +59,19 @@ fn durable_revocation_decode_and_timeline_fence_are_public_seams() {
     };
     let token = authority.record_grant_on_timeline(timeline, &durable_grant);
 
+    let revocation_event = event(
+        EVENT_TYPE_CONSENT_REVOKED_V1,
+        durable_revocation.subject_id,
+        test_ok(durable_revocation.encode()),
+        durable_revocation.fence_seq,
+    );
+
     authority
-        .restore_from_history(
+        .restore_from_history_entries(
             timeline,
             &[
-                event(
-                    EVENT_TYPE_CONSENT_GRANTED_V1,
-                    durable_grant.subject_id,
-                    test_ok(durable_grant.encode()),
-                    durable_grant.grant_seq,
-                ),
-                event(
-                    EVENT_TYPE_CONSENT_REVOKED_V1,
-                    durable_revocation.subject_id,
-                    test_ok(durable_revocation.encode()),
-                    durable_revocation.fence_seq,
-                ),
+                ConsentHistoryEntry::Grant(durable_grant),
+                ConsentHistoryEntry::Event(&revocation_event),
             ],
         )
         .unwrap_or_else(|error| {

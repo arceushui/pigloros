@@ -1,3 +1,4 @@
+#![cfg(feature = "test-support")]
 #![forbid(unsafe_code)]
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
