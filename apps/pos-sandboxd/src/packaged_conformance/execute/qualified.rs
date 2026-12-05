@@ -229,15 +229,7 @@ impl ExportedRecords {
     ) -> Result<AttemptEvidence, ConformanceError> {
         let run = || -> Result<AttemptEvidence, SandboxProviderProtocolError> {
             let termination = TerminationEvidence::from_systemd_canonical_cbor(&self.tme2)?;
-            if action == SignedCase::Cancel && !released_cancellation(&termination) {
-                return Err(SandboxProviderProtocolError::InconsistentFields);
-            }
-            if action == SignedCase::FailInput {
-                verify_input_failure(&termination)?;
-            }
-            if action == SignedCase::SignalAdapter && !released_signal(&termination) {
-                return Err(SandboxProviderProtocolError::InconsistentFields);
-            }
+            require_case(&termination, action)?;
             AttemptEvidence::verify(
                 RequestedConfigurationEvidence::from_systemd_canonical_cbor(&self.rqe1)?,
                 KernelObservationEvidence::from_canonical_cbor(&self.koe1)?,
@@ -293,6 +285,21 @@ impl ExportedRecords {
             release: self.release.as_deref(),
         }
     }
+}
+
+fn require_case(
+    termination: &TerminationEvidence,
+    action: SignedCase,
+) -> Result<(), SandboxProviderProtocolError> {
+    let consistent = match action {
+        SignedCase::Run => true,
+        SignedCase::FailInput => return verify_input_failure(termination),
+        SignedCase::Cancel => released_cancellation(termination),
+        SignedCase::SignalAdapter => released_signal(termination),
+    };
+    consistent
+        .then_some(())
+        .ok_or(SandboxProviderProtocolError::InconsistentFields)
 }
 
 fn released_cancellation(termination: &TerminationEvidence) -> bool {
@@ -631,6 +638,60 @@ mod tests {
         assert!(released_signal(killed.termination()));
         assert!(!released_signal(cancelled.termination()));
         assert!(!released_signal(crashed.termination()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_is_read_up_to_its_limit_and_no_further() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        assert_eq!(RECORD_LIMIT, 65_536);
+        let read_of = |length: u64| -> TestResult<io::Result<Vec<u8>>> {
+            std::fs::write(
+                directory.path().join("record"),
+                vec![0xa5; usize::try_from(length)?],
+            )?;
+            Ok(record(directory.path(), "record"))
+        };
+        assert_eq!(
+            read_of(RECORD_LIMIT - 1)?.ok().map(|bytes| bytes.len()),
+            Some(65_535)
+        );
+        assert_eq!(
+            read_of(RECORD_LIMIT)?.ok().map(|bytes| bytes.len()),
+            Some(65_536)
+        );
+        assert_eq!(
+            read_of(RECORD_LIMIT + 1)?.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_case_accepts_only_its_own_termination() -> TestResult {
+        let fixture = Fixture::new()?;
+        let input_failure = fixture.retained.records().termination();
+        let cancelled = AttemptRecords::released_cancelled_for_qualification_test()?;
+        let killed = AttemptRecords::released_signalled_for_qualification_test(9)?;
+        let cases = [
+            SignedCase::Run,
+            SignedCase::FailInput,
+            SignedCase::Cancel,
+            SignedCase::SignalAdapter,
+        ];
+        let accepted = |termination: &TerminationEvidence| {
+            cases.map(|action| require_case(termination, action).is_ok())
+        };
+        assert_eq!(accepted(input_failure), [true, true, false, false]);
+        assert_eq!(
+            accepted(cancelled.termination()),
+            [true, false, true, false]
+        );
+        assert_eq!(accepted(killed.termination()), [true, false, false, true]);
+        assert!(matches!(
+            require_case(input_failure, SignedCase::Cancel),
+            Err(SandboxProviderProtocolError::InconsistentFields)
+        ));
         Ok(())
     }
 

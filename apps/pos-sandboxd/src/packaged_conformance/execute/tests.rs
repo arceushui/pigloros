@@ -133,6 +133,20 @@ fn execute_stops_at_the_installation_that_is_not_there() -> TestResult {
 }
 
 #[test]
+fn each_signed_case_reports_its_own_marker() {
+    assert_eq!(
+        SignedCase::Cancel.report_marker(),
+        Some("cancel\tcancelled-and-cleaned")
+    );
+    assert_eq!(
+        SignedCase::SignalAdapter.report_marker(),
+        Some("signal\tadapter-killed")
+    );
+    assert_eq!(SignedCase::Run.report_marker(), None);
+    assert_eq!(SignedCase::FailInput.report_marker(), None);
+}
+
+#[test]
 fn the_clock_reads_seconds_since_the_epoch() {
     // 2023-11-14 is long past, and the value is seconds, not milliseconds.
     assert!(unix_seconds() > 1_700_000_000);
