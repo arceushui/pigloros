@@ -166,6 +166,18 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_that_has_exited_is_not_opened() -> TestResult {
+        let mut child = std::process::Command::new("true").spawn()?;
+        let pid = NonZeroU32::new(child.id()).ok_or("the child has no PID")?;
+        child.wait()?;
+        assert!(matches!(
+            MainProcess::open_terminal_helper(pid, &own_launcher()?),
+            Err(KernelObservationError::Pidfd(_) | KernelObservationError::Exited)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn a_helper_with_another_executable_is_not_opened() -> TestResult {
         let mut launcher = own_launcher()?;
         launcher.length += 1;

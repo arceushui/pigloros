@@ -1532,6 +1532,12 @@ async fn a_helper_lookup_passes_through_everything_but_a_deadline() -> TestResul
             .await,
         Err(TerminalCaptureError::Changed)
     ));
+    assert!(matches!(
+        owner
+            .on_helper(&mut wait, cutoff, Err(TerminalCaptureError::Deadline))
+            .await,
+        Err(TerminalCaptureError::Deadline)
+    ));
     Ok(())
 }
 

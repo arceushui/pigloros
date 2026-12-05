@@ -652,6 +652,14 @@ fn a_successor_must_chain_to_its_predecessor() -> TestResult {
     let (_, grant) = qualified_grant(None)?;
     let records = first.records();
     assert!(records.verify_successor(records.clone(), &grant).is_err());
+    let other = other_key();
+    assert!(
+        crate::attempt_records::response::authenticate_qualification(
+            first,
+            AdmittedRuntimeKey::new(KEY_ID, &other),
+        )
+        .is_err()
+    );
     Ok(())
 }
 
