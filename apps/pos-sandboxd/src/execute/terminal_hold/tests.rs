@@ -50,6 +50,15 @@ enum Finish {
     NetworkJoinStalls,
     NonzeroExit,
     Signalled,
+    UnpinFails,
+    CgroupStaysPopulated,
+}
+
+#[derive(Clone, Copy)]
+enum SettleFault {
+    None,
+    UnpinFails,
+    CgroupStaysPopulated,
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +151,7 @@ struct FinishScenario {
     processes: ProcessObservation,
     capture: CaptureObservation,
     network: NetworkObservation,
+    settle: SettleFault,
 }
 
 impl FinishScenario {
@@ -155,6 +165,7 @@ impl FinishScenario {
         processes: ProcessObservation::RetirePayload { await_stop: false },
         capture: CaptureObservation::None,
         network: NetworkObservation::None,
+        settle: SettleFault::None,
     };
 
     const fn for_late_finish(finish: Finish) -> Self {
@@ -197,6 +208,14 @@ impl FinishScenario {
             },
             Finish::Signalled => Self {
                 service: ServiceMode::Signalled,
+                ..Self::STANDARD
+            },
+            Finish::UnpinFails => Self {
+                settle: SettleFault::UnpinFails,
+                ..Self::STANDARD
+            },
+            Finish::CgroupStaysPopulated => Self {
+                settle: SettleFault::CgroupStaysPopulated,
                 ..Self::STANDARD
             },
             _ => Self::STANDARD,
@@ -448,7 +467,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         channels,
     };
     let seconds = Duration::from_secs;
-    let cleanup = CleanupBudget::new(GRACE, seconds(7), seconds(8), seconds(9), LIMIT)?;
+    let cleanup = CleanupBudget::new(grace_of(finish), seconds(7), seconds(8), seconds(9), LIMIT)?;
     let started_at = Instant::now();
     let (execution, stop_seen, observation) = tokio::join!(
         Box::pin(manager.settle_release(Ok(released), release, cleanup)),
@@ -480,6 +499,14 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     })
 }
 
+fn grace_of(finish: Finish) -> Duration {
+    if matches!(finish, Finish::CgroupStaysPopulated) {
+        Duration::from_millis(1_500)
+    } else {
+        GRACE
+    }
+}
+
 fn call_limit(finish: Finish) -> Duration {
     if matches!(finish, Finish::WatchdogKillStalls) {
         Duration::from_secs(10)
@@ -508,7 +535,7 @@ async fn fixture_for(
     scenario: FinishScenario,
     settled_invocation: [u8; 16],
 ) -> TestResult<TerminalFixture> {
-    let fixture = match scenario.fixture {
+    let mut fixture = match scenario.fixture {
         FixtureMode::Standard => {
             terminal_fixture(settled_invocation, scenario.service.runtime_timeout()).await?
         }
@@ -524,6 +551,11 @@ async fn fixture_for(
             terminal_fixture_without_payload_pidfd(settled_invocation).await?
         }
     };
+    match scenario.settle {
+        SettleFault::None => {}
+        SettleFault::UnpinFails => fixture.processes.fail_unpin(),
+        SettleFault::CgroupStaysPopulated => fixture.processes.keep_cgroup_populated(),
+    }
     if scenario.hide_stop_post_helper {
         fixture.processes.hide_stop_post_helper();
     }
@@ -1377,6 +1409,156 @@ async fn an_owner_without_a_released_invocation_cannot_observe_the_payload() -> 
     assert!(matches!(
         owner.main_running(),
         Err(TerminalCaptureError::ReleasedInvocation)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_unpin_fails_the_settlement_and_keeps_the_release_evidence() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::UnpinFails, INVOCATION)).await?;
+    let Err(failure) = run.execution else {
+        return Err("a failed unpin cannot produce terminal evidence".into());
+    };
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not fail the settlement".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::Unpin(_))
+    ));
+    assert!(failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal()
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cgroup_that_never_empties_fails_the_settlement_at_its_deadline() -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::CgroupStaysPopulated, INVOCATION)).await?;
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err("a populated cgroup cannot produce terminal evidence".into());
+    };
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not fail the settlement".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::Deadline)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_helper_that_cannot_be_captured_is_not_retired_or_timed() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let now = Instant::now();
+    let deadlines = TerminalDeadlines::bounded(now, budget()?, now + LIMIT);
+    let helper = manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, now + LIMIT)
+        .await?
+        .ok_or("the helper was not observed")?;
+    std::fs::remove_file(processes.cgroup_file("pids.events.local"))?;
+    assert!(matches!(
+        capture_helper(helper, deadlines).await,
+        Err(TerminalCaptureError::Cgroup(_))
+    ));
+    assert!(processes.helper_is_running()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let cutoff = Instant::now() + LIMIT;
+    let capture = manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await?
+        .ok_or("the helper was not observed")?
+        .capture(cutoff)
+        .await?
+        .retire(cutoff)
+        .await?;
+    let settled = crate::SystemdUnitResultObservation::for_test(&started, "timeout", 0, 0)?;
+    let at = std::num::NonZeroU64::MIN;
+    let running = crate::RunningTimeoutWitness {
+        started_at: at,
+        checked_at: at,
+    };
+    assert!(matches!(
+        timeout_proof(&capture, &settled, Some(running)),
+        Err(TerminalCaptureError::TimeoutProof)
+    ));
+    let success = crate::SystemdUnitResultObservation::for_test(&started, "success", 1, 0)?;
+    assert!(matches!(
+        timeout_proof(&capture, &success, Some(running)),
+        Ok(None)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_helper_lookup_passes_through_everything_but_a_deadline() -> TestResult {
+    let mut fixture = terminal_fixture(INVOCATION, false).await?;
+    let cancel = AttemptCancel::new();
+    let mut owner = owner_of(&mut fixture, &cancel)?;
+    let mut wait = HelperWait::default();
+    let cutoff = Instant::now() + LIMIT;
+    assert!(matches!(
+        owner.on_helper(&mut wait, cutoff, Ok(None)).await,
+        Ok(None)
+    ));
+    assert!(matches!(
+        owner
+            .on_helper(&mut wait, cutoff, Err(TerminalCaptureError::Changed))
+            .await,
+        Err(TerminalCaptureError::Changed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let helper = manager
+        .terminal_helper(
+            &started,
+            &cgroup,
+            &attempt,
+            &release,
+            Instant::now() + LIMIT,
+        )
+        .await?
+        .ok_or("the helper was not observed")?;
+    assert!(matches!(
+        capture_helper(helper, exhausted()?).await,
+        Err(TerminalCaptureError::Deadline)
     ));
     Ok(())
 }

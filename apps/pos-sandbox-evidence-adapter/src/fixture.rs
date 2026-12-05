@@ -176,7 +176,10 @@ fn apply_orphan_fixture(
     attempt: &CaseAttempt,
     require_child: bool,
 ) -> Result<After, AdapterRunError> {
-    let child = leave_own_orphan(attempt);
+    orphan_outcome(leave_own_orphan(attempt), require_child)
+}
+
+const fn orphan_outcome(child: Option<u32>, require_child: bool) -> Result<After, AdapterRunError> {
     if require_child && child.is_none() {
         Err(AdapterRunError::Escaped)
     } else {
@@ -351,4 +354,23 @@ pub fn exhaust_memory(bytes: u64) -> u64 {
         .collect();
     std::hint::black_box(&held);
     held.iter().map(|chunk| chunk.len() as u64).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_straggler_needs_its_child_and_an_orphan_does_not() {
+        assert_eq!(orphan_outcome(None, true), Err(AdapterRunError::Escaped));
+        assert_eq!(orphan_outcome(None, false), Ok(After::Report));
+        assert_eq!(orphan_outcome(Some(7), true), Ok(After::Report));
+        assert_eq!(orphan_outcome(Some(7), false), Ok(After::Report));
+    }
+
+    #[test]
+    fn a_second_stop_handler_cannot_be_installed() {
+        assert!(ctrlc::set_handler(|| {}).is_ok());
+        assert_eq!(wait_for_terminal_stop(), Err(AdapterRunError::Escaped));
+    }
 }

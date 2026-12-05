@@ -205,10 +205,12 @@ impl ProviderNamespaces {
     #[cfg(feature = "test-support")]
     pub(crate) fn observe_process(pid: u32) -> Result<Self, KernelObservationError> {
         let process = ProcessAnchor::open(PROC_PATHS.proc, pid)?;
-        alive(process.pidfd.as_fd())?;
-        let namespaces = NamespaceSet::read(process.procdir.as_fd())?;
-        alive(process.pidfd.as_fd())?;
-        Ok(Self(namespaces))
+        while_alive(
+            process.pidfd.as_fd(),
+            || NamespaceSet::read(process.procdir.as_fd()),
+            |error| error,
+        )
+        .map(Self)
     }
 
     /// Observe the provider's namespaces through `/proc/self`.
@@ -1060,23 +1062,12 @@ impl MainProcess {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn catches_termination(&self) -> std::io::Result<bool> {
-        use std::io::Error;
-
-        let pidfd = self.anchor.pidfd.as_fd();
-        alive(pidfd).map_err(Error::other)?;
-        let mut status = String::new();
-        let count = openat(self.anchor.procdir.as_fd(), "status", READ, Mode::empty())
-            .map(File::from)?
-            .take(16_385)
-            .read_to_string(&mut status)?;
-        alive(pidfd).map_err(Error::other)?;
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix("SigCgt:"))
-            .filter(|_| count <= 16_384)
-            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-            .map(|mask| mask & 0x4000 != 0)
-            .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+        let procdir = self.anchor.procdir.as_fd();
+        while_alive(
+            self.anchor.pidfd.as_fd(),
+            || open_proc(procdir, "status", READ).and_then(sigterm_caught),
+            std::io::Error::other,
+        )
     }
 
     /// Read a qualification helper's stdio identities while its pidfd stays live.
@@ -1085,19 +1076,22 @@ impl MainProcess {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn qualification_stdio(&self) -> std::io::Result<[std::fs::Metadata; 3]> {
-        let pidfd = self.anchor.pidfd.as_fd();
         let procdir = self.anchor.procdir.as_fd();
-        alive(pidfd).map_err(std::io::Error::other)?;
+        // O_PATH observes the target inode without creating a new pipe writer.
         let metadata = |path| {
-            // O_PATH observes the target inode without creating a new pipe writer.
-            openat(procdir, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
-                .map(File::from)?
-                .metadata()
+            open_proc(procdir, path, OFlags::PATH | OFlags::CLOEXEC)
+                .and_then(|file| file.metadata())
         };
-        let entries = [metadata("fd/0")?, metadata("fd/1")?, metadata("fd/2")?];
-        alive(pidfd)
-            .map_err(std::io::Error::other)
-            .map(|()| entries)
+        while_alive(
+            self.anchor.pidfd.as_fd(),
+            || {
+                let [stdin, stdout, stderr] = ["fd/0", "fd/1", "fd/2"].map(metadata);
+                stdin.and_then(|stdin| {
+                    stdout.and_then(|stdout| stderr.map(|stderr| [stdin, stdout, stderr]))
+                })
+            },
+            std::io::Error::other,
+        )
     }
 
     /// Signal a verified qualification process through its retained pidfd.
@@ -1106,10 +1100,61 @@ impl MainProcess {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn signal_qualification_kill(&self) -> std::io::Result<()> {
-        alive(self.anchor.pidfd.as_fd()).map_err(std::io::Error::other)?;
-        rustix::process::pidfd_send_signal(&self.anchor.pidfd, rustix::process::Signal::KILL)
-            .map_err(Into::into)
+        alive(self.anchor.pidfd.as_fd())
+            .map_err(std::io::Error::other)
+            .and_then(|()| {
+                rustix::process::pidfd_send_signal(
+                    &self.anchor.pidfd,
+                    rustix::process::Signal::KILL,
+                )
+                .map_err(Into::into)
+            })
     }
+}
+
+/// `read` with the process proven alive immediately before and after it.
+#[cfg(feature = "test-support")]
+fn while_alive<T, E>(
+    pidfd: BorrowedFd<'_>,
+    read: impl FnOnce() -> Result<T, E>,
+    refuse: impl Fn(KernelObservationError) -> E,
+) -> Result<T, E> {
+    alive(pidfd).map_err(&refuse)?;
+    let value = read()?;
+    alive(pidfd).map_err(&refuse)?;
+    Ok(value)
+}
+
+/// Open `path` beneath a process directory.
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn open_proc(procdir: BorrowedFd<'_>, path: &str, flags: OFlags) -> std::io::Result<File> {
+    openat(procdir, path, flags, Mode::empty())
+        .map(File::from)
+        .map_err(std::io::Error::from)
+}
+
+/// Whether a `/proc/<pid>/status` caught `SIGTERM`.
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn sigterm_caught(mut status: impl Read) -> std::io::Result<bool> {
+    let mut text = String::new();
+    status
+        .by_ref()
+        .take(16_385)
+        .read_to_string(&mut text)
+        .and_then(|count| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("SigCgt:"))
+                .filter(|_| count <= 16_384)
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .map(|mask| mask & 0x4000 != 0)
+                .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+        })
 }
 
 /// The mount ID and capacity of a held `/work` handle.
