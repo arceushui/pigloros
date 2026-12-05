@@ -586,7 +586,7 @@ impl GuestExecution {
     /// # Errors
     /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
     pub fn report(&mut self) -> Result<Vec<String>, GuestReportError> {
-        self.report_rows(false)
+        self.report_rows(historical_outcome_lines)
     }
 
     /// The report of a qualification run: [`Self::report`] with the attempt identity row and
@@ -595,16 +595,19 @@ impl GuestExecution {
     /// # Errors
     /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
     pub fn qualified_report(&mut self) -> Result<Vec<String>, GuestReportError> {
-        self.report_rows(true)
+        self.report_rows(qualified_outcome_lines)
     }
 
-    fn report_rows(&mut self, qualified: bool) -> Result<Vec<String>, GuestReportError> {
+    fn report_rows(
+        &mut self,
+        format_outcome: fn(&SandboxProviderResult, &SandboxProviderReceipt) -> Vec<String>,
+    ) -> Result<Vec<String>, GuestReportError> {
         let result =
             SandboxProviderResult::from_canonical_cbor(self.spy1_bytes()).map_err(unreportable)?;
         let receipt =
             SandboxProviderReceipt::from_canonical_cbor(self.spr1_bytes()).map_err(unreportable)?;
         let mut lines = vec!["execute\texecuted".to_owned()];
-        lines.extend(outcome_lines(&result, &receipt, qualified));
+        lines.extend(format_outcome(&result, &receipt));
         lines.extend(raw_lines(self));
         lines.extend(self.output_line()?);
         Ok(lines)
@@ -664,13 +667,31 @@ fn presence(digest: Option<&[u8; 32]>) -> &'static str {
     digest.map_or("absent", |_| "present")
 }
 
+fn historical_outcome_lines(
+    result: &SandboxProviderResult,
+    receipt: &SandboxProviderReceipt,
+) -> Vec<String> {
+    outcome_lines(result, receipt, None, "tme1")
+}
+
+fn qualified_outcome_lines(
+    result: &SandboxProviderResult,
+    receipt: &SandboxProviderReceipt,
+) -> Vec<String> {
+    outcome_lines(
+        result,
+        receipt,
+        Some(format!("attempt\t{}", lower_hex(&result.attempt_id))),
+        "termination",
+    )
+}
+
 fn outcome_lines(
     result: &SandboxProviderResult,
     receipt: &SandboxProviderReceipt,
-    qualified: bool,
+    attempt: Option<String>,
+    termination: &str,
 ) -> Vec<String> {
-    let attempt = qualified.then(|| format!("attempt\t{}", lower_hex(&result.attempt_id)));
-    let termination = if qualified { "termination" } else { "tme1" };
     let mut lines = vec![format!("outcome\t{:?}", result.outcome)];
     lines.extend(attempt);
     lines.extend([
