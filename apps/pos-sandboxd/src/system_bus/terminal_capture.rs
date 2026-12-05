@@ -140,11 +140,11 @@ impl VerifiedTerminalHelper {
         let (terminal, work_after) =
             read_terminal_events(Arc::clone(&self.kernel), observation, cutoff).await?;
         self.recheck(cutoff).await?;
-        let checked_at = checked_at()?;
+        let checked_at = checked_from(crate::launcher::clock::monotonic_ns());
         let kernel = self.kernel;
         let verified = Arc::clone(&kernel);
-        kernel_read(cutoff, move || verified.check(observation)).await?;
-        Ok(TerminalSnapshot {
+        let checked = kernel_read(cutoff, move || verified.check(observation)).await;
+        checked.and(checked_at).map(|checked_at| TerminalSnapshot {
             terminal,
             work_after,
             observation,
@@ -195,21 +195,23 @@ impl TerminalSnapshot {
             return Err(TerminalCaptureError::Deadline);
         }
         self.kernel.helper.retire_helper()?;
-        let retired_at = by(cutoff, async {
+        let waited = by(cutoff, async {
             self.kernel
                 .helper
                 .wait_for_helper_exit()
                 .await
                 .map(|()| Instant::now())
         })
-        .await??;
-        Ok(RetiredTerminalSnapshot {
-            terminal: self.terminal,
-            work_after: self.work_after,
-            stop_post: self.observation,
-            checked_at: self.checked_at,
-            retired_at,
-        })
+        .await;
+        waited
+            .and_then(|retired_at| retired_at.map_err(Into::into))
+            .map(|retired_at| RetiredTerminalSnapshot {
+                terminal: self.terminal,
+                work_after: self.work_after,
+                stop_post: self.observation,
+                checked_at: self.checked_at,
+                retired_at,
+            })
     }
 }
 
@@ -225,8 +227,18 @@ pub(crate) async fn prove_empty(
     original: &BoundAttemptCgroup,
     cutoff: Instant,
 ) -> Result<(), TerminalCaptureError> {
-    let cgroup = original.retain_for_observation()?;
-    by(cutoff, poll_empty(cgroup, cutoff)).await?
+    prove_retained_empty(
+        original.retain_for_observation().map_err(Into::into),
+        cutoff,
+    )
+    .await
+}
+
+async fn prove_retained_empty(
+    retained: Result<BoundAttemptCgroup, TerminalCaptureError>,
+    cutoff: Instant,
+) -> Result<(), TerminalCaptureError> {
+    by(cutoff, poll_empty(retained?, cutoff)).await?
 }
 
 async fn poll_empty(
@@ -264,8 +276,8 @@ async fn read_terminal_events(
     .await
 }
 
-fn checked_at() -> Result<NonZeroU64, TerminalCaptureError> {
-    crate::launcher::clock::monotonic_ns()
+fn checked_from(clock: std::io::Result<u64>) -> Result<NonZeroU64, TerminalCaptureError> {
+    clock
         .and_then(|time| {
             NonZeroU64::new(time).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
         })
@@ -298,8 +310,8 @@ impl SystemdTransientUnitTransport {
             observation,
             kernel,
         };
-        verified.recheck(cutoff).await?;
-        Ok(Some(verified))
+        let rechecked = verified.recheck(cutoff).await;
+        rechecked.map(|()| Some(verified))
     }
 
     async fn exited_stop_post(
@@ -333,7 +345,7 @@ fn verify_release<'a>(
         .released_observation()
         .ok_or(TerminalCaptureError::ReleasedInvocation)?;
     let invocation = released.observation().invocation_id();
-    if same_invocation(released, cgroup, started, attempt)? {
+    if same_invocation(released, cgroup, cgroup.identity(), started, attempt)? {
         Ok((released, invocation))
     } else {
         Err(TerminalCaptureError::ReleasedInvocation)
@@ -343,11 +355,11 @@ fn verify_release<'a>(
 fn same_invocation(
     released: &ObservedUnit,
     cgroup: &BoundAttemptCgroup,
+    (device, inode): (u64, u64),
     started: &SystemdVerifiedStart,
     attempt: &AdmittedAttempt,
 ) -> Result<bool, TerminalCaptureError> {
     let original = released.observation();
-    let (device, inode) = cgroup.identity();
     Ok(Some(original.invocation_id()) == cgroup.invocation_id()
         && original.cgroup() == KernelIdentity::of(device, inode)?
         && started.unit_name() == attempt.unit_name())
@@ -378,13 +390,33 @@ async fn open_helper_once(
     observation: SystemdStopPostObservation,
     cutoff: Instant,
 ) -> Result<Arc<TerminalKernel>, TerminalCaptureError> {
-    let cgroup = cgroup.retain_for_observation()?;
-    let work = released
-        .work()
-        .map(File::try_clone)
+    open_retained(
+        cgroup.retain_for_observation().map_err(Into::into),
+        retain_work(released.work(), File::try_clone),
+        attempt.launcher().clone(),
+        observation,
+        cutoff,
+    )
+    .await
+}
+
+fn retain_work(
+    work: Option<&File>,
+    clone: impl Fn(&File) -> std::io::Result<File>,
+) -> Result<Option<File>, TerminalCaptureError> {
+    work.map(clone)
         .transpose()
-        .map_err(TerminalCaptureError::RetainWork)?;
-    let launcher = attempt.launcher().clone();
+        .map_err(TerminalCaptureError::RetainWork)
+}
+
+async fn open_retained(
+    cgroup: Result<BoundAttemptCgroup, TerminalCaptureError>,
+    work: Result<Option<File>, TerminalCaptureError>,
+    launcher: LauncherFacts,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<Arc<TerminalKernel>, TerminalCaptureError> {
+    let (cgroup, work) = (cgroup?, work?);
     kernel_read(cutoff, move || {
         let helper = MainProcess::open_terminal_helper(observation.control_pid, &launcher)?;
         cgroup.require_sole_process(observation.control_pid)?;

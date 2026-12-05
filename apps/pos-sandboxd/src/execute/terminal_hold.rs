@@ -445,9 +445,7 @@ impl SystemdTransientUnitTransport {
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
         prove_empty(cgroup, settle_by).await?;
-        let network = by(settle_by, &mut workers.network)
-            .await?
-            .map_err(TerminalCaptureError::Observer)??;
+        let network = joined_network(settle_by, &mut workers.network).await?;
         workers.ended.send_replace(Some(ended_cleanly(
             network.main_process_kill,
             watchdog_kill,
@@ -488,7 +486,9 @@ impl SystemdTransientUnitTransport {
             return Err(TerminalCaptureError::Changed);
         }
         let proof = timeout_proof(&capture, &service, witness.running_timeout)?;
-        by(settle_by, self.unpin(started.unit_name())).await??;
+        by(settle_by, self.unpin(started.unit_name()))
+            .await
+            .and_then(|unpinned| unpinned.map_err(Into::into))?;
         let resources = TerminalResources::new(
             Ok(capture.terminal),
             capture.work_after.map(Ok),
@@ -496,14 +496,15 @@ impl SystemdTransientUnitTransport {
             Ok(()),
         )
         .with_timeout_proof(proof);
-        let adapter = adapter.map_err(TerminalCaptureError::Observer)?;
-        Ok(SettledTerminalHold {
-            terminal: resources,
-            network: network.evidence,
-            adapter,
-            main_process_kill: network.main_process_kill,
-            watchdog_kill,
-        })
+        adapter
+            .map_err(TerminalCaptureError::Observer)
+            .map(|adapter| SettledTerminalHold {
+                terminal: resources,
+                network: network.evidence,
+                adapter,
+                main_process_kill: network.main_process_kill,
+                watchdog_kill,
+            })
     }
 }
 
@@ -821,9 +822,22 @@ async fn capture_helper(
     let cutoff = deadlines
         .capture_cutoff(Instant::now())
         .ok_or(TerminalCaptureError::Deadline)?;
-    let snapshot = helper.capture(cutoff).await?;
-    let capture = snapshot.retire(cutoff).await?;
-    Ok((capture, cutoff))
+    let captured = helper.capture(cutoff).await;
+    let retired = match captured {
+        Ok(snapshot) => snapshot.retire(cutoff).await,
+        Err(error) => Err(error),
+    };
+    retired.map(|capture| (capture, cutoff))
+}
+
+async fn joined_network(
+    cutoff: Instant,
+    task: &mut tokio::task::JoinHandle<Result<TerminalNetworkResult, crate::ServeError>>,
+) -> Result<TerminalNetworkResult, TerminalCaptureError> {
+    by(cutoff, task)
+        .await
+        .and_then(|joined| joined.map_err(TerminalCaptureError::Observer))
+        .and_then(|served| served.map_err(Into::into))
 }
 
 async fn poll_pending<T>(operation: &mut Option<Pending<'_, T>>) -> T {
