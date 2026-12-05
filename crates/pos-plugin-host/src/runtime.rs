@@ -22,10 +22,10 @@ use wasmtime::Trap;
 
 use crate::lift::widen;
 
-/// Exact Wasmtime release proposed by ADR-061 revision 15, amending decision 2.
+/// Exact Wasmtime release of the worker.
 ///
 /// A new pin is a new execution-profile version.
-pub const WASMTIME_VERSION: &str = "51.0.0";
+pub const WASMTIME_VERSION: &str = "51.0.1";
 
 /// Pinned Wasm stack ceiling, in bytes, for every invocation.
 ///
@@ -103,7 +103,7 @@ fn trap_table() -> Vec<TrapTableEntryV1> {
 
 /// The ADR-061 revision 4 decision 6 outcome of one pinned trap code.
 ///
-/// Revision 5 decision 3 applies the table to the codes Wasmtime 51.0.0
+/// Revision 5 decision 3 applies the table to the codes Wasmtime 51.0.1
 /// defines, so `AlwaysTrapAdapter` is absent and every unlisted code is
 /// `other`. A canonical-ABI lift failure of a guest return is not a trap at
 /// all: the host's lift reports it without a trap code, and the engine maps
@@ -137,7 +137,7 @@ mod tests {
 
     use ComponentTrapClassV1 as Class;
 
-    /// Every Wasmtime 51.0.0 trap code, in code order.
+    /// Every Wasmtime 51.0.1 trap code, in code order.
     const PINNED_TRAP_CODES: [&str; 56] = [
         "StackOverflow",
         "MemoryOutOfBounds",
@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn the_runtime_records_the_pin_features_and_engine_config() {
         let runtime = ok(derived_runtime());
-        assert_eq!(runtime.wasmtime_version(), "51.0.0");
+        assert_eq!(runtime.wasmtime_version(), "51.0.1");
         assert_eq!(runtime.resolved_features(), RESOLVED_WASMTIME_FEATURES);
         assert_eq!(
             runtime.engine(),
