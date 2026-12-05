@@ -1,9 +1,10 @@
-//! The Gateway part of the revision erasure of ADR-136 Amendment 3: a
+//! The Gateway part of the revision erasure: a
 //! served `requestErasure` deletes the subject's Preference and
 //! `OptionSpec` revisions, and the reads, the retries and a Decision
 //! Preview answer as the contract states, in every serve mode.
 
 use super::*;
+use crate::decision_preview::route::tests::body_of;
 use crate::decision_preview::tests::seam;
 use crate::executor::decision_preview::tests::{entity, seeded, ACTOR as PREVIEW_ACTOR};
 use crate::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
@@ -79,6 +80,18 @@ fn class_counts(projection: &Value, name: &str) -> TestResult<(u64, u64)> {
     ))
 }
 
+/// The problem answering the create of `body` under `key` as `actor`.
+async fn retry_answer(
+    served: &Served,
+    actor: EntityId,
+    (collection, key, body): (&str, &str, &Value),
+) -> TestResult<(StatusCode, String, bool)> {
+    let answer = served
+        .send("POST", collection, actor, Some(key), Some(body.clone()))
+        .await?;
+    answer.problem()
+}
+
 /// The retries of the original creates, as `actor` and as `other`.
 async fn assert_retries_answer_gone_then_conflict(
     served: &Served,
@@ -91,15 +104,9 @@ async fn assert_retries_answer_gone_then_conflict(
         "idempotency-conflict".to_owned(),
         false,
     );
-    for (collection, key, body) in created {
-        let own = served
-            .send("POST", collection, actor, Some(key), Some(body.clone()))
-            .await?;
-        assert_eq!(own.problem()?, deleted, "{collection}");
-        let foreign = served
-            .send("POST", collection, other, Some(key), Some(body.clone()))
-            .await?;
-        assert_eq!(foreign.problem()?, conflict, "{collection}");
+    for retry in created {
+        assert_eq!(retry_answer(served, actor, retry).await?, deleted);
+        assert_eq!(retry_answer(served, other, retry).await?, conflict);
     }
     Ok(())
 }
@@ -114,15 +121,26 @@ async fn erase_privately(served: &Served, actor: EntityId, scope: &str) -> TestR
     Ok(observed.last().ok_or("no projection")?.clone())
 }
 
-/// The actor's Preference and `OptionSpec` and the other actor's
-/// Preference, each read back `200`: the two own read paths, then the
-/// foreign one.
-async fn seed_revisions(
-    served: &Served,
-    (actor, other): (EntityId, EntityId),
-) -> TestResult<([String; 2], String)> {
-    // Each created path is bound before the next await, so no `?` result
-    // is held across one (`future_not_send`).
+/// Reading `uri` as `actor` answers `200`.
+async fn read_ok(served: &Served, actor: EntityId, uri: &str) -> TestResult {
+    assert_eq!(
+        read_status(served, actor, uri).await?,
+        StatusCode::OK,
+        "{uri}"
+    );
+    Ok(())
+}
+
+/// Each of `uris` reads `200` as `actor`.
+async fn read_ok_all(served: &Served, actor: EntityId, uris: &[String]) -> TestResult {
+    for uri in uris {
+        read_ok(served, actor, uri).await?;
+    }
+    Ok(())
+}
+
+/// The actor's Preference and `OptionSpec` paths, created.
+async fn seed_own(served: &Served, actor: EntityId) -> TestResult<[String; 2]> {
     let preference = create(
         served,
         actor,
@@ -131,7 +149,16 @@ async fn seed_revisions(
     )
     .await?;
     let option_spec = create(served, actor, (OPTION_SPECS, "spec-1"), &option_spec_body()).await?;
-    let own = [preference, option_spec];
+    Ok([preference, option_spec])
+}
+
+/// The actor's Preference and `OptionSpec` and the other actor's
+/// Preference, each read back `200`.
+async fn seed_revisions(
+    served: &Served,
+    (actor, other): (EntityId, EntityId),
+) -> TestResult<([String; 2], String)> {
+    let own = seed_own(served, actor).await?;
     let foreign = create(
         served,
         other,
@@ -139,11 +166,102 @@ async fn seed_revisions(
         &preference_body("nature", 5),
     )
     .await?;
-    for uri in &own {
-        assert_eq!(read_status(served, actor, uri).await?, StatusCode::OK);
-    }
-    assert_eq!(read_status(served, other, &foreign).await?, StatusCode::OK);
+    read_ok_all(served, actor, &own).await?;
+    read_ok(served, other, &foreign).await?;
     Ok((own, foreign))
+}
+
+/// A Served world and its driver, with the two actors.
+fn serve_actors(
+    mode: ServeMode,
+) -> TestResult<(Served, LocalErasureDriverTaskV1, (EntityId, EntityId))> {
+    let (served, driver) = Served::serve(mode, &REVISIONS, compiled())?;
+    Ok((served, driver, (actor()?, other_actor()?)))
+}
+
+/// The private-subject erasure leaves the class row positive and the
+/// replay claim weakened.
+async fn assert_erasure_projection(served: &Served, actor: EntityId) -> TestResult {
+    let last = erase_privately(served, actor, "private-subject-data").await?;
+    assert_eq!(last["state"], "partial-failure");
+    assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
+    assert_eq!(last["replay_claim"], "structural-only");
+    Ok(())
+}
+
+/// The retries of the two original creates.
+async fn assert_original_retries(served: &Served, pair: (EntityId, EntityId)) -> TestResult {
+    assert_retries_answer_gone_then_conflict(
+        served,
+        pair,
+        [
+            (PREFERENCES, "pref-1", &preference_body("nature", 5)),
+            (OPTION_SPECS, "spec-1", &option_spec_body()),
+        ],
+    )
+    .await
+}
+
+/// While the erasure holds the subject, the subject's creates answer
+/// `403 deleted` and another actor's create is unaffected.
+async fn assert_frozen_creates(
+    served: &Served,
+    (actor, other): (EntityId, EntityId),
+) -> TestResult {
+    let frozen = (StatusCode::FORBIDDEN, "deleted".to_owned(), false);
+    let creates = [
+        (PREFERENCES, "pref-3", preference_body("nature", 7)),
+        (OPTION_SPECS, "spec-3", option_spec_body()),
+    ];
+    for (collection, key, body) in creates {
+        let answer = served
+            .send("POST", collection, actor, Some(key), Some(body))
+            .await?;
+        assert_eq!(answer.problem()?, frozen, "{collection}");
+    }
+    create(
+        served,
+        other,
+        (PREFERENCES, "pref-4"),
+        &preference_body("nature", 9),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The erased subject's own paths read `410`, the other actor's Preference
+/// stays readable and the retries answer as the contract states.
+async fn assert_private_erasure(
+    served: &Served,
+    pair: (EntityId, EntityId),
+    (own, foreign): (&[String; 2], &str),
+) -> TestResult {
+    assert_erasure_projection(served, pair.0).await?;
+    assert_deleted_to_subject_only(served, pair, own).await?;
+    read_ok(served, pair.1, foreign).await?;
+    assert_original_retries(served, pair).await
+}
+
+/// Seed the revisions, erase the actor's private subject and check the
+/// result; the actor's own paths.
+async fn seed_and_erase(served: &Served, pair: (EntityId, EntityId)) -> TestResult<[String; 2]> {
+    let (own, foreign) = seed_revisions(served, pair).await?;
+    assert_private_erasure(served, pair, (&own, &foreign)).await?;
+    assert_frozen_creates(served, pair).await?;
+    Ok(own)
+}
+
+/// A restarted Gateway over `world` still answers `410`.
+async fn assert_after_restart(
+    world: World,
+    mode: ServeMode,
+    pair: (EntityId, EntityId),
+    own: &[String; 2],
+) -> TestResult {
+    let (served, driver) = Served::over(world, mode, compiled())?;
+    assert_deleted_to_subject_only(&served, pair, own).await?;
+    served.stop(driver).await?;
+    Ok(())
 }
 
 /// Acceptance of the revision erasure through the served router: the
@@ -152,34 +270,15 @@ async fn seed_revisions(
 /// actor's own Preference stays readable. The retry of each original
 /// create is `410 deleted` from the subject and `409 idempotency-conflict`
 /// from another actor. The class row is positive, the replay claim is
-/// weakened to `structural-only`, and a restarted Gateway still answers
-/// `410`.
+/// weakened to `structural-only`, a create while the erasure holds the
+/// subject is `403 deleted`, and a restarted Gateway still answers `410`.
 async fn a_served_erasure_tombstones_preferences_and_optionspecs_and_the_reads_answer_410(
     mode: ServeMode,
 ) -> TestResult {
-    let (served, driver) = Served::serve(mode, &REVISIONS, compiled())?;
-    let (actor, other) = (actor()?, other_actor()?);
-    let (own, foreign) = seed_revisions(&served, (actor, other)).await?;
-    let last = erase_privately(&served, actor, "private-subject-data").await?;
-    assert_eq!(last["state"], "partial-failure");
-    assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
-    assert_eq!(last["replay_claim"], "structural-only");
-    assert_deleted_to_subject_only(&served, (actor, other), &own).await?;
-    assert_eq!(read_status(&served, other, &foreign).await?, StatusCode::OK);
-    assert_retries_answer_gone_then_conflict(
-        &served,
-        (actor, other),
-        [
-            (PREFERENCES, "pref-1", &preference_body("nature", 5)),
-            (OPTION_SPECS, "spec-1", &option_spec_body()),
-        ],
-    )
-    .await?;
+    let (served, driver, pair) = serve_actors(mode)?;
+    let own = seed_and_erase(&served, pair).await?;
     let world = served.stop(driver).await?;
-    let (served, driver) = Served::over(world, mode, compiled())?;
-    assert_deleted_to_subject_only(&served, (actor, other), &own).await?;
-    served.stop(driver).await?;
-    Ok(())
+    assert_after_restart(world, mode, pair, &own).await
 }
 
 /// Each of `uris` is `410 deleted` to `actor` and `404` to `other`.
@@ -204,18 +303,46 @@ async fn assert_deleted_to_subject_only(
     Ok(())
 }
 
+/// The names of the acknowledgement classes of `projection`.
+fn class_names(projection: &Value) -> TestResult<Vec<String>> {
+    let classes = projection["acknowledgements"]["classes"]
+        .as_array()
+        .ok_or("no classes")?;
+    Ok(classes
+        .iter()
+        .map(|class| {
+            class["class"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("no class name")
+        })
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The consented-shared-data erasure names no `gateway-revision` class
+/// and leaves the actor's paths readable.
+async fn assert_consented_outcome(
+    served: &Served,
+    actor: EntityId,
+    own: &[String; 2],
+) -> TestResult {
+    let last = erase_privately(served, actor, "consented-shared-data").await?;
+    let names = class_names(&last)?;
+    assert!(!names.is_empty(), "{last}");
+    assert!(
+        !names.iter().any(|name| name == "gateway-revision"),
+        "{names:?}"
+    );
+    read_ok_all(served, actor, own).await
+}
+
 /// A consented-shared-data erasure has no revision obligation: the actor's
 /// revisions stay readable and the closure names no `gateway-revision`
 /// class.
 async fn a_consented_scope_erasure_leaves_the_revisions_readable(mode: ServeMode) -> TestResult {
-    let (served, driver) = Served::serve(mode, &REVISIONS, compiled())?;
-    let (actor, other) = (actor()?, other_actor()?);
-    let (own, _) = seed_revisions(&served, (actor, other)).await?;
-    let last = erase_privately(&served, actor, "consented-shared-data").await?;
-    assert!(class_counts(&last, "gateway-revision").is_err());
-    for uri in &own {
-        assert_eq!(read_status(&served, actor, uri).await?, StatusCode::OK);
-    }
+    let (served, driver, pair) = serve_actors(mode)?;
+    let (own, _) = seed_revisions(&served, pair).await?;
+    assert_consented_outcome(&served, pair.0, &own).await?;
     served.stop(driver).await?;
     Ok(())
 }
@@ -236,11 +363,11 @@ const PREVIEWS: [GatewayOperationV1; 6] = [
     GatewayOperationV1::READ_ERASURE,
 ];
 
-/// A Local erasure world whose Principal acts as the preview fixture actor
-/// and holds that actor's one consent.
-fn preview_world() -> TestResult<World> {
+/// The provision of a Principal acting as the preview fixture actor that
+/// holds that actor's one consent.
+fn preview_provision() -> TestResult<LocalPrincipalProvisionV1> {
     let subject = entity(PREVIEW_ACTOR)?;
-    ServeMode::Local.provisioned(&LocalPrincipalProvisionV1::try_new_with_consent(
+    Ok(LocalPrincipalProvisionV1::try_new_with_consent(
         &principal()?,
         [subject, other_actor()?],
         PREVIEWS,
@@ -256,53 +383,43 @@ fn preview_world() -> TestResult<World> {
     )?)
 }
 
-/// One `RevisionRef` of a preview body.
-fn reference(reference: &pos_runtime::PreviewRevisionRefV1) -> Value {
-    json!({
-        "id": reference.id.to_string(),
-        "revision": reference.revision.get(),
-        "digest": blake3::Hash::from_bytes(reference.digest).to_hex().to_string(),
-    })
+/// A Local erasure world whose Principal acts as the preview fixture actor.
+fn preview_world() -> TestResult<World> {
+    ServeMode::Local.provisioned(&preview_provision()?)
 }
 
-/// The `createDecisionPreview` body of `request`.
-fn preview_body(request: &pos_runtime::PreviewRequestV1) -> Value {
-    json!({
-        "schema_version": 1,
-        "scenario_room": reference(&request.scenario_room),
-        "preference": reference(&request.preference),
-        "option_spec": reference(&request.option_spec),
-        "profile_id": request.profile_id,
-    })
-}
-
-/// A preview computed over the subject's Preference and `OptionSpec` reads
-/// `degraded` once the subject's served erasure deleted them: its
-/// Recommendation is withheld with reason `deleted` and its commit stays.
-#[tokio::test]
-async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestResult {
+/// The preview Served world, its driver and the preview fixture actor.
+fn preview_served() -> TestResult<(Served, LocalErasureDriverTaskV1, EntityId)> {
     let (mut served, driver) = Served::over(preview_world()?, ServeMode::Local, compiled())?;
     served.app = routed(&seam(&served.gateway));
-    let subject = entity(PREVIEW_ACTOR)?;
+    Ok((served, driver, entity(PREVIEW_ACTOR)?))
+}
+
+/// The consent the Session of `subject` lists first.
+async fn consent_of(served: &Served, subject: EntityId) -> TestResult<EntityId> {
     let session = served
         .send("GET", "/v1/session", subject, None, None)
         .await?
         .json()?;
-    let consent = entity(
-        session["consents"][0]["consent_ref"]
-            .as_str()
-            .ok_or("no consent")?,
-    )?;
-    let request =
-        crate::decision_preview::tests::on_host(&served.gateway, move |host| seeded(host, consent))
-            .await?;
+    let consent = session["consents"][0]["consent_ref"]
+        .as_str()
+        .ok_or("no consent")?;
+    Ok(entity(consent)?)
+}
+
+/// The path of the preview created for `request`.
+async fn created_preview_uri(
+    served: &Served,
+    subject: EntityId,
+    request: &pos_runtime::PreviewRequestV1,
+) -> TestResult<String> {
     let created = served
         .send(
             "POST",
             "/v1/decision-previews",
             subject,
             Some("preview-1"),
-            Some(preview_body(&request)),
+            Some(body_of(request)),
         )
         .await?;
     assert_eq!(created.status, StatusCode::ACCEPTED);
@@ -310,19 +427,33 @@ async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestRe
         .as_str()
         .ok_or("no preview id")?
         .to_owned();
-    let uri = format!("/v1/decision-previews/{preview}");
-    let computed = served
-        .send("GET", &uri, subject, None, None)
-        .await?
-        .json()?;
+    Ok(format!("/v1/decision-previews/{preview}"))
+}
+
+/// The preview at `uri` as `subject`.
+async fn read_preview(served: &Served, subject: EntityId, uri: &str) -> TestResult<Value> {
+    served.send("GET", uri, subject, None, None).await?.json()
+}
+
+/// Create the preview over the seeded revisions and read it computed: its
+/// path.
+async fn computed_preview(served: &Served, subject: EntityId) -> TestResult<String> {
+    let consent = consent_of(served, subject).await?;
+    let request =
+        crate::decision_preview::tests::on_host(&served.gateway, move |host| seeded(host, consent))
+            .await?;
+    let uri = created_preview_uri(served, subject, &request).await?;
+    let computed = read_preview(served, subject, &uri).await?;
     assert_eq!(computed["state"], "committed");
     assert_eq!(computed["recommendation"]["status"], "computed");
-    let last = erase_privately(&served, subject, "private-subject-data").await?;
+    Ok(uri)
+}
+
+/// After the erasure the preview at `uri` reads degraded.
+async fn assert_erased_degraded(served: &Served, subject: EntityId, uri: &str) -> TestResult {
+    let last = erase_privately(served, subject, "private-subject-data").await?;
     assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
-    let degraded = served
-        .send("GET", &uri, subject, None, None)
-        .await?
-        .json()?;
+    let degraded = read_preview(served, subject, uri).await?;
     assert_eq!(degraded["state"], "degraded");
     assert_eq!(degraded["recommendation"], json!({"status": "withheld"}));
     assert_eq!(
@@ -336,6 +467,17 @@ async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestRe
         degraded["committed"]["event_schema_id"],
         "preview.result.v1"
     );
+    Ok(())
+}
+
+/// A preview computed over the subject's Preference and `OptionSpec` reads
+/// `degraded` once the subject's served erasure deleted them: its
+/// Recommendation is withheld with reason `deleted` and its commit stays.
+#[tokio::test]
+async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestResult {
+    let (served, driver, subject) = preview_served()?;
+    let uri = computed_preview(&served, subject).await?;
+    assert_erased_degraded(&served, subject, &uri).await?;
     served.stop(driver).await?;
     Ok(())
 }
