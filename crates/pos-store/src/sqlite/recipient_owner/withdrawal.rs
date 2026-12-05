@@ -40,7 +40,7 @@ use super::{
     validate_recipient_export_file, RecipientKeyOwnerV1, RecipientPrivateFileIdentityV1,
 };
 use crate::sqlite::{
-    begin_immediate_sql, finish_erasure_transaction, load_sqlite_erasure_evidence,
+    finish_erasure_transaction, immediate_begin_sql, load_sqlite_erasure_evidence,
     local_erasure::{insert_retained, table_present, RECIPIENT_EXPORT_WITHDRAWALS},
     map_erasure_receipt_failure, parse_timeline_id, reference_from_sql, SqliteRollbackOnDrop,
     SqliteStore,
@@ -245,7 +245,7 @@ impl SqliteStore {
             .ok_or(RecipientCustodyAttachErrorV1::Unwritable)
             .and_then(|()| {
                 self.conn
-                    .execute_batch(begin_immediate_sql())
+                    .execute_batch(immediate_begin_sql())
                     .map_err(|_| RecipientCustodyAttachErrorV1::Unwritable)
             })
             .and_then(|()| {
@@ -539,7 +539,7 @@ fn in_immediate_transaction<T>(
     work: impl FnOnce() -> Result<T, ErasureErrorV1>,
 ) -> Result<T, ErasureErrorV1> {
     connection
-        .execute_batch(begin_immediate_sql())
+        .execute_batch(immediate_begin_sql())
         .map_err(map_erasure_receipt_failure)
         .and_then(|()| {
             #[cfg(test)]

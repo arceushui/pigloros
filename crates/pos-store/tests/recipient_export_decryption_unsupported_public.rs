@@ -4,7 +4,7 @@
 
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, ConsentAuthority, ConsentGrantedV1, CoreError, EntityId,
+    ArtifactTransitionRuleV1, ConsentAuthority, ConsentGrantPolicyV1, CoreError, EntityId,
     ErasureArtifactClassV1, ErasureReferenceV1, ErasureReplayClaimV1, RecipientKeyDescriptorV1,
     RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
 };
@@ -59,10 +59,10 @@ fn recipient_export_publication_public_contract_fails_closed_without_linux_custo
     let grantee = EntityId::new();
     let token = authority.record_grant_on_timeline(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: grantee,
-            purpose: "non-linux-recipient-export".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_EXPORT,
             min_geo_resolution: 0,
             fork_permitted: false,

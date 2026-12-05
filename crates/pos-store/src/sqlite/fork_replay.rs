@@ -85,7 +85,7 @@ impl ForkReplayAuthorityReadPortV1 for SqliteStore {
                 context.step(|_| {
                     let begun = connections
                         .interval
-                        .execute_batch(super::begin_immediate_sql());
+                        .execute_batch(super::immediate_begin_sql());
                     writer_owned = !connections.interval.is_autocommit();
                     #[cfg(test)]
                     if writer_owned {

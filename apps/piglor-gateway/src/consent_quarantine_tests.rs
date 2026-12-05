@@ -4,7 +4,7 @@ use std::error::Error;
 
 use axum::{http::StatusCode, response::IntoResponse};
 use pos_core::{
-    ConsentAuthorityErrorV1, ConsentCodecError, ConsentGrantedV1, ConsentRevokedV1, EntityId,
+    ConsentAuthorityErrorV1, ConsentCodecError, ConsentGrantPolicyV1, ConsentRevokedV1, EntityId,
     MODALITY_LOCATION,
 };
 use pos_store::{open_store, StoreConfig};
@@ -13,11 +13,11 @@ use crate::{Gateway, GatewayError};
 
 type Check = Result<(), Box<dyn Error>>;
 
-fn grant(grant_seq: u64) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
+fn grant(grant_seq: u64) -> ConsentGrantPolicyV1 {
+    ConsentGrantPolicyV1 {
         subject_id: EntityId::new(),
         grantee_id: EntityId::new(),
-        purpose: "quarantine".to_owned(),
+        purpose_digest: [0; 32],
         modalities: MODALITY_LOCATION,
         min_geo_resolution: 1,
         fork_permitted: false,
@@ -40,43 +40,25 @@ fn is_quarantined(error: &GatewayError) -> bool {
 }
 
 async fn granted(gateway: &Gateway) -> Result<(String, ConsentRevokedV1), Box<dyn Error>> {
-    let timeline = gateway
-        .create_timeline("quarantine", None)
-        .await?
-        .id()
-        .to_string();
-    let (_, token) = gateway.issue_consent_grant(&timeline, grant(1)).await?;
+    let created = gateway.create_timeline("quarantine", None).await?;
+    let token = gateway.record_grant_for_test(created.id(), &grant(1));
+    let timeline = created.id().to_string();
     let revocation = ConsentRevokedV1 {
         subject_id: token.subject_id(),
         grantee_id: token.grantee_id(),
         grant_seq: token.grant_seq(),
-        fence_seq: 2,
+        fence_seq: 1,
     };
     Ok((timeline, revocation))
 }
 
 #[tokio::test]
-async fn a_serving_authority_issues_a_grant_and_a_revocation() -> Check {
+async fn a_serving_authority_issues_a_revocation() -> Check {
     let gateway = gateway()?;
     let (timeline, revocation) = granted(&gateway).await?;
     gateway
         .issue_consent_revocation(&timeline, revocation)
         .await?;
-    drop(gateway);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_quarantined_authority_refuses_a_consent_grant() -> Check {
-    let gateway = gateway()?;
-    let (timeline, _) = granted(&gateway).await?;
-    gateway.consent_authority.quarantine();
-    let refused = gateway
-        .issue_consent_grant(&timeline, grant(1))
-        .await
-        .err()
-        .ok_or("a quarantined authority issued a grant")?;
-    assert!(is_quarantined(&refused));
     drop(gateway);
     Ok(())
 }
@@ -96,13 +78,6 @@ async fn a_quarantined_authority_refuses_a_consent_revocation() -> Check {
     Ok(())
 }
 
-fn invalid_grant() -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
-        modalities: 0x10,
-        ..grant(1)
-    }
-}
-
 fn invalid_revocation(revocation: &ConsentRevokedV1) -> ConsentRevokedV1 {
     ConsentRevokedV1 {
         fence_seq: 0,
@@ -118,20 +93,6 @@ fn is_field_out_of_bounds(error: &GatewayError) -> bool {
 }
 
 #[tokio::test]
-async fn a_serving_authority_reports_an_invalid_grant_as_a_codec_error() -> Check {
-    let gateway = gateway()?;
-    let (timeline, _) = granted(&gateway).await?;
-    let refused = gateway
-        .issue_consent_grant(&timeline, invalid_grant())
-        .await
-        .err()
-        .ok_or("an invalid grant was issued")?;
-    assert!(is_field_out_of_bounds(&refused));
-    drop(gateway);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_serving_authority_reports_an_invalid_revocation_as_a_codec_error() -> Check {
     let gateway = gateway()?;
     let (timeline, revocation) = granted(&gateway).await?;
@@ -141,21 +102,6 @@ async fn a_serving_authority_reports_an_invalid_revocation_as_a_codec_error() ->
         .err()
         .ok_or("an invalid revocation was issued")?;
     assert!(is_field_out_of_bounds(&refused));
-    drop(gateway);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_quarantined_authority_refuses_an_invalid_grant_as_quarantined() -> Check {
-    let gateway = gateway()?;
-    let (timeline, _) = granted(&gateway).await?;
-    gateway.consent_authority.quarantine();
-    let refused = gateway
-        .issue_consent_grant(&timeline, invalid_grant())
-        .await
-        .err()
-        .ok_or("a quarantined authority issued an invalid grant")?;
-    assert!(is_quarantined(&refused));
     drop(gateway);
     Ok(())
 }
