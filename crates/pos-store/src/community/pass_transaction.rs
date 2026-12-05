@@ -660,10 +660,10 @@ struct CommunityRederivedV1 {
 }
 
 /// The presented records agree with the pass record and with each other: the
-/// bundle and the head the sealed result names, the quote the record holds,
-/// the provenance's budget and scope, the execution root the batch and the
-/// bundle carry, and the progress records the sealed result and the head
-/// name.
+/// bundle and the head the sealed result names, the quote, scope binding and
+/// provenance the record holds, the provenance's budget and scope, the
+/// execution root the batch and the bundle carry, and the progress records the
+/// sealed result and the head name.
 fn check_rederived(
     record: &CommunityPassRecordV1,
     result: &CommunitySealedResultV1<'_>,
@@ -693,6 +693,8 @@ fn check_rederived(
         sealed.dependency_bundle_digest == bundle.digest(),
         sealed.candidate_head_digest == head_digest(plaintexts.selected_head),
         quote == record.reserved.cbq1_digest,
+        scope.digest() == record.reserved.csb1_digest,
+        provenance.digest() == record.reserved.cpv1_digest,
         provenance.as_input().budget_identity == quote,
         provenance.as_input().scope_binding_digest == scope.digest(),
         bundle.as_input().graph_root_digest == root,

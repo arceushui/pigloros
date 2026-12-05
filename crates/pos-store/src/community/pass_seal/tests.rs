@@ -191,6 +191,8 @@ fn record(trace_rows: u64) -> Result<CommunityPassRecordV1, Error> {
                 evidence_not_after_micros: HORIZON,
             },
             cbq1_digest: hash(84),
+            csb1_digest: hash(0x84),
+            cpv1_digest: hash(0x85),
             quote_maxima: [u64::MAX; 3],
             trace_rows,
             members: vec![member(1), member(2)],
