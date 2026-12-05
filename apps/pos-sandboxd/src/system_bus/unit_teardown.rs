@@ -137,6 +137,7 @@ impl SystemdTransientUnitTransport {
     ///
     /// A unit held in `stop-post` by the terminal helper, which no live provider
     /// is left to retire, is first killed through the manager and its cgroup.
+    /// A unit stopped and removed is reported in one line on standard error.
     ///
     /// An empty `ControlGroup` cannot be bound for cgroup cleanup. This path
     /// accepts only `inactive` or `failed` units, clears a failed state with
@@ -199,6 +200,7 @@ impl SystemdTransientUnitTransport {
             crate::report(&format!("diag stop failed {error:?}"));
             diag_dump(unit_name.as_str());
         }
+        report_stopped(&mut std::io::stderr(), unit_name, &stopped);
         stopped
     }
 
@@ -251,6 +253,23 @@ impl SystemdTransientUnitTransport {
         }))
         .await
         .unwrap_or(false)
+    }
+}
+
+/// Write the line that records a surviving attempt unit stopped and removed;
+/// nothing after a failed stop.
+fn report_stopped<E>(
+    sink: &mut impl std::io::Write,
+    unit_name: &TransientServiceUnitName,
+    stopped: &Result<(), E>,
+) {
+    if stopped.is_ok() {
+        writeln!(
+            sink,
+            "stopped surviving attempt unit {}",
+            unit_name.as_str()
+        )
+        .ok();
     }
 }
 

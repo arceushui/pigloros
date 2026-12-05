@@ -1655,10 +1655,11 @@ def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: 
     if "restart reconciliation failed" in recovered_log:
         raise EvidenceError("the recovered provider's restart reconciliation failed")
     retired = re.search(
-        rf"^\[[^\]]+\] \S+ \S+: retired held attempt unit {re.escape(unit)}$", recovered_log, re.M,
+        rf"^\[[^\]]+\] \S+ \S+: (?:retired held|stopped surviving) attempt unit {re.escape(unit)}$",
+        recovered_log, re.M,
     )
     if retired is None:
-        raise EvidenceError("the recovered provider did not record retiring the held attempt unit")
+        raise EvidenceError("the recovered provider did not record retiring or stopping the surviving attempt unit")
     if re.search(
         r"^\[[^\]]+\] \S+ \S+: pos-sandboxd: restart reconciliation finished$",
         recovered_log[retired.end():], re.M,
