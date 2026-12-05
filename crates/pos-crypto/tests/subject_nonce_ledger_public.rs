@@ -770,3 +770,17 @@ fn counter_encoding_growth_cannot_exceed_the_complete_file_bound() -> TestResult
     }
     Ok(())
 }
+
+#[test]
+fn a_store_file_identity_encodes_as_its_row_field() {
+    let linux = SubjectStoreFileIdV1::Linux {
+        device: 2,
+        inode: 3,
+    };
+    assert_eq!(linux.snl1_encoding(), [0x83, 0x01, 0x02, 0x03]);
+    let windows = SubjectStoreFileIdV1::Windows {
+        volume_serial: 2,
+        file_index: 3,
+    };
+    assert_eq!(windows.snl1_encoding(), [0x83, 0x02, 0x02, 0x03]);
+}

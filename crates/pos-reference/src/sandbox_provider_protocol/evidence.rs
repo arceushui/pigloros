@@ -59,6 +59,7 @@ pub use observed::{
 };
 pub use requested::{
     DbusProperty, DbusValue, RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
+    TERMINAL_STOP_TIMEOUT_USEC,
 };
 pub use terminated::{
     AdmissionLedger, CgroupEmptyBasis, CgroupSources, CleanupRecord, LocalNetworkRecord,

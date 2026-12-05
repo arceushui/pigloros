@@ -463,6 +463,100 @@ class ProducerShellTests(unittest.TestCase):
                     "--property=TimeoutStartSec=30s", "--property=CollectMode=inactive-or-failed",
                     "--property=UMask=0077", "--property=StandardInput=null"]))
 
+    def test_provider_death_recovery_cleans_endpoints_before_restarting(self):
+        calls = self.base / "calls"
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance",
+                        f'printf "pos-sandboxd-conformance %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemd-run", f'printf "systemd-run %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+        self.shell.stub("journalctl", 'echo "pos-sandboxd: restart reconciliation finished"')
+
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+
+        self.assertEqual((case / "recovery-reconcile").read_text(), "0\n")
+        steps = calls.read_text().splitlines()
+        cleanup = steps.index("pos-sandboxd-conformance recover-endpoints")
+        restart = next(index for index, step in enumerate(steps) if step.startswith("systemd-run "))
+        self.assertLess(cleanup, restart, steps)
+        self.assertEqual((case / "recovery-status").read_text(), "0\n")
+
+    def recovery_reconcile(self, journal):
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance", "true")
+        self.shell.stub("systemd-run", "true")
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=821\\nActiveState=active\\nSubState=running\\nResult=success\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+        self.shell.stub("journalctl", f'echo "$*" >>"{self.base}/journal-args"; printf "%s" \'{journal}\'')
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            "RECOVERY_WAIT_ATTEMPTS=2; RECOVERY_WAIT_STEP=0",
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+        return (case / "recovery-reconcile").read_text()
+
+    def test_provider_death_recovery_fails_closed_when_the_runtime_reports_nothing(self):
+        self.assertEqual(self.recovery_reconcile(""), "1\n")
+
+    def test_provider_death_recovery_does_not_end_on_the_retired_line_alone(self):
+        self.assertEqual(self.recovery_reconcile(
+            "retired held attempt unit pigloros-attempt-01010101010101010101010101018000.service"), "1\n")
+
+    def test_provider_death_recovery_ends_on_the_real_failure_wording(self):
+        self.assertEqual(
+            self.recovery_reconcile("pos-sandboxd: restart reconciliation failed: x"), "0\n")
+
+    def test_provider_death_recovery_ends_on_the_finished_line_since_the_restart(self):
+        self.assertEqual(
+            self.recovery_reconcile("pos-sandboxd: restart reconciliation finished"), "0\n")
+        arguments = (self.base / "journal-args").read_text()
+        self.assertRegex(arguments, r"--since=@\d+ ")
+        self.assertIn("--unit=piglor-sandbox-runtime.service", arguments)
+
+    def test_provider_death_recovery_ignores_another_units_retirement_failure(self):
+        self.assertEqual(self.recovery_reconcile(
+            "could not retire held attempt unit pigloros-attempt-other.service"), "1\n")
+
+    def test_provider_death_recovery_does_not_restart_after_endpoint_refusal(self):
+        calls = self.base / "calls"
+        case = self.base / "daemon" / "provider-death"
+        case.mkdir(parents=True)
+        (case / "execute-report").write_text(
+            "execute\tprovider-died\nattempt\t01010101010101010101010101018000\n")
+        self.shell.stub("pos-sandboxd-conformance",
+                        f'printf "pos-sandboxd-conformance %s\\n" "$*" >>"{calls}"\nexit 18')
+        self.shell.stub("systemd-run", f'printf "systemd-run %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", 'if [[ $1 == show ]]; then '
+                        'printf "MainPID=0\\nActiveState=failed\\nSubState=failed\\nResult=exit-code\\n"; fi')
+        self.shell.stub("findmnt", "true")
+        self.shell.stub("find", "true")
+
+        self.shell.out("\n".join([
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; RUNTIME_UNIT=piglor-sandbox-runtime',
+            f'cd "{self.base}"; recover_fixture_runtime daemon/provider-death '
+            '/var/lib/pigloros/sandbox/providers/abc',
+        ]), COLLECTOR)
+
+        self.assertEqual(calls.read_text().splitlines(),
+                         ["pos-sandboxd-conformance recover-endpoints"])
+        self.assertEqual((case / "recovery-status").read_text(), "18\n")
+
     def test_daemon_case_records_what_the_checker_judges_in_order(self):
         import check_qemu_closure_evidence as checker
         calls = self.base / "calls"
@@ -505,6 +599,11 @@ class ProducerShellTests(unittest.TestCase):
         # Every file the checker's inventory expects after a successful stage is written.
         self.assertEqual(recorded, checker.DAEMON_STAGE_FILES | checker.DAEMON_RUNTIME_FILES)
         self.assertEqual((case / "start-stderr").read_text(), "start-stderr line\n")
+        stage = next(line for line in calls.read_text().splitlines()
+                     if line.startswith("pos-sandboxd-conformance stage"))
+        self.assertRegex(stage, r"stage image\.raw signer\.der CN: 01 \S+/images/adapter \S+/spi1 "
+                                r"runtime-attestation\.ed25519 \S+/launcher \S+ "
+                                r"134217728 256 57999 1048576 16777216 honest$")
         # The sysctl the runtime starts under is read from the override file, not a constant.
         self.assertEqual((case / "fb-tunnels-sysctl").read_text(), "2\n")
         self.assertEqual((case / "stage-report").read_text(), f"staged\t{installed}\nunstaged\n")
@@ -542,6 +641,444 @@ class ProducerShellTests(unittest.TestCase):
         self.assertTrue(steps[start + 2].startswith("journalctl --sync"), steps)
         # The runtime root is removed again.
         self.assertFalse((self.base / "run-pigloros").exists())
+
+    def provider_case_script(self, out: pathlib.Path, *, stager: str = "staged",
+                             start_fails: bool = False, timeout_exit: int | None = None,
+                             case_id: str = "work-area-exhaustion", polls: int = 600,
+                             noisy: bool = False) -> str:
+        """Stub every command provider_case runs and return the script that calls it.
+
+        `stager` is how the stub stager behaves: "staged" reports and holds, "refuses" exits
+        without a report, "wedged" never reports and never exits.
+        """
+        calls = self.base / "calls"
+        images = self.base / "images"
+        images.mkdir(exist_ok=True)
+        (images / "positive.description").write_text("CN: 01\n")
+        out.mkdir(exist_ok=True)
+        installed = self.base / "installed"
+
+        def log(name: str, body: str = "") -> None:
+            self.shell.stub(name, f'printf "%s %s\\n" "{name}" "$*" >>"{calls}"\n{body}')
+
+        tail = {"staged": f'printf "staged\\t{installed}\\n"\ncat >/dev/null\nexit 4',
+                "refuses": "exit 4", "wedged": "exec sleep 600"}[stager]
+        driver = ('head -c 200000 /dev/zero | tr "\\0" e\nhead -c 200000 /dev/zero | tr "\\0" x >&2\nexit 0'
+                  if noisy else 'printf "execute\\texecuted\\n"\nexit 3')
+        log("pos-sandboxd-conformance", f"if [[ $1 == execute ]]; then\n{driver}\nfi\n{tail}")
+        log("systemd-run", "exit 1" if start_fails else "")
+        log("journalctl", 'if [[ $1 != --sync ]]; then echo "journal line of $*"; fi')
+        log("systemctl", 'if [[ $1 == show ]]; then echo 4242; fi')
+        if timeout_exit is not None:
+            # The real `timeout` kills a hung driver and exits 124; the stub is that outcome.
+            log("timeout", f'printf "partial" >&2\nexit {timeout_exit}')
+        # No loop or device-mapper device, no mount under the runtime root, no attempt unit
+        # or cgroup: the case leaves nothing.
+        log("find", "")
+        script = [
+            f'images="{images}"; spi1="{self.base}/spi1"; launcher="{self.base}/launcher"',
+            f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
+            f"STAGE_POLLS={polls}",
+            "devices() { :; }; DEVICE_POLLS=1",
+            f'cd "{out}"; mkdir -p provider-cases',
+            f"provider_case {case_id} 67108864 64 30000 1048576 16777216 work-area-exhaustion 33554432",
+        ]
+        return "\n".join(script)
+
+    def test_provider_case_stages_with_its_ceilings_executes_once_and_records_raw_files(self):
+        import check_provider_conformance as judge
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()}, set(judge.CASE_FILES))
+        calls = (self.base / "calls").read_text().splitlines()
+        stage = next(line for line in calls if line.startswith("pos-sandboxd-conformance stage"))
+        # The ceilings follow the export directory and come before the adapter arguments.
+        self.assertRegex(
+            stage, r"/images/positive\.raw .*/images/positive\.der CN: 01 .*/images/adapter "
+                   r".*/spi1 runtime-attestation\.ed25519 .*/launcher \S+ "
+                   r"67108864 64 30000 1048576 16777216 work-area-exhaustion 33554432$")
+        # The one execute names the runtime's main PID and the stager's export directory.
+        execute = [line for line in calls if line.startswith("pos-sandboxd-conformance execute")]
+        self.assertEqual(len(execute), 1)
+        self.assertRegex(execute[0], r"^pos-sandboxd-conformance execute \S+ 4242$")
+        self.assertEqual((case / "execute-report").read_text(), "execute\texecuted\n")
+        # A driver that exits non-zero is evidence, not a stop of the collector.
+        self.assertEqual((case / "execute-status").read_text(), "3\n")
+        self.assertRegex((case / "timings").read_text(), r"^execute-seconds\t[0-9]+\.[0-9]{2}\n$")
+        self.assertEqual(judge.parse_leftovers((case / "leftovers").read_text().splitlines()), [])
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+        self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
+        # The units' journal is kept beside the driver's own stderr, for a case that never ran.
+        self.assertIn("journal line of --boot --no-pager --output=short-monotonic --unit="
+                      "piglor-sandbox-runtime.service --unit=pigloros-attempt-*",
+                      (case / "execute-stderr").read_text())
+        # The unit is stopped after the exchange and the runtime root is removed again.
+        steps = [line.split()[0] + " " + " ".join(line.split()[1:2]) for line in calls]
+        self.assertLess(steps.index("systemd-run --quiet"), steps.index("pos-sandboxd-conformance execute"))
+        self.assertLess(steps.index("pos-sandboxd-conformance execute"), steps.index("systemctl stop"))
+        self.assertFalse((self.base / "run-pigloros").exists())
+
+    def test_a_case_that_did_not_stage_has_no_report_and_never_starts_the_runtime(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, stager="refuses"), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"execute-stderr", "leftovers", "runtime-output"})
+        calls = (self.base / "calls").read_text()
+        self.assertNotIn("systemd-run", calls)
+        self.assertNotIn("conformance execute", calls)
+        self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
+
+    def test_a_stager_that_never_reports_is_killed_and_the_case_still_finishes(self):
+        out = self.base / "out"
+        started = time.monotonic()
+        self.shell.out(self.provider_case_script(out, stager="wedged", polls=2), COLLECTOR)
+        self.assertLess(time.monotonic() - started, 30)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"execute-stderr", "leftovers", "runtime-output"})
+        # SIGKILL, as the shell reports it.
+        self.assertIn("stager exit status 137\n", (case / "execute-stderr").read_text())
+        self.assertNotIn("systemd-run", (self.base / "calls").read_text())
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+
+    def test_a_runtime_that_fails_to_start_leaves_no_report_but_is_stopped_and_checked(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, start_fails=True), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"execute-stderr", "leftovers", "runtime-output"})
+        calls = (self.base / "calls").read_text()
+        self.assertNotIn("conformance execute", calls)
+        self.assertIn("systemctl stop", calls)
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+        self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
+
+    def test_a_driver_the_timeout_killed_is_recorded_with_its_status_and_the_case_goes_on(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, timeout_exit=124), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        self.assertEqual((case / "execute-status").read_text(), "124\n")
+        self.assertEqual((case / "execute-report").read_text(), "")
+        self.assertIn("partial", (case / "execute-stderr").read_text())
+        self.assertTrue((case / "timings").exists())
+        self.assertEqual((case / "leftovers").read_text(), "clean\n")
+        self.assertIn("systemctl stop", (self.base / "calls").read_text())
+
+    def test_a_case_id_that_is_not_a_plain_identifier_is_refused_before_anything_runs(self):
+        out = self.base / "out"
+        for case_id in ("../x", "A", "a_b", "-a", "a--b", "a-", "''"):
+            with self.subTest(case_id=case_id):
+                result = self.shell.run(self.provider_case_script(out, case_id=case_id), COLLECTOR)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("is not a case id", result.stderr)
+                self.assertEqual(list((out / "provider-cases").iterdir()), [])
+                self.assertFalse((self.base / "calls").exists())
+
+    def test_the_guest_bounds_the_report_and_stderr_to_what_the_judge_reads(self):
+        import check_provider_conformance as judge
+        self.assertEqual(
+            self.shell.out('printf "%s" "${EVIDENCE_LIMIT}"', COLLECTOR), str(judge.MAX_EVIDENCE_BYTES))
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out, noisy=True), COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        # A driver that writes far more than the bound is cut to it, and no temporary file stays.
+        self.assertEqual((case / "execute-report").stat().st_size, judge.MAX_EVIDENCE_BYTES)
+        # The status line is appended after the cut, so a noisy stderr cannot lose it.
+        status_line = "stager exit status 4\n"
+        stderr = (case / "execute-stderr").read_text()
+        self.assertEqual(len(stderr), judge.MAX_EVIDENCE_BYTES + len(status_line))
+        self.assertTrue(stderr.endswith(status_line))
+        self.assertEqual({path.name for path in case.iterdir()}, set(judge.CASE_FILES))
+
+    def test_the_leftovers_name_every_leaked_resource_in_the_judges_format(self):
+        import check_provider_conformance as judge
+        devices = self.base / "devices"
+        devices.write_text("loop\tloop0\t/img\t/img\t7:0\tloop0p1\n")
+        self.shell.stub("systemctl", 'echo "pigloros-attempt-0123.service loaded active running x"')
+        self.shell.stub("find", 'echo "system.slice/pigloros-attempt-0123.service"')
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="/proc"; devices() {{ cat "{devices}"; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
+        ])
+        self.shell.out(script, COLLECTOR)
+        rows = out.read_text().splitlines()
+        # The mount under the runtime root comes from the real mount table: /proc is mounted.
+        self.assertIn("leak\tmount\tloop loop0 /img /img 7:0 loop0p1", rows)
+        self.assertIn("leak\tmount\t/proc", rows)
+        self.assertIn("leak\tunit\tpigloros-attempt-0123.service", rows)
+        self.assertIn("leak\tcgroup\tsystem.slice/pigloros-attempt-0123.service", rows)
+        leaked = judge.parse_leftovers(rows)
+        self.assertEqual(len(leaked), len(rows))
+
+    def test_a_blank_line_is_no_leak_and_never_becomes_a_row_without_a_detail(self):
+        import check_provider_conformance as judge
+        devices = self.base / "devices"
+        devices.write_text("\n  \n")
+        self.shell.stub("systemctl", 'printf "\\n   \\n"')
+        self.shell.stub("find", 'printf "\\n\\n"')
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="{self.base}/none"; devices() {{ cat "{devices}"; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
+        ])
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "clean\n")
+        self.assertEqual(judge.parse_leftovers(out.read_text().splitlines()), [])
+        # One real leak among blank lines is one row, with its detail.
+        self.shell.stub("find", 'printf "\\nsystem.slice/pigloros-attempt-9.service\\n\\n"')
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-9.service\n")
+
+    def test_a_cgroup_walk_that_fails_after_printing_still_records_what_it_found(self):
+        import check_provider_conformance as judge
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", 'echo "system.slice/pigloros-attempt-7.service"\nexit 1')
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="{self.base}/none"; devices() {{ :; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
+            'echo reached',
+        ])
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-7.service\n")
+        self.assertEqual(len(judge.parse_leftovers(out.read_text().splitlines())), 1)
+
+    def test_a_cgroup_walk_that_fails_before_printing_is_a_leak_and_never_clean(self):
+        import check_provider_conformance as judge
+        self.shell.stub("systemctl", "")
+        out = self.base / "leftovers"
+        script = "\n".join([
+            f'RUNTIME_ROOT="{self.base}/none"; devices() {{ :; }}; DEVICE_POLLS=1',
+            f'record_leftovers "{out}" /dev/null',
+            'echo reached',
+        ])
+        # find fails at once (an unreadable /sys/fs/cgroup), or exits 127 as a missing find does.
+        for body in ("exit 1", "exit 127"):
+            with self.subTest(body=body):
+                self.shell.stub("find", body)
+                self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+                self.assertEqual(out.read_text(), "leak\tcgroup\tcgroup-walk-failed\n")
+                self.assertEqual(
+                    judge.parse_leftovers(out.read_text().splitlines()), ["cgroup: cgroup-walk-failed"])
+        # A walk that prints a row and then fails keeps that row, and adds no marker.
+        self.shell.stub("find", 'echo "system.slice/pigloros-attempt-3.service"\nexit 1')
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "leak\tcgroup\tsystem.slice/pigloros-attempt-3.service\n")
+        # A walk that succeeds and finds nothing is clean.
+        self.shell.stub("find", "exit 0")
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text(), "clean\n")
+
+    def test_only_the_runtime_root_and_what_is_below_it_count_as_a_leaked_mount(self):
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", "")
+        out = self.base / "leftovers"
+
+        def rows(root: str) -> list[str]:
+            script = f'RUNTIME_ROOT="{root}"; devices() {{ :; }}; DEVICE_POLLS=1\nrecord_leftovers "{out}" /dev/null'
+            self.shell.out(script, COLLECTOR)
+            return out.read_text().splitlines()
+
+        # /proc is mounted, and so is /proc/sys/fs/binfmt_misc or another mount below it.
+        self.assertIn("leak\tmount\t/proc", rows("/proc"))
+        # A sibling that only shares the prefix is not the runtime root.
+        self.assertEqual(rows("/pro"), ["clean"])
+
+    def test_a_mount_a_case_leaves_is_recorded_then_detached_so_the_next_case_can_start(self):
+        out = self.base / "out"
+        root = self.base / "run-pigloros"
+        attempt = f"{root}/sandbox/attempts/0101/root"
+        # The first case ends with the attempt's root still mounted: removal then fails with
+        # EBUSY, and the next provision_runtime (a plain mkdir) would find the root there.
+        (self.base / "mountinfo").write_text(
+            f"1 2 0:3 / {root}/sandbox rw - tmpfs tmpfs rw\n9 2 0:4 / {attempt} rw - tmpfs tmpfs rw\n"
+            f"9 2 0:5 / {self.base}/run-pigloros-sibling rw - tmpfs tmpfs rw\n")
+        detached = self.base / "detached"
+        self.shell.stub("umount", f'printf "%s\\n" "$*" >>"{detached}"')
+        self.shell.stub(
+            "rm", f'for a in "$@"; do [[ $a == --one-file-system && ! -e "{detached}" ]] && exit 1; done\n'
+                  'exec /bin/rm "$@"')
+        script = self.provider_case_script(out).replace(
+            "\nprovider_case ", f'\nMOUNTINFO="{self.base}/mountinfo"\nprovider_case ', 1)
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        # Deepest first, lazily, and never the sibling that only shares the prefix.
+        first = detached.read_text().splitlines()[:2]
+        self.assertEqual(first, [f"--lazy -- {attempt}", f"--lazy -- {root}/sandbox"])
+        for case in ("work-area-exhaustion", "second"):
+            rows = (out / "provider-cases" / case / "leftovers").read_text().splitlines()
+            self.assertEqual(rows, [f"leak\tmount\t{root}/sandbox", f"leak\tmount\t{attempt}"])
+        self.assertFalse(root.exists())
+        # The attempt units a case leaves loaded are stopped, so the next case can reuse their names.
+        self.assertIn("systemctl stop pigloros-attempt-*", (self.base / "calls").read_text())
+
+    def test_mountinfo_escapes_are_decoded_before_a_mount_is_recorded_or_detached(self):
+        root = self.base / "run pigloros"
+        (self.base / "mountinfo").write_text(
+            f"1 2 0:3 / {str(root).replace(' ', chr(92) + '040')}/a\\134b rw - tmpfs tmpfs rw\n"
+            f"1 2 0:3 / {str(root).replace(' ', chr(92) + '040')}/t\\011t rw - tmpfs tmpfs rw\n")
+        script = "\n".join([
+            f'RUNTIME_ROOT="{root}"; MOUNTINFO="{self.base}/mountinfo"',
+            "runtime_mounts",
+        ])
+        self.assertEqual(self.shell.out(script, COLLECTOR).split("\n")[:2],
+                         [f"{root}/a\\b", f"{root}/t\tt"])
+        # A tab in a path becomes a space in the row, so that the row keeps its three fields.
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", "")
+        out = self.base / "leftovers"
+        script += "\n" + "\n".join(["devices() { :; }; DEVICE_POLLS=1", f'record_leftovers "{out}" /dev/null'])
+        self.shell.out(script, COLLECTOR)
+        self.assertEqual(out.read_text().splitlines(),
+                         [f"leak\tmount\t{root}/a\\b", f"leak\tmount\t{root}/t t"])
+
+    def test_mountinfo_decoding_is_byte_exact_single_pass_and_one_line_per_mount(self):
+        root = self.base / "root"
+        (self.base / "mountinfo").write_text(
+            f"1 2 0:3 / {root}/caf\\303\\251 rw - tmpfs tmpfs rw\n"
+            f"1 2 0:3 / {root}/x\\134040y rw - tmpfs tmpfs rw\n"
+            f"1 2 0:3 / {root}/a\\012b rw - tmpfs tmpfs rw\n")
+        script = f'RUNTIME_ROOT="{root}"; MOUNTINFO="{self.base}/mountinfo"; runtime_mounts'
+        # Even under a UTF-8 locale: two bytes make the e-acute, a decoded backslash is not
+        # decoded again (the text \040 stays), and a decoded newline is a space.
+        result = subprocess.run(
+            ["bash", "-c", f'source "{COLLECTOR}"\n{script}'],
+            env=dict(os.environ, PATH=f"{self.shell.bin}:{os.environ['PATH']}", LC_ALL="C.UTF-8"),
+            capture_output=True, check=True)
+        self.assertEqual(result.stdout.decode("utf-8").split("\n"),
+                         [f"{root}/café", f"{root}/x\\040y", f"{root}/a b", ""])
+
+    def test_a_root_that_a_later_attempt_can_remove_does_not_skip_the_next_case(self):
+        out = self.base / "out"
+        attempts = self.base / "attempts"
+        # The first removal of the root fails (a mount), the retry at the next case succeeds.
+        self.shell.stub(
+            "rm", f'if [[ " $* " == *" --one-file-system "* && ! -e "{attempts}" ]]; then\n'
+                  f'  : >"{attempts}"; exit 1\nfi\nexec /bin/rm "$@"')
+        script = self.provider_case_script(out)
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        second = out / "provider-cases" / "second"
+        self.assertIn("execute-report", {path.name for path in second.iterdir()})
+        stages = [line for line in (self.base / "calls").read_text().splitlines()
+                  if line.startswith("pos-sandboxd-conformance stage")]
+        self.assertEqual(len(stages), 2)
+
+    def test_the_stop_of_the_attempt_units_is_bounded_and_their_failed_state_is_cleared(self):
+        calls = self.base / "calls"
+        (self.base / "mountinfo").write_text("")
+        self.shell.stub("timeout", f'printf "timeout %s\\n" "$*" >>"{calls}"')
+        self.shell.stub("systemctl", f'printf "systemctl %s\\n" "$*" >>"{calls}"')
+        self.shell.out(f'MOUNTINFO="{self.base}/mountinfo"; release_runtime_mounts', COLLECTOR)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "timeout 30 systemctl stop pigloros-attempt-*", "systemctl reset-failed pigloros-attempt-*"])
+
+    def test_a_runtime_root_that_stays_skips_the_next_case_visibly_and_the_collector_goes_on(self):
+        import check_provider_conformance as judge
+        out = self.base / "out"
+        self.shell.stub("rm", 'for a in "$@"; do [[ $a == --one-file-system ]] && exit 1; done\nexec /bin/rm "$@"')
+        script = self.provider_case_script(out)
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        skipped = out / "provider-cases" / "second"
+        # No report, so the judge fails the case as no evidence; the leak row says why.
+        self.assertEqual({path.name for path in skipped.iterdir()}, {"execute-stderr", "leftovers"})
+        self.assertIn("could not be removed", (skipped / "execute-stderr").read_text())
+        self.assertEqual(
+            judge.parse_leftovers((skipped / "leftovers").read_text().splitlines()),
+            ["mount: runtime-root-not-removed"])
+        stages = [line for line in (self.base / "calls").read_text().splitlines()
+                  if line.startswith("pos-sandboxd-conformance stage")]
+        self.assertEqual(len(stages), 1)
+
+    def test_a_device_one_case_leaks_is_not_the_next_cases_leak(self):
+        out = self.base / "out"
+        devfile = self.base / "devfile"
+        script = self.provider_case_script(out)
+        script = script.replace("devices() { :; }", f'devices() {{ cat "{devfile}" 2>/dev/null || true; }}')
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        # The first case's execute leaks a loop device, which then stays for the rest of the run.
+        self.shell.stub(
+            "pos-sandboxd-conformance",
+            'if [[ $1 == execute ]]; then\n'
+            f'  printf "loop\\tloop7\\t/img\\t/img\\t7:7\\t-\\n" >"{devfile}"\n'
+            '  printf "execute\\texecuted\\n"\n  exit 0\nfi\n'
+            f'printf "staged\\t{self.base}/installed\\n"\ncat >/dev/null\nexit 0')
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        first = (out / "provider-cases" / "work-area-exhaustion" / "leftovers").read_text()
+        second = (out / "provider-cases" / "second" / "leftovers").read_text()
+        self.assertEqual(first, "leak\tmount\tloop loop7 /img /img 7:7 -\n")
+        self.assertEqual(second, "clean\n")
+
+    def test_a_runtime_root_that_cannot_be_removed_does_not_stop_the_collector(self):
+        out = self.base / "out"
+        # A mount a killed stager left makes the removal fail; the leak is in `leftovers`.
+        self.shell.stub(
+            "rm", 'for a in "$@"; do [[ $a == --one-file-system ]] && exit 1; done\nexec /bin/rm "$@"')
+        script = self.provider_case_script(out) + "\necho reached"
+        self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
+        self.assertTrue((out / "provider-cases" / "work-area-exhaustion" / "leftovers").exists())
+
+    def test_the_leftovers_keep_whole_rows_below_the_judges_evidence_limit(self):
+        import check_provider_conformance as judge
+        self.shell.stub("systemctl", "")
+        self.shell.stub("find", 'for i in $(seq 20000); do echo "pigloros-attempt-$i"; done')
+        out = self.base / "leftovers"
+        script = f'RUNTIME_ROOT="{self.base}/none"; devices() {{ :; }}; DEVICE_POLLS=1\nrecord_leftovers "{out}" /dev/null'
+        self.shell.out(script, COLLECTOR)
+        self.assertLess(out.stat().st_size, judge.MAX_EVIDENCE_BYTES)
+        rows = out.read_text().splitlines()
+        self.assertEqual(len(rows), 200)
+        self.assertEqual(len(judge.parse_leftovers(rows)), 200)
+
+    def test_the_rows_guest_nix_writes_are_the_rows_the_collector_loop_reads(self):
+        vector = json.loads((ROOT / "crates/pos-conformance/tests/vectors/provider-cases-v1.json").read_text())
+        nix = (ROOT / "deploy/nixos/qemu-evidence/guest.nix").read_text()
+        collector = COLLECTOR.read_text()
+        # The columns guest.nix writes: the id, the ceilings in this order, the arguments.
+        names = re.findall(r'"(\w+)"', re.search(r"providerCeilings = .*?\];", nix, re.S).group(0))
+        self.assertEqual(names, ["memory_bytes", "tasks", "watchdog_ms", "output_bytes", "work_bytes"])
+        self.assertIn('"${case.id}\\t${providerCeilings}\\t${lib.concatStringsSep " " case.arguments}\\n"', nix)
+        self.assertIn('lib.concatMapStringsSep "\\t"', nix)
+        self.assertIn('case.runner == "single-execute"', nix)
+        # A white space argument would split into two at the loop, so the build refuses it.
+        self.assertIn('builtins.match "[^[:space:]]+" argument != null', nix)
+        self.assertIn("lib.assertMsg", nix)
+        # The same rows, in Python, fed to the collector's own loop with provider_case stubbed.
+        rows = "".join(
+            "\t".join([case["id"], *(str(vector["ceilings"][name]) for name in names),
+                       " ".join(case["arguments"])]) + "\n"
+            for case in vector["cases"] if case["runner"] == "single-execute")
+        loop = re.search(r"^while IFS=.*?^done 3<\"\$\{provider_cases\}\"$", collector, re.S | re.M).group(0)
+        rows_file = self.base / "rows"
+        rows_file.write_text(rows)
+        seen = self.shell.out(
+            f'provider_cases="{rows_file}"\nprovider_case() {{ printf "%s\\n" "$*"; }}\n{loop}', COLLECTOR
+        ).splitlines()
+        ceilings = vector["ceilings"]
+        expected = [
+            " ".join([case["id"], str(ceilings["memory_bytes"]), str(ceilings["tasks"]),
+                      str(ceilings["watchdog_ms"]), str(ceilings["output_bytes"]),
+                      str(ceilings["work_bytes"]), *case["arguments"]])
+            for case in vector["cases"] if case["runner"] == "single-execute"]
+        self.assertEqual(seen, expected)
+        self.assertEqual(len(set(ceilings.values())), len(ceilings), "distinct values catch a swap")
+
+    def test_every_stage_call_site_is_covered_and_the_guest_ceilings_are_the_stagers_bounds(self):
+        # Two call sites, each run by a test that checks its whole argument list: the daemon case
+        # above and the provider case. A third one fails here until it has its own test.
+        collector = COLLECTOR.read_text()
+        self.assertEqual(len(re.findall(r"pos-sandboxd-conformance stage ", collector)), 2)
+        # The ceilings the collector gives a case that is not a suite case are the stager's bounds.
+        stager = (ROOT / "apps/pos-sandboxd/src/packaged_conformance/stage.rs").read_text()
+        bounds = re.search(r"const GUEST_BOUNDS: \[u64; 5\] = \[(.*?)\];", stager, re.S).group(1)
+        literal = [int(eval(part.replace("_", ""), {"__builtins__": {}}))  # numbers and `*` only
+                   for part in bounds.replace("\n", " ").split(",") if part.strip()]
+        shown = self.shell.out('printf "%s\\n" "${GUEST_CEILINGS[@]}"', COLLECTOR).split()
+        self.assertEqual([int(value) for value in shown], literal)
 
     def test_a_failing_busctl_leaves_a_partial_line_and_the_collector_finishes(self):
         import check_qemu_closure_evidence as checker
@@ -588,27 +1125,54 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(lines[2], "LoadCredential\t")
         self.assertEqual(len(lines), len(checker.CREDENTIAL_PROPERTIES))
 
-    def test_the_signal_fixture_requires_exactly_one_released_adapter(self):
-        unit = "pigloros-attempt-" + "a" * 32 + ".service"
-        self.shell.stub("seq", "echo 1")
-        self.shell.stub("sleep", "true")
-        for listed, exe, expected in (
-            (unit, "/mounted/root/adapter", True),
-            (unit, "/mounted/root/.pigloros/release-launcher", False),
-            (unit + "\n" + unit, "/mounted/root/adapter", False),
-            ("pigloros-attempt-similar.service", "/mounted/root/adapter", False),
-        ):
-            with self.subTest(listed=listed, executable=exe):
-                self.shell.stub("systemctl", (
-                    f'case "$1" in list-units) printf "%s\\n" "{listed}";; '
-                    'show) echo 42;; kill) echo "$*";; esac'))
-                self.shell.stub("readlink", f'[[ $1 == /proc/42/exe ]] && echo "{exe}"')
-                result = self.shell.run('signal_fixture_payload "$$"', COLLECTOR)
-                self.assertEqual(result.returncode == 0, expected, result.stderr)
-                self.assertEqual(
-                    result.stdout,
-                    f"kill --kill-whom=main --signal=SIGKILL {unit}\n" if expected else "",
-                )
+    def test_the_bundle_is_copied_without_changing_ownership_on_the_share(self):
+        attempt = "8" * 32
+        source = self.base / "terminal-qualification" / attempt
+        source.mkdir(parents=True)
+        encoded = bytes((0x82, 0x00, 0xF6))
+        (source / "tme2").write_bytes(encoded)
+        case = self.base / "daemon" / "pre-release-input"
+        case.mkdir(parents=True)
+
+        self.shell.stub("systemctl", "echo 42")
+        self.shell.stub("journalctl", "true")
+        self.shell.stub("pos-sandboxd-conformance", f'printf "attempt\t{attempt}\n"')
+        cp = shutil.which("cp")
+        self.assertIsNotNone(cp)
+        self.shell.stub("cp", f"""
+if [[ " $* " != *" --no-preserve=ownership "* ]]; then
+  echo 'the 9p share rejected ownership preservation' >&2
+  exit 1
+fi
+exec "{cp}" "$@"
+""")
+        self.shell.out(f'cd "{self.base}"\nexecute_case daemon/pre-release-input . 0', COLLECTOR)
+        self.assertEqual((case / "execute-bundle" / "tme2").read_bytes(), encoded)
+        self.assertFalse(source.exists())
+        self.assertTrue((case / "attempt-journal").exists())
+
+    def test_each_daemon_case_runs_one_qualification_option(self):
+        expected = {"daemon/start": "--qualify", "daemon/signal": "--signal-adapter",
+                    "daemon/cancelled": "--cancel", "daemon/pre-release-input": "--fail-input",
+                    "daemon/provider-death": "--provider-death"}
+        for case_id, option in expected.items():
+            with self.subTest(case=case_id):
+                case = self.base / case_id
+                case.mkdir(parents=True, exist_ok=True)
+                log = self.base / "execute-arguments"
+                self.shell.stub("systemctl", "echo 42")
+                self.shell.stub("journalctl", "true")
+                self.shell.stub("pos-sandboxd-conformance", f'printf "%s\\n" "$*" >"{log}"')
+                self.shell.out(f'cd "{self.base}"\nexecute_case {case_id} . 0', COLLECTOR)
+                self.assertEqual(log.read_text(), f"execute . 42 {option}\n")
+
+    def test_a_provider_case_starts_with_an_empty_qualification_directory(self):
+        stale = self.base / "terminal-qualification" / ("1" * 32)
+        stale.mkdir(parents=True)
+        (stale / "agr1").write_bytes(b"left by the last case")
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out), COLLECTOR)
+        self.assertEqual(list((self.base / "terminal-qualification").iterdir()), [])
 
     def test_the_unit_runs_an_absolute_bash_because_a_unit_path_has_none(self):
         sysctl = self.base / "fb_tunnels"
@@ -1442,8 +2006,8 @@ HARDENING_MOUNT_POINTS = {
     "ProtectKernelModules": (), "ProtectKernelLogs": ("dev", "proc"), "ProtectClock": (),
     "ProtectHostname": (), "ProtectProc": ("proc",), "ProcSubset": ("proc",),
     "RestrictNamespaces": (), "RestrictSuidSgid": (), "RestrictRealtime": (),
-    "LockPersonality": (), "SystemCallArchitectures": (), "UMask": (), "KillMode": (),
-    "SendSigKill": (), "StandardInput": (), "StandardOutput": (), "StandardError": (),
+    "LockPersonality": (), "SystemCallArchitectures": (), "SystemCallErrorNumber": (), "UMask": (), "KillMode": (),
+    "KillSignal": (), "SendSigKill": (), "StandardInput": (), "StandardOutput": (), "StandardError": (),
 }
 # The mount points that transient_unit.rs names as constants, by constant, as image paths.
 TRANSIENT_UNIT_MOUNT_POINTS = {"LAUNCHER_DESTINATION": ".pigloros/release-launcher", "WORK_MOUNT_PATH": "work"}
@@ -1451,23 +2015,41 @@ ROOT_DIRECTORY_MOUNT_POINTS = {
     point for points in HARDENING_MOUNT_POINTS.values() for point in points
 } | {TRANSIENT_UNIT_MOUNT_POINTS["WORK_MOUNT_PATH"]}
 ROOT_FILE_MOUNT_POINT = TRANSIENT_UNIT_MOUNT_POINTS["LAUNCHER_DESTINATION"]
+ROOT_MOUNT_POINTS = ROOT_DIRECTORY_MOUNT_POINTS | {ROOT_FILE_MOUNT_POINT}
 
 
 class ImageMountPointTests(unittest.TestCase):
     def test_the_evidence_image_provisions_required_mount_points_with_the_right_types(self):
         script = (ROOT / "deploy/nixos/qemu-evidence/build-images.sh").read_text()
-        commands = script.replace("\\\n", "")
-        mkdir_arguments = re.findall(r"^mkdir -p (.+)$", commands, re.M)
-        directories = {
-            path
-            for arguments in mkdir_arguments
-            for path in re.findall(r'"\$\{work\}/tree/([^"]+)"', arguments)
-        }
-        file_placeholders = set(re.findall(r'^: >"\$\{work\}/tree/([^"]+)"$', commands, re.M))
-        self.assertLessEqual(ROOT_DIRECTORY_MOUNT_POINTS, directories)
-        self.assertTrue(ROOT_DIRECTORY_MOUNT_POINTS.isdisjoint(file_placeholders))
-        self.assertIn(ROOT_FILE_MOUNT_POINT, file_placeholders)
-        self.assertNotIn(ROOT_FILE_MOUNT_POINT, directories)
+        created_directories = set()
+        created_files = set()
+        in_mkdir = False
+        for line in script.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("mkdir -p "):
+                in_mkdir = True
+            if in_mkdir:
+                created_directories.update(
+                    re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
+                )
+                in_mkdir = stripped.endswith("\\")
+            if stripped.startswith(": >"):
+                created_files.update(
+                    re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
+                )
+
+        launcher = ".pigloros/release-launcher"
+        mount_directories = ROOT_MOUNT_POINTS - {launcher}
+        support_directories = {"usr/lib", "usr/share/pigloros", ".pigloros"}
+        self.assertEqual(
+            created_directories,
+            mount_directories | support_directories,
+        )
+        self.assertEqual(created_files, {launcher})
+        self.assertLessEqual(ROOT_DIRECTORY_MOUNT_POINTS, created_directories)
+        self.assertTrue(ROOT_DIRECTORY_MOUNT_POINTS.isdisjoint(created_files))
+        self.assertIn(ROOT_FILE_MOUNT_POINT, created_files)
+        self.assertNotIn(ROOT_FILE_MOUNT_POINT, created_directories)
 
     def test_every_hardening_property_is_classified(self):
         source = (ROOT / "apps/pos-sandboxd/src/hardening.rs").read_text()

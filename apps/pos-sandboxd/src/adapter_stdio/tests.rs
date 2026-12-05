@@ -158,6 +158,25 @@ async fn descriptors_the_reactor_refuses_feed_and_capture_nothing() -> TestResul
 }
 
 #[tokio::test]
+async fn an_unacknowledged_ending_aborts_without_draining_later_output() -> TestResult {
+    let (unit, provider) = open_channels()?;
+    let (_, output, _) = unit.into_parts();
+    let mut output = std::fs::File::from(std::os::fd::OwnedFd::from(output));
+    let (written, write_result) = tokio::sync::oneshot::channel();
+    let captured = capture(provider.output, 16, async move {
+        written
+            .send(output.write_all(b"queued after failure"))
+            .unwrap_or_default();
+        false
+    })
+    .await;
+    write_result.await.map_err(std::io::Error::other)??;
+    assert!(captured.bytes.is_empty());
+    assert_eq!(captured.stop, CaptureStop::Aborted);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unreadable_input_stops_the_feed() -> TestResult {
     let (_unit, provider) = open_channels()?;
     let payload: Arc<dyn AttemptPayload> = Arc::new(TestPayload {
@@ -300,6 +319,18 @@ fn the_launcher_never_touches_stdin_or_stdout() -> TestResult {
         .iter()
         .any(|path| path.ends_with("launcher/process_identity.rs")));
     assert!(files.iter().all(|path| !path.ends_with("tests.rs")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drain_reads_what_is_queued_then_stops_at_the_empty_pipe() -> TestResult {
+    let (read, write) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC)?;
+    let mut writer = std::fs::File::from(write);
+    writer.write_all(b"abc")?;
+    let channel = Receiver::from_owned_fd_unchecked(read)?;
+    let mut bytes = Vec::new();
+    assert_eq!(drain(&channel, 16, &mut bytes), CaptureStop::EndOfStream);
+    assert_eq!(bytes, b"abc");
     Ok(())
 }
 

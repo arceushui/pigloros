@@ -235,13 +235,13 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertGreater(len(checker.check_limits(subject)), 0)
 
     def test_a_served_exchange_cannot_reach_a_draft_operation(self) -> None:
-        export = f"/v1/exports/{checker.SAMPLE_ULID}"
-        with self.assertRaisesRegex(checker.ContractError, "Draft operation getExport"):
-            contract().operation_for("GET", export)
+        replay = f"/v1/replays/{checker.SAMPLE_ULID}"
+        with self.assertRaisesRegex(checker.ContractError, "Draft operation getReplay"):
+            contract().operation_for("GET", replay)
         exchange = {
             "router": "loopback",
             "method": "GET",
-            "path": export,
+            "path": replay,
             "expect": {"status": 401, "body": {"json": problem(401, "unauthenticated")}},
         }
         payload = {"subcases": [{"id": "draft.1", "exchanges": [exchange]}]}
@@ -254,9 +254,9 @@ class CheckGatewayContractTest(unittest.TestCase):
         examples = [
             (name, item)
             for name, item in checker.load_examples()
-            if item["operation_id"] != "getExport"
+            if item["operation_id"] != "getReplay"
         ]
-        with self.assertRaisesRegex(checker.ContractError, "getExport has no golden example"):
+        with self.assertRaisesRegex(checker.ContractError, "getReplay has no golden example"):
             checker.check_examples(contract(), examples)
 
     def test_a_draft_family_without_a_fail_closed_example_is_rejected(self) -> None:
@@ -368,8 +368,8 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_every_draft_array_string_and_map_is_bounded(self) -> None:
         document = copy.deepcopy(DOCUMENT)
         schemas = document["components"]["schemas"]
-        del schemas["Export"]["properties"]["members"]["maxItems"]
-        del document["x-pigloros-limits"]["page_items"]["enforced_by"]["schema"][4]
+        del schemas["Ensemble"]["properties"]["forks"]["maxItems"]
+        del document["x-pigloros-limits"]["ensemble_forks"]["enforced_by"]["schema"][1]
         with self.assertRaisesRegex(checker.ContractError, "unbounded array"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
@@ -381,7 +381,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
         schemas = document["components"]["schemas"]
-        schemas["Export"]["properties"]["labels"] = {
+        schemas["Replay"]["properties"]["labels"] = {
             "type": "object",
             "additionalProperties": {"const": 1},
         }
@@ -498,7 +498,7 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_an_export_lists_every_produced_under_mode_profile(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/Export"}
-        body = example("draft-export-exported")["response"]["body"]
+        body = example("export-exported")["response"]["body"]
         self.assertEqual(subject.schema_errors(body, schema), [])
         self.assertTrue(subject.schema_errors(
             {key: value for key, value in body.items()
@@ -512,7 +512,7 @@ class CheckGatewayContractTest(unittest.TestCase):
             {**body, "produced_under_mode_profiles": [entry] * 65}, schema))
 
     def test_a_disclosed_mode_profile_names_its_golden_digest(self) -> None:
-        body = example("draft-export-exported")["response"]["body"]
+        body = example("export-exported")["response"]["body"]
         self.assertEqual(checker.mode_profile_errors(body), [])
         forged = copy.deepcopy(body)
         forged["produced_under_mode_profiles"][0]["mode_profile_digest"] = "0" * 64
@@ -741,7 +741,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         for name, schema_name in (
             ("draft-ensemble-complete", "Ensemble"),
             ("draft-replay-degraded", "Replay"),
-            ("draft-export-exported", "Export"),
+            ("export-exported", "Export"),
         ):
             body = example(name)["response"]["body"]
             schema = {"$ref": f"#/components/schemas/{schema_name}"}
@@ -785,11 +785,100 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_an_exported_export_names_its_repro_manifest(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/Export"}
-        exported = example("draft-export-exported")["response"]["body"]
+        exported = example("export-exported")["response"]["body"]
         self.assertEqual(subject.schema_errors(exported, schema), [])
         self.assertTrue(subject.schema_errors({**exported, "repro_manifest": None}, schema))
         admitted = {**exported, "state": "admitted", "repro_manifest": None}
         self.assertEqual(subject.schema_errors(admitted, schema), [])
+
+    def test_an_export_member_without_evidence_has_no_digest_or_size(self) -> None:
+        subject = contract()
+        schema = {"$ref": "#/components/schemas/Export"}
+        degraded = example("export-degraded")["response"]["body"]
+        self.assertEqual(subject.schema_errors(degraded, schema), [])
+        missing = degraded["members"][1]
+        self.assertEqual((missing["state"], missing["digest"], missing["byte_size"]),
+                         ("evidence-missing", None, None))
+        for member, change in (
+            (1, {"digest": "1" * 64, "byte_size": None}),
+            (1, {"digest": None, "byte_size": 8}),
+            (0, {"digest": None, "byte_size": None}),
+            (0, {"digest": "1" * 64, "byte_size": None}),
+            (2, {"byte_size": 8388609}),
+        ):
+            forged = copy.deepcopy(degraded)
+            forged["members"][member].update(change)
+            self.assertTrue(subject.schema_errors(forged, schema), (member, change))
+
+    def test_a_cbor_success_body_is_only_a_byte_string_on_a_200(self) -> None:
+        member = "/v1/me/exports/{export_id}/members/{member_index}"
+        document = copy.deepcopy(DOCUMENT)
+        responses = document["paths"][member]["get"]["responses"]
+        self.assertEqual(responses["200"]["content"]["application/cbor"]["schema"],
+                         checker.CBOR_SCHEMA)
+        checker.check_description(contract(document=document))
+        widened = copy.deepcopy(document)
+        widened["paths"][member]["get"]["responses"]["200"]["content"][
+            "application/cbor"]["schema"] = {"type": "object"}
+        with self.assertRaisesRegex(checker.ContractError, "a CBOR body is a 200 byte string"):
+            checker.check_description(contract(document=widened))
+        failing = copy.deepcopy(document)
+        failing["paths"][member]["get"]["responses"]["404"]["content"] = responses["200"]["content"]
+        with self.assertRaisesRegex(checker.ContractError, "a CBOR body is a 200 byte string"):
+            checker.check_description(contract(document=failing))
+        created = copy.deepcopy(document)
+        created["paths"]["/v1/me/exports"]["post"]["responses"]["202"]["content"][
+            "application/cbor"] = {"schema": checker.CBOR_SCHEMA}
+        with self.assertRaisesRegex(checker.ContractError, "a CBOR body is a 200 byte string"):
+            checker.check_description(contract(document=created))
+
+    def test_a_cbor_example_states_its_bytes_as_lower_case_hex(self) -> None:
+        operations = checker.operations_by_id(contract())
+        golden = example("export-member-bytes")
+        checker.check_example(contract(), operations, "member", golden)
+        self.assertEqual(golden["response"]["status"], 200)
+        for change, message in (
+            ({"body_hex": "8364"[:3]}, "lower-case hex"),
+            ({"body_hex": ""}, "lower-case hex"),
+            ({"body_hex": "AB"}, "lower-case hex"),
+            ({"body_hex": 7}, "states body_hex and no body"),
+            ({"body": {"x": 1}}, "states body_hex and no body"),
+            ({"body_hex": "00" * (8388608 + 1)}, "exceeds export_member_bytes"),
+        ):
+            forged = copy.deepcopy(golden)
+            forged["response"].update(change)
+            with self.assertRaisesRegex(checker.ContractError, message):
+                checker.check_example(contract(), operations, "forged", forged)
+        limit = "00" * 8388608
+        forged = copy.deepcopy(golden)
+        forged["response"]["body_hex"] = limit
+        checker.check_example(contract(), operations, "limit", forged)
+        json_body = copy.deepcopy(golden)
+        del json_body["response"]["body_hex"]
+        json_body["response"]["body"] = {"x": 1}
+        with self.assertRaisesRegex(checker.ContractError, "does not answer application/json"):
+            checker.check_example(contract(), operations, "json", json_body)
+        hex_on_json = copy.deepcopy(example("export-admitted"))
+        hex_on_json["response"]["body_hex"] = "00"
+        with self.assertRaisesRegex(checker.ContractError, "does not answer application/cbor"):
+            checker.check_example(contract(), operations, "hex", hex_on_json)
+        failure = copy.deepcopy(example("export-member-deleted"))
+        failure["response"]["body_hex"] = "00"
+        with self.assertRaisesRegex(checker.ContractError, "does not answer application/cbor"):
+            checker.check_example(contract(), operations, "failure", failure)
+
+    def test_a_frozen_cbor_response_stays_a_byte_string(self) -> None:
+        member = "/v1/me/exports/{export_id}/members/{member_index}"
+        baseline = checker.load(checker.BASELINE)
+        frozen = baseline["paths"][member]["get"]["responses"]["200"]["content"]
+        self.assertEqual(frozen["application/cbor"]["schema"], checker.CBOR_SCHEMA)
+        self.assertTrue(any(name == "export-member-bytes.json"
+                            for name, _ in checker.load_examples(checker.FROZEN_EXAMPLES)))
+        document = copy.deepcopy(DOCUMENT)
+        responses = document["paths"][member]["get"]["responses"]
+        responses["200"]["content"] = {"application/json": {"schema": {"type": "object"}}}
+        with self.assertRaises(checker.ContractError):
+            checker.check_compatibility(contract(document=document))
 
     def test_an_identifier_is_ascii_so_its_length_is_its_byte_length(self) -> None:
         subject = contract()
@@ -806,8 +895,8 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        export = document["paths"]["/v1/exports/{export_id}"]["get"]
-        export["parameters"].append(
+        replay = document["paths"]["/v1/replays/{replay_id}"]["get"]
+        replay["parameters"].append(
             {
                 "name": "synthetic_seq",
                 "in": "query",
@@ -1209,7 +1298,7 @@ class CheckGatewayContractTest(unittest.TestCase):
                 item["response"]["body"]["head"] = -1
         with self.assertRaisesRegex(checker.ContractError, "response invalid"):
             checker.check_compatibility(contract(), frozen=broken)
-        drafted = frozen + [("draft.json", example("draft-export-exported"))]
+        drafted = frozen + [("draft.json", example("draft-replay-degraded"))]
         with self.assertRaisesRegex(checker.ContractError, "no served operation"):
             checker.check_compatibility(contract(), frozen=drafted)
         with self.assertRaisesRegex(checker.ContractError, "no frozen compatibility examples"):
@@ -1217,18 +1306,18 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_promoted_operation_must_be_frozen_and_freezing_only_appends(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        export = document["paths"]["/v1/exports/{export_id}"]["get"]
-        export["x-pigloros-status"] = "served"
+        replay = document["paths"]["/v1/replays/{replay_id}"]["get"]
+        replay["x-pigloros-status"] = "served"
         self.assert_breaking(
-            document, "GET /v1/exports/{export_id}: a served operation is not frozen"
+            document, "GET /v1/replays/{replay_id}: a served operation is not frozen"
         )
         promoted = contract(document=document)
         baseline = checker.load(checker.BASELINE)
         frozen = checker.freeze(promoted, baseline)
-        self.assertEqual(frozen["paths"]["/v1/exports/{export_id}"]["get"]["operationId"],
-                         "getExport")
-        self.assertIn("Export", frozen["components"]["schemas"])
-        self.assertNotIn("Export", baseline["components"]["schemas"])
+        self.assertEqual(frozen["paths"]["/v1/replays/{replay_id}"]["get"]["operationId"],
+                         "getReplay")
+        self.assertIn("Replay", frozen["components"]["schemas"])
+        self.assertNotIn("Replay", baseline["components"]["schemas"])
         self.assertIn("ResourceEnvelope", frozen["components"]["schemas"])
         for path in baseline["paths"]:
             self.assertEqual(frozen["paths"][path], baseline["paths"][path])
@@ -1537,11 +1626,16 @@ class CheckGatewayContractTest(unittest.TestCase):
         del removed["events_per_timeline"]
         with self.assertRaisesRegex(checker.ContractError, "events_per_timeline was removed"):
             checker.check_frozen_limits(frozen, removed, prefixes)
-        draft = copy.deepcopy(current)
-        draft["page_items"]["enforced_by"]["schema"] = [
-            path for path in draft["page_items"]["enforced_by"]["schema"] if "Export" not in path
-        ]
-        checker.check_frozen_limits(frozen, draft, prefixes)
+        served_path = "/components/schemas/Export/properties/members/maxItems"
+        self.assertIn(served_path, frozen["page_items"]["enforced_by"]["schema"])
+        dropped = copy.deepcopy(current)
+        dropped["page_items"]["enforced_by"]["schema"].remove(served_path)
+        with self.assertRaisesRegex(checker.ContractError, "keyword was dropped"):
+            checker.check_frozen_limits(frozen, dropped, prefixes)
+        draft_path = "/components/schemas/Ensemble/properties/forks/maxItems"
+        was_draft = copy.deepcopy(frozen)
+        was_draft["page_items"]["enforced_by"]["schema"].append(draft_path)
+        checker.check_frozen_limits(was_draft, current, prefixes)
 
     def test_a_limit_declares_its_surface_and_direction(self) -> None:
         document = copy.deepcopy(DOCUMENT)

@@ -6,12 +6,10 @@ use super::{service, service_value, TerminationEvidenceFields};
 use crate::sandbox_provider_protocol::codec::{
     array, bool_value, bytes_value, id16, text, text_value, uint, uint_value,
 };
-use crate::sandbox_provider_protocol::evidence::{consistent, u32_in, Result, STOP_TIMEOUT_USEC};
+use crate::sandbox_provider_protocol::evidence::{consistent, u32_in, Result};
 use crate::sandbox_provider_protocol::{
-    SandboxProviderProtocolError, ServiceFacts, WATCHDOG_GRACE_NS,
+    SandboxProviderProtocolError, ServiceFacts, STOP_TIMEOUT_NS, WATCHDOG_GRACE_NS,
 };
-
-const STOP_TIMEOUT_NS: u64 = STOP_TIMEOUT_USEC * 1_000;
 
 /// The manager observations that distinguish a runtime timeout from a stop timeout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

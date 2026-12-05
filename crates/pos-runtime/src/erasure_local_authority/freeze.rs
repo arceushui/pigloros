@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pos_core::{
     local_erasure_export_recipient_v1, local_erasure_fork_admission_v1,
-    local_erasure_fork_scope_v1, local_erasure_key_digest_v1, local_erasure_owner_ref_v1,
-    local_erasure_replica_id_v1, local_erasure_replica_set_v1, local_erasure_signature_message_v1,
+    local_erasure_fork_scope_v1, local_erasure_gateway_revisions_target_v1,
+    local_erasure_key_digest_v1, local_erasure_owner_ref_v1, local_erasure_replica_id_v1,
+    local_erasure_replica_set_v1, local_erasure_signature_message_v1,
     local_erasure_store_target_v1, local_erasure_timeline_payload_v1, ArtifactDataClassV1,
     ArtifactRegistrationCatalogRowV1, CanonicalBytes, EntityId, ErasureApplicabilityDecisionV1,
     ErasureArtifactClassV1, ErasureAtomicFreezeAdmissionInputV1, ErasureAtomicFreezeAdmissionV1,
@@ -236,13 +237,16 @@ impl LocalErasureAuthorityV1 {
     /// # Errors
     /// `Refused` above 4,096 targets or when a view list is over its bound;
     /// otherwise the closed read or encoding error.
-    pub(super) fn closure(
+    pub(super) fn closure<S>(
         &self,
         view: &dyn ErasureAuthorityReadViewV1,
-        actor: EntityId,
+        (actor, subject): (EntityId, S),
         scope: ErasureScopeV1,
         affected: &[TimelineId],
-    ) -> Result<ClosureV1, ShortfallV1> {
+    ) -> Result<ClosureV1, ShortfallV1>
+    where
+        S: FnOnce() -> Result<ErasureReferenceV1, ErasureErrorV1>,
+    {
         let store = self.bundle.store_identity;
         let private = scope == ErasureScopeV1::PrivateSubjectData;
         let class = data_class(scope);
@@ -291,6 +295,10 @@ impl LocalErasureAuthorityV1 {
                         .and_then(|cells| extend_bounded(&mut closure, cells))
                 })
                 .and_then(|()| {
+                    Self::revision_cells(view, (actor, subject), private, store, target)
+                        .and_then(|cells| extend_bounded(&mut closure, cells))
+                })
+                .and_then(|()| {
                     Self::subject_keys(view, actor, private)
                         .map_err(ShortfallV1::from)
                         .and_then(|keys| {
@@ -326,6 +334,50 @@ impl LocalErasureAuthorityV1 {
                 })
             })
             .map(|()| closure)
+    }
+
+    /// The one `gateway-revision` cell of a private-subject-data request
+    /// whose actor holds at least one Preference or `OptionSpec` revision.
+    fn revision_cells<S>(
+        view: &dyn ErasureAuthorityReadViewV1,
+        (actor, subject): (EntityId, S),
+        private: bool,
+        store: ErasureReferenceV1,
+        target: impl Fn(
+            ErasureArtifactClassV1,
+            ErasureReferenceV1,
+            ErasureReferenceV1,
+        ) -> ErasureRequiredTargetV1,
+    ) -> Result<Vec<ClosureCellV1>, ShortfallV1>
+    where
+        S: FnOnce() -> Result<ErasureReferenceV1, ErasureErrorV1>,
+    {
+        let count = if private {
+            view.gateway_revision_count(actor)
+        } else {
+            Ok(0)
+        };
+        count
+            .map_err(ShortfallV1::from)
+            .and_then(|count| {
+                (count > 0)
+                    .then(|| {
+                        subject()
+                            .and_then(|subject| {
+                                local_erasure_gateway_revisions_target_v1(store, subject)
+                            })
+                            .map(|digest| {
+                                (
+                                    target(Export, digest, NO_COMPONENT),
+                                    Artifact,
+                                    "gateway-revision",
+                                )
+                            })
+                    })
+                    .transpose()
+                    .map_err(ShortfallV1::from)
+            })
+            .map(|cell| cell.into_iter().collect())
     }
 
     /// The role-0 keys of the ADR-091 `subject:<hex>` owner, every epoch,
@@ -401,7 +453,14 @@ impl LocalErasureAuthorityV1 {
     ) -> Result<bool, ErasureErrorV1> {
         self.affected_timelines(view, actor)
             .map_err(ShortfallV1::from)
-            .and_then(|affected| self.closure(view, actor, scope, &affected))
+            .and_then(|affected| {
+                self.closure(
+                    view,
+                    (actor, || self.actor_subject(view, actor)),
+                    scope,
+                    &affected,
+                )
+            })
             .map(Some)
             .or_else(ShortfallV1::resolved)
             .map(|closure| closure.is_some())
@@ -433,21 +492,26 @@ impl LocalErasureAuthorityV1 {
             })
             .map_err(ShortfallV1::from)
             .and_then(|(erq1, actor, affected)| {
-                self.closure(view, actor, erq1.scope(), &affected)
-                    .and_then(|closure| {
-                        permitted(
-                            &closure,
-                            data_class(erq1.scope()),
-                            &LOCAL_ERASURE_CLASSIFICATION_V1,
-                        )
-                        .then_some(closure)
-                        .filter(|_| scope_fits(affected.len()))
-                        .ok_or(ShortfallV1::Refused)
-                    })
-                    .and_then(|closure| {
-                        self.draft(&erq1, affected, &closure)
-                            .map_err(ShortfallV1::from)
-                    })
+                self.closure(
+                    view,
+                    (actor, || Ok(erq1.subject())),
+                    erq1.scope(),
+                    &affected,
+                )
+                .and_then(|closure| {
+                    permitted(
+                        &closure,
+                        data_class(erq1.scope()),
+                        &LOCAL_ERASURE_CLASSIFICATION_V1,
+                    )
+                    .then_some(closure)
+                    .filter(|_| scope_fits(affected.len()))
+                    .ok_or(ShortfallV1::Refused)
+                })
+                .and_then(|closure| {
+                    self.draft(&erq1, affected, &closure)
+                        .map_err(ShortfallV1::from)
+                })
             })
     }
 
@@ -1076,6 +1140,102 @@ mod tests {
         assert_eq!(extend_bounded(&mut twice, cells.clone()), Ok(()));
         assert_eq!(extend_bounded(&mut twice, cells), Ok(()));
         assert_eq!(twice.get(&key_target(0x05)).map(BTreeSet::len), Some(2));
+    }
+
+    #[test]
+    fn the_revision_cell_follows_the_actors_revision_count() -> TestResult {
+        use crate::erasure_authority_view::revision_reads::{view_over, RevisionReadsV1};
+        let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
+        let store = ErasureReferenceV1::from_digest([0x04; 32]);
+        let subject = ErasureReferenceV1::from_digest([0x08; 32]);
+        let cells = |held: usize, private: bool| {
+            let reads = RevisionReadsV1(held);
+            view_over(&reads)
+                .map_err(ShortfallV1::from)
+                .and_then(|view| {
+                    LocalErasureAuthorityV1::revision_cells(
+                        &view,
+                        (actor, || Ok(subject)),
+                        private,
+                        store,
+                        target,
+                    )
+                })
+        };
+        let expected = local_erasure_gateway_revisions_target_v1(store, subject)?;
+        assert_eq!(cells(0, true), Ok(Vec::new()));
+        for held in [1, 4_096] {
+            assert_eq!(
+                cells(held, true),
+                Ok(vec![(
+                    target(Export, expected, NO_COMPONENT),
+                    Artifact,
+                    "gateway-revision"
+                )])
+            );
+        }
+        assert_eq!(cells(4_097, true), Err(ShortfallV1::Refused));
+        // A consented request holds no revision cell however many exist.
+        assert_eq!(cells(4_097, false), Ok(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn the_subject_is_derived_only_for_a_private_actor_with_revisions() {
+        use crate::erasure_authority_view::revision_reads::{view_over, RevisionReadsV1};
+        let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
+        let failing = || Err(ErasureErrorV1::Unauthorized);
+        let cells = |held: usize, private: bool| {
+            let reads = RevisionReadsV1(held);
+            view_over(&reads)
+                .map_err(ShortfallV1::from)
+                .and_then(|view| {
+                    LocalErasureAuthorityV1::revision_cells(
+                        &view,
+                        (actor, failing),
+                        private,
+                        ErasureReferenceV1::from_digest([0x04; 32]),
+                        target,
+                    )
+                })
+                .map(|cells| cells.len())
+        };
+        assert_eq!(cells(1, false), Ok(0));
+        assert_eq!(cells(0, true), Ok(0));
+        assert_eq!(
+            cells(1, true),
+            Err(ShortfallV1::Failed(ErasureErrorV1::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn the_revision_target_takes_one_of_the_4096_targets() {
+        let store = target(
+            TimelineReplay,
+            ErasureReferenceV1::from_digest([0x04; 32]),
+            NO_COMPONENT,
+        );
+        let revisions = target(
+            Export,
+            ErasureReferenceV1::from_digest([0x07; 32]),
+            NO_COMPONENT,
+        );
+        let head_cells = vec![
+            (store, Artifact, "client-cache-signal"),
+            (store, Replica, "local-replica"),
+            (revisions, Artifact, "gateway-revision"),
+        ];
+        // The store and revision targets leave 4,094 key targets.
+        let mut closure = ClosureV1::new();
+        assert_eq!(extend_bounded(&mut closure, head_cells.clone()), Ok(()));
+        assert_eq!(extend_bounded(&mut closure, key_cells(4_094)), Ok(()));
+        assert_eq!(closure.len(), 4_096);
+        let mut over = ClosureV1::new();
+        assert_eq!(extend_bounded(&mut over, head_cells), Ok(()));
+        assert_eq!(
+            extend_bounded(&mut over, key_cells(4_095)),
+            Err(ShortfallV1::Refused)
+        );
     }
 
     #[test]

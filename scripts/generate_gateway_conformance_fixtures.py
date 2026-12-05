@@ -130,6 +130,9 @@ ROUTE_CAPABILITY = {
     "revoke": "consent.revoke",
     "erasures": "erasure.request",
     "erasure": "erasure.read",
+    "exports": "export.create",
+    "export": "export.read",
+    "export-member": "export.member.read",
     "rooms": "scenario-room.create",
     "revisions": "scenario-room.derive",
     "revision": "scenario-room.read",
@@ -168,6 +171,7 @@ def route_of(path: str) -> str | None:
         "/v1/session": "session",
         "/v1/me/consent-revocations": "revoke",
         "/v1/me/erasures": "erasures",
+        "/v1/me/exports": "exports",
     }
     if base in fixed:
         return fixed[base]
@@ -176,6 +180,10 @@ def route_of(path: str) -> str | None:
         return match.group(2)
     if re.fullmatch(r"/v1/me/erasures/[^/]+", base):
         return "erasure"
+    if re.fullmatch(r"/v1/me/exports/[^/]+", base):
+        return "export"
+    if re.fullmatch(r"/v1/me/exports/[^/]+/members/[^/]+", base):
+        return "export-member"
     if re.fullmatch(r"/v1/scenario-rooms/[^/]+/revisions", base):
         return "revisions"
     if re.fullmatch(r"/v1/scenario-rooms/[^/]+/revisions/[1-9][0-9]*", base):
@@ -763,7 +771,7 @@ ERASURE_INSTANCE = f"{ERASURES_PATH}/{{erasure_id}}"
 UNKNOWN_ERASURE = "01JC0GATEWAYW90ERASVRE0001"
 # The compiled Local erasure policy (ELP1) every Local erasure request pins (ADR-136 §4): the
 # digest pos-runtime pins as LOCAL_ERASURE_POLICY_REFERENCE_V1 and recomputes in its tests.
-LOCAL_ERASURE_POLICY = "e12e33dfd34dade0faf2ce530a187226eaae154bf195c3ad9e30404f86b0b83d"
+LOCAL_ERASURE_POLICY = "bf1837a0675958795df9e4bfd1dd9726254818331c1fb6b1fae664dbc1195018"
 RETAINED_CLASSES = ["public-record", "aggregate", "structural-audit-metadata"]
 
 
@@ -790,6 +798,40 @@ def request_erasure(
 
 
 def read_erasure(expect: dict, path: str = ERASURE_PATH) -> Exchange:
+    return Exchange("loopback", "GET", path, expect, actor=True)
+
+
+EXPORTS_PATH = "/v1/me/exports"
+# The problem `instance` of the getExport and getExportMember routes: their route templates.
+EXPORT_INSTANCE = f"{EXPORTS_PATH}/{{export_id}}"
+EXPORT_MEMBER_INSTANCE = f"{EXPORT_INSTANCE}/members/{{member_index}}"
+# An export ID no fixture Gateway holds.
+UNKNOWN_EXPORT = "01JC0GATEWAYW90EXP0RT00099"
+
+
+def export_request(acknowledged: bool = True) -> dict:
+    return {
+        "schema_version": 1,
+        "include": ["events"],
+        "external_copy_acknowledged": acknowledged,
+    }
+
+
+def request_export(expect: dict, acknowledged: bool = True, actor: bool = True) -> Exchange:
+    """`createExport` as the fixture actor; every request carries the sub-case ID as its
+    Idempotency-Key."""
+    return Exchange(
+        "loopback",
+        "POST",
+        EXPORTS_PATH,
+        expect,
+        actor=actor,
+        body=export_request(acknowledged),
+        has_body=True,
+    )
+
+
+def read_export(expect: dict, path: str = f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}") -> Exchange:
     return Exchange("loopback", "GET", path, expect, actor=True)
 
 
@@ -1119,6 +1161,20 @@ def denied_subcases() -> list[SubCase]:
             ],
         ),
         SubCase(
+            "den.18",
+            "without the export grants a request, a status read and a member read are unauthorized",
+            "authorized",
+            [
+                request_export(problem(403, "unauthorized", EXPORTS_PATH)),
+                read_export(problem(403, "unauthorized", EXPORT_INSTANCE)),
+                read_export(
+                    problem(403, "unauthorized", EXPORT_MEMBER_INSTANCE),
+                    path=f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}/members/0",
+                ),
+                request_export(problem(401, "unauthenticated", EXPORTS_PATH), actor=False),
+            ],
+        ),
+        SubCase(
             "den.11",
             "a Gateway without the Local erasure authority serves no erasure",
             "authorized-erasure-closed",
@@ -1244,6 +1300,22 @@ def malformed_subcases() -> list[SubCase]:
                 read_erasure(
                     problem(400, "invalid-request", ERASURE_INSTANCE),
                     path=f"{ERASURES_PATH}/not-an-erasure",
+                ),
+            ],
+        ),
+        SubCase(
+            "mal.9",
+            "an unacknowledged export, a malformed export ID and a malformed member index",
+            "authorized",
+            [
+                request_export(problem(400, "invalid-request", EXPORTS_PATH), acknowledged=False),
+                read_export(
+                    problem(400, "invalid-request", EXPORT_INSTANCE),
+                    path=f"{EXPORTS_PATH}/not-an-export",
+                ),
+                read_export(
+                    problem(400, "invalid-request", EXPORT_MEMBER_INSTANCE),
+                    path=f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}/members/1024",
                 ),
             ],
         ),

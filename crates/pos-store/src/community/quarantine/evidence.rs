@@ -32,10 +32,10 @@ use pos_core::community_lifecycle::{
     CommunityScopeMembersV1, CommunitySharedCountsV1, CommunityTrustViewRowV1,
     CommunityTypedInputRefsV1,
 };
-use pos_core::{AuthorityTrustRootSealV1, Hash};
+use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use zeroize::Zeroizing;
 
-use super::super::current_view_head::CommunityViewRowsV1;
+use super::super::current_view_head::{CommunityHeadViewV1, CommunityViewRowsV1};
 use super::super::extractor::{
     prepare_community_artifact_batch_v1, CommunityArtifactBatchFormV1, CommunityArtifactBatchV1,
     CommunityArtifactRecordInputV1, CommunityControlBatchInputV1,
@@ -285,7 +285,7 @@ impl MemoryCommunityDomainV1 {
             outcome,
             receipt,
         } = applied;
-        metadata_key(operation).and_then(|key| {
+        metadata_key(&operation.metadata_facts()).and_then(|key| {
             self.admit_failure(seal, lifecycle, operation, &ledger, &key, &protected)
                 .and_then(|admitted| {
                     let cohort_copy = protected.cohort_copy.to_canonical_cbor();
@@ -384,41 +384,59 @@ impl MemoryCommunityDomainV1 {
         keys: &[&CommunityKeyIntentV1],
         inventory_generation: u64,
     ) -> Result<CommunityCurrentViewV1, Error> {
+        self.operation_head(operation)
+            .and_then(|head| {
+                self.operation_trust_row(lifecycle, operation)
+                    .map(|trust_row| (head, trust_row))
+            })
+            .and_then(|(head, trust_row)| {
+                self.current_view(
+                    head,
+                    CommunityViewRowsV1 {
+                        coordinates: (
+                            operation.timeline(),
+                            operation.member.generation,
+                            inventory_generation,
+                        ),
+                        trust_rows: vec![trust_row],
+                        keys,
+                    },
+                )
+            })
+    }
+
+    /// T's selection with the metadata chain's authority row.
+    fn operation_head(&self, operation: &OperationV1<'_>) -> Result<CommunityHeadViewV1, Error> {
         let authority = &operation.authority;
         self.head_view(
             operation.timeline(),
             vec![],
             (authority.leaf_grant_id, &authority.request),
         )
-        .and_then(|head| {
-            self.trust_row(lifecycle.trust_scope(), operation)
-                .map(|trust_row| (head, trust_row))
-        })
-        .and_then(|(head, trust_row)| {
-            self.current_view(
-                head,
-                CommunityViewRowsV1 {
-                    coordinates: (
-                        operation.timeline(),
-                        operation.member.generation,
-                        inventory_generation,
-                    ),
-                    trust_rows: vec![trust_row],
-                    keys,
-                },
-            )
-        })
     }
 
-    /// The member's CAV1 trust row (R6.5), read now from this domain's own
-    /// registry. Its active release must be the member's.
-    fn trust_row(
+    /// The trust row of the `SetReason`'s member.
+    fn operation_trust_row(
         &self,
-        scope: &str,
+        lifecycle: &CommunityLifecycleAuthorityV1,
         operation: &OperationV1<'_>,
     ) -> Result<CommunityTrustViewRowV1, Error> {
-        let implementation = operation.call.failure.0.implementation;
-        let plugin_id = implementation.plugin_id();
+        self.trust_row(
+            lifecycle.trust_scope(),
+            (
+                operation.call.failure.0.implementation.plugin_id(),
+                operation.member.pmf1_digest,
+            ),
+        )
+    }
+
+    /// The member's CAV1 trust row, read now from this domain's own
+    /// registry. Its active release must be the member's.
+    pub(super) fn trust_row(
+        &self,
+        scope: &str,
+        (plugin_id, pmf1_digest): (&str, Hash),
+    ) -> Result<CommunityTrustViewRowV1, Error> {
         CommunityStoreDomainV1::plugin_trust_policy(self, scope).and_then(|policy| {
             CommunityStoreDomainV1::active_release(self, scope, plugin_id).and_then(|active| {
                 u64::try_from(policy.highest_trusted_utc_second().unwrap_or(0))
@@ -429,9 +447,7 @@ impl MemoryCommunityDomainV1 {
                     // member's IMK1 release digest against the same active
                     // PMF1, so a matching PMF1 already fixes the release; a
                     // re-signed PMF1 with the same release digest differs.
-                    .filter(|(_, active)| {
-                        active.pmf1_digest() == *operation.member.pmf1_digest.as_bytes()
-                    })
+                    .filter(|(_, active)| active.pmf1_digest() == *pmf1_digest.as_bytes())
                     .map(|(utc, active)| CommunityTrustViewRowV1 {
                         scope: scope.to_owned(),
                         plugin_id: plugin_id.to_owned(),
@@ -455,10 +471,20 @@ impl MemoryCommunityDomainV1 {
         key: Option<VaultKeyV1>,
         plaintexts: &[(CommunityMetadataSchemaV1, &[u8])],
     ) -> Result<(VaultKeyV1, Vec<SealedMetadataV1>), Error> {
-        key.map_or_else(|| metadata_key(operation), Ok)
+        self.seal_with(&operation.metadata_facts(), key, plaintexts)
+    }
+
+    /// [`Self::seal_all`] over the metadata `facts` of any control.
+    pub(super) fn seal_with(
+        &self,
+        facts: &MetadataFactsV1,
+        key: Option<VaultKeyV1>,
+        plaintexts: &[(CommunityMetadataSchemaV1, &[u8])],
+    ) -> Result<(VaultKeyV1, Vec<SealedMetadataV1>), Error> {
+        key.map_or_else(|| metadata_key(facts), Ok)
             .and_then(|mut key| {
-                metadata_scope(self.store_incarnation, operation, &key).and_then(|scope| {
-                    key_copy(operation, &key).and_then(|copy| {
+                metadata_scope(self.store_incarnation, facts, &key).and_then(|scope| {
+                    key_copy(facts, &key).and_then(|copy| {
                         let copy = copy.to_canonical_cbor();
                         std::iter::once((CommunityMetadataSchemaV1::Cci1, copy.as_slice()))
                             .chain(plaintexts.iter().copied())
@@ -723,26 +749,50 @@ fn cohort(operation: &OperationV1<'_>, scope_cover_digest: Hash) -> CommunityPro
     }
 }
 
-/// The metadata CKP1 (R9.9(2)): parent Control, `LifecycleControl`, the
-/// CQK1 T and the expected generation, empty scope, the metadata horizon
-/// and the metadata `write` decision's request digest.
-fn metadata_key(operation: &OperationV1<'_>) -> Result<VaultKeyV1, Error> {
+/// What the metadata key, its CSM1 cover and its CCI1 copy are built from.
+pub(super) struct MetadataFactsV1 {
+    pub(super) control_operation_id: [u8; 16],
+    pub(super) timeline: TimelineId,
+    pub(super) generation: [u8; 16],
+    /// The CMA1 anchor `(T, G)` the metadata records are covered by.
+    pub(super) anchor: (TimelineId, [u8; 16]),
+    pub(super) horizon: u64,
+    /// The request digest of the metadata `write` decision.
+    pub(super) authority_request_digest: Hash,
+}
+
+impl OperationV1<'_> {
+    /// The facts of this `SetReason`'s metadata key.
+    const fn metadata_facts(&self) -> MetadataFactsV1 {
+        MetadataFactsV1 {
+            control_operation_id: self.call.control_operation_id,
+            timeline: self.timeline(),
+            generation: self.member.generation,
+            anchor: self.member.anchor,
+            horizon: self.metadata_horizon(),
+            authority_request_digest: self.authority.decision.request_digest(),
+        }
+    }
+}
+
+/// The metadata CKP1: parent Control, `LifecycleControl`, T and the
+/// generation, empty scope, the metadata horizon and the metadata `write`
+/// decision's request digest.
+pub(super) fn metadata_key(facts: &MetadataFactsV1) -> Result<VaultKeyV1, Error> {
     fresh_identity().and_then(|protection_operation_id| {
         VaultKeyV1::provision(CommunityKeyIntentInputV1 {
             protection_operation_id,
-            parent_operation: CommunityArtifactOperationV1::Control(
-                operation.call.control_operation_id,
-            ),
-            timeline: operation.timeline(),
-            generation: operation.member.generation,
+            parent_operation: CommunityArtifactOperationV1::Control(facts.control_operation_id),
+            timeline: facts.timeline,
+            generation: facts.generation,
             purpose: CommunityArtifactPurposeV1::LifecycleControl,
             scope_set_digest: scope_set_digest(&EMPTY_SCOPE_ROWS),
-            evidence_not_after_micros: operation.metadata_horizon(),
+            evidence_not_after_micros: facts.horizon,
             allowed_record_kinds: CommunityRecordKindsV1::empty()
                 .with(CommunityArtifactKindV1::LifecycleControl),
             member_slots: CommunityMemberSlotsV1::empty(),
             material_fingerprint: Hash::zero(),
-            authority_request_digest: operation.authority.decision.request_digest(),
+            authority_request_digest: facts.authority_request_digest,
         })
     })
 }
@@ -751,41 +801,36 @@ fn metadata_key(operation: &OperationV1<'_>) -> Result<VaultKeyV1, Error> {
 /// the metadata key's protection ID and the empty scope.
 fn metadata_scope(
     store_incarnation: [u8; 16],
-    operation: &OperationV1<'_>,
+    facts: &MetadataFactsV1,
     key: &VaultKeyV1,
 ) -> Result<CommunityMetadataScopeV1<'static>, Error> {
     CommunityMetadataScopeV1::new(CommunityMetadataScopeInputV1 {
         store_incarnation,
-        metadata_anchor_timeline: operation.member.anchor.0,
-        metadata_anchor_generation: operation.member.anchor.1,
+        metadata_anchor_timeline: facts.anchor.0,
+        metadata_anchor_generation: facts.anchor.1,
         protection_operation_id: key.intent().as_input().protection_operation_id,
         scope_members: CommunityScopeMembersV1::from_members(&[]),
-        metadata_not_after_micros: operation.metadata_horizon(),
+        metadata_not_after_micros: facts.horizon,
     })
 }
 
 /// The CCI1 key-vault copy of the metadata key's material.
-fn key_copy(
-    operation: &OperationV1<'_>,
-    key: &VaultKeyV1,
-) -> Result<CommunityCopyInventoryV1, Error> {
+fn key_copy(facts: &MetadataFactsV1, key: &VaultKeyV1) -> Result<CommunityCopyInventoryV1, Error> {
     fresh_identity().and_then(|copy_id| {
         CommunityCopyInventoryV1::new(CommunityCopyInventoryInputV1 {
             copy_id,
             revision: 1,
             predecessor: None,
-            parent_operation: CommunityArtifactOperationV1::Control(
-                operation.call.control_operation_id,
-            ),
-            timeline: operation.timeline(),
-            generation: operation.member.generation,
+            parent_operation: CommunityArtifactOperationV1::Control(facts.control_operation_id),
+            timeline: facts.timeline,
+            generation: facts.generation,
             holder: CommunityCopyHolderV1::KeyVault,
             holder_digest: key.intent().digest(),
             purpose: CommunityArtifactPurposeV1::LifecycleControl,
             scope_set_digest: scope_set_digest(&EMPTY_SCOPE_ROWS),
             object_commitment: None,
             state: CommunityCopyStateV1::Owned,
-            deadline_micros: operation.metadata_horizon(),
+            deadline_micros: facts.horizon,
         })
     })
 }

@@ -42,11 +42,17 @@ impl MainProcess {
     }
 
     pub(crate) async fn wait_for_helper_exit(&self) -> Result<(), KernelObservationError> {
-        while !pidfd_exited(self.anchor.pidfd.as_fd())? {
-            tokio::time::sleep(EXIT_POLL).await;
-        }
-        Ok(())
+        wait_until_exited(|| pidfd_exited(self.anchor.pidfd.as_fd())).await
     }
+}
+
+async fn wait_until_exited(
+    mut exited: impl FnMut() -> Result<bool, KernelObservationError>,
+) -> Result<(), KernelObservationError> {
+    while !exited()? {
+        tokio::time::sleep(EXIT_POLL).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -104,5 +110,112 @@ mod tests {
         // The pidfd still names the retired process, even after it was reaped.
         observed?.retire_helper()?;
         Ok(())
+    }
+
+    fn dead_helper() -> TestResult<MainProcess> {
+        let mut child = std::process::Command::new("sleep").arg("90").spawn()?;
+        let helper = MainProcess::open(child.id())?;
+        child.kill()?;
+        child.wait()?;
+        Ok(helper)
+    }
+
+    fn own_launcher() -> TestResult<LauncherFacts> {
+        let metadata = std::fs::File::open("/proc/self/exe")?.metadata()?;
+        Ok(LauncherFacts {
+            path: String::new(),
+            digest: [0; 32],
+            length: metadata.len(),
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    #[test]
+    fn a_helper_that_exited_is_not_the_admitted_executable() -> TestResult {
+        let helper = dead_helper()?;
+        assert_eq!(
+            helper.verify_helper_executable(&own_launcher()?),
+            Err(KernelObservationError::Exited)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_exited_has_already_retired() -> TestResult {
+        let helper = dead_helper()?;
+        helper.retire_helper()?;
+        helper.wait_for_helper_exit().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_executable_or_signal_refusal_is_not_hidden() -> TestResult {
+        if rustix::process::getuid().is_root() {
+            return Ok(());
+        }
+        let init = MainProcess::open(1)?;
+        assert_eq!(
+            init.verify_helper_executable(&own_launcher()?),
+            Err(KernelObservationError::Executable)
+        );
+        assert_eq!(
+            init.retire_helper(),
+            Err(KernelObservationError::ControlSignal(Errno::PERM))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_helper_returns_only_once_it_has_exited() -> TestResult {
+        let mut child = std::process::Command::new("sleep").arg("90").spawn()?;
+        let helper = MainProcess::open(child.id())?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), helper.wait_for_helper_exit())
+                .await
+                .is_err()
+        );
+        child.kill()?;
+        child.wait()?;
+        assert_eq!(helper.wait_for_helper_exit().await, Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_helper_that_has_exited_is_not_opened() -> TestResult {
+        let mut child = std::process::Command::new("true").spawn()?;
+        let pid = NonZeroU32::new(child.id()).ok_or("the child has no PID")?;
+        child.wait()?;
+        assert!(matches!(
+            MainProcess::open_terminal_helper(pid, &own_launcher()?),
+            Err(KernelObservationError::Pidfd(Errno::SRCH))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_helper_with_another_executable_is_not_opened() -> TestResult {
+        let mut launcher = own_launcher()?;
+        launcher.length += 1;
+        let pid = NonZeroU32::new(std::process::id()).ok_or("the test has no PID")?;
+        assert!(matches!(
+            MainProcess::open_terminal_helper(pid, &launcher),
+            Err(KernelObservationError::Executable)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_for_exit_polls_until_exited_and_surfaces_a_failed_poll() {
+        let mut polls = 0;
+        let waited = wait_until_exited(|| {
+            polls += 1;
+            Ok(polls == 3)
+        })
+        .await;
+        assert_eq!((waited, polls), (Ok(()), 3));
+        assert_eq!(
+            wait_until_exited(|| Err(KernelObservationError::Exited)).await,
+            Err(KernelObservationError::Exited)
+        );
     }
 }

@@ -1,0 +1,33 @@
+{
+  "name": "export-unsupported-version",
+  "operation_id": "createExport",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-62",
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "schema_version": 2,
+      "include": [
+        "events",
+        "revisions"
+      ],
+      "external_copy_acknowledged": true
+    }
+  },
+  "request_valid": false,
+  "response": {
+    "status": 400,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:unsupported-version",
+      "title": "Unsupported version",
+      "status": 400,
+      "detail": "unsupported schema_version",
+      "instance": "/v1/me/exports",
+      "code": "unsupported-version",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

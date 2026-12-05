@@ -33,9 +33,19 @@ mod attempt_evidence;
 mod attempt_records;
 #[cfg(target_os = "linux")]
 mod attempt_registry;
+// Public module reachability keeps this crate-shared helper `pub(crate)` without
+// Clippy's `redundant_pub_crate` lint; it exports nothing.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod evidence_profile;
 #[cfg(target_os = "linux")]
 mod execute;
 mod hardening;
+// Public module reachability keeps this crate-shared helper `pub(crate)` without
+// Clippy's `redundant_pub_crate` lint; it exports nothing.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod hex;
 #[cfg(target_os = "linux")]
 mod image_activator;
 mod kernel_cgroup;
@@ -199,16 +209,6 @@ impl ExecutionOwnership {
     }
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        // Writing to a `String` cannot fail.
-        write!(hex, "{byte:02x}").ok();
-        hex
-    })
-}
-
 /// Facts copied only from the authenticated, retained SIC1 provider binary.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -363,8 +363,8 @@ pub use adapter_stdio::{AdapterIo, FencedOutput, ReleasedOutput, StdioChannelErr
 pub use attempt::{ActiveAttempt, AdmittedAttempt};
 #[cfg(target_os = "linux")]
 pub use attempt_evidence::{
-    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, TerminalResources,
-    TerminalServiceError,
+    BoundUnit, ReleaseOutcome, ReleaseResources, ResourceEvidence, RunningObservation,
+    TerminalResources, TerminalServiceError,
 };
 #[cfg(target_os = "linux")]
 pub use attempt_records::{
@@ -483,11 +483,12 @@ pub use kernel_cgroup::{
 #[cfg(target_os = "linux")]
 pub use kernel_cgroup::{AttemptShutdownDeadlines, AttemptShutdownError};
 pub use system_bus::{
-    SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation, SystemdJobFailure,
-    SystemdMainExit, SystemdServiceResult, SystemdStartJob, SystemdStopJobCompleted,
-    SystemdStopPostObservation, SystemdTransientUnitTransport, SystemdTransientUnitTransportError,
-    SystemdUnitOutcome, SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
-    TransientServiceUnitName, TransientServiceUnitNameError,
+    StopPostObservation, SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation,
+    SystemdJobFailure, SystemdMainExit, SystemdServiceResult, SystemdStartJob,
+    SystemdStopJobCompleted, SystemdStopPostObservation, SystemdTransientUnitTransport,
+    SystemdTransientUnitTransportError, SystemdUnitOutcome, SystemdUnitResultError,
+    SystemdUnitResultObservation, SystemdVerifiedStart, TransientServiceUnitName,
+    TransientServiceUnitNameError,
 };
 #[cfg(target_os = "linux")]
 pub use system_bus::{SystemdAttemptUnitTeardownError, SystemdAttemptUnitTeardownObservation};
@@ -570,7 +571,7 @@ enum SystemdDynamicPropertyKind {
     TemporaryFileSystem,
     ExecStart,
     ExecStopPost,
-    TimeoutStop,
+    TimeoutStopUSec,
     StandardInputFileDescriptor,
     StandardOutputFileDescriptor,
     StandardErrorFileDescriptor,
@@ -607,19 +608,19 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// Commands, stop timeout and standard descriptors.
+    /// The final requested systemd properties.
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",
             Self::ExecStopPost => "ExecStopPost",
-            Self::TimeoutStop => "TimeoutStopUSec",
-            descriptor => descriptor.standard_descriptor_name(),
+            later => later.final_name(),
         }
     }
 
-    /// The three standard descriptors have separate property names.
-    const fn standard_descriptor_name(self) -> &'static str {
+    /// The stop timeout and standard descriptors; `StandardErrorFileDescriptor` is the final kind.
+    const fn final_name(self) -> &'static str {
         match self {
+            Self::TimeoutStopUSec => "TimeoutStopUSec",
             Self::StandardInputFileDescriptor => "StandardInputFileDescriptor",
             Self::StandardOutputFileDescriptor => "StandardOutputFileDescriptor",
             _ => "StandardErrorFileDescriptor",

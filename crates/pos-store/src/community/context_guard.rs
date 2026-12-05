@@ -8,7 +8,8 @@
 //! dropping the domain, no durable record changes, and a durable Commit
 //! stands.
 //!
-//! `run_pass` and the Commit pipeline do not enter the guard yet.
+//! `run_pass`, the Commit pipeline and `install_pass_horizons` do not enter
+//! the guard yet.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -57,6 +58,21 @@ impl ContextCallV1 {
     /// Latch the context closed: every later call on it gives 17.
     pub fn latch(&self) {
         self.guard.latched.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ContextCallV1 {
+    /// Whether this call may act on `guard`: `guard` has not latched (17,
+    /// checked first) and this call holds it (15 otherwise).
+    pub(super) fn check_holds(&self, guard: &Arc<ContextGuardV1>) -> Result<(), Error> {
+        if guard.latched.load(Ordering::SeqCst) {
+            Err(Error::ContextClosed)
+        } else if Arc::ptr_eq(&self.guard, guard) {
+            Ok(())
+        } else {
+            Err(Error::OperationActive)
+        }
     }
 }
 

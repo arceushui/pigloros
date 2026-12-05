@@ -137,6 +137,27 @@ impl OperationSpecV1 for ReadErasureOperation {
     const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_ERASURE;
 }
 
+/// `POST /v1/me/exports`.
+pub struct CreateExportOperation;
+
+impl OperationSpecV1 for CreateExportOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::CREATE_EXPORT;
+}
+
+/// `GET /v1/me/exports/{export_id}`.
+pub struct ReadExportOperation;
+
+impl OperationSpecV1 for ReadExportOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_EXPORT;
+}
+
+/// `GET /v1/me/exports/{export_id}/members/{member_index}`.
+pub struct ReadExportMemberOperation;
+
+impl OperationSpecV1 for ReadExportMemberOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_EXPORT_MEMBER;
+}
+
 /// `POST /v1/preferences`.
 pub struct CreatePreferenceOperation;
 

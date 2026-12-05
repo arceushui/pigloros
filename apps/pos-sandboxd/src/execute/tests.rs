@@ -73,6 +73,7 @@ struct Observed {
     descriptors: Vec<String>,
     families: (bool, Vec<String>),
     work: Vec<(String, String)>,
+    kill_signal: Option<i32>,
 }
 
 enum AdapterScript {
@@ -105,10 +106,16 @@ enum Fault {
     HangBind,
     HangKill,
     HangStop,
+    HangControlPid,
     /// A kill or stop is acknowledged, but the unit's tasks linger.
     Lingering,
     /// A task keeps the attempt cgroup populated after the adapter is done, until a kill or stop.
     CgroupRemainsPopulated,
+    /// A task the unit's stop pass missed keeps the cgroup populated until it is reaped.
+    Straggler,
+    /// A child of the main process: only the unit's own stop pass, which kills every process
+    /// but the main one when `KillSignal` is `SIGKILL`, ends it.
+    Child,
 }
 
 type ExecCommands = Vec<(String, Vec<String>, bool)>;
@@ -137,6 +144,16 @@ struct FakeHost {
     /// Set once an acknowledged kill or a stop ended the unit's tasks: the
     /// cgroup is then empty, however many polls it had to see otherwise.
     host_ended: Arc<AtomicBool>,
+    /// The stop-post control process the manager reports, if any.
+    hold: Option<NonZeroU32>,
+    /// Set once the stragglers of a held cgroup were killed.
+    reaped: Arc<AtomicBool>,
+    /// The main process was killed.
+    main_ended: Arc<AtomicBool>,
+    /// A kill of every process also ended the stop-post helper.
+    helper_ended: Arc<AtomicBool>,
+    /// The unit's stop pass killed every process but the main one.
+    stop_pass: Arc<AtomicBool>,
     /// What the stdio adapter observed.
     stdio_report: Arc<Mutex<adapter::StdioReport>>,
     /// The releases the barrier made, seen by the stdio adapter.
@@ -175,6 +192,11 @@ impl FakeHost {
             stdio: None,
             adapter_done: Arc::default(),
             host_ended: Arc::default(),
+            hold: None,
+            reaped: Arc::default(),
+            main_ended: Arc::default(),
+            helper_ended: Arc::default(),
+            stop_pass: Arc::default(),
             stdio_report: Arc::default(),
             released: Arc::default(),
             systemd_held: Arc::default(),
@@ -187,6 +209,16 @@ impl FakeHost {
         for property in request.requested_properties() {
             absorb(&mut observed, property.value());
         }
+        observed.kill_signal = request
+            .requested_properties()
+            .iter()
+            .find(|property| property.name() == "KillSignal")
+            .and_then(|property| match property.value() {
+                SystemdTransientUnitValue::Static(crate::SystemdHardeningValue::I32(signal)) => {
+                    Some(*signal)
+                }
+                _other => None,
+            });
         observed.descriptors = extra_descriptors(request)
             .iter()
             .map(|(_, name)| name.clone())
@@ -256,6 +288,42 @@ impl FakeHost {
     fn end_tasks(&self) {
         if !self.faulty(Fault::Lingering) {
             self.host_ended.store(true, Ordering::SeqCst);
+            self.stop_pass.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A SIGKILL of every process (`all`) or of the main process only.
+    fn send_kill(&self, all: bool) -> impl Future<Output = Result<(), Injected>> + Send + use<> {
+        record(&self.log, if all { "kill" } else { "kill_main" });
+        self.killed.store(true, Ordering::SeqCst);
+        let outcome = if self.faulty(Fault::Kill) {
+            Err(Injected)
+        } else {
+            if all {
+                self.helper_ended.store(true, Ordering::SeqCst);
+                self.end_tasks();
+            } else {
+                self.end_main();
+            }
+            Ok(())
+        };
+        let hang = self.faulty(Fault::HangKill);
+        let stdout = Arc::clone(&self.adapter_stdout);
+        async move {
+            output_read(&stdout).await;
+            hang_if(hang).await;
+            outcome
+        }
+    }
+
+    /// The kill ended the main process; the unit's stop pass then ends the other processes when
+    /// the unit asks for `SIGKILL`.
+    fn end_main(&self) {
+        if !self.faulty(Fault::Lingering) {
+            self.main_ended.store(true, Ordering::SeqCst);
+            if self.observed().kill_signal == Some(9) {
+                self.stop_pass.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -318,6 +386,20 @@ struct FakeCgroup {
     adapter_done: Arc<AtomicBool>,
     /// No unit task remains once a kill or stop ended them.
     host_ended: Arc<AtomicBool>,
+    /// The task that remains beyond the main process and the helper.
+    remaining: Remaining,
+    reaped: Arc<AtomicBool>,
+    main_ended: Arc<AtomicBool>,
+    stop_pass: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Remaining {
+    Nothing,
+    /// A task the stop pass missed, until it is reaped.
+    Straggler,
+    /// A child of the main process, until the unit's stop pass.
+    Child,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -332,14 +414,26 @@ impl FakeCgroup {
     /// enough polls passed, or a kill or stop ended the tasks.
     fn tasks_gone(&self, polls: usize) -> bool {
         let finished = polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst);
-        (finished && !self.remains_populated) || self.host_ended.load(Ordering::SeqCst)
+        let child_left =
+            self.remaining == Remaining::Child && !self.stop_pass.load(Ordering::SeqCst);
+        let ended = (finished && !self.remains_populated)
+            || self.host_ended.load(Ordering::SeqCst)
+            || self.main_ended.load(Ordering::SeqCst);
+        ended && !child_left
+    }
+
+    /// Whether a task other than the held helper remains.
+    fn others_remain(&self, held: Option<NonZeroU32>) -> bool {
+        self.remaining == Remaining::Straggler
+            && held.is_some()
+            && !self.reaped.load(Ordering::SeqCst)
     }
 }
 
 impl UnitCgroup for FakeCgroup {
     type Error = Injected;
 
-    fn is_empty(&mut self) -> Result<bool, Injected> {
+    fn is_empty_except(&mut self, held: Option<NonZeroU32>) -> Result<bool, Injected> {
         if let Some(deadline) = self.first_read_finishes_at.take() {
             let before_read = Instant::now();
             assert!(
@@ -357,12 +451,15 @@ impl UnitCgroup for FakeCgroup {
         if failed {
             Err(Injected)
         } else {
-            Ok(self.tasks_gone(polls))
+            Ok(!self.others_remain(held) && self.tasks_gone(polls))
         }
     }
 
-    fn kill_all(&mut self) -> Result<(), Injected> {
+    fn kill_except(&mut self, held: Option<NonZeroU32>) -> Result<(), Injected> {
         record(&self.log, "cgroup_kill");
+        if held.is_some() {
+            self.reaped.store(true, Ordering::SeqCst);
+        }
         self.kills.fetch_add(1, Ordering::SeqCst);
         if self.fail_kill {
             Err(Injected)
@@ -504,6 +601,16 @@ impl UnitHost for FakeHost {
                     remains_populated: self.faulty(Fault::CgroupRemainsPopulated),
                     adapter_done: Arc::clone(&self.adapter_done),
                     host_ended: Arc::clone(&self.host_ended),
+                    remaining: if self.faulty(Fault::Straggler) {
+                        Remaining::Straggler
+                    } else if self.faulty(Fault::Child) {
+                        Remaining::Child
+                    } else {
+                        Remaining::Nothing
+                    },
+                    reaped: Arc::clone(&self.reaped),
+                    main_ended: Arc::clone(&self.main_ended),
+                    stop_pass: Arc::clone(&self.stop_pass),
                 })
         };
         let hang = self.faulty(Fault::HangBind);
@@ -553,25 +660,31 @@ impl UnitHost for FakeHost {
         }
     }
 
+    fn control_pid(
+        &self,
+        _unit_name: &TransientServiceUnitName,
+    ) -> impl Future<Output = Option<NonZeroU32>> + Send {
+        let hang = self.faulty(Fault::HangControlPid);
+        let hold = self.hold;
+        async move {
+            tokio::task::yield_now().await;
+            hang_if(hang).await;
+            hold
+        }
+    }
+
     fn kill(
         &self,
         _unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Injected>> + Send {
-        record(&self.log, "kill");
-        self.killed.store(true, Ordering::SeqCst);
-        let outcome = if self.faulty(Fault::Kill) {
-            Err(Injected)
-        } else {
-            self.end_tasks();
-            Ok(())
-        };
-        let hang = self.faulty(Fault::HangKill);
-        let stdout = Arc::clone(&self.adapter_stdout);
-        async move {
-            output_read(&stdout).await;
-            hang_if(hang).await;
-            outcome
-        }
+        self.send_kill(true)
+    }
+
+    fn kill_main(
+        &self,
+        _unit_name: TransientServiceUnitName,
+    ) -> impl Future<Output = Result<(), Injected>> + Send {
+        self.send_kill(false)
     }
 }
 
@@ -1114,6 +1227,7 @@ async fn a_local_attempt_serves_fd3_once_released_and_reports_its_transcripts() 
             descriptors: names(&[HOST_SERVICE, RELEASE]),
             families: (true, names(&["AF_UNIX"])),
             work: vec![("/work".to_owned(), WORK.to_owned())],
+            kill_signal: Some(9),
         }
     );
     assert_eq!(run.execution.attempt_id, ATTEMPT);
@@ -1206,6 +1320,7 @@ async fn a_retained_capture_replays_offline_into_a_later_attempt() -> TestResult
             descriptors: names(&[RELEASE]),
             families: (true, Vec::new()),
             work: vec![("/work".to_owned(), WORK.to_owned())],
+            kill_signal: Some(9),
         }
     );
     Ok(())
@@ -2032,24 +2147,25 @@ async fn expired(
 async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
     let (scenario, execution) = expired(&[Fault::CgroupRemainsPopulated]).await?;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(scenario.cgroup_kills() > 0);
-    assert!(scenario.entries().contains(&"kill".to_owned()));
+    assert!(scenario.entries().contains(&"kill_main".to_owned()));
+    assert!(!scenario.entries().contains(&"kill".to_owned()));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_populated_read_that_crosses_the_cutoff_does_not_wait_again() -> TestResult {
-    use futures_util::FutureExt as _;
-
     let scenario = Scenario::new()?;
     let mut cgroup = scenario.host.bind_cgroup(&String::new()).await?;
     cgroup.remains_populated = true;
     let cutoff = Instant::now() + Duration::from_millis(250);
     cgroup.first_read_finishes_at = Some(cutoff);
 
-    let empty = wait_cgroup_empty(&mut cgroup, cutoff)
-        .now_or_never()
-        .ok_or("waited again after the cutoff")??;
+    let unit = TransientServiceUnitName::from_attempt_id(ATTEMPT)?;
+    let empty = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_cgroup_empty(&scenario.host, &unit, &mut cgroup, cutoff, false),
+    )
+    .await??;
     assert!(!empty);
     assert_eq!(cgroup.polls.load(Ordering::SeqCst), 1);
     Ok(())
@@ -2074,16 +2190,103 @@ async fn the_watchdog_kills_an_attempt_that_never_empties() -> TestResult {
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
     assert!(scenario
         .entries()
-        .ends_with(&names(&["release", "kill", "cgroup_kill", "stop"])));
+        .ends_with(&names(&["release", "kill_main"])));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
+    assert_eq!(scenario.cgroup_kills(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_cgroup_kill_does_not_change_the_unacknowledged_kill_outcome() -> TestResult {
+    let (scenario, execution) = expired(&[Fault::Kill, Fault::KillCgroup]).await?;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
     assert_eq!(scenario.cgroup_kills(), 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_failed_cgroup_kill_does_not_change_the_watchdog_outcome() -> TestResult {
-    let (scenario, execution) = expired(&[Fault::KillCgroup]).await?;
+async fn the_watchdog_reaps_every_process_but_the_stop_post_helper() -> TestResult {
+    let mut scenario = Scenario::new()?;
+    scenario.host.hold = NonZeroU32::new(7);
+    scenario.host.empty_after = usize::MAX;
+    scenario.host.faults.push(Fault::Straggler);
+    let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
+    let execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
     assert_eq!(scenario.cgroup_kills(), 1);
+    Ok(())
+}
+
+/// The kill signals the main process only: a child that survives it is ended by the unit's own
+/// stop pass, which the unit's `KillSignal` of `SIGKILL` makes immediate. With no helper holding
+/// the unit nothing is reaped, so the cgroup is empty afterwards only because of that pass.
+#[tokio::test]
+async fn the_units_stop_pass_ends_the_children_of_a_killed_main_process() -> TestResult {
+    let mut scenario = Scenario::new()?;
+    scenario.host.empty_after = usize::MAX;
+    scenario.host.faults.push(Fault::Child);
+    let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
+    let mut execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
+    assert_eq!(scenario.host.observed().kill_signal, Some(9));
+    assert_eq!(scenario.cgroup_kills(), 0);
+    assert!(execution.cgroup.is_empty_except(None)?);
+    Ok(())
+}
+
+/// A host that never answers the control process read leaves it unreadable at the deadline.
+#[tokio::test]
+async fn a_silent_host_leaves_the_control_process_unreadable() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.faults.push(Fault::HangControlPid);
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let read =
+        tokio::time::timeout(Duration::from_secs(5), held_process(&host, &unit, deadline)).await?;
+    assert_eq!(read, None);
+    host.faults.clear();
+    assert_eq!(
+        held_process(&host, &unit, Instant::now() + Duration::from_secs(1)).await,
+        NonZeroU32::new(7)
+    );
+    Ok(())
+}
+
+/// The last poll of the cgroup reads the control process even when the deadline has passed.
+#[tokio::test]
+async fn the_last_cgroup_poll_still_reads_the_control_process() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.faults.push(Fault::Straggler);
+    let mut cgroup = host.bind_cgroup(&String::new()).await?;
+    let emptied = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_cgroup_empty(&host, &unit, &mut cgroup, Instant::now(), true),
+    )
+    .await??;
+    assert!(!emptied);
+    assert_eq!(host.cgroup_kills.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// An unacknowledged kill cleans up around the stop-post helper.
+#[tokio::test]
+async fn an_unacknowledged_kill_spares_the_stop_post_helper() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    host.faults.push(Fault::Kill);
+    let mut cgroup = host.bind_cgroup(&String::new()).await?;
+    assert!(!kill_attempt(&host, &unit, &mut cgroup, Duration::from_secs(1)).await);
+    assert!(host.reaped.load(Ordering::SeqCst));
+    assert!(!host.helper_ended.load(Ordering::SeqCst));
+    assert!(recorded(&host.log).contains(&"kill_main".to_owned()));
+    assert!(recorded(&host.log).contains(&"stop".to_owned()));
     Ok(())
 }
 
@@ -2110,7 +2313,41 @@ async fn the_watchdog_closes_a_silent_fd3_and_kills_the_unit() -> TestResult {
     assert!(execution.network.transcript_digests().is_empty());
     assert!(scenario
         .entries()
-        .ends_with(&names(&["release", "kill", "cgroup_kill", "stop"])));
+        .ends_with(&names(&["release", "kill_main"])));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
+    Ok(())
+}
+
+/// The kill of every process ends the stop-post helper too.
+#[tokio::test]
+async fn the_kill_of_every_process_ends_the_stop_post_helper() -> TestResult {
+    let scenario = Scenario::new()?;
+    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+    let mut host = scenario.host;
+    host.hold = NonZeroU32::new(7);
+    assert!(kill_everything(&host, &unit, None, Duration::from_secs(1)).await);
+    assert!(host.helper_ended.load(Ordering::SeqCst));
+    assert!(!recorded(&host.log).contains(&"kill_main".to_owned()));
+    Ok(())
+}
+
+/// An unacknowledged Local watchdog kill cleans up around the stop-post helper.
+#[tokio::test]
+async fn an_unacknowledged_local_watchdog_kill_spares_the_stop_post_helper() -> TestResult {
+    let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
+    let mut scenario = Scenario::new()?;
+    scenario.host.adapter = AdapterScript::Silent;
+    scenario.host.hold = NonZeroU32::new(7);
+    scenario.host.faults.push(Fault::Kill);
+    let execution = scenario
+        .run_watched(SandboxExecutionMode::Local, mode, 150)
+        .await??;
+    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
+    assert_eq!(scenario.cgroup_kills(), 1);
+    assert!(scenario.host.reaped.load(Ordering::SeqCst));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
+    assert!(scenario.entries().contains(&"kill_main".to_owned()));
+    assert!(scenario.entries().contains(&"stop".to_owned()));
     Ok(())
 }
 
@@ -2192,8 +2429,9 @@ async fn a_protocol_violation_on_fd3_kills_the_unit_and_keeps_the_evidence() -> 
     assert!(execution.network.transcript_digests().is_empty());
     assert!(scenario
         .entries()
-        .ends_with(&names(&["release", "kill", "cgroup_kill", "stop"])));
-    assert_eq!(scenario.cgroup_kills(), 1);
+        .ends_with(&names(&["release", "kill_main"])));
+    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
+    assert_eq!(scenario.cgroup_kills(), 0);
     Ok(())
 }
 
@@ -2292,7 +2530,7 @@ async fn the_unit_is_killed_while_a_slow_connector_is_still_being_joined() -> Te
     assert!(network.saw_kill.load(Ordering::SeqCst));
     assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert_eq!(scenario.cgroup_kills(), 1);
+    assert_eq!(scenario.cgroup_kills(), 0);
     Ok(())
 }
 

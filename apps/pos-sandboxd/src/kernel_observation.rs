@@ -205,10 +205,12 @@ impl ProviderNamespaces {
     #[cfg(feature = "test-support")]
     pub(crate) fn observe_process(pid: u32) -> Result<Self, KernelObservationError> {
         let process = ProcessAnchor::open(PROC_PATHS.proc, pid)?;
-        alive(process.pidfd.as_fd())?;
-        let namespaces = NamespaceSet::read(process.procdir.as_fd())?;
-        alive(process.pidfd.as_fd())?;
-        Ok(Self(namespaces))
+        while_alive(
+            process.pidfd.as_fd(),
+            || NamespaceSet::read(process.procdir.as_fd()),
+            |error| error,
+        )
+        .map(Self)
     }
 
     /// Observe the provider's namespaces through `/proc/self`.
@@ -593,6 +595,24 @@ impl ObservedUnit {
         Ok(Self {
             observation,
             main_pidfd: Some(process.anchor.pidfd),
+            work: None,
+        })
+    }
+
+    /// Keep the observed payload PID but omit its pidfd to exercise fail-closed
+    /// lifecycle handling at the terminal-capture boundary.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn terminal_fixture_without_main_pidfd(
+        invocation: [u8; 16],
+        pid: u32,
+        (device, inode): (u64, u64),
+    ) -> crate::test_fixtures::TestResult<Self> {
+        let mut observation = KernelObservation::fixture(invocation).with_main_pid_for_test(pid);
+        observation.cgroup = KernelIdentity::of(device, inode)?;
+        Ok(Self {
+            observation,
+            main_pidfd: None,
             work: None,
         })
     }
@@ -1035,6 +1055,106 @@ impl MainProcess {
     pub fn adapter(&self, adapter_path: &str) -> Result<FdIdentity, KernelObservationError> {
         adapter_of(&self.anchor, adapter_path, &alive)
     }
+
+    /// Observe the termination-aware guest fixture after it has installed its handler.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn catches_termination(&self) -> std::io::Result<bool> {
+        let procdir = self.anchor.procdir.as_fd();
+        while_alive(
+            self.anchor.pidfd.as_fd(),
+            || open_proc(procdir, "status", READ).and_then(sigterm_caught),
+            std::io::Error::other,
+        )
+    }
+
+    /// Read a qualification helper's stdio identities while its pidfd stays live.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn qualification_stdio(&self) -> std::io::Result<[std::fs::Metadata; 3]> {
+        let procdir = self.anchor.procdir.as_fd();
+        // O_PATH observes the target inode without creating a new pipe writer.
+        let metadata = |path| {
+            open_proc(procdir, path, OFlags::PATH.union(OFlags::CLOEXEC))
+                .and_then(|file| file.metadata())
+        };
+        while_alive(
+            self.anchor.pidfd.as_fd(),
+            || {
+                let [stdin, stdout, stderr] = ["fd/0", "fd/1", "fd/2"].map(metadata);
+                stdin.and_then(|stdin| {
+                    stdout.and_then(|stdout| stderr.map(|stderr| [stdin, stdout, stderr]))
+                })
+            },
+            std::io::Error::other,
+        )
+    }
+
+    /// Signal a verified qualification process through its retained pidfd.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn signal_qualification_kill(&self) -> std::io::Result<()> {
+        alive(self.anchor.pidfd.as_fd())
+            .map_err(std::io::Error::other)
+            .and_then(|()| {
+                rustix::process::pidfd_send_signal(
+                    &self.anchor.pidfd,
+                    rustix::process::Signal::KILL,
+                )
+                .map_err(Into::into)
+            })
+    }
+}
+
+/// `read` with the process proven alive immediately before and after it.
+#[cfg(feature = "test-support")]
+fn while_alive<T, E>(
+    pidfd: BorrowedFd<'_>,
+    read: impl FnOnce() -> Result<T, E>,
+    refuse: impl Fn(KernelObservationError) -> E,
+) -> Result<T, E> {
+    alive(pidfd).map_err(&refuse)?;
+    let value = read()?;
+    alive(pidfd).map_err(&refuse)?;
+    Ok(value)
+}
+
+/// Open `path` beneath a process directory.
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn open_proc(procdir: BorrowedFd<'_>, path: &str, flags: OFlags) -> std::io::Result<File> {
+    openat(procdir, path, flags, Mode::empty())
+        .map(File::from)
+        .map_err(std::io::Error::from)
+}
+
+/// Whether a `/proc/<pid>/status` caught `SIGTERM`.
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn sigterm_caught(mut status: impl Read) -> std::io::Result<bool> {
+    let mut text = String::new();
+    status
+        .by_ref()
+        .take(16_385)
+        .read_to_string(&mut text)
+        .and_then(|count| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("SigCgt:"))
+                .filter(|_| count <= 16_384)
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .map(|mask| mask & 0x4000 != 0)
+                .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+        })
 }
 
 /// The mount ID and capacity of a held `/work` handle.

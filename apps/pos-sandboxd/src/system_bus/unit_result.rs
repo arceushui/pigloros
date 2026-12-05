@@ -1,10 +1,11 @@
 //! Typed terminal-result readback of the exact systemd attempt service object.
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use futures_util::TryFutureExt as _;
 use rustix::process::Signal;
+use rustix::time::{clock_gettime, ClockId};
 use zbus::{fdo::PropertiesProxy, names::InterfaceName, OwnedVariant};
 
 use super::{
@@ -140,10 +141,10 @@ pub enum SystemdUnitOutcome {
     /// `success` after `SIGHUP`, `SIGINT`, `SIGPIPE` or `SIGTERM`, which
     /// systemd counts as a clean exit for a non-oneshot service.
     ///
-    /// A `SIGTERM` here cannot be told apart from a stop the daemon itself
-    /// requested, such as a cancel or a shutdown. Callers must not read it as
-    /// the payload ending on its own, and must apply their own cancel
-    /// precedence first (R9: a revocation cancel yields SPY1 `Cancelled`).
+    /// The unit's `KillSignal` is `SIGKILL`, so a stop the daemon requests, such
+    /// as a cancel or a shutdown, kills the main process and reads back as a
+    /// `signal` result, not as this outcome, and so does the daemon's own
+    /// deadline kill. Callers still apply their own cancel precedence first.
     CleanSignal { signal: u8 },
     /// `exit-code` with a nonzero main exit status.
     ExitCode { status: u8 },
@@ -258,9 +259,6 @@ pub enum SystemdUnitResultError {
     /// The observed command or the stop timeout differs from the terminal-hold profile.
     #[error("systemd's stop-post command or timeout differs from the terminal-hold profile")]
     StopPostConfigurationMismatch,
-    /// The manager reports a profile with an alternative timeout path.
-    #[error("systemd's service settings do not support the runtime-timeout proof")]
-    TimeoutConfigurationMismatch,
     /// The clock could not supply a monotonic timestamp for the observation.
     #[error("the manager observation time could not be represented")]
     TimeoutClock(#[source] std::io::Error),
@@ -287,6 +285,8 @@ struct UnitState {
     active_state: String,
     sub_state: String,
     invocation_id: [u8; 16],
+    /// `ActiveExitTimestampMonotonic` in nanoseconds; not part of the run's identity.
+    exited_ns: u64,
 }
 
 impl UnitState {
@@ -297,9 +297,20 @@ impl UnitState {
             && self.invocation_id == after.invocation_id
     }
 
-    /// Require a settled state before querying the service result.
+    /// Whether the unit is held in `ExecStopPost`, after its main process exited.
+    fn held(&self) -> bool {
+        self.active_state == "deactivating" && self.sub_state == "stop-post"
+    }
+
+    /// Whether the state is settled or the unit is held in its stop-post helper.
+    fn settled(&self) -> bool {
+        self.held() || SETTLED_STATES.contains(&self.active_state.as_str())
+    }
+
+    /// Require a settled state, or the terminal hold that follows the main exit, before
+    /// querying the service result: the manager has recorded the result by then.
     fn require_settled(self) -> Result<Self, SystemdUnitResultError> {
-        if !SETTLED_STATES.contains(&self.active_state.as_str()) {
+        if !self.settled() {
             return Err(SystemdUnitResultError::NotSettled {
                 active_state: self.active_state,
             });
@@ -334,6 +345,17 @@ fn invocation_id(raw: &[u8]) -> Result<[u8; 16], SystemdUnitResultError> {
         .ok_or(SystemdUnitResultError::InvocationIdMalformed)
 }
 
+/// The manager's observation of a unit held in its stop-post helper.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StopPostObservation {
+    /// The stop-post control process in the host namespace.
+    pub control_pid: NonZeroU32,
+    /// `ActiveExitTimestampMonotonic` in nanoseconds.
+    pub active_exit_ns: NonZeroU64,
+    /// Monotonic nanoseconds after the last read of the observation.
+    pub checked_at_ns: NonZeroU64,
+}
+
 /// The terminal result read from the exact verified attempt unit object.
 ///
 /// This classifies systemd's record only; kernel limit-event evidence and
@@ -346,6 +368,7 @@ pub struct SystemdUnitResultObservation {
     result: SystemdServiceResult,
     main: SystemdMainExit,
     outcome: SystemdUnitOutcome,
+    stop_post: Option<StopPostObservation>,
 }
 
 impl SystemdUnitResultObservation {
@@ -365,8 +388,16 @@ impl SystemdUnitResultObservation {
                 result,
                 main,
                 outcome,
+                stop_post: None,
             })
             .ok_or(SystemdUnitResultError::Inconsistent { result, main })
+    }
+
+    /// This observation as read while held in `ExecStopPost` with `stop_post`.
+    #[cfg(test)]
+    pub(crate) const fn held_for_test(mut self, stop_post: StopPostObservation) -> Self {
+        self.stop_post = Some(stop_post);
+        self
     }
 
     /// A settled `failed` unit of `started` with invocation `[0x11; 16]`
@@ -383,6 +414,7 @@ impl SystemdUnitResultObservation {
             active_state: "failed".to_owned(),
             sub_state: "failed".to_owned(),
             invocation_id: [0x11; 16],
+            exited_ns: 0,
         };
         Self::decode(started, state, result, code, status)
     }
@@ -421,6 +453,12 @@ impl SystemdUnitResultObservation {
     #[must_use]
     pub const fn main_exit(&self) -> SystemdMainExit {
         self.main
+    }
+
+    /// The stop-post observation of a unit read while held in its terminal hold.
+    #[must_use]
+    pub const fn stop_post(&self) -> Option<StopPostObservation> {
+        self.stop_post
     }
 
     /// Return the consistent classification of the result.
@@ -532,9 +570,12 @@ async fn read_stop_post_with_proxy(
     if before.active_state != "deactivating" || before.sub_state != "stop-post" {
         return Ok(None);
     }
-    let service = snapshot(properties, SERVICE_INTERFACE).await?;
-    let after = snapshot(properties, UNIT_INTERFACE).await?;
-    let (after_state, after) = split_unit_snapshot(after)?;
+    let service = snapshot(properties, SERVICE_INTERFACE).await;
+    let after = snapshot(properties, UNIT_INTERFACE)
+        .await
+        .and_then(split_unit_snapshot);
+    let (service, (after_state, after)) =
+        service.and_then(|service| after.map(|after| (service, after)))?;
     if before.same_run(&after_state) {
         stop_post_observation(service, after).map(Some)
     } else {
@@ -551,10 +592,6 @@ fn stop_post_observation(
     let (result, code, status) = service_fields(&mut service)?;
     let (result, main_exit) = service_facts(&result, code, status)?;
     verify_stop_post_configuration(&mut service)?;
-    #[cfg(target_os = "linux")]
-    if result == SystemdServiceResult::Timeout {
-        runtime_timeout::verify_timeout_profile(&mut service)?;
-    }
     Ok(SystemdStopPostObservation {
         control_pid,
         result,
@@ -569,7 +606,7 @@ fn verify_stop_post_configuration(
     let commands: Vec<ExecCommandReadback> = take(service, "ExecStopPost")?;
     let timeout: u64 = take(service, "TimeoutStopUSec")?;
     if requested_commands(commands) != [TransientUnitRequest::terminal_hold_command()]
-        || timeout != TransientUnitRequest::TERMINAL_STOP_TIMEOUT_USEC
+        || timeout != pos_reference::sandbox_provider_protocol::TERMINAL_STOP_TIMEOUT_USEC
     {
         return Err(SystemdUnitResultError::StopPostConfigurationMismatch);
     }
@@ -603,16 +640,47 @@ async fn read_with_proxy(
     let service = snapshot(&properties, SERVICE_INTERFACE).await?;
     let after = read_unit_state(&properties).await?;
     let state = before.confirm(&after, invocation_id)?;
-    decode_service_snapshot(service, started, state)
+    let checked_ns = monotonic_ns();
+    decode_service_snapshot(service, started, state, checked_ns)
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds.
+pub(super) fn monotonic_ns() -> u64 {
+    let now = clock_gettime(ClockId::Monotonic);
+    u64::try_from(now.tv_sec)
+        .unwrap_or(0)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::try_from(now.tv_nsec).unwrap_or(0))
 }
 
 fn decode_service_snapshot(
     mut service: PropertySnapshot,
     started: &SystemdVerifiedStart,
     state: UnitState,
+    checked_ns: u64,
 ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
     let (result, code, status) = service_fields(&mut service)?;
-    SystemdUnitResultObservation::decode(started, state, &result, code, status)
+    let control_pid = service
+        .remove("ControlPID")
+        .and_then(|value| u32::try_from(value).ok());
+    let stop_post = control_pid
+        .and_then(NonZeroU32::new)
+        .zip(NonZeroU64::new(state.exited_ns))
+        .zip(NonZeroU64::new(checked_ns))
+        .filter(|_| state.held())
+        .map(
+            |((control_pid, active_exit_ns), checked_at_ns)| StopPostObservation {
+                control_pid,
+                active_exit_ns,
+                checked_at_ns,
+            },
+        );
+    SystemdUnitResultObservation::decode(started, state, &result, code, status).map(|observation| {
+        SystemdUnitResultObservation {
+            stop_post,
+            ..observation
+        }
+    })
 }
 
 fn service_fields(
@@ -649,6 +717,11 @@ fn unit_state_of(unit: PropertySnapshot) -> Result<UnitState, SystemdUnitResultE
 fn split_unit_snapshot(
     mut unit: PropertySnapshot,
 ) -> Result<(UnitState, PropertySnapshot), SystemdUnitResultError> {
+    let exited_ns = unit
+        .get("ActiveExitTimestampMonotonic")
+        .cloned()
+        .and_then(|value| u64::try_from(value).ok())
+        .map_or(0, |microseconds| microseconds.saturating_mul(1_000));
     let active_state = take(&mut unit, "ActiveState")?;
     let raw: Vec<u8> = take(&mut unit, "InvocationID")?;
     let invocation_id = invocation_id(&raw)?;
@@ -656,6 +729,7 @@ fn split_unit_snapshot(
         active_state,
         sub_state: take(&mut unit, "SubState")?,
         invocation_id,
+        exited_ns,
     };
     Ok((state, unit))
 }
@@ -714,6 +788,14 @@ mod tests {
         "/org/freedesktop/systemd1/unit/pigloros_2dattempt_2d40404040404040404040404040404040_2eservice";
     const INVOCATION: [u8; 16] = [0x11; 16];
 
+    #[test]
+    fn the_monotonic_clock_advances_with_real_time() {
+        let before = monotonic_ns();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let after = monotonic_ns();
+        assert!(after - before >= 5_000_000);
+    }
+
     fn failed() -> Vec<(String, Vec<u8>)> {
         vec![("failed".to_owned(), INVOCATION.to_vec())]
     }
@@ -741,6 +823,12 @@ mod tests {
                 failing: None,
                 active_exit: 123_456,
             }
+        }
+
+        /// The same unit, reporting `exited_us` as its `ActiveExitTimestampMonotonic`.
+        fn with_exit(mut self, exited_us: u64) -> Self {
+            self.active_exit = exited_us;
+            self
         }
 
         /// The same unit, reporting `sub_state` as its `SubState`.
@@ -783,17 +871,17 @@ mod tests {
                 .map(|()| self.state(&self.invocation_reads).1.clone())
         }
 
+        #[zbus(property, name = "ActiveExitTimestampMonotonic")]
+        fn active_exit_timestamp_monotonic(&self) -> u64 {
+            self.active_exit
+        }
+
         #[zbus(property, name = "SubState")]
         fn sub_state(&self) -> fdo::Result<String> {
             self.check("SubState").map(|()| {
                 let read = self.sub_state_reads.fetch_add(1, Ordering::SeqCst);
                 self.sub_states[read.min(self.sub_states.len() - 1)].to_owned()
             })
-        }
-
-        #[zbus(property, name = "ActiveExitTimestampMonotonic")]
-        fn active_exit_monotonic(&self) -> u64 {
-            self.active_exit
         }
     }
 
@@ -804,7 +892,6 @@ mod tests {
         control_pid: u32,
         stop_post: Vec<ExecCommandReadback>,
         stop_timeout: u64,
-        restart: &'static str,
         failing: Option<&'static str>,
     }
 
@@ -817,9 +904,14 @@ mod tests {
                 control_pid: 0,
                 stop_post: Vec::new(),
                 stop_timeout: 0,
-                restart: "no",
                 failing: None,
             }
+        }
+
+        /// The same service, reporting `control_pid` as its `ControlPID`.
+        fn with_control_pid(mut self, control_pid: u32) -> Self {
+            self.control_pid = control_pid;
+            self
         }
 
         fn read<T>(&self, property: &str, value: T) -> fdo::Result<T> {
@@ -846,41 +938,6 @@ mod tests {
         #[zbus(property, name = "TimeoutStopUSec")]
         fn timeout_stop_usec(&self) -> fdo::Result<u64> {
             self.read("TimeoutStopUSec", self.stop_timeout)
-        }
-
-        #[zbus(property, name = "Type")]
-        fn unit_type(&self) -> fdo::Result<&'static str> {
-            self.read("Type", "exec")
-        }
-
-        #[zbus(property, name = "ExitType")]
-        fn exit_type(&self) -> fdo::Result<&'static str> {
-            self.read("ExitType", "main")
-        }
-
-        #[zbus(property, name = "NotifyAccess")]
-        fn notify_access(&self) -> fdo::Result<&'static str> {
-            self.read("NotifyAccess", "none")
-        }
-
-        #[zbus(property, name = "Restart")]
-        fn restart(&self) -> &'static str {
-            self.restart
-        }
-
-        #[zbus(property, name = "WatchdogUSec")]
-        fn watchdog_usec(&self) -> fdo::Result<u64> {
-            self.read("WatchdogUSec", 0)
-        }
-
-        #[zbus(property, name = "TimeoutStopFailureMode")]
-        fn stop_failure_mode(&self) -> fdo::Result<&'static str> {
-            self.read("TimeoutStopFailureMode", "terminate")
-        }
-
-        #[zbus(property, name = "ExecReload")]
-        fn exec_reload(&self) -> fdo::Result<Vec<ExecCommandReadback>> {
-            self.read("ExecReload", Vec::new())
         }
 
         #[zbus(property, name = "Result")]
@@ -1175,39 +1232,185 @@ mod tests {
                 Err(SystemdUnitResultError::TimeoutClock(_))
             ));
         }
-        #[cfg(target_os = "linux")]
+        Ok(())
+    }
+
+    /// A unit that serves no `ActiveExitTimestampMonotonic`.
+    struct NoExitUnit(UnitFixture);
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
+    impl NoExitUnit {
+        #[zbus(property, name = "ActiveState")]
+        fn active_state(&self) -> String {
+            self.0.state(&self.0.state_reads).0.clone()
+        }
+
+        #[zbus(property, name = "InvocationID")]
+        fn invocation_id(&self) -> Vec<u8> {
+            self.0.state(&self.0.invocation_reads).1.clone()
+        }
+
+        #[zbus(property, name = "SubState")]
+        fn sub_state(&self) -> String {
+            let read = self.0.sub_state_reads.fetch_add(1, Ordering::SeqCst);
+            self.0.sub_states[read.min(self.0.sub_states.len() - 1)].to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_timeout_needs_the_active_exit_property() -> TestResult {
+        let service = ServiceFixture {
+            result: "timeout".to_owned(),
+            ..exited_service()
+        };
+        let (_server, client) = peer_connections(|server| {
+            server
+                .serve_at(UNIT_PATH, NoExitUnit(stopping()))
+                .serve_at(UNIT_PATH, service)
+        })
+        .await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let observed = transport.read_stop_post(&started()?, INVOCATION).await;
         assert!(matches!(
-            read_stop_post_from(
-                stopping(),
-                Some(ServiceFixture {
-                    restart: "always",
-                    ..timed_out()
-                })
-            )
-            .await?,
-            Err(SystemdUnitResultError::TimeoutConfigurationMismatch)
+            observed,
+            Err(SystemdUnitResultError::PropertyRead {
+                property: "ActiveExitTimestampMonotonic",
+                ..
+            })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_read_needs_the_service_interface_after_the_unit_state() -> TestResult {
+        let (_server, client) =
+            peer_connections(|server| server.serve_at(UNIT_PATH, stopping())).await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        assert!(transport
+            .read_stop_post(&started()?, INVOCATION)
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn read_running_witness(
+        unit: UnitFixture,
+    ) -> TestResult<Result<Option<crate::RunningTimeoutWitness>, SystemdUnitResultError>> {
+        let (_server, client) = peer_connections(|server| server.serve_at(UNIT_PATH, unit)).await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        let started = started()?;
+        let witness = transport
+            .read_running_timeout_witness(&started, INVOCATION)
+            .await;
+        Ok(witness)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn running() -> UnitFixture {
+        UnitFixture::new(vec![("active".to_owned(), INVOCATION.to_vec())]).with_sub_state("running")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn running_witness_uses_unit_state_without_reading_service_defaults() -> TestResult {
+        let proof = read_running_witness(running())
+            .await??
+            .ok_or("no running proof returned")?;
+        assert!(proof.started_at <= proof.checked_at);
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn proof_starts_with_a_bracketed_running_success_observation() -> TestResult {
-        let unit = UnitFixture::new(vec![("active".to_owned(), INVOCATION.to_vec())])
+    async fn a_running_witness_must_bracket_one_running_invocation() -> TestResult {
+        let foreign = ("active".to_owned(), vec![0x22; 16]);
+        let expected = ("active".to_owned(), INVOCATION.to_vec());
+        for states in [vec![foreign.clone()], vec![expected.clone(), foreign]] {
+            let unit = UnitFixture::new(states).with_sub_state("running");
+            assert!(matches!(
+                read_running_witness(unit).await?,
+                Err(SystemdUnitResultError::InvocationMismatch)
+            ));
+        }
+        let invalid = UnitFixture::new(vec![expected.clone(), ("active".to_owned(), Vec::new())])
             .with_sub_state("running");
-        let (_server, client) = peer_connections(|server| {
-            server
-                .serve_at(UNIT_PATH, unit)
-                .serve_at(UNIT_PATH, exited_service())
-        })
-        .await?;
+        assert!(matches!(
+            read_running_witness(invalid).await?,
+            Err(SystemdUnitResultError::InvocationIdMalformed)
+        ));
+        let changed = UnitFixture::new(vec![expected]).with_sub_states(&["running", "stop-post"]);
+        assert!(matches!(
+            read_running_witness(changed).await?,
+            Err(SystemdUnitResultError::StateChanged)
+        ));
+        for unit in [stopping(), running().with_sub_state("reloading")] {
+            assert!(read_running_witness(unit).await??.is_none());
+        }
+        let broken_unit = UnitFixture {
+            failing: Some("ActiveState"),
+            ..running()
+        };
+        assert!(matches!(
+            read_running_witness(broken_unit).await?,
+            Err(SystemdUnitResultError::PropertyRead {
+                property: "ActiveState",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn witness_with(
+        unit: UnitFixture,
+        clock: impl Fn() -> std::io::Result<u64>,
+    ) -> TestResult<Result<Option<crate::RunningTimeoutWitness>, SystemdUnitResultError>> {
+        let (_server, client) = peer_connections(|server| server.serve_at(UNIT_PATH, unit)).await?;
         let transport = SystemdTransientUnitTransport { connection: client };
-        let started = started()?;
-        let proof = transport
-            .read_running_timeout_witness(&started, INVOCATION)
-            .await?
+        let properties = transport.attempt_properties(&started()?).await;
+        let witness = runtime_timeout::running_witness(properties, INVOCATION, clock).await;
+        Ok(witness)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_witness_records_the_clock_before_and_after_the_readings() -> TestResult {
+        let ticks = std::sync::atomic::AtomicU64::new(4);
+        let witness = witness_with(running(), || Ok(ticks.fetch_add(5, Ordering::SeqCst)))
+            .await??
             .ok_or("no running proof returned")?;
-        assert!(proof.started_at <= proof.checked_at);
+        assert_eq!(witness.started_at.get(), 4);
+        assert_eq!(witness.checked_at.get(), 9);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_witness_needs_a_usable_clock_and_proxy() -> TestResult {
+        let unusable = || Err(std::io::Error::other("no clock"));
+        assert!(matches!(
+            witness_with(running(), unusable).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        assert!(matches!(
+            witness_with(running(), || Ok(0)).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let second_fails = || match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(1),
+            _ => Err(std::io::Error::other("no clock")),
+        };
+        assert!(matches!(
+            witness_with(running(), second_fails).await?,
+            Err(SystemdUnitResultError::TimeoutClock(_))
+        ));
+        let missing = Err(zbus::Error::Failure("no proxy".to_owned()));
+        assert!(matches!(
+            runtime_timeout::running_witness(missing, INVOCATION, || Ok(1)).await,
+            Err(SystemdUnitResultError::Proxy(_))
+        ));
         Ok(())
     }
 
@@ -1439,10 +1642,53 @@ mod tests {
         Ok(())
     }
 
+    async fn held_read(exited_us: u64, control_pid: u32) -> TestResult<Read> {
+        let unit = UnitFixture::new(vec![("deactivating".to_owned(), INVOCATION.to_vec())])
+            .with_sub_state("stop-post")
+            .with_exit(exited_us);
+        let service = ServiceFixture::new("success", CLD_EXITED, 0).with_control_pid(control_pid);
+        read_from(unit, Some(service)).await
+    }
+
+    #[tokio::test]
+    async fn a_held_unit_reports_its_stop_post_observation() -> TestResult {
+        let observed = held_read(5, 77).await??;
+        let stop_post = observed.stop_post().ok_or("no stop-post observation")?;
+        assert_eq!(stop_post.control_pid.get(), 77);
+        assert_eq!(stop_post.active_exit_ns.get(), 5_000);
+        assert!(stop_post.checked_at_ns.get() > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_held_unit_lacking_a_control_process_or_an_exit_time_has_no_stop_post() -> TestResult
+    {
+        assert_eq!(held_read(5, 0).await??.stop_post(), None);
+        assert_eq!(held_read(0, 77).await??.stop_post(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_settled_unit_has_no_stop_post() -> TestResult {
+        let observed = read("success", CLD_EXITED, 0).await??;
+        assert_eq!(observed.stop_post(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_unit_held_in_stop_post_supplies_its_recorded_result() -> TestResult {
+        let unit = UnitFixture::new(vec![("deactivating".to_owned(), INVOCATION.to_vec())])
+            .with_sub_state("stop-post");
+        let observed =
+            read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await??;
+        assert_eq!(observed.active_state(), "deactivating");
+        assert_eq!(observed.invocation_id(), INVOCATION);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_deactivating_unit_cannot_supply_a_settled_result() -> TestResult {
         for (state, sub_state) in [
-            ("deactivating", "stop-post"),
             ("deactivating", "final-sigterm"),
             ("deactivating", "final-sigkill"),
             ("deactivating", "final-watchdog"),

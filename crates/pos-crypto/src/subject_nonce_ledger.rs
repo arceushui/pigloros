@@ -89,6 +89,16 @@ pub enum SubjectStoreFileIdV1 {
     },
 }
 
+impl SubjectStoreFileIdV1 {
+    /// The canonical SNL1 encoding of this identity, as a row carries it.
+    #[must_use]
+    pub fn snl1_encoding(self) -> Vec<u8> {
+        let mut output = Vec::new();
+        append_store_file_id(&mut output, self);
+        output
+    }
+}
+
 /// Untrusted row data for the role-0 subject-data identity in SNL1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectNonceLedgerRowV1 {

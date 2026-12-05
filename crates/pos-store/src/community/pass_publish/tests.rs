@@ -4,22 +4,25 @@
 use pos_core::community_lifecycle::{
     community_prepared_input_set_digest_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityArtifactPurposeV1, CommunityCopyHolderV1, CommunityCopyInventoryV1,
-    CommunityCopyStateV1, CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMemberSlotsV1, CommunityMetadataEnvelopeV1, CommunityMetadataPolicyV1,
-    CommunityMetadataSchemaV1, CommunityNativeNodeReferenceV1, CommunityPassKeyV1,
-    CommunityProfileMemberV1, CommunityProfileRetentionV1, CommunityRecordKindsV1,
-    CommunityReservationRequestInputV1, CommunityReservationRequestV1, CommunityReservationV1,
+    CommunityCopyStateV1, CommunityDurableBackendV1, CommunityDurableProfileInputV1,
+    CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1,
+    CommunityMetadataEnvelopeV1, CommunityMetadataPolicyV1, CommunityMetadataSchemaV1,
+    CommunityNativeNodeReferenceV1, CommunityPassKeyV1, CommunityProfileMemberV1,
+    CommunityProfileRetentionV1, CommunityRecordKindsV1, CommunityReservationRequestInputV1,
+    CommunityReservationRequestV1, CommunityReservationV1, CommunitySourceCatalogueV1,
+    COMMUNITY_MAXIMUM_STORE_KEYS_V1,
 };
 use pos_core::store::EventStore;
 use pos_core::{AuthorityTrustRootSealV1, Hash};
 use zeroize::Zeroizing;
 
+use super::super::observation::CommunityObservationCutV1;
 use super::super::pass_install::{CommunityHorizonPolicyV1, CommunityOwnerHorizonsV1};
 use super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassStatusV1};
 use super::super::pass_state::CommunityRetainedObservationV1;
 use super::super::pass_writer::{
-    community_reserve_selection_v1, CommunityObservationCutV1, CommunityReserveInputV1,
-    CommunityReservePassFactsV1, CommunityStagedReserveV1,
+    community_reserve_selection_v1, CommunityReserveInputV1, CommunityReservePassFactsV1,
+    CommunityStagedReserveV1,
 };
 use super::super::private_hash::scope_set_digest;
 use super::super::sealer::SealedMetadataV1;
@@ -38,6 +41,10 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 type TestResult = Fallible<()>;
 
 mod abort;
+mod adoption;
+mod commit;
+mod materialization;
+mod transaction;
 
 /// The reservation identity of the first Reserve.
 const OPERATION: [u8; 16] = [0x30; 16];
@@ -49,8 +56,16 @@ const SAMPLE: u64 = 1_000;
 const METADATA: [u8; 16] = [0x61; 16];
 /// The failure cohort key's protection ID.
 const FAILURE: [u8; 16] = [0x62; 16];
+/// The presentation trace cohort key's protection ID.
+const TRACE: [u8; 16] = [0x65; 16];
+/// The annotation cohort key's protection ID.
+const TRACE_ANNOTATION: [u8; 16] = [0x66; 16];
+/// Pass keys that leave no headroom for the trace cohort's key.
+const NO_TRACE_ROOM: u64 = u64::MAX;
 /// The Reserve's metadata `write` request digest.
 const WRITE: Hash = hash(0x55);
+/// `H(CBQ1)` of the pass quote.
+const CBQ1: Hash = hash(84);
 /// `authority_request_digest` of the pass CRI1.
 const AUTHORITY: Hash = hash(88);
 
@@ -69,8 +84,32 @@ fn bootstrapped<'a>(
     rows: &'a [CommunityProfileMemberV1<'a>],
 ) -> Fallible<(Bootstrapped, CommunityDurableProfileV1<'a>)> {
     let domain = Bootstrapped::new(&SEAL, roster, true, true)?;
-    let profile = profile_until(rows, HORIZON, hash(1), domain.world.catalogue)?;
+    let profile = observed_catalogue_profile(rows, domain.world.catalogue)?;
     Ok((domain, profile))
+}
+
+/// The CDP1 over `rows` whose source catalogue is the one the observation tests install.
+fn observed_catalogue_profile<'a>(
+    rows: &'a [CommunityProfileMemberV1<'a>],
+    authority_catalogue: Hash,
+) -> Fallible<CommunityDurableProfileV1<'a>> {
+    Ok(CommunityDurableProfileV1::new(
+        CommunityDurableProfileInputV1 {
+            backend: CommunityDurableBackendV1::RetainedMemory,
+            execution_profile_digest: hash(1),
+            roster: rows,
+            source_catalogue_digest: CommunitySourceCatalogueV1::new(&materialization::RULES)?
+                .digest(),
+            authority_catalogue_digest: authority_catalogue,
+            retention: CommunityProfileRetentionV1 {
+                generation_not_after_micros: HORIZON,
+                recovery_window_micros: 1,
+                quarantine_not_after_micros: HORIZON,
+                metadata_not_after_micros: HORIZON,
+                recording_not_after_micros: HORIZON,
+            },
+        },
+    )?)
 }
 
 /// Initialize [`target`] under `profile`; its committed head.
@@ -180,12 +219,14 @@ impl<'a> Case<'a> {
                 requested_evidence_horizon: 1_001,
             },
             pass: CommunityReservePassFactsV1 {
-                cbq1_digest: hash(84),
+                cbq1_digest: CBQ1,
                 quote_maxima: [1, 2, 3],
                 trace_rows: 3,
                 members,
                 metadata_key: METADATA,
                 failure_cohort_key: FAILURE,
+                trace_cohort_keys: [TRACE, TRACE_ANNOTATION],
+                own_keys: NO_TRACE_ROOM,
                 scope_set_digest: hash(90),
             },
         })
@@ -337,7 +378,7 @@ fn a_reserve_publishes_its_keys_records_selection_and_state() -> TestResult {
     case.domain
         .world
         .domain
-        .publish_reserved_pass(&SEAL, staged, publication)?;
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
     let domain = &case.domain.world.domain;
     assert_eq!(domain.inventory_generation, before.1 + 1);
     assert_eq!(domain.keys.len(), before.0 + 2);
@@ -427,7 +468,7 @@ fn the_failure_horizon_is_the_earlier_of_quarantine_and_generation() -> TestResu
         case.domain
             .world
             .domain
-            .publish_reserved_pass(&SEAL, staged, publication)?;
+            .publish_reserved_pass(&SEAL, staged, publication, None)?;
         let key = case
             .domain
             .world
@@ -451,7 +492,7 @@ fn the_keys_stay_encryption_open() -> TestResult {
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
     let metadata = domain.keys.get(&METADATA).ok_or("metadata key")?;
     assert_eq!(metadata.burned_credits(), 5);
@@ -495,7 +536,7 @@ fn the_original_reserve_reads_back_its_cri1_and_cpr1() -> TestResult {
         domain.original_reserve(target(), OPERATION, SAMPLE).err(),
         Some(Error::EvidenceUnavailable)
     );
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let original = domain.original_reserve(target(), OPERATION, SAMPLE)?;
     assert_eq!(original.request(), request.as_slice());
     assert_eq!(original.reservation(), reservation.as_slice());
@@ -653,7 +694,7 @@ fn a_refused_publication_changes_nothing() -> TestResult {
             case.domain
                 .world
                 .domain
-                .publish_reserved_pass(&SEAL, staged, publication)
+                .publish_reserved_pass(&SEAL, staged, publication, None)
                 .err(),
             Some(expected),
             "case {index}"
@@ -674,7 +715,7 @@ fn the_writer_compares_the_inventory_generation_and_the_selection() -> TestResul
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    let mut prepared = domain.prepare_reserve_records(&SEAL, &staged, publication)?;
+    let mut prepared = domain.prepare_reserve_records(&SEAL, &staged, publication, None)?;
     assert!(domain.check_reserve_publication(&staged, &prepared).is_ok());
 
     domain.inventory_generation += 1;
@@ -726,7 +767,7 @@ fn a_reused_key_id_refuses_without_overwriting() -> TestResult {
         case.domain
             .world
             .domain
-            .publish_reserved_pass(&SEAL, staged, publication)?;
+            .publish_reserved_pass(&SEAL, staged, publication, None)?;
         // The first pass resolves, so only the key IDs can refuse the next.
         let domain = &mut case.domain.world.domain;
         assert!(domain.set_pass_status(target(), OPERATION, CommunityPassStatusV1::Aborted));
@@ -740,7 +781,7 @@ fn a_reused_key_id_refuses_without_overwriting() -> TestResult {
             case.domain
                 .world
                 .domain
-                .publish_reserved_pass(&SEAL, staged, publication)
+                .publish_reserved_pass(&SEAL, staged, publication, None)
                 .err(),
             Some(Error::Conflict)
         );
@@ -751,6 +792,210 @@ fn a_reused_key_id_refuses_without_overwriting() -> TestResult {
             .domain
             .original_reserve(target(), OPERATION, SAMPLE)
             .is_ok());
+    }
+    Ok(())
+}
+
+/// With headroom the Reserve provisions both trace cohort keys, seals their
+/// CCI1s after the failure key's, and the pass's resolution closes them.
+#[test]
+fn a_reserve_with_headroom_provisions_the_trace_cohort_keys() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut input = case.input(OPERATION)?;
+    input.pass.own_keys = 7;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    let trace = staged
+        .record
+        .reserved
+        .trace_cohorts
+        .ok_or("trace cohorts")?;
+    assert_eq!(trace.presentation_key, TRACE);
+    assert_eq!(trace.annotation_key, Some(TRACE_ANNOTATION));
+    let before = snapshot(&case.domain.world.domain);
+    let publication = publication(&case.profile, &case.policy);
+    case.domain
+        .world
+        .domain
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    let domain = &mut case.domain.world.domain;
+    assert_eq!(domain.keys.len(), before.0 + 4);
+    let committed = domain
+        .reserve_publications
+        .get(&(target(), OPERATION))
+        .ok_or("publication")?;
+    assert_eq!(committed.records.len(), 6);
+    assert_eq!(committed.cohort_keys, vec![TRACE, TRACE_ANNOTATION]);
+    let vault = domain.keys.get(&METADATA).ok_or("metadata key")?;
+    for (index, id, purpose, kind) in [
+        (
+            4,
+            TRACE,
+            CommunityArtifactPurposeV1::PresentationTrace,
+            CommunityArtifactKindV1::TraceAnnotation,
+        ),
+        (
+            5,
+            TRACE_ANNOTATION,
+            CommunityArtifactPurposeV1::ExecutionState,
+            CommunityArtifactKindV1::ExecutionProvenance,
+        ),
+    ] {
+        let key = domain.keys.get(&id).ok_or("trace key")?;
+        let fields = key.intent().as_input();
+        assert!(fields.purpose == purpose);
+        assert!(fields.allowed_record_kinds.contains(kind));
+        assert!(fields
+            .allowed_record_kinds
+            .contains(CommunityArtifactKindV1::ClassificationProof));
+        assert!(!fields
+            .allowed_record_kinds
+            .contains(CommunityArtifactKindV1::LifecycleControl));
+        assert_eq!(fields.scope_set_digest, hash(90));
+        assert_eq!(fields.evidence_not_after_micros, trace.horizon_micros);
+        let copy = CommunityCopyInventoryV1::from_canonical_cbor(
+            &vault.open(committed.records.get(index).ok_or("record")?)?,
+        )?;
+        assert_eq!(copy.as_input().holder_digest, key.intent().digest());
+        assert!(copy.as_input().purpose == purpose);
+        assert_eq!(copy.as_input().deadline_micros, trace.horizon_micros);
+    }
+
+    let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
+    let metadata = domain.keys.get(&METADATA).ok_or("metadata key")?;
+    let scope = super::reserve_scope(
+        domain.store_incarnation,
+        (target(), generation),
+        metadata,
+        HORIZON,
+    )?;
+    for id in [TRACE, TRACE_ANNOTATION] {
+        let open = domain.keys.get_mut(&id).ok_or("trace key")?.seal(
+            &scope,
+            CommunityMetadataSchemaV1::Cci1,
+            b"x",
+        );
+        assert!(open.is_ok());
+    }
+    domain.close_reserve_cohort_keys((target(), OPERATION));
+    for id in [TRACE, TRACE_ANNOTATION] {
+        let closed = domain.keys.get_mut(&id).ok_or("trace key")?.seal(
+            &scope,
+            CommunityMetadataSchemaV1::Cci1,
+            b"x",
+        );
+        assert!(closed.is_err());
+    }
+    Ok(())
+}
+
+/// With the generation horizon as the trace horizon the annotation records
+/// share the generation cohort: one trace key, one CCI1.
+#[test]
+fn a_shared_annotation_cohort_provisions_one_trace_key() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut input = case.input(OPERATION)?;
+    input.pass.own_keys = 7;
+    let mut staged = case.domain.world.domain.stage_reserve(input)?;
+    if let Some(trace) = staged.record.reserved.trace_cohorts.as_mut() {
+        trace.annotation_key = None;
+    }
+    let before = snapshot(&case.domain.world.domain);
+    let publication = publication(&case.profile, &case.policy);
+    case.domain
+        .world
+        .domain
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    let domain = &case.domain.world.domain;
+    assert_eq!(domain.keys.len(), before.0 + 3);
+    assert!(!domain.keys.contains_key(&TRACE_ANNOTATION));
+    let committed = domain
+        .reserve_publications
+        .get(&(target(), OPERATION))
+        .ok_or("publication")?;
+    assert_eq!(committed.records.len(), 5);
+    assert_eq!(committed.cohort_keys, vec![TRACE]);
+    Ok(())
+}
+
+/// The trace cohorts are provisioned only when they fit the store key
+/// maximum beside the live keys and the pass's own; a Reserve without room
+/// publishes the metadata and failure keys alone and the record says so.
+#[test]
+fn the_trace_cohorts_need_room_beside_the_live_keys() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    for (extra, provisioned) in [(0, true), (1, false)] {
+        let mut case = Case::new(&roster, &rows)?;
+        let live = case.domain.world.domain.keys.len() as u64;
+        let mut input = case.input(OPERATION)?;
+        input.pass.own_keys = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - live - 2 + extra;
+        let staged = case.domain.world.domain.stage_reserve(input)?;
+        assert_eq!(staged.record.reserved.trace_cohorts.is_some(), provisioned);
+        let publication = publication(&case.profile, &case.policy);
+        case.domain
+            .world
+            .domain
+            .publish_reserved_pass(&SEAL, staged, publication, None)?;
+        let domain = &case.domain.world.domain;
+        assert_eq!(domain.keys.contains_key(&TRACE), provisioned);
+        let committed = domain
+            .reserve_publications
+            .get(&(target(), OPERATION))
+            .ok_or("publication")?;
+        let extra_keys = if provisioned { 2 } else { 0 };
+        assert_eq!(committed.records.len(), 4 + extra_keys);
+        assert_eq!(committed.cohort_keys.len(), extra_keys);
+    }
+    Ok(())
+}
+
+/// A trace cohort key's ID is fresh like the others (`Conflict`), and a zero
+/// ID is refused when the keys are provisioned.
+#[test]
+fn the_trace_cohort_keys_must_be_fresh_and_nonzero() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let mut input = case.input(OPERATION)?;
+    input.pass.own_keys = 7;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    let publication = publication(&case.profile, &case.policy);
+    case.domain
+        .world
+        .domain
+        .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    let domain = &mut case.domain.world.domain;
+    assert!(domain.set_pass_status(target(), OPERATION, CommunityPassStatusV1::Aborted));
+    domain.pending_reservations.clear();
+    let mut input = second_input(&case)?;
+    input.pass.own_keys = 7;
+    let staged = case.domain.world.domain.stage_reserve(input)?;
+    assert_eq!(
+        case.domain
+            .world
+            .domain
+            .publish_reserved_pass(&SEAL, staged, publication, None)
+            .err(),
+        Some(Error::Conflict)
+    );
+    for index in [0, 1] {
+        let mut input = second_input(&case)?;
+        input.pass.own_keys = 7;
+        input.pass.trace_cohort_keys = [[0x67; 16], [0x68; 16]];
+        input.pass.trace_cohort_keys[index] = [0; 16];
+        let staged = case.domain.world.domain.stage_reserve(input)?;
+        assert_eq!(
+            case.domain
+                .world
+                .domain
+                .publish_reserved_pass(&SEAL, staged, publication, None)
+                .err(),
+            Some(Error::InvalidBinding)
+        );
     }
     Ok(())
 }
@@ -782,12 +1027,12 @@ fn a_stale_token_is_refused_by_the_successor_before_the_compares() -> TestResult
         .stage_reserve(second_input(&case)?)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, first, publication)?;
+    domain.publish_reserved_pass(&SEAL, first, publication, None)?;
     let before = snapshot(domain);
     for stale in [replay, second] {
         assert_eq!(
             domain
-                .publish_reserved_pass(&SEAL, stale, publication)
+                .publish_reserved_pass(&SEAL, stale, publication, None)
                 .err(),
             Some(Error::InvalidBinding)
         );
@@ -814,9 +1059,9 @@ fn the_writer_refuses_a_replay_and_a_second_unresolved_pass() -> TestResult {
         .stage_reserve(second_input(&case)?)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    let replay_records = domain.prepare_reserve_records(&SEAL, &replay, publication)?;
-    let second_records = domain.prepare_reserve_records(&SEAL, &second, publication)?;
-    domain.publish_reserved_pass(&SEAL, first, publication)?;
+    let replay_records = domain.prepare_reserve_records(&SEAL, &replay, publication, None)?;
+    let second_records = domain.prepare_reserve_records(&SEAL, &second, publication, None)?;
+    domain.publish_reserved_pass(&SEAL, first, publication, None)?;
     let before = snapshot(domain);
     assert_eq!(
         domain
@@ -846,7 +1091,7 @@ fn two_keys_of_one_id_refuse() -> TestResult {
     staged.record.reserved.failure_cohort_key = staged.record.reserved.metadata_key;
     let publication = publication(&case.profile, &case.policy);
     let domain = &case.domain.world.domain;
-    let prepared = domain.prepare_reserve_records(&SEAL, &staged, publication)?;
+    let prepared = domain.prepare_reserve_records(&SEAL, &staged, publication, None)?;
     assert_eq!(
         domain.check_fresh_keys(&prepared).err(),
         Some(Error::Conflict)
@@ -868,7 +1113,7 @@ fn discovery_of_expired_original_evidence_gives_13() -> TestResult {
     assert!(horizon > SAMPLE + 1);
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     assert!(domain
         .original_reserve(target(), OPERATION, horizon - 1)
         .is_ok());
@@ -897,7 +1142,7 @@ fn a_resolved_pass_is_discovered_by_the_same_horizon() -> TestResult {
     let horizon = staged.record.reserved.reservation.evidence_not_after_micros;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let abort = domain.stage_abort(target(), OPERATION, 0)?;
     domain.apply_abort(&SEAL, &abort)?;
     assert!(domain.original_reserve(target(), OPERATION, SAMPLE).is_ok());
@@ -925,7 +1170,7 @@ fn the_kept_horizon_is_the_sealed_cpr1_horizon() -> TestResult {
     let staged = case.stage(OPERATION)?;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     let original = domain.original_reserve(target(), OPERATION, SAMPLE)?;
     let sealed = CommunityReservationV1::from_canonical_cbor(original.reservation())?;
     let kept = domain
@@ -949,7 +1194,7 @@ fn an_unopenable_record_is_12_past_the_horizon() -> TestResult {
     let horizon = staged.record.reserved.reservation.evidence_not_after_micros;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     assert_eq!(
         domain.original_reserve(target(), OPERATION, horizon).err(),
         Some(Error::EvidenceExpired)
@@ -992,7 +1237,7 @@ fn disposed_evidence_is_12_before_it_is_13() -> TestResult {
     let horizon = staged.record.reserved.reservation.evidence_not_after_micros;
     let publication = publication(&case.profile, &case.policy);
     let domain = &mut case.domain.world.domain;
-    domain.publish_reserved_pass(&SEAL, staged, publication)?;
+    domain.publish_reserved_pass(&SEAL, staged, publication, None)?;
     domain.keys.remove(&METADATA);
     for sample in [SAMPLE, horizon, u64::MAX] {
         assert_eq!(

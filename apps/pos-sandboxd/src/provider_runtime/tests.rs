@@ -24,8 +24,8 @@ use pos_reference::selector::installation::{
 use super::port::ExecutePort;
 use super::reconcile::{attempt_network, Reconcile, ReconcileError};
 use super::{
-    bind, reconcile_in_background, required_slots, start_reconciliation, AdmissionState,
-    ProviderStartupError, RuntimeAuthority,
+    bind, reconcile_in_background, report_outcome, required_slots, start_reconciliation,
+    AdmissionState, ProviderStartupError, RuntimeAuthority,
 };
 use pos_reference::sandbox_provider_protocol::NetworkCaptureStore;
 
@@ -432,6 +432,43 @@ fn background_reconciliation_opens_or_closes_admission() -> TestResult {
     assert!(matches!(settled(&failed)?, AdmissionState::ReconcileFailed));
     drop(runtime);
     Ok(())
+}
+
+#[derive(Debug)]
+struct Layered(&'static str, Option<Box<Self>>);
+
+impl std::fmt::Display for Layered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Layered {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.1.as_deref().map(|cause| cause as _)
+    }
+}
+
+#[test]
+fn reconciliation_reports_one_line_for_its_outcome() {
+    let mut finished = Vec::new();
+    report_outcome(&mut finished, &Ok::<_, std::io::Error>(()));
+    assert_eq!(
+        String::from_utf8_lossy(&finished),
+        "pos-sandboxd: restart reconciliation finished\n"
+    );
+    let mut failed = Vec::new();
+    report_outcome(
+        &mut failed,
+        &Err::<(), _>(Layered(
+            "probe refused",
+            Some(Box::new(Layered("timed out", None))),
+        )),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&failed),
+        "pos-sandboxd: restart reconciliation failed: probe refused: timed out\n"
+    );
 }
 
 #[test]

@@ -47,6 +47,9 @@ fixture document. The `authorized-consented` composition also grants
   `authorized-erasure-expired` signs a bundle that expired at Unix second 1, and
   `authorized-erasure-closed` serves the closed authority. An exchange that captures `erasure`
   fills the `{erasure}` slot of later paths with the receipt's `request_id`.
+- No composition grants an export capability: the subject export routes are exercised on
+  `authorized` only through their refusals (`401`, `403` and the `400`s that precede the
+  authority decision).
 - Observations are normalized as the profile text states: a value equal to the captured
   consent, room or erasure becomes `{consent}`, `{room}` or `{erasure}`, and ULID `id`,
   `consent_ref`, `timeline_id`, `event_id`, `request_id`, `operation_id` and `operation_url`

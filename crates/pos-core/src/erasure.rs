@@ -291,6 +291,11 @@ pub enum ErasureProtectedOperationV1 {
     PluginInput,
     /// Create a Fork whose lineage may extend an erasure scope.
     Fork,
+    /// Append a Gateway-signed `consent.revoked.v1` Event.
+    ///
+    /// This is the one operation admitted from `AccessFrozen` onward. It is
+    /// still refused while containment state is unavailable.
+    ConsentRevocationAppend,
 }
 
 /// Payload-free containment failures returned by the #186 host gate.
@@ -1408,20 +1413,29 @@ impl ErasureContainmentGateV1 {
     fn authorize_state(
         &self,
         timeline: TimelineId,
-        _operation: ErasureProtectedOperationV1,
+        operation: ErasureProtectedOperationV1,
         authority: &ErasureGateStateV1,
     ) -> Result<(), ErasureContainmentErrorV1> {
-        Self::reject_frozen_timeline(authority, timeline)?;
-        self.authorize_unfrozen_state(timeline, authority)
+        let lift_frozen = operation == ErasureProtectedOperationV1::ConsentRevocationAppend;
+        Self::reject_frozen_timeline(authority, timeline)
+            .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))?;
+        self.authorize_unfrozen_state(timeline, authority, lift_frozen)
     }
 
+    /// Decide the state-derived verdict for `timeline`.
+    ///
+    /// With `lift_frozen` (the consent revocation append) the
+    /// frozen refusal alone is lifted, per state: every state is still
+    /// evaluated, so an unavailable state later in the set refuses. Only a
+    /// final `AccessFrozen` verdict is admitted.
     fn authorize_unfrozen_state(
         &self,
         timeline: TimelineId,
         authority: &ErasureGateStateV1,
+        lift_frozen: bool,
     ) -> Result<(), ErasureContainmentErrorV1> {
         if let Some(inventory) = authority.inventory.as_ref() {
-            return inventory.authorize(timeline);
+            return Self::inventory_verdict(inventory, timeline, lift_frozen);
         }
         if authority.blocked_timelines.contains(&timeline) {
             return Err(ErasureContainmentErrorV1::RecoveryUnavailable);
@@ -1452,12 +1466,43 @@ impl ErasureContainmentGateV1 {
                 continue;
             }
             matched = true;
-            state.permit_protected_operation(scope)?;
+            Self::state_verdict(state, scope, lift_frozen)?;
         }
         if matched {
             Ok(())
         } else {
             Err(ErasureContainmentErrorV1::RecoveryUnavailable)
+        }
+    }
+
+    fn inventory_verdict(
+        inventory: &ErasureVerifiedInventoryV1,
+        timeline: TimelineId,
+        lift_frozen: bool,
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        inventory
+            .authorize(timeline)
+            .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))
+    }
+
+    fn state_verdict(
+        state: &ErasureVerifiedStateV1,
+        scope: ErasureReferenceV1,
+        lift_frozen: bool,
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        state
+            .permit_protected_operation(scope)
+            .or_else(|error| Self::lift_frozen_refusal(error, lift_frozen))
+    }
+
+    fn lift_frozen_refusal(
+        error: ErasureContainmentErrorV1,
+        lift_frozen: bool,
+    ) -> Result<(), ErasureContainmentErrorV1> {
+        if lift_frozen && error == ErasureContainmentErrorV1::AccessFrozen {
+            Ok(())
+        } else {
+            Err(error)
         }
     }
 
@@ -4105,7 +4150,8 @@ pub use local_records::{
     local_erasure_body_digest_v1, local_erasure_bundle_signing_message_v1,
     local_erasure_coordinator_v1, local_erasure_executor_version_v1,
     local_erasure_export_recipient_v1, local_erasure_fork_admission_v1,
-    local_erasure_fork_scope_v1, local_erasure_host_timeline_v1, local_erasure_id_v1,
+    local_erasure_fork_scope_v1, local_erasure_gateway_revision_keys_v1,
+    local_erasure_gateway_revisions_target_v1, local_erasure_host_timeline_v1, local_erasure_id_v1,
     local_erasure_key_digest_v1, local_erasure_owner_ref_v1,
     local_erasure_receipt_body_reference_v1, local_erasure_receipt_body_v1,
     local_erasure_replica_id_v1, local_erasure_replica_set_v1, local_erasure_request_v1,
@@ -4114,14 +4160,14 @@ pub use local_records::{
     ErasureOwnerResultV1, LocalErasureAdmissionV1, LocalErasureArtifactDispositionV1,
     LocalErasureAuthorizationV1, LocalErasureBundleSignatureV1, LocalErasureBundleV1,
     LocalErasureCacheGenerationV1, LocalErasureClassificationV1, LocalErasureDisclosureV1,
-    LocalErasureExecutionBindingV1, LocalErasureIdempotencyV1, LocalErasureLineageRuleV1,
-    LocalErasureNegativeResultV1, LocalErasureOwnerResultV1, LocalErasureOwnerRowV1,
-    LocalErasurePolicyV1, LocalErasureRecipientExportWithdrawalV1, LocalErasureRedactionV1,
-    LocalErasureRejectionV1, LocalErasureReplicaPurgeV1, LocalErasureSelectorV1,
-    LocalErasureSignaturePurposeV1, LocalErasureSignatureV1, LocalErasureSignerIdentityV1,
-    LocalErasureTrustAnchorV1, ERASURE_BUNDLE_ROOT_PREFIX_V1, ERASURE_SIGNER_KEY_PREFIX_V1,
-    LOCAL_ERASURE_ATTEMPT_WINDOW_V1, LOCAL_ERASURE_MAX_QUOTA_ATTEMPTS_V1,
-    LOCAL_ERASURE_MAX_REQUEST_RESERVE_V1,
+    LocalErasureExecutionBindingV1, LocalErasureGatewayRevisionsV1, LocalErasureIdempotencyV1,
+    LocalErasureLineageRuleV1, LocalErasureNegativeResultV1, LocalErasureOwnerResultV1,
+    LocalErasureOwnerRowV1, LocalErasurePolicyV1, LocalErasureRecipientExportWithdrawalV1,
+    LocalErasureRedactionV1, LocalErasureRejectionV1, LocalErasureReplicaPurgeV1,
+    LocalErasureSelectorV1, LocalErasureSignaturePurposeV1, LocalErasureSignatureV1,
+    LocalErasureSignerIdentityV1, LocalErasureTrustAnchorV1, ERASURE_BUNDLE_ROOT_PREFIX_V1,
+    ERASURE_SIGNER_KEY_PREFIX_V1, LOCAL_ERASURE_ATTEMPT_WINDOW_V1,
+    LOCAL_ERASURE_MAX_QUOTA_ATTEMPTS_V1, LOCAL_ERASURE_MAX_REQUEST_RESERVE_V1,
 };
 /// The committed ERSC1 and ERSE1 chain of one request, read through its
 /// current manifest and scope index without validating the record.
@@ -8317,6 +8363,47 @@ mod coverage_paths {
             gate.authorize(timeline, ErasureProtectedOperationV1::Read),
             Err(ErasureContainmentErrorV1::AccessFrozen)
         );
+    }
+
+    #[test]
+    fn revocation_append_lifts_the_frozen_verdict_of_an_installed_inventory(
+    ) -> Result<(), ErasureErrorV1> {
+        let gate = ErasureContainmentGateV1::new_fail_closed();
+        let timeline = TimelineId::new();
+        let unclassified = TimelineId::new();
+        let state = inventory_state_with_timelines(
+            reference(92),
+            reference(93),
+            reference(94),
+            ErasureLifecycleV1::AccessFrozen,
+            vec![timeline],
+        )?;
+        let proof = ErasureVerifiedTopologyProofV1::from_verified_recovery(
+            state.manifest_digest(),
+            vec![(timeline, reference(94))],
+            Vec::new(),
+        );
+        let inventory = ErasureVerifiedInventoryV1::from_verified_recovery(
+            vec![(state, proof)],
+            vec![timeline],
+            4,
+        )?;
+        gate.install_verified_inventory(
+            Arc::new(inventory),
+            ErasureRecoveryLimitsV1::from_maximum_requests(4)?,
+        )
+        .map_err(|_| ErasureErrorV1::ProvenanceMissing)?;
+        let append = ErasureProtectedOperationV1::ConsentRevocationAppend;
+        assert_eq!(
+            gate.authorize(timeline, ErasureProtectedOperationV1::Read),
+            Err(ErasureContainmentErrorV1::AccessFrozen)
+        );
+        assert_eq!(gate.authorize(timeline, append), Ok(()));
+        assert_eq!(
+            gate.authorize(unclassified, append),
+            Err(ErasureContainmentErrorV1::RecoveryUnavailable)
+        );
+        Ok(())
     }
 
     #[test]

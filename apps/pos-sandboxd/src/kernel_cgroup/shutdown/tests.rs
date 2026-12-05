@@ -205,6 +205,17 @@ mod cases {
         async fn kill(&self, unit: TransientServiceUnitName) -> Result<(), Self::Error> {
             self.act("kill", unit, self.kill).await
         }
+
+        async fn kill_main(&self, unit: TransientServiceUnitName) -> Result<(), Self::Error> {
+            self.act("kill_main", unit, self.kill).await
+        }
+
+        async fn control_pid(
+            &self,
+            _unit: &TransientServiceUnitName,
+        ) -> Option<std::num::NonZeroU32> {
+            None
+        }
     }
 
     fn deadlines() -> Result<AttemptShutdownDeadlines, AttemptShutdownError> {
@@ -340,7 +351,7 @@ mod cases {
                 });
             write?;
             result?;
-            assert_eq!(host.calls()?.len(), 2);
+            assert!(host.calls()?.len() >= 2);
             assert!(Instant::now() < limits.overall);
         }
         Ok(())
@@ -363,7 +374,10 @@ mod cases {
         );
         assert!(Instant::now() >= limits.overall);
         assert!(Instant::now() <= limits.overall + EMPTY_POLL);
-        assert_eq!(host.calls()?.len(), 2);
+        let calls = host.calls()?;
+        assert_eq!(calls[0].operation, "stop");
+        assert!(calls[1..].iter().all(|call| call.operation == "kill"));
+        assert!(calls.len() > 2);
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
         Ok(())
     }

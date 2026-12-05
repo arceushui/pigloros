@@ -28,15 +28,16 @@ use pos_reference::sandbox_provider_protocol::{
     KernelObservationEvidenceFields, KernelObservationStatus, LaunchFailure, LocalNetworkRecord,
     RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
     RequestedConfigurationStatus, RuntimeTimeoutProof, SandboxExecutionMode,
-    SandboxProviderProtocolError, ServiceFacts, StartJobResult, TerminalClassification,
-    TerminationEvidence, TerminationEvidenceFields, TransferRecord, UnitIdentity, WorkMountFacts,
-    WorkStatfsFacts,
+    SandboxProviderProtocolError, ServiceFacts, ServiceResultCode, StartJobResult,
+    TerminalClassification, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
+    UnitIdentity, WorkMountFacts, WorkStatfsFacts,
 };
 
 use crate::{
     AdapterIo, AttemptLimitEventSnapshot, AttemptLimitEventSource, AttemptProgress, DeviceNumber,
-    EndedAttempt, ExecuteError, IssuedGrant, NetworkEvidence, RequestedConfiguration,
-    ResourceEvidence, UnitState, UnverifiedStart,
+    EndedAttempt, ExecuteError, IssuedGrant, NetworkEvidence, ReleaseResources,
+    RequestedConfiguration, ResourceEvidence, SystemdUnitResultObservation, UnitState,
+    UnverifiedStart,
 };
 
 #[cfg(feature = "test-support")]
@@ -210,6 +211,37 @@ impl AttemptRecords {
     }
 }
 
+/// The manager proof that a released attempt's timeout is the runtime limit, from the `running`
+/// observation taken at the release and the stop-post observation of the terminal read; present
+/// only for a released attempt whose unit ended with a timeout.
+fn runtime_timeout_proof(
+    evidence: Option<&ResourceEvidence>,
+    fields: &TerminationEvidenceFields,
+) -> Option<RuntimeTimeoutProof> {
+    let timed_out = fields.progress == AttemptProgressCode::Released
+        && fields
+            .service
+            .is_some_and(|service| service.result == ServiceResultCode::Timeout);
+    let evidence = evidence.filter(|_| timed_out)?;
+    let service = evidence
+        .terminal()
+        .and_then(|terminal| terminal.service().as_ref().ok());
+    let stop_post = service.and_then(SystemdUnitResultObservation::stop_post);
+    let running = evidence.resources().and_then(ReleaseResources::running);
+    match (service, stop_post, running, fields.unit) {
+        (Some(service), Some(stop_post), Some(running), Some(unit)) => Some(RuntimeTimeoutProof {
+            invocation_id: unit.invocation_id,
+            running_started_at: running.started_at_ns,
+            running_checked_at: running.checked_at_ns,
+            stop_post_checked_at: stop_post.checked_at_ns,
+            control_pid: stop_post.control_pid,
+            stop_post_service: ServiceFacts::from(service),
+            active_exit: stop_post.active_exit_ns,
+        }),
+        _ => None,
+    }
+}
+
 /// Classify the TME1 of `fields` from the records themselves, and record
 /// its contradiction and terminal code (R9 §6 rule 7).
 fn classified(
@@ -247,12 +279,11 @@ impl EvidenceFormat {
         &self,
         fields: &TerminationEvidenceFields,
     ) -> Result<TerminationEvidence, SandboxProviderProtocolError> {
-        match self.profile {
-            AttemptEvidenceProfile::Historical => TerminationEvidence::new(fields),
-            AttemptEvidenceProfile::SystemdTerminalHold => {
-                TerminationEvidence::new_systemd(fields, self.timeout)
-            }
-        }
+        crate::evidence_profile::choose(
+            self.profile,
+            || TerminationEvidence::new(fields),
+            || TerminationEvidence::new_systemd(fields, self.timeout),
+        )
     }
 }
 
@@ -428,7 +459,7 @@ impl<S: RequestedConfiguration> Start<'_, S> {
         profile: AttemptEvidenceProfile,
     ) -> Result<RequestedConfigurationEvidence, EvidenceFault> {
         match self {
-            Self::NotRequested => encode_unrequested(
+            Self::NotRequested => crate::evidence_profile::requested_configuration(
                 &RequestedConfigurationEvidenceFields {
                     attempt_id,
                     agr1_digest,
@@ -456,18 +487,6 @@ impl<S: RequestedConfiguration> Start<'_, S> {
                         .map_err(EvidenceFault::from)
                     })
             }
-        }
-    }
-}
-
-fn encode_unrequested(
-    fields: &RequestedConfigurationEvidenceFields,
-    profile: AttemptEvidenceProfile,
-) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
-    match profile {
-        AttemptEvidenceProfile::Historical => RequestedConfigurationEvidence::new(fields),
-        AttemptEvidenceProfile::SystemdTerminalHold => {
-            RequestedConfigurationEvidence::new_systemd(fields)
         }
     }
 }
@@ -595,7 +614,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         )
         .and_then(|observed| {
             let fields = self.termination_fields(&reached, observed.digest())?;
-            evidence_format(profile, &reached)
+            evidence_format(profile, &reached, &fields)
                 .and_then(|format| classified(requested, observed, fields, format))
         })
     }
@@ -702,6 +721,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
 fn evidence_format<S>(
     profile: AttemptEvidenceProfile,
     reached: &Reached<'_, S>,
+    fields: &TerminationEvidenceFields,
 ) -> Result<EvidenceFormat, EvidenceFault> {
     let terminal = reached.evidence.and_then(ResourceEvidence::terminal);
     let qualified = reached
@@ -716,7 +736,9 @@ fn evidence_format<S>(
     }
     Ok(EvidenceFormat {
         profile,
-        timeout: terminal.and_then(crate::TerminalResources::timeout_proof),
+        timeout: terminal
+            .and_then(crate::TerminalResources::timeout_proof)
+            .or_else(|| runtime_timeout_proof(reached.evidence, fields)),
     })
 }
 

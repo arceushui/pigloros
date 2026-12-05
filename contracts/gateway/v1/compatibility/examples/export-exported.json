@@ -1,0 +1,98 @@
+{
+  "name": "export-exported",
+  "operation_id": "getExport",
+  "request": {
+    "path": {
+      "export_id": "01JC0GATEWAYW90EXP0RT00001"
+    },
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:export",
+      "id": "01JC0GATEWAYW90EXP0RT00001",
+      "generation": 0,
+      "provenance": {
+        "digest": "7070707070707070707070707070707070707070707070707070707070707070",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "include": [
+        "events",
+        "revisions"
+      ],
+      "state": "exported",
+      "repro_manifest": {
+        "digest": "6060606060606060606060606060606060606060606060606060606060606060",
+        "byte_size": 1024,
+        "signature": "unsigned",
+        "replay_claim": "exact"
+      },
+      "member_count": 3,
+      "members": [
+        {
+          "index": 0,
+          "class": "repro-manifest",
+          "ref": "5050505050505050505050505050505050505050505050505050505050505050",
+          "media_type": "application/cbor",
+          "digest": "6060606060606060606060606060606060606060606060606060606060606060",
+          "byte_size": 1024,
+          "state": "none",
+          "replay_claim": "exact",
+          "optionality": "required"
+        },
+        {
+          "index": 1,
+          "class": "events",
+          "ref": "5151515151515151515151515151515151515151515151515151515151515151",
+          "media_type": "application/cbor",
+          "digest": "6161616161616161616161616161616161616161616161616161616161616161",
+          "byte_size": 9216,
+          "state": "none",
+          "replay_claim": "exact",
+          "optionality": "required"
+        },
+        {
+          "index": 2,
+          "class": "revisions",
+          "ref": "5252525252525252525252525252525252525252525252525252525252525252",
+          "media_type": "application/cbor",
+          "digest": "6262626262626262626262626262626262626262626262626262626262626262",
+          "byte_size": 512,
+          "state": "none",
+          "replay_claim": "exact",
+          "optionality": "required"
+        }
+      ],
+      "next_cursor": null,
+      "replay_claim": "exact",
+      "external_copy_disclosure": "copies-outside-pigloros-cannot-be-recalled",
+      "produced_under_mode_profiles": [
+        {
+          "mode_profile_id": "gateway-mode-local-v1",
+          "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+          "binding_epoch": 1
+        }
+      ]
+    }
+  }
+}

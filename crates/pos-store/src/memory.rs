@@ -79,7 +79,7 @@ use pos_core::{
     ManifestOwnerAdmissionCommitV1, ManifestOwnerAdmissionErrorV1,
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerLinkAncestorV1, ManifestOwnerLinkCutIdentityV1,
-    ManifestOwnerLinkReadPortV1, ManifestOwnerLinkSnapshotV1, OwnerConsentV2PermitV1, OwnerIdV1,
+    ManifestOwnerLinkReadPortV1, ManifestOwnerLinkSnapshotV1, OwnerConsentPermitV1, OwnerIdV1,
     PersistedAuthorityV1, PreparedArtifactRegistrationBatchV1, PreparedErasureCasV1,
     PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1, PreparedLocalCutOwnerCommitV1,
     PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
@@ -5676,6 +5676,131 @@ impl pos_core::ErasureAdmissionsPortV1 for MemoryStore {
     }
 }
 
+impl MemoryStore {
+    pub(crate) fn append_timeline_signed_screened<S: crate::AppendScreenV1>(
+        &mut self,
+        timeline: TimelineId,
+        expected_registry: &KeyRegistryStateV1,
+        draft: EventDraft,
+        identity: pos_core::KeyIdentityV1,
+        material_digest: Hash,
+        public_verification_key: pos_core::PublicKey,
+        sign: &mut dyn FnMut(
+            &mut KeyRegistryStateV1,
+            &pos_core::TimelineEventEnvelopeV1,
+            &pos_core::CanonicalBytes,
+        ) -> Result<pos_core::Signature, CoreError>,
+    ) -> Result<Event, CoreError> {
+        let mut persisted =
+            self.checked_signing_registry(expected_registry)
+                .and_then(|persisted| {
+                    crate::ensure_plaintext_preference_allowed(
+                        Some(&persisted),
+                        draft.entity,
+                        draft.event_type.as_str(),
+                    )
+                    .map(|()| persisted)
+                })?;
+        let owning_timeline = self
+            .get_timeline(timeline)
+            .and_then(|head| head.ok_or(CoreError::TimelineNotFound(timeline)))?;
+        let inherited_prefix = owning_timeline
+            .meta
+            .fork_point
+            .map_or(0, |(_, at)| at.as_u64());
+        let (mut event, envelope) = crate::prepare_timeline_signing_event(
+            timeline,
+            owning_timeline.head,
+            inherited_prefix,
+            draft,
+            identity,
+            self.hasher.as_ref(),
+        )?;
+        let mut signing_registry = persisted.clone();
+        persisted
+            .with_signing_authorization(identity, material_digest, public_verification_key, || {
+                let signature = sign(&mut signing_registry, &envelope, &event.payload)?;
+                crate::verify_new_timeline_signature(
+                    public_verification_key,
+                    identity,
+                    &envelope,
+                    &event.payload,
+                    &signature,
+                )?;
+                event.signature = Some(signature);
+                event.signature_identity = Some(identity);
+                self.append_committed_screened::<S>(timeline, std::slice::from_ref(&event))
+                    .map(|()| event)
+            })
+            .map_err(|error| {
+                CoreError::Storage(format!("Timeline signing authorization: {error}"))
+            })?
+    }
+
+    pub(crate) fn append_committed_screened<S: crate::AppendScreenV1>(
+        &mut self,
+        timeline: TimelineId,
+        events: &[Event],
+    ) -> Result<(), CoreError> {
+        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
+            S::screen(events, timeline)
+                .and_then(|()| store.ensure_generic_fork_append_is_rejected(timeline))
+                .and_then(|()| store.ensure_generic_timeline_visibility(timeline))
+                .and_then(|()| {
+                    if events.is_empty() {
+                        // An empty batch writes no Event, but a stale or
+                        // unattached writer is still refused.
+                        return store.mode_binding.append_mode().commit_epoch().map(drop);
+                    }
+
+                    let mut timeline_state = store.state(timeline).timeline.clone();
+                    let head = timeline_state.head;
+                    let mode = store.mode_binding.append_mode();
+                    let mut ordered = pos_core::store::validate_committed_batch(
+                        head,
+                        events,
+                        &mut |id| store.event_ids.contains(id),
+                        &*store.hasher,
+                    )?;
+                    let commit_epoch = crate::finalize_committed_origins(
+                        timeline,
+                        timeline_state
+                            .meta
+                            .fork_point
+                            .map_or(0, |(_, fork)| fork.as_u64()),
+                        &mut ordered,
+                    )
+                    .and_then(|()| mode.commit_epoch())?;
+                    let mut new_head = head;
+                    let mut previous_hash = store.chain_head(timeline);
+                    for event in &ordered {
+                        let id_str = event.id.to_string();
+                        previous_hash = store.hasher.hash_event(
+                            &previous_hash,
+                            id_str.as_bytes(),
+                            &event.payload,
+                        );
+                        new_head = event.seq;
+                    }
+
+                    store.event_ids.extend(ordered.iter().map(|event| event.id));
+                    store.state_mut(timeline).map(|state| {
+                        gateway_mode_binding::record_commit_epoch_in_state(
+                            state,
+                            commit_epoch,
+                            head.next(),
+                            new_head,
+                        );
+                        state.events.extend(ordered);
+                        timeline_state.head = new_head;
+                        state.timeline = timeline_state;
+                        state.chain_head = previous_hash;
+                    })
+                })
+        })
+    }
+}
+
 impl EventStore for MemoryStore {
     fn commit_artifact_registration_batch(
         &mut self,
@@ -5796,10 +5921,7 @@ impl EventStore for MemoryStore {
         self.consent_permits.bind_gateway(permit)
     }
 
-    fn bind_owner_consent_v2_permit(
-        &mut self,
-        permit: OwnerConsentV2PermitV1,
-    ) -> Result<(), CoreError> {
+    fn bind_owner_consent_permit(&mut self, permit: OwnerConsentPermitV1) -> Result<(), CoreError> {
         self.consent_permits.bind_owner(permit)
     }
 
@@ -5919,89 +6041,15 @@ impl EventStore for MemoryStore {
             &pos_core::CanonicalBytes,
         ) -> Result<pos_core::Signature, CoreError>,
     ) -> Result<Event, CoreError> {
-        let mut persisted =
-            self.checked_signing_registry(expected_registry)
-                .and_then(|persisted| {
-                    crate::ensure_plaintext_preference_allowed(
-                        Some(&persisted),
-                        draft.entity,
-                        draft.event_type.as_str(),
-                    )
-                    .map(|()| persisted)
-                })?;
-        let owning_timeline = self
-            .get_timeline(timeline)
-            .and_then(|head| head.ok_or(CoreError::TimelineNotFound(timeline)))?;
-        let inherited_prefix = owning_timeline
-            .meta
-            .fork_point
-            .map_or(0, |(_, at)| at.as_u64());
-        let (mut event, envelope) = crate::prepare_timeline_signing_event(
+        self.append_timeline_signed_screened::<crate::GenericAppendScreenV1>(
             timeline,
-            owning_timeline.head,
-            inherited_prefix,
+            expected_registry,
             draft,
             identity,
-            self.hasher.as_ref(),
-        )?;
-        let mut signing_registry = persisted.clone();
-        persisted
-            .with_signing_authorization(identity, material_digest, public_verification_key, || {
-                let signature = sign(&mut signing_registry, &envelope, &event.payload)?;
-                crate::verify_new_timeline_signature(
-                    public_verification_key,
-                    identity,
-                    &envelope,
-                    &event.payload,
-                    &signature,
-                )?;
-                event.signature = Some(signature);
-                event.signature_identity = Some(identity);
-                self.append_committed(timeline, std::slice::from_ref(&event))
-                    .map(|()| event)
-            })
-            .map_err(|error| {
-                CoreError::Storage(format!("Timeline signing authorization: {error}"))
-            })?
-    }
-
-    fn append_prepared_subject_encrypted_timeline_signed(
-        &mut self,
-        timeline: TimelineId,
-        expected_registry: &KeyRegistryStateV1,
-        draft: EventDraft,
-        authorization: pos_core::PreparedSubjectAppendAuthorizationV1,
-        prepare_payload: &mut dyn FnMut(
-            &pos_core::TimelineEventEnvelopeInputV1,
-        ) -> Result<pos_core::CanonicalBytes, CoreError>,
-        sign: &mut dyn FnMut(
-            &mut KeyRegistryStateV1,
-            &pos_core::TimelineEventEnvelopeV1,
-            &pos_core::CanonicalBytes,
-        ) -> Result<pos_core::Signature, CoreError>,
-    ) -> Result<Event, CoreError> {
-        // `&mut self` is the registry serialization boundary: no other handle
-        // can rotate or destroy either identity until this call returns, so
-        // concurrent lifecycle races are statically impossible here.
-        self.checked_signing_registry(expected_registry)
-            .and_then(|mut registry| {
-                crate::prepare_subject_encrypted_timeline_event(
-                    &*self,
-                    self.hasher.as_ref(),
-                    timeline,
-                    &mut registry,
-                    &draft,
-                    &authorization,
-                    crate::PreparedAppendCallbacks {
-                        prepare_payload,
-                        sign,
-                    },
-                )
-            })
-            .and_then(|event| {
-                self.append_committed(timeline, std::slice::from_ref(&event))
-                    .map(|()| event)
-            })
+            material_digest,
+            public_verification_key,
+            sign,
+        )
     }
 
     fn begin_key_registry_destruction(
@@ -6406,62 +6454,7 @@ impl EventStore for MemoryStore {
         timeline: TimelineId,
         events: &[Event],
     ) -> Result<(), CoreError> {
-        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
-            crate::ensure_non_geographic_events(events, timeline)
-                .and_then(|()| store.ensure_generic_fork_append_is_rejected(timeline))
-                .and_then(|()| store.ensure_generic_timeline_visibility(timeline))
-                .and_then(|()| {
-                    if events.is_empty() {
-                        // An empty batch writes no Event, but a stale or
-                        // unattached writer is still refused (ADR-134 §8).
-                        return store.mode_binding.append_mode().commit_epoch().map(drop);
-                    }
-
-                    let mut timeline_state = store.state(timeline).timeline.clone();
-                    let head = timeline_state.head;
-                    let mode = store.mode_binding.append_mode();
-                    let mut ordered = pos_core::store::validate_committed_batch(
-                        head,
-                        events,
-                        &mut |id| store.event_ids.contains(id),
-                        &*store.hasher,
-                    )?;
-                    let commit_epoch = crate::finalize_committed_origins(
-                        timeline,
-                        timeline_state
-                            .meta
-                            .fork_point
-                            .map_or(0, |(_, fork)| fork.as_u64()),
-                        &mut ordered,
-                    )
-                    .and_then(|()| mode.commit_epoch())?;
-                    let mut new_head = head;
-                    let mut previous_hash = store.chain_head(timeline);
-                    for event in &ordered {
-                        let id_str = event.id.to_string();
-                        previous_hash = store.hasher.hash_event(
-                            &previous_hash,
-                            id_str.as_bytes(),
-                            &event.payload,
-                        );
-                        new_head = event.seq;
-                    }
-
-                    store.event_ids.extend(ordered.iter().map(|event| event.id));
-                    store.state_mut(timeline).map(|state| {
-                        gateway_mode_binding::record_commit_epoch_in_state(
-                            state,
-                            commit_epoch,
-                            head.next(),
-                            new_head,
-                        );
-                        state.events.extend(ordered);
-                        timeline_state.head = new_head;
-                        state.timeline = timeline_state;
-                        state.chain_head = previous_hash;
-                    })
-                })
-        })
+        self.append_committed_screened::<crate::GenericAppendScreenV1>(timeline, events)
     }
 
     fn delete_timeline(&mut self, id: TimelineId) -> Result<(), CoreError> {
@@ -14945,7 +14938,7 @@ mod coverage_entrypoints {
         let mut store = new_store();
         let timeline = ok(store.create_timeline("coverage-missing-permit"));
         let authority = ConsentAuthority::new();
-        ok(store.bind_consent_authority(authority.append_permit()));
+        ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
         expect_err(store.append_bounded_with_boundary(timeline.id(), &[], 10, true, None, None));
     }
 
@@ -14966,7 +14959,7 @@ mod coverage_entrypoints {
             ok(revocation.encode()),
         );
         let authority = ConsentAuthority::new();
-        let permit = authority.append_permit();
+        let permit = ok(authority.serving_append_permit());
         ok(store.bind_consent_authority(permit));
         let consent_scope = AppendDedupScope::from_keyed_hash([101; 32]);
         let appended = ok(store.append_consent_revocation_bounded(

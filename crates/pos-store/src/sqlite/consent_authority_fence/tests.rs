@@ -1,8 +1,9 @@
 #![cfg(any(test, feature = "test-support"))]
 //! ADR-137 L6, L8, L9: the leased read snapshot and the leased binding.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::time::Duration;
 
 use pos_core::{
     ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
@@ -14,6 +15,8 @@ use crate::sqlite::SqliteStore;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Refused<E> = ConsentSnapshotErrorV1<E>;
+
+fn no_sleep(_: Duration) {}
 
 fn leased(generation: u64) -> Result<ConsentAuthority, Box<dyn std::error::Error>> {
     let generation = ConsentLeaseGenerationV1::new(generation).ok_or("zero generation")?;
@@ -36,7 +39,7 @@ fn probe(
 ) -> (Result<u8, Refused<&'static str>>, bool, bool) {
     let ran = Cell::new(false);
     let in_transaction = Cell::new(false);
-    let result = read_in_consent_snapshot(store, authority, |conn| {
+    let result = read_in_consent_snapshot(store, authority, &mut no_sleep, |conn| {
         ran.set(true);
         in_transaction.set(!conn.is_autocommit());
         Ok(7)
@@ -78,6 +81,19 @@ fn a_different_generation_quarantines_before_the_read() -> TestResult {
 fn a_missing_row_quarantines() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
     let authority = leased(1)?;
+    assert_eq!(
+        probe(&store, &authority).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_generation_quarantines() -> TestResult {
+    let store = store_at(3)?;
+    store.conn.execute("DROP TABLE gateway_consent_lease", [])?;
+    let authority = leased(3)?;
     assert_eq!(
         probe(&store, &authority).0,
         Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
@@ -212,6 +228,91 @@ fn contention_at_the_first_read_is_busy_and_the_authority_keeps_serving() -> Tes
     Ok(())
 }
 
+type Held = (Result<u8, Refused<&'static str>>, Vec<Duration>);
+
+const SCHEDULE: [u64; 7] = [10, 20, 40, 80, 160, 320, 640];
+
+/// Probe while `holder` locks the store, recording each sleep; `release_after`
+/// sleeps release the lock.
+fn probe_while_held(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+    holder: rusqlite::Connection,
+    release_after: usize,
+) -> Held {
+    let holder = RefCell::new(Some(holder));
+    let mut slept = Vec::new();
+    let result = read_in_consent_snapshot(
+        store,
+        authority,
+        &mut |pause| {
+            slept.push(pause);
+            if slept.len() == release_after {
+                if let Some(held) = holder.borrow_mut().take() {
+                    drop(held);
+                }
+            }
+        },
+        |_| Ok(7),
+    );
+    (result, slept)
+}
+
+#[test]
+fn contention_is_retried_on_the_fixed_schedule_before_busy() -> TestResult {
+    let (_directory, path, store) = file_store(3)?;
+    let authority = leased(3)?;
+    let (result, slept) = probe_while_held(&store, &authority, hold_exclusive(&path)?, usize::MAX);
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Busy))
+    );
+    assert_eq!(slept, SCHEDULE.map(Duration::from_millis).to_vec());
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_that_starts_on_a_later_attempt_reads_and_stops_sleeping() -> TestResult {
+    let (_directory, path, store) = file_store(3)?;
+    let authority = leased(3)?;
+    let (result, slept) = probe_while_held(&store, &authority, hold_exclusive(&path)?, 3);
+    assert_eq!(result, Ok(7));
+    assert_eq!(slept, [10, 20, 40].map(Duration::from_millis).to_vec());
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn an_uncontended_snapshot_never_sleeps() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    let mut slept = 0_u8;
+    let result: Result<u8, Refused<&str>> =
+        read_in_consent_snapshot(&store, &authority, &mut |_| slept += 1, |_| Ok(7));
+    assert_eq!(result, Ok(7));
+    assert_eq!(slept, 0);
+    Ok(())
+}
+
+#[test]
+fn a_failure_that_is_not_contention_is_not_retried() -> TestResult {
+    let mut store = store_at(3)?;
+    let authority = leased(3)?;
+    deny_pragmas(&mut store.conn)?;
+    let mut slept = 0_u8;
+    let result: Result<u8, Refused<&str>> =
+        read_in_consent_snapshot(&store, &authority, &mut |_| slept += 1, |_| Ok(7));
+    assert_eq!(
+        result,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
+    );
+    assert_eq!(slept, 0);
+    Ok(())
+}
+
 #[test]
 fn a_transaction_already_open_quarantines_and_is_left_alone() -> TestResult {
     let store = store_at(3)?;
@@ -254,10 +355,11 @@ fn a_quarantine_during_the_read_refuses_its_value() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
     let clone = authority.clone();
-    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |_| {
-        clone.quarantine();
-        Ok(1)
-    });
+    let result: Result<u8, Refused<&str>> =
+        read_in_consent_snapshot(&store, &authority, &mut no_sleep, |_| {
+            clone.quarantine();
+            Ok(1)
+        });
     assert_eq!(
         result,
         Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
@@ -271,10 +373,11 @@ fn a_quarantine_during_a_failing_read_reports_the_quarantine() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
     let clone = authority.clone();
-    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |_| {
-        clone.quarantine();
-        Err("read failed")
-    });
+    let result: Result<u8, Refused<&str>> =
+        read_in_consent_snapshot(&store, &authority, &mut no_sleep, |_| {
+            clone.quarantine();
+            Err("read failed")
+        });
     assert_eq!(
         result,
         Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
@@ -286,7 +389,7 @@ fn a_quarantine_during_a_failing_read_reports_the_quarantine() -> TestResult {
 #[test]
 fn a_bound_permit_refuses_an_unshared_authority() -> TestResult {
     let mut store = store_at(3)?;
-    store.bind_leased_consent_authority(leased(3)?.append_permit())?;
+    store.bind_leased_consent_authority(leased(3)?.serving_append_permit()?)?;
     let unshared = ConsentAuthority::new();
     assert_eq!(
         probe(&store, &unshared),
@@ -304,7 +407,7 @@ fn a_bound_permit_refuses_an_unshared_authority() -> TestResult {
 fn a_bound_permit_refuses_another_leased_authority_of_the_same_generation() -> TestResult {
     let mut store = store_at(3)?;
     let bound = leased(3)?;
-    store.bind_leased_consent_authority(bound.append_permit())?;
+    store.bind_leased_consent_authority(bound.serving_append_permit()?)?;
     let other = leased(3)?;
     assert_eq!(
         probe(&store, &other),
@@ -325,7 +428,7 @@ fn a_failing_read_is_returned_and_the_snapshot_is_closed() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
     let result: Result<u8, Refused<&str>> =
-        read_in_consent_snapshot(&store, &authority, |_| Err("read failed"));
+        read_in_consent_snapshot(&store, &authority, &mut no_sleep, |_| Err("read failed"));
     assert_eq!(result, Err(Refused::Read("read failed")));
     assert!(store.conn.is_autocommit());
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
@@ -335,9 +438,9 @@ fn a_failing_read_is_returned_and_the_snapshot_is_closed() -> TestResult {
 #[test]
 fn the_leased_binding_refuses_an_unshared_permit_without_effect() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
-    let unshared = ConsentAuthority::new().append_permit();
+    let unshared = ConsentAuthority::new().serving_append_permit()?;
     assert!(store.bind_leased_consent_authority(unshared).is_err());
-    let permit = leased(5)?.append_permit();
+    let permit = leased(5)?.serving_append_permit()?;
     assert!(store.bind_leased_consent_authority(permit).is_ok());
     Ok(())
 }
@@ -345,10 +448,10 @@ fn the_leased_binding_refuses_an_unshared_permit_without_effect() -> TestResult 
 #[test]
 fn the_leased_binding_accepts_the_same_permit_and_refuses_another() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
-    let permit = leased(5)?.append_permit();
+    let permit = leased(5)?.serving_append_permit()?;
     assert!(store.bind_leased_consent_authority(permit).is_ok());
     assert!(store.bind_leased_consent_authority(permit).is_ok());
-    let other = leased(5)?.append_permit();
+    let other = leased(5)?.serving_append_permit()?;
     assert!(store.bind_leased_consent_authority(other).is_err());
     Ok(())
 }
@@ -358,7 +461,7 @@ fn a_panicking_read_still_closes_the_snapshot() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        read_in_consent_snapshot::<u8, &str>(&store, &authority, |_| {
+        read_in_consent_snapshot::<u8, &str>(&store, &authority, &mut no_sleep, |_| {
             resume_unwind(Box::new("read panicked"))
         })
         .is_ok()
@@ -374,11 +477,12 @@ fn a_panicking_read_still_closes_the_snapshot() -> TestResult {
 fn a_rollback_that_fails_quarantines_the_authority() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
-    let result: Result<u8, Refused<&str>> = read_in_consent_snapshot(&store, &authority, |conn| {
-        conn.execute_batch("COMMIT")
-            .map(|()| 1)
-            .map_err(|_| "commit failed")
-    });
+    let result: Result<u8, Refused<&str>> =
+        read_in_consent_snapshot(&store, &authority, &mut no_sleep, |conn| {
+            conn.execute_batch("COMMIT")
+                .map(|()| 1)
+                .map_err(|_| "commit failed")
+        });
     assert_eq!(
         result,
         Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))

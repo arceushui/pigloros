@@ -16,7 +16,8 @@ use std::{
 use ciborium::Value;
 
 use crate::{
-    consent_authority::{ConsentAuthorityOriginV1, QuarantineLatch},
+    consent_authority::{ConsentAuthorityOriginV1, ConsentAuthorityStateV1, QuarantineLatch},
+    consent_policy::ConsentGrantPolicyV1,
     erasure::ErasureReplayClaimV1,
     event::{CanonicalBytes, Kind},
     ids::{EntityId, TimelineId},
@@ -85,6 +86,8 @@ pub enum ConsentCodecError {
     HistoryTooLong { count: usize },
     #[error("consent event coordinates do not match the durable payload")]
     HistoryCoordinateMismatch,
+    #[error("consent authority quarantined")]
+    Quarantined,
 }
 
 /// Errors returned by `ConsentGate::check_consent`.
@@ -94,6 +97,8 @@ pub enum ConsentError {
     NoConsent,
     #[error("consent has been revoked (fence_seq exceeded)")]
     Revoked,
+    #[error("consent authority quarantined")]
+    Quarantined,
     #[error("consent grant has expired")]
     Expired,
     #[error("consent grant does not cover the requested event modality")]
@@ -679,11 +684,103 @@ struct ActiveConsent {
     expiry_secs: u32,
 }
 
-type ActiveConsentSessions = HashMap<(TimelineId, EntityId, EntityId, u64), ActiveConsent>;
+type SessionKey = (TimelineId, EntityId, EntityId, u64);
+type ActiveConsentSessions = HashMap<SessionKey, ActiveConsent>;
 
 enum RestoredConsentEvent {
-    Granted(ConsentGrantedV1),
+    Granted(GrantFacts),
     Revoked(ConsentRevokedV1),
+}
+
+/// The clear fields that decide a consent session, whichever grant carried them.
+#[derive(Clone, Copy)]
+struct GrantFacts {
+    subject_id: EntityId,
+    grantee_id: EntityId,
+    modalities: u8,
+    min_geo_resolution: u8,
+    fork_permitted: bool,
+    export_permitted: bool,
+    retention_days: u16,
+    expiry_secs: u32,
+    grant_seq: u64,
+}
+
+impl From<&ConsentGrantedV1> for GrantFacts {
+    fn from(grant: &ConsentGrantedV1) -> Self {
+        Self {
+            subject_id: grant.subject_id,
+            grantee_id: grant.grantee_id,
+            modalities: grant.modalities,
+            min_geo_resolution: grant.min_geo_resolution,
+            fork_permitted: grant.fork_permitted,
+            export_permitted: grant.export_permitted,
+            retention_days: grant.retention_days,
+            expiry_secs: grant.expiry_secs,
+            grant_seq: grant.grant_seq,
+        }
+    }
+}
+
+impl From<&ConsentGrantPolicyV1> for GrantFacts {
+    fn from(policy: &ConsentGrantPolicyV1) -> Self {
+        Self {
+            subject_id: policy.subject_id,
+            grantee_id: policy.grantee_id,
+            modalities: policy.modalities,
+            min_geo_resolution: policy.min_geo_resolution,
+            fork_permitted: policy.fork_permitted,
+            export_permitted: policy.export_permitted,
+            retention_days: policy.retention_days,
+            expiry_secs: policy.expiry_secs,
+            grant_seq: policy.grant_seq,
+        }
+    }
+}
+
+/// One entry of a consent history handed to the authority in Timeline Order.
+#[derive(Clone, Copy, Debug)]
+pub enum ConsentHistoryEntry<'event> {
+    /// A grant the host has already authenticated and structurally decoded;
+    /// the authority still checks its bounds.
+    Grant(ConsentGrantPolicyV1),
+    /// Any other committed Event of the Timeline, decoded by the authority.
+    Event(&'event crate::event::Event),
+}
+
+impl GrantFacts {
+    const fn session(
+        self,
+        authority_id: u64,
+        timeline_id: TimelineId,
+    ) -> (SessionKey, ActiveConsent) {
+        let token = ConsentCapabilityToken {
+            authority_id,
+            timeline_id,
+            subject_id: self.subject_id,
+            grantee_id: self.grantee_id,
+            modalities: self.modalities,
+            min_geo_resolution: self.min_geo_resolution,
+            fork_permitted: self.fork_permitted,
+            export_permitted: self.export_permitted,
+            retention_days: self.retention_days,
+            grant_seq: self.grant_seq,
+            fence_seq: u64::MAX,
+        };
+        let key = (
+            timeline_id,
+            self.subject_id,
+            self.grantee_id,
+            self.grant_seq,
+        );
+        (
+            key,
+            ActiveConsent {
+                token,
+                expiry_secs: self.expiry_secs,
+            },
+        )
+    }
 }
 
 /// Host-owned reservation that serializes a durable revocation with protected
@@ -706,29 +803,29 @@ pub struct ConsentRevocationReservation {
     completed: bool,
 }
 
-/// Opaque capability of the owner process to append `consent.granted.v2`.
+/// Opaque capability of the owner process to append `consent.granted.v1`.
 ///
 /// It is minted once at the owner composition root from fresh randomness and
 /// is not derived from a [`ConsentAuthority`] or the Gateway consent lease.
 /// The root binds it with
-/// [`EventStore::bind_owner_consent_v2_permit`](crate::EventStore::bind_owner_consent_v2_permit)
+/// [`EventStore::bind_owner_consent_permit`](crate::EventStore::bind_owner_consent_permit)
 /// before any consumer gets a handle. Until activation, only the test-support
-/// `mint_owner_consent_v2_permit` can mint it.
+/// `mint_owner_consent_permit` can mint it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct OwnerConsentV2PermitV1 {
+pub struct OwnerConsentPermitV1 {
     nonce: [u8; 32],
 }
 
-impl OwnerConsentV2PermitV1 {
+impl OwnerConsentPermitV1 {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn from_nonce(nonce: [u8; 32]) -> Self {
         Self { nonce }
     }
 }
 
-impl std::fmt::Debug for OwnerConsentV2PermitV1 {
+impl std::fmt::Debug for OwnerConsentPermitV1 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("OwnerConsentV2PermitV1(..)")
+        formatter.write_str("OwnerConsentPermitV1(..)")
     }
 }
 
@@ -838,10 +935,10 @@ impl ConsentAuthority {
         Self::with_origin(ConsentAuthorityOriginV1::Unshared)
     }
 
-    /// Create a host-owned authority with an explicit origin (ADR-137 L8).
+    /// Create a host-owned authority with an explicit origin.
     ///
-    /// Nothing yet ties a `Leased` origin to a held lease, so a caller can
-    /// forge one; activation (#1438) must restrict this constructor.
+    /// A `Leased` origin needs a lease generation, which only test-support
+    /// builds can construct.
     #[must_use]
     pub fn with_origin(origin: ConsentAuthorityOriginV1) -> Self {
         Self {
@@ -852,12 +949,41 @@ impl ConsentAuthority {
         }
     }
 
-    /// Issue the opaque permit required by the dedicated consent append port.
-    ///
-    /// This does not check the quarantine latch and cannot refuse; use
-    /// [`Self::serving_append_permit`] wherever the authority may be fenced.
+    /// Create a host-owned authority together with its append permit.
     #[must_use]
-    pub const fn append_permit(&self) -> ConsentAppendPermit {
+    pub fn new_with_permit() -> (Self, ConsentAppendPermit) {
+        let authority = Self::new();
+        let permit = authority.mint_append_permit();
+        (authority, permit)
+    }
+
+    fn admit_restore(&self, count: usize) -> Result<(), ConsentCodecError> {
+        if self.state() == ConsentAuthorityStateV1::Quarantined {
+            return Err(ConsentCodecError::Quarantined);
+        }
+        if count > MAX_CONSENT_HISTORY_EVENTS {
+            return Err(ConsentCodecError::HistoryTooLong { count });
+        }
+        Ok(())
+    }
+
+    fn serving<T>(&self, outcome: Result<T, ConsentError>) -> Result<T, ConsentError> {
+        match self.state() {
+            ConsentAuthorityStateV1::Serving => outcome,
+            ConsentAuthorityStateV1::Quarantined => Err(ConsentError::Quarantined),
+        }
+    }
+
+    fn refuse_if_quarantined(&self) -> Result<(), ConsentError> {
+        self.serving(Ok(()))
+    }
+
+    /// Mint the opaque permit required by the dedicated consent append port.
+    ///
+    /// Only [`Self::serving_append_permit`] and [`Self::new_with_permit`] call
+    /// this; the first refuses a quarantined authority and the second mints from
+    /// a fresh serving one, so a quarantined authority never mints one.
+    pub(crate) const fn mint_append_permit(&self) -> ConsentAppendPermit {
         ConsentAppendPermit {
             authority_id: self.authority_id,
             origin: self.origin,
@@ -871,42 +997,16 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         grant: &ConsentGrantedV1,
     ) -> ConsentCapabilityToken {
-        self.record_grant_with_timeline(timeline_id, grant)
+        self.record_facts(timeline_id, GrantFacts::from(grant))
     }
 
-    fn record_grant_with_timeline(
-        &self,
-        timeline_id: TimelineId,
-        grant: &ConsentGrantedV1,
-    ) -> ConsentCapabilityToken {
-        let token = ConsentCapabilityToken {
-            authority_id: self.authority_id,
-            timeline_id,
-            subject_id: grant.subject_id,
-            grantee_id: grant.grantee_id,
-            modalities: grant.modalities,
-            min_geo_resolution: grant.min_geo_resolution,
-            fork_permitted: grant.fork_permitted,
-            export_permitted: grant.export_permitted,
-            retention_days: grant.retention_days,
-            grant_seq: grant.grant_seq,
-            fence_seq: u64::MAX,
-        };
-        let key = (
-            timeline_id,
-            grant.subject_id,
-            grant.grantee_id,
-            grant.grant_seq,
-        );
-        let active = ActiveConsent {
-            token: token.clone(),
-            expiry_secs: grant.expiry_secs,
-        };
-        let mut sessions = self
-            .active
+    fn record_facts(&self, timeline_id: TimelineId, facts: GrantFacts) -> ConsentCapabilityToken {
+        let (key, active) = facts.session(self.authority_id, timeline_id);
+        let token = active.token.clone();
+        self.active
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sessions.insert(key, active);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, active);
         token
     }
 
@@ -919,7 +1019,7 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         revocation: &ConsentRevokedV1,
     ) -> Result<(), ConsentError> {
-        self.validate_revocation_with_timeline(timeline_id, revocation)
+        self.serving(self.validate_revocation_with_timeline(timeline_id, revocation))
     }
 
     /// Reserve a durable revocation and fence protected appends immediately.
@@ -934,6 +1034,15 @@ impl ConsentAuthority {
     /// Returns [`ConsentError::NoConsent`] when the session is absent and
     /// [`ConsentError::Revoked`] when another revocation already fenced it.
     pub fn begin_revocation_on_timeline(
+        &self,
+        timeline_id: TimelineId,
+        revocation: &ConsentRevokedV1,
+    ) -> Result<ConsentRevocationReservation, ConsentError> {
+        self.refuse_if_quarantined()?;
+        self.reserve_revocation(timeline_id, revocation)
+    }
+
+    fn reserve_revocation(
         &self,
         timeline_id: TimelineId,
         revocation: &ConsentRevokedV1,
@@ -1080,7 +1189,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
-        self.validate_with_timeline(timeline_id, token, timeline_head, now_secs)
+        self.serving(self.validate_with_timeline(timeline_id, token, timeline_head, now_secs))
     }
 
     /// Validate the active location authority for a subject when an ingress
@@ -1101,7 +1210,7 @@ impl ConsentAuthority {
         timeline_head: u64,
         now_secs: u64,
     ) -> Result<(), ConsentError> {
-        Self::validate_location_subject_in_sessions(
+        self.serving(Self::validate_location_subject_in_sessions(
             &self
                 .active
                 .lock()
@@ -1110,7 +1219,7 @@ impl ConsentAuthority {
             subject_id,
             timeline_head,
             now_secs,
-        )
+        ))
     }
 
     fn validate_location_subject_in_sessions(
@@ -1196,93 +1305,120 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         events: &[crate::event::Event],
     ) -> Result<(), ConsentCodecError> {
-        if events.len() > MAX_CONSENT_HISTORY_EVENTS {
-            return Err(ConsentCodecError::HistoryTooLong {
-                count: events.len(),
-            });
-        }
+        let entries: Vec<_> = events.iter().map(ConsentHistoryEntry::Event).collect();
+        self.restore_from_history_entries(timeline_id, &entries)
+    }
 
-        let mut decoded = Vec::with_capacity(events.len());
-        for event in events {
-            match event.event_type.as_str() {
-                EVENT_TYPE_CONSENT_GRANTED_V1 => {
-                    let grant = ConsentGrantedV1::decode(&event.payload)?;
-                    if event.entity != grant.subject_id || event.seq.as_u64() != grant.grant_seq {
-                        return Err(ConsentCodecError::HistoryCoordinateMismatch);
-                    }
-                    decoded.push(RestoredConsentEvent::Granted(grant));
-                }
-                EVENT_TYPE_CONSENT_REVOKED_V1 => {
-                    let revocation = ConsentRevokedV1::decode(&event.payload)?;
-                    if event.entity != revocation.subject_id
-                        || event.seq.as_u64() != revocation.fence_seq
-                    {
-                        return Err(ConsentCodecError::HistoryCoordinateMismatch);
-                    }
-                    decoded.push(RestoredConsentEvent::Revoked(revocation));
-                }
-                event_type if event_type.starts_with("consent.") => {
-                    return Err(ConsentCodecError::WrongVersion);
-                }
-                _ => {}
-            }
+    /// Restore a Timeline-bound snapshot from history in Timeline Order whose
+    /// grants the host has already authenticated and decoded to clear policy.
+    ///
+    /// The replacement and failure behaviour is that of
+    /// [`Self::restore_from_history`].
+    ///
+    /// # Errors
+    /// Returns [`ConsentCodecError`] when a durable consent payload is invalid
+    /// or a revocation has no matching grant in the same Timeline history.
+    pub fn restore_from_history_entries(
+        &self,
+        timeline_id: TimelineId,
+        entries: &[ConsentHistoryEntry<'_>],
+    ) -> Result<(), ConsentCodecError> {
+        self.admit_restore(entries.len())?;
+        let decoded = entries
+            .iter()
+            .filter_map(|entry| decode_history_entry(entry).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut sessions = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut restored = sessions.clone();
+        restored.retain(|(active_timeline, _, _, _), _| *active_timeline != timeline_id);
+        for event in decoded {
+            apply_restored(&mut restored, (self.authority_id, timeline_id), event)?;
         }
-
-        {
-            let mut sessions = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut restored = sessions.clone();
-            restored.retain(|(active_timeline, _, _, _), _| *active_timeline != timeline_id);
-            for event in decoded {
-                match event {
-                    RestoredConsentEvent::Granted(grant) => {
-                        let token = ConsentCapabilityToken {
-                            authority_id: self.authority_id,
-                            timeline_id,
-                            subject_id: grant.subject_id,
-                            grantee_id: grant.grantee_id,
-                            modalities: grant.modalities,
-                            min_geo_resolution: grant.min_geo_resolution,
-                            fork_permitted: grant.fork_permitted,
-                            export_permitted: grant.export_permitted,
-                            retention_days: grant.retention_days,
-                            grant_seq: grant.grant_seq,
-                            fence_seq: u64::MAX,
-                        };
-                        restored.insert(
-                            (
-                                timeline_id,
-                                grant.subject_id,
-                                grant.grantee_id,
-                                grant.grant_seq,
-                            ),
-                            ActiveConsent {
-                                token,
-                                expiry_secs: grant.expiry_secs,
-                            },
-                        );
-                    }
-                    RestoredConsentEvent::Revoked(revocation) => {
-                        let key = (
-                            timeline_id,
-                            revocation.subject_id,
-                            revocation.grantee_id,
-                            revocation.grant_seq,
-                        );
-                        let Some(active) = restored.get_mut(&key) else {
-                            return Err(ConsentCodecError::UnmatchedRevocation);
-                        };
-                        active.token.fence_seq = active.token.fence_seq.min(revocation.fence_seq);
-                    }
-                }
-            }
-            *sessions = restored;
-        }
-
+        *sessions = restored;
+        drop(sessions);
         Ok(())
     }
+}
+
+fn apply_restored(
+    restored: &mut ActiveConsentSessions,
+    (authority_id, timeline_id): (u64, TimelineId),
+    event: RestoredConsentEvent,
+) -> Result<(), ConsentCodecError> {
+    match event {
+        RestoredConsentEvent::Granted(facts) => {
+            let (key, active) = facts.session(authority_id, timeline_id);
+            restored.insert(key, active);
+            Ok(())
+        }
+        RestoredConsentEvent::Revoked(revocation) => {
+            fence_session(restored, timeline_id, &revocation)
+        }
+    }
+}
+
+fn fence_session(
+    restored: &mut ActiveConsentSessions,
+    timeline_id: TimelineId,
+    revocation: &ConsentRevokedV1,
+) -> Result<(), ConsentCodecError> {
+    let key = (
+        timeline_id,
+        revocation.subject_id,
+        revocation.grantee_id,
+        revocation.grant_seq,
+    );
+    let Some(active) = restored.get_mut(&key) else {
+        return Err(ConsentCodecError::UnmatchedRevocation);
+    };
+    active.token.fence_seq = active.token.fence_seq.min(revocation.fence_seq);
+    Ok(())
+}
+
+fn decode_history_entry(
+    entry: &ConsentHistoryEntry<'_>,
+) -> Result<Option<RestoredConsentEvent>, ConsentCodecError> {
+    match entry {
+        ConsentHistoryEntry::Grant(policy) => policy
+            .validate()
+            .map(|()| Some(RestoredConsentEvent::Granted(policy.into()))),
+        ConsentHistoryEntry::Event(event) => decode_history_event(event),
+    }
+}
+
+fn decode_history_event(
+    event: &crate::event::Event,
+) -> Result<Option<RestoredConsentEvent>, ConsentCodecError> {
+    match event.event_type.as_str() {
+        EVENT_TYPE_CONSENT_GRANTED_V1 => decode_history_grant(event).map(Some),
+        EVENT_TYPE_CONSENT_REVOKED_V1 => decode_history_revocation(event).map(Some),
+        event_type if event_type.starts_with("consent.") => Err(ConsentCodecError::WrongVersion),
+        _ => Ok(None),
+    }
+}
+
+fn decode_history_grant(
+    event: &crate::event::Event,
+) -> Result<RestoredConsentEvent, ConsentCodecError> {
+    let grant = ConsentGrantedV1::decode(&event.payload)?;
+    if event.entity != grant.subject_id || event.seq.as_u64() != grant.grant_seq {
+        return Err(ConsentCodecError::HistoryCoordinateMismatch);
+    }
+    let facts = GrantFacts::from(&grant);
+    Ok(RestoredConsentEvent::Granted(facts))
+}
+
+fn decode_history_revocation(
+    event: &crate::event::Event,
+) -> Result<RestoredConsentEvent, ConsentCodecError> {
+    let revocation = ConsentRevokedV1::decode(&event.payload)?;
+    if event.entity != revocation.subject_id || event.seq.as_u64() != revocation.fence_seq {
+        return Err(ConsentCodecError::HistoryCoordinateMismatch);
+    }
+    Ok(RestoredConsentEvent::Revoked(revocation))
 }
 
 /// Plugin seam for consent enforcement.
@@ -1676,6 +1812,10 @@ pub trait ConsentRevocationFoldListener: Send + Sync {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod history_entries_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -1787,6 +1927,74 @@ mod tests {
         );
     }
 
+    fn quarantine_fixture() -> (
+        ConsentAuthority,
+        ConsentGrantedV1,
+        TimelineId,
+        ConsentCapabilityToken,
+    ) {
+        let authority = ConsentAuthority::new();
+        let grant = sample_granted();
+        let (timeline, token) = record_test_grant(&authority, &grant);
+        (authority, grant, timeline, token)
+    }
+
+    #[test]
+    fn a_serving_authority_validates_and_reserves() {
+        let (authority, grant, timeline, token) = quarantine_fixture();
+        assert_eq!(
+            authority.validate_on_timeline(timeline, &token, 0, 0),
+            Ok(())
+        );
+        assert_eq!(
+            authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0),
+            Ok(())
+        );
+        let revocation = sample_revoked(&grant);
+        assert_eq!(
+            authority.validate_revocation_on_timeline(timeline, &revocation),
+            Ok(())
+        );
+        assert!(authority
+            .begin_revocation_on_timeline(timeline, &revocation)
+            .is_ok());
+        assert_eq!(authority.restore_from_history(timeline, &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_quarantined_authority_refuses_validation() {
+        let (authority, grant, timeline, token) = quarantine_fixture();
+        authority.quarantine();
+        assert_eq!(
+            authority.validate_on_timeline(timeline, &token, 0, 0),
+            Err(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.validate_location_subject_on_timeline(timeline, grant.subject_id, 0, 0),
+            Err(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.validate_revocation_on_timeline(timeline, &sample_revoked(&grant)),
+            Err(ConsentError::Quarantined)
+        );
+    }
+
+    #[test]
+    fn a_quarantined_authority_refuses_reservation_and_restore() {
+        let (authority, grant, timeline, _) = quarantine_fixture();
+        authority.quarantine();
+        assert_eq!(
+            authority
+                .begin_revocation_on_timeline(timeline, &sample_revoked(&grant))
+                .err(),
+            Some(ConsentError::Quarantined)
+        );
+        assert_eq!(
+            authority.restore_from_history(timeline, &[]),
+            Err(ConsentCodecError::Quarantined)
+        );
+    }
+
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn the_entire_gateway_consent_namespace_is_reserved() {
@@ -1796,7 +2004,7 @@ mod tests {
         assert!(is_consent_event_type(&Kind::new(
             EVENT_TYPE_CONSENT_REVOKED_V1
         )));
-        assert!(is_consent_event_type(&Kind::new("consent.granted.v2")));
+        assert!(is_consent_event_type(&Kind::new("consent.unknown.v1")));
         assert!(!is_consent_event_type(&Kind::new("world.observation.v1")));
     }
 
@@ -2888,7 +3096,7 @@ mod tests {
         let result = ConsentAuthority::new().restore_from_history(
             TimelineId::new(),
             &[event(
-                "consent.granted.v2",
+                "consent.unknown.v1",
                 grant.encode().test_ok(),
                 grant.subject_id,
                 grant.grant_seq,
@@ -3752,5 +3960,7 @@ mod tests {
             .is_empty());
         assert!(!ConsentError::RetentionNotPermitted.to_string().is_empty());
         assert!(!ConsentError::ConsentEventsForbidden.to_string().is_empty());
+        assert!(!ConsentError::Quarantined.to_string().is_empty());
+        assert!(!ConsentCodecError::Quarantined.to_string().is_empty());
     }
 }

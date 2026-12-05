@@ -14,7 +14,7 @@ use crate::sandbox_provider_protocol::codec::{
     uint_value,
 };
 use crate::sandbox_provider_protocol::{
-    RequestedConfigurationStatus, SandboxProviderProtocolError,
+    RequestedConfigurationStatus, SandboxProviderProtocolError, STOP_TIMEOUT_NS,
 };
 
 const MAGIC: &str = "RQE1";
@@ -34,6 +34,11 @@ const STOP_POST: &str = "ExecStopPost";
 const STOP_TIMEOUT: &str = "TimeoutStopUSec";
 const LAUNCHER_PATH: &str = "/.pigloros/release-launcher";
 const HOLD_MODE: &str = "terminal-hold";
+/// The terminal-hold stop-phase timeout in microseconds.
+pub const TERMINAL_STOP_TIMEOUT_USEC: u64 = STOP_TIMEOUT_NS / 1_000;
+const SYSTEM_CALL_ERROR_NUMBER: &str = "SystemCallErrorNumber";
+const KILL_SIGNAL: &str = "KillSignal";
+const SIGKILL: i32 = 9;
 /// Read back as `ExtraFileDescriptorNames` (`as`) under this name.
 const EXTRA_FILE_DESCRIPTORS: &str = "ExtraFileDescriptors";
 /// The three R10 stdio descriptors: requested as `h` (code 10), and each
@@ -74,6 +79,8 @@ pub enum DbusValue {
     DescriptorNames(Vec<String>),
     /// 10, `h`: one descriptor, which is never recorded (R10 §4.4).
     Descriptor,
+    /// 11, `i`.
+    I32(i32),
 }
 
 impl DbusValue {
@@ -90,17 +97,17 @@ impl DbusValue {
             Self::BindPaths(_) => 6,
             Self::StringPairs(_) => 7,
             Self::Commands(_) => 8,
-            Self::DescriptorNames(_) | Self::Descriptor => self.descriptor_code(),
+            Self::DescriptorNames(_) | Self::Descriptor | Self::I32(_) => self.tail_code(),
         }
     }
 
     /// Code 9 lists descriptor names; code 10 is one descriptor, which is
-    /// never recorded (R10 §4.4).
-    const fn descriptor_code(&self) -> u8 {
-        if matches!(self, Self::Descriptor) {
-            10
-        } else {
-            9
+    /// never recorded; code 11 is a signed integer.
+    const fn tail_code(&self) -> u8 {
+        match self {
+            Self::Descriptor => 10,
+            Self::I32(_) => 11,
+            _ => 9,
         }
     }
 
@@ -116,7 +123,7 @@ impl DbusValue {
             Self::U64(value) => uint_value(*value),
             Self::U32(value) => uint_value(u64::from(*value)),
             Self::StringArray(values) | Self::DescriptorNames(values) => texts_value(values),
-            Self::Descriptor => Value::Null,
+            Self::Descriptor | Self::I32(_) => self.tail_payload(),
             Self::FlaggedStrings(flag, values) => {
                 Value::Array(vec![Value::Bool(*flag), texts_value(values)])
             }
@@ -156,6 +163,14 @@ impl DbusValue {
         }
     }
 
+    /// The payload of the descriptor and signed integer kinds.
+    fn tail_payload(&self) -> Value {
+        match self {
+            Self::I32(value) => Value::Integer(i64::from(*value).into()),
+            _ => Value::Null,
+        }
+    }
+
     fn decode(value: &Value) -> Result<Self> {
         let [code, payload] = array::<2>(value)?;
         Self::decode_payload(uint(code)?, payload)
@@ -191,6 +206,13 @@ impl DbusValue {
                 .map(command)
                 .collect::<Result<_>>()
                 .map(Self::Commands),
+            _ => Self::decode_tail_payload(code, payload),
+        }
+    }
+
+    /// The value of code 9 or above from its payload.
+    fn decode_tail_payload(code: u64, payload: &Value) -> Result<Self> {
+        match code {
             9 => list(payload, 0, MAX_DESCRIPTORS)?
                 .iter()
                 .map(descriptor_name)
@@ -198,9 +220,17 @@ impl DbusValue {
                 .map(Self::DescriptorNames),
             10 if payload == &Value::Null => Ok(Self::Descriptor),
             10 => Err(SandboxProviderProtocolError::InvalidEncoding),
+            11 => signed_int(payload).map(Self::I32),
             _ => Err(SandboxProviderProtocolError::FieldOutOfBounds),
         }
     }
+}
+
+fn signed_int(value: &Value) -> Result<i32> {
+    let Value::Integer(number) = value else {
+        return Err(SandboxProviderProtocolError::InvalidEncoding);
+    };
+    i32::try_from(*number).map_err(|_| SandboxProviderProtocolError::FieldOutOfBounds)
 }
 
 /// One recorded property: a systemd property name and its typed value.
@@ -438,8 +468,16 @@ fn static_hardening_requested_code(name: &str) -> Option<u8> {
         | "ProcSubset"
         | "KillMode" => Some(1),
         "CapabilityBoundingSet" | "AmbientCapabilities" | "RestrictNamespaces" => Some(2),
+        _ => static_tail_requested_code(name),
+    }
+}
+
+/// The codes of the static hardening properties after the first four groups.
+fn static_tail_requested_code(name: &str) -> Option<u8> {
+    match name {
         "UMask" => Some(3),
         "SystemCallArchitectures" => Some(4),
+        "SystemCallErrorNumber" | "KillSignal" => Some(11),
         _ => None,
     }
 }
@@ -508,12 +546,21 @@ fn systemd_readback_verified(requested: &[DbusProperty], readback: &[DbusPropert
 }
 
 fn contains_terminal_hold(properties: &[DbusProperty]) -> bool {
+    holds_stop_post_helper(properties) && holds_stop_limits(properties)
+}
+
+fn holds_stop_post_helper(properties: &[DbusProperty]) -> bool {
     let Some(DbusValue::Commands(commands)) = property_value(properties, STOP_POST) else {
         return false;
     };
     matches!(commands.as_slice(), [(path, argv, true)] if path == LAUNCHER_PATH
         && argv.iter().map(String::as_str).eq([LAUNCHER_PATH, HOLD_MODE]))
-        && property_value(properties, STOP_TIMEOUT) == Some(&DbusValue::U64(STOP_TIMEOUT_USEC))
+}
+
+fn holds_stop_limits(properties: &[DbusProperty]) -> bool {
+    property_value(properties, STOP_TIMEOUT) == Some(&DbusValue::U64(STOP_TIMEOUT_USEC))
+        && property_value(properties, SYSTEM_CALL_ERROR_NUMBER) == Some(&DbusValue::I32(1))
+        && property_value(properties, KILL_SIGNAL) == Some(&DbusValue::I32(SIGKILL))
 }
 
 fn property_value<'a>(properties: &'a [DbusProperty], name: &str) -> Option<&'a DbusValue> {

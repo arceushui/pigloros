@@ -171,8 +171,9 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: CommunityPassAbortFailureCallV1<'_>,
     ) -> Result<CommunityPassAbortReceiptV1, Error> {
-        let _call = self.enter_context()?;
-        self.abort_failure_in_context(seal, context, lifecycle, metadata, call)
+        self.in_context(|this| {
+            this.abort_failure_in_context(seal, context, lifecycle, metadata, call)
+        })
     }
 
     /// The call itself, inside the context's guard.
@@ -789,6 +790,7 @@ impl MemoryCommunityDomainV1 {
         self.apply_abort(seal, &token).map(|()| {
             self.close_pass_metadata_key(staged.committed.metadata_key);
             self.close_pass_metadata_key(staged.cohort_key);
+            self.close_reserve_cohort_keys(staged.key);
             self.inventory_generation += 1;
             self.retain_quarantine(&mut staged, &sealed);
             staged.committed.records = sealed;

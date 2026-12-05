@@ -21,7 +21,8 @@
 //! |---|---|
 //! | `key-registry` | the two key-destruction phases, the tombstone bound to ELO1 |
 //! | `artifact-store`, `managed-report` | ELAD1 when the ARD1 row depends on keys and every one is tombstoned, else ELNEG1 `ArtifactDeletionFailed` |
-//! | `client-cache-signal` | ELCG1 at the attempt's admitted position |
+//! | `gateway-revision` | the subject's Gateway revisions erased in one transaction: ELGR1 over their key set, else ELNEG1 `ArtifactDeletionFailed` |
+//! | `client-cache-signal` | ELCG1 at the attempt's admitted position, once the `gateway-revision` owner has an ELO1 |
 //! | `export-recipient` | the ADR-138 recipient-export withdrawal: ELXW1 once withdrawn, else ELNEG1 `ArtifactDeletionFailed` |
 //! | `timeline-payload` | ELNEG1 `ArtifactDeletionFailed` |
 //! | `local-backup-inventory` | ELNEG1 `BackupInventoryIncomplete` |
@@ -31,18 +32,22 @@
 //! executor never emits `KeyRegistryUnavailable`.
 
 use pos_core::{
-    deletion_receipt, local_erasure_key_digest_v1, local_erasure_owner_ref_v1,
-    ErasureArtifactClassV1, ErasureDestructionCommandV1, ErasureErrorV1, ErasureHostErrorV1,
-    ErasureInventoryCategoryV1, ErasureObligationInputV1, ErasureObligationV1,
-    ErasureOwnerCommandV1, ErasureOwnerResultV1, ErasurePersistencePortV1,
-    ErasureProtectedOperationV1, ErasureRecordedAttemptReadV1, ErasureRecordedProgressV1,
-    ErasureRecordedScopeReadV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    ErasureRequiredTargetV1, ErasureRetryAdmissionV1, ErasureScopeCommitmentV1,
-    ErasureScopeExtensionV1, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRegistryStateV1, LocalErasureArtifactDispositionV1, LocalErasureCacheGenerationV1,
+    deletion_receipt, local_erasure_gateway_revision_keys_v1,
+    local_erasure_gateway_revisions_target_v1, local_erasure_key_digest_v1,
+    local_erasure_owner_ref_v1, local_erasure_subject_v1, EntityId, ErasureArtifactClassV1,
+    ErasureDestructionCommandV1, ErasureErrorV1, ErasureHostErrorV1, ErasureInventoryCategoryV1,
+    ErasureObligationInputV1, ErasureObligationV1, ErasureOwnerCommandV1, ErasureOwnerResultV1,
+    ErasurePersistencePortV1, ErasureProtectedOperationV1, ErasureRecordedAttemptReadV1,
+    ErasureRecordedProgressV1, ErasureRecordedScopeReadV1, ErasureRecoveryLimitsV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, ErasureRequestV1, ErasureRequiredTargetV1,
+    ErasureRetryAdmissionV1, ErasureScopeCommitmentV1, ErasureScopeExtensionV1, EventStore,
+    GatewayRevisionErasureHostV1, GatewayRevisionErrorV1, GatewayRevisionKeyV1,
+    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistryStateV1, LocalErasureArtifactDispositionV1,
+    LocalErasureAuthorizationV1, LocalErasureCacheGenerationV1, LocalErasureGatewayRevisionsV1,
     LocalErasureNegativeResultV1, LocalErasureOwnerResultV1, LocalErasureRedactionV1,
     LocalErasureReplicaPurgeV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1,
-    PreparedLocalOwnerEffectV1, TimelineId,
+    PreparedLocalOwnerEffectV1, TimelineId, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 
 use super::{map_erasure_error, ErasureCommandSenderV1, ErasureHostStore};
@@ -72,11 +77,13 @@ enum OwnerWorkV1 {
     ReplicaPurge,
     /// The ADR-138 recipient-export withdrawal.
     RecipientExportWithdrawal,
+    /// The erasure of the subject's Gateway revisions.
+    GatewayRevisionErasure,
 }
 
 /// Every acknowledgement class of the compiled ELP1 with its category and
 /// owner work (ADR-136 §5, *Acknowledgement classes*).
-const LOCAL_OWNER_WORK: [(ErasureInventoryCategoryV1, &str, OwnerWorkV1); 8] = [
+const LOCAL_OWNER_WORK: [(ErasureInventoryCategoryV1, &str, OwnerWorkV1); 9] = [
     (Artifact, "artifact-store", OwnerWorkV1::Disposition),
     (
         Artifact,
@@ -87,6 +94,11 @@ const LOCAL_OWNER_WORK: [(ErasureInventoryCategoryV1, &str, OwnerWorkV1); 8] = [
         Artifact,
         "export-recipient",
         OwnerWorkV1::RecipientExportWithdrawal,
+    ),
+    (
+        Artifact,
+        "gateway-revision",
+        OwnerWorkV1::GatewayRevisionErasure,
     ),
     (Artifact, "managed-report", OwnerWorkV1::Disposition),
     (
@@ -127,8 +139,10 @@ type CandidateEffectV1 = (
 );
 
 /// The order owners of one attempt run in: keys first, so an artifact
-/// whose keys the attempt destroys is then redacted; the single local
-/// replica last, after every other owner of the request (F1).
+/// whose keys the attempt destroys is then redacted; among the artifact
+/// owners the `gateway-revision` owner first and the cache signal last
+/// ([`owner_tier`]); the single local replica last, after every other owner
+/// of the request (F1).
 const fn execution_rank(category: ErasureInventoryCategoryV1) -> u8 {
     match category {
         Key => 0,
@@ -136,6 +150,23 @@ const fn execution_rank(category: ErasureInventoryCategoryV1) -> u8 {
         Backup => 2,
         Replica => 3,
     }
+}
+
+/// The position of `owner` among the owners of one category: the revision
+/// erasure first, the cache signal last, every other owner between them.
+fn owner_tier(owners: &[StoreOwnerV1], owner: ErasureReferenceV1) -> u8 {
+    owners
+        .iter()
+        .find(|(_, candidate, _)| *candidate == owner)
+        .map_or(1, |(_, _, work)| match work {
+            OwnerWorkV1::GatewayRevisionErasure => 0,
+            OwnerWorkV1::CacheGeneration => 2,
+            OwnerWorkV1::Disposition
+            | OwnerWorkV1::RecipientExportWithdrawal
+            | OwnerWorkV1::Refused(_)
+            | OwnerWorkV1::KeyDestruction
+            | OwnerWorkV1::ReplicaPurge => 1,
+        })
 }
 
 impl ErasureCommandSenderV1<'_> {
@@ -159,11 +190,18 @@ impl ErasureCommandSenderV1<'_> {
         &mut self,
         request: ErasureReferenceV1,
     ) -> Result<Vec<ErasureOwnerCommandV1>, ErasureHostErrorV1> {
-        self.recorded_local_progress(request).map(|progress| {
+        self.recorded_local_progress(request).and_then(|progress| {
             let mut commands =
                 progress.map_or_else(Vec::new, |progress| outbox(request, &progress));
-            commands.sort_by_key(|command| execution_rank(command.destruction.category));
-            commands
+            store_owners(self.host.store.host_store()).map(|owners| {
+                commands.sort_by_key(|command| {
+                    (
+                        execution_rank(command.destruction.category),
+                        owner_tier(&owners, command.destruction.owner),
+                    )
+                });
+                commands
+            })
         })
     }
 
@@ -272,6 +310,39 @@ impl ErasureCommandSenderV1<'_> {
             .and_then(std::convert::identity)
     }
 
+    /// Erase the Gateway revisions of the request's subject, the work of
+    /// one `gateway-revision` command.
+    ///
+    /// The command's target must be the `ELGRT1` target of the subject the
+    /// request's ERQ1 names. The subject's revision keys, erased ones
+    /// included, are read once and erased in one all-or-nothing store
+    /// transaction; the ELGR1 over their key set commits with the positive
+    /// ELO1. A run after a crash, or after the revisions were erased, erases
+    /// nothing more and commits the same ELGR1 again. A set the store
+    /// reports as invalid or over the 4,096 bound is the permanent negative
+    /// `ArtifactDeletionFailed`; a store that cannot be read or written is a
+    /// host error and commits no owner result.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::Conflict`] unless `command` is a dispatched
+    /// `gateway-revision` command of the request's active attempt whose
+    /// target is the request's subject target; otherwise a payload-free
+    /// host error when no owner result could be made durable.
+    pub fn erase_gateway_revisions_for_erasure(
+        &mut self,
+        command: &ErasureOwnerCommandV1,
+    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+        self.host
+            .ensure_generation(self.generation)
+            .and_then(|()| owner_work(self.host.store.host_store(), command))
+            .and_then(|(work, _)| {
+                (work == OwnerWorkV1::GatewayRevisionErasure)
+                    .then_some(())
+                    .ok_or(ErasureHostErrorV1::Conflict)
+            })
+            .and_then(|()| erased_revisions(self.host.store.host_store(), command))
+    }
+
     /// Run the owner work of one dispatched command and return its owner
     /// result; `LocalErasureExecutorV1` is the only caller.
     ///
@@ -305,16 +376,30 @@ impl ErasureCommandSenderV1<'_> {
                     others_executed(store, command, &active, limits)
                         .and_then(|()| purged_replica(store, command))
                 }
-                OwnerWorkV1::Disposition => disposition(self.host.store.host_store(), command),
-                OwnerWorkV1::CacheGeneration => {
-                    let store = self.host.store.host_store();
-                    cache_effect(store, command, &active)
-                        .and_then(|effect| committed(store, command, None, effect))
-                }
-                OwnerWorkV1::Refused(error) => {
-                    negative(self.host.store.host_store(), command, error)
-                }
+                other => self.artifact_owner_result(other, command, &active),
             })
+    }
+
+    /// The owner result of the artifact classes that read no key registry:
+    /// the disposition, the revision erasure, the cache signal and the
+    /// refused classes.
+    fn artifact_owner_result(
+        &mut self,
+        work: OwnerWorkV1,
+        command: &ErasureOwnerCommandV1,
+        active: &ErasureRetryAdmissionV1,
+    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+        let store = self.host.store.host_store();
+        match work {
+            OwnerWorkV1::GatewayRevisionErasure => {
+                self.erase_gateway_revisions_for_erasure(command)
+            }
+            OwnerWorkV1::CacheGeneration => revisions_executed(store, command, active)
+                .and_then(|()| cache_effect(store, command, active))
+                .and_then(|effect| committed(store, command, None, effect)),
+            OwnerWorkV1::Refused(error) => negative(store, command, error),
+            _ => disposition(store, command),
+        }
     }
 
     /// Re-derive the owner result `owner_result` names before the Local
@@ -872,6 +957,287 @@ fn redactable(
     )
 }
 
+/// The owner reference of the `gateway-revision` class of the store.
+///
+/// # Errors
+/// As [`store_owners`].
+fn revision_owner(
+    store: &mut dyn ErasureHostStore,
+) -> Result<Option<ErasureReferenceV1>, ErasureHostErrorV1> {
+    store_owners(store).map(|owners| {
+        owners
+            .into_iter()
+            .find(|(_, _, work)| *work == OwnerWorkV1::GatewayRevisionErasure)
+            .map(|(_, owner, _)| owner)
+    })
+}
+
+/// The actor and subject of `command`'s request when the command targets
+/// that subject's Gateway revisions, `None` for any other command.
+///
+/// The ERQ1 and its ERAZ1 are the retained, content-addressed objects the
+/// freeze verified; the target must be the `ELGRT1` of the store identity and
+/// the subject the ERAZ1's principal and actor derive.
+///
+/// # Errors
+/// The payload-free error of an unreadable request, authorization or store
+/// identity.
+fn revision_subject(
+    store: &mut dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
+) -> Result<Option<(EntityId, ErasureReferenceV1)>, ErasureHostErrorV1> {
+    if command.destruction.target.artifact_class != ErasureArtifactClassV1::Export {
+        return Ok(None);
+    }
+    store
+        .read_object(command.request)
+        .and_then(|bytes| ErasureRequestV1::from_canonical_cbor(&bytes))
+        .and_then(|request| {
+            store
+                .read_object(request.authorization())
+                .and_then(|bytes| LocalErasureAuthorizationV1::from_canonical_cbor(&bytes))
+                .map(|authorization| (request, authorization))
+        })
+        .and_then(|(request, authorization)| {
+            store
+                .erasure_store_identity()
+                .and_then(|identity| identity.ok_or(ErasureErrorV1::PolicyConflict))
+                .and_then(|identity| {
+                    revision_binding(
+                        &authorization,
+                        request.subject(),
+                        ErasureReferenceV1::from_digest(*identity.as_bytes()),
+                        command.destruction.target.artifact_digest,
+                    )
+                })
+        })
+        .map_err(map_erasure_error)
+}
+
+/// The actor and subject `authorization` names, when `subject` is the
+/// subject its principal and actor derive and `target` is that subject's
+/// `ELGRT1` under `store_identity`.
+///
+/// # Errors
+/// The canonical encoding error of the subject or target.
+fn revision_binding(
+    authorization: &LocalErasureAuthorizationV1,
+    subject: ErasureReferenceV1,
+    store_identity: ErasureReferenceV1,
+    target: ErasureReferenceV1,
+) -> Result<Option<(EntityId, ErasureReferenceV1)>, ErasureErrorV1> {
+    local_erasure_subject_v1(authorization.principal_ref, authorization.actor_entity).and_then(
+        |derived| {
+            local_erasure_gateway_revisions_target_v1(store_identity, derived).map(|expected| {
+                (derived == subject && expected == target)
+                    .then_some((authorization.actor_entity, derived))
+            })
+        },
+    )
+}
+
+/// The revision keys of `actor`, erased ones included; empty for a set the
+/// store reports invalid, empty or over the 4,096 bound.
+///
+/// # Errors
+/// [`ErasureHostErrorV1::AdapterFailure`] when the store cannot be read.
+fn revision_keys(
+    store: &dyn ErasureHostStore,
+    actor: EntityId,
+) -> Result<Vec<GatewayRevisionKeyV1>, ErasureHostErrorV1> {
+    usable_keys(store.gateway_revisions_of_subject(actor, GATEWAY_REVISION_ERASURE_MAX_V1))
+}
+
+/// The keys of a store answer when they are 1 to 4,096; empty for an empty,
+/// over-bound or invalid answer.
+///
+/// # Errors
+/// [`ErasureHostErrorV1::AdapterFailure`] for any other store error.
+fn usable_keys(
+    answer: Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1>,
+) -> Result<Vec<GatewayRevisionKeyV1>, ErasureHostErrorV1> {
+    answer
+        .map(|keys| (keys.len() <= GATEWAY_REVISION_ERASURE_MAX_V1).then_some(keys))
+        .or_else(|error| {
+            (error == GatewayRevisionErrorV1::InvalidRecord)
+                .then_some(None)
+                .ok_or(ErasureHostErrorV1::AdapterFailure)
+        })
+        .map(Option::unwrap_or_default)
+}
+
+/// The ELGR1 effect of `request` over `keys` of `subject`.
+fn revision_record(
+    request: ErasureReferenceV1,
+    subject: ErasureReferenceV1,
+    keys: &[GatewayRevisionKeyV1],
+) -> Result<LocalOwnerEffectV1, ErasureErrorV1> {
+    local_erasure_gateway_revision_keys_v1(keys).and_then(|keys_digest| {
+        LocalErasureGatewayRevisionsV1 {
+            request,
+            subject,
+            key_count: keys.len() as u64,
+            keys_digest,
+        }
+        .to_canonical_cbor()
+        .map(LocalOwnerEffectV1::GatewayRevisionErasure)
+    })
+}
+
+/// What the signer and the dispatch order re-derive a `gateway-revision`
+/// command's owner result from: the ELGR1 its subject's keys yield, and
+/// those keys.
+type RevisionEvidenceV1 = (LocalOwnerEffectV1, Vec<GatewayRevisionKeyV1>);
+
+/// The revision evidence of `command`, `None` for a command that does not
+/// target its request's subject revisions or whose key set is unusable.
+///
+/// # Errors
+/// As [`revision_subject`] and [`revision_keys`].
+fn revision_evidence(
+    store: &mut dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
+) -> Result<Option<RevisionEvidenceV1>, ErasureHostErrorV1> {
+    revision_subject(store, command).and_then(|found| {
+        found.map_or(Ok(None), |(actor, subject)| {
+            revision_keys(store, actor).map(|keys| {
+                revision_record(command.request, subject, &keys)
+                    .ok()
+                    .map(|effect| (effect, keys))
+            })
+        })
+    })
+}
+
+/// The `gateway-revision` owner result of `command`: every revision of the
+/// request's subject erased in one transaction, then the ELGR1 of their key
+/// set with the positive ELO1.
+fn erased_revisions(
+    store: &mut dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
+) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    revision_subject(store, command)
+        .and_then(|found| found.ok_or(ErasureHostErrorV1::Conflict))
+        .and_then(|(actor, subject)| {
+            revision_keys(store, actor)
+                .and_then(|keys| erase_keys(store, &keys).map(|erased| (keys, erased)))
+                .and_then(|(keys, erased)| {
+                    if erased {
+                        revision_record(command.request, subject, &keys)
+                            .map_err(map_erasure_error)
+                            .and_then(|effect| committed(store, command, None, effect))
+                    } else {
+                        negative(store, command, ErasureErrorV1::ArtifactDeletionFailed)
+                    }
+                })
+        })
+}
+
+/// Erase `keys` in one transaction; whether every one is erased.
+///
+/// # Errors
+/// [`ErasureHostErrorV1::AdapterFailure`] when the store cannot erase.
+fn erase_keys(
+    store: &mut dyn ErasureHostStore,
+    keys: &[GatewayRevisionKeyV1],
+) -> Result<bool, ErasureHostErrorV1> {
+    let host = GatewayRevisionErasureHostV1::new();
+    erased_all(
+        store.erase_gateway_revisions(
+            keys.iter()
+                .map(|key| host.authorize_erasure(*key))
+                .collect(),
+        ),
+    )
+}
+
+/// Whether a store answer to an erasure names a tombstone for every
+/// revision, and at least one. A set the store refuses as invalid is not
+/// erased.
+///
+/// # Errors
+/// [`ErasureHostErrorV1::AdapterFailure`] for any other store error.
+fn erased_all(
+    answer: Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1>,
+) -> Result<bool, ErasureHostErrorV1> {
+    match answer {
+        Ok(tombstones) => Ok(!tombstones.is_empty() && tombstones.iter().all(Option::is_some)),
+        Err(GatewayRevisionErrorV1::InvalidRecord) => Ok(false),
+        Err(_) => Err(ErasureHostErrorV1::AdapterFailure),
+    }
+}
+
+/// Whether every revision key of `evidence` is erased in the store.
+///
+/// # Errors
+/// [`ErasureHostErrorV1::AdapterFailure`] when a revision cannot be read.
+fn revisions_erased(
+    store: &dyn ErasureHostStore,
+    evidence: &RevisionEvidenceV1,
+) -> Result<bool, ErasureHostErrorV1> {
+    evidence
+        .1
+        .iter()
+        .map(|key| {
+            store
+                .load_gateway_revision(*key)
+                .map(|state| matches!(state, Some(GatewayRevisionStateV1::Erased(_))))
+                .map_err(|_| ErasureHostErrorV1::AdapterFailure)
+        })
+        .try_fold(true, |all, erased| erased.map(|erased| all && erased))
+}
+
+/// The cache signal runs after the `gateway-revision` owner: every
+/// `gateway-revision` obligation of `active` has a retained ELO1.
+///
+/// # Errors
+/// [`ErasureHostErrorV1::Conflict`] while one has none; otherwise the
+/// payload-free read error.
+fn revisions_executed(
+    store: &mut dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
+    active: &ErasureRetryAdmissionV1,
+) -> Result<(), ErasureHostErrorV1> {
+    revision_owner(store).and_then(|owner| {
+        other_commands(store, command, active).and_then(|others| {
+            others
+                .iter()
+                .filter(|other| Some(other.destruction.owner) == owner)
+                .try_for_each(|other| {
+                    revision_evidence(store, other).and_then(|evidence| {
+                        retained_candidate(store, other, evidence)
+                            .then_some(())
+                            .ok_or(ErasureHostErrorV1::Conflict)
+                    })
+                })
+        })
+    })
+}
+
+/// Whether the store retains the ELO1 of the `gateway-revision` command
+/// `command`: positive over its ELGR1 `evidence`, or the permanent negative.
+fn retained_candidate(
+    store: &dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
+    evidence: Option<RevisionEvidenceV1>,
+) -> bool {
+    evidence
+        .map(|(effect, _)| (None, Ok(effect)))
+        .into_iter()
+        .chain([(
+            Some(ErasureErrorV1::ArtifactDeletionFailed),
+            negative_effect(command, ErasureErrorV1::ArtifactDeletionFailed),
+        )])
+        .any(|(error, effect)| {
+            effect
+                .and_then(|effect| {
+                    PreparedLocalOwnerEffectV1::new(effect, owner_binding(command, error))
+                })
+                .and_then(|prepared| retained(store, prepared.owner_result().reference()))
+                == Ok(true)
+        })
+}
+
 /// The `client-cache-signal` effect of `command`: the ELCG1 of the
 /// request's committed ERSC1 at the attempt's admitted position.
 fn cache_effect(
@@ -888,13 +1254,14 @@ fn cache_effect(
 /// Every effect the Local executor can commit for `command`, with its
 /// outcome: its class's positive record, an existing tombstone of its key,
 /// the recorded ELXW1 of its withdrawn `ELXR1` target among `withdrawn`,
-/// and each negative code. A command of another class simply has no ELO1
+/// the ELGR1 its subject's `revisions` yield, and each negative code. A command of another class simply has no ELO1
 /// over the other classes' candidates.
 fn candidate_effects(
     command: &ErasureOwnerCommandV1,
     (scope, generation): (ErasureReferenceV1, u64),
     registry: Option<&KeyRegistryStateV1>,
     withdrawn: &[RecordedWithdrawalV1],
+    revisions: Option<&LocalOwnerEffectV1>,
 ) -> Vec<CandidateEffectV1> {
     let tombstone = key_identity(registry, command.destruction.target.key_digest)
         .and_then(|identity| registry.and_then(|registry| registry.tombstone(identity)));
@@ -914,6 +1281,7 @@ fn candidate_effects(
             Ok(LocalOwnerEffectV1::ExistingTombstone(Box::new(tombstone))),
         )
     }));
+    candidates.extend(revisions.map(|effect| (None, Ok(effect.clone()))));
     candidates.extend(
         withdrawn
             .iter()
@@ -938,8 +1306,9 @@ fn has_owner_result(
     scope: (ErasureReferenceV1, u64),
     registry: Option<&KeyRegistryStateV1>,
     withdrawn: &[RecordedWithdrawalV1],
+    revisions: Option<&LocalOwnerEffectV1>,
 ) -> Result<bool, ErasureHostErrorV1> {
-    candidate_effects(command, scope, registry, withdrawn)
+    candidate_effects(command, scope, registry, withdrawn, revisions)
         .into_iter()
         .map(|(error, effect)| {
             effect
@@ -1023,7 +1392,16 @@ fn others_executed(
                     remaining
                         .iter()
                         .map(|other| {
-                            has_owner_result(store, other, scope, registry.as_ref(), &withdrawn)
+                            revision_evidence(store, other).and_then(|revisions| {
+                                has_owner_result(
+                                    store,
+                                    other,
+                                    scope,
+                                    registry.as_ref(),
+                                    &withdrawn,
+                                    revisions.as_ref().map(|(effect, _)| effect),
+                                )
+                            })
                         })
                         .collect::<Result<Vec<_>, _>>()
                 })
@@ -1099,46 +1477,60 @@ fn bound_command(
 /// key destruction commits is matched as the tombstone the registry holds,
 /// and a withdrawal's ELXW1 as the disposition its row records.
 fn emits(work: OwnerWorkV1, error: Option<ErasureErrorV1>, effect: &LocalOwnerEffectV1) -> bool {
+    error.map_or_else(
+        || emits_positive(work, effect),
+        |code| matches!(effect, LocalOwnerEffectV1::Negative(_)) && emits_negative(work, code),
+    )
+}
+
+/// Whether the path for `work` commits `effect` as its positive record.
+const fn emits_positive(work: OwnerWorkV1, effect: &LocalOwnerEffectV1) -> bool {
     matches!(
-        (work, error, effect),
+        (work, effect),
         (
             OwnerWorkV1::Disposition,
-            None,
             LocalOwnerEffectV1::ArtifactDisposition(_)
         ) | (
-            OwnerWorkV1::Disposition | OwnerWorkV1::RecipientExportWithdrawal,
-            Some(ErasureErrorV1::ArtifactDeletionFailed),
-            LocalOwnerEffectV1::Negative(_)
-        ) | (
             OwnerWorkV1::CacheGeneration,
-            None,
             LocalOwnerEffectV1::CacheGeneration(_)
         ) | (
             OwnerWorkV1::KeyDestruction,
-            None,
             LocalOwnerEffectV1::ExistingTombstone(_)
         ) | (
-            OwnerWorkV1::KeyDestruction,
-            Some(ErasureErrorV1::KeyDestructionFailed),
-            LocalOwnerEffectV1::Negative(_)
-        ) | (
             OwnerWorkV1::ReplicaPurge,
-            None,
             LocalOwnerEffectV1::ReplicaPurge(_)
         ) | (
-            OwnerWorkV1::ReplicaPurge,
-            Some(ErasureErrorV1::ReplicaTimeout | ErasureErrorV1::ReplicaNegativeAcknowledgement),
-            LocalOwnerEffectV1::Negative(_)
-        ) | (
             OwnerWorkV1::RecipientExportWithdrawal,
-            None,
             LocalOwnerEffectV1::RecipientExportWithdrawal(_)
+        ) | (
+            OwnerWorkV1::GatewayRevisionErasure,
+            LocalOwnerEffectV1::GatewayRevisionErasure(_)
         )
-    ) || matches!(
-        (work, error, effect),
-        (OwnerWorkV1::Refused(code), Some(emitted), LocalOwnerEffectV1::Negative(_))
-            if code == emitted
     )
+}
+
+/// Whether the path for `work` emits the negative `code`.
+fn emits_negative(work: OwnerWorkV1, code: ErasureErrorV1) -> bool {
+    match work {
+        OwnerWorkV1::Refused(refused) => code == refused,
+        other => negative_codes(other).contains(&code),
+    }
+}
+
+/// The negative codes of the path for `work`, other than a refused class's
+/// own code.
+const fn negative_codes(work: OwnerWorkV1) -> &'static [ErasureErrorV1] {
+    match work {
+        OwnerWorkV1::Disposition
+        | OwnerWorkV1::RecipientExportWithdrawal
+        | OwnerWorkV1::GatewayRevisionErasure => &[ErasureErrorV1::ArtifactDeletionFailed],
+        OwnerWorkV1::KeyDestruction => &[ErasureErrorV1::KeyDestructionFailed],
+        OwnerWorkV1::ReplicaPurge => &[
+            ErasureErrorV1::ReplicaTimeout,
+            ErasureErrorV1::ReplicaNegativeAcknowledgement,
+        ],
+        OwnerWorkV1::CacheGeneration | OwnerWorkV1::Refused(_) => &[],
+    }
 }
 
 /// What the signer re-derives one command's owner result from, read once:
@@ -1151,6 +1543,7 @@ struct OwnerEvidenceV1 {
     registry: Option<KeyRegistryStateV1>,
     timelines: Vec<TimelineId>,
     withdrawn: Vec<RecordedWithdrawalV1>,
+    revisions: Option<RevisionEvidenceV1>,
 }
 
 /// The evidence the signer re-derives `command`'s owner result from.
@@ -1165,14 +1558,16 @@ fn owner_evidence(
 ) -> Result<OwnerEvidenceV1, ErasureHostErrorV1> {
     committed_scope(store, command.request).and_then(|(commitment, extensions)| {
         loaded_registry(store).and_then(|registry| {
-            recorded_withdrawals(store, limits, &[command.destruction.target.artifact_digest]).map(
-                |withdrawn| OwnerEvidenceV1 {
-                    scope: (commitment.reference(), active.admitted_position()),
-                    registry,
-                    timelines: effective_timelines(&commitment, &extensions),
-                    withdrawn,
-                },
-            )
+            recorded_withdrawals(store, limits, &[command.destruction.target.artifact_digest])
+                .and_then(|withdrawn| {
+                    revision_evidence(store, command).map(|revisions| OwnerEvidenceV1 {
+                        scope: (commitment.reference(), active.admitted_position()),
+                        registry,
+                        timelines: effective_timelines(&commitment, &extensions),
+                        withdrawn,
+                        revisions,
+                    })
+                })
         })
     })
 }
@@ -1195,6 +1590,7 @@ fn committed_outcome(
         evidence.scope,
         evidence.registry.as_ref(),
         &evidence.withdrawn,
+        evidence.revisions.as_ref().map(|(effect, _)| effect),
     )
     .into_iter()
     .filter(|(error, effect)| {
@@ -1244,13 +1640,34 @@ fn positive_rules(
                 withdrawal_bound(recorded, command, owner_result, &evidence.timelines)
             }))
         }
-        _ => Ok(true),
+        other => revision_rule(store, other, evidence),
     }
     .and_then(|holds| {
         holds
             .then_some(())
             .ok_or(ErasureHostErrorV1::AuthorizationDenied)
     })
+}
+
+/// The rule a positive `gateway-revision` outcome must still meet when it is
+/// signed: every revision of the subject is erased. Every other outcome
+/// has no further rule.
+///
+/// # Errors
+/// The payload-free read error of a revision that cannot be read.
+fn revision_rule(
+    store: &dyn ErasureHostStore,
+    outcome: (OwnerWorkV1, Option<ErasureErrorV1>),
+    evidence: &OwnerEvidenceV1,
+) -> Result<bool, ErasureHostErrorV1> {
+    if outcome == (OwnerWorkV1::GatewayRevisionErasure, None) {
+        evidence
+            .revisions
+            .as_ref()
+            .map_or(Ok(false), |revisions| revisions_erased(store, revisions))
+    } else {
+        Ok(true)
+    }
 }
 
 /// Whether `owner_result` is the ELO1 of a committed outcome the Local
@@ -1277,4 +1694,191 @@ fn committed_owner_result(
                 positive_rules(store, command, owner_result, (work, error), &evidence)
             })
         })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use pos_core::GatewayRevisionKindV1;
+    use std::num::NonZeroU64;
+
+    fn key(revision: u64) -> Result<GatewayRevisionKeyV1, &'static str> {
+        NonZeroU64::new(revision)
+            .map(|revision| {
+                GatewayRevisionKeyV1::new(GatewayRevisionKindV1::Preference, [7; 16], revision)
+            })
+            .ok_or("zero revision")
+    }
+
+    #[test]
+    fn a_store_answer_is_usable_up_to_the_bound_and_empty_when_refused() -> Result<(), &'static str>
+    {
+        assert_eq!(usable_keys(Ok(vec![key(1)?])), Ok(vec![key(1)?]));
+        let bound = (1..=GATEWAY_REVISION_ERASURE_MAX_V1 as u64)
+            .map(key)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(usable_keys(Ok(bound.clone())), Ok(bound.clone()));
+        let mut over = bound;
+        over.push(key(4_097)?);
+        assert_eq!(usable_keys(Ok(over)), Ok(Vec::new()));
+        assert_eq!(
+            usable_keys(Err(GatewayRevisionErrorV1::InvalidRecord)),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            usable_keys(Err(GatewayRevisionErrorV1::Unavailable)),
+            Err(ErasureHostErrorV1::AdapterFailure)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_erasure_answer_is_erased_only_with_a_tombstone_for_every_revision(
+    ) -> Result<(), &'static str> {
+        assert_eq!(erased_all(Ok(Vec::new())), Ok(false));
+        assert_eq!(erased_all(Ok(vec![None])), Ok(false));
+        let tombstone = |revision| {
+            key(revision).map(|key| {
+                GatewayRevisionTombstoneV1::new(
+                    key,
+                    EntityId::from_ulid(ulid::Ulid::from_bytes([3; 16])),
+                    [5; 32],
+                )
+            })
+        };
+        assert_eq!(
+            erased_all(Ok(vec![Some(tombstone(1)?), Some(tombstone(2)?)])),
+            Ok(true)
+        );
+        assert_eq!(erased_all(Ok(vec![Some(tombstone(1)?), None])), Ok(false));
+        assert_eq!(
+            erased_all(Err(GatewayRevisionErrorV1::InvalidRecord)),
+            Ok(false)
+        );
+        assert_eq!(
+            erased_all(Err(GatewayRevisionErrorV1::Unavailable)),
+            Err(ErasureHostErrorV1::AdapterFailure)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_work_commits_only_its_own_positive_and_negative_effects() {
+        let negative = LocalOwnerEffectV1::Negative(vec![0]);
+        let revisions = LocalOwnerEffectV1::GatewayRevisionErasure(vec![0]);
+        let works = [
+            OwnerWorkV1::Disposition,
+            OwnerWorkV1::CacheGeneration,
+            OwnerWorkV1::Refused(ErasureErrorV1::BackupInventoryIncomplete),
+            OwnerWorkV1::KeyDestruction,
+            OwnerWorkV1::ReplicaPurge,
+            OwnerWorkV1::RecipientExportWithdrawal,
+            OwnerWorkV1::GatewayRevisionErasure,
+        ];
+        for work in works {
+            let positive = work == OwnerWorkV1::GatewayRevisionErasure;
+            assert_eq!(emits(work, None, &revisions), positive);
+            assert_eq!(
+                emits(
+                    work,
+                    Some(ErasureErrorV1::ArtifactDeletionFailed),
+                    &negative
+                ),
+                positive
+                    || matches!(
+                        work,
+                        OwnerWorkV1::Disposition | OwnerWorkV1::RecipientExportWithdrawal
+                    )
+            );
+            assert!(!emits(
+                work,
+                Some(ErasureErrorV1::ArtifactDeletionFailed),
+                &revisions
+            ));
+        }
+        assert!(emits(
+            OwnerWorkV1::Refused(ErasureErrorV1::BackupInventoryIncomplete),
+            Some(ErasureErrorV1::BackupInventoryIncomplete),
+            &negative
+        ));
+        assert!(!emits(
+            OwnerWorkV1::CacheGeneration,
+            Some(ErasureErrorV1::ReplicaTimeout),
+            &negative
+        ));
+        assert!(emits(
+            OwnerWorkV1::ReplicaPurge,
+            Some(ErasureErrorV1::ReplicaTimeout),
+            &negative
+        ));
+        assert!(emits(
+            OwnerWorkV1::KeyDestruction,
+            Some(ErasureErrorV1::KeyDestructionFailed),
+            &negative
+        ));
+    }
+
+    #[test]
+    fn the_owners_of_a_category_run_revision_first_and_cache_signal_last() {
+        let owner = |byte: u8| ErasureReferenceV1::from_digest([byte; 32]);
+        let owners = [
+            (Artifact, owner(1), OwnerWorkV1::CacheGeneration),
+            (Artifact, owner(2), OwnerWorkV1::Disposition),
+            (Artifact, owner(3), OwnerWorkV1::GatewayRevisionErasure),
+        ];
+        assert_eq!(
+            [1, 2, 3, 4].map(|byte| owner_tier(&owners, owner(byte))),
+            [2, 1, 0, 1]
+        );
+    }
+
+    fn authorization() -> LocalErasureAuthorizationV1 {
+        LocalErasureAuthorizationV1 {
+            principal_ref: ErasureReferenceV1::from_digest([1; 32]),
+            actor_entity: EntityId::from_ulid(ulid::Ulid::from_bytes([3; 16])),
+            operation: "operation".to_owned(),
+            authority_registry_digest: ErasureReferenceV1::from_digest([2; 32]),
+            authority_chain: TimelineId::from_ulid(ulid::Ulid::from_bytes([4; 16])),
+            chain_head_position: 1,
+            revocation_epoch: 0,
+            erq1_request: ErasureReferenceV1::from_digest([5; 32]),
+        }
+    }
+
+    #[test]
+    fn a_command_binds_a_subject_only_by_its_own_revision_target() -> Result<(), ErasureErrorV1> {
+        let authorization = authorization();
+        let store = ErasureReferenceV1::from_digest([6; 32]);
+        let subject =
+            local_erasure_subject_v1(authorization.principal_ref, authorization.actor_entity)?;
+        let target = local_erasure_gateway_revisions_target_v1(store, subject)?;
+        assert_eq!(
+            revision_binding(&authorization, subject, store, target),
+            Ok(Some((authorization.actor_entity, subject)))
+        );
+        // Another target, the target of another subject, the target under
+        // another store identity, and a request of another subject.
+        let other = ErasureReferenceV1::from_digest([7; 32]);
+        for (request_subject, identity, candidate) in [
+            (subject, store, other),
+            (
+                subject,
+                store,
+                local_erasure_gateway_revisions_target_v1(store, other)?,
+            ),
+            (
+                subject,
+                store,
+                local_erasure_gateway_revisions_target_v1(other, subject)?,
+            ),
+            (other, store, target),
+        ] {
+            assert_eq!(
+                revision_binding(&authorization, request_subject, identity, candidate),
+                Ok(None)
+            );
+        }
+        Ok(())
+    }
 }

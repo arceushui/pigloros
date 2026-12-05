@@ -915,6 +915,66 @@ async fn a_stored_revision_this_gateway_cannot_trust_fails_closed() -> TestResul
     finish(served).await
 }
 
+/// Copy the first stored revision to 4,094 more resources of its subject.
+const FILL_SUBJECT_REVISIONS: &str = "
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4094)
+    INSERT INTO gateway_revisions
+        (kind, resource_id, revision, subject, digest, principal_id, mode_profile_id,
+         mode_profile_digest, binding_epoch, content)
+    SELECT r.kind, randomblob(16), 1, r.subject, r.digest, r.principal_id, r.mode_profile_id,
+           r.mode_profile_digest, r.binding_epoch, r.content
+    FROM n, (SELECT * FROM gateway_revisions LIMIT 1) AS r";
+
+/// Fill [`SUBJECT`] to one revision below its limit, then commit the last
+/// one it may.
+async fn fill_to_the_limit(served: &Served, body: &Value) -> TestResult<Value> {
+    let (status, _) = post(served, PREFERENCES, SUBJECT, "limit-0", body).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    corrupt(served, FILL_SUBJECT_REVISIONS)?;
+    let (status, last) = post(served, PREFERENCES, SUBJECT, "limit-1", body).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    Ok(last)
+}
+
+/// An exact retry of an admitted request still answers it, and another
+/// subject of the Principal is unaffected.
+async fn assert_limit_spares_retries_and_others(
+    served: &Served,
+    body: &Value,
+    last: Value,
+) -> TestResult {
+    assert_eq!(
+        post(served, PREFERENCES, SUBJECT, "limit-1", body).await?,
+        (StatusCode::OK, last)
+    );
+    let (status, _) = post(served, PREFERENCES, OTHER, "limit-4", body).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_subject_at_its_revision_limit_is_refused_permanently() -> TestResult {
+    let served = served(ALL_REVISION_OPERATIONS)?;
+    let body = preference(json!([{"dimension": "nature", "weight_micro": 1}]));
+    let last = fill_to_the_limit(&served, &body).await?;
+    let (status, problem) = post(&served, PREFERENCES, SUBJECT, "limit-2", &body).await?;
+    assert_eq!(
+        (status, code(&problem), problem["retryable"].clone()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "resource-limit-exceeded",
+            json!(false)
+        )
+    );
+    let (status, problem) = post(&served, OPTION_SPECS, SUBJECT, "limit-3", &two_options()).await?;
+    assert_eq!(
+        (status, code(&problem)),
+        (StatusCode::TOO_MANY_REQUESTS, "resource-limit-exceeded")
+    );
+    assert_limit_spares_retries_and_others(&served, &body, last).await?;
+    finish(served).await
+}
+
 #[tokio::test]
 async fn a_writer_whose_binding_moved_commits_nothing_and_stops() -> TestResult {
     let served = served(ALL_REVISION_OPERATIONS)?;
@@ -1021,4 +1081,20 @@ fn a_store_command_that_never_ran_answers_as_every_gateway_operation() {
             .map_err(|failure| failure.into_response().status()),
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
+}
+
+#[test]
+fn a_frozen_subject_is_refused_as_deleted_and_not_retryable() -> TestResult {
+    let response = store_failure(GatewayRevisionErrorV1::SubjectFrozen);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let problem = response
+        .extensions()
+        .get::<crate::problem::ProblemV1>()
+        .map(|problem| problem.body("/"))
+        .ok_or("no problem")?;
+    assert_eq!(
+        (code(&problem), problem["retryable"].clone()),
+        ("deleted", json!(false))
+    );
+    Ok(())
 }

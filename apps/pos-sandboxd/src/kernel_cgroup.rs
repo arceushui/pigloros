@@ -1,7 +1,8 @@
 //! Kernel observations and escalation for one manager-bound attempt cgroup.
 
 use std::fs::{File, Metadata};
-use std::io::ErrorKind;
+use std::io::Read;
+use std::num::NonZeroU32;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 use rustix::fs::{fstatfs, openat2, Mode, OFlags, ResolveFlags, CWD};
@@ -301,18 +302,24 @@ fn probe_retained_events(events: &File) -> std::io::Result<()> {
 
 /// Read the retained events file from its start, at most one byte past the limit.
 fn read_retained_events(events: &File) -> std::io::Result<Vec<u8>> {
-    let mut raw = vec![0; MAX_EVENTS_BYTES + 1];
-    let mut offset = 0;
-    while offset < raw.len() {
-        match events.read_at(&mut raw[offset..], offset as u64) {
-            Ok(0) => break,
-            Ok(read) => offset += read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    raw.truncate(offset);
+    let mut raw = Vec::new();
+    RetainedEvents { events, offset: 0 }
+        .take((MAX_EVENTS_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
     Ok(raw)
+}
+
+struct RetainedEvents<'a> {
+    events: &'a File,
+    offset: u64,
+}
+
+impl Read for RetainedEvents<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.events.read_at(buffer, self.offset)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
 }
 
 /// Whether `error` is kernfs's answer for a node that was removed: `ENODEV`.
@@ -339,7 +346,14 @@ impl BoundAttemptCgroup {
     /// Duplicate only this binding for bounded observation work. The observer
     /// uses checked directory-relative reads and never moves the events offset.
     pub(crate) fn retain_for_observation(&self) -> Result<Self, AttemptCgroupError> {
-        let duplicate = |file: &File| file.try_clone().map_err(AttemptCgroupError::Metadata);
+        self.retain_with(File::try_clone)
+    }
+
+    fn retain_with(
+        &self,
+        clone: impl Fn(&File) -> std::io::Result<File>,
+    ) -> Result<Self, AttemptCgroupError> {
+        let duplicate = |file: &File| clone(file).map_err(AttemptCgroupError::Metadata);
         Ok(Self {
             root: CgroupRoot(duplicate(&self.root.0)?),
             directory: duplicate(&self.directory)?,
@@ -530,16 +544,22 @@ impl BoundAttemptCgroup {
 impl crate::UnitCgroup for BoundAttemptCgroup {
     type Error = AttemptCgroupError;
 
-    fn is_empty(&mut self) -> Result<bool, AttemptCgroupError> {
-        match self.observe_empty() {
-            Ok(_observation) => Ok(true),
-            Err(AttemptCgroupError::StillPopulated) => Ok(false),
-            Err(error) => Err(error),
+    fn is_empty_except(&mut self, held: Option<NonZeroU32>) -> Result<bool, AttemptCgroupError> {
+        match held {
+            Some(held) => self.is_empty_except_process(held),
+            None => match self.observe_empty() {
+                Ok(_observation) => Ok(true),
+                Err(AttemptCgroupError::StillPopulated) => Ok(false),
+                Err(error) => Err(error),
+            },
         }
     }
 
-    fn kill_all(&mut self) -> Result<(), AttemptCgroupError> {
-        Self::kill_all(self)
+    fn kill_except(&mut self, held: Option<NonZeroU32>) -> Result<(), AttemptCgroupError> {
+        held.map_or_else(
+            || Self::kill_all(self),
+            |held| self.kill_other_processes(held),
+        )
     }
 
     fn identity(&self) -> (u64, u64) {
@@ -714,6 +734,37 @@ mod tests {
         assert_eq!(deleted.basis(), AttemptCgroupEmptyBasis::Deleted);
         assert_eq!(deleted.raw_events(), None);
         assert_eq!(deleted.cgroup_identity(), original_identity);
+        Ok(())
+    }
+
+    #[test]
+    fn every_retained_handle_must_duplicate() -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let relative = "system.slice/test.service";
+        let directory = temporary.path().join(relative);
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join("cgroup.events"), b"populated 1\n")?;
+        let bound = BoundAttemptCgroup::open(
+            CgroupRoot::for_test(File::open(temporary.path())?),
+            TransientServiceUnitName::from_attempt_id([1; 16])?,
+            OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/test")?,
+            format!("/{relative}"),
+        )?;
+        let retained = bound.retain_for_observation()?;
+        assert_eq!(retained.identity, bound.identity);
+        for failing in 0..3 {
+            let calls = std::cell::Cell::new(0);
+            let result = bound.retain_with(|file| {
+                calls.set(calls.get() + 1);
+                if calls.get() == failing + 1 {
+                    Err(std::io::Error::other("no descriptor"))
+                } else {
+                    file.try_clone()
+                }
+            });
+            assert!(matches!(result, Err(AttemptCgroupError::Metadata(_))));
+            assert_eq!(calls.get(), failing + 1);
+        }
         Ok(())
     }
 
@@ -991,6 +1042,8 @@ mod tests {
             Ok(vec![b'x'; 4097])
         });
         assert!(matches!(long, Err(AttemptCgroupError::EventsTooLong)));
+        let full = vec![b'x'; MAX_EVENTS_BYTES];
+        assert_eq!(bound.read_events(|_| Ok(full.clone()))?, full);
         Ok(())
     }
 

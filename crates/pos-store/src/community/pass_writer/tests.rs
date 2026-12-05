@@ -7,19 +7,21 @@ use std::sync::Arc;
 
 use pos_core::community_lifecycle::{
     community_prepared_input_set_digest_v1, CommunityGenerationIdsV1, CommunityGraphCountsV1,
-    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1, CommunityPassGraphTermsV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
+    CommunityNativeNodeReferenceV1, CommunityPassFrontierV1, CommunityPassGraphTermsV1,
     CommunityPassKeyV1, CommunityProfileRetentionV1, CommunityQuarantineReasonEvidenceV1,
     CommunityQuarantineReasonV1, CommunityReservationInputV1, CommunityReservationRequestInputV1,
     CommunityReservationRequestV1, CommunityScopeMemberV1, CommunitySelectionInputV1,
     CommunitySelectionV1, CommunitySharedCountsV1, CommunityTimelineFloorV1,
     CommunityTimelineFloorsV1, COMMUNITY_CONTROL_OPERATIONS_V1,
     COMMUNITY_DECISION_DEADLINE_MICROS_V1, COMMUNITY_ERASURE_ROW_LIMIT_V1,
-    COMMUNITY_ERASURE_TARGET_LINE_V1, COMMUNITY_RETAINED_PASS_OUTCOMES_V1,
+    COMMUNITY_ERASURE_TARGET_LINE_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
+    COMMUNITY_RETAINED_PASS_OUTCOMES_V1,
 };
 use pos_core::store::EventStore;
 use pos_core::{
-    AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureContainmentGateV1, EventDraft, Hash,
-    Kind, Seq, TimelineId, TimelineMeta,
+    AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureArtifactClassV1,
+    ErasureContainmentGateV1, EventDraft, Hash, Kind, Seq, TimelineId, TimelineMeta,
 };
 use ulid::Ulid;
 
@@ -30,7 +32,9 @@ use super::super::erasure_budget::{
 };
 use super::super::pass_install::{CommunityHorizonPolicyV1, CommunityOwnerHorizonsV1};
 use super::super::pass_planner::{trace_room, CommunityPassReadPortV1};
-use super::super::pass_record::{CommunityPassMemberDigestsV1, CommunityPassStatusV1};
+use super::super::pass_record::{
+    CommunityPassMemberDigestsV1, CommunityPassStatusV1, CommunityTraceCohortsV1,
+};
 use super::super::pass_state::{
     CommunityGenerationCountsV1, CommunityPassStateV1, CommunityRetainedObservationV1,
 };
@@ -218,6 +222,7 @@ fn pass_state() -> CommunityPassStateV1 {
             artifact_bytes: 6,
         },
         closure: std::iter::once(hash(1)).collect(),
+        registrations: std::collections::BTreeSet::new(),
         observations: BTreeMap::new(),
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::new(),
@@ -331,6 +336,8 @@ fn facts() -> CommunityReservePassFactsV1 {
         }],
         metadata_key: [0x61; 16],
         failure_cohort_key: [0x62; 16],
+        trace_cohort_keys: [[0x63; 16], [0x64; 16]],
+        own_keys: 7,
         scope_set_digest: hash(90),
     }
 }
@@ -433,7 +440,20 @@ fn commit_input() -> CommunityCommitInputV1 {
         observation: Some(reference()),
         bound_rows: 20,
         scope_rows: vec![(hash(70), vec![scope_row()])],
+        registration_closure: vec![hash(80), hash(81)],
+        head_ref: head_ref(),
         host_tick: 9,
+    }
+}
+
+fn head_ref() -> CommunityMaterializationReferenceV1 {
+    CommunityMaterializationReferenceV1 {
+        owner_reference: hash(90),
+        artifact_class: ErasureArtifactClassV1::TimelineReplay,
+        object_address: hash(91),
+        artifact_digest: hash(92),
+        registration_address: hash(93),
+        attestation_address: hash(94),
     }
 }
 
@@ -739,11 +759,28 @@ fn a_commit_replaces_the_entry_and_advances_the_state() -> TestResult {
     let staged = domain.stage_reserve(input()?)?;
     domain.apply_reserve(&SEAL, staged)?;
 
+    domain
+        .pass_states
+        .get_mut(&id(1))
+        .ok_or("state")?
+        .registrations
+        .insert(hash(79));
     let staged = domain.stage_commit(commit_input())?;
     // Staging changes nothing.
     assert_eq!(pending(&domain), Some((40, 20)));
+    assert_eq!(domain.registration_closure(id(1)), vec![hash(79)]);
+    assert!(domain.agreed_view(id(1)).is_none());
     domain.apply_commit(&SEAL, staged)?;
     assert_eq!(pending(&domain), None);
+    assert_eq!(domain.registration_closure(id(1)), vec![hash(80), hash(81)]);
+    let view = domain.agreed_view(id(1)).ok_or("selected view")?;
+    let pass_key = domain
+        .pass_reservation(id(1), OPERATION)
+        .ok_or("reservation")?
+        .pass_key;
+    assert_eq!(view.head_digest, hash(31));
+    assert!(view.head_ref == head_ref());
+    assert!(view.frontier == CommunityPassFrontierV1::Committed(pass_key));
     assert_eq!(domain.control_operations(id(1), GENERATION), 1 + 3);
     assert_eq!(domain.retained_pass_outcomes(id(1), GENERATION), 1);
     let expected = sum(sum(counts(100), counts(10)), counts(1000));
@@ -1169,6 +1206,15 @@ fn a_reserve_indexes_its_pass_reserved_and_live() -> TestResult {
     assert!(record.reserved.members == facts().members);
     assert_eq!(record.reserved.metadata_key, [0x61; 16]);
     assert_eq!(record.reserved.failure_cohort_key, [0x62; 16]);
+    assert_eq!(
+        record.reserved.trace_cohorts,
+        Some(CommunityTraceCohortsV1 {
+            presentation_key: [0x63; 16],
+            annotation_key: Some([0x64; 16]),
+            horizon_micros: OUTCOME,
+        })
+    );
+    assert_eq!(record.reserved.key_demand, 9);
     assert_eq!(
         record.reserved.generation_horizon_micros,
         GENERATION_HORIZON
@@ -1879,12 +1925,123 @@ fn the_pass_facts_must_agree_with_each_other() -> TestResult {
     let mut keys = input()?;
     keys.pass.failure_cohort_key = keys.pass.metadata_key;
     assert_eq!(refused(keys), Some(Error::InvalidBinding));
+    for (index, other) in [
+        (0, [0x61; 16]),
+        (0, [0x62; 16]),
+        (1, [0x61; 16]),
+        (1, [0x63; 16]),
+    ] {
+        let mut keys = input()?;
+        keys.pass.trace_cohort_keys[index] = other;
+        assert_eq!(refused(keys), Some(Error::InvalidBinding));
+    }
     // A key list that is short or long for the installed roster.
     for count in [1_usize, 3] {
         let mut call = input()?;
         call.roster_quarantine_keys = (0..count).map(|_| hash(50)).collect();
         assert_eq!(refused(call), Some(Error::InvalidBinding));
     }
+    Ok(())
+}
+
+/// The record keeps the trace cohorts only when their keys fit the store key
+/// maximum beside the live keys: two keys, or one when the trace horizon is
+/// the generation horizon.
+#[test]
+fn the_record_keeps_the_trace_cohorts_only_with_headroom() -> TestResult {
+    let live = domain()?.live_keys();
+    for (keys, shared) in [(2, false), (1, true)] {
+        for (own_keys, fits) in [
+            (COMMUNITY_MAXIMUM_STORE_KEYS_V1 - live - keys, true),
+            (COMMUNITY_MAXIMUM_STORE_KEYS_V1 - live - keys + 1, false),
+            (u64::MAX, false),
+        ] {
+            let mut domain = domain()?;
+            if shared {
+                if let Some(policy) = domain.pass_horizons.as_mut() {
+                    policy.retention.recovery_window_micros = GENERATION_HORIZON;
+                }
+            }
+            let mut call = input()?;
+            call.pass.own_keys = own_keys;
+            let staged = domain.stage_reserve(call)?;
+            let trace = staged.record.reserved.trace_cohorts;
+            assert_eq!(trace.is_some(), fits);
+            if let Some(trace) = trace {
+                assert_eq!(trace.presentation_key, [0x63; 16]);
+                assert_eq!(trace.annotation_key.is_some(), !shared);
+                assert_eq!(
+                    trace.horizon_micros,
+                    if shared { GENERATION_HORIZON } else { OUTCOME }
+                );
+                assert_eq!(staged.record.reserved.key_demand, own_keys + keys);
+            } else {
+                assert_eq!(staged.record.reserved.key_demand, own_keys);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The trace cohorts never outlast 24 hours past the sample.
+#[test]
+fn the_trace_horizon_is_at_most_a_day_past_the_sample() -> TestResult {
+    let mut domain = domain()?;
+    let day = 86_400_000_000;
+    if let Some(policy) = domain.pass_horizons.as_mut() {
+        policy.retention.generation_not_after_micros = 4 * day;
+        policy.retention.metadata_not_after_micros = 4 * day;
+        policy.retention.quarantine_not_after_micros = 4 * day;
+        policy.retention.recovery_window_micros = 2 * day;
+        policy.owners.metadata_micros = 4 * day;
+        policy.owners.evidence_micros = 4 * day;
+    }
+    let mut call = input()?;
+    if let Some(minted) = call.minted.as_mut() {
+        minted.not_after_micros = 4 * day;
+    }
+    let staged = domain.stage_reserve(call)?;
+    let trace = staged
+        .record
+        .reserved
+        .trace_cohorts
+        .ok_or("trace cohorts")?;
+    assert_eq!(trace.horizon_micros, SAMPLE + day);
+    assert!(trace.annotation_key.is_some());
+    Ok(())
+}
+
+/// The keys other Timelines' unresolved passes have yet to provision stay
+/// out of the headroom; a resolved pass and the keys already published do
+/// not.
+#[test]
+fn other_timelines_pending_keys_stay_out_of_the_headroom() -> TestResult {
+    let mut domain = domain()?;
+    let live = domain.live_keys();
+    let mut pending = domain.stage_reserve(input()?)?.record;
+    let other = (id(2), [9; 16]);
+    pending.reserved.key_demand = 5;
+    domain.pass_records.insert(other, pending);
+    let fits = |domain: &MemoryCommunityDomainV1,
+                own_keys: u64|
+     -> Result<bool, Box<dyn std::error::Error>> {
+        let mut call = input()?;
+        call.pass.own_keys = own_keys;
+        Ok(domain
+            .stage_reserve(call)?
+            .record
+            .reserved
+            .trace_cohorts
+            .is_some())
+    };
+    let room = COMMUNITY_MAXIMUM_STORE_KEYS_V1 - live - 2;
+    assert!(fits(&domain, room - 5)?);
+    assert!(!fits(&domain, room - 4)?);
+    domain.retain_reserve_cohort_keys_for_test(other, vec![[1; 16]]);
+    assert!(fits(&domain, room - 2)?);
+    assert!(!fits(&domain, room - 1)?);
+    assert!(domain.set_pass_status(other.0, other.1, CommunityPassStatusV1::Committed));
+    assert!(fits(&domain, room)?);
     Ok(())
 }
 

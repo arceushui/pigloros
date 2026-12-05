@@ -97,10 +97,13 @@ fn terminal_hold_reaches_sleep_and_exits_at_its_deadline() -> TestResult {
         Command::new(BINARY)
             .arg("terminal-hold")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?,
     );
+    let output = child.0.stdout.take().ok_or("missing stdout pipe")?;
+    let flags = rustix::fs::fcntl_getfl(&output)?;
+    rustix::fs::fcntl_setfl(&output, flags | rustix::fs::OFlags::NONBLOCK)?;
     let entry_deadline = started + Duration::from_secs(5);
     loop {
         assert!(
@@ -121,11 +124,19 @@ fn terminal_hold_reaches_sleep_and_exits_at_its_deadline() -> TestResult {
         thread::sleep(Duration::from_millis(10));
     }
 
+    assert_eq!(rustix::io::ioctl_fionread(&output)?, 0);
+    let mut byte = [0];
+    assert_eq!(
+        rustix::io::read(&output, &mut byte),
+        Err(rustix::io::Errno::AGAIN)
+    );
+
     let deadline = started + Duration::from_secs(35);
     loop {
         if let Some(status) = child.0.try_wait()? {
             assert!(status.success(), "terminal hold exited with {status}");
             assert!(started.elapsed() >= Duration::from_secs(30));
+            assert_eq!(rustix::io::read(&output, &mut byte)?, 0);
             return Ok(());
         }
         assert!(

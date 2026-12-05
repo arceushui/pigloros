@@ -76,8 +76,10 @@ fn has_transient_negative(
 ///
 /// A destroyed key removes the evidence it encrypted; a redacted artifact
 /// or a committed cache generation redacts its views; a purged local replica
-/// and the classes that are always negative preserve the exact claim. Only
-/// the backup and timeline-payload rows disclose their retained class.
+/// and the classes that are always negative preserve the exact claim. An
+/// erased revision keeps its tombstone, so its row retains the structure.
+/// Only the backup, timeline-payload and gateway-revision rows disclose
+/// their retained class.
 fn class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
     match ack_class {
         "key-registry" => Some((ArtifactTransitionRuleV1::Remove, false)),
@@ -90,8 +92,13 @@ fn class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
         "timeline-payload" | "local-backup-inventory" => {
             Some((ArtifactTransitionRuleV1::PreserveExact, true))
         }
-        _ => None,
+        other => revision_class_rule(other),
     }
+}
+
+/// The rule of the `gateway-revision` class, `None` for any other class.
+fn revision_class_rule(ack_class: &str) -> Option<(ArtifactTransitionRuleV1, bool)> {
+    (ack_class == "gateway-revision").then_some((ArtifactTransitionRuleV1::RetainStructure, true))
 }
 
 /// Whether attempt `ordinal` is due (owner decision Q10 on #1431): attempt
@@ -394,6 +401,11 @@ mod tests {
             Some((ArtifactTransitionRuleV1::PreserveExact, true))
         );
         assert_eq!(class_rule("unclassified"), None);
+        assert_eq!(
+            class_rule("gateway-revision"),
+            Some((ArtifactTransitionRuleV1::RetainStructure, true))
+        );
+        assert_eq!(revision_class_rule("other"), None);
     }
 
     #[test]

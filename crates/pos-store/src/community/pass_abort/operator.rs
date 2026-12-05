@@ -231,8 +231,7 @@ impl MemoryCommunityDomainV1 {
         metadata: &mut CommunityMetadataAuthorityV1,
         call: CommunityPassAbortCallV1<'_>,
     ) -> Result<CommunityPassAbortReceiptV1, Error> {
-        let _call = self.enter_context()?;
-        self.abort_in_context(seal, context, lifecycle, metadata, call)
+        self.in_context(|this| this.abort_in_context(seal, context, lifecycle, metadata, call))
     }
 
     /// The call itself, inside the context's guard.
@@ -680,6 +679,7 @@ impl MemoryCommunityDomainV1 {
         staged.committed.records = self.seal_abort_records(&staged)?;
         self.apply_abort(seal, &token).map(|()| {
             self.close_pass_metadata_key(staged.committed.metadata_key);
+            self.close_reserve_cohort_keys(staged.key);
             self.inventory_generation += 1;
             let receipt = CommunityPassAbortReceiptV1 {
                 timeline: staged.key.0,
@@ -738,8 +738,19 @@ impl MemoryCommunityDomainV1 {
         }
     }
 
+    /// The pass committed: its metadata key takes only the `Disposed` CCI1s
+    /// of the adoption.
+    pub(in crate::community) fn close_pass_metadata_key_for_disposal(
+        &mut self,
+        protection_id: [u8; 16],
+    ) {
+        if let Some(vault) = self.keys.get_mut(&protection_id) {
+            vault.close_for_disposal();
+        }
+    }
+
     /// The pass is terminal: its metadata key never encrypts again.
-    pub(super) fn close_pass_metadata_key(&mut self, protection_id: [u8; 16]) {
+    pub(in crate::community) fn close_pass_metadata_key(&mut self, protection_id: [u8; 16]) {
         if let Some(vault) = self.keys.get_mut(&protection_id) {
             vault.close();
         }
@@ -806,7 +817,7 @@ fn abort_evidence(
 }
 
 /// The CAU1 decision row of `request`'s decision.
-pub(super) fn decision_row(
+pub(in crate::community) fn decision_row(
     request: &AuthorizationRequestV1,
     decision_digest: Hash,
     leaf_grant_id: Hash,

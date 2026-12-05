@@ -18,6 +18,7 @@
 //! attempt: the record encoders and the classifier read these typed values.
 
 use std::fs::File;
+use std::num::NonZeroU64;
 
 use pos_reference::sandbox_provider_protocol::{
     BarrierFailure, ExecutionRelease, KernelObservationEvidence,
@@ -29,13 +30,23 @@ use crate::{
     SystemdUnitResultError, SystemdUnitResultObservation, WorkUsage,
 };
 
+/// The manager's `running` observation of a unit that has not exited.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RunningObservation {
+    /// Monotonic nanoseconds immediately before the observation began.
+    pub started_at_ns: NonZeroU64,
+    /// Monotonic nanoseconds after its last read.
+    pub checked_at_ns: NonZeroU64,
+}
+
 /// The pre-release evidence of one bound unit.
 #[derive(Debug)]
 pub struct ReleaseResources {
     activated_monotonic_ns: u64,
     baseline: AttemptLimitEventSnapshot,
     effective: EffectiveCgroupLimits,
-    running: Option<crate::RunningTimeoutWitness>,
+    running: Option<RunningObservation>,
+    runtime_timeout: Option<crate::RunningTimeoutWitness>,
 }
 
 impl ReleaseResources {
@@ -43,13 +54,21 @@ impl ReleaseResources {
         activated_monotonic_ns: u64,
         baseline: AttemptLimitEventSnapshot,
         effective: EffectiveCgroupLimits,
+        running: Option<RunningObservation>,
     ) -> Self {
         Self {
             activated_monotonic_ns,
             baseline,
             effective,
-            running: None,
+            running,
+            runtime_timeout: None,
         }
+    }
+
+    /// The `running` observation taken before the release.
+    #[must_use]
+    pub const fn running(&self) -> Option<RunningObservation> {
+        self.running
     }
 
     /// The unit's `ActiveEnterTimestampMonotonic` in `CLOCK_MONOTONIC`
@@ -71,16 +90,16 @@ impl ReleaseResources {
         &self.effective
     }
 
-    pub(crate) const fn with_running(
+    pub(crate) const fn with_runtime_timeout(
         mut self,
         running: Option<crate::RunningTimeoutWitness>,
     ) -> Self {
-        self.running = running;
+        self.runtime_timeout = running;
         self
     }
 
-    pub(crate) const fn running(&self) -> Option<crate::RunningTimeoutWitness> {
-        self.running
+    pub(crate) const fn runtime_timeout(&self) -> Option<crate::RunningTimeoutWitness> {
+        self.runtime_timeout
     }
 }
 

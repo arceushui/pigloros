@@ -717,6 +717,60 @@ fn serve_execution(fixture: &TransportAdmissionFixture) -> TestResult<Served> {
     })
 }
 
+struct GrantObservedInput<'a> {
+    observed: &'a std::cell::Cell<Option<[u8; 32]>>,
+    bytes_after_grant: usize,
+    input: std::io::Cursor<&'static [u8]>,
+}
+
+impl Read for GrantObservedInput<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.input.read(out)?;
+        if self.observed.get().is_some() {
+            self.bytes_after_grant += read;
+        }
+        Ok(read)
+    }
+}
+
+impl Seek for GrantObservedInput<'_> {
+    fn seek(&mut self, at: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.input.seek(at)
+    }
+}
+
+#[test]
+fn the_authenticated_grant_observer_runs_before_the_input_transfer() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let served = serve_execution(&fixture)?;
+    let observed = std::cell::Cell::new(None);
+    let mut input = GrantObservedInput {
+        observed: &observed,
+        bytes_after_grant: 0,
+        input: std::io::Cursor::new(b"input"),
+    };
+    let grant = GuestCommitment {
+        commitment: fixture.commitment.clone(),
+        watchdog: Duration::from_secs(5),
+    };
+    let job = GuestExecuteJob {
+        evaluation: &fixture.evaluation,
+        spx1: &fixture.spx1,
+    };
+    let clock = FakeClock::default();
+    let execution = served.client.execute_observing_grant(
+        &fixture.provider,
+        &grant,
+        &job,
+        &mut input,
+        (&clock, Duration::from_secs(5)),
+        |digest| assert!(observed.replace(Some(digest)).is_none()),
+    )?;
+    assert_eq!(observed.get(), Some(execution.agr1_digest()));
+    assert_eq!(input.bytes_after_grant, b"input".len());
+    join(served)
+}
+
 #[test]
 fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
@@ -754,7 +808,6 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
     let mut expected = vec![
         "execute\texecuted".to_owned(),
         format!("outcome\t{:?}", result.outcome),
-        format!("attempt\t{:032x}", u128::from_be_bytes(result.attempt_id)),
         format!(
             "events\t{}",
             result
@@ -774,10 +827,7 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
             "koe1\t{}",
             lower_hex_of(&receipt.kernel_observation_evidence)
         ),
-        format!(
-            "termination\t{}",
-            lower_hex_of(&receipt.termination_evidence)
-        ),
+        format!("tme1\t{}", lower_hex_of(&receipt.termination_evidence)),
         format!("agr1\t{}", lower_hex_of(&execution.agr1_digest())),
         format!("raw\tagr1\t{}", digest_hex(&fixture.agr1)),
         format!("raw\tspr1\t{}", digest_hex(&fixture.spr1)),
@@ -792,6 +842,17 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
         digest_hex(b"output")
     ));
     assert_eq!(execution.report()?, expected);
+    let mut qualified = expected;
+    qualified.insert(
+        2,
+        format!("attempt\t{:032x}", u128::from_be_bytes(result.attempt_id)),
+    );
+    for line in &mut qualified {
+        if let Some(digest) = line.strip_prefix("tme1\t") {
+            *line = format!("termination\t{digest}");
+        }
+    }
+    assert_eq!(execution.qualified_report()?, qualified);
     join(served)
 }
 
@@ -872,6 +933,7 @@ fn a_client_for_the_admitted_provider_needs_the_socket_sic1_names() -> TestResul
     let (_, admitted, _) = crate::selector::installation::tests::root_selector_fixture()?;
     let own = NonZeroU64::new(u64::from(std::process::id())).ok_or("no process id")?;
     assert!(GuestProviderClient::for_admitted_provider(&admitted, own).is_err());
+    assert!(GuestProviderClient::for_admitted_provider_with_control(&admitted, own).is_err());
     Ok(())
 }
 

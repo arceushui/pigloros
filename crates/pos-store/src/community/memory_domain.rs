@@ -40,6 +40,8 @@ use super::pass_publish::CommittedReserveV1;
 use super::pass_record::CommunityPassRecordV1;
 #[cfg(target_os = "linux")]
 use super::pass_state::CommunityPassStateV1;
+#[cfg(target_os = "linux")]
+use super::pass_transaction::CommittedPassCommitV1;
 use super::private_hash::scope_set_digest;
 #[cfg(target_os = "linux")]
 use super::quarantine::{CommittedQuarantineControlV1, QuarantineLedgerV1};
@@ -143,6 +145,10 @@ impl BootstrapRecordV1 {
     }
 }
 
+/// The sealed `Disposed` CCI1 of each retired cell, by copy identity.
+#[cfg(target_os = "linux")]
+type DisposedCellsV1 = Vec<([u8; 16], SealedMetadataV1)>;
+
 /// Sealed retained-Memory community domain.
 ///
 /// It exposes no key, material, record or State getter. Every operation
@@ -229,6 +235,10 @@ pub struct MemoryCommunityDomainV1 {
     /// under its pass metadata key (R15.1(2)).
     #[cfg(target_os = "linux")]
     pub(super) reserve_publications: BTreeMap<(TimelineId, [u8; 16]), CommittedReserveV1>,
+    /// The `Disposed` CCI1 of each retired cell of a committed pass, by
+    /// copy identity, sealed under the pass metadata key.
+    #[cfg(target_os = "linux")]
+    pub(super) disposed_cells: BTreeMap<(TimelineId, [u8; 16]), DisposedCellsV1>,
     /// The installed horizon inputs of the Reserve writer (R13.4(2)).
     #[cfg(target_os = "linux")]
     pub(super) pass_horizons: Option<CommunityHorizonPolicyV1>,
@@ -240,6 +250,11 @@ pub struct MemoryCommunityDomainV1 {
     /// retry key (ADR-129 R15.3(2) step 4).
     #[cfg(target_os = "linux")]
     pub(super) pass_aborts: BTreeMap<(TimelineId, [u8; 16]), CommittedPassAbortV1>,
+    /// Every committed pass by `(T, reservation operation ID)`: the sealed
+    /// records, the CPC1 bytes and digest, the COA1s and the sealed CPC1 a
+    /// discovery reads.
+    #[cfg(target_os = "linux")]
+    pub(super) pass_commits: BTreeMap<(TimelineId, [u8; 16]), CommittedPassCommitV1>,
     /// The `(T, M_id)` entries of every committed observation
     /// materialization: its control identity in T's Control namespace, which
     /// the CGC1 and CQC1 `control_operation_id`s share (R9.7, R16.9(4)).
@@ -303,11 +318,15 @@ impl MemoryCommunityDomainV1 {
                 #[cfg(target_os = "linux")]
                 reserve_publications: BTreeMap::new(),
                 #[cfg(target_os = "linux")]
+                disposed_cells: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
                 pass_horizons: None,
                 #[cfg(target_os = "linux")]
                 burned_materialization: None,
                 #[cfg(target_os = "linux")]
                 pass_aborts: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                pass_commits: BTreeMap::new(),
                 #[cfg(target_os = "linux")]
                 materialization_ids: BTreeSet::new(),
             })

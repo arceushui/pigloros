@@ -17,10 +17,9 @@
 //! - with the annotations' charge they are within `P`, and with the prior
 //!   counters within `C.nodes` and `C.edges`.
 //!
-//! R10.3(7) says only that Seal refuses a pass that fails them and that an
-//! Abort resolves it. This module refuses with `InvalidBinding` (3): the
-//! path is reachable only when the trusted actual counts exceed a quote that
-//! already fitted at Reserve, a host defect. The code is pending an erratum.
+//! A pass that fails them is refused with `InvalidBinding` (3) and resolved
+//! by an Abort. The path is reachable only when the trusted actual counts
+//! exceed a quote that already fitted at Reserve, a host defect.
 //!
 //! Annotations never refuse a pass (parent section 5). The invocations are
 //! taken in selection order and the first with an included item keeps the
@@ -51,12 +50,10 @@
 //!   add up across passes. Counting the trace on top of the selected counts
 //!   over-counts, since the step's ancestry is already in them, and it bites
 //!   only when the selected graph is within the trace's terms of a maximum.
-//! - R11.1(6): one more live key against the store-wide 65,536. The row cap
-//!   of R13 is per Timeline, so about a hundred contexts at their floor
-//!   could reach the store-wide limit. The pass record does not say whether
-//!   the trace cohort's key was provisioned at Reserve, so Seal counts one
-//!   more and may omit an annotation that a later accounting would admit.
-//!   An erratum should record the gap.
+//! - The trace cohorts' keys are provisioned at Reserve only from the key
+//!   headroom, and the pass record keeps them only then. Seal counts no extra
+//!   key when the record has them, and otherwise omits every annotation with
+//!   `AnnotationBudget`, with no headroom check of its own.
 //! - The trace objects (R11.4(4)) are not re-derived: a pass of the largest
 //!   roster binds at most 128 of the 2,048 object bindings, which a test
 //!   pins.
@@ -64,13 +61,20 @@
 //! What Seal re-checks of the trusted input (journal 23071, item 8): the
 //! invocations' context facts it can bind to the pass record, namely the
 //! CPK1, the native producer ordinal, the evidence horizon (at most the
-//! outcome horizon), the member's CMB1, the CPI1 and the store incarnation,
+//! trace horizon, or the outcome horizon without trace cohorts), the member's CMB1, the CPI1 and the store incarnation,
 //! and that the invocations are in roster order. The Annotation CPN1's node
 //! ordinal and its scope, authorization and provenance digests stay trusted,
 //! as the CPN1 codec says. A defect of the input, including a guest index
 //! out of order, refuses the Seal with `InvalidBinding`: it is not an
 //! annotation outcome, so section 5's rule that annotations never refuse a
 //! pass does not apply to it.
+//!
+//! The retained members are checked here, not by the extractor, which has
+//! only the member progress digests: each names its binding digest, the
+//! revision node that is its root and the CSR1 that node commits to, and
+//! Seal refuses with `InvalidBinding` unless the CSR1 names the member, the
+//! roots are one per due or retained member with every retained root among
+//! them, and they hash to the CGR1 the candidate binds.
 //!
 //! The Reserve pipeline (A4c-3) supplies the candidate and A5 supplies the
 //! annotation context and charges the same records at Commit, reusing the
@@ -84,18 +88,21 @@
 use pos_core::community_lifecycle::{
     CommunityAnnotationCandidateV1, CommunityAnnotationChargeV1, CommunityAnnotationContextV1,
     CommunityAnnotationOmissionV1, CommunityAnnotationOmissionsV1, CommunityAnnotationRecordsV1,
-    CommunityDependencyBundleInputV1, CommunityDependencyBundleV1, CommunityDigestListV1,
-    CommunityEvidenceRootsV1, CommunityFactualBindingV1, CommunityGraphCountsV1,
-    CommunityLifecycleErrorV1 as Error, CommunityReservationV1, CommunitySealedResultInputV1,
-    CommunitySealedResultV1, CommunitySharedCountsV1, COMMUNITY_CONTROL_OPERATIONS_V1,
-    COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1,
+    CommunityContentReferenceV1, CommunityDependencyBundleInputV1, CommunityDependencyBundleV1,
+    CommunityDigestListV1, CommunityEvidenceRootsV1, CommunityFactualBindingV1,
+    CommunityGraphCountsV1, CommunityGraphRootInputV1, CommunityGraphRootV1,
+    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1,
+    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationV1,
+    CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySharedCountsV1,
+    CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
+    COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 
 use super::memory_domain::MemoryCommunityDomainV1;
 use super::pass_planner::CommunityPassReadPortV1;
 use super::pass_record::{CommunityPassRecordV1, CommunityPassStatusV1};
+use super::private_hash::private_digest;
 
 /// One invocation's validated annotation items, in selection order.
 #[derive(Clone)]
@@ -136,6 +143,18 @@ pub struct CommunitySealCandidateV1<'a> {
     pub graph_counts: CommunityGraphCountsV1,
 }
 
+/// A member the pass did not invoke, with the records that tie its selected
+/// root to it.
+#[derive(Clone, Copy)]
+pub struct CommunitySealRetainedV1<'a> {
+    /// The member's CMB1 binding digest.
+    pub member_binding_digest: Hash,
+    /// The member's selected `StateRevision` CPN1, a root of the new graph.
+    pub revision_node: &'a CommunityNativeNodeV1<'a>,
+    /// The canonical CSR1 that node commits to.
+    pub revision: &'a [u8],
+}
+
 /// One Seal's writer inputs.
 #[derive(Clone)]
 pub struct CommunitySealInputV1<'a> {
@@ -147,6 +166,10 @@ pub struct CommunitySealInputV1<'a> {
     pub candidate: CommunitySealCandidateV1<'a>,
     /// The due invocations' annotation items in selection order.
     pub invocations: Vec<CommunitySealInvocationV1<'a>>,
+    /// The members that were not invoked, in ascending binding order.
+    pub retained: &'a [CommunitySealRetainedV1<'a>],
+    /// The CGR1 roots in native order: one per roster member.
+    pub graph_roots: &'a [CommunityNativeNodeReferenceV1],
 }
 
 /// What Seal bound for a pass.
@@ -194,7 +217,7 @@ struct SealRoom {
     operations: u64,
     trace_rows: u64,
     graph: CommunityGraphCountsV1,
-    keys: u64,
+    trace_keys_provisioned: bool,
 }
 
 impl SealRoom {
@@ -250,15 +273,16 @@ impl SealRoom {
             && charge.rows <= self.trace_rows
     }
 
-    /// Whether the staged annotation records fit beside the pass: the
-    /// counted bounds, one more live key and the graph maxima.
+    /// Whether the staged annotation records fit beside the pass: the trace
+    /// cohort's key was provisioned, the counted bounds and the graph
+    /// maxima.
     fn admits(
         &self,
         additions: CommunitySharedCountsV1,
         records: &CommunityAnnotationRecordsV1,
     ) -> bool {
-        self.fits(additions, records.charge())
-            && self.keys.saturating_add(records.graph().keys) <= COMMUNITY_MAXIMUM_STORE_KEYS_V1
+        self.trace_keys_provisioned
+            && self.fits(additions, records.charge())
             && records.fits_graph(self.graph)
     }
 }
@@ -341,9 +365,10 @@ impl MemoryCommunityDomainV1 {
     /// and `InvalidBinding` for a Committed or Aborted pass. Then
     /// `InvalidBinding` when the candidate's additions and the
     /// materialization's exceed a CBQ1 maximum or `P` or `C` without any
-    /// annotation (R10.3(7) names no code; the pass is resolved by an
-    /// Abort), for an invocation context that does not match the pass and
-    /// for a defect of the trusted input that an item staging finds.
+    /// annotation (the pass is resolved by an Abort), for an invocation
+    /// context that does not match the pass, for retained members or roots
+    /// that do not match the roster and the candidate's CGR1, and for a
+    /// defect of the trusted input that an item staging finds.
     pub fn plan_annotations(
         &self,
         input: &CommunitySealInputV1<'_>,
@@ -357,6 +382,7 @@ impl MemoryCommunityDomainV1 {
             return Err(Error::InvalidBinding);
         }
         self.check_contexts(record, &input.candidate, &input.invocations)
+            .and_then(|()| self.check_roots(record, input))
             .and_then(|()| admit(&room, additions, &input.invocations))
     }
 
@@ -385,11 +411,8 @@ impl MemoryCommunityDomainV1 {
     /// count, runs twice in a pipeline.
     ///
     /// A Seal of a Sealed pass is a replay: it stages the same result again
-    /// and is refused only for a different one. A replay is also a fresh
-    /// read of the store-wide live key count, so one that comes after the
-    /// count grew to its limit can be refused with `Conflict` (fail
-    /// closed). The clean fix is a flag on the pass record saying whether
-    /// the trace key was provisioned at Reserve (R11.1(6)).
+    /// and is refused only for a different one. The live key count does not
+    /// enter a Seal, so a replay after the count grew stages the same result.
     ///
     /// # Errors
     /// Returns the errors of [`Self::plan_annotations`], `InvalidBinding`
@@ -427,8 +450,8 @@ impl MemoryCommunityDomainV1 {
     /// pass (journal 23071, item 8): the invocations are in roster order,
     /// and each names this pass's CPK1, native producer (its own and its
     /// step's: the pass producer mints both), store incarnation, member and
-    /// the CPI1 at the member's position, and a horizon within the outcome
-    /// horizon (R13.2(4a): the trace horizon is at most `H_r`).
+    /// the CPI1 at the member's position, and a horizon within the trace
+    /// cohorts' horizon, or the outcome horizon when the pass has none.
     fn check_contexts(
         &self,
         record: &CommunityPassRecordV1,
@@ -437,6 +460,11 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<(), Error> {
         let reserved = &record.reserved;
         let reservation = reserved.reservation;
+        let horizon = reserved
+            .trace_cohorts
+            .map_or(reserved.outcome_horizon_micros, |trace| {
+                trace.horizon_micros
+            });
         invocations
             .iter()
             .try_fold(None, |previous: Option<usize>, invocation| {
@@ -454,7 +482,7 @@ impl MemoryCommunityDomainV1 {
                     == Some(context.invocation_step_digest);
                 let bound = same_pass
                     && context.producer_ordinal == producer
-                    && context.evidence_not_after_micros <= reserved.outcome_horizon_micros
+                    && context.evidence_not_after_micros <= horizon
                     && context.step.store_incarnation == self.store_incarnation
                     && context.step.producer_ordinal == producer
                     && named_step
@@ -466,6 +494,59 @@ impl MemoryCommunityDomainV1 {
                 }
             })
             .map(drop)
+    }
+
+    /// The retained members own their roots, are in ascending binding order
+    /// and are not due, the roots are one per roster member and contain every
+    /// retained root, and the roots hash to the candidate's CGR1.
+    fn check_roots(
+        &self,
+        record: &CommunityPassRecordV1,
+        input: &CommunitySealInputV1<'_>,
+    ) -> Result<(), Error> {
+        let reserved = &record.reserved;
+        let facts = [
+            input.retained.iter().all(owns_root),
+            input
+                .retained
+                .windows(2)
+                .all(|pair| pair[0].member_binding_digest < pair[1].member_binding_digest),
+            !reserved.members.iter().any(|due| {
+                (input.retained.iter()).any(|kept| kept.member_binding_digest == due.cmb1_digest)
+            }),
+            input.graph_roots.len() == reserved.members.len() + input.retained.len(),
+            (input.retained.iter())
+                .all(|kept| input.graph_roots.contains(&kept.revision_node.reference())),
+            self.graph_root_digest(record, input) == Some(input.candidate.graph_root_digest),
+        ];
+        if facts.iter().all(|fact| *fact) {
+            Ok(())
+        } else {
+            Err(Error::InvalidBinding)
+        }
+    }
+
+    /// The CGR1 digest of the input's roots under the pass, or `None` for
+    /// roots that do not form a CGR1.
+    fn graph_root_digest(
+        &self,
+        record: &CommunityPassRecordV1,
+        input: &CommunitySealInputV1<'_>,
+    ) -> Option<Hash> {
+        let reserved = &record.reserved;
+        let reservation = reserved.reservation;
+        CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
+            store_incarnation: self.store_incarnation,
+            timeline: reservation.pass_key.timeline(),
+            generation: reservation.pass_key.generation(),
+            profile_digest: reservation.profile_digest,
+            selected_head_digest: input.candidate.candidate_head_digest,
+            roots: CommunityNativeNodeReferencesV1::from_references(input.graph_roots),
+            graph_counts: input.candidate.graph_counts,
+            evidence_not_after_micros: reserved.generation_horizon_micros,
+        })
+        .map(|root| root.digest())
+        .ok()
     }
 
     /// The counts a pass's Seal compares against, read under the guard.
@@ -481,7 +562,7 @@ impl MemoryCommunityDomainV1 {
             ),
             trace_rows: record.reserved.trace_rows,
             graph,
-            keys: self.live_keys(),
+            trace_keys_provisioned: record.reserved.trace_cohorts.is_some(),
         }
     }
 
@@ -520,6 +601,24 @@ impl MemoryCommunityDomainV1 {
             _ => Err(Error::InvalidBinding),
         }
     }
+}
+
+/// The member's revision node is a `StateRevision` committing to a CSR1 that
+/// names the member.
+fn owns_root(member: &CommunitySealRetainedV1<'_>) -> bool {
+    let node = member.revision_node.as_input();
+    let committed = CommunityContentReferenceV1 {
+        record_magic: *b"CSR1",
+        logical_digest: private_digest(b"PiglorOS.Community.CSR1.v1", &[member.revision]),
+    };
+    CommunityStateRevisionV1::from_canonical_cbor(member.revision).is_ok_and(|revision| {
+        let facts = [
+            node.kind == CommunityNativeNodeKindV1::StateRevision,
+            node.content == committed,
+            revision.as_input().member_binding_digest == member.member_binding_digest,
+        ];
+        facts.iter().all(|fact| *fact)
+    })
 }
 
 /// Build the CPD1 and the CPS1 over the admitted annotations.

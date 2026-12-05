@@ -27,7 +27,9 @@ use zeroize::Zeroizing;
 pub use failure::{
     CommunityObservedFailureV1, CommunityPassAbortFailureInputV1, CommunityPassAbortFailureV1,
 };
+pub(super) use failure::{GUEST_DECLARED_FAILURE, REASON_ONE_CODES, REASON_TWO_CODES};
 pub use failure_abort::{CommunityPassAbortFailureCallV1, CommunityPassAbortScopeV1};
+pub(super) use operator::decision_row;
 pub use operator::{CommunityPassAbortCallV1, CommunityPassAbortReceiptV1};
 
 use super::memory_domain::MemoryCommunityDomainV1;

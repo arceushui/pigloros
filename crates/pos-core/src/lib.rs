@@ -23,6 +23,7 @@ pub mod community_lifecycle;
 pub mod composition_fallback;
 pub mod consent;
 pub mod consent_authority;
+pub mod consent_policy;
 pub mod counterfactual_dependency;
 pub mod counterfactual_store;
 pub mod crypto;
@@ -64,7 +65,7 @@ pub mod manifest_plugin_roster;
 pub mod manifest_roster_comparison;
 pub mod output_policy;
 #[cfg(any(test, feature = "test-support"))]
-pub mod owner_consent_v2_permit;
+pub mod owner_consent_permit;
 pub mod owntracks_enrollment;
 pub mod owntracks_ingress;
 pub mod pipeline;
@@ -403,16 +404,17 @@ pub use composition_fallback::{
 pub use consent::{
     is_consent_event_type, is_consent_sensitive_event_type, is_subject_controlled_event_type,
     required_modality_for_event, ConsentAppendPermit, ConsentAuthority, ConsentCapabilityToken,
-    ConsentCodecError, ConsentError, ConsentGate, ConsentGrantedV1, ConsentRevocationFoldListener,
-    ConsentRevocationReservation, ConsentRevokedV1, FieldStateV1, OwnerConsentV2PermitV1,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1, HOST_CONSENT_CLOSED_EVENT_TYPE,
-    MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION, MODALITY_MODEL_FIT,
-    MODALITY_PERSONA,
+    ConsentCodecError, ConsentError, ConsentGate, ConsentGrantedV1, ConsentHistoryEntry,
+    ConsentRevocationFoldListener, ConsentRevocationReservation, ConsentRevokedV1, FieldStateV1,
+    OwnerConsentPermitV1, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    HOST_CONSENT_CLOSED_EVENT_TYPE, MAX_CONSENT_HISTORY_EVENTS, MODALITY_EXPORT, MODALITY_LOCATION,
+    MODALITY_MODEL_FIT, MODALITY_PERSONA,
 };
 pub use consent_authority::{
     ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1,
 };
+pub use consent_policy::ConsentGrantPolicyV1;
 pub use counterfactual_dependency::{
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
     CounterfactualDependencyRecordingPortV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
@@ -445,17 +447,18 @@ pub use erasure::{
     inspect_artifact_registration_graph_v1, local_erasure_body_digest_v1,
     local_erasure_bundle_signing_message_v1, local_erasure_coordinator_v1,
     local_erasure_executor_version_v1, local_erasure_export_recipient_v1,
-    local_erasure_fork_admission_v1, local_erasure_fork_scope_v1, local_erasure_host_timeline_v1,
-    local_erasure_id_v1, local_erasure_key_digest_v1, local_erasure_owner_ref_v1,
-    local_erasure_receipt_body_reference_v1, local_erasure_receipt_body_v1,
-    local_erasure_replica_id_v1, local_erasure_replica_set_v1, local_erasure_request_v1,
-    local_erasure_requester_v1, local_erasure_signature_message_v1, local_erasure_signer_key_id_v1,
-    local_erasure_store_target_v1, local_erasure_subject_v1, local_erasure_timeline_payload_v1,
-    prepare_artifact_registration_batch_v1, selected_obligations_reference,
-    validate_artifact_registration_catalog_graph_v1, AdapterArtifactRegistrationErrorV1,
-    ArtifactChildEdgeV1, ArtifactClaimInputV1, ArtifactDataClassV1,
-    ArtifactDestructionDispositionV1, ArtifactKeyDependencyV1, ArtifactOptionalityV1,
-    ArtifactRedactionStateV1, ArtifactRegistrationCatalogRowV1,
+    local_erasure_fork_admission_v1, local_erasure_fork_scope_v1,
+    local_erasure_gateway_revision_keys_v1, local_erasure_gateway_revisions_target_v1,
+    local_erasure_host_timeline_v1, local_erasure_id_v1, local_erasure_key_digest_v1,
+    local_erasure_owner_ref_v1, local_erasure_receipt_body_reference_v1,
+    local_erasure_receipt_body_v1, local_erasure_replica_id_v1, local_erasure_replica_set_v1,
+    local_erasure_request_v1, local_erasure_requester_v1, local_erasure_signature_message_v1,
+    local_erasure_signer_key_id_v1, local_erasure_store_target_v1, local_erasure_subject_v1,
+    local_erasure_timeline_payload_v1, prepare_artifact_registration_batch_v1,
+    selected_obligations_reference, validate_artifact_registration_catalog_graph_v1,
+    AdapterArtifactRegistrationErrorV1, ArtifactChildEdgeV1, ArtifactClaimInputV1,
+    ArtifactDataClassV1, ArtifactDestructionDispositionV1, ArtifactKeyDependencyV1,
+    ArtifactOptionalityV1, ArtifactRedactionStateV1, ArtifactRegistrationCatalogRowV1,
     ArtifactRegistrationCommitOutcomeV1, ArtifactRegistrationErrorV1, ArtifactRegistrationFieldsV1,
     ArtifactRegistrationGraphErrorV1, ArtifactRegistrationGraphNodeV1,
     ArtifactRegistrationGraphSummaryV1, ArtifactRegistrationInputV1,
@@ -507,18 +510,18 @@ pub use erasure::{
     EvaluatedArtifactClaimV1, LocalErasureAdmissionV1, LocalErasureArtifactDispositionV1,
     LocalErasureAuthorizationV1, LocalErasureBundleSignatureV1, LocalErasureBundleV1,
     LocalErasureCacheGenerationV1, LocalErasureClassificationV1, LocalErasureDisclosureV1,
-    LocalErasureExecutionBindingV1, LocalErasureIdempotencyV1, LocalErasureLineageRuleV1,
-    LocalErasureNegativeResultV1, LocalErasureOwnerResultV1, LocalErasureOwnerRowV1,
-    LocalErasurePolicyV1, LocalErasureRecipientExportWithdrawalV1, LocalErasureRedactionV1,
-    LocalErasureRejectionV1, LocalErasureReplicaPurgeV1, LocalErasureSelectorV1,
-    LocalErasureSignaturePurposeV1, LocalErasureSignatureV1, LocalErasureSignerIdentityV1,
-    LocalErasureTrustAnchorV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1,
-    PreparedArtifactRegistrationBatchV1, PreparedArtifactRegistrationRecordV1,
-    PreparedErasureCasV1, PreparedErasureForkAdmissionV1, PreparedErasureForkBatchV1,
-    PreparedErasureRecoveryErrorV1, PreparedLocalOwnerEffectV1, RecipientExportPublicationRowV1,
-    RecipientExportWithdrawalBindingV1, RecipientExportWithdrawalRowV1,
-    RecipientExportWithdrawalStateV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, ReproManifestArtifactRegistrationErrorV1,
+    LocalErasureExecutionBindingV1, LocalErasureGatewayRevisionsV1, LocalErasureIdempotencyV1,
+    LocalErasureLineageRuleV1, LocalErasureNegativeResultV1, LocalErasureOwnerResultV1,
+    LocalErasureOwnerRowV1, LocalErasurePolicyV1, LocalErasureRecipientExportWithdrawalV1,
+    LocalErasureRedactionV1, LocalErasureRejectionV1, LocalErasureReplicaPurgeV1,
+    LocalErasureSelectorV1, LocalErasureSignaturePurposeV1, LocalErasureSignatureV1,
+    LocalErasureSignerIdentityV1, LocalErasureTrustAnchorV1, LocalOwnerEffectV1,
+    LocalOwnerResultBindingV1, PreparedArtifactRegistrationBatchV1,
+    PreparedArtifactRegistrationRecordV1, PreparedErasureCasV1, PreparedErasureForkAdmissionV1,
+    PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1, PreparedLocalOwnerEffectV1,
+    RecipientExportPublicationRowV1, RecipientExportWithdrawalBindingV1,
+    RecipientExportWithdrawalRowV1, RecipientExportWithdrawalStateV1, RegisteredArtifactV1,
+    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, ReproManifestArtifactRegistrationErrorV1,
     ReproManifestRootRegistrationInputV1, StoredErasureManifestV1,
     ERASURE_ACKNOWLEDGEMENT_PROVENANCE_TAG_V1, ERASURE_ADMINISTRATIVE_RESOLUTION_TAG_V1,
     ERASURE_ATTEMPT_OUTCOME_TAG_V1, ERASURE_AUTHORIZATION_REJECTION_TAG_V1,
@@ -660,12 +663,13 @@ pub use gateway_mode_binding::{
     GatewayModeProfileRefV1, GatewayModeRotationPermitV1, MAX_GATEWAY_MODE_PROFILE_ID_BYTES,
 };
 pub use gateway_revision::{
-    admit_gateway_revision_v1, gateway_revision_mode_v1, replay_gateway_revision_v1,
+    admit_gateway_revision_v1, ensure_gateway_revision_capacity_v1,
+    gateway_revision_erasure_keys_v1, gateway_revision_mode_v1, replay_gateway_revision_v1,
     GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
     GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1,
     GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionRecordV1,
     GatewayRevisionStateV1, GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
-    MAX_GATEWAY_REVISION_CONTENT_BYTES,
+    GATEWAY_REVISION_ERASURE_MAX_V1, MAX_GATEWAY_REVISION_CONTENT_BYTES,
 };
 pub use geo_access::{is_geographic_event_type, GEOGRAPHIC_CELL_EVENT_TYPE, GEOGRAPHIC_EVENT_TYPE};
 pub use geo_admission::{GeoLocationAdmissionFenceV1, GEO_LOCATION_V1_RESOLUTION};

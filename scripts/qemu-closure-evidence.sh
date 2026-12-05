@@ -17,6 +17,7 @@ provenance_files=(
   scripts/check_qemu_closure_evidence.py
   scripts/qemu-closure-evidence.sh
   scripts/qemu_qmp_query_kvm.py
+  scripts/qemu_timeout_proof.py
   deploy/nixos/flake.nix
   deploy/nixos/flake.lock
   deploy/nixos/modules/mountfsd-activation.nix
@@ -28,6 +29,7 @@ provenance_files=(
   deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt
   deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key
   deploy/sysctl.d/60-piglor-sandbox.conf
+  crates/pos-conformance/tests/vectors/provider-cases-v1.json
 )
 
 usage() {

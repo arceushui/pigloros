@@ -15,26 +15,35 @@ use pos_core::community_lifecycle::{
     CommunityReservationInputV1, CommunityReservationV1, CommunitySealedResultInputV1,
     CommunitySealedResultV1, CommunitySharedCountsV1, CommunityTypedInputRefV1 as Typed,
     COMMUNITY_CONTROL_OPERATIONS_V1, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1,
-    COMMUNITY_MAXIMUM_ROSTER_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
+    COMMUNITY_MAXIMUM_ROSTER_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
     MAX_COMMUNITY_EXPANDED_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1,
+};
+use pos_core::community_lifecycle::{
+    CommunityContentReferenceV1, CommunityGraphRootInputV1, CommunityGraphRootV1,
+    CommunityInputIndexV1, CommunityNativeNodeInputV1, CommunityNativeNodeKindV1 as NodeKind,
+    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityStateProducerV1,
+    CommunityStateRevisionInputV1, CommunityStateRevisionV1,
 };
 use pos_core::store::EventStore;
 use pos_core::{
-    AuthorityTrustRootSealV1, ErasureContainmentGateV1, Hash, TimelineId, TimelineMeta,
+    AuthorityTrustRootSealV1, ErasureContainmentGateV1, Hash, RecordedDependencyClassV1,
+    TimelineId, TimelineMeta,
 };
 use ulid::Ulid;
 
 use super::super::erasure_budget::CommunityPendingReservationV1;
+use super::super::pass_planner::CommunityPassReadPortV1;
 use super::super::pass_record::{
     CommunityPassMemberDigestsV1, CommunityPassRecordV1, CommunityPassStatusV1,
-    CommunityReservedPassV1,
+    CommunityReservedPassV1, CommunityTraceCohortsV1,
 };
 use super::super::pass_state::{CommunityGenerationCountsV1, CommunityPassStateV1};
+use super::super::private_hash::private_digest;
 use super::super::vault::VaultKeyV1;
 use super::{
     CommunityAnnotationPlanV1, CommunitySealCandidateV1, CommunitySealInputV1,
-    CommunitySealInvocationV1, CommunityStagedSealV1, SealRoom,
+    CommunitySealInvocationV1, CommunitySealRetainedV1 as Retained, CommunityStagedSealV1,
+    SealRoom,
 };
 use crate::community::MemoryCommunityDomainV1;
 use crate::memory::MemoryStore;
@@ -60,6 +69,38 @@ static STEPS: [Hash; 2] = [hash(0x71), hash(0x72)];
 static REVISIONS: [Hash; 1] = [hash(0x72)];
 static PROGRESS: [Hash; 1] = [hash(0x73)];
 static REQUIRED: [Hash; 2] = [hash(0x74), hash(0x75)];
+/// The CGR1 roots of the two due members.
+static ROOTS: [Reference; 2] = [root(0), root(1)];
+
+const fn root(member: u8) -> Reference {
+    Reference {
+        store_incarnation: INCARNATION,
+        producer_ordinal: 1_000,
+        node_ordinal: 17 + 32 * member as u32,
+        node_digest: hash(0xc0 + member),
+    }
+}
+
+/// The CGR1 digest of `roots` under the pass record and the candidate, or
+/// zero for roots that are not a CGR1.
+fn root_digest(roots: &[Reference], candidate: &CommunitySealCandidateV1<'_>) -> Hash {
+    CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
+        store_incarnation: INCARNATION,
+        timeline: id(),
+        generation: GENERATION,
+        profile_digest: hash(83),
+        selected_head_digest: candidate.candidate_head_digest,
+        roots: CommunityNativeNodeReferencesV1::from_references(roots),
+        graph_counts: candidate.graph_counts,
+        evidence_not_after_micros: 10_000,
+    })
+    .map_or_else(|_| Hash::zero(), |root| root.digest())
+}
+
+/// Point the candidate's CGR1 digest at the call's own roots.
+fn rebind(call: &mut CommunitySealInputV1<'_>) {
+    call.candidate.graph_root_digest = root_digest(call.graph_roots, &call.candidate);
+}
 
 const fn counts(base: u64) -> CommunitySharedCountsV1 {
     CommunitySharedCountsV1 {
@@ -111,6 +152,7 @@ fn pass_state(operations: u64) -> CommunityPassStateV1 {
             artifact_bytes: 6,
         },
         closure: std::collections::BTreeSet::new(),
+        registrations: std::collections::BTreeSet::new(),
         observations: BTreeMap::new(),
         scope_rows: BTreeMap::new(),
         generations: BTreeMap::from([(
@@ -154,6 +196,12 @@ fn record(trace_rows: u64) -> Result<CommunityPassRecordV1, Error> {
             members: vec![member(1), member(2)],
             metadata_key: [0x90; 16],
             failure_cohort_key: [0x91; 16],
+            trace_cohorts: Some(CommunityTraceCohortsV1 {
+                presentation_key: [0x92; 16],
+                annotation_key: None,
+                horizon_micros: HORIZON,
+            }),
+            key_demand: 0,
             generation_horizon_micros: 10_000,
             outcome_horizon_micros: HORIZON,
         },
@@ -183,7 +231,7 @@ fn candidate() -> CommunitySealCandidateV1<'static> {
         new_revision_digests: Digests::from_digests(&REVISIONS),
         new_member_progress_digests: Digests::from_digests(&PROGRESS),
         candidate_head_digest: hash(0x62),
-        graph_root_digest: hash(0x64),
+        graph_root_digest: Hash::zero(),
         factual_binding: None,
         required_node_digests: Digests::from_digests(&REQUIRED),
         additions: counts(1_000),
@@ -193,7 +241,7 @@ fn candidate() -> CommunitySealCandidateV1<'static> {
 
 const fn graph_counts() -> CommunityGraphCountsV1 {
     CommunityGraphCountsV1 {
-        registrations: 1,
+        registrations: 4,
         edges: 2,
         keys: 3,
         maximum_depth: 4,
@@ -203,12 +251,16 @@ const fn graph_counts() -> CommunityGraphCountsV1 {
 }
 
 fn input(invocations: Vec<CommunitySealInvocationV1<'_>>) -> CommunitySealInputV1<'_> {
-    CommunitySealInputV1 {
+    let mut call = CommunitySealInputV1 {
         timeline: id(),
         reservation_operation_id: OPERATION,
         candidate: candidate(),
         invocations,
-    }
+        retained: &[],
+        graph_roots: &ROOTS,
+    };
+    rebind(&mut call);
+    call
 }
 
 const fn native(producer: u64) -> Reference {
@@ -302,6 +354,7 @@ fn a_replayed_seal_is_the_same_result_and_a_different_one_conflicts() -> TestRes
     let digest = original.sealed().result_digest;
     let mut other = input(Vec::new());
     other.candidate.candidate_head_digest = hash(0x66);
+    rebind(&mut other);
     let different = seal(&domain, &other)?;
     domain.apply_seal(&SEAL, &original)?;
     let replay = seal(&domain, &input(Vec::new()))?;
@@ -616,10 +669,10 @@ fn the_dependency_bundle_and_the_reservation_must_be_valid() -> TestResult {
         seal(&domain, &no_nodes),
         Err(Error::BoundsExceeded)
     ));
-    let mut no_head = input(Vec::new());
-    no_head.candidate.candidate_head_digest = Hash::zero();
+    let mut no_vector = input(Vec::new());
+    no_vector.candidate.event_draft_vector_digest = Hash::zero();
     assert!(matches!(
-        seal(&domain, &no_head),
+        seal(&domain, &no_vector),
         Err(Error::InvalidBinding)
     ));
     domain
@@ -634,13 +687,10 @@ fn the_dependency_bundle_and_the_reservation_must_be_valid() -> TestResult {
 }
 
 #[test]
-fn a_trace_needs_one_more_live_key() -> TestResult {
+fn a_trace_is_admitted_only_when_its_keys_were_provisioned() -> TestResult {
     let inputs = refs(11..13);
     let records = Records::stage(&context(1)?, &[item(&inputs)])?.ok_or("records")?;
-    for (keys, fits) in [
-        (COMMUNITY_MAXIMUM_STORE_KEYS_V1 - 1, true),
-        (COMMUNITY_MAXIMUM_STORE_KEYS_V1, false),
-    ] {
+    for provisioned in [true, false] {
         let room = SealRoom {
             prior: counts(100),
             materialization: counts(10),
@@ -648,9 +698,9 @@ fn a_trace_needs_one_more_live_key() -> TestResult {
             operations: 0,
             trace_rows: 2,
             graph: graph_counts(),
-            keys,
+            trace_keys_provisioned: provisioned,
         };
-        assert_eq!(room.admits(counts(1_000), &records), fits);
+        assert_eq!(room.admits(counts(1_000), &records), provisioned);
     }
     Ok(())
 }
@@ -667,6 +717,7 @@ fn the_trace_closure_must_fit_the_graph_maxima() -> TestResult {
     ] {
         let mut call = input(vec![invocation(1, vec![item(&inputs)])?]);
         call.candidate.graph_counts.edges = edges;
+        rebind(&mut call);
         let staged = seal(&domain, &call)?;
         assert_eq!(staged.sealed().trace_root.is_some(), retained);
     }
@@ -703,7 +754,7 @@ fn expected_digests(
     let bundle = CommunityDependencyBundleV1::new(CommunityDependencyBundleInputV1 {
         pass_key: reservation.pass_key,
         native_producer_ordinal: reservation.native_producer_ordinal,
-        graph_root_digest: hash(0x64),
+        graph_root_digest: input(Vec::new()).candidate.graph_root_digest,
         factual_binding: None,
         required_node_digests: Digests::from_digests(&REQUIRED),
         optional_evidence_roots: CommunityEvidenceRootsV1 {
@@ -884,6 +935,30 @@ fn an_invocation_context_must_match_the_pass() -> TestResult {
 }
 
 #[test]
+fn an_annotation_context_is_bound_by_the_trace_horizon() -> TestResult {
+    let mut domain = domain(1)?;
+    domain
+        .pass_records
+        .entry((id(), OPERATION))
+        .and_modify(|record| {
+            record.reserved.trace_cohorts = Some(CommunityTraceCohortsV1 {
+                presentation_key: [0x92; 16],
+                annotation_key: None,
+                horizon_micros: HORIZON - 1,
+            });
+        });
+    let inputs = refs(11..13);
+    let at = |horizon: u64| -> Result<bool, Error> {
+        let mut call = invocation(1, vec![item(&inputs)])?;
+        call.context.evidence_not_after_micros = horizon;
+        Ok(seal(&domain, &input(vec![call])).is_ok())
+    };
+    assert!(!at(HORIZON)?);
+    assert!(at(HORIZON - 1)?);
+    Ok(())
+}
+
+#[test]
 fn the_invocations_must_be_in_roster_order() -> TestResult {
     let domain = domain(1)?;
     for members in [[2, 1], [1, 1]] {
@@ -986,11 +1061,236 @@ fn provisioned_key(byte: u8) -> Result<VaultKeyV1, Error> {
 }
 
 #[test]
-fn the_room_reads_the_store_wide_live_key_count() -> TestResult {
+fn the_room_reads_whether_the_trace_cohort_key_was_provisioned() -> TestResult {
     let mut domain = domain(1)?;
+    let cohorts = CommunityTraceCohortsV1 {
+        presentation_key: [0x92; 16],
+        annotation_key: Some([0x93; 16]),
+        horizon_micros: HORIZON,
+    };
+    for trace in [Some(cohorts), None] {
+        domain
+            .pass_records
+            .entry((id(), OPERATION))
+            .and_modify(|record| record.reserved.trace_cohorts = trace);
+        let record = domain.pass_record(id(), OPERATION).ok_or("record")?;
+        assert_eq!(
+            domain
+                .seal_room(record, graph_counts())
+                .trace_keys_provisioned,
+            trace.is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unprovisioned_trace_cohort_omits_every_annotation() -> TestResult {
+    let mut domain = domain(1)?;
+    domain
+        .pass_records
+        .entry((id(), OPERATION))
+        .and_modify(|record| record.reserved.trace_cohorts = None);
+    let inputs = refs(11..13);
+    let staged = seal(&domain, &input(vec![invocation(1, vec![item(&inputs)])?]))?;
+    assert!(staged.sealed().trace_root.is_none());
+    assert!(staged.sealed().omissions[0] == only(Omission::AnnotationBudget));
+    Ok(())
+}
+
+#[test]
+fn a_seal_replays_after_the_live_key_count_grows() -> TestResult {
+    let mut domain = domain(1)?;
+    let inputs = refs(11..13);
+    let call = input(vec![invocation(1, vec![item(&inputs)])?]);
+    let original = seal(&domain, &call)?;
+    assert!(original.sealed().trace_root.is_some());
+    domain.apply_seal(&SEAL, &original)?;
+    let live = domain.live_keys();
     domain.keys.insert([0x40; 16], provisioned_key(0x40)?);
     domain.keys.insert([0x41; 16], provisioned_key(0x41)?);
-    let record = domain.pass_record(id(), OPERATION).ok_or("record")?;
-    assert_eq!(domain.seal_room(record, graph_counts()).keys, 2);
+    assert_eq!(domain.live_keys(), live + 2);
+    let replay = seal(&domain, &call)?;
+    assert_eq!(
+        replay.sealed().result_digest,
+        original.sealed().result_digest
+    );
+    Ok(())
+}
+
+const CSR1_DOMAIN: &[u8] = b"PiglorOS.Community.CSR1.v1";
+
+fn csr1(member: u8) -> Result<Vec<u8>, Error> {
+    CommunityStateRevisionV1::new(CommunityStateRevisionInputV1 {
+        producer_origin: CommunityStateProducerV1::Pass(pass_key()?),
+        member_binding_digest: hash(member),
+        predecessor_revision_digest: Some(hash(0x50)),
+        state_content_digest: hash(0x51),
+        producer_digest: hash(0x52),
+        protected_owner_binding_digest: hash(0x53),
+        evidence_not_after_micros: HORIZON,
+    })
+    .map(|revision| revision.to_canonical_cbor().to_vec())
+}
+
+fn node(
+    ordinal: u32,
+    kind: NodeKind,
+    content: Hash,
+) -> Result<CommunityNativeNodeV1<'static>, Error> {
+    CommunityNativeNodeV1::new(CommunityNativeNodeInputV1 {
+        store_incarnation: INCARNATION,
+        timeline: id(),
+        generation: GENERATION,
+        producer_ordinal: 1_001,
+        node_ordinal: ordinal,
+        kind,
+        content: CommunityContentReferenceV1 {
+            record_magic: *b"CSR1",
+            logical_digest: content,
+        },
+        dependency_class: RecordedDependencyClassV1::EndogenousRecomputed,
+        input_index: CommunityInputIndexV1::Empty,
+        scope_binding_digest: hash(6),
+        authorization_digest: hash(7),
+        provenance_digest: hash(8),
+        evidence_not_after_micros: HORIZON,
+    })
+}
+
+/// A CSR1 naming `member` and the revision node over it.
+fn revision(member: u8, ordinal: u32) -> Result<(Vec<u8>, CommunityNativeNodeV1<'static>), Error> {
+    csr1(member).and_then(|bytes| {
+        node(
+            ordinal,
+            NodeKind::StateRevision,
+            private_digest(CSR1_DOMAIN, &[&bytes]),
+        )
+        .map(|node| (bytes, node))
+    })
+}
+
+/// The retained member `head` over a revision node and its CSR1.
+fn kept<'a>(
+    head: u8,
+    revision: &'a [u8],
+    node: &'a CommunityNativeNodeV1<'static>,
+) -> Retained<'a> {
+    Retained {
+        member_binding_digest: hash(head),
+        revision_node: node,
+        revision,
+    }
+}
+
+/// The two due roots and the retained members' roots, in native order.
+fn roots_of(retained: &[Retained<'_>]) -> Vec<Reference> {
+    let mut roots = ROOTS.to_vec();
+    roots.extend(
+        retained
+            .iter()
+            .map(|member| member.revision_node.reference()),
+    );
+    roots.sort();
+    roots
+}
+
+/// A call over `retained` and `roots`, bound to its own CGR1.
+fn over<'a>(retained: &'a [Retained<'a>], roots: &'a [Reference]) -> CommunitySealInputV1<'a> {
+    let mut call = input(Vec::new());
+    call.retained = retained;
+    call.graph_roots = roots;
+    rebind(&mut call);
+    call
+}
+
+fn seals(call: &CommunitySealInputV1<'_>) -> bool {
+    domain(1).is_ok_and(|domain| seal(&domain, call).is_ok())
+}
+
+fn refuses(call: &CommunitySealInputV1<'_>) -> bool {
+    domain(1).is_ok_and(|domain| matches!(seal(&domain, call), Err(Error::InvalidBinding)))
+}
+
+const fn extra_root() -> Reference {
+    Reference {
+        producer_ordinal: 1_002,
+        node_ordinal: 0,
+        node_digest: hash(0xc9),
+        ..root(0)
+    }
+}
+
+#[test]
+fn retained_members_that_own_their_roots_seal() -> TestResult {
+    let (three, node_three) = revision(3, 1)?;
+    let (four, node_four) = revision(4, 2)?;
+    let one = [kept(3, &three, &node_three)];
+    assert!(seals(&over(&one, &roots_of(&one))));
+    let two = [kept(3, &three, &node_three), kept(4, &four, &node_four)];
+    assert!(seals(&over(&two, &roots_of(&two))));
+    Ok(())
+}
+
+#[test]
+fn the_revision_node_must_be_a_state_revision_committing_to_the_csr1() -> TestResult {
+    let (bytes, _) = revision(3, 1)?;
+    let digest = private_digest(CSR1_DOMAIN, &[&bytes]);
+    let other_kind = node(1, NodeKind::HostProgress, digest)?;
+    let other_content = node(1, NodeKind::StateRevision, hash(9))?;
+    let state = node(1, NodeKind::StateRevision, digest)?;
+    let kind = [kept(3, &bytes, &other_kind)];
+    assert!(refuses(&over(&kind, &roots_of(&kind))));
+    let content = [kept(3, &bytes, &other_content)];
+    assert!(refuses(&over(&content, &roots_of(&content))));
+    let junk = [kept(3, b"junk", &state)];
+    assert!(refuses(&over(&junk, &roots_of(&junk))));
+    Ok(())
+}
+
+#[test]
+fn the_csr1_must_name_the_retained_member() -> TestResult {
+    let (bytes, node) = revision(9, 1)?;
+    let wrong = [kept(3, &bytes, &node)];
+    assert!(refuses(&over(&wrong, &roots_of(&wrong))));
+    Ok(())
+}
+
+#[test]
+fn retained_members_ascend_and_are_not_due() -> TestResult {
+    let (three, node_three) = revision(3, 1)?;
+    let (again, node_again) = revision(3, 2)?;
+    let (four, node_four) = revision(4, 3)?;
+    let (due, node_due) = revision(1, 4)?;
+    let equal = [kept(3, &three, &node_three), kept(3, &again, &node_again)];
+    assert!(refuses(&over(&equal, &roots_of(&equal))));
+    let descending = [kept(4, &four, &node_four), kept(3, &three, &node_three)];
+    assert!(refuses(&over(&descending, &roots_of(&descending))));
+    let named_due = [kept(1, &due, &node_due)];
+    assert!(refuses(&over(&named_due, &roots_of(&named_due))));
+    Ok(())
+}
+
+#[test]
+fn the_roots_cover_the_roster_and_hash_to_the_cgr1() -> TestResult {
+    let (bytes, node) = revision(3, 1)?;
+    let one = [kept(3, &bytes, &node)];
+    let mut extra = roots_of(&one);
+    extra.push(extra_root());
+    assert!(refuses(&over(&one, &extra)));
+    let mut missing = ROOTS.to_vec();
+    missing.push(extra_root());
+    assert!(refuses(&over(&one, &missing)));
+    let roots = roots_of(&one);
+    let mut wrong_digest = over(&one, &roots);
+    wrong_digest.candidate.graph_root_digest = hash(0x64);
+    assert!(refuses(&wrong_digest));
+    let mut unordered = roots.clone();
+    unordered.reverse();
+    assert!(refuses(&over(&one, &unordered)));
+    let mut no_head = over(&one, &roots);
+    no_head.candidate.candidate_head_digest = Hash::zero();
+    rebind(&mut no_head);
+    assert!(refuses(&no_head));
     Ok(())
 }

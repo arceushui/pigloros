@@ -53,8 +53,9 @@
 //! Schema validation at the qualified open also checks the exact shapes of
 //! the ADR-137 objects that only a writable open creates: the
 //! `gateway_consent_lease` table, the `consent_revocation_journal` table, its
-//! single-`Pending` index and `idx_events_entity_type`. The store is never
-//! initialized, so a store without them fails closed.
+//! single-`Pending` index, `idx_events_entity_type`, the
+//! `subject_data_append_receipts` table and the `subject_key_staging` table.
+//! The store is never initialized, so a store without them fails closed.
 
 use std::fmt;
 #[cfg(not(test))]
@@ -623,6 +624,8 @@ fn validate_and_attach(
         .finish_open(false, true)
         .and_then(|()| binding.store().validate_consent_revocation_journal_schema())
         .and_then(|()| binding.store().validate_gateway_consent_lease_schema())
+        .and_then(|()| binding.store().validate_subject_append_receipts_schema())
+        .and_then(|()| binding.store().validate_subject_key_staging_schema())
         .map_err(|_| OwnerStoreBindingErrorV1::Unavailable)
         .and_then(|()| {
             attach_owner_mode(binding.store())
@@ -1200,6 +1203,19 @@ mod tests {
             "DROP TABLE consent_revocation_journal",
             "DROP INDEX consent_revocation_single_pending",
             "DROP INDEX idx_events_entity_type",
+            "DROP INDEX idx_events_entity_type;
+             CREATE INDEX idx_events_entity_type ON events(timeline_id, entity_id)",
+            "DROP TABLE subject_data_append_receipts",
+            "DROP TABLE subject_data_append_receipts;
+             CREATE TABLE subject_data_append_receipts (
+                 operation_key BLOB NOT NULL PRIMARY KEY)",
+            "DROP TABLE subject_key_staging",
+            "DROP TABLE subject_key_staging;
+             CREATE TABLE subject_key_staging (
+                 owner_id TEXT NOT NULL,
+                 epoch INTEGER NOT NULL,
+                 store_file_id BLOB NOT NULL,
+                 PRIMARY KEY (owner_id, epoch))",
         ] {
             let fixture = installed_repaired(repair)?;
             assert_eq!(

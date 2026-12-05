@@ -3,11 +3,11 @@
 use std::{cell::OnceCell, rc::Rc, sync::Arc};
 
 use pos_core::{
-    ArtifactRegistrationCatalogRowV1, ErasureAuthoritySnapshotV1, ErasureAuthorityTimelineRowV1,
-    ErasureErrorV1, ErasureReferenceV1, ErasureRetryAdmissionV1, ErasureScopeCommitmentV1,
-    ErasureScopeExtensionV1, ErasureVerifiedInventoryV1, ErasureVerifiedStateV1, Hash,
-    KeyIdentityV1, KeyRegistryStateV1, OwnerIdV1, PersistedAuthorityV1,
-    RecipientExportPublicationRowV1, TimelineId,
+    ArtifactRegistrationCatalogRowV1, EntityId, ErasureAuthoritySnapshotV1,
+    ErasureAuthorityTimelineRowV1, ErasureErrorV1, ErasureReferenceV1, ErasureRetryAdmissionV1,
+    ErasureScopeCommitmentV1, ErasureScopeExtensionV1, ErasureVerifiedInventoryV1,
+    ErasureVerifiedStateV1, Hash, KeyIdentityV1, KeyRegistryStateV1, OwnerIdV1,
+    PersistedAuthorityV1, RecipientExportPublicationRowV1, TimelineId,
 };
 
 /// The committed ERSC1 of one request and its ERSE1 chain in ordinal order.
@@ -135,6 +135,15 @@ pub trait ErasureAuthorityReadViewV1: view_sealed::Sealed {
         &self,
         owner: &OwnerIdV1,
     ) -> Result<Vec<KeyIdentityV1>, ErasureViewListErrorV1>;
+
+    /// How many Preference and `OptionSpec` revision keys `actor` holds,
+    /// erased ones included.
+    ///
+    /// # Errors
+    /// [`ErasureViewListErrorV1::OverBound`] above
+    /// [`pos_core::GATEWAY_REVISION_ERASURE_MAX_V1`], otherwise a read
+    /// failure.
+    fn gateway_revision_count(&self, actor: EntityId) -> Result<usize, ErasureViewListErrorV1>;
 }
 
 /// The most rows one bounded view list returns: the ADR-060 V1
@@ -219,6 +228,13 @@ pub(crate) trait ErasureAuthorityStoreReadsV1 {
 
     /// The whole key registry, read once per view.
     fn key_registry(&self) -> Result<Option<KeyRegistryStateV1>, ErasureErrorV1>;
+
+    /// The revision keys `actor` holds, at most one more than
+    /// [`pos_core::GATEWAY_REVISION_ERASURE_MAX_V1`].
+    fn gateway_revision_keys(
+        &self,
+        actor: EntityId,
+    ) -> Result<Vec<pos_core::GatewayRevisionKeyV1>, ErasureViewListErrorV1>;
 }
 
 /// The reads of a view handed out of its host command: none.
@@ -274,6 +290,15 @@ impl ErasureAuthorityStoreReadsV1 for DetachedStoreReadsV1 {
 
     fn key_registry(&self) -> Result<Option<KeyRegistryStateV1>, ErasureErrorV1> {
         Err(ErasureErrorV1::ProvenanceMissing)
+    }
+
+    fn gateway_revision_keys(
+        &self,
+        _actor: EntityId,
+    ) -> Result<Vec<pos_core::GatewayRevisionKeyV1>, ErasureViewListErrorV1> {
+        Err(ErasureViewListErrorV1::Read(
+            ErasureErrorV1::ProvenanceMissing,
+        ))
     }
 }
 
@@ -444,13 +469,160 @@ impl ErasureAuthorityReadViewV1 for HostAuthorityViewV1<'_> {
                     .ok_or(ErasureViewListErrorV1::OverBound)
             })
     }
+
+    fn gateway_revision_count(&self, actor: EntityId) -> Result<usize, ErasureViewListErrorV1> {
+        self.reads.gateway_revision_keys(actor).and_then(|keys| {
+            (keys.len() <= pos_core::GATEWAY_REVISION_ERASURE_MAX_V1)
+                .then_some(keys.len())
+                .ok_or(ErasureViewListErrorV1::OverBound)
+        })
+    }
+}
+
+/// Store reads that hold a fixed number of revision keys for every actor.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod revision_reads {
+    use super::*;
+    use pos_core::{
+        ErasureAuthoritySnapshotV1, ErasurePersistenceInventorySnapshotV1, GatewayRevisionKeyV1,
+        GatewayRevisionKindV1,
+    };
+
+    /// Reads that answer `.0` revision keys and nothing else.
+    pub struct RevisionReadsV1(pub usize);
+
+    impl ErasureAuthorityStoreReadsV1 for RevisionReadsV1 {
+        fn retained_object(&self, reference: ErasureReferenceV1) -> Option<Vec<u8>> {
+            DETACHED.retained_object(reference)
+        }
+
+        fn local_principal_authority(&self, grant: Hash) -> Option<PersistedAuthorityV1> {
+            DETACHED.local_principal_authority(grant)
+        }
+
+        fn recorded_scope(
+            &self,
+            request: ErasureReferenceV1,
+        ) -> Result<Option<ErasureRecordedScopeV1>, ErasureErrorV1> {
+            DETACHED.recorded_scope(request)
+        }
+
+        fn active_attempt(
+            &self,
+            request: ErasureReferenceV1,
+        ) -> Result<Option<ErasureRetryAdmissionV1>, ErasureErrorV1> {
+            DETACHED.active_attempt(request)
+        }
+
+        fn frozen_trust(
+            &self,
+            request: ErasureReferenceV1,
+        ) -> Result<Option<ErasureReferenceV1>, ErasureErrorV1> {
+            DETACHED.frozen_trust(request)
+        }
+
+        fn artifact_registrations(
+            &self,
+            timeline: TimelineId,
+        ) -> Result<Vec<ArtifactRegistrationCatalogRowV1>, ErasureViewListErrorV1> {
+            DETACHED.artifact_registrations(timeline)
+        }
+
+        fn recipient_export_publications(
+            &self,
+            timelines: &[TimelineId],
+        ) -> Result<Vec<RecipientExportPublicationRowV1>, ErasureViewListErrorV1> {
+            DETACHED.recipient_export_publications(timelines)
+        }
+
+        fn key_registry(&self) -> Result<Option<KeyRegistryStateV1>, ErasureErrorV1> {
+            DETACHED.key_registry()
+        }
+
+        fn gateway_revision_keys(
+            &self,
+            _actor: EntityId,
+        ) -> Result<Vec<GatewayRevisionKeyV1>, ErasureViewListErrorV1> {
+            Ok((1..=u64::try_from(self.0).unwrap_or(u64::MAX))
+                .filter_map(std::num::NonZeroU64::new)
+                .map(|revision| {
+                    GatewayRevisionKeyV1::new(GatewayRevisionKindV1::Preference, [1; 16], revision)
+                })
+                .collect())
+        }
+    }
+
+    /// An empty-snapshot view over `reads`.
+    ///
+    /// # Errors
+    /// The closed error of the empty snapshot, which never occurs.
+    pub fn view_over(
+        reads: &RevisionReadsV1,
+    ) -> Result<impl ErasureAuthorityReadViewV1 + '_, ErasureErrorV1> {
+        ErasurePersistenceInventorySnapshotV1::new(Vec::new(), Vec::new(), 1)
+            .and_then(|inventory| {
+                ErasureAuthoritySnapshotV1::new(inventory, Vec::new(), None, Vec::new())
+            })
+            .map(|snapshot| {
+                HostAuthorityViewV1::attached(
+                    Rc::new(ErasureAuthoritySnapshotViewV1::new(snapshot, 1, None)),
+                    reads,
+                )
+            })
+    }
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::revision_reads::{view_over, RevisionReadsV1};
     use super::*;
     use pos_core::ArtifactRegistrationPersistenceErrorV1;
+
+    #[test]
+    fn the_revision_count_is_exact_up_to_the_bound_and_over_bound_above_it(
+    ) -> Result<(), ErasureErrorV1> {
+        let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
+        for held in [0, 1, pos_core::GATEWAY_REVISION_ERASURE_MAX_V1] {
+            let reads = RevisionReadsV1(held);
+            assert_eq!(view_over(&reads)?.gateway_revision_count(actor), Ok(held));
+        }
+        let reads = RevisionReadsV1(pos_core::GATEWAY_REVISION_ERASURE_MAX_V1 + 1);
+        assert_eq!(
+            view_over(&reads)?.gateway_revision_count(actor),
+            Err(ErasureViewListErrorV1::OverBound)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_detached_view_reads_nothing() {
+        let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
+        let timeline = TimelineId::from_ulid(ulid::Ulid::from_bytes([2; 16]));
+        assert!(matches!(
+            DETACHED.gateway_revision_keys(actor),
+            Err(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing
+            ))
+        ));
+        assert!(matches!(
+            DETACHED.artifact_registrations(timeline),
+            Err(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing
+            ))
+        ));
+        assert!(matches!(
+            DETACHED.recipient_export_publications(&[]),
+            Err(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing
+            ))
+        ));
+        assert!(matches!(
+            DETACHED.key_registry(),
+            Err(ErasureErrorV1::ProvenanceMissing)
+        ));
+    }
 
     #[test]
     fn only_an_over_bound_list_read_is_over_bound() {

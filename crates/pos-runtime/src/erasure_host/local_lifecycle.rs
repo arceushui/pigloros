@@ -27,7 +27,7 @@ use super::{
 };
 
 /// The record tags handled by the startup sweep.
-const SWEPT_TAGS: [&str; 6] = ["ELS1", "ELO1", "ELAD1", "ELCG1", "ELNEG1", "ELRP1"];
+const SWEPT_TAGS: [&str; 7] = ["ELS1", "ELO1", "ELAD1", "ELCG1", "ELNEG1", "ELRP1", "ELGR1"];
 
 /// The most objects one startup sweep reads and deletes per tag.
 const SWEEP_MAX: usize = 4_096;
@@ -65,6 +65,22 @@ impl ErasureCommandSenderV1<'_> {
                     .recorded_progress(&port, &port, request)
                     .map_err(map_erasure_error)
             })
+    }
+
+    /// The obligations frozen for `request`, in the obligation set's order,
+    /// `Ok(None)` before the request is submitted. A submitted request has a
+    /// manifest with no obligations yet, so it reads as an empty set until the
+    /// freeze. A read-only `test-support` seam over the verified progress.
+    ///
+    /// # Errors
+    /// As the verified progress read of the request.
+    #[cfg(feature = "test-support")]
+    pub fn frozen_obligations_for_test(
+        &mut self,
+        request: ErasureReferenceV1,
+    ) -> Result<Option<Vec<pos_core::ErasureObligationV1>>, ErasureHostErrorV1> {
+        self.recorded_local_progress(request)
+            .map(|progress| progress.map(|progress| progress.obligations))
     }
 
     /// The verified progress of a request with a manifest.
@@ -321,7 +337,7 @@ impl ErasureCommandSenderV1<'_> {
     /// The startup sweep of unreferenced erasure objects, or `None` when it
     /// was skipped.
     ///
-    /// It deletes at most 4,096 ELS1, ELO1, ELAD1, ELCG1, ELNEG1 and ELRP1
+    /// It deletes at most 4,096 ELS1, ELO1, ELAD1, ELCG1, ELNEG1, ELRP1 and ELGR1
     /// objects and keeps:
     /// - the purpose-2 ELS1 each receipt of every installed request names
     ///   as its signature;

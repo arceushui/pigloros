@@ -16,6 +16,7 @@ use std::path::Path;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 
+use crate::evaluator_protocol::EvaluationRequest;
 use crate::sandbox_provider_protocol::{
     Agr1, ExecuteAuthority, PartitionDescriptor, PartitionRole, PayloadDescriptor,
     RequestAuthority, SandboxArchitecture, SandboxExecuteRequest, SelfDigested, Verified,
@@ -23,8 +24,8 @@ use crate::sandbox_provider_protocol::{
 use crate::selector::installation::authority::AdmittedSelectorProvider;
 use crate::selector::installation::fixture::{
     admitted_state, admitted_state_with_arguments, admitted_state_with_limits, ddi_fixture,
-    materialize_state, provider_executable_path, ImageSigning, ProviderFixture, SyscallPolicy,
-    DEFAULT_LIMITS, RUNTIME_KEY_SEED,
+    execution_state, materialize_state, provider_executable_path, ImageSigning, ProviderFixture,
+    SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
 };
 use crate::selector::installation::{
     InstallationObjectKind, InstalledSelectorState, SANDBOX_ARTIFACT_ROOT,
@@ -496,6 +497,19 @@ impl StagedInstallation {
             .verify(signature, &key.verifying_key())
             .map_err(std::io::Error::other)
     }
+}
+
+/// The execution fixture's EVR1 and its admitted selector provider, held in
+/// memory: nothing is staged on disk and no root is needed.
+///
+/// # Errors
+/// Invalid fixture material.
+pub fn admitted_execution() -> Result<(EvaluationRequest, AdmittedSelectorProvider), Box<dyn Error>>
+{
+    let corpus = crate::selector_test_support::air_gapped_corpus()?;
+    let (evaluation, state) = execution_state(admitted_state()?, &corpus)?;
+    let admitted = state.authenticate_bootstrap()?.admit_provider()?;
+    Ok((evaluation, admitted))
 }
 
 #[cfg(target_os = "linux")]

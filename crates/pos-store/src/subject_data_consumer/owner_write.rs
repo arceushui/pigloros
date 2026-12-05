@@ -25,7 +25,7 @@
 //! (#1438).
 
 use pos_core::{
-    CanonicalBytes, EntityId, Event, EventId, KeyIdentityV1, KeyRegistryStateV1,
+    CanonicalBytes, EntityId, Event, EventId, Hash, KeyIdentityV1, KeyRecordV1, KeyRegistryStateV1,
     PreparedSubjectAppendAuthorizationV1, Signature, TimelineEventEnvelopeInputV1,
     TimelineEventEnvelopeV1, TimelineId,
 };
@@ -36,8 +36,8 @@ use pos_crypto::subject_data::{subject_data_public_header, SubjectDataV1};
 use pos_crypto::subject_key::SubjectKeyUseV1;
 
 use super::{
-    is_active_encryption_key, SubjectDataConsumerErrorV1, SubjectKeyringV1,
-    SubjectNonceReservationPortV1, UnlockedEpoch, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
+    SubjectDataConsumerErrorV1, SubjectKeyringV1, SubjectNonceReservationPortV1, UnlockedEpoch,
+    PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
 };
 use crate::owner_store_binding::QualifiedSqliteStoreV1;
 use crate::sqlite::owner_subject_append::{
@@ -108,7 +108,7 @@ pub fn append_owner_subject_field(
 ) -> Result<SubjectDataAppendOutcomeV1, SubjectDataConsumerErrorV1> {
     let subject = keys.subject;
     let identity = keys.key_identity(request.epoch);
-    let signing_identity = keys.timeline_signing_anchor.0;
+    let signing_identity = keys.timeline_signing_anchor().0;
     bind_request(mac_key, subject, request)
         .and_then(|bound| validated_plaintext(request.plaintext).map(|()| bound))
         .and_then(|bound| {
@@ -205,7 +205,7 @@ fn validated_plaintext(plaintext: &[u8]) -> Result<(), SubjectDataConsumerErrorV
 }
 
 /// The registry, read in its own guarded transaction, holding the epoch as active.
-fn active_registry(
+pub(super) fn active_registry(
     store: &mut QualifiedSqliteStoreV1,
     identity: KeyIdentityV1,
     unlocked: &UnlockedEpoch,
@@ -216,6 +216,19 @@ fn active_registry(
             .filter(|registry| is_active_encryption_key(registry, identity, digest))
             .ok_or(SubjectDataConsumerErrorV1::KeyNotActive)
     })
+}
+
+fn is_active_encryption_key(
+    registry: &KeyRegistryStateV1,
+    identity: KeyIdentityV1,
+    digest: Hash,
+) -> bool {
+    registry.active_key(&identity.owner_id, identity.role)
+        == Some(KeyRecordV1 {
+            identity,
+            private_material_digest: Some(digest),
+            public_verification_key: None,
+        })
 }
 
 /// Reserve one data counter above every counter this keyring used for the epoch.

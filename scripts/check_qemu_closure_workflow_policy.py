@@ -30,25 +30,28 @@ RELEASE_ENV = {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.reposit
 KERNEL_CACHE_DIR = '"${RUNNER_TEMP}/qemu-kernel-cache"'
 EVIDENCE = '"${RUNNER_TEMP}/qemu-closure-evidence"'
 # github.sha is the merge commit that the pull_request run actually tests.
-ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}"
+# github.run_attempt keeps artifacts distinct across reruns of that commit.
+ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}"
 # Universal newlines keep the same program across LF and CRLF checkouts. The
 # imported policy modules are pinned too: they supply EXPECTED's headroom step
 # (with the CI stage conditions that module imports) and the graph comparison.
 PRODUCER_SHA256 = {
-    "scripts/qemu_timeout_proof.py": "36afd2a4369a8b3f998c5a9a53fc34e5f35570701d8e62593e021c3fdaf29805",
+    "scripts/qemu_timeout_proof.py": "ffad831d9c9787f2826b532383550dfb2db06d4465852c5ecbf00c76c8dfbb23",
     "scripts/check_asan_ci_policy.py": "674ce3755997d42bb5095e529c584d51fa1296fd975fba0cd90c563dd8133865",
     "scripts/ci_stage_policy.py": "1ff0e611958501bfef1bfb54ea4016c129ed717d01de23a51cf8f7bf2cfd373e",
     "scripts/check_owner_runtime_custody_policy.py": "944afcaf83ff40b05c867c1ef59aeae124824b1e2cc3ca605f901cbf0f1a1563",
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
-    "scripts/qemu-closure-evidence.sh": "449dc07df784ccc7f5882e2189367cb90e2caf51f5f7b9ceeefdb0b5e0eb0dd4",
-    "scripts/check_qemu_closure_evidence.py": "267332fcc8bcac08649a11fa83dae1297c46eba9ce6b9fcc92ff75812f6f7d4a",
+    "scripts/qemu-closure-evidence.sh": "5aa839fe04154b73c710a1e50b43826521daff9b39d95611dcbf66976c10b566",
+    "scripts/check_provider_conformance.py": "70be7cc5c707dee7dca65e5e0b6642c2068a5b15a0601c11773d9acc231f5440",
+    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "6140980899b2e9f1c4e5878ab1dd0fa0b841756817db7ce1a823e820febb467d",
+    "scripts/check_qemu_closure_evidence.py": "48bc7e0af166202d09fc678395fbc80731bb020fa641eec95ef096e350de3933",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
-    "deploy/nixos/qemu-evidence/guest.nix": "4921dd9f4fce042bd510c5389fe6e7612305a06e6d3199f708e066ecbe791b41",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "817daed2fe0810f8b08c1155338fab299c6d8eca7e056b163197c6aab78d5117",
+    "deploy/nixos/qemu-evidence/guest.nix": "097d26ffdd08b5aaa6afb87c9d259c4f4c3d2a18b732bc60a14890c216b740c7",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "ca79948574cf4448ebafadb40bffc0f722fb245a4e4aa06f4bfdaa98f531b7c5",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
@@ -75,7 +78,9 @@ EXPECTED = {
             "apps/pos-sandbox-evidence-adapter/**",
             "apps/pos-sandboxd/**",
             "crates/pos-reference/**",
+            "crates/pos-conformance/tests/vectors/provider-cases-v1.json",
             "fixtures/conformance/**",
+            "scripts/check_provider_conformance.py",
             "scripts/check_qemu_closure_evidence.py",
             "scripts/test_check_qemu_closure_evidence.py",
             "scripts/qemu_timeout_proof.py",
@@ -160,6 +165,11 @@ EXPECTED = {
                         " --flake-lock deploy/nixos/flake.lock"
                         ' --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"'
                         f" {EVIDENCE}\n"},
+                {"name": "Judge the provider conformance cases",
+                 "run": "python scripts/check_provider_conformance.py"
+                        " --allow-not-run control,admission,concurrent"
+                        " crates/pos-conformance/tests/vectors/provider-cases-v1.json"
+                        ' "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"\n'},
                 {"name": "Hash every evidence file",
                  "run": f"bash scripts/qemu-closure-evidence.sh seal {EVIDENCE}"},
                 {"name": "Publish the hashed evidence", "uses": UPLOAD, "with": {

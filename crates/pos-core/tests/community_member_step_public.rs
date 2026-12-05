@@ -406,3 +406,55 @@ fn retained_step_requires_exact_original_preimages_and_canonical_bytes() -> Test
     );
     Ok(())
 }
+
+/// The encoding with the 32 bytes `digest` replaced by zeros.
+fn zeroed(encoded: &[u8], digest: &[u8; 32]) -> Vec<u8> {
+    let mut bytes = encoded.to_vec();
+    let at = (bytes.windows(32))
+        .position(|window| window == digest)
+        .unwrap_or(bytes.len());
+    bytes[at..at + 32].fill(0);
+    bytes
+}
+
+#[test]
+fn a_step_decodes_to_the_fields_it_encodes_and_refuses_anything_else() -> TestResult {
+    let key = implementation()?;
+    let member = Member::new(member_input(&key))?;
+    let prepared = prepared(&member)?;
+    let step = Step::new(pass()?, &member, &prepared, hash(22), 23)?;
+    let encoded = step.to_canonical_cbor();
+    let decoded = Step::from_canonical_cbor(&encoded)?;
+    assert_eq!(decoded.digest(), step.digest());
+    assert!(decoded.as_input() == step.as_input());
+    for end in 0..encoded.len() {
+        assert!(Step::from_canonical_cbor(&encoded[..end]).is_err());
+    }
+    let mut trailing = encoded.to_vec();
+    trailing.push(0);
+    assert!(Step::from_canonical_cbor(&trailing).is_err());
+    let fields = step.as_input();
+    for digest in [
+        fields.member_binding_digest,
+        fields.negotiated_tuple_digest,
+        fields.prepared_invocation_digest,
+        fields.source_closure_root,
+        fields.rule_bundle_digest,
+    ] {
+        assert_eq!(
+            Step::from_canonical_cbor(&zeroed(&encoded, digest.as_bytes())).err(),
+            Some(Error::InvalidBinding)
+        );
+    }
+    let mut unbounded = encoded.to_vec();
+    let last = unbounded.len() - 1;
+    unbounded.splice(
+        last..=last,
+        [0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    );
+    assert_eq!(
+        Step::from_canonical_cbor(&unbounded).err(),
+        Some(Error::BoundsExceeded)
+    );
+    Ok(())
+}

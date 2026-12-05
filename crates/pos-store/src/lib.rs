@@ -85,6 +85,8 @@ pub mod erasure_budget_rows;
 
 pub mod community;
 pub mod composition_fallback_registry;
+#[cfg(any(test, feature = "test-support"))]
+pub mod consent_seed;
 
 // Test-only. The shared composition fallback registry fixtures under `tests/support` serve the
 // public vectors and the `SQLite` adapter's fault-injection tests; the items are `pub` for the
@@ -488,11 +490,17 @@ fn finalize_timeline_signing_event(
     Ok((event, envelope))
 }
 
-/// Check the exact ADR-097 order for a prepared protected append: active
-/// `SubjectDataEncryption` first, then active `TimelineIntegritySigning`.
+/// Check the order for a prepared protected append: an active encryption key
+/// first, then an active signing key.
 ///
 /// Neither check runs a crypto operation; both only fix the identities that
-/// the caller's serialization boundary keeps unchanged through commit.
+/// the caller's serialization boundary keeps unchanged through commit. The
+/// caller must already have pinned the signing identity's role.
+#[cfg(all(
+    feature = "sqlite",
+    target_os = "linux",
+    any(test, feature = "test-support")
+))]
 fn authorize_prepared_subject_append(
     registry: &mut pos_core::KeyRegistryStateV1,
     authorization: &pos_core::PreparedSubjectAppendAuthorizationV1,
@@ -507,102 +515,24 @@ fn authorize_prepared_subject_append(
         .and_then(|()| authorize_prepared_timeline_signing(registry, authorization))
 }
 
-/// Authorize the prepared append's signing identity. It must be a
-/// `TimelineIntegritySigning` identity: no other signing role, including the
-/// DSSE-only conformance roles, signs a Timeline Event, and the role is pinned
-/// here before any crypto callback can run.
+/// Authorize the prepared append's signing identity against the registry.
+#[cfg(all(
+    feature = "sqlite",
+    target_os = "linux",
+    any(test, feature = "test-support")
+))]
 fn authorize_prepared_timeline_signing(
     registry: &mut pos_core::KeyRegistryStateV1,
     authorization: &pos_core::PreparedSubjectAppendAuthorizationV1,
 ) -> Result<(), CoreError> {
-    let identity = authorization.signing_identity;
-    (if identity.role == pos_core::KeyRoleV1::TimelineIntegritySigning {
-        Ok(())
-    } else {
-        Err(pos_core::KeyRegistryErrorV1::SigningPurposeMismatch)
-    })
-    .and_then(|()| {
-        registry.with_signing_authorization(
-            identity,
+    registry
+        .with_signing_authorization(
+            authorization.signing_identity,
             authorization.signing_material_digest,
             authorization.signing_public_key,
             || (),
         )
-    })
-    .map_err(|error| CoreError::Storage(format!("Timeline signing authorization: {error}")))
-}
-
-/// The two caller-owned, non-escaping crypto callbacks of one prepared append.
-struct PreparedAppendCallbacks<'a> {
-    prepare_payload: &'a mut dyn FnMut(
-        &pos_core::TimelineEventEnvelopeInputV1,
-    ) -> Result<CanonicalBytes, CoreError>,
-    sign: &'a mut dyn FnMut(
-        &mut pos_core::KeyRegistryStateV1,
-        &pos_core::TimelineEventEnvelopeV1,
-        &CanonicalBytes,
-    ) -> Result<pos_core::Signature, CoreError>,
-}
-
-/// Shared ADR-097 prepared append pipeline for every durable adapter.
-///
-/// The adapter must already hold its registry serialization boundary and pass
-/// the exact registry it loaded and compared inside that boundary. This
-/// authorizes both identities, then looks up the owning Timeline, finalizes
-/// the Event context, prepares the protected payload, signs with a clone of
-/// the authorized registry, and verifies the signature. The Timeline lookup
-/// stays here, after authorization, so a failed identity check is reported
-/// before a missing Timeline. The adapter appends the returned Event and
-/// commits or rolls back before releasing the boundary.
-fn prepare_subject_encrypted_timeline_event(
-    store: &dyn pos_core::EventStore,
-    hasher: &dyn pos_core::hasher::Hasher,
-    timeline: TimelineId,
-    registry: &mut pos_core::KeyRegistryStateV1,
-    draft: &EventDraft,
-    authorization: &pos_core::PreparedSubjectAppendAuthorizationV1,
-    callbacks: PreparedAppendCallbacks<'_>,
-) -> Result<Event, CoreError> {
-    let PreparedAppendCallbacks {
-        prepare_payload,
-        sign,
-    } = callbacks;
-    let signing_identity = authorization.signing_identity;
-    authorize_prepared_subject_append(registry, authorization)
-        .and_then(|()| {
-            ensure_plaintext_preference_allowed(
-                Some(registry),
-                draft.entity,
-                draft.event_type.as_str(),
-            )
-        })
-        .and_then(|()| store.get_timeline(timeline))
-        .and_then(|owning| owning.ok_or(CoreError::TimelineNotFound(timeline)))
-        .and_then(|owning| {
-            let prefix = owning.meta.fork_point.map_or(0, |(_, at)| at.as_u64());
-            prepare_timeline_signing_input(timeline, owning.head, prefix, draft, signing_identity)
-        })
-        .and_then(|context| prepare_payload(&context.input).map(|payload| (context, payload)))
-        .and_then(|(context, payload)| finalize_timeline_signing_event(context, payload, hasher))
-        .and_then(|(event, envelope)| {
-            let mut signing_registry = registry.clone();
-            sign(&mut signing_registry, &envelope, &event.payload)
-                .map(|signature| (event, envelope, signature))
-        })
-        .and_then(|(mut event, envelope, signature)| {
-            verify_new_timeline_signature(
-                authorization.signing_public_key,
-                signing_identity,
-                &envelope,
-                &event.payload,
-                &signature,
-            )
-            .map(|()| {
-                event.signature = Some(signature);
-                event.signature_identity = Some(signing_identity);
-                event
-            })
-        })
+        .map_err(|error| CoreError::Storage(format!("Timeline signing authorization: {error}")))
 }
 
 /// Reject a callback result that is not a signature over the finalized
@@ -995,6 +925,21 @@ pub(crate) fn ensure_non_geographic_events(
     }) {
         Some(_) => Err(CoreError::TimelineNotFound(timeline)),
         None => Ok(()),
+    }
+}
+
+/// The admission screen an append applies to its committed Events.
+pub(crate) trait AppendScreenV1 {
+    /// Refuse the batch before any state changes.
+    fn screen(events: &[Event], timeline: TimelineId) -> Result<(), CoreError>;
+}
+
+/// The screen every public append uses.
+pub(crate) struct GenericAppendScreenV1;
+
+impl AppendScreenV1 for GenericAppendScreenV1 {
+    fn screen(events: &[Event], timeline: TimelineId) -> Result<(), CoreError> {
+        ensure_non_geographic_events(events, timeline)
     }
 }
 
@@ -1579,18 +1524,28 @@ fn resolve_import_event_key(
 
 /// The consent permit bound to one store adapter (ADR-137 L8). A store
 /// carries the Gateway's [`pos_core::ConsentAppendPermit`] or the owner's
-/// [`pos_core::OwnerConsentV2PermitV1`], never both, and each binding accepts
+/// [`pos_core::OwnerConsentPermitV1`], never both, and each binding accepts
 /// only the same permit again; the Memory and `SQLite` adapters share it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ConsentPermitBinding {
     gateway: Option<pos_core::ConsentAppendPermit>,
-    owner: Option<pos_core::OwnerConsentV2PermitV1>,
+    owner: Option<pos_core::OwnerConsentPermitV1>,
 }
 
 impl ConsentPermitBinding {
     /// The bound Gateway consent permit, if any.
     pub(crate) const fn gateway(&self) -> Option<pos_core::ConsentAppendPermit> {
         self.gateway
+    }
+
+    /// The bound owner consent permit, if any.
+    #[cfg(all(
+        feature = "sqlite",
+        target_os = "linux",
+        any(test, feature = "test-support")
+    ))]
+    pub(crate) const fn owner(&self) -> Option<pos_core::OwnerConsentPermitV1> {
+        self.owner
     }
 
     /// Bind the Gateway consent permit.
@@ -1606,10 +1561,10 @@ impl ConsentPermitBinding {
         )
     }
 
-    /// Bind the owner V2 consent permit.
+    /// Bind the owner consent permit.
     pub(crate) fn bind_owner(
         &mut self,
-        permit: pos_core::OwnerConsentV2PermitV1,
+        permit: pos_core::OwnerConsentPermitV1,
     ) -> Result<(), pos_core::CoreError> {
         bind_consent_permit_once(
             &mut self.owner,
@@ -1896,7 +1851,7 @@ mod tests {
             CanonicalBytes::from_static(b"grant"),
         );
         let authority = pos_core::ConsentAuthority::new();
-        let permit = authority.append_permit();
+        let permit = authority.serving_append_permit().test_ok();
         let missing = store
             .append_consent_bounded(timeline.id(), &[draft], permit, 1)
             .test_err();
@@ -1904,7 +1859,9 @@ mod tests {
 
         store.bind_consent_authority(permit).test_ok();
         store.bind_consent_authority(permit).test_ok();
-        let foreign = pos_core::ConsentAuthority::new().append_permit();
+        let foreign = pos_core::ConsentAuthority::new()
+            .serving_append_permit()
+            .test_ok();
         assert!(store.bind_consent_authority(foreign).is_err());
 
         let owned = store

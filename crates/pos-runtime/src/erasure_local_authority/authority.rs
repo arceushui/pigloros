@@ -154,6 +154,16 @@ impl LocalErasureAuthorityV1 {
             .ok_or(ErasureErrorV1::Unauthorized)
     }
 
+    /// The `ERSUB1` subject of `actor` under this host's Local Principal.
+    pub(super) fn actor_subject(
+        &self,
+        view: &dyn ErasureAuthorityReadViewV1,
+        actor: EntityId,
+    ) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+        self.principal(view)
+            .and_then(|principal| local_erasure_subject_v1(principal.principal_ref, actor))
+    }
+
     /// Recompute the ERAZ1 that `request` names against the root grant
     /// chain. A fresh submission binds the chain's current head and
     /// revocation epoch; an admitted request keeps its bound position, and a
@@ -309,6 +319,14 @@ impl LocalErasurePreparationV1 for LocalErasureAuthorityV1 {
         state: &ErasureVerifiedStateV1,
     ) -> bool {
         self.subject_held_by(view, state)
+    }
+
+    fn actor_subject(
+        &self,
+        view: &dyn ErasureAuthorityReadViewV1,
+        actor: EntityId,
+    ) -> Result<ErasureReferenceV1, ErasureErrorV1> {
+        Self::actor_subject(self, view, actor)
     }
 }
 

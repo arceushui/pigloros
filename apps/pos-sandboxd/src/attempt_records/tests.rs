@@ -3,24 +3,28 @@
 //! (ADR-069 R9 §4.6, R10 §4.8; Redmine #443 journal 22723).
 
 use std::error::Error;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, AttemptProgressCode, BarrierFailure,
-    CancelSource, CleanupResult, Contradiction, ExecutionRelease, ExecutionReleaseFields,
-    KernelObservationStatus, LaunchFailure, LocalNetworkSession, LocalNetworkTermination,
-    RequestedConfigurationStatus, SandboxExecutionMode, SandboxLimit, SandboxTerminalOutcome,
-    StartJobResult, TerminalCode, TransferRecord, WATCHDOG_GRACE_NS,
+    AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, AttemptEvidenceProfile,
+    AttemptProgressCode, BarrierFailure, CancelSource, CleanupResult, Contradiction,
+    ExecutionRelease, ExecutionReleaseFields, KernelObservationStatus, LaunchFailure,
+    LocalNetworkSession, LocalNetworkTermination, RequestedConfigurationStatus,
+    SandboxExecutionMode, SandboxLimit, SandboxTerminalOutcome, StartJobResult, TerminalCode,
+    TransferRecord, WATCHDOG_GRACE_NS,
 };
 
 use super::{AttemptAdmission, AttemptRecords, EvidenceFault};
 use crate::{
     AdapterIo, AttemptCgroupEmptyBasis, AttemptEnding, AttemptLifecycleError,
-    AttemptLimitEventSnapshot, AttemptProgress, CompletedAttemptCleanup, EffectiveCgroupLimits,
-    EndedAttempt, ExecuteError, ImageActivationError, IssuedGrant, KernelObservation,
-    NetworkEvidence, ObservedUnit, OutputReservationRefused, PlannedAttemptIntent, ReleaseOutcome,
-    ReleaseResources, ResourceEvidence, ServedProxy, SystemdUnitResultObservation,
-    SystemdVerifiedStart, TerminalResources, TerminalServiceError, TransientServiceUnitName,
-    UnitState, WorkUsage,
+    AttemptLimitEventSnapshot, AttemptProgress, CleanupBudget, CompletedAttemptCleanup,
+    EffectiveCgroupLimits, EndedAttempt, ExecuteError, ImageActivationError, IssuedGrant,
+    KernelObservation, NetworkEvidence, ObservedUnit, OutputReservationRefused,
+    PlannedAttemptIntent, ReleaseOutcome, ReleaseResources, RequestedConfiguration,
+    ResourceEvidence, RunningObservation, ServedProxy, StopPostObservation,
+    SystemdUnitResultObservation, SystemdVerifiedStart, TerminalResources, TerminalServiceError,
+    TransientServiceUnitName, UnitState, WorkUsage,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -162,7 +166,11 @@ fn signed_grant_under(elm1_digest: [u8; 32]) -> TestResult<SignedGrant> {
 }
 
 /// The `ReleaseV1` the test key signs for `grant`, bound to `koe1`.
-fn signed_release(grant: &AdmissionGrant, koe1: [u8; 32]) -> TestResult<ExecutionRelease> {
+fn signed_release(
+    grant: &AdmissionGrant,
+    ready1_digest: [u8; 32],
+    koe1: [u8; 32],
+) -> TestResult<ExecutionRelease> {
     let public = signing_key().verifying_key();
     let admitted = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
     Ok(crate::issue_release(
@@ -171,7 +179,7 @@ fn signed_release(grant: &AdmissionGrant, koe1: [u8; 32]) -> TestResult<Executio
         ExecutionReleaseFields {
             attempt_id: ATTEMPT,
             nonce: [0x61; 32],
-            ready1_digest: READY1,
+            ready1_digest,
             trs1_digest: grant.authority.trs1_digest,
             rvs1_digest: grant.authority.rvs1_digest,
             apt1_digest: grant.authority.apt1_digest,
@@ -287,6 +295,13 @@ pub(super) fn retain_pending(
     )?)
 }
 
+/// Whether the terminal read saw the unit held in its stop-post helper.
+#[derive(Clone, Copy, PartialEq)]
+enum HoldRead {
+    Observed,
+    Missing,
+}
+
 /// What one released attempt observed; the default is a Completed run.
 struct Released {
     baseline: [Vec<u8>; 4],
@@ -314,6 +329,8 @@ struct Released {
     /// The ledger the output is charged to, one byte per captured byte;
     /// `None` for an uncharged output.
     output_ledger: Option<crate::StagingLedger>,
+    /// Whether the stop-post observation of the held unit is readable.
+    hold: HoldRead,
     /// The terminal cgroup counters could not be read: systemd had removed the cgroup (the
     /// `RuntimeMaxUSec` stop, a payload exit status of 200..=255), or a source was unreadable.
     terminal_unreadable: bool,
@@ -340,6 +357,7 @@ impl Default for Released {
             cleaned_at: Some(CLEANED_AT),
             grant: None,
             output_ledger: None,
+            hold: HoldRead::Observed,
             terminal_unreadable: false,
         }
     }
@@ -386,7 +404,7 @@ fn release_of(
         crate::observation_evidence(ATTEMPT, agr1, READY1, requested.digest(), &observation)?;
     let release = grant
         .filter(|_| send)
-        .map(|signed| signed_release(&signed.grant, koe1.digest()))
+        .map(|signed| signed_release(&signed.grant, READY1, koe1.digest()))
         .transpose()?;
     Ok(ReleaseOutcome::new(
         Some(READY1),
@@ -416,18 +434,39 @@ fn evidence_of(
         ACTIVATED,
         AttemptLimitEventSnapshot::for_test(baseline_cgroup, baseline, (1_000, 1))?,
         EffectiveCgroupLimits::for_test(CGROUP)?,
+        Some(RunningObservation {
+            started_at_ns: NonZeroU64::new(ACTIVATED + 1).ok_or("zero")?,
+            checked_at_ns: NonZeroU64::new(ACTIVATED + 2).ok_or("zero")?,
+        }),
     );
     let mut evidence = ResourceEvidence::new(Some(resources), release);
     evidence.conclude(Some((INVOCATION, unit_cgroup)), terminal);
     Ok(evidence)
 }
 
+/// The stop-post observation of a unit that left `running` at the terminal read.
+fn stop_post(terminal_at: (i64, i64)) -> TestResult<StopPostObservation> {
+    let seconds = u64::try_from(terminal_at.0).unwrap_or_default();
+    let exit = (seconds * 1_000_000_000 + u64::try_from(terminal_at.1).unwrap_or_default()).max(1);
+    Ok(StopPostObservation {
+        control_pid: NonZeroU32::new(77).ok_or("zero")?,
+        active_exit_ns: NonZeroU64::new(exit).ok_or("zero")?,
+        checked_at_ns: NonZeroU64::new(exit + 1).ok_or("zero")?,
+    })
+}
+
 fn terminal(run: &Released) -> TestResult<TerminalResources> {
     let started = verified_start()?;
     let service = match run.service {
-        Some((result, code, status)) => Ok(SystemdUnitResultObservation::for_test(
-            &started, result, code, status,
-        )?),
+        Some((result, code, status)) => {
+            let observation =
+                SystemdUnitResultObservation::for_test(&started, result, code, status)?;
+            Ok(if run.hold == HoldRead::Observed {
+                observation.held_for_test(stop_post(run.terminal_at)?)
+            } else {
+                observation
+            })
+        }
         None => Err(TerminalServiceError::Unstarted),
     };
     Ok(TerminalResources::new(
@@ -478,26 +517,43 @@ fn adapter(run: &Released) -> TestResult<AdapterIo> {
 
 impl Released {
     fn ended(self) -> TestResult<EndedAttempt<String>> {
+        self.ended_with(start(), AttemptEvidenceProfile::Historical)
+    }
+
+    fn ended_with<S: RequestedConfiguration>(
+        self,
+        started: S,
+        profile: AttemptEvidenceProfile,
+    ) -> TestResult<EndedAttempt<S>> {
         let terminal = terminal(&self)?;
         let adapter = adapter(&self)?;
+        let mut evidence = evidence(
+            release_of(self.grant.as_ref(), self.work, true)?,
+            self.baseline,
+            terminal,
+        )?;
+        if profile == AttemptEvidenceProfile::SystemdTerminalHold {
+            let seconds = Duration::from_secs;
+            let budget =
+                CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+            evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
+        }
+        let mut admission = admission_of(
+            self.grant.as_ref(),
+            SandboxExecutionMode::AirGapped,
+            self.input,
+        );
+        admission.profile = profile;
         let progress = AttemptProgress::Executed {
-            started: start(),
+            started,
             ending: self.ending,
             network: self.network,
-            evidence: evidence(
-                release_of(self.grant.as_ref(), self.work, true)?,
-                self.baseline,
-                terminal,
-            )?,
+            evidence,
             adapter,
         };
         Ok(EndedAttempt::for_test(
             ATTEMPT,
-            admission_of(
-                self.grant.as_ref(),
-                SandboxExecutionMode::AirGapped,
-                self.input,
-            ),
+            admission,
             self.cancel,
             progress,
             (cleanup(self.proved)?, self.cleaned_at),
@@ -769,6 +825,21 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         cleaned_at: Some(D + 2 * WATCHDOG_GRACE_NS),
         ..Released::default()
     };
+    let unproven = Released {
+        hold: HoldRead::Missing,
+        ..timeout(at(D + WATCHDOG_GRACE_NS)?, AttemptEnding::WatchdogKilled)
+    };
+    let unproven = unproven.ended_with(
+        response::QualifiedStart,
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )?;
+    assert!(matches!(unproven.records(), Err(EvidenceFault::Record(_))));
+    let early = timeout(at(D - WATCHDOG_GRACE_NS - 1)?, AttemptEnding::CgroupEmpty);
+    let early = early.ended_with(
+        response::QualifiedStart,
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )?;
+    assert!(matches!(early.records(), Err(EvidenceFault::Record(_))));
     let cases = [
         (
             timeout(at(D - WATCHDOG_GRACE_NS)?, AttemptEnding::CgroupEmpty),
@@ -779,10 +850,6 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
             Some(TerminalCode::Watchdog),
         ),
         (
-            timeout(at(D - WATCHDOG_GRACE_NS - 1)?, AttemptEnding::CgroupEmpty),
-            Some(TerminalCode::CleanupFailed),
-        ),
-        (
             Released {
                 ending: AttemptEnding::WatchdogKilled,
                 ..Released::default()
@@ -791,7 +858,11 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         ),
     ];
     for (run, expected) in cases {
-        assert_eq!(run.code()?, expected);
+        let ended = run.ended_with(
+            response::QualifiedStart,
+            AttemptEvidenceProfile::SystemdTerminalHold,
+        )?;
+        assert_eq!(ended.records()?.classification().code(), expected);
     }
     Ok(())
 }
@@ -951,62 +1022,143 @@ fn missing_evidence_and_failed_cleanup_are_code_2() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_qualified_input_failure_signs_only_with_the_admitted_evidence_context() -> TestResult {
-    use pos_reference::sandbox_provider_protocol::{
-        AttemptEvidenceProfile, EffectiveLimitRecord, SandboxArchitecture, TerminationEvidence,
-    };
-
-    let mode = SandboxExecutionMode::AirGapped;
-    let caps = limits();
-    let authority = EffectiveLimitRecord {
-        limits: &caps,
+fn qualified_authority(
+    limits: &[SandboxLimit],
+) -> pos_reference::sandbox_provider_protocol::EffectiveLimitRecord<'_> {
+    pos_reference::sandbox_provider_protocol::EffectiveLimitRecord {
+        limits,
         broker_caps_digest: [0x61; 32],
         apt1_digest: [0x47; 32],
         lps1_digest: [0x45; 32],
         execution_profile_digest: [0x44; 32],
         fixture_digest: [0x43; 32],
         runtime_attestation_key_id: KEY_ID,
-    };
-    let qualified = IssuedGrant::fixture(AGR1, caps.clone(), mode)
-        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
-    let grant = signed_grant_under(qualified.effective_limits_digest())?;
-    let signed = IssuedGrant::fixture(grant.grant.grant_digest(), caps.clone(), mode)
-        .with_bytes(&grant.bytes);
-    let public = signing_key().verifying_key();
-    let key = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
-    let observed = KernelObservation::fixture(INVOCATION);
-    let namespaces = crate::ProviderNamespaces::for_test(*observed.provider_namespaces());
-    let end = |grant| {
-        let mut admission = AttemptAdmission::new(grant, Some(input(false)));
-        admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
-        EndedAttempt::<SystemdVerifiedStart>::for_test(
-            ATTEMPT,
-            admission,
-            None,
-            AttemptProgress::InputFailed,
-            (Ok(None), Some(CLEANED_AT)),
-        )
-    };
+    }
+}
 
-    assert!(matches!(
-        end(signed.clone()).signed_response(&signer(), key, Some(namespaces)),
-        Err(crate::ResponseFault::Evidence(
-            EvidenceFault::Unrepresentable
-        ))
-    ));
-    let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
-    let response = end(verified).signed_response(&signer(), key, Some(namespaces))?;
-    let record = TerminationEvidence::from_systemd_canonical_cbor(
-        response.records().termination().canonical_bytes(),
-    )?;
+impl crate::RetainedResponse {
+    /// Produce the signed qualified response after input closes without any bytes.
+    pub(crate) fn qualified_input_failure_for_test(
+    ) -> TestResult<(Self, crate::ProviderNamespaces, ed25519_dalek::VerifyingKey)> {
+        use pos_reference::sandbox_provider_protocol::{
+            AttemptEvidenceProfile, SandboxArchitecture,
+        };
+
+        let mode = SandboxExecutionMode::AirGapped;
+        let caps = limits();
+        let authority = qualified_authority(&caps);
+        let qualified = IssuedGrant::fixture(AGR1, caps.clone(), mode)
+            .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+        let grant = signed_grant_under(qualified.effective_limits_digest())?;
+        let signed = IssuedGrant::fixture(grant.grant.grant_digest(), caps.clone(), mode)
+            .with_bytes(&grant.bytes);
+        let public = signing_key().verifying_key();
+        let key = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
+        let observed = KernelObservation::fixture(INVOCATION);
+        let namespaces = crate::ProviderNamespaces::for_test(*observed.provider_namespaces());
+        let end = |grant| {
+            let transfer = TransferRecord {
+                accepted_bytes: 0,
+                ..input(false)
+            };
+            let mut admission = AttemptAdmission::new(grant, Some(transfer));
+            admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
+            EndedAttempt::<SystemdVerifiedStart>::for_test(
+                ATTEMPT,
+                admission,
+                None,
+                AttemptProgress::InputFailed,
+                (Ok(None), Some(CLEANED_AT)),
+            )
+        };
+
+        assert!(matches!(
+            end(signed.clone()).signed_response(&signer(), key, Some(namespaces)),
+            Err(crate::ResponseFault::Evidence(
+                EvidenceFault::Unrepresentable
+            ))
+        ));
+        let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+        let response = end(verified).signed_response(&signer(), key, Some(namespaces))?;
+        Ok((response, namespaces, public))
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "test-support"
+))]
+impl AttemptRecords {
+    /// The records of a released attempt that a cancel request ended.
+    pub(crate) fn released_cancelled_for_qualification_test() -> TestResult<Self> {
+        Released {
+            cancel: Some(CancelSource::CancelRequest),
+            ending: AttemptEnding::Cancelled { watchdog: None },
+            ..Released::default()
+        }
+        .records()
+    }
+
+    /// The records of a released attempt whose adapter `signal` killed.
+    pub(crate) fn released_signalled_for_qualification_test(signal: i32) -> TestResult<Self> {
+        Released {
+            service: Some(("signal", 2, signal)),
+            ..Released::default()
+        }
+        .records()
+    }
+}
+
+#[test]
+fn a_qualified_input_failure_signs_only_with_the_admitted_evidence_context() -> TestResult {
+    let (response, _, _) = crate::RetainedResponse::qualified_input_failure_for_test()?;
+    let record =
+        pos_reference::sandbox_provider_protocol::TerminationEvidence::from_systemd_canonical_cbor(
+            response.records().termination().canonical_bytes(),
+        )?;
     assert_eq!(record.fields().progress, AttemptProgressCode::NotStarted);
     assert_eq!(
         record.fields().terminal_code,
         Some(TerminalCode::ProtocolFailure)
     );
-    assert!(!response.response().audit.is_empty());
-    assert!(response.response().release.is_none());
+    let wire = response.response();
+    assert!(!wire.audit.is_empty());
+    assert!(wire.release.is_none());
+
+    #[cfg(feature = "test-support")]
+    {
+        let temp = tempfile::tempdir()?;
+        response.export_qualification(temp.path())?;
+        let unit = crate::TransientServiceUnitName::from_attempt_id(ATTEMPT)?;
+        let directory = temp.path().join(unit.attempt_component());
+        let records = response.records();
+        let fixed = [
+            ("agr1", wire.grant),
+            ("rqe1", records.requested().canonical_bytes()),
+            ("koe1", records.observed().canonical_bytes()),
+            ("tme2", records.termination().canonical_bytes()),
+            ("spr1", wire.receipt),
+            ("spy1", wire.result),
+        ];
+        assert_eq!(
+            std::fs::read_dir(&directory)?.count(),
+            fixed.len() + wire.audit.len()
+        );
+        for (name, bytes) in fixed {
+            assert_eq!(std::fs::read(directory.join(name))?, bytes);
+        }
+        for (index, bytes) in wire.audit.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(directory.join(format!("sau1-{index}")))?,
+                *bytes
+            );
+        }
+        assert!(matches!(
+            response.export_qualification(temp.path()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+    }
     Ok(())
 }
 
@@ -1343,6 +1495,7 @@ fn evidence_at(baseline_at: (i64, i64)) -> TestResult<ReleaseResources> {
         ACTIVATED,
         AttemptLimitEventSnapshot::for_test(CGROUP, quiet(), baseline_at)?,
         EffectiveCgroupLimits::for_test(CGROUP)?,
+        None,
     ))
 }
 

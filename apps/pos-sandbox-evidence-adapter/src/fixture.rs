@@ -156,22 +156,43 @@ pub fn apply(
         Fixture::NetworkEscape => judge(&probe::network_escape(targets)),
         Fixture::ForeignSignals => judge(&probe::foreign_signals(targets.last_pid)),
         Fixture::AdapterCrash => Err(AdapterRunError::Crashed),
-        Fixture::TerminalWatchdog => wait_for_terminal_stop(),
-        Fixture::TerminalStraggler => leave_own_orphan(attempt)
-            .map(|_| After::Report)
-            .ok_or(AdapterRunError::Escaped),
         Fixture::MalformedOutput => write_all(output, MALFORMED).map(|()| After::Written),
         Fixture::OversizedOutput(bytes) => write_filler(output, bytes).map(|()| After::Written),
-        Fixture::OrphanedChild => Ok(then_report(leave_own_orphan(attempt))),
+        Fixture::OrphanedChild | Fixture::TerminalStraggler => {
+            apply_orphan_fixture(attempt, matches!(fixture, Fixture::TerminalStraggler))
+        }
         Fixture::WorkAreaExhaustion(bytes) => {
             Ok(then_report(fill_work_area(Path::new(targets.work), bytes)))
         }
         Fixture::TaskExhaustion(tasks) => Ok(then_report(exhaust_tasks(tasks, TASK_LIFETIME))),
         Fixture::MemoryExhaustion(bytes) => Ok(then_report(exhaust_memory(bytes))),
-        Fixture::WatchdogExpiry(milliseconds) | Fixture::Idle(milliseconds) => {
-            std::thread::sleep(Duration::from_millis(milliseconds));
-            Ok(After::Report)
+        Fixture::WatchdogExpiry(_) | Fixture::Idle(_) | Fixture::TerminalWatchdog => {
+            apply_waiting_fixture(fixture)
         }
+    }
+}
+
+fn apply_orphan_fixture(
+    attempt: &CaseAttempt,
+    require_child: bool,
+) -> Result<After, AdapterRunError> {
+    orphan_outcome(leave_own_orphan(attempt), require_child)
+}
+
+const fn orphan_outcome(child: Option<u32>, require_child: bool) -> Result<After, AdapterRunError> {
+    if require_child && child.is_none() {
+        Err(AdapterRunError::Escaped)
+    } else {
+        Ok(After::Report)
+    }
+}
+
+fn apply_waiting_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
+    if let Fixture::WatchdogExpiry(milliseconds) | Fixture::Idle(milliseconds) = fixture {
+        std::thread::sleep(Duration::from_millis(milliseconds));
+        Ok(After::Report)
+    } else {
+        wait_for_terminal_stop()
     }
 }
 
@@ -333,4 +354,23 @@ pub fn exhaust_memory(bytes: u64) -> u64 {
         .collect();
     std::hint::black_box(&held);
     held.iter().map(|chunk| chunk.len() as u64).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_straggler_needs_its_child_and_an_orphan_does_not() {
+        assert_eq!(orphan_outcome(None, true), Err(AdapterRunError::Escaped));
+        assert_eq!(orphan_outcome(None, false), Ok(After::Report));
+        assert_eq!(orphan_outcome(Some(7), true), Ok(After::Report));
+        assert_eq!(orphan_outcome(Some(7), false), Ok(After::Report));
+    }
+
+    #[test]
+    fn a_second_stop_handler_cannot_be_installed() {
+        assert!(ctrlc::set_handler(std::thread::yield_now).is_ok());
+        assert_eq!(wait_for_terminal_stop(), Err(AdapterRunError::Escaped));
+    }
 }

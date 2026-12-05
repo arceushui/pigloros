@@ -638,7 +638,7 @@ fn assemble<R: RuntimeAttestationSigner>(
         .map_err(Into::into)
 }
 
-fn authenticate_qualification(
+pub(super) fn authenticate_qualification(
     response: RetainedResponse,
     admitted: AdmittedRuntimeKey<'_>,
 ) -> Result<RetainedResponse, SandboxProviderProtocolError> {

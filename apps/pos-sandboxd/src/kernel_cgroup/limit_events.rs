@@ -7,6 +7,11 @@ use std::num::NonZeroU32;
 
 use rustix::fs::{openat2, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::process::pidfd_open;
+use rustix::process::pidfd_send_signal;
+use rustix::process::Pid;
+use rustix::process::PidfdFlags;
+use rustix::process::Signal;
 use rustix::time::{clock_gettime, ClockId};
 
 use super::{
@@ -303,8 +308,8 @@ impl BoundAttemptCgroup {
     /// Read the terminal counters and the retained work mount while the verified
     /// control process occupies the original cgroup alone.
     ///
-    /// The caller identifies the control process and keeps its pidfd alive
-    /// throughout the manager observations that bracket this capture.
+    /// The caller identifies the control process from the manager; the membership checks
+    /// before and after the reads prove it alone in the cgroup.
     ///
     /// # Errors
     /// Rejects an unreadable source, a changed cgroup identity, another process,
@@ -325,18 +330,67 @@ impl BoundAttemptCgroup {
         &self,
         control_pid: NonZeroU32,
     ) -> Result<(), AttemptCgroupError> {
-        const STAT: &str = "cgroup.stat";
-        self.verify_limit_event_identity()?;
-        let stat = self.read_cgroup_source(STAT)?;
-        let counters = parse_flat_counters(&stat, STAT)?;
-        let descendants = counters
-            .get("nr_descendants")
-            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: STAT })?;
-        let processes = self.read_cgroup_source("cgroup.procs")?;
-        if *descendants != 0 || processes != format!("{control_pid}\n").into_bytes() {
+        let processes = self.listed_processes()?;
+        let descendants = self.descendant_count()?;
+        if descendants != 0 || processes.as_slice() != [control_pid.get()] {
             return Err(AttemptCgroupError::ControlProcessNotAlone);
         }
         self.verify_limit_event_identity()
+    }
+
+    /// The process IDs `cgroup.procs` lists for the bound cgroup.
+    fn listed_processes(&self) -> Result<Vec<u32>, AttemptCgroupError> {
+        const PROCS: &str = "cgroup.procs";
+        self.verify_limit_event_identity()?;
+        let raw = self.read_cgroup_source(PROCS)?;
+        parse_process_list(&raw)
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: PROCS })
+    }
+
+    /// How many descendant cgroups the bound cgroup has.
+    fn descendant_count(&self) -> Result<u64, AttemptCgroupError> {
+        const STAT: &str = "cgroup.stat";
+        self.verify_limit_event_identity()?;
+        let stat = self.read_cgroup_source(STAT)?;
+        parse_flat_counters(&stat, STAT)?
+            .get("nr_descendants")
+            .copied()
+            .ok_or(AttemptCgroupError::CgroupSourceMalformed { property: STAT })
+    }
+
+    /// Whether the bound cgroup has no descendant and lists no process other than `held`.
+    pub(super) fn is_empty_except_process(
+        &self,
+        held: NonZeroU32,
+    ) -> Result<bool, AttemptCgroupError> {
+        let alone = self
+            .listed_processes()?
+            .iter()
+            .all(|process| *process == held.get());
+        Ok(alone && self.descendant_count()? == 0)
+    }
+
+    /// SIGKILL every listed process other than `held`. A pidfd is opened for each while it is
+    /// listed, and only the processes still listed on the second read are signalled, so a
+    /// recycled process ID is never hit.
+    pub(super) fn kill_other_processes(&self, held: NonZeroU32) -> Result<(), AttemptCgroupError> {
+        let opened: Vec<_> = self
+            .listed_processes()?
+            .into_iter()
+            .filter(|process| *process != held.get())
+            .filter_map(|process| {
+                let pid = i32::try_from(process).ok().and_then(Pid::from_raw)?;
+                Some((process, pidfd_open(pid, PidfdFlags::empty()).ok()?))
+            })
+            .collect();
+        self.listed_processes().map(|listed| {
+            opened
+                .iter()
+                .filter(|(process, _)| listed.contains(process))
+                .for_each(|(_, pidfd)| {
+                    pidfd_send_signal(pidfd, Signal::KILL).ok();
+                });
+        })
     }
 
     fn capture_limit_events_with_verifier(
@@ -431,6 +485,27 @@ fn parse_flat_counters<'a>(
         }
     }
     Ok(counters)
+}
+
+fn parse_process_list(raw: &[u8]) -> Option<Vec<u32>> {
+    if raw.is_empty() {
+        return Some(Vec::new());
+    }
+    raw.strip_suffix(b"\n")?
+        .split(|byte| *byte == b'\n')
+        .map(parse_process_id)
+        .collect()
+}
+
+fn parse_process_id(line: &[u8]) -> Option<u32> {
+    if matches!(line.first(), None | Some(b'0')) {
+        return None;
+    }
+    line.iter().try_fold(0_u32, |process, byte| {
+        byte.is_ascii_digit()
+            .then(|| process.checked_mul(10)?.checked_add(u32::from(byte - b'0')))
+            .flatten()
+    })
 }
 
 #[cfg(test)]
@@ -579,7 +654,7 @@ mod tests {
         let pid = NonZeroU32::new(42).ok_or("control PID")?;
         let reads = std::cell::Cell::new(0);
         let read_work = || reads.set(reads.get() + 1);
-        for row in [b"".as_slice(), b"43\n", b"42\n42\n", b"42", b"+42\n"] {
+        for row in [b"".as_slice(), b"43\n", b"42\n42\n"] {
             fs::write(&processes, row)?;
             fs::write(&stat, b"nr_descendants 0\n")?;
             assert!(matches!(
@@ -587,6 +662,32 @@ mod tests {
                 Err(AttemptCgroupError::ControlProcessNotAlone)
             ));
         }
+        for row in [
+            b"+42\n".as_slice(),
+            b"042\n",
+            b"0\n",
+            b"\n",
+            b"42x\n",
+            b"4294967296\n",
+            b"9999999999\n",
+        ] {
+            fs::write(&processes, row)?;
+            fs::write(&stat, b"nr_descendants 0\n")?;
+            assert!(matches!(
+                bound.capture_terminal_events(pid, read_work),
+                Err(AttemptCgroupError::CgroupSourceMalformed {
+                    property: "cgroup.procs"
+                })
+            ));
+        }
+        fs::write(&processes, b"42")?;
+        fs::write(&stat, b"nr_descendants 0\n")?;
+        assert!(matches!(
+            bound.capture_terminal_events(pid, read_work),
+            Err(AttemptCgroupError::CgroupSourceMalformed {
+                property: "cgroup.procs"
+            })
+        ));
         fs::write(&processes, b"42\n")?;
         fs::write(&stat, b"nr_descendants 1\n")?;
         assert!(matches!(

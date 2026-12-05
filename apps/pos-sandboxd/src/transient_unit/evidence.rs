@@ -66,19 +66,7 @@ pub fn verified_requested_configuration(
         requested: Some(requested),
         readback: Some(readback),
     };
-    encode_requested_configuration(&fields, profile)
-}
-
-fn encode_requested_configuration(
-    fields: &RequestedConfigurationEvidenceFields,
-    profile: AttemptEvidenceProfile,
-) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
-    match profile {
-        AttemptEvidenceProfile::Historical => RequestedConfigurationEvidence::new(fields),
-        AttemptEvidenceProfile::SystemdTerminalHold => {
-            RequestedConfigurationEvidence::new_systemd(fields)
-        }
-    }
+    crate::evidence_profile::requested_configuration(&fields, profile)
 }
 
 /// The status-2 or status-3 RQE1 of a start that was requested and not
@@ -97,7 +85,7 @@ pub fn unverified_requested_configuration(
     let status = readback.map_or(RequestedConfigurationStatus::ReadbackUnavailable, |_| {
         RequestedConfigurationStatus::Mismatch
     });
-    encode_requested_configuration(
+    crate::evidence_profile::requested_configuration(
         &RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,
@@ -186,10 +174,32 @@ fn hardening_value(value: &SystemdHardeningReadbackValue) -> DbusValue {
     match value {
         SystemdHardeningReadbackValue::Bool(value) => DbusValue::Bool(*value),
         SystemdHardeningReadbackValue::String(value) => DbusValue::String(value.clone()),
-        SystemdHardeningReadbackValue::U64(value) => DbusValue::U64(*value),
-        SystemdHardeningReadbackValue::U32(value) => DbusValue::U32(*value),
         SystemdHardeningReadbackValue::StringArray(values) => {
             DbusValue::StringArray(values.clone())
         }
+        integer => integer_value(integer),
+    }
+}
+
+fn integer_value(value: &SystemdHardeningReadbackValue) -> DbusValue {
+    match value {
+        SystemdHardeningReadbackValue::U64(value) => DbusValue::U64(*value),
+        SystemdHardeningReadbackValue::U32(value) => DbusValue::U32(*value),
+        SystemdHardeningReadbackValue::I32(value) => DbusValue::I32(*value),
+        other => hardening_value(other),
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_readback_that_is_no_integer_converts_by_the_general_rule() {
+        assert!(matches!(
+            integer_value(&SystemdHardeningReadbackValue::Bool(true)),
+            DbusValue::Bool(true)
+        ));
     }
 }

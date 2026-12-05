@@ -103,6 +103,7 @@ pub use evidence::{
     ReadbackFirewallRule, ReadbackPrefix, ReadbackRoute, ReadbackVethEnd,
     RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields, RootMount,
     RuntimeTimeoutProof, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
+    TERMINAL_STOP_TIMEOUT_USEC,
 };
 pub use execution::{
     AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, ExecuteAuthority,
@@ -137,7 +138,8 @@ pub use termination::{
     KernelObservationFacts, LaunchFailure, LocalNetworkTerminationCode, MainExitCode,
     OutputCaptureFacts, RequestedConfigurationStatus, ServiceFacts, ServiceResultCode,
     StartJobResult, TerminalCandidates, TerminalClassification, TerminalCode, TerminationFacts,
-    UnitIdentity, WorkMountFacts, WorkStatfsFacts, WATCHDOG_GRACE_NS,
+    UnitIdentity, WorkMountFacts, WorkStatfsFacts, MAX_WATCHDOG_MS, STOP_TIMEOUT_NS,
+    WATCHDOG_GRACE_NS,
 };
 
 /// Closed failures produced before a provider operation is trusted.

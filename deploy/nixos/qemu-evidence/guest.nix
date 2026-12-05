@@ -119,11 +119,12 @@ let
     meta.mainProgram = "pos-sandboxd";
   };
 
-  # The canonical SPI1 file of the staged provider installation: R11 §11
-  # SPI1-A (256 attempt slots, the key file runtime-attestation.ed25519), as
-  # the provider's own tests read it.
+  # The canonical SPI1 file of the staged provider installation: 256 attempt
+  # slots, the key file runtime-attestation.ed25519 and the watchdog budgets
+  # 4000, 4250, 4500, 4750 and 5000 ms. The budgets are the QEMU guest's own;
+  # production uses the vector of the provider's runtime specification.
   spi1 = pkgs.runCommand "piglor-qemu-evidence-spi1" { nativeBuildInputs = [ pkgs.xxd ]; } ''
-    printf '%s' 828764535049310184440a5800001650fd7069676c6f72000000000000000000187782440a59fffc199c401a40000000851901f41903e81905dc190bb8191388781b72756e74696d652d6174746573746174696f6e2e6564323535313958209d057c99cd949ef52cdcbeb13d26fd43f747d80ab26d539a11a31dd72e972003 \
+    printf '%s' 828764535049310184440a5800001650fd7069676c6f72000000000000000000187782440a59fffc199c401a4000000085190fa019109a19119419128e191388781b72756e74696d652d6174746573746174696f6e2e6564323535313958207f86cb86496e0965d97e3ead459b5d67e6d01755b5936ba844d5e66240a15e54 \
       | xxd -r -p >"$out"
   '';
 
@@ -151,6 +152,32 @@ let
         } "$out"
       '';
 
+  # The single-execute provider conformance cases, one row each: the id, the five
+  # ceilings that the committed vector gives all cases (memory, tasks, watchdog ms, output,
+  # work area) and the adapter arguments. The vector is the one place the ceilings are written;
+  # scripts/check_provider_conformance.py judges the same file.
+  providerVector = builtins.fromJSON (
+    builtins.readFile (repository + "/crates/pos-conformance/tests/vectors/provider-cases-v1.json")
+  );
+  providerCeilings = lib.concatMapStringsSep "\t" (name: toString providerVector.ceilings.${name}) [
+    "memory_bytes"
+    "tasks"
+    "watchdog_ms"
+    "output_bytes"
+    "work_bytes"
+  ];
+  providerCases = pkgs.writeText "piglor-qemu-evidence-provider-cases" (
+    lib.concatMapStrings (
+      case:
+      lib.optionalString (case.runner == "single-execute") (
+        assert lib.assertMsg (builtins.all (
+          argument: builtins.match "[^[:space:]]+" argument != null
+        ) case.arguments) "provider case ${case.id}: an argument holds white space or is empty";
+        "${case.id}\t${providerCeilings}\t${lib.concatStringsSep " " case.arguments}\n"
+      )
+    ) providerVector.cases
+  );
+
   collector = pkgs.writeShellApplication {
     name = "piglor-qemu-evidence";
     runtimeInputs = [
@@ -169,6 +196,7 @@ let
     runtimeEnv.PIGLOR_EVIDENCE_IMAGES = images;
     runtimeEnv.PIGLOR_EVIDENCE_SPI1 = spi1;
     runtimeEnv.PIGLOR_EVIDENCE_LAUNCHER = "${launcher}/bin/pos-sandboxd";
+    runtimeEnv.PIGLOR_EVIDENCE_PROVIDER_CASES = providerCases;
     text = builtins.readFile ./collect-evidence.sh;
   };
 

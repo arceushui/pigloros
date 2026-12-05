@@ -58,21 +58,26 @@
 //! staged before another operation changed them is for the pipeline to
 //! discard.
 
+use std::collections::BTreeSet;
+
 use pos_core::community_lifecycle::{
     community_observation_materialization_id_v1, community_prepared_input_set_digest_v1,
-    CommunityGraphCountsV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
-    CommunityPassGraphTermsV1, CommunityPassKeyV1, CommunityReservationInputV1,
-    CommunityReservationRequestInputV1, CommunityReservationRequestV1, CommunityReservationV1,
-    CommunityScopeMemberV1, CommunitySelectionInputV1, CommunitySelectionV1,
-    CommunitySharedCountsV1, CommunityTimelineFloorsV1,
+    community_trace_keys_fit_v1, community_trace_keys_v1, CommunityGraphCountsV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
+    CommunityNativeNodeReferenceV1, CommunityPassFrontierV1, CommunityPassGraphTermsV1,
+    CommunityPassKeyV1, CommunityReservationInputV1, CommunityReservationRequestInputV1,
+    CommunityReservationRequestV1, CommunityReservationV1, CommunityScopeMemberV1,
+    CommunitySelectionInputV1, CommunitySelectionV1, CommunitySharedCountsV1,
+    CommunityTimelineFloorsV1,
 };
 use pos_core::store::EventStore;
 use pos_core::{AuthorityTrustRootSealV1, Hash, Seq, TimelineId};
 use zeroize::Zeroizing;
 
+use super::current_view_head::CommunitySelectedViewV1;
 use super::erasure_budget::{CommunityErasureBudgetPortV1, CommunityPendingReservationV1};
 use super::memory_domain::MemoryCommunityDomainV1;
-use super::observation::{fork_segments, EVENT_READ_BOUNDS};
+use super::observation::{fork_cuts, fork_segments, CommunityObservationCutV1, EVENT_READ_BOUNDS};
 use super::pass_install::{reservation_horizons, CommunityReservationHorizonsV1};
 use super::pass_planner::{
     admit_caps, decision_bound, trace_room, CommunityPassCapsV1, CommunityPassReadPortV1,
@@ -80,7 +85,7 @@ use super::pass_planner::{
 };
 use super::pass_record::{
     CommunityPassMemberDigestsV1, CommunityPassRecordV1, CommunityPassStatusV1,
-    CommunityReservedPassV1,
+    CommunityReservedPassV1, CommunityTraceCohortsV1,
 };
 use super::pass_state::{CommunityPassStateV1, CommunityRetainedObservationV1};
 use super::store_domain::CommunityStoreDomainV1;
@@ -100,7 +105,9 @@ pub struct CommunityMintedObservationV1 {
     /// Its Observation CPN1.
     pub reference: CommunityNativeNodeReferenceV1,
     /// What its records add to T's selected closure until a Commit binds
-    /// them (R11.3(3)).
+    /// them (R11.3(3)). It is the quote's, measured at the 9-byte
+    /// unallocated producer ordinal, an upper bound, while `additions` are
+    /// the actual counts of the records minted at the allocated ordinal.
     pub graph: CommunityPassGraphTermsV1,
     /// Its actual additions to the recorded set, added in the Reserve
     /// transaction and kept when the pass Aborts (R10.3(6)).
@@ -111,25 +118,13 @@ pub struct CommunityMintedObservationV1 {
     pub scope_reference: Hash,
     /// Its scope rows (R11.4(3)).
     pub scope: Vec<CommunityScopeMemberV1>,
-    /// The earliest `evidence_not_after` of its records, kept for a later
-    /// reuse (R9.2).
+    /// The horizon of the new records alone, which every one of them ends
+    /// at, kept for a later reuse. A retained CES1's own horizon is judged
+    /// at publication.
     pub not_after_micros: u64,
     /// The cut its CPE1 observes: the writer compares it with the store
     /// (R9.7 step 6) and keeps it with the observation for a later reuse.
     pub cut: CommunityObservationCutV1,
-}
-
-/// The Event history a materialization's CPE1 observes (ADR-129 R9.3, R9.7).
-#[derive(Clone)]
-pub struct CommunityObservationCutV1 {
-    /// `through_seq`, which must still be T's Logical Head.
-    pub through_seq: u64,
-    /// The chain hash at each owning Timeline's cut: T at `through_seq` and
-    /// every Fork-prefix source at its immutable Fork cut. The writer
-    /// derives which are required from the topology, so a missing entry
-    /// refuses; an entry for any other Timeline or sequence is inert and is
-    /// never compared.
-    pub chain_heads: Vec<(TimelineId, u64, Hash)>,
 }
 
 /// One Reserve's writer inputs, from the planner's quote and the call.
@@ -194,6 +189,16 @@ pub struct CommunityReservePassFactsV1 {
     pub metadata_key: [u8; 16],
     /// The protection ID of the failure cohort key (R15.1(3)).
     pub failure_cohort_key: [u8; 16],
+    /// The protection IDs of the presentation trace and annotation cohort
+    /// keys, distinct from every other key of the pass.
+    ///
+    /// The record keeps them only when the key headroom allows the cohorts.
+    pub trace_cohort_keys: [[u8; 16]; 2],
+    /// The quote demand's own keys: those the pass adds to the live count.
+    ///
+    /// The writer trusts it, as it does the other quote facts, and weighs it
+    /// and the trace cohorts' keys against the store key maximum.
+    pub own_keys: u64,
     /// `H("ScopeSet", rows)` of the pass scope set `S_pass`, the union of
     /// the due members' CIR1 scope rows (R11.1(2), R11.4(2)): the failure
     /// cohort key's scope set. The pipeline fills it from the plan.
@@ -204,7 +209,7 @@ pub struct CommunityReservePassFactsV1 {
 pub struct CommunityStagedReserveV1 {
     pub(super) key: (TimelineId, [u8; 16]),
     entry: CommunityPendingReservationV1,
-    minted: Option<CommunityMintedObservationV1>,
+    pub(super) minted: Option<CommunityMintedObservationV1>,
     pub(super) record: CommunityPassRecordV1,
     pub(super) native_ordinal: u64,
     pub(super) pass_ordinal: u64,
@@ -267,7 +272,24 @@ pub struct CommunityCommitInputV1 {
     pub bound_rows: u64,
     /// The scope rows of the nodes it mints, by ref digest (R11.4(3)).
     pub scope_rows: Vec<(Hash, Vec<CommunityScopeMemberV1>)>,
+    /// The registration addresses the Commit leaves indexed: the pass
+    /// batch's closure index, which replaces T's. It is T's index plus every
+    /// record the pass reached, so a published materialization stays in it.
+    pub registration_closure: Vec<Hash>,
+    /// The CMI1 `materialization_ref` of the first roster member's CSR1 in
+    /// the head the Commit selects, which every later CAV1 names as its
+    /// head ref.
+    ///
+    /// The pipeline must take it from the CMI1 of the first roster member's
+    /// CSR1, whether that record is new or retained: the writer does not
+    /// derive it.
+    pub head_ref: CommunityMaterializationReferenceV1,
     /// The host Tick of the CST1 the Commit selects.
+    ///
+    /// A reset evaluates trust at this Tick, so the caller MUST NOT supply
+    /// one below the Tick T last committed: it comes from the CST1 the
+    /// Commit publishes, and the writer does not compare it with the
+    /// previous one.
     pub host_tick: u64,
 }
 
@@ -338,6 +360,7 @@ impl MemoryCommunityDomainV1 {
         let outcome = horizons.horizons.outcome_micros;
         let allocated = self.allocate_reservation(&input, &cri1, state, outcome)?;
         let (reservation, ordinals) = (allocated.reservation, allocated.ordinals);
+        let trace_cohorts = self.trace_cohorts_for(&input, horizons.horizons);
         let facts = input.pass;
         // The materialization's rows bind in the Reserve transaction; the
         // entry holds only the rest and `F_p` (R13.1(4)).
@@ -356,6 +379,12 @@ impl MemoryCommunityDomainV1 {
                     members: facts.members,
                     metadata_key: facts.metadata_key,
                     failure_cohort_key: facts.failure_cohort_key,
+                    trace_cohorts,
+                    key_demand: facts
+                        .own_keys
+                        .saturating_add(trace_cohorts.map_or(0, |trace| {
+                            community_trace_keys_v1(trace.annotation_key.is_none())
+                        })),
                     generation_horizon_micros: horizons.horizons.generation_micros,
                     outcome_horizon_micros: outcome,
                 },
@@ -372,6 +401,53 @@ impl MemoryCommunityDomainV1 {
             failure_scope: facts.scope_set_digest,
             materialization_id: allocated.materialization_id,
         })
+    }
+
+    /// The trace cohorts of a Reserve, when their keys fit the key headroom.
+    ///
+    /// The headroom is the store key maximum less the live keys, the pass's
+    /// own keys and the keys other Timelines' unresolved passes still
+    /// provision.
+    ///
+    /// Both cohorts end at the earlier of `H_r` and 24 hours after the
+    /// sample. The annotation cohort has no key of its own when that is the
+    /// generation horizon.
+    fn trace_cohorts_for(
+        &self,
+        input: &CommunityReserveInputV1,
+        horizons: CommunityReservationHorizonsV1,
+    ) -> Option<CommunityTraceCohortsV1> {
+        let horizon = horizons.outcome_micros.min(
+            input
+                .reservation_sample_micros
+                .saturating_add(TRACE_WINDOW_MICROS),
+        );
+        let shared = horizon == horizons.generation_micros;
+        let live = self
+            .live_keys()
+            .saturating_add(self.other_timelines_pending_keys(input.timeline));
+        community_trace_keys_fit_v1(live, input.pass.own_keys, community_trace_keys_v1(shared))
+            .then(|| CommunityTraceCohortsV1 {
+                presentation_key: input.pass.trace_cohort_keys[0],
+                annotation_key: (!shared).then_some(input.pass.trace_cohort_keys[1]),
+                horizon_micros: horizon,
+            })
+    }
+
+    /// An upper bound on the keys the unresolved passes of Timelines other
+    /// than `timeline` have yet to provision: each pass's key demand less the
+    /// keys its Reserve published.
+    fn other_timelines_pending_keys(&self, timeline: TimelineId) -> u64 {
+        self.pass_records
+            .iter()
+            .filter(|((owner, _), record)| *owner != timeline && record.status.unresolved())
+            .map(|(key, record)| {
+                record
+                    .reserved
+                    .key_demand
+                    .saturating_sub(self.reserve_provisioned_keys(*key))
+            })
+            .fold(0, u64::saturating_add)
     }
 
     /// T's pass state, checked against the request's profile.
@@ -602,12 +678,7 @@ impl MemoryCommunityDomainV1 {
             .logical_head(timeline)
             .is_ok_and(|head| head.as_u64() == cut.through_seq);
         fork_segments(events, timeline, EVENT_READ_BOUNDS.max_fork_depth()).and_then(|segments| {
-            // A segment starts one after its Fork cut, so a source's cut is
-            // the next segment's start less one.
-            let prefix_holds = segments
-                .iter()
-                .zip(segments.iter().skip(1))
-                .all(|(source, child)| observed(source.0, child.1 - 1));
+            let prefix_holds = fork_cuts(&segments).all(|(source, seq)| observed(source, seq));
             if head_holds && observed(timeline, cut.through_seq) && prefix_holds {
                 Ok(())
             } else {
@@ -799,7 +870,7 @@ impl MemoryCommunityDomainV1 {
             (input.timeline, input.reservation_operation_id),
             input.bound_rows,
         )
-        .map(|()| CommunityStagedCommitV1(input))
+        .map(|_| CommunityStagedCommitV1(input))
     }
 
     /// Apply a staged Commit in the guarded step that published its records.
@@ -807,7 +878,10 @@ impl MemoryCommunityDomainV1 {
     /// The entry is removed (the rows it bound are the pipeline's own
     /// batch's). The counters, selected graph, head and closure advance, the
     /// materialization's records are in the closure and each Annotation CPN1
-    /// is one more control operation.
+    /// is one more control operation. T's selected view, which a CAV1 reads,
+    /// moves with the head, and the pass's metadata key, its failure cohort
+    /// key and the cohort keys its Reserve published close for encryption:
+    /// the pipeline seals the Commit's records before it applies.
     ///
     /// # Errors
     /// Returns the [`Self::stage_commit`] refusals again: the entry must
@@ -820,15 +894,24 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<(), Error> {
         let input = staged.0;
         let key = (input.timeline, input.reservation_operation_id);
-        self.entry_of(key, input.bound_rows).map(|()| {
+        self.entry_of(key, input.bound_rows).map(|pending| {
             self.pending_reservations.remove(&key);
             self.set_pass_status(key.0, key.1, CommunityPassStatusV1::Committed);
+            self.selected_views.insert(
+                input.timeline,
+                CommunitySelectedViewV1 {
+                    head_digest: input.selected_head,
+                    frontier: CommunityPassFrontierV1::Committed(pending.pass_key),
+                    head_ref: input.head_ref,
+                },
+            );
             self.pass_states.entry(input.timeline).and_modify(|state| {
                 state.counters = add_counts(state.counters, input.additions);
                 state.graph = input.graph;
                 state.head = input.selected_head;
                 state.committed_tick = input.host_tick;
                 state.closure.extend(input.closure);
+                state.registrations = input.registration_closure.into_iter().collect();
                 if let Some(observation) = input.observation {
                     state.observations.remove(&observation);
                 }
@@ -836,6 +919,10 @@ impl MemoryCommunityDomainV1 {
                 let counts = state.generations.entry(state.generation).or_default();
                 counts.annotations = counts.annotations.saturating_add(input.annotations);
             });
+            let [metadata_key, failure_key] = pending.keys;
+            self.close_pass_metadata_key_for_disposal(metadata_key);
+            self.close_pass_metadata_key(failure_key);
+            self.close_reserve_cohort_keys(key);
         })
     }
 
@@ -857,7 +944,7 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<CommunityStagedAbortV1, Error> {
         let key = (timeline, reservation_operation_id);
         self.entry_of(key, registered_rows)
-            .map(|()| CommunityStagedAbortV1 {
+            .map(|_| CommunityStagedAbortV1 {
                 key,
                 rows: registered_rows,
             })
@@ -880,36 +967,49 @@ impl MemoryCommunityDomainV1 {
         staged: &CommunityStagedAbortV1,
     ) -> Result<(), Error> {
         let CommunityStagedAbortV1 { key, rows } = *staged;
-        self.entry_of(key, rows).map(|()| {
+        self.entry_of(key, rows).map(|_| {
             self.pending_reservations.remove(&key);
             self.set_pass_status(key.0, key.1, CommunityPassStatusV1::Aborted);
         })
     }
 
-    fn entry_of(&self, key: (TimelineId, [u8; 16]), rows: u64) -> Result<(), Error> {
+    fn entry_of(&self, key: (TimelineId, [u8; 16]), rows: u64) -> Result<PendingPassV1, Error> {
         if !self.pass_states.contains_key(&key.0) {
             return Err(Error::EvidenceUnavailable);
         }
         // A pending entry belongs to an unresolved pass (R13.1(4)); the
         // Sealed-before-Commit rule is A5's and the live-call 15 is
         // A4e-2's, both on the record's status and `live` flag.
-        let held = self.pending_reservations.get(&key).filter(|_| {
-            self.pass_records
-                .get(&key)
-                .is_some_and(|record| record.status.unresolved())
-        });
-        match held {
-            Some(entry) if rows <= entry.rows => Ok(()),
+        let record = self
+            .pass_records
+            .get(&key)
+            .filter(|record| record.status.unresolved());
+        match record.zip(self.pending_reservations.get(&key)) {
+            Some((record, entry)) if rows <= entry.rows => Ok(PendingPassV1 {
+                pass_key: record.reserved.reservation.pass_key,
+                keys: [
+                    record.reserved.metadata_key,
+                    record.reserved.failure_cohort_key,
+                ],
+            }),
             _ => Err(Error::InvalidBinding),
         }
     }
+}
+
+/// What a pass with a pending entry tells its resolution: its key and the
+/// two keys it provisioned.
+#[derive(Clone, Copy)]
+struct PendingPassV1 {
+    pass_key: CommunityPassKeyV1,
+    keys: [[u8; 16]; 2],
 }
 
 /// The request is a valid CRI1 of the call's own, and the pass facts agree
 /// (R8.1(7), R15.3(2), R15.5).
 ///
 /// One member digest row per due member, ascending by roster index,
-/// `n_due + 1` trace rows, `F_p` of two targets each, two distinct key IDs,
+/// `n_due + 1` trace rows, `F_p` of two targets each, four distinct key IDs,
 /// and no more minted rows than pass rows. An invalid CRI1 (a zero digest or
 /// identity, a requested horizon outside `1..=i64::MAX`) is 3: a `run_pass`
 /// refusal never gives 2 (R10.4(2)).
@@ -936,7 +1036,7 @@ fn check_binding(input: &CommunityReserveInputV1) -> Result<CommunityReservation
         || !ascending
         || facts.trace_rows != due + 1
         || input.failure_reserve != facts.trace_rows.saturating_mul(2)
-        || facts.metadata_key == facts.failure_cohort_key
+        || !distinct_keys(facts)
         || input
             .minted
             .as_ref()
@@ -948,6 +1048,22 @@ fn check_binding(input: &CommunityReserveInputV1) -> Result<CommunityReservation
         CommunityReservationRequestV1::new(request).map_err(|_| Error::InvalidBinding)
     }
 }
+
+/// The pass's metadata, failure cohort and two trace cohort keys have four
+/// different protection IDs.
+fn distinct_keys(facts: &CommunityReservePassFactsV1) -> bool {
+    let ids = [
+        facts.metadata_key,
+        facts.failure_cohort_key,
+        facts.trace_cohort_keys[0],
+        facts.trace_cohort_keys[1],
+    ];
+    ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
+}
+
+/// Twenty-four hours in microseconds: how far past the Reserve sample the
+/// trace cohorts may last.
+const TRACE_WINDOW_MICROS: u64 = 86_400_000_000;
 
 /// The request's prepared input set is the pass facts' `[cmb1, cin1]` pairs
 /// ordered by member digest (parent annex, "prepared input set preimage").

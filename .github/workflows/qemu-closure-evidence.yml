@@ -20,7 +20,9 @@ on:
       - apps/pos-sandbox-evidence-adapter/**
       - apps/pos-sandboxd/**
       - crates/pos-reference/**
+      - crates/pos-conformance/tests/vectors/provider-cases-v1.json
       - fixtures/conformance/**
+      - scripts/check_provider_conformance.py
       - scripts/check_qemu_closure_evidence.py
       - scripts/test_check_qemu_closure_evidence.py
       - scripts/qemu_timeout_proof.py
@@ -165,12 +167,20 @@ jobs:
           --flake-lock deploy/nixos/flake.lock
           --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"
           "${RUNNER_TEMP}/qemu-closure-evidence"
+      # The control, admission and concurrent guest case runners are not built yet, so their cases may stay
+      # `not run`; a case that ran is judged without any allowance.
+      - name: Judge the provider conformance cases
+        run: >
+          python scripts/check_provider_conformance.py
+          --allow-not-run control,admission,concurrent
+          crates/pos-conformance/tests/vectors/provider-cases-v1.json
+          "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"
       - name: Hash every evidence file
         run: bash scripts/qemu-closure-evidence.sh seal "${RUNNER_TEMP}/qemu-closure-evidence"
       - name: Publish the hashed evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qemu-closure-evidence-${{ matrix.architecture }}-${{ github.sha }}
+          name: qemu-closure-evidence-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qemu-closure-evidence/
           if-no-files-found: error
           retention-days: 90
@@ -178,7 +188,7 @@ jobs:
         if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qemu-closure-diagnostics-${{ matrix.architecture }}-${{ github.sha }}
+          name: qemu-closure-diagnostics-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qemu-closure-evidence/
           if-no-files-found: ignore
           retention-days: 7

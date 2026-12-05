@@ -628,11 +628,17 @@ fn append_consents(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| LocalPrincipalErrorV1::Invalid);
     let bound = drafts.and_then(|drafts| {
-        host.bind_consent_authority(authority.append_permit())
-            .map(|()| drafts)
-            .map_err(|_| LocalPrincipalErrorV1::Unavailable)
+        authority
+            .serving_append_permit()
+            .ok()
+            .ok_or(LocalPrincipalErrorV1::Unavailable)
+            .and_then(|permit| {
+                host.bind_consent_authority(permit)
+                    .map(|()| (drafts, permit))
+                    .map_err(|_| LocalPrincipalErrorV1::Unavailable)
+            })
     });
-    bound.and_then(|drafts| {
+    bound.and_then(|(drafts, permit)| {
         host.command_sender()
             .and_then(|mut sender| {
                 sender
@@ -641,7 +647,7 @@ fn append_consents(
                         sender.append_consent_bounded(
                             timeline,
                             &drafts,
-                            authority.append_permit(),
+                            permit,
                             u64::try_from(MAX_CONSENT_HISTORY_EVENTS).unwrap_or(u64::MAX),
                         )
                     })

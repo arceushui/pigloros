@@ -101,7 +101,7 @@ impl Fixture {
         let mut store = SqliteStore::open(database.to_str().ok_or("database path is not UTF-8")?)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let authority = ConsentAuthority::new();
-        store.bind_consent_authority(authority.append_permit())?;
+        store.bind_consent_authority(authority.serving_append_permit()?)?;
         let grantee = EntityId::new();
         let owner = RecipientKeyOwnerV1::open(directory, grantee)?;
         let descriptor = store.enroll_recipient_key(&owner)?;

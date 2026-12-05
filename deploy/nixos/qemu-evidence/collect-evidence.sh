@@ -125,10 +125,35 @@ settled_devices() { # FILE
   done
 }
 
+# Write to FILE the devices that are not in the snapshot BEFORE, once there are none, for at most
+# DEVICE_POLLS seconds: a device a case leaked is not the next case's leak.
+settled_new_devices() { # BEFORE FILE
+  for _ in $(seq "${DEVICE_POLLS}"); do
+    devices | awk -v before="$1" 'BEGIN { while ((getline line < before) > 0) seen[line] } !($0 in seen)' \
+      >"$2"
+    if [[ ! -s $2 ]]; then
+      return 0
+    fi
+    sleep 1
+  done
+}
+
 # The provider's runtime root, and the guest-tmpfs FIFO that holds the stager.
 RUNTIME_ROOT=/run/pigloros
 STAGE_FIFO=/run/piglor-evidence-stage
 TERMINAL_QUALIFICATION_ROOT=/run/pigloros-terminal-qualification
+MOUNTINFO=/proc/self/mountinfo
+# The ceilings the stager takes after EXPORT_DIRECTORY for a case that is not a suite case, and
+# the most it accepts (GUEST_BOUNDS in apps/pos-sandboxd/src/packaged_conformance/stage.rs): memory
+# bytes, tasks, attempt watchdog ms, output bytes, work area bytes.
+GUEST_CEILINGS=(134217728 256 57999 1048576 16777216)
+DEVICE_POLLS=60
+# How many half-seconds the stager gets to report that it staged: 600 s, because staging
+# verifies the image and the first MountImage under aarch64 TCG has taken over 60 s; a case
+# that never reports costs this much of the job's 345 minutes. The most bytes of one evidence
+# file that the judge reads (scripts/check_provider_conformance.py MAX_EVIDENCE_BYTES).
+STAGE_POLLS=1200
+EVIDENCE_LIMIT=65536
 
 # The provider's empty private runtime directories, as its startup leaves them.
 provision_runtime() {
@@ -157,7 +182,7 @@ driver_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION
   pos-sandboxd-conformance "$2" "$3" "$4" "${images}/adapter" honest <"${fifo}" >"${dir}/report" 2>"${dir}/driver-stderr" &
   pid=$!
   exec {control}>"${fifo}"
-  for _ in $(seq 600); do
+  for _ in $(seq "${STAGE_POLLS}"); do
     if [[ -s ${dir}/report ]] || ! kill -0 "${pid}" 2>/dev/null; then
       break
     fi
@@ -231,49 +256,33 @@ start_runtime() { # BINARY
 # SPR1 ordinals, digests); the attempt unit's lines come from PID 1's journal, the only source
 # of the unit's Result as systemd reports it ("Deactivated successfully" is Result=success).
 # Their absence is judged by the checker, never here.
-signal_fixture_payload() { # SELECTOR_PID
-  local listing unit pid executable
-  for _ in $(seq 2400); do
-    kill -0 "$1" 2>/dev/null || return 1
-    listing="$(systemctl list-units --type=service --state=running --no-legend --plain --full 'pigloros-attempt-*.service')"
-    if [[ -n ${listing} && ${listing} != *$'\n'* ]]; then
-      read -r unit _ <<<"${listing}"
-      if [[ ${unit} =~ ^pigloros-attempt-[0-9a-f]{32}[.]service$ ]]; then
-        pid="$(systemctl show --property=MainPID --value "${unit}")"
-        if [[ ${pid} =~ ^[1-9][0-9]+$ ]] && executable="$(readlink "/proc/${pid}/exe")" \
-          && [[ ${executable} == */adapter ]]; then
-          systemctl kill --kill-whom=main --signal=SIGKILL "${unit}"
-          return
-        fi
-      fi
-    fi
-    sleep 0.1
-  done
-  return 1
-}
-
-execute_case() { # DIR EXPORT_DIRECTORY
-  local main_pid attempt selector signal_worker status=0
+execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
+  local main_pid attempt status=0
   local qualification="${TERMINAL_QUALIFICATION_ROOT}"
   install -d -m 0700 "${qualification}" "$1/execute-bundle"
   main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
-  if [[ $1 == daemon/signal ]]; then
-    timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
-      >"$1/execute-report" 2>"$1/execute-stderr" &
-    selector=$!
-    signal_fixture_payload "${selector}" &
-    signal_worker=$!
-    wait "${selector}" || status=$?
-    wait "${signal_worker}" || status=1
-  else
-    timeout 240 pos-sandboxd-conformance execute "$2" "${main_pid}" \
-      >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
-  fi
+  local option=--qualify
+  case $1 in
+    daemon/signal) option=--signal-adapter ;;
+    daemon/cancelled) option=--cancel ;;
+    daemon/pre-release-input) option=--fail-input ;;
+    daemon/provider-death) option=--provider-death ;;
+  esac
+  local execute_arguments=(execute "$2" "${main_pid}" "${option}")
+  timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
+    >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
-    cp -a -- "${qualification}/${attempt}/." "$1/execute-bundle/"
-    rm -r -- "${qualification}/${attempt}"
+    # The 9p evidence share assigns host ownership. The verified record bytes
+    # are independent of that ownership.
+    cp -a --no-preserve=ownership -- "${qualification}/${attempt}/." "$1/execute-bundle/"
+    rm -r -- "${qualification:?}/${attempt:?}"
+  fi
+  if [[ $1 == daemon/straggler ]]; then
+    # The orphan runs the attempt's /adapter as "idle 600000" (leave_orphan in the evidence adapter),
+    # far longer than the attempt, so only the provider can have ended it.
+    { pgrep -a -f '(^|/)adapter idle 600000$' || true; } >"$1/straggler-processes"
   fi
   journalctl --sync
   # Diagnostics for an attempt that did not complete: everything the guest logged lately.
@@ -286,8 +295,60 @@ execute_case() { # DIR EXPORT_DIRECTORY
     systemctl show 'pigloros-attempt-*.service' --all \
       --property=Id,User,DynamicUser,ExecMainStatus,ExecMainCode,Result,ActiveState || true
   } >"$1/executable-diagnostics" 2>&1
-  journalctl --boot --no-pager --output=short-monotonic _PID=1 \
+  journalctl --boot --since="@$3" --no-pager --output=short-monotonic _PID=1 \
     | { grep -F 'pigloros-attempt-' || true; } >"$1/attempt-journal"
+}
+
+# The restarted runtime reports READY before its reconciliation runs, so what it did to the dead
+# provider's attempt unit is observed, not assumed: wait, bounded, until its journal (from SINCE on)
+# records that reconciliation finished or ended otherwise. Everything it cleans is done by then.
+# A timeout is recorded and fails the case. Reconciliation may wait up to 70 s for a recent
+# activation, so the bound is 150 s.
+wait_for_recovery() { # ATTEMPT_UNIT SINCE
+  local attempts="${RECOVERY_WAIT_ATTEMPTS:-300}" log
+  while ((attempts-- > 0)); do
+    log="$(journalctl --boot --since="@$2" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
+    if grep -Eq '^pos-sandboxd: restart reconciliation (finished|failed|could not start)' <<<"${log}" \
+      || grep -Fxq "could not retire held attempt unit $1" <<<"${log}"; then
+      return 0
+    fi
+    sleep "${RECOVERY_WAIT_STEP:-0.5}"
+  done
+  return 1
+}
+
+recover_fixture_runtime() { # DIR BINARY
+  local attempt status=0 reconciled=0 name since
+  attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
+  : >"$1/recovery-unit"
+  : >"$1/recovery-cgroup"
+  : >"$1/recovery-mounts"
+  : >"$1/recovery-attempt-files"
+  pos-sandboxd-conformance recover-endpoints 2>"$1/recovery-stderr" || status=$?
+  since="$(date +%s)"
+  if [[ $status == 0 ]]; then
+    start_runtime "$2" 2>>"$1/recovery-stderr" || status=$?
+  fi
+  if [[ $status == 0 ]]; then
+    wait_for_recovery "pigloros-attempt-${attempt}.service" "${since}" || reconciled=1
+  fi
+  printf '%s\n' "${status}" >"$1/recovery-status"
+  printf '%s\n' "${reconciled}" >"$1/recovery-reconcile"
+  systemctl show "${RUNTIME_UNIT}.service" --property=MainPID,ActiveState,SubState,Result \
+    >"$1/recovery-state"
+  if [[ ${attempt} =~ ^[0-9a-f]{32}$ ]]; then
+    name="pigloros-attempt-${attempt}.service"
+    systemctl list-units --all --type=service --no-legend --plain --full "${name}" >"$1/recovery-unit"
+    if [[ -e /sys/fs/cgroup/system.slice/${name} ]]; then
+      stat --format='%i' "/sys/fs/cgroup/system.slice/${name}" >"$1/recovery-cgroup" || true
+    fi
+    findmnt --raw --noheadings --output TARGET,FSTYPE \
+      | awk -v root="${RUNTIME_ROOT}/sandbox/attempts/${attempt}" \
+        '$1 == root || index($1, root "/") == 1' >"$1/recovery-mounts"
+    if [[ -e ${RUNTIME_ROOT}/sandbox/attempts/${attempt} ]]; then
+      find "${RUNTIME_ROOT}/sandbox/attempts/${attempt}" -printf '%p\n' >"$1/recovery-attempt-files" || true
+    fi
+  fi
 }
 
 # The directory of the stager export, removed on every way out of the script (a failing command
@@ -302,7 +363,7 @@ trap remove_exports EXIT
 
 daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
   local dir="daemon/$1" image="$2" certificate="$3" description="$4"
-  local fifo="${STAGE_FIFO}" control line binary pid status=0 start=0 stop=0
+  local fifo="${STAGE_FIFO}" control line binary pid started_since status=0 start=0 stop=0
   shift 4
   mkdir -p "${dir}"
   # The fallback-tunnel sysctl the runtime starts under: it refuses step 7 below 1.
@@ -312,13 +373,24 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
   sha256sum "${launcher}" >"${dir}/launcher-sha256"
   readelf -hldW "${launcher}" >"${dir}/launcher-program-headers"
   : >"${dir}/start-stderr"
+  # Every case runs the same attempt identity, so a unit an earlier case left behind would make this
+  # case's start collide with it: the listing is evidence the checker requires empty, and only then
+  # is the leftover ended so that this case can start.
+  systemctl list-units --all --no-legend --plain 'pigloros-attempt-*.service' >"${dir}/leftover-units" || true
+  systemctl kill --kill-whom=all --signal=SIGKILL 'pigloros-attempt-*.service' || true
+  for _ in $(seq 1 50); do
+    [[ -z "$(systemctl list-units --no-legend --plain --state=active,activating,deactivating 'pigloros-attempt-*.service')" ]] && break
+    sleep 0.2
+  done
+  systemctl reset-failed 'pigloros-attempt-*.service' || true
   provision_runtime
   # The control FIFO lives on the guest's tmpfs, not on the 9p evidence share.
   mkfifo -m 0600 "${fifo}"
   # The stager writes the selector's side of the staged execution (SPX1, EVR1, EAI1) here.
   exports="$(mktemp -d)"
   pos-sandboxd-conformance stage "${image}" "${certificate}" "${description}" "${images}/adapter" \
-    "${spi1}" "${RUNTIME_KEY_FILE}" "${launcher}" "${exports}" "$@" <"${fifo}" >"${dir}/stage-report" 2>"${dir}/stage-stderr" &
+    "${spi1}" "${RUNTIME_KEY_FILE}" "${launcher}" "${exports}" "${GUEST_CEILINGS[@]}" "$@" \
+    <"${fifo}" >"${dir}/stage-report" 2>"${dir}/stage-stderr" &
   pid=$!
   exec {control}>"${fifo}"
   for _ in $(seq 600); do
@@ -332,6 +404,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     binary="${line#*$'\t'}"
     # The installed copy is byte for byte the launcher the guest built.
     sha256sum "${binary}" >"${dir}/provider-sha256"
+    started_since="$(date +%s.%6N)"
     start_runtime "${binary}" 2>"${dir}/start-stderr" || start=$?
     # A start failure (timeout, notify protocol, exec) may not be printed by
     # systemd-run (not verified), so record the unit's state and journal right
@@ -339,7 +412,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     systemctl show "${RUNTIME_UNIT}.service" --property=ActiveState,SubState,Result,ExecMainStatus \
       >"${dir}/start-state"
     journalctl --sync
-    journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
+    journalctl --boot --since="@${started_since}" --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
       >"${dir}/start-journal"
     systemctl show "${RUNTIME_UNIT}.service" \
       --property=Id,ActiveState,SubState,MainPID,Type,NotifyAccess,ExitType,KillMode,Restart,CollectMode,UMask,StandardInput,TimeoutStartUSec,RuntimeMaxUSec,Environment,EnvironmentFiles,PassEnvironment,Sockets,OpenFile,ExtraFileDescriptors,ExecStart \
@@ -349,11 +422,14 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     runtime_credentials >"${dir}/runtime-credentials"
     readlink "/proc/$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")/exe" >"${dir}/runtime-exe" || true
     find "${RUNTIME_ROOT}" -printf '%P\t%y\t%m\n' | sort >"${dir}/runtime-tree"
-    execute_case "${dir}" "${exports}"
+    execute_case "${dir}" "${exports}" "${started_since}"
+    if [[ ${dir} == daemon/provider-death ]]; then
+      recover_fixture_runtime "${dir}" "${binary}"
+    fi
     systemctl stop "${RUNTIME_UNIT}.service" || stop=$?
     # PID 1's stop lines may not have reached the journal yet.
     journalctl --sync
-    journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" >"${dir}/runtime-log"
+    journalctl --boot --since="@${started_since}" --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" >"${dir}/runtime-log"
   fi
   printf '%s\n' "${start}" >"${dir}/start-status"
   printf '%s\n' "${stop}" >"${dir}/stop-status"
@@ -374,6 +450,186 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     umount --lazy "${target}" || printf '%s\n' "${target}" >>"${dir}/leftover-umount-failures"
   done
   rm -rf "${RUNTIME_ROOT}"
+}
+
+# --- The provider conformance cases ---------------------------------
+
+# The mount points of the runtime root itself and of everything below it, not of a sibling that
+# only shares its prefix.
+# mountinfo writes a space, tab, newline and backslash of a path as \040, \011, \012 and \134.
+# The text is decoded once, byte for byte (the C locale keeps sprintf %c to one byte), and a
+# decoded newline becomes a space, so that one mount stays one line.
+runtime_mounts() {
+  LC_ALL=C awk -v root="${RUNTIME_ROOT}" '
+    function unescape(text,   out, code) {
+      while (match(text, /\\[0-7][0-7][0-7]/)) {
+        code = substr(text, RSTART + 1, 1) * 64 + substr(text, RSTART + 2, 1) * 8 \
+          + substr(text, RSTART + 3, 1)
+        out = out substr(text, 1, RSTART - 1) (code == 10 ? " " : sprintf("%c", code))
+        text = substr(text, RSTART + RLENGTH)
+      }
+      return out text
+    }
+    { path = unescape($5) }
+    path == root || index(path, root "/") == 1 { print path }
+  ' "${MOUNTINFO}"
+}
+
+# Stop every attempt unit that is still loaded, then detach every mount under the runtime root,
+# deepest first, so that the root can be removed and the next case, which reuses the attempt
+# names, starts clean. What the provider leaked is already on record in `leftovers`.
+release_runtime_mounts() {
+  local mount
+  timeout 30 systemctl stop 'pigloros-attempt-*' 2>/dev/null || true
+  systemctl reset-failed 'pigloros-attempt-*' 2>/dev/null || true
+  while read -r mount; do
+    umount --lazy -- "${mount}" || true
+  done < <(runtime_mounts | sort -r)
+}
+
+# Remove the runtime root after the case. A mount that is still there makes the removal fail,
+# which is never a reason to stop the collector: provider_case skips a case whose root is left.
+clear_runtime_root() {
+  release_runtime_mounts
+  rm -rf --one-file-system "${RUNTIME_ROOT}" || true
+}
+
+# The resources the case left behind, written to FILE as the judge reads them
+# (scripts/check_provider_conformance.py): the row `clean`, or one
+# `leak<TAB>KIND<TAB>DETAIL` row each for a loop or device-mapper device or a
+# mount under the runtime root (mount), a loaded attempt unit (unit) and an
+# attempt cgroup (cgroup). Called once the runtime is stopped and unstaged. Devices are those
+# that are not in the snapshot DEVICES_BEFORE taken when the case began.
+record_leftovers() { # FILE DEVICES_BEFORE
+  local devices found walk
+  devices="$(mktemp)"
+  found="$(mktemp)"
+  walk="$(mktemp)"
+  settled_new_devices "$2" "${devices}"
+  # A directory that vanishes during the walk makes find exit non-zero after it printed what it
+  # found: those rows are still leaks. A walk that fails before it printed anything proves no
+  # absence, so it is recorded as a leak the judge fails, never as `clean`.
+  find /sys/fs/cgroup -name 'pigloros-attempt-*' -printf '%P\n' >"${walk}" 2>/dev/null \
+    || [[ -s ${walk} ]] || printf 'cgroup-walk-failed\n' >"${walk}"
+  {
+    # A blank line names no resource, and a row without a detail is malformed to the judge.
+    awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }' "${devices}"
+    runtime_mounts | awk 'NF { gsub(/\t/, " "); print "leak\tmount\t" $0 }'
+    systemctl list-units --all --plain --no-legend --no-pager 'pigloros-attempt-*' \
+      | awk 'NF { print "leak\tunit\t" $1 }'
+    awk 'NF { print "leak\tcgroup\t" $0 }' "${walk}"
+  } >"${found}"
+  if [[ -s ${found} ]]; then
+    head -n 200 "${found}" >"$1"
+  else
+    printf 'clean\n' >"$1"
+  fi
+  rm -- "${devices}" "${found}" "${walk}"
+}
+
+# Keep at most EVIDENCE_LIMIT bytes of FILE. The judge reads execute-report whole, so it must fit;
+# it only checks that execute-stderr is a plain file, and that one exceeds the limit by the
+# stager's status line, which is appended after the cut.
+cap_evidence() { # FILE
+  head -c "${EVIDENCE_LIMIT}" "$1" >"$1.cap"
+  mv -- "$1.cap" "$1"
+}
+
+# A case that cannot start because the runtime root is still there: no report (the judge fails
+# it as no evidence), and a leak row that says why.
+skip_provider_case() { # DIR
+  printf 'the runtime root %s could not be removed after the previous case: case skipped\n' \
+    "${RUNTIME_ROOT}" >"$1/execute-stderr"
+  printf 'leak\tmount\truntime-root-not-removed\n' >"$1/leftovers"
+}
+
+# One single-execute case of the provider conformance suite: stage the
+# installation with the case's own ceilings as the attempt limits and its
+# arguments for the adapter, start the composed runtime as the staged binary,
+# run the selector's one `execute` exchange, then stop and unstage. Everything
+# is raw output under provider-cases/ID (execute-report, execute-stderr,
+# execute-status, timings, leftovers); the judge owns every verdict.
+provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT...
+  local ceilings=("${@:2:5}") arguments=("${@:7}")
+  local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
+  local status=0 execute=0 start before
+  # The id names a directory, and the judge refuses any other name.
+  if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+    printf 'provider_case: %q is not a case id\n' "$1" >&2
+    return 1
+  fi
+  mkdir -p "${dir}"
+  # provision_runtime is a plain mkdir: a root the last case left would stop the collector. Clear
+  # it again first (a mount may have gone since), and skip the case only if it is still there.
+  if [[ -e ${RUNTIME_ROOT} ]]; then
+    clear_runtime_root
+  fi
+  if [[ -e ${RUNTIME_ROOT} ]]; then
+    skip_provider_case "${dir}"
+    return 0
+  fi
+  before="$(mktemp)"
+  devices >"${before}"
+  provision_runtime
+  # Every case admits the same attempt, and the provider exports its records under a directory
+  # named after it, which it refuses to create twice.
+  rm -rf -- "${TERMINAL_QUALIFICATION_ROOT:?}"
+  install -d -m 0700 "${TERMINAL_QUALIFICATION_ROOT}"
+  # The control FIFO lives on the guest's tmpfs, not on the 9p evidence share.
+  mkfifo -m 0600 "${fifo}"
+  exports="$(mktemp -d)"
+  report="$(mktemp)"
+  pos-sandboxd-conformance stage "${images}/positive.raw" "${images}/positive.der" \
+    "$(cat "${images}/positive.description")" "${images}/adapter" "${spi1}" "${RUNTIME_KEY_FILE}" \
+    "${launcher}" "${exports}" "${ceilings[@]}" "${arguments[@]}" <"${fifo}" >"${report}" \
+    2>"${dir}/execute-stderr" &
+  pid=$!
+  exec {control}>"${fifo}"
+  for _ in $(seq "${STAGE_POLLS}"); do
+    if [[ -s ${report} ]] || ! kill -0 "${pid}" 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+  # A stager that never reported (wedged before it read its control input) must not hold the wait.
+  if [[ ! -s ${report} ]]; then
+    kill -KILL "${pid}" 2>/dev/null || true
+  fi
+  line="$(head -n 1 "${report}")"
+  if [[ ${line} == staged$'\t'* ]] && start_runtime "${line#*$'\t'}" 2>>"${dir}/execute-stderr"; then
+    main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+    start="$(cut -d ' ' -f 1 /proc/uptime)"
+    # The exchange's own deadline bounds it; this only keeps a hung driver from hanging the guest.
+    # The driver prints its report only after the whole exchange (execute.rs builds every line
+    # first), so a driver the timeout kills leaves an empty report, which the judge fails; the
+    # status explains it and is not judged.
+    timeout 900 pos-sandboxd-conformance execute "${exports}" "${main_pid}" \
+      >"${dir}/execute-report" 2>>"${dir}/execute-stderr" || execute=$?
+    awk -v start="${start}" '{ printf "execute-seconds\t%.2f\n", $1 - start }' /proc/uptime >"${dir}/timings"
+    printf '%s\n' "${execute}" >"${dir}/execute-status"
+    cap_evidence "${dir}/execute-report"
+  fi
+  # A stop that fails leaves its trace in the unit's own state, which the leftovers read.
+  systemctl stop "${RUNTIME_UNIT}.service" 2>>"${dir}/execute-stderr" || true
+  exec {control}>&-
+  wait "${pid}" || status=$?
+  # What the runtime and attempt units said, to read a case that ended before it ran (the judge
+  # reads none of this file); the last 300 lines of them are enough.
+  journalctl --sync || true
+  { journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
+    --unit='pigloros-attempt-*' || true; } | tail -n 300 >>"${dir}/execute-stderr"
+  # The stdout and stderr of the runtime and attempt units.
+  { journalctl --boot --no-pager --output=cat _TRANSPORT=stdout \
+    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
+    | tail -n 2000 >"${dir}/runtime-output"
+  cap_evidence "${dir}/runtime-output"
+  # Cut first, so that a noisy stderr cannot lose the stager's status line.
+  cap_evidence "${dir}/execute-stderr"
+  printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
+  rm -- "${fifo}"
+  record_leftovers "${dir}/leftovers" "${before}"
+  rm -rf -- "${exports}" "${report}" "${before}"
+  clear_runtime_root
 }
 
 # One raw MountImage call with the provider's exact parameters, so that the
@@ -562,6 +818,9 @@ images="${PIGLOR_EVIDENCE_IMAGES:?}"
 spi1="${PIGLOR_EVIDENCE_SPI1:?}"
 # The provider executable: the static pos-sandboxd the stager installs.
 launcher="${PIGLOR_EVIDENCE_LAUNCHER:?}"
+# One row per single-execute provider conformance case, written from the committed vector:
+# ID, the five ceilings (memory, tasks, watchdog ms, output, work) and the adapter arguments.
+provider_cases="${PIGLOR_EVIDENCE_PROVIDER_CASES:?}"
 mkdir cases
 # The raw call runs first. Its first MountImage also loads what mountfsd's
 # probing needs, which under aarch64 TCG took longer than the provider's 60 s
@@ -584,11 +843,53 @@ journalctl --boot --no-pager --output=short-monotonic --unit=systemd-mountfsd.se
 # provider binary, READY, then stopped.
 mkdir daemon
 positive_description="$(cat "${images}/positive.description")"
+daemon_case pre-release-input "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
 daemon_case start "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
 daemon_case nonzero-exit "${images}/positive.raw" "${images}/positive.der" "${positive_description}" adapter-crash
-daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" idle 90000
+daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 daemon_case straggler "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-straggler
 daemon_case runtime-timeout "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
+daemon_case cancelled "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
+daemon_case provider-death "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
+
+# Observe the stop-post helper's inherited standard streams after a refused start.
+terminal_i13() {
+  local launcher="$1" directory unit runner input_write output_read observer_status=0
+  [[ "${launcher}" =~ ^/[[:alnum:]/._-]+$ ]] || return 1
+  directory="$(mktemp -d /run/piglor-i13.XXXXXX)" || return 1
+  trap 'rm -r -- '"$(printf '%q' "${directory}")" EXIT
+  unit="piglor-i13-${BASHPID}.service"
+  mkfifo -- "${directory}/input" "${directory}/output" || return 1
+  systemd-run --quiet --wait --collect --pipe --service-type=exec --unit="${unit}" \
+    --property="ExecStopPost=-${launcher} terminal-hold" --property=TimeoutStopSec=60s \
+    -- "${launcher}" launch-barrier 00 \
+    <"${directory}/input" >"${directory}/output" 2>/dev/null &
+  runner=$!
+  exec {input_write}>"${directory}/input" {output_read}<"${directory}/output" || return 1
+  pos-sandboxd-conformance terminal-i13 "${unit}" "${launcher}" \
+    <&"${output_read}" 3>&"${input_write}" || observer_status=$?
+  # The fixture's main command already has an independently verified failure.
+  wait "${runner}" || true
+  return "${observer_status}"
+}
+
+i13_status=0
+timeout 65 "${BASH}" -c "$(declare -f terminal_i13); terminal_i13 \"\$1\"" i13 "${launcher}" \
+  >terminal-i13 2>terminal-i13-stderr || i13_status=$?
+printf '%s\n' "${i13_status}" >terminal-i13-status
+# A timeout stops the inner shell before its EXIT trap runs, so the unit, the helper it holds and
+# the directory are removed here.
+systemctl kill --kill-whom=all --signal=SIGKILL 'piglor-i13-*.service' || true
+systemctl stop 'piglor-i13-*.service' || true
+systemctl reset-failed 'piglor-i13-*.service' || true
+rm -rf -- /run/piglor-i13.* || true
+
+# The provider conformance cases, each on its own staged installation.
+mkdir provider-cases
+while IFS=$'\t' read -r -u 3 id memory tasks watchdog output work arguments; do
+  read -r -a case_arguments <<<"${arguments}"
+  provider_case "${id}" "${memory}" "${tasks}" "${watchdog}" "${output}" "${work}" "${case_arguments[@]}"
+done 3<"${provider_cases}"
 
 # ADR-069 R14: the init namespace and its fallback tunnel devices, then the
 # unit namespace under each value of the fallback-tunnel sysctl. The modules

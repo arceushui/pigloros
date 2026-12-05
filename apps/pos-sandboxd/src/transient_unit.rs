@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
     AttemptEvidenceProfile, LaunchParameters, SandboxLimit, SandboxProviderProtocolError,
+    TERMINAL_STOP_TIMEOUT_USEC,
 };
 use zbus::{Fd, OwnedFd};
 
@@ -21,8 +22,6 @@ const HOST_SERVICE_DESCRIPTOR_NAME: &str = "piglor-host-service-v1";
 const ELM1_LIMIT_COUNT: usize = 17;
 /// The one launcher-mode argument (`crate::launcher::LAUNCH_BARRIER_MODE`).
 const LAUNCH_BARRIER_ARGUMENT: &str = "launch-barrier";
-/// The stop-post helper argument (`crate::launcher::TERMINAL_HOLD_MODE`).
-const TERMINAL_HOLD_ARGUMENT: &str = "terminal-hold";
 /// ELM1 limit 9 (`WorkBytes`) sizes the one optional writable mount.
 const WORK_BYTES_LIMIT_ID: usize = 9;
 /// The sole writable mount point (ADR-069 section 6).
@@ -338,7 +337,7 @@ impl LauncherInvocation {
         parameters: &LaunchParameters,
     ) -> Result<Self, SandboxProviderProtocolError> {
         parameters.to_canonical_cbor().map(|bytes| Self {
-            lpv1_hex: crate::lower_hex(&bytes),
+            lpv1_hex: crate::hex::lower_hex(&bytes),
         })
     }
 
@@ -657,15 +656,16 @@ fn tail_properties(
     descriptors: Vec<(OwnedFd, String)>,
     service_limits: &SystemdServiceLimits,
     invocation: &LauncherInvocation,
+    terminal_hold: Vec<SystemdTransientUnitProperty>,
     stdio: UnitStdio,
-) -> [SystemdTransientUnitProperty; 6] {
+) -> Vec<SystemdTransientUnitProperty> {
     let standard = |kind, descriptor| {
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(kind),
             SystemdTransientUnitValue::StandardDescriptor(Some(descriptor)),
         )
     };
-    [
+    let mut properties = vec![
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(
                 SystemdDynamicPropertyKind::ExtraFileDescriptors,
@@ -682,6 +682,9 @@ fn tail_properties(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStart),
             SystemdTransientUnitValue::ExecCommands(invocation.exec_start()),
         ),
+    ];
+    properties.extend(terminal_hold);
+    properties.extend([
         standard(
             SystemdDynamicPropertyKind::StandardInputFileDescriptor,
             stdio.input,
@@ -693,6 +696,28 @@ fn tail_properties(
         standard(
             SystemdDynamicPropertyKind::StandardErrorFileDescriptor,
             stdio.error,
+        ),
+    ]);
+    properties
+}
+
+/// The stop-post helper command and timeout the terminal-hold profile submits; none otherwise.
+fn terminal_hold_properties(profile: AttemptEvidenceProfile) -> Vec<SystemdTransientUnitProperty> {
+    if profile != AttemptEvidenceProfile::SystemdTerminalHold {
+        return Vec::new();
+    }
+    vec![
+        SystemdTransientUnitProperty::new(
+            SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
+            SystemdTransientUnitValue::ExecCommands(vec![
+                TransientUnitRequest::terminal_hold_command(),
+            ]),
+        ),
+        SystemdTransientUnitProperty::new(
+            SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::TimeoutStopUSec),
+            SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
+                TERMINAL_STOP_TIMEOUT_USEC,
+            )),
         ),
     ]
 }
@@ -988,16 +1013,13 @@ pub struct TransientUnitRequest {
 }
 
 impl TransientUnitRequest {
-    /// The qualified systemd stop phase timeout, in microseconds.
-    pub(crate) const TERMINAL_STOP_TIMEOUT_USEC: u64 = 60_000_000;
-
     /// The exact stop-post command tuple, including its ignore-failure flag.
     pub(crate) fn terminal_hold_command() -> (String, Vec<String>, bool) {
         (
             LAUNCHER_DESTINATION.to_owned(),
             vec![
                 LAUNCHER_DESTINATION.to_owned(),
-                TERMINAL_HOLD_ARGUMENT.to_owned(),
+                crate::launcher::TERMINAL_HOLD_MODE.to_owned(),
             ],
             true,
         )
@@ -1058,7 +1080,7 @@ impl TransientUnitRequest {
                     )]),
                 ));
             }
-            if *property == SystemdHardeningProperty::SystemCallArchitectures {
+            if *property == SystemdHardeningProperty::SystemCallErrorNumber {
                 properties.push(SystemdTransientUnitProperty::new(
                     SystemdTransientUnitPropertyKind::Dynamic(
                         SystemdDynamicPropertyKind::SystemCallFilter,
@@ -1097,41 +1119,14 @@ impl TransientUnitRequest {
             descriptors,
             service_limits,
             &invocation,
+            terminal_hold_properties(profile),
             stdio,
         ));
-        properties.extend(
-            Self::terminal_hold_properties(profile)
-                .into_iter()
-                .flatten(),
-        );
         Self {
             properties,
             system_call_filter,
             profile,
         }
-    }
-
-    fn terminal_hold_properties(
-        profile: AttemptEvidenceProfile,
-    ) -> Option<[SystemdTransientUnitProperty; 2]> {
-        (profile == AttemptEvidenceProfile::SystemdTerminalHold).then(|| {
-            [
-                SystemdTransientUnitProperty::new(
-                    SystemdTransientUnitPropertyKind::Dynamic(
-                        SystemdDynamicPropertyKind::ExecStopPost,
-                    ),
-                    SystemdTransientUnitValue::ExecCommands(vec![Self::terminal_hold_command()]),
-                ),
-                SystemdTransientUnitProperty::new(
-                    SystemdTransientUnitPropertyKind::Dynamic(
-                        SystemdDynamicPropertyKind::TimeoutStop,
-                    ),
-                    SystemdTransientUnitValue::Numeric(SystemdTransientUnitNumericValue::U64(
-                        Self::TERMINAL_STOP_TIMEOUT_USEC,
-                    )),
-                ),
-            ]
-        })
     }
 
     pub(crate) const fn profile(&self) -> AttemptEvidenceProfile {

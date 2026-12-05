@@ -22,6 +22,10 @@ use crate::{commit_epoch_for_append_v1, EntityId, GatewayModeBindingRecordV1};
 /// Largest canonical content of one revision, in bytes.
 pub const MAX_GATEWAY_REVISION_CONTENT_BYTES: usize = 65_536;
 
+/// Most revision keys, erased ones included, one subject holds and one batch
+/// erasure names.
+pub const GATEWAY_REVISION_ERASURE_MAX_V1: usize = 4_096;
+
 /// Closed failures of the Gateway revision store port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum GatewayRevisionErrorV1 {
@@ -41,6 +45,14 @@ pub enum GatewayRevisionErrorV1 {
     /// The writer's execution-mode binding is not the store's.
     #[error("gateway revision writer is not attached to the store's mode binding")]
     ModeBindingStale,
+    /// The subject already holds [`GATEWAY_REVISION_ERASURE_MAX_V1`] revision
+    /// keys, erased ones included.
+    #[error("gateway revision subject has reached its revision limit")]
+    SubjectRevisionLimit,
+    /// The subject's erasure holds it at or past its access freeze, so no
+    /// revision of it may be committed.
+    #[error("gateway revision subject is frozen by an erasure")]
+    SubjectFrozen,
     /// The adapter cannot read or commit the revision.
     #[error("gateway revision store is unavailable")]
     Unavailable,
@@ -445,6 +457,40 @@ pub fn admit_gateway_revision_v1(
     }
 }
 
+/// Whether a subject that holds `subject_revisions` revision keys, erased
+/// ones included, may commit one more.
+///
+/// # Errors
+/// Returns [`GatewayRevisionErrorV1::SubjectRevisionLimit`] once the subject
+/// holds [`GATEWAY_REVISION_ERASURE_MAX_V1`] keys.
+pub const fn ensure_gateway_revision_capacity_v1(
+    subject_revisions: usize,
+) -> Result<(), GatewayRevisionErrorV1> {
+    if subject_revisions < GATEWAY_REVISION_ERASURE_MAX_V1 {
+        Ok(())
+    } else {
+        Err(GatewayRevisionErrorV1::SubjectRevisionLimit)
+    }
+}
+
+/// The revision keys a batch erasure names, in permit order.
+///
+/// # Errors
+/// Returns [`GatewayRevisionErrorV1::InvalidRecord`] for more than
+/// [`GATEWAY_REVISION_ERASURE_MAX_V1`] permits.
+pub fn gateway_revision_erasure_keys_v1(
+    permits: &[GatewayRevisionErasurePermitV1],
+) -> Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1> {
+    (permits.len() <= GATEWAY_REVISION_ERASURE_MAX_V1)
+        .then(|| {
+            permits
+                .iter()
+                .map(GatewayRevisionErasurePermitV1::key)
+                .collect()
+        })
+        .ok_or(GatewayRevisionErrorV1::InvalidRecord)
+}
+
 /// The request digest an idempotency record keeps once its revision is
 /// erased: no byte derived from the erased content survives in it.
 pub const ERASED_GATEWAY_REVISION_REQUEST_DIGEST: [u8; 32] = [0; 32];
@@ -543,12 +589,14 @@ pub trait GatewayRevisionPortV1 {
     ///
     /// A retry under a recorded idempotency identity is answered by
     /// [`replay_gateway_revision_v1`]. Otherwise the draft is admitted by
-    /// [`admit_gateway_revision_v1`] under [`gateway_revision_mode_v1`].
+    /// [`admit_gateway_revision_v1`] under [`gateway_revision_mode_v1`], and
+    /// then by [`ensure_gateway_revision_capacity_v1`] over the keys its
+    /// subject already holds, erased ones included.
     ///
     /// # Errors
-    /// Returns [`GatewayRevisionErrorV1::IdempotencyConflict`], the admission
-    /// and mode-binding errors, or a closed invalid-record or unavailable
-    /// error.
+    /// Returns [`GatewayRevisionErrorV1::IdempotencyConflict`], the admission,
+    /// mode-binding and subject-limit errors, or a closed invalid-record or
+    /// unavailable error.
     fn commit_gateway_revision(
         &mut self,
         draft: GatewayRevisionDraftV1,
@@ -563,6 +611,19 @@ pub trait GatewayRevisionPortV1 {
         key: GatewayRevisionKeyV1,
     ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
 
+    /// The keys of every revision whose subject is `subject`, erased ones
+    /// included, in `(kind code, resource ID, revision)` order, at most
+    /// `maximum + 1` of them: a longer answer than `maximum` tells the caller
+    /// the set is over its limit.
+    ///
+    /// # Errors
+    /// Returns a closed invalid-record or unavailable error.
+    fn gateway_revisions_of_subject(
+        &self,
+        subject: EntityId,
+        maximum: usize,
+    ) -> Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1>;
+
     /// Erase the permit's revision: delete its row and content, keep its
     /// tombstone, and rewrite the request digest of its idempotency record to
     /// [`ERASED_GATEWAY_REVISION_REQUEST_DIGEST`] in the same transaction.
@@ -575,6 +636,19 @@ pub trait GatewayRevisionPortV1 {
         &mut self,
         permit: GatewayRevisionErasurePermitV1,
     ) -> Result<Option<GatewayRevisionTombstoneV1>, GatewayRevisionErrorV1>;
+
+    /// Erase every permit's revision in one transaction: each element answers
+    /// as [`Self::erase_gateway_revision`] does, and either all revisions are
+    /// erased or none is.
+    ///
+    /// # Errors
+    /// Returns [`GatewayRevisionErrorV1::InvalidRecord`] for more than
+    /// [`GATEWAY_REVISION_ERASURE_MAX_V1`] permits, or a closed invalid-record
+    /// or unavailable error.
+    fn erase_gateway_revisions(
+        &mut self,
+        permits: Vec<GatewayRevisionErasurePermitV1>,
+    ) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1>;
 }
 
 #[cfg(test)]
@@ -779,6 +853,60 @@ mod tests {
         );
         assert_eq!(
             replay_gateway_revision_v1(None, digest, &draft),
+            Err(GatewayRevisionErrorV1::InvalidRecord)
+        );
+    }
+
+    #[test]
+    fn a_subject_may_commit_until_it_holds_the_maximum_number_of_keys() {
+        assert_eq!(GATEWAY_REVISION_ERASURE_MAX_V1, 4_096);
+        for held in [0, 1, GATEWAY_REVISION_ERASURE_MAX_V1 - 1] {
+            assert_eq!(ensure_gateway_revision_capacity_v1(held), Ok(()), "{held}");
+        }
+        for held in [
+            GATEWAY_REVISION_ERASURE_MAX_V1,
+            GATEWAY_REVISION_ERASURE_MAX_V1 + 1,
+            usize::MAX,
+        ] {
+            assert_eq!(
+                ensure_gateway_revision_capacity_v1(held),
+                Err(GatewayRevisionErrorV1::SubjectRevisionLimit),
+                "{held}"
+            );
+        }
+    }
+
+    fn permits(count: usize) -> Vec<GatewayRevisionErasurePermitV1> {
+        let host = GatewayRevisionErasureHostV1::new();
+        (1..=count as u64)
+            .map(|number| {
+                host.authorize_erasure(GatewayRevisionKeyV1::new(
+                    GatewayRevisionKindV1::Preference,
+                    [1; 16],
+                    revision(number),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_names_its_keys_in_permit_order_up_to_the_maximum() {
+        assert_eq!(gateway_revision_erasure_keys_v1(&[]), Ok(Vec::new()));
+        let keys = gateway_revision_erasure_keys_v1(&permits(3));
+        assert_eq!(
+            keys.map(|keys| keys
+                .iter()
+                .map(|key| key.revision().get())
+                .collect::<Vec<_>>()),
+            Ok(vec![1, 2, 3])
+        );
+        assert_eq!(
+            gateway_revision_erasure_keys_v1(&permits(GATEWAY_REVISION_ERASURE_MAX_V1))
+                .map(|keys| keys.len()),
+            Ok(GATEWAY_REVISION_ERASURE_MAX_V1)
+        );
+        assert_eq!(
+            gateway_revision_erasure_keys_v1(&permits(GATEWAY_REVISION_ERASURE_MAX_V1 + 1)),
             Err(GatewayRevisionErrorV1::InvalidRecord)
         );
     }
