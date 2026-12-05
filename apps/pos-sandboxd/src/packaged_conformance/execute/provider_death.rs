@@ -43,7 +43,7 @@ pub(super) fn execute(
             let agr1_digest = authenticated_grant
                 .recv_timeout(EXECUTE_WINDOW.saturating_add(grant.watchdog))
                 .map_err(refused)?;
-            released::wait_for_adapter(&unit)?;
+            released::wait_for_adapter(&unit, exchange_finished)?;
             let interrupted_at = target.interrupt(exchange_finished)?;
             Ok::<_, ConformanceError>((agr1_digest, interrupted_at))
         });

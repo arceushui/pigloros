@@ -987,9 +987,8 @@ mod tests {
 
     #[test]
     fn each_stdio_reading_must_succeed_and_match_the_fixture() -> TestResult {
-        let Pipes {
-            fixture, triple, ..
-        } = pipes()?;
+        let held = pipes()?;
+        let (fixture, triple) = (&held.fixture, &held.triple);
         let observe = |fail_at: usize| {
             let mut calls = 0;
             observe_stdio_with(
@@ -1001,16 +1000,16 @@ mod tests {
                         Ok(triple.clone())
                     }
                 },
-                &fixture,
+                fixture,
             )
         };
         assert!(observe(1).is_err());
         assert!(observe(2).is_err());
         assert!(observe(3).is_ok());
-        let [stdin, stdout, stderr] = &triple;
+        let [stdin, stdout, stderr] = triple;
         let zero = fs::metadata("/dev/zero")?;
-        assert!(check_stdio(&[stdout.clone(), stdout.clone(), stderr.clone()], &fixture).is_err());
-        assert!(check_stdio(&[stdin.clone(), stdout.clone(), zero], &fixture).is_err());
+        assert!(check_stdio(&[stdout.clone(), stdout.clone(), stderr.clone()], fixture).is_err());
+        assert!(check_stdio(&[stdin.clone(), stdout.clone(), zero], fixture).is_err());
         Ok(())
     }
 

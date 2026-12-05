@@ -257,11 +257,18 @@ fn reconcile_in_background(
 }
 
 /// Write the one line that ends restart reconciliation: `finished` after
-/// success, `failed` with the reason after a failure.
-fn report_outcome<T, E: std::fmt::Display>(sink: &mut impl Write, outcome: &Result<T, E>) {
+/// success, `failed` with the reason and its causes after a failure.
+fn report_outcome<T, E: std::error::Error>(sink: &mut impl Write, outcome: &Result<T, E>) {
     match outcome {
         Ok(_) => writeln!(sink, "pos-sandboxd: restart reconciliation finished"),
-        Err(error) => writeln!(sink, "pos-sandboxd: restart reconciliation failed: {error}"),
+        Err(error) => {
+            let causes = std::iter::successors(error.source(), |cause| cause.source())
+                .fold(String::new(), |all, cause| format!("{all}: {cause}"));
+            writeln!(
+                sink,
+                "pos-sandboxd: restart reconciliation failed: {error}{causes}"
+            )
+        }
     }
     .ok();
 }
