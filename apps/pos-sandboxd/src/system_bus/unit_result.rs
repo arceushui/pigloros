@@ -570,9 +570,12 @@ async fn read_stop_post_with_proxy(
     if before.active_state != "deactivating" || before.sub_state != "stop-post" {
         return Ok(None);
     }
-    let service = snapshot(properties, SERVICE_INTERFACE).await?;
-    let after = snapshot(properties, UNIT_INTERFACE).await?;
-    let (after_state, after) = split_unit_snapshot(after)?;
+    let service = snapshot(properties, SERVICE_INTERFACE).await;
+    let after = snapshot(properties, UNIT_INTERFACE)
+        .await
+        .and_then(split_unit_snapshot);
+    let (service, (after_state, after)) =
+        service.and_then(|service| after.map(|after| (service, after)))?;
     if before.same_run(&after_state) {
         stop_post_observation(service, after).map(Some)
     } else {
@@ -1275,6 +1278,18 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_post_read_needs_the_service_interface_after_the_unit_state() -> TestResult {
+        let (_server, client) =
+            peer_connections(|server| server.serve_at(UNIT_PATH, stopping())).await?;
+        let transport = SystemdTransientUnitTransport { connection: client };
+        assert!(transport
+            .read_stop_post(&started()?, INVOCATION)
+            .await
+            .is_err());
         Ok(())
     }
 

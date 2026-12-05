@@ -37,6 +37,7 @@ struct Manager {
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
     unpin_calls: Arc<AtomicUsize>,
+    fail_unpin: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -65,6 +66,9 @@ impl Manager {
     fn unref_unit(&self, name: &str) -> fdo::Result<()> {
         require_attempt(name)?;
         self.unpin_calls.fetch_add(1, Ordering::AcqRel);
+        if self.fail_unpin.load(Ordering::Acquire) {
+            return Err(fdo::Error::Failed("injected unpin failure".to_owned()));
+        }
         Ok(())
     }
 
@@ -115,6 +119,15 @@ struct Phase {
 }
 
 impl Phase {
+    fn new(runtime_timeout: bool) -> Self {
+        Self {
+            settled: Arc::new(AtomicBool::new(false)),
+            active_exit: runtime_timeout.then(|| Arc::new(AtomicU64::new(0))),
+            timeout_after_settle: Arc::new(AtomicBool::new(false)),
+            exit_kind: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
     fn active_exit(&self) -> Option<u64> {
         self.active_exit
             .as_ref()
@@ -427,10 +440,12 @@ pub(crate) struct FixtureProcesses {
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
     unpin_calls: Arc<AtomicUsize>,
+    fail_unpin: Arc<AtomicBool>,
+    keep_populated: bool,
 }
 
 impl FixtureProcesses {
-    fn exit_payload(&mut self) -> std::io::Result<()> {
+    pub(crate) fn exit_payload(&mut self) -> std::io::Result<()> {
         self.payload.0.kill()?;
         self.payload.0.wait()?;
         if let Some(exit) = &self.phase.active_exit {
@@ -440,7 +455,7 @@ impl FixtureProcesses {
         Ok(())
     }
 
-    fn cgroup_file(&self, file: &str) -> std::path::PathBuf {
+    pub(crate) fn cgroup_file(&self, file: &str) -> std::path::PathBuf {
         self.root.path().join("attempt").join(file)
     }
 
@@ -471,11 +486,13 @@ impl FixtureProcesses {
             // A post-retirement read would get this changed count. Only now is
             // the cgroup empty and the same unit free to report a settled state.
             std::fs::write(self.cgroup_file("pids.events.local"), b"max 1\n")?;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(self.cgroup_file("cgroup.events"))?
-                .write_all(b"populated 0\n")?;
-            std::fs::write(self.cgroup_file("cgroup.procs"), b"")?;
+            if !self.keep_populated {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(self.cgroup_file("cgroup.events"))?
+                    .write_all(b"populated 0\n")?;
+                std::fs::write(self.cgroup_file("cgroup.procs"), b"")?;
+            }
             self.phase.settled.store(true, Ordering::Release);
             Ok::<_, std::io::Error>(())
         })
@@ -506,6 +523,18 @@ impl FixtureProcesses {
     ) -> std::io::Result<()> {
         self.await_failed_kill_fallback(limit).await?;
         self.finish_after_retirement(false, limit).await
+    }
+
+    pub(crate) fn helper_is_running(&mut self) -> std::io::Result<bool> {
+        self.helper.0.try_wait().map(|status| status.is_none())
+    }
+
+    pub(crate) fn fail_unpin(&self) {
+        self.fail_unpin.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn keep_cgroup_populated(&mut self) {
+        self.keep_populated = true;
     }
 
     pub(crate) fn fail_main_kill(&self) {
@@ -692,12 +721,8 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let stopped = Arc::clone(&peer.stopped);
     let stop_calls = Arc::clone(&peer.stop_calls);
     let unpin_calls = Arc::clone(&peer.unpin_calls);
-    let phase = Phase {
-        settled: Arc::new(AtomicBool::new(false)),
-        active_exit: runtime_timeout.then(|| Arc::new(AtomicU64::new(0))),
-        timeout_after_settle: Arc::new(AtomicBool::new(false)),
-        exit_kind: Arc::new(AtomicU8::new(0)),
-    };
+    let fail_unpin = Arc::clone(&peer.fail_unpin);
+    let phase = Phase::new(runtime_timeout);
     let unit = Unit {
         activated_micros: ACTIVATED_MICROS,
         phase: phase.clone(),
@@ -768,6 +793,8 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             stopped,
             stop_calls,
             unpin_calls,
+            fail_unpin,
+            keep_populated: false,
         },
     })
 }
@@ -1083,5 +1110,383 @@ async fn the_helper_lease_requires_the_released_invocation_cgroup_and_unit() -> 
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
         .await?
         .is_none());
+    Ok(())
+}
+
+struct Leased {
+    helper: VerifiedTerminalHelper,
+    processes: FixtureProcesses,
+    cgroup: BoundAttemptCgroup,
+    cutoff: Instant,
+}
+
+async fn leased() -> TestResult<Leased> {
+    leased_settling(INVOCATION).await
+}
+
+async fn leased_settling(settled_invocation: [u8; 16]) -> TestResult<Leased> {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(settled_invocation, false).await?;
+    processes.exit_payload()?;
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let helper = manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await?
+        .ok_or("the helper was not observed")?;
+    Ok(Leased {
+        helper,
+        processes,
+        cgroup,
+        cutoff,
+    })
+}
+
+fn same_owner_as_init() -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata("/proc/1").map_or(true, |init| {
+        init.uid() == rustix::process::getuid().as_raw()
+    })
+}
+
+#[tokio::test]
+async fn kernel_reads_report_a_panicking_reader_and_a_passed_deadline() {
+    let later = Instant::now() + Duration::from_secs(10);
+    assert!(matches!(
+        kernel_read(later, || -> Result<(), TerminalCaptureError> {
+            assert!(std::hint::black_box(false), "injected reader panic");
+            Ok(())
+        })
+        .await,
+        Err(TerminalCaptureError::Observer(_))
+    ));
+    assert!(matches!(
+        kernel_read(Instant::now(), || Ok(1)).await,
+        Err(TerminalCaptureError::Deadline)
+    ));
+    assert!(matches!(kernel_read(later, || Ok(1)).await, Ok(1)));
+}
+
+#[test]
+fn the_check_time_needs_a_readable_nonzero_clock() {
+    assert!(matches!(
+        checked_from(Err(std::io::Error::other("no clock"))),
+        Err(TerminalCaptureError::Clock(_))
+    ));
+    assert!(matches!(
+        checked_from(Ok(0)),
+        Err(TerminalCaptureError::Clock(_))
+    ));
+    assert_eq!(checked_from(Ok(5)).ok().map(NonZeroU64::get), Some(5));
+}
+
+#[test]
+fn a_helper_lease_needs_a_duplicable_work_handle() -> TestResult {
+    let file = File::open("/dev/null")?;
+    assert!(matches!(
+        retain_work(Some(&file), |_| Err(std::io::Error::other("no dup"))),
+        Err(TerminalCaptureError::RetainWork(_))
+    ));
+    assert!(matches!(
+        retain_work(Some(&file), File::try_clone),
+        Ok(Some(_))
+    ));
+    assert!(matches!(retain_work(None, File::try_clone), Ok(None)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_or_unreadable_stop_post_forfeits_the_recheck() -> TestResult {
+    let leased = leased_settling([0x55; 16]).await?;
+    let Leased {
+        helper,
+        processes,
+        cutoff,
+        ..
+    } = &leased;
+    helper.recheck(*cutoff).await?;
+    assert!(matches!(
+        helper.recheck(Instant::now()).await,
+        Err(TerminalCaptureError::Deadline)
+    ));
+    processes
+        .control_pid
+        .store(std::process::id(), Ordering::Release);
+    assert!(matches!(
+        helper.recheck(*cutoff).await,
+        Err(TerminalCaptureError::Changed)
+    ));
+    processes
+        .control_pid
+        .store(processes.helper.0.id(), Ordering::Release);
+    processes.settle_for_custody();
+    assert!(matches!(
+        helper.recheck(*cutoff).await,
+        Err(TerminalCaptureError::Manager(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_kernel_checks_refuse_a_foreign_cgroup_member_a_wrong_executable_and_bad_work(
+) -> TestResult {
+    let Leased {
+        helper,
+        processes,
+        cutoff,
+        ..
+    } = leased().await?;
+    let observation = helper.observation;
+    helper.kernel.check(observation)?;
+    let membership = processes.cgroup_file("cgroup.procs");
+    let original = std::fs::read(&membership)?;
+    std::fs::write(
+        &membership,
+        format!("{}\n{}\n", processes.helper.0.id(), std::process::id()),
+    )?;
+    assert!(matches!(
+        helper.kernel.check(observation),
+        Err(TerminalCaptureError::Cgroup(
+            AttemptCgroupError::ControlProcessNotAlone
+        ))
+    ));
+    std::fs::write(&membership, original)?;
+    let mut kernel = Arc::try_unwrap(helper.kernel).map_err(|_| "the kernel was shared")?;
+    let identity = kernel.launcher.identity;
+    kernel.launcher.identity.1 += 1;
+    assert!(matches!(
+        kernel.check(observation),
+        Err(TerminalCaptureError::Process(
+            KernelObservationError::Executable
+        ))
+    ));
+    let kernel = Arc::new(kernel);
+    assert!(matches!(
+        read_terminal_events(Arc::clone(&kernel), observation, cutoff).await,
+        Err(TerminalCaptureError::Process(
+            KernelObservationError::Executable
+        ))
+    ));
+    let mut kernel = Arc::try_unwrap(kernel).map_err(|_| "the kernel was shared")?;
+    kernel.launcher.identity = identity;
+    kernel.work = Some(File::open("/dev/null")?);
+    assert!(matches!(
+        read_terminal_events(Arc::new(kernel), observation, cutoff).await,
+        Err(TerminalCaptureError::Process(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_snapshot_is_retired_only_before_its_deadline_and_only_if_the_signal_lands() -> TestResult
+{
+    let Leased {
+        helper,
+        mut processes,
+        cutoff,
+        ..
+    } = leased().await?;
+    let snapshot = helper.capture(cutoff).await?;
+    assert!(matches!(
+        snapshot.retire(Instant::now()).await,
+        Err(TerminalCaptureError::Deadline)
+    ));
+    assert!(processes.helper.0.try_wait()?.is_none());
+
+    let Leased {
+        helper,
+        processes: _other,
+        cutoff,
+        ..
+    } = leased().await?;
+    let mut snapshot = helper.capture(cutoff).await?;
+    if !same_owner_as_init() {
+        Arc::get_mut(&mut snapshot.kernel)
+            .ok_or("the kernel was shared")?
+            .helper = MainProcess::open(1)?;
+        assert!(matches!(
+            snapshot.retire(cutoff).await,
+            Err(TerminalCaptureError::Process(
+                KernelObservationError::ControlSignal(_)
+            ))
+        ));
+    }
+    processes.helper.0.kill()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn emptiness_proofs_surface_retention_and_cgroup_read_failures() -> TestResult {
+    let Leased {
+        helper,
+        processes,
+        cgroup,
+        cutoff,
+    } = leased().await?;
+    assert!(matches!(
+        prove_retained_empty(
+            Err(TerminalCaptureError::Cgroup(
+                AttemptCgroupError::ControlProcessNotAlone
+            )),
+            cutoff
+        )
+        .await,
+        Err(TerminalCaptureError::Cgroup(
+            AttemptCgroupError::ControlProcessNotAlone
+        ))
+    ));
+    let observation = helper.observation;
+    let launcher = helper.kernel.launcher.clone();
+    for (retained, work) in [
+        (Err(TerminalCaptureError::Deadline), Ok(None)),
+        (
+            Ok(cgroup.retain_for_observation()?),
+            Err(TerminalCaptureError::RetainWork(std::io::Error::other(
+                "no dup",
+            ))),
+        ),
+    ] {
+        assert!(
+            open_retained(retained, work, launcher.clone(), observation, cutoff)
+                .await
+                .is_err()
+        );
+    }
+    std::fs::write(processes.cgroup_file("cgroup.events"), b"nonsense\n")?;
+    assert!(matches!(
+        prove_empty(&cgroup, Instant::now() + Duration::from_secs(2)).await,
+        Err(TerminalCaptureError::Cgroup(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_released_invocation_needs_a_representable_cgroup_device() -> TestResult {
+    let TerminalFixture {
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+        ..
+    } = terminal_fixture(INVOCATION, false).await?;
+    let released = release
+        .released_observation()
+        .ok_or("the release was not observed")?;
+    assert!(matches!(
+        same_invocation(released, &cgroup, (u64::MAX, 0), &started, &attempt),
+        Err(TerminalCaptureError::Process(
+            KernelObservationError::Device
+        ))
+    ));
+    assert!(same_invocation(
+        released,
+        &cgroup,
+        cgroup.identity(),
+        &started,
+        &attempt
+    )?);
+    processes.exit_payload()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_stop_post_read_is_bounded_and_only_a_missing_control_pid_means_no_helper() -> TestResult
+{
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture([0x55; 16], false).await?;
+    processes.exit_payload()?;
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, Instant::now())
+            .await,
+        Err(TerminalCaptureError::Deadline)
+    ));
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    processes.settle_for_custody();
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await,
+        Err(TerminalCaptureError::Manager(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_unit_settled_before_the_helper_lease_has_no_helper() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    processes.settle_for_custody();
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    assert!(manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await?
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_capture_forfeits_when_the_stop_post_changed_after_the_terminal_reads() -> TestResult {
+    let Leased {
+        helper,
+        processes,
+        cutoff,
+        ..
+    } = leased().await?;
+    processes
+        .control_pid
+        .store(std::process::id(), Ordering::Release);
+    assert!(matches!(
+        helper.capture(cutoff).await,
+        Err(TerminalCaptureError::Changed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_release_needs_an_observed_unit_and_a_representable_cgroup_device() -> TestResult {
+    let TerminalFixture {
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+        ..
+    } = terminal_fixture(INVOCATION, false).await?;
+    let unobserved = ReleaseOutcome::new(None, None, None);
+    assert!(matches!(
+        verify_release(&started, &cgroup, &attempt, cgroup.identity(), &unobserved),
+        Err(TerminalCaptureError::ReleasedInvocation)
+    ));
+    assert!(matches!(
+        verify_release(&started, &cgroup, &attempt, (u64::MAX, 0), &release),
+        Err(TerminalCaptureError::Process(
+            KernelObservationError::Device
+        ))
+    ));
+    assert_eq!(
+        verify_release(&started, &cgroup, &attempt, cgroup.identity(), &release)?.1,
+        INVOCATION
+    );
+    processes.exit_payload()?;
     Ok(())
 }

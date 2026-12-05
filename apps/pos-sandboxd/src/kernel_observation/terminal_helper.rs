@@ -42,11 +42,17 @@ impl MainProcess {
     }
 
     pub(crate) async fn wait_for_helper_exit(&self) -> Result<(), KernelObservationError> {
-        while !pidfd_exited(self.anchor.pidfd.as_fd())? {
-            tokio::time::sleep(EXIT_POLL).await;
-        }
-        Ok(())
+        wait_until_exited(|| pidfd_exited(self.anchor.pidfd.as_fd())).await
     }
+}
+
+async fn wait_until_exited(
+    mut exited: impl FnMut() -> Result<bool, KernelObservationError>,
+) -> Result<(), KernelObservationError> {
+    while !exited()? {
+        tokio::time::sleep(EXIT_POLL).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -157,5 +163,32 @@ mod tests {
             Err(KernelObservationError::ControlSignal(Errno::PERM))
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_helper_with_another_executable_is_not_opened() -> TestResult {
+        let mut launcher = own_launcher()?;
+        launcher.length += 1;
+        let pid = NonZeroU32::new(std::process::id()).ok_or("the test has no PID")?;
+        assert!(matches!(
+            MainProcess::open_terminal_helper(pid, &launcher),
+            Err(KernelObservationError::Executable)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_for_exit_polls_until_exited_and_surfaces_a_failed_poll() {
+        let mut polls = 0;
+        let waited = wait_until_exited(|| {
+            polls += 1;
+            Ok(polls == 3)
+        })
+        .await;
+        assert_eq!((waited, polls), (Ok(()), 3));
+        assert_eq!(
+            wait_until_exited(|| Err(KernelObservationError::Exited)).await,
+            Err(KernelObservationError::Exited)
+        );
     }
 }

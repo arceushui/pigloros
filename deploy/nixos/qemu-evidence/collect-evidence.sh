@@ -261,13 +261,14 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
   local qualification="${TERMINAL_QUALIFICATION_ROOT}"
   install -d -m 0700 "${qualification}" "$1/execute-bundle"
   main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
-  local execute_arguments=(execute "$2" "${main_pid}")
+  local option=--qualify
   case $1 in
-    daemon/signal) execute_arguments+=(--signal-adapter) ;;
-    daemon/cancelled) execute_arguments+=(--cancel) ;;
-    daemon/pre-release-input) execute_arguments+=(--fail-input) ;;
-    daemon/provider-death) execute_arguments+=(--provider-death) ;;
+    daemon/signal) option=--signal-adapter ;;
+    daemon/cancelled) option=--cancel ;;
+    daemon/pre-release-input) option=--fail-input ;;
+    daemon/provider-death) option=--provider-death ;;
   esac
+  local execute_arguments=(execute "$2" "${main_pid}" "${option}")
   timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
     >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
   printf '%s\n' "${status}" >"$1/execute-status"
@@ -570,6 +571,10 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   before="$(mktemp)"
   devices >"${before}"
   provision_runtime
+  # Every case admits the same attempt, and the provider exports its records under a directory
+  # named after it, which it refuses to create twice.
+  rm -rf -- "${TERMINAL_QUALIFICATION_ROOT:?}"
+  install -d -m 0700 "${TERMINAL_QUALIFICATION_ROOT}"
   # The control FIFO lives on the guest's tmpfs, not on the 9p evidence share.
   mkfifo -m 0600 "${fifo}"
   exports="$(mktemp -d)"

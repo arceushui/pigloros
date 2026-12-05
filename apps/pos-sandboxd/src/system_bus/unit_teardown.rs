@@ -1,7 +1,9 @@
 //! Unit-first shutdown, failed-state release and independent absence observations.
 
-use futures_util::future::OptionFuture;
-use tokio::time::{timeout_at, Instant};
+use std::{pin::pin, time::Duration};
+
+use futures_util::future::{select, Either, OptionFuture};
+use tokio::time::{sleep, timeout_at, Instant};
 
 use zbus::{proxy::CacheProperties, OwnedObjectPath};
 use zbus_systemd::systemd1::{ServiceProxy, UnitProxy};
@@ -90,6 +92,7 @@ impl SystemdTransientUnitTransport {
         shutdown: AttemptShutdownDeadlines,
         deadline: Instant,
     ) -> Result<SystemdAttemptUnitTeardownObservation, SystemdAttemptUnitTeardownError> {
+        diag_mark("stop_attempt_unit entered", deadline);
         if shutdown.overall() >= deadline {
             return Err(SystemdAttemptUnitTeardownError::InvalidDeadlines);
         }
@@ -118,12 +121,22 @@ impl SystemdTransientUnitTransport {
         })
         .await
         .unwrap_or(Err(SystemdAttemptUnitTeardownError::DeadlineElapsed));
+        diag_mark(
+            &format!(
+                "stop_attempt_unit observed err={:?}",
+                observed.as_ref().err()
+            ),
+            deadline,
+        );
         if Instant::now() >= deadline {
             return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
         }
         observed
     }
 }
+
+/// How often a unit being stopped is checked for a holding stop-post helper.
+const HELD_POLL: Duration = Duration::from_millis(25);
 
 impl SystemdTransientUnitTransport {
     /// Stop a listed attempt unit that no start of this runtime bound.
@@ -136,7 +149,8 @@ impl SystemdTransientUnitTransport {
     /// [`Self::stop_attempt_unit`] with the same deadlines.
     ///
     /// A unit held in `stop-post` by the terminal helper, which no live provider
-    /// is left to retire, is first killed through the manager and its cgroup.
+    /// is left to retire, is killed through the manager and its cgroup as soon as
+    /// it is seen held, before or while the unit is being stopped.
     /// A unit stopped and removed is reported in one line on standard error.
     ///
     /// An empty `ControlGroup` cannot be bound for cgroup cleanup. This path
@@ -174,7 +188,9 @@ impl SystemdTransientUnitTransport {
         root: Result<CgroupRoot, AttemptCgroupError>,
         (shutdown, deadline): (AttemptShutdownDeadlines, Instant),
     ) -> Result<(), SystemdAttemptUnitTeardownError> {
+        diag_mark("listing", deadline);
         let listed = self.listed_control_group(unit_path).await;
+        diag_mark("listed", deadline);
         match listed {
             Ok(cgroup) if cgroup.is_empty() => {
                 return self.remove_cgroupless(unit_name, unit_path, deadline).await;
@@ -190,18 +206,43 @@ impl SystemdTransientUnitTransport {
             Ok(cgroup) => cgroup,
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
         };
-        self.retire_held_unit(unit_name, unit_path, &cgroup, shutdown)
-            .await;
-        let stopped = self
-            .stop_attempt_unit(&mut cgroup, shutdown, deadline)
-            .await
-            .map(drop);
+        diag_mark("bound", deadline);
+        let retained = cgroup.retain_for_observation().ok();
+        let stop = pin!(self.stop_attempt_unit(&mut cgroup, shutdown, deadline));
+        let retire = pin!(OptionFuture::from(retained.as_ref().map(|held| {
+            self.retire_when_held(unit_name, unit_path, held, shutdown)
+        })));
+        let stopped = match select(retire, stop).await {
+            Either::Left((_, stop)) => stop.await,
+            Either::Right((stopped, _)) => stopped,
+        }
+        .map(drop);
         if let Err(error) = &stopped {
             crate::report(&format!("diag stop failed {error:?}"));
             diag_dump(unit_name.as_str());
         }
         report_stopped(&mut std::io::stderr(), unit_name, &stopped);
         stopped
+    }
+
+    /// Poll the unit while it is being stopped and retire it as soon as a
+    /// stop-post helper holds it: the stop is issued first, so the helper only
+    /// appears once the main process has died, and the grace wait must not
+    /// outlast the hold.
+    async fn retire_when_held(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        cgroup: &BoundAttemptCgroup,
+        shutdown: AttemptShutdownDeadlines,
+    ) {
+        while self
+            .retire_held_unit(unit_name, unit_path, cgroup, shutdown)
+            .await
+            .is_none()
+        {
+            sleep(HELD_POLL).await;
+        }
     }
 
     /// Kill a previous runtime's unit that a stop-post helper still holds: no live
@@ -429,4 +470,13 @@ fn diag_dump(unit: &str) {
                 .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         ));
     }
+}
+
+pub(super) fn diag_mark(label: &str, deadline: Instant) {
+    crate::report(&format!(
+        "diag mark {label} remaining_ms={:?}",
+        deadline
+            .checked_duration_since(Instant::now())
+            .map(|left| left.as_millis())
+    ));
 }

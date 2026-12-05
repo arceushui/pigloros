@@ -1151,6 +1151,29 @@ exec "{cp}" "$@"
         self.assertFalse(source.exists())
         self.assertTrue((case / "attempt-journal").exists())
 
+    def test_each_daemon_case_runs_one_qualification_option(self):
+        expected = {"daemon/start": "--qualify", "daemon/signal": "--signal-adapter",
+                    "daemon/cancelled": "--cancel", "daemon/pre-release-input": "--fail-input",
+                    "daemon/provider-death": "--provider-death"}
+        for case_id, option in expected.items():
+            with self.subTest(case=case_id):
+                case = self.base / case_id
+                case.mkdir(parents=True, exist_ok=True)
+                log = self.base / "execute-arguments"
+                self.shell.stub("systemctl", "echo 42")
+                self.shell.stub("journalctl", "true")
+                self.shell.stub("pos-sandboxd-conformance", f'printf "%s\\n" "$*" >"{log}"')
+                self.shell.out(f'cd "{self.base}"\nexecute_case {case_id} . 0', COLLECTOR)
+                self.assertEqual(log.read_text(), f"execute . 42 {option}\n")
+
+    def test_a_provider_case_starts_with_an_empty_qualification_directory(self):
+        stale = self.base / "terminal-qualification" / ("1" * 32)
+        stale.mkdir(parents=True)
+        (stale / "agr1").write_bytes(b"left by the last case")
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(out), COLLECTOR)
+        self.assertEqual(list((self.base / "terminal-qualification").iterdir()), [])
+
     def test_the_unit_runs_an_absolute_bash_because_a_unit_path_has_none(self):
         sysctl = self.base / "fb_tunnels"
         sysctl.write_text("0\n")

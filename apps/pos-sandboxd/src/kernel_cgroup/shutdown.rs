@@ -124,8 +124,24 @@ impl BoundAttemptCgroup {
         }
 
         let unit_name = self.identity.unit_name.clone();
-        drop(timeout_at(deadlines.grace, host.stop(unit_name.clone())).await);
-        match self.wait_empty_before(deadlines.grace).await {
+        let mark = |label: &str| {
+            crate::report(&format!(
+                "diag mark {label} remaining_ms={:?}",
+                deadlines
+                    .overall
+                    .checked_duration_since(Instant::now())
+                    .map(|left| left.as_millis())
+            ));
+        };
+        mark("stop_processes begin");
+        let stop_sent = timeout_at(deadlines.grace, host.stop(unit_name.clone())).await;
+        mark(&format!(
+            "stop sent ok={:?}",
+            stop_sent.as_ref().map(Result::is_ok)
+        ));
+        let waited = self.wait_empty_before(deadlines.grace).await;
+        mark(&format!("grace wait {:?}", waited.as_ref().map(|_| ())));
+        match waited {
             Err(AttemptShutdownError::DeadlineElapsed) => {}
             result => return result,
         }
