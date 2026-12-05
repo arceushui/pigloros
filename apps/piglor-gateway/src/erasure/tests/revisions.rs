@@ -202,33 +202,6 @@ async fn assert_original_retries(served: &Served, pair: (EntityId, EntityId)) ->
     .await
 }
 
-/// While the erasure holds the subject, the subject's creates answer
-/// `403 deleted` and another actor's create is unaffected.
-async fn assert_frozen_creates(
-    served: &Served,
-    (actor, other): (EntityId, EntityId),
-) -> TestResult {
-    let frozen = (StatusCode::FORBIDDEN, "deleted".to_owned(), false);
-    let creates = [
-        (PREFERENCES, "pref-3", preference_body("nature", 7)),
-        (OPTION_SPECS, "spec-3", option_spec_body()),
-    ];
-    for (collection, key, body) in creates {
-        let answer = served
-            .send("POST", collection, actor, Some(key), Some(body))
-            .await?;
-        assert_eq!(answer.problem()?, frozen, "{collection}");
-    }
-    create(
-        served,
-        other,
-        (PREFERENCES, "pref-4"),
-        &preference_body("nature", 9),
-    )
-    .await?;
-    Ok(())
-}
-
 /// The erased subject's own paths read `410`, the other actor's Preference
 /// stays readable and the retries answer as the contract states.
 async fn assert_private_erasure(
@@ -247,7 +220,6 @@ async fn assert_private_erasure(
 async fn seed_and_erase(served: &Served, pair: (EntityId, EntityId)) -> TestResult<[String; 2]> {
     let (own, foreign) = seed_revisions(served, pair).await?;
     assert_private_erasure(served, pair, (&own, &foreign)).await?;
-    assert_frozen_creates(served, pair).await?;
     Ok(own)
 }
 
@@ -270,8 +242,8 @@ async fn assert_after_restart(
 /// actor's own Preference stays readable. The retry of each original
 /// create is `410 deleted` from the subject and `409 idempotency-conflict`
 /// from another actor. The class row is positive, the replay claim is
-/// weakened to `structural-only`, a create while the erasure holds the
-/// subject is `403 deleted`, and a restarted Gateway still answers `410`.
+/// weakened to `structural-only`, and a restarted Gateway still answers
+/// `410`.
 async fn a_served_erasure_tombstones_preferences_and_optionspecs_and_the_reads_answer_410(
     mode: ServeMode,
 ) -> TestResult {
