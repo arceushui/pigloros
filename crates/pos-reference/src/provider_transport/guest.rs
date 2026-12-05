@@ -543,12 +543,25 @@ impl GuestExecution {
     /// # Errors
     /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
     pub fn report(&mut self) -> Result<Vec<String>, GuestReportError> {
+        self.report_rows(false)
+    }
+
+    /// The report of a qualification run: [`Self::report`] with the attempt identity row and
+    /// the termination digest under the name `termination`.
+    ///
+    /// # Errors
+    /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
+    pub fn qualified_report(&mut self) -> Result<Vec<String>, GuestReportError> {
+        self.report_rows(true)
+    }
+
+    fn report_rows(&mut self, qualified: bool) -> Result<Vec<String>, GuestReportError> {
         let result =
             SandboxProviderResult::from_canonical_cbor(self.spy1_bytes()).map_err(unreportable)?;
         let receipt =
             SandboxProviderReceipt::from_canonical_cbor(self.spr1_bytes()).map_err(unreportable)?;
         let mut lines = vec!["execute\texecuted".to_owned()];
-        lines.extend(outcome_lines(&result, &receipt));
+        lines.extend(outcome_lines(&result, &receipt, qualified));
         lines.extend(raw_lines(self));
         lines.extend(self.output_line()?);
         Ok(lines)
@@ -608,10 +621,16 @@ fn presence(digest: Option<&[u8; 32]>) -> &'static str {
     digest.map_or("absent", |_| "present")
 }
 
-fn outcome_lines(result: &SandboxProviderResult, receipt: &SandboxProviderReceipt) -> Vec<String> {
-    vec![
-        format!("outcome\t{:?}", result.outcome),
-        format!("attempt\t{}", lower_hex(&result.attempt_id)),
+fn outcome_lines(
+    result: &SandboxProviderResult,
+    receipt: &SandboxProviderReceipt,
+    qualified: bool,
+) -> Vec<String> {
+    let attempt = qualified.then(|| format!("attempt\t{}", lower_hex(&result.attempt_id)));
+    let termination = if qualified { "termination" } else { "tme1" };
+    let mut lines = vec![format!("outcome\t{:?}", result.outcome)];
+    lines.extend(attempt);
+    lines.extend([
         format!(
             "events\t{}",
             result
@@ -628,8 +647,12 @@ fn outcome_lines(result: &SandboxProviderResult, receipt: &SandboxProviderReceip
             lower_hex(&receipt.requested_configuration_evidence)
         ),
         format!("koe1\t{}", lower_hex(&receipt.kernel_observation_evidence)),
-        format!("termination\t{}", lower_hex(&receipt.termination_evidence)),
-    ]
+        format!(
+            "{termination}\t{}",
+            lower_hex(&receipt.termination_evidence)
+        ),
+    ]);
+    lines
 }
 
 fn raw_lines(execution: &GuestExecution) -> Vec<String> {

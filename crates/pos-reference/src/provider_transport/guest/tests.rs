@@ -808,7 +808,6 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
     let mut expected = vec![
         "execute\texecuted".to_owned(),
         format!("outcome\t{:?}", result.outcome),
-        format!("attempt\t{:032x}", u128::from_be_bytes(result.attempt_id)),
         format!(
             "events\t{}",
             result
@@ -828,10 +827,7 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
             "koe1\t{}",
             lower_hex_of(&receipt.kernel_observation_evidence)
         ),
-        format!(
-            "termination\t{}",
-            lower_hex_of(&receipt.termination_evidence)
-        ),
+        format!("tme1\t{}", lower_hex_of(&receipt.termination_evidence)),
         format!("agr1\t{}", lower_hex_of(&execution.agr1_digest())),
         format!("raw\tagr1\t{}", digest_hex(&fixture.agr1)),
         format!("raw\tspr1\t{}", digest_hex(&fixture.spr1)),
@@ -846,6 +842,17 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
         digest_hex(b"output")
     ));
     assert_eq!(execution.report()?, expected);
+    let mut qualified = expected;
+    qualified.insert(
+        2,
+        format!("attempt\t{:032x}", u128::from_be_bytes(result.attempt_id)),
+    );
+    for line in &mut qualified {
+        if let Some(digest) = line.strip_prefix("tme1\t") {
+            *line = format!("termination\t{digest}");
+        }
+    }
+    assert_eq!(execution.qualified_report()?, qualified);
     join(served)
 }
 
