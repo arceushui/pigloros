@@ -1568,3 +1568,59 @@ async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> Tes
     ));
     Ok(())
 }
+
+#[test]
+fn only_a_protocol_failure_kill_that_was_not_acknowledged_is_unacknowledged() {
+    assert!(!MainProcessKill::NotRequested.unacknowledged());
+    assert!(!MainProcessKill::ProtocolFailure { acknowledged: true }.unacknowledged());
+    assert!(MainProcessKill::ProtocolFailure {
+        acknowledged: false
+    }
+    .unacknowledged());
+}
+
+#[test]
+fn a_hold_ends_cleanly_unless_a_kill_went_unacknowledged_or_the_watchdog_kill_failed() {
+    let kills = [
+        (MainProcessKill::NotRequested, true),
+        (
+            MainProcessKill::ProtocolFailure { acknowledged: true },
+            true,
+        ),
+        (
+            MainProcessKill::ProtocolFailure {
+                acknowledged: false,
+            },
+            false,
+        ),
+    ];
+    for (kill, kill_is_clean) in kills {
+        assert_eq!(ended_cleanly(kill, None), kill_is_clean);
+        assert_eq!(ended_cleanly(kill, Some(true)), kill_is_clean);
+        assert!(!ended_cleanly(kill, Some(false)));
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_workers_reports_an_unclean_end_and_stops_both_tasks() -> TestResult {
+    let (network_stopped, network_dropped) = tokio::sync::oneshot::channel::<()>();
+    let (adapter_stopped, adapter_dropped) = tokio::sync::oneshot::channel::<()>();
+    let (ended, observed) = tokio::sync::watch::channel(None);
+    let workers = TerminalWorkers {
+        network: tokio::spawn(async move {
+            let _held = network_stopped;
+            std::future::pending().await
+        }),
+        adapter: tokio::spawn(async move {
+            let _held = adapter_stopped;
+            std::future::pending().await
+        }),
+        ended,
+    };
+    assert_eq!(*observed.borrow(), None);
+    drop(workers);
+    assert_eq!(*observed.borrow(), Some(false));
+    assert!(tokio::time::timeout(LIMIT, network_dropped).await?.is_err());
+    assert!(tokio::time::timeout(LIMIT, adapter_dropped).await?.is_err());
+    Ok(())
+}
