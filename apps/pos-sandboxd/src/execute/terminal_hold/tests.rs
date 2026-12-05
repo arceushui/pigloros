@@ -451,7 +451,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     let cleanup = CleanupBudget::new(GRACE, seconds(7), seconds(8), seconds(9), LIMIT)?;
     let started_at = Instant::now();
     let (execution, stop_seen, observation) = tokio::join!(
-        Box::pin(manager.supervise_terminal_hold(released, release, cleanup)),
+        Box::pin(manager.settle_release(Ok(released), release, cleanup)),
         observe_processes(scenario.processes, &mut processes, &cancel),
         observe_capture(scenario.capture, &cancel, control_pid_reads, result_gate),
     );
@@ -1224,5 +1224,159 @@ async fn a_nonzero_exit_and_a_signal_are_settled_through_the_owner() -> TestResu
         let service = terminal.service().as_ref().map_err(ToString::to_string)?;
         assert_eq!(service.result(), result);
     }
+    Ok(())
+}
+
+fn budget() -> TestResult<CleanupBudget> {
+    let seconds = Duration::from_secs;
+    Ok(CleanupBudget::new(
+        GRACE,
+        seconds(7),
+        seconds(8),
+        seconds(9),
+        LIMIT,
+    )?)
+}
+
+fn exhausted() -> TestResult<TerminalDeadlines> {
+    let now = Instant::now();
+    Ok(TerminalDeadlines::bounded(now, budget()?, now))
+}
+
+fn owner_of<'a>(
+    fixture: &'a mut TerminalFixture,
+    cancel: &AttemptCancel,
+) -> TestResult<TerminalOwner<'a>> {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        ..
+    } = fixture;
+    Ok(TerminalOwner {
+        manager: &*manager,
+        started: &*started,
+        cgroup,
+        attempt: &*attempt,
+        release: &*release,
+        cancel: cancel.signal(),
+        proxy_failed: tokio::sync::watch::channel(false).1,
+        kill_failed: tokio::sync::watch::channel(false).1,
+        cleanup_budget: budget()?,
+        enforcement: Instant::now() + LIMIT,
+        call: LIMIT,
+        running: None,
+    })
+}
+
+#[test]
+fn a_helper_schedule_without_time_left_has_no_cutoff() -> TestResult {
+    let wait = HelperWait {
+        schedule: Some(exhausted()?),
+        ..HelperWait::default()
+    };
+    assert!(wait.cutoff(Instant::now() + LIMIT).is_none());
+    let now = Instant::now();
+    let open = TerminalDeadlines::bounded(now, budget()?, now + LIMIT);
+    let helper = open.helper_cutoff().ok_or("no helper cutoff")?;
+    let enforcement = now + Duration::from_millis(1);
+    let pending = HelperWait {
+        schedule: Some(open),
+        ..HelperWait::default()
+    };
+    assert_eq!(pending.cutoff(enforcement), Some(enforcement));
+    let enforced = HelperWait {
+        watchdog_enforced: true,
+        ..pending
+    };
+    assert_eq!(enforced.cutoff(enforcement), Some(helper));
+    assert_eq!(HelperWait::default().cutoff(enforcement), Some(enforcement));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replay_bound_serves_its_recorded_exchanges_without_a_proxy() -> TestResult {
+    let (_root, store) = capture_store()?;
+    let bound = Bound::<TestConnector>::Replay(Vec::new());
+    let (served, protocol_failure) = serve_bound(bound, store, Instant::now() + LIMIT).await;
+    assert!(matches!(
+        served,
+        Ok(NetworkEvidence::Replay(ref exchanges)) if exchanges.is_empty()
+    ));
+    assert!(!protocol_failure);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_owner_fails_closed_when_the_payload_pidfd_is_unavailable() -> TestResult {
+    let mut fixture = terminal_fixture_without_payload_pidfd(INVOCATION).await?;
+    let cancel = AttemptCancel::new();
+    let mut owner = owner_of(&mut fixture, &cancel)?;
+    let no_process = |result: Result<(), TerminalCaptureError>| {
+        matches!(
+            result,
+            Err(TerminalCaptureError::Process(
+                crate::KernelObservationError::NoMainProcess
+            ))
+        )
+    };
+    assert!(no_process(owner.main_running().map(|_| ())));
+    let mut wait = HelperWait::default();
+    assert!(no_process(
+        owner.request_payload_stop(&mut wait).map(|_| ())
+    ));
+    assert!(no_process(
+        owner.on_signal(&mut wait, &HelperEvent::Cancel).map(|_| ())
+    ));
+    assert!(wait.stop_requested);
+    let mut wait = HelperWait::default();
+    assert!(no_process(owner.enforce_watchdog(&mut wait).await));
+    assert!(wait.watchdog_enforced);
+    let mut wait = HelperWait::default();
+    let enforcement = owner.enforcement;
+    assert!(no_process(
+        owner.on_deadline(&mut wait, enforcement).await.map(|_| ())
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exhausted_helper_schedule_is_a_deadline_everywhere() -> TestResult {
+    let mut fixture = terminal_fixture(INVOCATION, false).await?;
+    let cancel = AttemptCancel::new();
+    let mut owner = owner_of(&mut fixture, &cancel)?;
+    let spent = || HelperWait {
+        schedule: exhausted().ok(),
+        ..HelperWait::default()
+    };
+    let deadline = |result: Result<(), TerminalCaptureError>| {
+        matches!(result, Err(TerminalCaptureError::Deadline))
+    };
+    assert!(deadline(owner.anchored_cutoff(&mut spent()).map(|_| ())));
+    assert!(deadline(
+        owner.await_sole_helper(&mut spent()).await.map(|_| ())
+    ));
+    assert!(deadline(
+        owner.on_kill_failed(&mut spent()).await.map(|_| ())
+    ));
+    assert!(deadline(owner.enforce_watchdog(&mut spent()).await));
+    assert!(deadline(
+        owner.request_payload_stop(&mut spent()).map(|_| ())
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_without_a_released_invocation_cannot_observe_the_payload() -> TestResult {
+    let mut fixture = terminal_fixture(INVOCATION, false).await?;
+    fixture.release = ReleaseOutcome::new(None, None, None);
+    let cancel = AttemptCancel::new();
+    let owner = owner_of(&mut fixture, &cancel)?;
+    assert!(matches!(
+        owner.main_running(),
+        Err(TerminalCaptureError::ReleasedInvocation)
+    ));
     Ok(())
 }

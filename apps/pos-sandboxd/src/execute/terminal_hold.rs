@@ -254,15 +254,30 @@ impl SystemdTransientUnitTransport {
         )
         .await;
         let release = barrier.evidence();
-        let result = match released {
+        let result = self.settle_release(released, release, cleanup_budget).await;
+        guard.disarm();
+        with_removal(result, &report)
+    }
+
+    async fn settle_release<C>(
+        &self,
+        released: Result<
+            ReleasedUnit<SystemdVerifiedStart, BoundAttemptCgroup, crate::ReleaseResources, C>,
+            Failure<Self>,
+        >,
+        release: ReleaseOutcome,
+        cleanup_budget: CleanupBudget,
+    ) -> Result<SystemdExecution, SystemdFailure>
+    where
+        C: NetworkEndpointConnector + Send + 'static,
+    {
+        match released {
             Ok(released) => {
                 self.supervise_terminal_hold(released, release, cleanup_budget)
                     .await
             }
             Err(failure) => Err(qualified_start_failure(failure, release)),
-        };
-        guard.disarm();
-        with_removal(result, &report)
+        }
     }
 
     async fn supervise_terminal_hold<C>(
