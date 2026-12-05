@@ -28,18 +28,19 @@ use rustix::process::pidfd_open;
 use rustix::process::Pid;
 use rustix::process::PidfdFlags;
 
-const MOUNT_ID_REQUEST: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::MNT_ID);
+const IDENTITY_FIELDS: StatxFlags = StatxFlags::INO.union(StatxFlags::MNT_ID);
+const STATX_REQUEST: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::MNT_ID);
 
-/// The identity `statx` reported, if it reported the mount ID (`mask` says which fields it set).
+/// The identity `statx` reported, if it reported both the mount ID and inode.
 pub(crate) fn identity_of_stat(mask: u32, mount_id: u64, inode: u64) -> Option<FdIdentity> {
     StatxFlags::from_bits_retain(mask)
-        .contains(StatxFlags::MNT_ID)
+        .contains(IDENTITY_FIELDS)
         .then_some(FdIdentity { mount_id, inode })
 }
 
-/// The mount ID and inode of the object `descriptor` holds, if `statx` reported the mount ID.
+/// The mount ID and inode of the object `descriptor` holds, if `statx` reported both fields.
 pub(crate) fn descriptor_identity(descriptor: impl AsFd) -> Option<FdIdentity> {
-    statx(descriptor, "", AtFlags::EMPTY_PATH, MOUNT_ID_REQUEST)
+    statx(descriptor, "", AtFlags::EMPTY_PATH, STATX_REQUEST)
         .ok()
         .and_then(|stat| identity_of_stat(stat.stx_mask, stat.stx_mnt_id, stat.stx_ino))
 }
