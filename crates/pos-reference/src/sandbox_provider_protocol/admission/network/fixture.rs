@@ -224,4 +224,62 @@ mod tests {
         assert_eq!(admission.exchanges().len(), 1);
         Ok(())
     }
+
+    fn exchange(
+        exchange_id: u8,
+        address: &[u8],
+        destination_port: u16,
+    ) -> Result<(NetworkExchangePlan, NetworkCapability), Box<dyn Error>> {
+        let plan = NetworkExchangePlan::fixture(
+            [exchange_id; 16],
+            u64::from(exchange_id),
+            "execute",
+            REQUEST,
+            RESPONSE,
+        )?;
+        let capability = NetworkCapability {
+            capability_id: "execute".to_owned(),
+            address: address.to_vec(),
+            destination_port,
+            request_maximum: 1_024,
+            response_maximum: 1_024,
+        };
+        Ok((plan, capability))
+    }
+
+    #[test]
+    fn the_planned_endpoints_are_the_distinct_canonical_exact_endpoints(
+    ) -> Result<(), Box<dyn Error>> {
+        let mut mapped = [0; 16];
+        mapped[10] = 0xff;
+        mapped[11] = 0xff;
+        mapped[12..].copy_from_slice(&[127, 0, 0, 1]);
+        let mut loopback = [0; 16];
+        loopback[15] = 1;
+        let admission = LocalNetworkAdmission::fixture(
+            [4; 16],
+            AdmissionAuthority::fixture(),
+            [1, 2, 3],
+            vec![
+                exchange(1, &loopback, 443)?,
+                exchange(2, &[127, 0, 0, 1], 9)?,
+                exchange(3, &mapped, 9)?,
+                exchange(4, &[10, 0, 0, 2], 80)?,
+                exchange(5, &[1, 2, 3], 7)?,
+            ],
+            NetworkProxyLimits {
+                request_bytes: 10,
+                response_bytes: 20,
+                milliseconds: 30,
+            },
+        );
+        assert_eq!(
+            admission.planned_endpoints(),
+            ["10.0.0.2:80", "127.0.0.1:9", "[::1]:443"]
+                .map(str::parse::<std::net::SocketAddr>)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?
+        );
+        Ok(())
+    }
 }
