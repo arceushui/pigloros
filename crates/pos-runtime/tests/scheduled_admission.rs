@@ -16,21 +16,22 @@ use pos_core::{
     AuthorityPersistenceErrorV1, AuthorityPersistenceHostV1, AuthorityPersistencePortV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes, Capability,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
-    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentGrantPolicyV1,
-    ConsentRevokedV1, CoreError, CounterfactualDependencyErrorV1, DelegateClassV1,
-    DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId, ErasureContainmentGateV1, Event,
-    EventDraft, EventStore, FactualDependencyErrorV1, FactualEventRefV1, FactualFoldCursorV1,
-    FactualFoldWindowV1, FactualHostOwnerV1, FactualNodeKeyV1, FactualPrefixReadPortV1,
-    FactualTickDependenciesV1, Hash, Kind, PersistedAuthorityV1, PipelineAdmissionBasisDraftV1,
-    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
-    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1,
-    PipelineEvidenceRefV1, PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1,
-    PipelineSecurityRevisionsV1, Plugin, PluginId, PrincipalRefV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, Reducer, Seq, SeqRange, State,
-    TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1, FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1,
-    FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1,
-    FACTUAL_STEP_SCHEMA_ID_V1, GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
+    CapabilityScopeDraftV1, CapabilityScopeV1, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentGrantPolicyV1, ConsentRevokedV1, CoreError, CounterfactualDependencyErrorV1,
+    DelegateClassV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EntityId,
+    ErasureContainmentGateV1, Event, EventDraft, EventStore, FactualDependencyErrorV1,
+    FactualEventRefV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHostOwnerV1,
+    FactualNodeKeyV1, FactualPrefixReadPortV1, FactualTickDependenciesV1, Hash, Kind,
+    PersistedAuthorityV1, PipelineAdmissionBasisDraftV1, PipelineAdmissionBasisV1,
+    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
+    PipelineAttemptIdV1, PipelineCommitReceiptV1, PipelineContractErrorV1, PipelineEvidenceRefV1,
+    PipelineOutcomeV1, PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, Plugin,
+    PluginId, PrincipalRefV1, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
+    Reducer, Seq, SeqRange, State, TickDependencyRecordV1, TimelineId, DELEGATE_ACTION_V1,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    FACTUAL_FOLD_HISTORY_SCHEMA_ID_V1, FACTUAL_FOLD_SCHEMA_ID_V1, FACTUAL_HISTORY_SCHEMA_ID_V1,
+    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_SNAPSHOT_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
+    GEOGRAPHIC_EVENT_TYPE, HOST_CONSENT_CLOSED_EVENT_TYPE,
     MAX_FACTUAL_FOLD_INPUT_EDGES_PER_TICK_V1, MAX_FACTUAL_FOLD_SCAN_PER_TICK_V1,
     MAX_FORWARDED_EVENTS_PER_DRIVER_V1, MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
     PIPELINE_CONTRACT_VERSION_V1,
@@ -1120,7 +1121,7 @@ fn protected_pass_binds_its_authorized_snapshot_and_rechecks_consent() {
     let mut store = MemoryStore::new();
     let host = Host::prepare(&mut store, 10);
     let subject = entity(50);
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(host.timeline, &consent_grant(subject));
     let log = Log::default();
     let mut registry = observer_registry(&host, &authority, &log);
@@ -1943,7 +1944,7 @@ fn protected_pass_scopes_each_drivers_view_to_its_own_subscriptions() {
     for (name, mut store) in stores() {
         let host = Host::prepare(store.as_mut(), 10);
         let (subject, other) = (entity(PROBED[0]), entity(PROBED[1]));
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = authority.record_grant_on_timeline(host.timeline, &consent_grant(subject));
         let log = Log::default();
         let mut registry = host.registry().with_consent_authority(authority);

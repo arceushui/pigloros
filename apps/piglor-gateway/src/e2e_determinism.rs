@@ -8,8 +8,9 @@ use pos_core::{
     AuthorityGranteeV1, AuthorityPersistenceHostV1, AuthorityPersistenceStateV1,
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes, Capability,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1, CapabilityScopeV1,
-    ConsentAuthority, ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, Event, EventDraft,
-    Hash, Kind, Plugin, PluginId, PrincipalRefV1, Seq, TimelineId, WallTime,
+    ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantPolicyV1, EntityId,
+    ErasureContainmentGateV1, Event, EventDraft, Hash, Kind, Plugin, PluginId, PrincipalRefV1, Seq,
+    TimelineId, WallTime,
 };
 use pos_experiment::{Experiment, ExperimentConfig, StopCondition, TickOutcome};
 use pos_plugin_agent::{
@@ -752,7 +753,7 @@ fn register_experiment(
         )
         .test_ok()?;
     register_probe(&mut experiment, scenario, &probe)?;
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let grant = ConsentGrantPolicyV1 {
         subject_id: scenario.human_entity,
         grantee_id: EntityId::new(),

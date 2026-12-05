@@ -26803,7 +26803,7 @@ mod tests {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod coverage_entrypoints {
     use super::*;
-    use pos_core::ConsentAuthority;
+    use pos_core::{ConsentAuthority, ConsentAuthorityOriginV1};
 
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn ok<T, E: std::fmt::Debug>(value: Result<T, E>) -> T {
@@ -27067,7 +27067,7 @@ mod coverage_entrypoints {
     fn consent_append_rejects_a_missing_permit_after_authority_binding() {
         let mut store = tests::new_store();
         let timeline = ok(store.create_timeline("sqlite-missing-permit"));
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         ok(store.bind_consent_authority(ok(authority.serving_append_permit())));
         expect_err(store.append_bounded_visible(timeline.id(), &[], 10, true, None, None));
     }
@@ -27153,7 +27153,8 @@ mod coverage_entrypoints {
     fn consent_owner_and_cleanup_success_paths_are_persisted() {
         let subject = EntityId::new();
         let grantee = EntityId::new();
-        let permit = ok(ConsentAuthority::new().serving_append_permit());
+        let permit =
+            ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit());
         let mut owner_store = tests::new_store();
         ok(owner_store.bind_consent_authority(permit));
         let owned = ok(owner_store.create_timeline_with_meta(
@@ -27208,7 +27209,8 @@ mod coverage_entrypoints {
     #[test]
     fn consent_owner_storage_failures_fail_closed() {
         let subject = EntityId::new();
-        let permit = ok(ConsentAuthority::new().serving_append_permit());
+        let permit =
+            ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit());
         let revocation = revocation_draft(subject, EntityId::new(), 1);
         let scope = AppendDedupScope::from_keyed_hash([122; 32]);
 
@@ -27416,7 +27418,8 @@ mod coverage_entrypoints {
     #[test]
     fn cleanup_storage_failures_fail_closed() {
         let subject = EntityId::new();
-        let permit = ok(ConsentAuthority::new().serving_append_permit());
+        let permit =
+            ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit());
         let revocation = revocation_draft(subject, EntityId::new(), 1);
         let mut cleanup_write_error = tests::new_store();
         ok(cleanup_write_error.bind_consent_authority(permit));
@@ -27519,7 +27522,8 @@ mod coverage_entrypoints {
     #[test]
     fn consent_owner_and_timeline_transaction_authorizers_fail_closed() {
         let subject = EntityId::new();
-        let permit = ok(ConsentAuthority::new().serving_append_permit());
+        let permit =
+            ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit());
 
         let mut owned = tests::new_store();
         let timeline = ok(owned.create_timeline_with_meta(

@@ -7,9 +7,10 @@ use std::sync::{
 
 use pos_core::{
     AppendDedupKey, AppendDedupScope, AppendIdentity, Capability, ConsentAuthority,
-    ConsentCapabilityToken, ConsentRevokedV1, EntityId, ErasureContainmentGateV1, Event, Hash,
-    Kind, PipelineAttemptIdV1, PipelineEvidenceRefV1, PipelineSecurityRevisionsDraftV1,
-    PipelineSecurityRevisionsV1, Plugin, PluginId, Reducer, Seq, State, TimelineId,
+    ConsentAuthorityOriginV1, ConsentCapabilityToken, ConsentRevokedV1, EntityId,
+    ErasureContainmentGateV1, Event, Hash, Kind, PipelineAttemptIdV1, PipelineEvidenceRefV1,
+    PipelineSecurityRevisionsDraftV1, PipelineSecurityRevisionsV1, Plugin, PluginId, Reducer, Seq,
+    State, TimelineId,
 };
 use pos_runtime::{
     Driver, LocalScheduledAdmissionHostV1, ObservationView, PluginRegistry, ProjectionKey,
@@ -184,7 +185,7 @@ pub fn non_participant_pass_is_subscription_scoped() -> Capture {
         let timeline = backend.create_timeline("non-participant").test_ok().id();
         let (first, second) = (EntityId::new(), EntityId::new());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = persona_token(&authority, timeline, first);
         let mut registry = gated_registry(Some(&authority));
         registry
@@ -292,7 +293,7 @@ pub fn late_revocation_or_freeze_aborts_the_pass() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("late-revocation").test_ok().id();
         let subject = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = persona_token(&authority, timeline, subject);
         let (mut registry, aborts) = late_registry(gated_registry(Some(&authority)), subject);
         // A committed Event puts the Logical Head at 1, so a revocation

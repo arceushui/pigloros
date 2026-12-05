@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn a_new_authority_is_unshared_and_serving() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         assert_eq!(authority.origin(), ConsentAuthorityOriginV1::Unshared);
         assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
     }
@@ -200,18 +200,18 @@ mod tests {
     #[test]
     fn the_permit_carries_the_authority_origin() {
         let origin = leased(3);
-        let authority = ConsentAuthority::with_origin(origin);
+        let authority = ConsentAuthority::new(origin);
         assert_eq!(authority.origin(), origin);
         assert_eq!(authority.mint_append_permit().origin(), origin);
         assert_ne!(
             authority.mint_append_permit(),
-            ConsentAuthority::new().mint_append_permit()
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).mint_append_permit()
         );
     }
 
     #[test]
     fn quarantine_is_terminal_and_shared_by_clones() {
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let clone = authority.clone();
         assert!(authority.serving_append_permit().is_ok());
         clone.quarantine();
@@ -226,8 +226,8 @@ mod tests {
 
     #[test]
     fn a_separate_authority_is_not_quarantined_with_another() {
-        let first = ConsentAuthority::new();
-        let second = ConsentAuthority::new();
+        let first = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        let second = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         first.quarantine();
         assert_eq!(second.state(), ConsentAuthorityStateV1::Serving);
     }

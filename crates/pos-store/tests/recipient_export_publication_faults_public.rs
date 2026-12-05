@@ -13,10 +13,10 @@ use std::{
 
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-    ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentGate, EntityId,
-    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    EventDraft, EventStore, Kind, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, TimelineMeta,
+    ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentGate, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
+    ErasureReplayClaimV1, EventDraft, EventStore, Kind, RegisteredArtifactV1,
+    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, TimelineMeta,
 };
 use pos_store::sqlite::{
     RecipientExportPublicationErrorV1, RecipientExportPublicationTestArtifactsV1,
@@ -93,7 +93,7 @@ fn fixture() -> TestResult<Fixture> {
         )],
     )?;
 
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     store.bind_consent_authority(authority.serving_append_permit()?)?;
     let token = authority.record_grant_on_timeline(
         timeline.id(),

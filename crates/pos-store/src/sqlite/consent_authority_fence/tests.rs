@@ -20,9 +20,9 @@ fn no_sleep(_: Duration) {}
 
 fn leased(generation: u64) -> Result<ConsentAuthority, Box<dyn std::error::Error>> {
     let generation = ConsentLeaseGenerationV1::new(generation).ok_or("zero generation")?;
-    Ok(ConsentAuthority::with_origin(
-        ConsentAuthorityOriginV1::Leased(generation),
-    ))
+    Ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(
+        generation,
+    )))
 }
 
 /// An in-memory store whose generation row holds `generation`.
@@ -139,7 +139,7 @@ fn a_fenced_authority_stays_quarantined_when_the_row_is_repaired() -> TestResult
 #[test]
 fn an_unshared_authority_reads_without_a_fence() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     assert_eq!(probe(&store, &authority), (Ok(7), true, true));
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
     Ok(())
@@ -390,7 +390,7 @@ fn a_quarantine_during_a_failing_read_reports_the_quarantine() -> TestResult {
 fn a_bound_permit_refuses_an_unshared_authority() -> TestResult {
     let mut store = store_at(3)?;
     store.bind_leased_consent_authority(leased(3)?.serving_append_permit()?)?;
-    let unshared = ConsentAuthority::new();
+    let unshared = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     assert_eq!(
         probe(&store, &unshared),
         (
@@ -438,7 +438,8 @@ fn a_failing_read_is_returned_and_the_snapshot_is_closed() -> TestResult {
 #[test]
 fn the_leased_binding_refuses_an_unshared_permit_without_effect() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
-    let unshared = ConsentAuthority::new().serving_append_permit()?;
+    let unshared =
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
     assert!(store.bind_leased_consent_authority(unshared).is_err());
     let permit = leased(5)?.serving_append_permit()?;
     assert!(store.bind_leased_consent_authority(permit).is_ok());

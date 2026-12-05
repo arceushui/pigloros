@@ -10,10 +10,11 @@ use std::sync::{
 };
 
 use pos_core::{
-    fork_ancestry, CanonicalBytes, ConsentAuthority, ConsentCapabilityToken, ConsentGrantPolicyV1,
-    EntityId, ErasureContainmentErrorV1, ErasureContainmentGateV1, ErasureHostErrorV1,
-    ErasureProtectedOperationV1, ErasureRecoveryLimitsV1, EventDraft, EventStore, Kind,
-    SchemaVersion, Seq, TimelineId, TimelineMeta,
+    fork_ancestry, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentCapabilityToken, ConsentGrantPolicyV1, EntityId, ErasureContainmentErrorV1,
+    ErasureContainmentGateV1, ErasureHostErrorV1, ErasureProtectedOperationV1,
+    ErasureRecoveryLimitsV1, EventDraft, EventStore, Kind, SchemaVersion, Seq, TimelineId,
+    TimelineMeta,
 };
 use pos_runtime::{
     Driver, ErasureExecutionHostV1, ObservationView, PluginRegistry, RuntimeError, StepOutput,
@@ -97,7 +98,7 @@ impl Fixture {
         store.append(root, &[draft(), draft()]).test_ok();
         let child = store.fork(root, Seq::from_u64(2), "child").test_ok().id();
         let unrelated = store.create_timeline("unrelated").test_ok().id();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = grant(child, &authority);
         let steps = Arc::new(AtomicUsize::new(0));
         let mut registry = PluginRegistry::new()
