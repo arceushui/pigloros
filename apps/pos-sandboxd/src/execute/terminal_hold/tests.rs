@@ -1514,3 +1514,51 @@ async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResu
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_helper_lookup_passes_through_everything_but_a_deadline() -> TestResult {
+    let mut fixture = terminal_fixture(INVOCATION, false).await?;
+    let cancel = AttemptCancel::new();
+    let mut owner = owner_of(&mut fixture, &cancel)?;
+    let mut wait = HelperWait::default();
+    let cutoff = Instant::now() + LIMIT;
+    assert!(matches!(
+        owner.on_helper(&mut wait, cutoff, Ok(None)).await,
+        Ok(None)
+    ));
+    assert!(matches!(
+        owner
+            .on_helper(&mut wait, cutoff, Err(TerminalCaptureError::Changed))
+            .await,
+        Err(TerminalCaptureError::Changed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let helper = manager
+        .terminal_helper(
+            &started,
+            &cgroup,
+            &attempt,
+            &release,
+            Instant::now() + LIMIT,
+        )
+        .await?
+        .ok_or("the helper was not observed")?;
+    assert!(matches!(
+        capture_helper(helper, exhausted()?).await,
+        Err(TerminalCaptureError::Deadline)
+    ));
+    Ok(())
+}

@@ -68,7 +68,12 @@ where
         ));
     }
     let (unit, launcher) = fixture_arguments(arguments)?;
-    let descriptors = FixtureDescriptors::open(launcher, collector.input, collector.output)?;
+    let descriptors = FixtureDescriptors::open(
+        launcher,
+        Path::new("/dev/null"),
+        collector.input,
+        collector.output,
+    )?;
     let transport = collector.connect.await.map_err(refused)?;
     let (pid, stdio) = observe_stop_post(unit, &descriptors, &transport, collector.limit).await?;
     write_report(report, pid, stdio)
@@ -102,10 +107,10 @@ struct FixtureDescriptors<O> {
 
 impl<O> FixtureDescriptors<O> {
     /// The collector passes the two provider-side ends as `input` and `output`.
-    fn open(launcher: &Path, input: &Path, output: O) -> io::Result<Self> {
+    fn open(launcher: &Path, null: &Path, input: &Path, output: O) -> io::Result<Self> {
         Ok(Self {
             binary: fs::metadata(launcher)?,
-            null: fs::metadata("/dev/null")?,
+            null: fs::metadata(null)?,
             input: fs::metadata(input)?,
             output,
         })
@@ -119,7 +124,24 @@ async fn observe_stop_post(
     limit: Duration,
 ) -> Result<(NonZeroU32, StdioWitness), ConformanceError> {
     let connection = transport.connection();
-    let manager = ManagerProxy::new(connection).await.map_err(refused)?;
+    observe_with(
+        ManagerProxy::new(connection).await,
+        connection,
+        unit,
+        descriptors,
+        limit,
+    )
+    .await
+}
+
+async fn observe_with(
+    manager: zbus::Result<ManagerProxy<'_>>,
+    connection: &zbus::Connection,
+    unit: &str,
+    descriptors: &FixtureDescriptors<impl AsFd + Sync>,
+    limit: Duration,
+) -> Result<(NonZeroU32, StdioWitness), ConformanceError> {
+    let manager = manager.map_err(refused)?;
     let observation = tokio::time::timeout(limit, async {
         let (witness, helper) =
             wait_for_helper(&manager, connection, unit, &descriptors.binary).await;
@@ -153,7 +175,10 @@ async fn wait_for_helper(
 
 fn opened_launcher(pid: NonZeroU32, binary: &Metadata) -> Option<MainProcess> {
     let helper = MainProcess::open(pid.get()).ok()?;
-    let executable = helper.executable().ok()?.metadata().ok()?;
+    let executable = helper
+        .executable()
+        .ok()
+        .and_then(|file| file.metadata().ok())?;
     (identity(&executable) == identity(binary)).then_some(helper)
 }
 
@@ -194,13 +219,20 @@ fn observe_stdio(
     helper: &MainProcess,
     fixture: &FixtureDescriptors<impl AsFd>,
 ) -> Result<StdioWitness, ConformanceError> {
-    let inherited = helper.qualification_stdio()?;
+    observe_stdio_with(|| helper.qualification_stdio(), fixture)
+}
+
+fn observe_stdio_with(
+    mut read: impl FnMut() -> io::Result<[Metadata; 3]>,
+    fixture: &FixtureDescriptors<impl AsFd>,
+) -> Result<StdioWitness, ConformanceError> {
+    let inherited = read()?;
     let witness = check_stdio(&inherited, fixture)?;
     require_empty(&fixture.output)?;
     // The second observation requires the same descriptors and a live pidfd
     // after the nonblocking read.
     let before = inherited.each_ref().map(identity);
-    confirm_stdio(&helper.qualification_stdio()?, before).map(|()| witness)
+    confirm_stdio(&read()?, before).map(|()| witness)
 }
 
 fn check_stdio(
@@ -272,12 +304,18 @@ async fn read_stop_post_unit(
     connection: &zbus::Connection,
     path: OwnedObjectPath,
 ) -> Option<[u8; 16]> {
-    let unit = UnitProxy::builder(connection)
-        .path(path)
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .ok()?;
+    stop_post_unit(
+        UnitProxy::builder(connection)
+            .path(path)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await,
+    )
+    .await
+}
+
+async fn stop_post_unit(unit: zbus::Result<UnitProxy<'_>>) -> Option<[u8; 16]> {
+    let unit = unit.ok()?;
     let active = unit.active_state().await.ok()?;
     let substate = unit.sub_state().await.ok()?;
     let invocation = unit.invocation_id().await.ok()?;
@@ -294,12 +332,18 @@ async fn read_aborted_service(
     connection: &zbus::Connection,
     path: OwnedObjectPath,
 ) -> Option<NonZeroU32> {
-    let service = ServiceProxy::builder(connection)
-        .path(path)
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .ok()?;
+    aborted_service(
+        ServiceProxy::builder(connection)
+            .path(path)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await,
+    )
+    .await
+}
+
+async fn aborted_service(service: zbus::Result<ServiceProxy<'_>>) -> Option<NonZeroU32> {
+    let service = service.ok()?;
     let pid = service.control_pid().await.ok();
     let result = service.result().await.ok()?;
     let code = service.exec_main_code().await.ok()?;
@@ -317,7 +361,14 @@ fn identity(metadata: &Metadata) -> (u64, u64) {
 }
 
 fn matching_pipe(metadata: &Metadata, end: &impl AsFd) -> Result<u64, ConformanceError> {
-    let observed = fstat(end).map_err(io::Error::from)?;
+    matching_observed_pipe(metadata, fstat(end).map_err(io::Error::from))
+}
+
+fn matching_observed_pipe(
+    metadata: &Metadata,
+    observed: io::Result<rustix::fs::Stat>,
+) -> Result<u64, ConformanceError> {
+    let observed = observed?;
     if !metadata.file_type().is_fifo() || identity(metadata) != (observed.st_dev, observed.st_ino) {
         return Err(refused("the helper did not inherit the observed pipe"));
     }
@@ -325,9 +376,10 @@ fn matching_pipe(metadata: &Metadata, end: &impl AsFd) -> Result<u64, Conformanc
 }
 
 fn require_empty(output: &impl AsFd) -> Result<(), ConformanceError> {
-    let flags = fcntl_getfl(output).map_err(io::Error::from)?;
-    fcntl_setfl(output, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
-    let queued = ioctl_fionread(output).map_err(io::Error::from)?;
+    let queued = fcntl_getfl(output)
+        .and_then(|flags| fcntl_setfl(output, flags | OFlags::NONBLOCK))
+        .and_then(|()| ioctl_fionread(output))
+        .map_err(io::Error::from)?;
     if queued != 0 || rustix::io::read(output, &mut [0]) != Err(Errno::AGAIN) {
         return Err(refused(
             "the live helper did not keep an empty stdout pipe open",
@@ -816,5 +868,166 @@ mod tests {
         drop(writer);
         assert!(require_empty(&reader).is_err());
         Ok(())
+    }
+
+    fn unavailable() -> zbus::Error {
+        zbus::Error::Failure("unavailable".to_owned())
+    }
+
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("closed"))
+        }
+    }
+
+    struct Pipes {
+        fixture: FixtureDescriptors<io::PipeReader>,
+        triple: [Metadata; 3],
+        _ends: [io::PipeWriter; 2],
+    }
+
+    fn pipes() -> TestResult<Pipes> {
+        let (input_reader, input_writer) = io::pipe()?;
+        let (output_reader, output_writer) = io::pipe()?;
+        let fd_metadata = |fd| fs::metadata(format!("/proc/self/fd/{fd}"));
+        let null = fs::metadata("/dev/null")?;
+        let triple = [
+            fd_metadata(input_reader.as_raw_fd())?,
+            fd_metadata(output_writer.as_raw_fd())?,
+            null.clone(),
+        ];
+        let fixture = FixtureDescriptors {
+            binary: null.clone(),
+            null,
+            input: fd_metadata(input_writer.as_raw_fd())?,
+            output: output_reader,
+        };
+        Ok(Pipes {
+            fixture,
+            triple,
+            _ends: [input_writer, output_writer],
+        })
+    }
+
+    #[test]
+    fn every_fixture_path_must_be_readable() -> TestResult {
+        let binary = sleep_binary()?;
+        let null = Path::new("/dev/null");
+        let open = |launcher: &Path, null: &Path, input: &Path| {
+            FixtureDescriptors::open(launcher, null, input, io::stdin()).is_ok()
+        };
+        assert!(open(&binary, null, null));
+        assert!(!open(Path::new("/nonexistent"), null, null));
+        assert!(!open(&binary, Path::new("/nonexistent"), null));
+        assert!(!open(&binary, null, Path::new("/nonexistent")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_manager_proxy_refuses_the_observation() -> TestResult {
+        let (_server, client) = peers(
+            "piglor-i13-1.service",
+            Unit::stopping(),
+            Service::aborted(4242),
+        )
+        .await?;
+        let pipes = pipes()?;
+        let refused = observe_with(
+            Err(unavailable()),
+            &client,
+            "piglor-i13-1.service",
+            &pipes.fixture,
+            LIMIT,
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(ConformanceError::Execute(ref message)) if message.starts_with("I13: ")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_live_process_running_the_fixture_binary_is_opened() -> TestResult {
+        let own = fs::metadata("/proc/self/exe")?;
+        let pid = NonZeroU32::new(std::process::id()).ok_or("the test has no PID")?;
+        assert!(opened_launcher(pid, &own).is_some());
+        assert!(opened_launcher(pid, &fs::metadata("/dev/null")?).is_none());
+        let mut reaped = Command::new("true").spawn()?;
+        let gone = NonZeroU32::new(reaped.id()).ok_or("the child has no PID")?;
+        let zombie = loop {
+            let stat = fs::read_to_string(format!("/proc/{gone}/stat"))?;
+            if stat.contains(") Z") {
+                break MainProcess::open(gone.get());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(zombie.is_ok());
+        assert!(opened_launcher(gone, &own).is_none());
+        reaped.wait()?;
+        assert!(opened_launcher(gone, &own).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_that_cannot_be_written_is_an_error() {
+        let stdio = StdioWitness {
+            input: (1, 2),
+            output: (3, 4),
+        };
+        let pid = NonZeroU32::MIN;
+        assert!(write_report(&mut Broken, pid, stdio).is_err());
+    }
+
+    #[test]
+    fn each_stdio_reading_must_succeed_and_match_the_fixture() -> TestResult {
+        let held = pipes()?;
+        let (fixture, triple) = (&held.fixture, &held.triple);
+        let observe = |fail_at: usize| {
+            let mut calls = 0;
+            observe_stdio_with(
+                || {
+                    calls += 1;
+                    if calls == fail_at {
+                        Err(io::Error::other("unreadable"))
+                    } else {
+                        Ok(triple.clone())
+                    }
+                },
+                fixture,
+            )
+        };
+        assert!(observe(1).is_err());
+        assert!(observe(2).is_err());
+        assert!(observe(3).is_ok());
+        let [stdin, stdout, stderr] = triple;
+        let zero = fs::metadata("/dev/zero")?;
+        assert!(check_stdio(&[stdout.clone(), stdout.clone(), stderr.clone()], fixture).is_err());
+        assert!(check_stdio(&[stdin.clone(), stdout.clone(), zero], fixture).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_descriptor_that_cannot_be_read_or_set_nonblocking_is_an_error() -> TestResult {
+        let path = rustix::fs::open("/dev/null", OFlags::PATH, rustix::fs::Mode::empty())?;
+        assert!(require_empty(&path).is_err());
+        let (reader, _writer) = io::pipe()?;
+        let observed = fstat(&reader).map_err(io::Error::from);
+        let pipe = fs::metadata(format!("/proc/self/fd/{}", reader.as_raw_fd()))?;
+        assert_eq!(matching_observed_pipe(&pipe, observed)?, pipe.ino());
+        assert!(matching_observed_pipe(&pipe, Err(io::Error::other("no fstat"))).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unbuilt_proxy_reads_nothing() {
+        assert!(stop_post_unit(Err(unavailable())).await.is_none());
+        assert!(aborted_service(Err(unavailable())).await.is_none());
     }
 }

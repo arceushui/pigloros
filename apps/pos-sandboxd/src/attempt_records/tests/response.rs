@@ -345,7 +345,7 @@ fn qualified_release(
     .with_ready(Some(ready)))
 }
 
-fn completed_qualified() -> TestResult<(EndedAttempt<QualifiedStart>, ProviderNamespaces)> {
+fn qualified_grant(bytes: Option<&[u8]>) -> TestResult<(SignedGrant, IssuedGrant)> {
     let limits = super::limits();
     let authority = super::qualified_authority(&limits);
     let mode = SandboxExecutionMode::AirGapped;
@@ -353,8 +353,20 @@ fn completed_qualified() -> TestResult<(EndedAttempt<QualifiedStart>, ProviderNa
         .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
     let signed = super::signed_grant_under(authority_fixture.effective_limits_digest())?;
     let grant = IssuedGrant::fixture(signed.grant.grant_digest(), limits.clone(), mode)
-        .with_bytes(&signed.bytes)
+        .with_bytes(bytes.unwrap_or(&signed.bytes))
         .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+    Ok((signed, grant))
+}
+
+fn completed_qualified() -> TestResult<(EndedAttempt<QualifiedStart>, ProviderNamespaces)> {
+    qualified_attempt(None, true)
+}
+
+fn qualified_attempt(
+    grant_bytes: Option<&[u8]>,
+    record_deadlines: bool,
+) -> TestResult<(EndedAttempt<QualifiedStart>, ProviderNamespaces)> {
+    let (signed, grant) = qualified_grant(grant_bytes)?;
     let mut admission = crate::AttemptAdmission::new(grant, Some(input(true)));
     admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
     let work = (302, 4_096);
@@ -371,7 +383,9 @@ fn completed_qualified() -> TestResult<(EndedAttempt<QualifiedStart>, ProviderNa
     )?;
     let seconds = Duration::from_secs;
     let budget = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
-    evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
+    if record_deadlines {
+        evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
+    }
     let progress = AttemptProgress::Executed {
         started: QualifiedStart,
         ending: AttemptEnding::CgroupEmpty,
@@ -585,3 +599,104 @@ fn a_timed_out_output_transfer_is_reissued_once() -> TestResult {
 }
 
 mod retention;
+
+fn other_key() -> ed25519_dalek::VerifyingKey {
+    ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key()
+}
+
+#[test]
+fn a_qualified_response_must_be_signed_under_the_admitted_key_with_the_provider_namespaces(
+) -> TestResult {
+    let (ended, _) = completed_qualified()?;
+    let public = signing_key().verifying_key();
+    let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
+    assert!(matches!(
+        ended.signed_response(&signer(), admitted, None),
+        Err(ResponseFault::Evidence(EvidenceFault::Unrepresentable))
+    ));
+    let (ended, namespaces) = completed_qualified()?;
+    let other = other_key();
+    assert!(ended
+        .signed_response(
+            &signer(),
+            AdmittedRuntimeKey::new(KEY_ID, &other),
+            Some(namespaces)
+        )
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn a_qualified_grant_must_carry_its_canonical_bytes_and_a_terminal_schedule() -> TestResult {
+    let public = signing_key().verifying_key();
+    let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
+    let (ended, namespaces) = qualified_attempt(Some(b"not an admission grant"), true)?;
+    assert!(matches!(
+        ended.signed_response(&signer(), admitted, Some(namespaces)),
+        Err(ResponseFault::Evidence(_))
+    ));
+    let (ended, namespaces) = qualified_attempt(None, false)?;
+    assert!(matches!(
+        ended.signed_response(&signer(), admitted, Some(namespaces)),
+        Err(ResponseFault::Evidence(EvidenceFault::Unrepresentable))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_successor_must_chain_to_its_predecessor() -> TestResult {
+    let (ended, namespaces) = completed_qualified()?;
+    let public = signing_key().verifying_key();
+    let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
+    let first = ended.signed_response(&signer(), admitted, Some(namespaces))?;
+    let (_, grant) = qualified_grant(None)?;
+    let records = first.records();
+    assert!(records.verify_successor(records.clone(), &grant).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn only_a_qualified_response_exports_and_a_failed_write_stops_the_export() -> TestResult {
+    let unqualified = sign(
+        Released {
+            grant: Some(signed_grant()?),
+            ..Released::default()
+        }
+        .ended()?,
+    )?;
+    let root = tempfile::tempdir()?;
+    assert_eq!(
+        unqualified
+            .export_qualification(root.path())
+            .map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::InvalidData)
+    );
+    assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
+
+    let (ended, namespaces) = completed_qualified()?;
+    let public = signing_key().verifying_key();
+    let first = ended.signed_response(
+        &signer(),
+        AdmittedRuntimeKey::new(KEY_ID, &public),
+        Some(namespaces),
+    )?;
+    for failing in ["agr1", "tme2", "spy1", "sau1-0", "release1", "ready1"] {
+        let root = tempfile::tempdir()?;
+        let written = std::cell::RefCell::new(Vec::new());
+        let result = first.export_with(root.path(), |_, name, _| {
+            written.borrow_mut().push(name.to_owned());
+            if name == failing {
+                Err(std::io::Error::other("injected"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            result.map_err(|error| error.to_string()),
+            Err("injected".to_owned())
+        );
+        assert_eq!(written.borrow().last().map(String::as_str), Some(failing));
+    }
+    Ok(())
+}

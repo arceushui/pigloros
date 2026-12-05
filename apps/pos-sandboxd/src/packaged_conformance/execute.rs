@@ -69,7 +69,8 @@ struct ExecuteCase {
     evaluation: EvaluationRequest,
     input: Vec<u8>,
     main_pid: NonZeroU64,
-    action: ExecuteAction,
+    /// The qualification option, if any: without one the exchange is the plain historical one.
+    action: Option<ExecuteAction>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,7 +110,7 @@ impl ExecuteCase {
 
 fn parse_arguments(
     arguments: &[OsString],
-) -> Result<(&Path, NonZeroU64, ExecuteAction), ConformanceError> {
+) -> Result<(&Path, NonZeroU64, Option<ExecuteAction>), ConformanceError> {
     let [directory, main_pid, options @ ..] = arguments else {
         return Err(ConformanceError::ExecuteUsage);
     };
@@ -122,16 +123,19 @@ fn parse_arguments(
 }
 
 impl ExecuteAction {
-    fn parse(options: &[OsString]) -> Result<Self, ConformanceError> {
+    fn parse(options: &[OsString]) -> Result<Option<Self>, ConformanceError> {
         match options {
-            [] => Ok(Self::Signed(SignedCase::Run)),
-            [flag] => Self::from_flag(flag).ok_or(ConformanceError::ExecuteUsage),
+            [] => Ok(None),
+            [flag] => Self::from_flag(flag)
+                .map(Some)
+                .ok_or(ConformanceError::ExecuteUsage),
             _ => Err(ConformanceError::ExecuteUsage),
         }
     }
 
     fn from_flag(flag: &OsString) -> Option<Self> {
         [
+            ("--qualify", Self::Signed(SignedCase::Run)),
             ("--cancel", Self::Signed(SignedCase::Cancel)),
             ("--fail-input", Self::Signed(SignedCase::FailInput)),
             ("--provider-death", Self::ProviderDeath),
@@ -169,10 +173,14 @@ pub(super) fn run_execute(
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     let case = ExecuteCase::from_arguments(arguments)?;
-    if crate::QUALIFY_TERMINAL_EVIDENCE {
-        QualifiedExecute::admit(&case)?.write_report(case, report)
-    } else {
-        run_historical(case, report)
+    match case.action {
+        None => run_historical(case, report),
+        Some(action) if crate::QUALIFY_TERMINAL_EVIDENCE => {
+            QualifiedExecute::admit(&case, action)?.write_report(case, action, report)
+        }
+        Some(_) => Err(refused(
+            "the selected case requires the qualified evidence profile",
+        )),
     }
 }
 
@@ -183,11 +191,6 @@ fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
 }
 
 fn run_historical(case: ExecuteCase, report: &mut impl Write) -> Result<(), ConformanceError> {
-    if case.action != ExecuteAction::Signed(SignedCase::Run) {
-        return Err(refused(
-            "the selected case requires the qualified evidence profile",
-        ));
-    }
     let admitted = admit_provider()?;
     let grant =
         GuestProviderClient::commitment(&admitted, &case.evaluation, CASE_ORDINAL, unix_seconds())
@@ -217,7 +220,7 @@ struct QualifiedExecute {
 }
 
 impl QualifiedExecute {
-    fn admit(case: &ExecuteCase) -> Result<Self, ConformanceError> {
+    fn admit(case: &ExecuteCase, action: ExecuteAction) -> Result<Self, ConformanceError> {
         let admitted = admit_provider()?;
         let grant = GuestProviderClient::commitment(
             &admitted,
@@ -226,7 +229,7 @@ impl QualifiedExecute {
             unix_seconds(),
         )
         .map_err(refused)?;
-        let client = if case.action == ExecuteAction::Signed(SignedCase::Cancel) {
+        let client = if action == ExecuteAction::Signed(SignedCase::Cancel) {
             GuestProviderClient::for_admitted_provider_with_control(&admitted, case.main_pid)
         } else {
             GuestProviderClient::for_admitted_provider(&admitted, case.main_pid)
@@ -242,6 +245,7 @@ impl QualifiedExecute {
     fn write_report(
         self,
         case: ExecuteCase,
+        action: ExecuteAction,
         report: &mut impl Write,
     ) -> Result<(), ConformanceError> {
         let pid = u32::try_from(case.main_pid.get()).map_err(refused)?;
@@ -250,7 +254,7 @@ impl QualifiedExecute {
             spx1: &case.spx1,
         };
         let input = Cursor::new(case.input);
-        match case.action {
+        match action {
             ExecuteAction::ProviderDeath => self.write_interruption(&job, input, pid, report),
             ExecuteAction::Signed(action) => self.write_signed(&job, input, pid, action, report),
         }
@@ -338,7 +342,7 @@ fn write_verified_report(
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     execution
-        .report()
+        .qualified_report()
         .map_err(refused)?
         .into_iter()
         .chain(verified)

@@ -36,7 +36,7 @@ fn the_case_reads_the_exported_files_and_the_provider_process() -> TestResult {
     assert_eq!(case.spx1, b"spx1 bytes");
     assert_eq!(case.input, b"input bytes");
     assert_eq!(case.main_pid.get(), 4242);
-    assert_eq!(case.action, ExecuteAction::Signed(SignedCase::Run));
+    assert_eq!(case.action, None);
     assert_eq!(
         case.evaluation.to_canonical_cbor()?,
         pos_reference::selector_test_support::air_gapped_corpus()?.request
@@ -48,6 +48,7 @@ fn the_case_reads_the_exported_files_and_the_provider_process() -> TestResult {
 fn the_case_selects_only_explicit_qualification_options() -> TestResult {
     let directory = export()?;
     for (flag, action) in [
+        ("--qualify", ExecuteAction::Signed(SignedCase::Run)),
         ("--cancel", ExecuteAction::Signed(SignedCase::Cancel)),
         ("--fail-input", ExecuteAction::Signed(SignedCase::FailInput)),
         ("--provider-death", ExecuteAction::ProviderDeath),
@@ -58,7 +59,10 @@ fn the_case_selects_only_explicit_qualification_options() -> TestResult {
     ] {
         let mut arguments = arguments(directory.path(), "4242");
         arguments.push(flag.into());
-        assert_eq!(ExecuteCase::from_arguments(&arguments)?.action, action);
+        assert_eq!(
+            ExecuteCase::from_arguments(&arguments)?.action,
+            Some(action)
+        );
     }
     Ok(())
 }

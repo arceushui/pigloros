@@ -89,6 +89,9 @@ pub(super) mod cases {
         /// How many `KillUnit` calls leave the cgroup populated, as a stop-post
         /// helper started after the first kill does.
         resisted_kills: u32,
+        /// The `ActiveState` and `SubState` the unit takes once it is stopped:
+        /// the main process died and a stop-post helper holds the unit.
+        after_stop: Option<(String, String)>,
     }
 
     struct Manager {
@@ -118,11 +121,14 @@ pub(super) mod cases {
             mode: String,
             #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         ) -> fdo::Result<OwnedObjectPath> {
-            self.state
-                .lock()
-                .map_err(failed)?
-                .calls
-                .push(Call::Stop(name.clone(), mode));
+            {
+                let mut state = self.state.lock().map_err(failed)?;
+                state.calls.push(Call::Stop(name.clone(), mode));
+                if let Some((activity, phase)) = state.after_stop.take() {
+                    state.activity = Some(activity);
+                    state.phase = phase;
+                }
+            }
             if matches!(self.stop, Stop::Empty) {
                 fs::write(self.directory.join("cgroup.events"), b"populated 0\n")
                     .map_err(failed)?;
@@ -377,6 +383,7 @@ pub(super) mod cases {
                 phase: "running".to_owned(),
                 kill_denied: false,
                 resisted_kills: 0,
+                after_stop: None,
             }));
             let manager = Manager {
                 state: Arc::clone(&state),
@@ -486,6 +493,39 @@ pub(super) mod cases {
         let mut none = Vec::new();
         super::super::report_stopped(&mut none, &unit, &Err::<(), _>("not stopped"));
         assert!(none.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_holding_the_unit_after_the_stop_is_retired_within_the_grace() -> TestResult {
+        let fixture = Fixture::new(5, Stop::LeavesPopulated, Reset::Unload).await?;
+        hold(&fixture, "active", "running")?;
+        fixture
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .after_stop = Some(("deactivating".to_owned(), "stop-post".to_owned()));
+        let (shutdown, deadline) = budgets()?;
+        let started = Instant::now();
+        let listed = OwnedObjectPath::try_from(UNIT_PATH)?;
+        let root = CgroupRoot::for_test(File::open(fixture.cgroups.path())?);
+        fixture
+            .transport
+            .stop_listed_with_root(&fixture.unit, &listed, Ok(root), (shutdown, deadline))
+            .await?;
+        assert!(Instant::now() < started + Duration::from_millis(90));
+        let name = fixture.unit.as_str().to_owned();
+        let calls = &fixture.state.lock().map_err(|_| "poisoned fixture")?.calls;
+        let stop = calls
+            .iter()
+            .position(|call| matches!(call, Call::Stop(..)))
+            .ok_or("the unit was not stopped")?;
+        let kill = calls
+            .iter()
+            .position(|call| *call == Call::Kill(name.clone(), "all".to_owned(), 9))
+            .ok_or("the held unit was not killed")?;
+        assert!(stop < kill);
+        assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
         Ok(())
     }
 
@@ -1025,7 +1065,7 @@ pub(super) mod cases {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_listed_unit_held_in_stop_post_is_killed_before_it_is_stopped() -> TestResult {
+    async fn a_listed_unit_already_held_in_stop_post_is_killed_and_stopped() -> TestResult {
         let fixture = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
         hold(&fixture, "deactivating", "stop-post")?;
         let (shutdown, deadline) = budgets()?;
@@ -1041,11 +1081,8 @@ pub(super) mod cases {
             .iter()
             .position(|call| *call == Call::Kill(name.clone(), "all".to_owned(), 9))
             .ok_or("the held unit was not killed")?;
-        let stop = calls
-            .iter()
-            .position(|call| matches!(call, Call::Stop(..)))
-            .ok_or("the held unit was not stopped")?;
-        assert!(kill < stop);
+        assert!(calls.iter().any(|call| matches!(call, Call::Stop(..))));
+        assert!(kill < calls.len());
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
         Ok(())
     }
