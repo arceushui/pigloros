@@ -377,7 +377,7 @@ fn matching_observed_pipe(
 
 fn require_empty(output: &impl AsFd) -> Result<(), ConformanceError> {
     let queued = fcntl_getfl(output)
-        .and_then(|flags| fcntl_setfl(output, flags | OFlags::NONBLOCK))
+        .and_then(|flags| fcntl_setfl(output, flags.union(OFlags::NONBLOCK)))
         .and_then(|()| ioctl_fionread(output))
         .map_err(io::Error::from)?;
     if queued != 0 || rustix::io::read(output, &mut [0]) != Err(Errno::AGAIN) {
