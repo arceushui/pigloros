@@ -1079,7 +1079,7 @@ impl MainProcess {
         let procdir = self.anchor.procdir.as_fd();
         // O_PATH observes the target inode without creating a new pipe writer.
         let metadata = |path| {
-            open_proc(procdir, path, OFlags::PATH | OFlags::CLOEXEC)
+            open_proc(procdir, path, OFlags::PATH.union(OFlags::CLOEXEC))
                 .and_then(|file| file.metadata())
         };
         while_alive(

@@ -41,8 +41,14 @@ impl TerminalDeadlines {
 
     pub(crate) fn helper_cutoff(self) -> Option<Instant> {
         let cutoff = self.latest_terminal_time();
-        (self.anchor < cutoff && cutoff < self.cleanup.shutdown().grace().into_std())
-            .then_some(cutoff)
+        let grace = self.cleanup.shutdown().grace().into_std();
+        [
+            cutoff.saturating_duration_since(self.anchor),
+            grace.saturating_duration_since(cutoff),
+        ]
+        .into_iter()
+        .all(|gap| !gap.is_zero())
+        .then_some(cutoff)
     }
 
     pub(crate) fn capture_cutoff(self, started: Instant) -> Option<Instant> {
