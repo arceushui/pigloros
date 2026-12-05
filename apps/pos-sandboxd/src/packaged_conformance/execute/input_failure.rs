@@ -69,7 +69,7 @@ fn withheld_after_grant<T>(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::super::fake_exchange::{execution, Case, FakeExchange, TestResult};
+    use super::super::tests::fake_exchange::{execution, Case, FakeExchange, TestResult};
     use super::*;
 
     #[test]

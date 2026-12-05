@@ -105,7 +105,7 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use super::super::fake_exchange::{execution, runtime_child, Case, FakeExchange};
+    use super::super::tests::fake_exchange::{execution, runtime_child, Case, FakeExchange};
     use super::*;
     use crate::RetainedResponse;
     use pos_reference::provider_transport::guest::{GuestControlError, GuestRefusal};

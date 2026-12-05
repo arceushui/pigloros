@@ -366,8 +366,8 @@ fn require_active_invocation(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::super::fake_exchange::{ends, execution, runtime_child, Case, FakeExchange};
     use super::super::released;
+    use super::super::tests::fake_exchange::{ends, execution, runtime_child, Case, FakeExchange};
     use super::*;
     use crate::test_fixtures::{peer_connections, TestResult};
     use std::cell::Cell;

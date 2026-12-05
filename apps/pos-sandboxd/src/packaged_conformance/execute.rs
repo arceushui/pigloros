@@ -52,10 +52,6 @@ mod provider_death;
 mod qualified;
 mod released;
 
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod fake_exchange;
-
 /// The file the stager writes the SPX1 request to, and this mode reads.
 pub(super) const SPX1_FILE: &str = "spx1";
 /// The file of the EVR1 evaluation.
