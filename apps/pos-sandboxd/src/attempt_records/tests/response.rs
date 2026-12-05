@@ -32,6 +32,7 @@ pub(super) fn sign(ended: EndedAttempt<String>) -> Result<RetainedResponse, Resp
 
 impl RetainedResponse {
     /// The signed response of an attempt that a revocation withdrew: SPY1 `Cancelled`.
+    #[cfg(feature = "test-support")]
     pub(crate) fn withdrawn_for_test() -> TestResult<Self> {
         let grant: SignedGrant = signed_grant()?;
         let ended = EndedAttempt::<String>::for_test(
