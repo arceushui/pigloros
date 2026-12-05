@@ -30,11 +30,13 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pos_reference::evaluator_protocol::EvaluationRequest;
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExecuteJob, GuestExecution, GuestInstantClock, GuestProviderClient,
+    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution, GuestInstantClock,
+    GuestProviderClient,
 };
 use pos_reference::selector::installation::authority::{
     AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
@@ -42,12 +44,17 @@ use pos_reference::selector::installation::authority::{
 use pos_reference::selector::installation::InstalledSelectorState;
 
 use super::{report_line, ConformanceError};
+use crate::{MainProcess, TransientServiceUnitName};
 
 mod cancel;
 mod input_failure;
 mod provider_death;
 mod qualified;
 mod released;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod fake_exchange;
 
 /// The file the stager writes the SPX1 request to, and this mode reads.
 pub(super) const SPX1_FILE: &str = "spx1";
@@ -273,7 +280,9 @@ impl QualifiedExecute {
             &self.grant,
             job,
             &mut input,
-            pid,
+            (pid, self.admitted.provider().manifest().binary_digest),
+            provider_death::observe_runtime,
+            released::wait_for_adapter,
         )?;
         lines.iter().try_for_each(|line| report_line(report, line))
     }
@@ -293,6 +302,7 @@ impl QualifiedExecute {
             job,
             input,
             action,
+            released::wait_for_adapter,
         )?;
         let verified = qualified::check(
             self.admitted.provider(),
@@ -306,22 +316,28 @@ impl QualifiedExecute {
 }
 
 fn run_signed(
-    client: &GuestProviderClient,
+    client: &(impl GuestExchange + Sync),
     admitted: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
     mut input: Cursor<Vec<u8>>,
     action: SignedCase,
+    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
+        + Send,
 ) -> Result<GuestExecution, ConformanceError> {
     match action {
-        SignedCase::Cancel => cancel::execute(client, admitted, grant, job, &mut input),
+        SignedCase::Cancel => cancel::execute(client, admitted, grant, job, &mut input, wait),
         SignedCase::FailInput => input_failure::execute(client, admitted, grant, job, input),
-        SignedCase::SignalAdapter => {
-            released::execute(client, admitted, grant, job, &mut input, |process, _, _| {
-                process.signal_qualification_kill().map_err(refused)
-            })
-            .map(|(execution, (), _)| execution)
-        }
+        SignedCase::SignalAdapter => released::execute(
+            client,
+            admitted,
+            grant,
+            job,
+            &mut input,
+            wait,
+            |process, _, _| process.signal_qualification_kill().map_err(refused),
+        )
+        .map(|(execution, (), _)| execution),
         SignedCase::Run => client
             .execute_when_open(
                 admitted,

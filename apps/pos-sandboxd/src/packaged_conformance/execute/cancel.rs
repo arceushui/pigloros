@@ -2,10 +2,11 @@
 
 use std::fmt::Display;
 use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExecuteJob, GuestExecution, GuestProviderClient,
+    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
 };
 use pos_reference::sandbox_provider_protocol::{
     AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelResponse,
@@ -13,29 +14,35 @@ use pos_reference::sandbox_provider_protocol::{
 };
 
 use super::{refused, released, ConformanceError};
+use crate::{MainProcess, TransientServiceUnitName};
 const CONTROL_WINDOW: Duration = Duration::from_secs(30);
 
 pub(super) fn execute(
-    client: &GuestProviderClient,
+    client: &(impl GuestExchange + Sync),
     admitted: &AdmittedSandboxProvider,
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
     input: &mut Cursor<Vec<u8>>,
+    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
+        + Send,
 ) -> Result<GuestExecution, ConformanceError> {
-    let (execution, cancellation, attempt_id) = released::execute(
+    released::execute(
         client,
         admitted,
         grant,
         job,
         input,
+        wait,
         |_, attempt_id, agr1_digest| cancel(client, admitted, attempt_id, agr1_digest),
-    )?;
-    check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id)?;
-    Ok(execution)
+    )
+    .and_then(|(execution, cancellation, attempt_id)| {
+        check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id)
+            .map(|()| execution)
+    })
 }
 
 fn cancel(
-    client: &GuestProviderClient,
+    client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
     attempt_id: [u8; 16],
     agr1_digest: [u8; 32],
@@ -96,8 +103,13 @@ mod tests {
     use std::cell::Cell;
     use std::error::Error;
 
+    use std::sync::{Arc, Mutex};
+
+    use super::super::fake_exchange::{execution, runtime_child, Case, FakeExchange};
     use super::*;
     use crate::RetainedResponse;
+    use pos_reference::provider_transport::guest::{GuestControlError, GuestRefusal};
+    use pos_reference::sandbox_provider_protocol::{SandboxCancelRequest, TerminalEvidenceCheck};
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -204,6 +216,161 @@ mod tests {
         );
         assert!(check_cancelled(spy1, &matching, result.attempt_id).is_err());
         assert!(check_cancelled(b"not an spy1", &matching, result.attempt_id).is_err());
+        Ok(())
+    }
+
+    const GRANT: [u8; 32] = [0x5e; 32];
+
+    type Requests = Arc<Mutex<Vec<([u8; 16], [u8; 32])>>>;
+
+    struct Cancelled {
+        spy1: Vec<u8>,
+        attempt: [u8; 16],
+        digest: [u8; 32],
+    }
+
+    fn cancelled() -> TestResult<Cancelled> {
+        let retained = RetainedResponse::withdrawn_for_test()?;
+        let spy1 = retained.response().result.to_vec();
+        let result = SandboxProviderResult::from_canonical_cbor(&spy1)?;
+        Ok(Cancelled {
+            attempt: result.attempt_id,
+            digest: result.result_digest(),
+            spy1,
+        })
+    }
+
+    fn granting(spy1: Vec<u8>) -> FakeExchange {
+        FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            Ok(execution(&spy1))
+        })
+    }
+
+    fn answering(
+        result: SandboxCancellationResult,
+        digest: [u8; 32],
+        attempt: [u8; 16],
+        requests: &Requests,
+    ) -> impl Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
+           + Send
+           + Sync
+           + use<> {
+        let requests = Arc::clone(requests);
+        move |request| {
+            requests
+                .lock()
+                .map(|mut seen| seen.push((request.attempt_id, request.agr1_digest)))
+                .ok();
+            Ok(AuthenticatedCancellation::from_response_for_test(
+                answer(result, digest, attempt),
+                TerminalEvidenceCheck::Unverified,
+            ))
+        }
+    }
+
+    #[test]
+    fn the_released_adapter_is_cancelled_and_its_cancellation_bound() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let (_child, pid) = runtime_child()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let fake = granting(ended.spy1.clone()).cancelling(answering(
+            SandboxCancellationResult::CancelledAndCleaned,
+            ended.digest,
+            ended.attempt,
+            &requests,
+        ));
+        let execution = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
+        )?;
+        assert_eq!(execution.spy1_bytes(), ended.spy1);
+        assert_eq!(
+            requests.lock().map(|seen| seen.clone()).ok(),
+            Some(vec![(ended.attempt, GRANT)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancellation_that_does_not_bind_the_attempt_or_is_refused_fails_the_case() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let (_child, pid) = runtime_child()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let wait =
+            |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused);
+        let unbound = granting(ended.spy1.clone()).cancelling(answering(
+            SandboxCancellationResult::AlreadyTerminal,
+            ended.digest,
+            ended.attempt,
+            &requests,
+        ));
+        let failed = execute(
+            &unbound,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            wait,
+        );
+        assert_eq!(
+            failed.err().map(|error| error.to_string()),
+            Some(
+                "the provider exchange could not be set up: the authenticated cancellation did \
+                 not bind the cancelled attempt"
+                    .to_owned()
+            )
+        );
+        let refused_cancel = granting(ended.spy1);
+        let failed = execute(
+            &refused_cancel,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            wait,
+        );
+        assert_eq!(
+            failed.err().map(|error| error.to_string()),
+            Some(format!(
+                "the provider exchange could not be set up: {}",
+                GuestControlError::Refused(GuestRefusal::UnknownAttempt)
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_exchange_that_fails_is_reported_before_the_missing_adapter() -> TestResult {
+        let case = Case::new([0x31; 16])?;
+        let fake =
+            FakeExchange::running(|_, _| {
+                Err(pos_reference::provider_transport::guest::GuestWaitError::Execute(
+                pos_reference::provider_transport::guest::GuestExecuteError::BeforeAdmission,
+            ))
+            });
+        let failed = execute(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("no adapter")),
+        );
+        assert_eq!(
+            failed.err().map(|error| error.to_string()),
+            Some(
+                "the provider exchange could not be set up: provider execute failed: \
+                 provider execution failed before admission"
+                    .to_owned()
+            )
+        );
         Ok(())
     }
 }
