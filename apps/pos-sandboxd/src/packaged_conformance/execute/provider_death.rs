@@ -60,7 +60,8 @@ fn interrupt_exchange<Target: Send, Adapter, Execution>(
     patience: Duration,
     anchor: impl FnOnce() -> Result<Target, ConformanceError> + Send,
     interrupt: impl FnOnce(Target, &AtomicBool) -> Result<Instant, ConformanceError> + Send,
-    wait: impl FnOnce(&TransientServiceUnitName) -> Result<Adapter, ConformanceError> + Send,
+    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError>
+        + Send,
     exchange: impl FnOnce(&mut dyn FnMut([u8; 32])) -> Result<Execution, GuestWaitError>,
 ) -> Result<[String; 3], ConformanceError> {
     let unit = TransientServiceUnitName::from_attempt_id(attempt_id).map_err(refused)?;
@@ -76,7 +77,7 @@ fn interrupt_exchange<Target: Send, Adapter, Execution>(
             observe_release(
                 &authenticated_grant,
                 patience,
-                || wait(&unit),
+                || wait(&unit, exchange_finished),
                 || interrupt(target, exchange_finished),
             )
         });
@@ -667,7 +668,7 @@ mod tests {
                 done.send(finished.load(Ordering::Acquire)).ok();
                 Ok(at)
             },
-            move |unit: &TransientServiceUnitName| {
+            move |unit: &TransientServiceUnitName, _: &AtomicBool| {
                 units.send(unit.clone()).ok();
                 Ok(())
             },
@@ -692,7 +693,7 @@ mod tests {
                 done.send(false).ok();
                 Ok(Instant::now())
             },
-            |_: &TransientServiceUnitName| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
             move |granted| {
                 granted(GRANT);
                 released.recv_timeout(Duration::from_secs(5)).ok();
@@ -719,7 +720,7 @@ mod tests {
                 note("interrupt");
                 Ok(Instant::now())
             },
-            |_: &TransientServiceUnitName| {
+            |_: &TransientServiceUnitName, _: &AtomicBool| {
                 note("wait");
                 Ok(())
             },
@@ -745,7 +746,7 @@ mod tests {
             Duration::from_millis(20),
             || Ok(()),
             |(), _: &AtomicBool| Ok(Instant::now()),
-            |_: &TransientServiceUnitName| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
             |granted| {
                 std::thread::sleep(Duration::from_millis(300));
                 granted(GRANT);
@@ -770,7 +771,7 @@ mod tests {
             Duration::from_secs(5),
             || Err(refused("no anchor")),
             |(), _: &AtomicBool| Ok(Instant::now()),
-            |_: &TransientServiceUnitName| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
             exchange,
         );
         assert_eq!(failure(failed), refusal("no anchor"));
@@ -779,7 +780,7 @@ mod tests {
             Duration::from_secs(5),
             || std::panic::resume_unwind(Box::new("the anchor panicked")),
             |(), _: &AtomicBool| Ok(Instant::now()),
-            |_: &TransientServiceUnitName| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
             |_| Ok(()),
         );
         assert_eq!(
@@ -791,7 +792,7 @@ mod tests {
             Duration::from_secs(5),
             || Err(refused("anchored")),
             |(), _: &AtomicBool| Ok(Instant::now()),
-            |_: &TransientServiceUnitName| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
             |_| Ok(()),
         );
         assert_eq!(
@@ -810,7 +811,7 @@ mod tests {
             |(), _: &AtomicBool| -> Result<Instant, ConformanceError> {
                 std::panic::resume_unwind(Box::new("the observer panicked"))
             },
-            |_: &TransientServiceUnitName| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| Ok(()),
             |granted| {
                 granted(GRANT);
                 Err::<(), _>(unavailable(GRANT))
