@@ -32,10 +32,10 @@ use super::super::{
 };
 use super::{
     budget::ControlSlot, AdmittedProviderExecution, Clock, ConnectionIdentity, ExecuteRefusal,
-    Execution, ExecutionSource, FailedInput, GrantFailure, GrantedExecution, GrantedFacts,
-    IssuedGrant, OutputReservationRefused, PreparedProviderExecution, ProviderExecutionPolicy,
-    RecheckError, RefusalCause, RetainedCase, StagingCharge, StagingError, StagingLedger,
-    TransferWindow,
+    Execution, ExecutionSource, FailedInput, GrantEvidenceAuthority, GrantFailure,
+    GrantedExecution, GrantedFacts, IssuedGrant, OutputReservationRefused,
+    PreparedProviderExecution, ProviderExecutionPolicy, RecheckError, RefusalCause, RetainedCase,
+    StagingCharge, StagingError, StagingLedger, TransferWindow,
 };
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
@@ -1058,6 +1058,10 @@ impl<C> PreparedProviderExecution<C> {
                 local,
                 provider_binary_digest: admitted.manifest().binary_digest,
                 negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
+                evidence: Some(GrantEvidenceAuthority::of(
+                    admitted.host_profile().architecture,
+                    source.policy.commitment.effective_limit_record(admitted),
+                )),
             }),
         })
     }
@@ -3066,6 +3070,46 @@ mod tests {
         );
         let carrying = grant.with_local_network(admission.clone());
         assert_eq!(carrying.local_network(), Some(&admission));
+    }
+
+    /// A grant supplied with its evidence authority reports exactly that architecture and ELM1
+    /// context, and a fixture grant reports none.
+    #[test]
+    fn an_issued_grant_reports_the_evidence_authority_it_was_given() -> TestResult {
+        use crate::sandbox_provider_protocol::{
+            EffectiveLimitRecord, SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
+        };
+        let limits: Vec<SandboxLimit> = (0..17)
+            .map(|limit_id| SandboxLimit {
+                limit_id,
+                value: u64::from(limit_id) + 1,
+            })
+            .collect();
+        let record = EffectiveLimitRecord {
+            limits: &limits,
+            broker_caps_digest: [0x61; 32],
+            apt1_digest: [0x47; 32],
+            lps1_digest: [0x45; 32],
+            execution_profile_digest: [0x44; 32],
+            fixture_digest: [0x43; 32],
+            runtime_attestation_key_id: "runtime",
+        };
+        let grant = IssuedGrant::fixture([1; 32], limits.clone(), SandboxExecutionMode::AirGapped);
+        assert!(grant.evidence_authority().is_none());
+        let carrying = ok(grant.with_evidence_authority(SandboxArchitecture::Aarch64, record))?;
+        let (architecture, reported) = carrying
+            .evidence_authority()
+            .ok_or("the grant reports no evidence authority")?;
+        assert_eq!(architecture, SandboxArchitecture::Aarch64);
+        assert_eq!(reported.limits, limits.as_slice());
+        assert_eq!(reported.broker_caps_digest, [0x61; 32]);
+        assert_eq!(reported.apt1_digest, [0x47; 32]);
+        assert_eq!(reported.lps1_digest, [0x45; 32]);
+        assert_eq!(reported.execution_profile_digest, [0x44; 32]);
+        assert_eq!(reported.fixture_digest, [0x43; 32]);
+        assert_eq!(reported.runtime_attestation_key_id, "runtime");
+        assert_eq!(carrying.effective_limits_digest(), ok(record.digest())?);
+        Ok(())
     }
 
     /// The admitted facts the terminal records need are retained with the

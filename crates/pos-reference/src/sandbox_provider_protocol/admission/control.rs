@@ -70,6 +70,18 @@ impl AuthenticatedCancellation {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl AuthenticatedCancellation {
+    /// A cancellation that no provider answered, for tests of code that reads one.
+    #[must_use]
+    pub const fn from_response_for_test(
+        response: SandboxCancelResponse,
+        check: TerminalEvidenceCheck,
+    ) -> Self {
+        Self { response, check }
+    }
+}
+
 const fn contradiction() -> SandboxAdmissionError {
     SandboxAdmissionError::Protocol(SandboxProviderProtocolError::InconsistentFields)
 }

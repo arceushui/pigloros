@@ -17,6 +17,7 @@ provenance_files=(
   scripts/check_qemu_closure_evidence.py
   scripts/qemu-closure-evidence.sh
   scripts/qemu_qmp_query_kvm.py
+  scripts/qemu_timeout_proof.py
   deploy/nixos/flake.nix
   deploy/nixos/flake.lock
   deploy/nixos/modules/mountfsd-activation.nix

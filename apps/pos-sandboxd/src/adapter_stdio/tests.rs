@@ -158,6 +158,25 @@ async fn descriptors_the_reactor_refuses_feed_and_capture_nothing() -> TestResul
 }
 
 #[tokio::test]
+async fn an_unacknowledged_ending_aborts_without_draining_later_output() -> TestResult {
+    let (unit, provider) = open_channels()?;
+    let (_, output, _) = unit.into_parts();
+    let mut output = std::fs::File::from(std::os::fd::OwnedFd::from(output));
+    let (written, write_result) = tokio::sync::oneshot::channel();
+    let captured = capture(provider.output, 16, async move {
+        written
+            .send(output.write_all(b"queued after failure"))
+            .unwrap_or_default();
+        false
+    })
+    .await;
+    write_result.await.map_err(std::io::Error::other)??;
+    assert!(captured.bytes.is_empty());
+    assert_eq!(captured.stop, CaptureStop::Aborted);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unreadable_input_stops_the_feed() -> TestResult {
     let (_unit, provider) = open_channels()?;
     let payload: Arc<dyn AttemptPayload> = Arc::new(TestPayload {

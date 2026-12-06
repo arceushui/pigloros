@@ -25,6 +25,7 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
     def test_current_programs_and_complete_graph_are_reviewed(self):
         policy.check(self.workflow, self.producers)
         policy.check_repository()
+        self.assertIn("${{ github.run_attempt }}", policy.ARTIFACT_SUFFIX)
 
     def test_every_input_the_evidence_binds_is_a_pinned_producer(self):
         import check_qemu_closure_evidence as checker

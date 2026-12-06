@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import io
 from contextlib import redirect_stderr
 
 import check_qemu_closure_evidence as checker
+from test_qemu_timeout_proof import record as encode_tme2
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -152,6 +154,11 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
         "guest/boot-id": "5f431e7d-06ad-4bf8-a098-5e35ceb5569a\n",
         "guest/mountinfo": MOUNTINFO,
         "guest/status": "complete\n",
+        "guest/terminal-i13": ("i13\tverified\nlauncher-exit\t64\ncontrol-pid\t271\n"
+                               "stdin-pipe\t91\t91\nstdout-pipe\t92\t92\n"
+                               "stderr\t/dev/null\nstdout-queue\t0\teagain\n"),
+        "guest/terminal-i13-stderr": "",
+        "guest/terminal-i13-status": "0\n",
         "guest/collector": f"{PATHS['collector']}/bin/piglor-qemu-evidence\n",
         "guest/uname-machine": f"{architecture}\n",
         "guest/uname-release": "6.12.117\n",
@@ -211,7 +218,9 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
     files.update(case_files())
     files.update(executable_files(architecture))
     files.update(network_files())
-    files.update(daemon_files())
+    for name in ("start", "nonzero-exit", "signal", "straggler", "runtime-timeout", "cancelled",
+                 "pre-release-input", "provider-death"):
+        files.update(daemon_files(name))
     # The provider conformance cases are judged by scripts/check_provider_conformance.py.
     files["guest/provider-cases/filesystem-escape/leftovers"] = "clean\n"
     for pid, exe, environ in (
@@ -566,20 +575,101 @@ DEACTIVATED = f"[ 121.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Deac
 RUNTIME_LOG = (f"[ 100.0] {HOST} systemd[1]: Starting /var/lib/pigloros/sandbox/providers/ab provider-runtime...\n"
                f"[ 101.0] {HOST} systemd[1]: Started /var/lib/pigloros/sandbox/providers/ab provider-runtime.\n"
                + STOPPING + DEACTIVATED)
+RECOVERY_RETIRED = (f"[ 101.5] {HOST} piglor-sandbox-runtime[820]: retired held attempt unit "
+                    "pigloros-attempt-0123456789abcdef0123456789abcdef.service\n")
+RECOVERY_FINISHED = (f"[ 101.6] {HOST} piglor-sandbox-runtime[820]: "
+                     "pos-sandboxd: restart reconciliation finished\n")
 RUNTIME_TREE = ("\td\t700\nsandbox\td\t700\nsandbox/staging\td\t700\nsandbox/registry\td\t700\n"
                 "provider-execute.sock\ts\t600\nprovider-control.sock\ts\t600\n")
 LAUNCHER_HEADERS = ("ELF Header:\n  Type:                              EXEC (Executable file)\n"
                     "Program Headers:\n  Type           Offset   VirtAddr\n  LOAD           0x000000 0x400000\n"
                     "  GNU_STACK      0x000000 0x000000\n\nThere is no dynamic section in this file.\n")
 LAUNCHER_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+D1, D2, D3 = "1" * 64, "2" * 64, "3" * 64
+EXECUTE_REPORT = ("execute\texecuted\noutcome\tCompleted\nattempt\t0123456789abcdef0123456789abcdef\n"
+                  "events\t11,12\nready1\tpresent\n"
+                  "release1\tpresent\n" + f"rqe1\t{D1}\nkoe1\t{D2}\ntermination\t{D3}\nagr1\t{D1}\n"
+                  + f"raw\tagr1\t{D2}\nraw\tspr1\t{D3}\nraw\tspy1\t{D1}\nraw\tsau1\t0\t{D2}\n"
+                  + f"raw\tsau1\t1\t{D3}\noutput\t6\t{D1}\nbundle\tverified\n")
+EXECUTE_ATTEMPT = "0123456789abcdef0123456789abcdef"
 
 
-def daemon_files() -> dict[str, bytes | str]:
-    base = "guest/daemon/start"
+def encode_tme2_fixture(changes: dict | None = None) -> bytes:
+    return encode_tme2({(2,): bytes.fromhex(EXECUTE_ATTEMPT), **(changes or {})}, bytes.fromhex(D3))
+
+
+ATTEMPT_JOURNAL = (
+    f"[ 110.0] {HOST} systemd[1]: "
+    "pigloros-attempt-0123456789abcdef0123456789abcdef.service: Deactivated successfully.\n"
+)
+
+
+def daemon_files(case: str) -> dict[str, bytes | str]:
+    base = f"guest/daemon/{case}"
+    raw = {name: name.encode() for name in
+           ("agr1", "rqe1", "koe1", "spr1", "spy1", "ready1", "release1", "sau1-0", "sau1-1")}
+    raw["tme2"] = encode_tme2_fixture({(13,): [0, 1, 0], (28,): None})
+    report = EXECUTE_REPORT
+    journal = ATTEMPT_JOURNAL
+    if case in {"nonzero-exit", "signal", "runtime-timeout"}:
+        code, service = {
+            "nonzero-exit": (8, "exit-code"), "signal": (8, "signal"), "runtime-timeout": (6, "timeout"),
+        }[case]
+        report = (report.replace("outcome\tCompleted", "outcome\tUnavailableAfterAdmission")
+                  .replace("events\t11,12", f"events\t11,12,{code}")
+                  .replace(f"output\t6\t{D1}\n", f"raw\tsau1\t2\t{D1}\n"))
+        journal = journal.replace("Deactivated successfully.", f"Failed with result '{service}'.")
+        raw["sau1-2"] = b"sau1-2"
+        if case == "runtime-timeout":
+            raw["tme2"] = encode_tme2_fixture()
+        else:
+            if case == "signal":
+                report += "signal\tadapter-killed\n"
+            result = [5, 2, 9] if case == "signal" else [4, 1, 70]
+            raw["tme2"] = encode_tme2_fixture({(13,): result, (28,): None})
+    if case == "cancelled":
+        report = (report.replace("outcome\tCompleted", "outcome\tCancelled")
+                  .replace("events\t11,12", "events\t11,12,1")
+                  .replace(f"output\t6\t{D1}\n", f"raw\tsau1\t2\t{D1}\n"))
+        report += "cancel\tcancelled-and-cleaned\n"
+        journal = journal.replace("Deactivated successfully.", "Failed with result 'signal'.")
+        raw["sau1-2"] = b"sau1-2"
+        raw["tme2"] = encode_tme2_fixture({(13,): [5, 2, 9], (14,): 5, (26,): 1, (28,): None})
+    if case == "pre-release-input":
+        report = (report.replace("outcome\tCompleted", "outcome\tUnavailableAfterAdmission")
+                  .replace("events\t11,12", "events\t10")
+                  .replace("ready1\tpresent", "ready1\tabsent")
+                  .replace("release1\tpresent", "release1\tabsent")
+                  .replace(f"raw\tsau1\t1\t{D3}\n", "")
+                  .replace(f"output\t6\t{D1}\n", ""))
+        journal = ""
+        for absent in ("ready1", "release1", "sau1-1"):
+            del raw[absent]
+        raw["tme2"] = encode_tme2_fixture({(6,): 0, (11,): None, (13,): None, (28,): None})
+    runtime_log = RUNTIME_LOG
+    recovery = {}
+    if case == "provider-death":
+        report = f"execute\tprovider-died\nattempt\t0123456789abcdef0123456789abcdef\nagr1\t{D1}\n"
+        journal = ATTEMPT_JOURNAL.replace("Deactivated successfully.", "Stopped.")
+        raw.clear()
+        runtime_log = (
+            f"[ 109.0] {HOST} systemd[1]: piglor-sandbox-runtime.service: Main process exited, code=killed, status=9/KILL\n"
+            f"[ 109.1] {HOST} systemd[1]: piglor-sandbox-runtime.service: Failed with result 'signal'.\n"
+            + RUNTIME_LOG.replace(STOPPING, RECOVERY_RETIRED + RECOVERY_FINISHED + STOPPING)
+        )
+        recovery = {
+            f"{base}/recovery-status": "0\n",
+            f"{base}/recovery-state": "MainPID=820\nActiveState=active\nSubState=running\nResult=success\n",
+            **{f"{base}/{name}": "" for name in ("recovery-unit", "recovery-cgroup",
+                                                "recovery-mounts", "recovery-attempt-files")},
+            f"{base}/recovery-stderr": "", f"{base}/recovery-reconcile": "0\n",
+        }
+    if case == "straggler":
+        recovery = {f"{base}/straggler-processes": ""}
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
-        f"{base}/start-stderr": "",
+        f"{base}/start-stderr": "", f"{base}/leftover-units": "",
         f"{base}/launcher-sha256": LAUNCHER_DIGEST + "  /nix/store/" + "a" * 32 + "-pos-sandboxd/bin/pos-sandboxd\n",
         f"{base}/provider-sha256": f"{LAUNCHER_DIGEST}  {PROVIDER_BINARY}\n",
         f"{base}/start-state": "ActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\n",
@@ -588,11 +678,33 @@ def daemon_files() -> dict[str, bytes | str]:
         f"{base}/fb-tunnels-sysctl": "1\n",
         f"{base}/runtime-properties": RUNTIME_PROPERTIES, f"{base}/runtime-exe": PROVIDER_BINARY + "\n",
         f"{base}/runtime-credentials": RUNTIME_CREDENTIALS,
-        f"{base}/runtime-tree": RUNTIME_TREE, f"{base}/runtime-log": RUNTIME_LOG,
+        f"{base}/runtime-tree": RUNTIME_TREE, f"{base}/runtime-log": runtime_log,
+        f"{base}/execute-report": report + "".join(
+            f"bundle-record\t{name}\t{hashlib.sha256(content).hexdigest()}\n" for name, content in raw.items()),
+        f"{base}/execute-stderr": "",
+        **{f"{base}/execute-bundle/{name}": content for name, content in raw.items()},
+        f"{base}/execute-status": "0\n", f"{base}/attempt-journal": journal,
+        f"{base}/exchange-journal": "", f"{base}/executable-diagnostics": "",
+        f"{base}/leftover-mounts": "",
+        f"{base}/leftover-umount-failures": "",
+        **recovery,
     }
 
 
+def substitute_bundle_record(files: dict, base: str, name: str, replacement: bytes) -> None:
+    """Replace one bundle record and the guest verifier hash that covers it."""
+    record, report = f"{base}/execute-bundle/{name}", f"{base}/execute-report"
+    old_digest = hashlib.sha256(files[record]).hexdigest()
+    new_digest = hashlib.sha256(replacement).hexdigest()
+    files[report] = files[report].replace(
+        f"bundle-record\t{name}\t{old_digest}", f"bundle-record\t{name}\t{new_digest}")
+    files[record] = replacement
+
+
 def write(root: pathlib.Path, files: dict[str, bytes | str]) -> None:
+    recovery = "guest/daemon/provider-death"
+    if f"{recovery}/recovery-status" in files:
+        (root / recovery / "execute-bundle").mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -764,7 +876,7 @@ class CertificateListTests(unittest.TestCase):
             (base / "vmlinux").write_bytes(vmlinux(self.DER))
             (base / "stripped").write_bytes(vmlinux(self.DER, symtab=False))
             (base / "short").write_bytes(b"\x7fELF\x02\x01")
-            command = [sys.executable, str(pathlib.Path(checker.__file__)), "extract-certificate-list",
+            command = [sys.executable, "-I", str(pathlib.Path(checker.__file__)), "extract-certificate-list",
                        str(base / "vmlinux"), str(base / "list")]
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -826,6 +938,9 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(verdict["mountfsd"]["processes"], {"310": DAEMON, "311": WORKER})
                 self.assertEqual(verdict["nixpkgs"]["narHash"], checker.PINNED_NIXPKGS_NAR_HASH)
                 self.assertEqual(verdict["kernel_command_line"], CMDLINE.rstrip("\n"))
+
+    def test_timeout_proof_oracle_is_bound_by_evidence_provenance(self):
+        self.assertIn("scripts/qemu_timeout_proof.py", checker.PROVENANCE_FILES)
 
     def test_sealed_evidence_can_be_checked_again_against_its_manifest(self):
         def seal(edit=None):
@@ -1580,11 +1695,403 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.verdict(change=lambda f: f.update({"guest/network/fb-1/addrs": addresses}))
                          ["private_network"]["fb-1"]["addresses"], sorted(checker.LOOPBACK_ADDRESSES))
 
+    def test_terminal_i13_requires_a_live_helper_with_the_same_empty_stdout_pipe(self):
+        self.assertEqual(self.verdict()["terminal_i13"]["stdout_read"], "eagain")
+        for original, substituted in (
+            ("launcher-exit\t64", "launcher-exit\t0"),
+            ("control-pid\t271", "control-pid\t0"),
+            ("stdout-pipe\t92\t92", "stdout-pipe\t92\t93"),
+            ("stdout-pipe\t92\t92", "stdout-pipe\t91\t91"),
+            ("stdout-queue\t0\teagain", "stdout-queue\t0\teof"),
+            ("stdout-queue\t0\teagain", "stdout-queue\t1\teagain"),
+        ):
+            def change(files, old=original, new=substituted):
+                name = "guest/terminal-i13"
+                files[name] = files[name].replace(old, new)
+
+            with self.subTest(substituted=substituted), self.assertRaisesRegex(
+                checker.EvidenceError, "terminal I13"
+            ):
+                self.verdict(change=change)
+        with self.assertRaisesRegex(checker.EvidenceError, "terminal I13"):
+            self.verdict(change=lambda files: files.update({"guest/terminal-i13-status": "124\n"}))
+
     def test_the_provider_runtime_is_the_staged_binary_started_as_the_selector_would(self):
         daemon = self.verdict()["provider_runtime"]["start"]
         self.assertEqual(daemon["binary"], PROVIDER_BINARY)
         self.assertEqual(daemon["properties"]["Type"], "notify")
         self.assertEqual(sorted(daemon["endpoints"]), ["provider-control.sock", "provider-execute.sock"])
+
+    def test_the_execute_evidence_is_the_selectors_own_observation(self):
+        execution = self.verdict()["provider_runtime"]["start"]["execution"]
+        self.assertEqual(execution, {"outcome": "Completed", "events": "11,12"})
+
+    def test_the_runtime_timeout_fixture_requires_the_independently_validated_proof(self):
+        base = "guest/daemon/runtime-timeout"
+        execution = self.verdict()["provider_runtime"]["runtime-timeout"]["execution"]
+        self.assertEqual(execution, {"outcome": "UnavailableAfterAdmission", "events": "11,12,6"})
+
+        def substitute(files, replacement):
+            substitute_bundle_record(files, base, "tme2", replacement)
+
+        cases = (
+            (encode_tme2_fixture({(28,): None}), "released timeout proof"),
+            (encode_tme2_fixture({(13,): [0, 1, 0], (28,): None}), "does not match the execute fixture"),
+            (encode_tme2_fixture({(28, 1, 1): 25_000_000_001}), "observations are out of order"),
+        )
+        for record, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(checker.EvidenceError, error):
+                self.verdict(change=lambda files, record=record: substitute(files, record))
+
+    def test_signal_requires_a_report_from_the_exact_pidfd_observer(self):
+        path = "guest/daemon/signal/execute-report"
+        with self.assertRaisesRegex(checker.EvidenceError, "no matching pidfd signal result"):
+            self.verdict(change=lambda files: files.update({
+                path: files[path].replace("signal\tadapter-killed\n", ""),
+            }))
+
+    def test_the_cancelled_fixture_requires_its_authenticated_cancel_result(self):
+        path = "guest/daemon/cancelled/execute-report"
+        verdict = self.verdict()["provider_runtime"]["cancelled"]["execution"]
+        self.assertEqual(verdict, {"outcome": "Cancelled", "events": "11,12,1"})
+        with self.assertRaisesRegex(checker.EvidenceError, "no matching authenticated cancel result"):
+            self.verdict(change=lambda files: files.update({
+                path: files[path].replace("cancel\tcancelled-and-cleaned\n", ""),
+            }))
+
+    def test_the_cancelled_fixture_requires_systemds_sigkill_result(self):
+        path = "guest/daemon/cancelled/attempt-journal"
+        self.assertEqual(
+            self.verdict()["provider_runtime"]["cancelled"]["execution"]["outcome"], "Cancelled")
+        with self.assertRaisesRegex(checker.EvidenceError, "no Failed with result 'signal' line"):
+            self.verdict(change=lambda files: files.update({
+                path: files[path].replace(
+                    "Failed with result 'signal'.", "Deactivated successfully.")
+            }))
+
+    def test_a_manager_start_line_contradicts_a_pre_release_input_failure(self):
+        base = "guest/daemon/pre-release-input"
+        unit = "pigloros-attempt-0123456789abcdef0123456789abcdef.service"
+        journal = f"[ 109.0] {HOST} systemd[1]: Started {unit}.\n"
+        with self.assertRaisesRegex(checker.EvidenceError, "failure started an attempt unit"):
+            self.verdict(change=lambda files: files.update({f"{base}/attempt-journal": journal}))
+
+    def test_provider_death_requires_restart_and_clean_removal(self):
+        base = "guest/daemon/provider-death"
+        execution = self.verdict()["provider_runtime"]["provider-death"]["execution"]
+        self.assertEqual(execution, {"outcome": "ProviderDied", "restarted_pid": 820})
+        for record in ("recovery-unit", "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"):
+            with self.subTest(record=record), self.assertRaisesRegex(checker.EvidenceError, record):
+                self.verdict(change=lambda files: files.update({f"{base}/{record}": "present\n"}))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not finish in time"):
+            self.verdict(change=lambda files: files.update({f"{base}/recovery-reconcile": "1\n"}))
+        log = f"{base}/runtime-log"
+
+        def with_log(change):
+            return lambda files: files.update({log: change(files[log])})
+
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "")))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "").replace(
+                "Starting", RECOVERY_RETIRED + "Starting", 1)))
+        stopped = RECOVERY_RETIRED.replace("retired held", "stopped surviving")
+        self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, stopped)))
+        for wrong in (RECOVERY_RETIRED.replace("0123", "4567"), stopped.replace("0123", "4567")):
+            with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
+                self.verdict(change=with_log(lambda text, wrong=wrong: text.replace(RECOVERY_RETIRED, wrong)))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record retiring or stopping"):
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_RETIRED, "").replace(
+                "Starting", stopped + "Starting", 1)))
+        with self.assertRaisesRegex(checker.EvidenceError, "never shows the provider restarting"):
+            self.verdict(change=with_log(lambda text: text.replace("Started", "Starting")))
+        with self.assertRaisesRegex(checker.EvidenceError, "restart reconciliation failed"):
+            self.verdict(change=with_log(lambda text: text.replace(
+                RECOVERY_RETIRED, RECOVERY_RETIRED.replace(
+                    "retired held attempt unit", "pos-sandboxd: restart reconciliation failed: x # "))))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record finishing"):
+            self.verdict(change=with_log(lambda text: text.replace(RECOVERY_FINISHED, "")))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not record finishing"):
+            self.verdict(change=with_log(lambda text: text.replace(
+                RECOVERY_RETIRED + RECOVERY_FINISHED, RECOVERY_FINISHED + RECOVERY_RETIRED)))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not restart and reach READY"):
+            self.verdict(change=lambda files: files.update({f"{base}/recovery-status": "1\n"}))
+
+    def test_an_attempt_unit_left_by_an_earlier_case_is_refused(self):
+        path = "guest/daemon/start/leftover-units"
+        line = "pigloros-attempt-01010101010101010101010101018000.service loaded failed failed x\n"
+        with self.assertRaisesRegex(checker.EvidenceError, "left attempt units behind"):
+            self.verdict(change=lambda files: files.update({path: line}))
+
+    def test_the_straggler_pattern_matches_the_orphans_real_command_line(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        collector = (root / "deploy/nixos/qemu-evidence/collect-evidence.sh").read_text()
+        fixture = (root / "apps/pos-sandbox-evidence-adapter/src/fixture.rs").read_text()
+        pattern = re.search(r"pgrep -a -f '([^']+)'", collector).group(1)
+        milliseconds = re.search(r'ORPHAN_MILLISECONDS: &str = "(\d+)"', fixture).group(1)
+        self.assertIn('.args(["idle", ORPHAN_MILLISECONDS])', fixture)
+        for command in (f"/adapter idle {milliseconds}", f"/root/adapter idle {milliseconds}"):
+            self.assertRegex(command, pattern)
+        self.assertNotRegex("/adapter terminal-straggler", pattern)
+
+    def test_the_leftover_unit_sweep_lives_inside_daemon_case(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        lines = (root / "deploy/nixos/qemu-evidence/collect-evidence.sh").read_text().splitlines()
+        self.assertTrue(lines[0].startswith("#"))
+        first = next(line for line in lines if line.strip() and not line.lstrip().startswith("#"))
+        self.assertFalse(first.startswith(" "))
+        start = next(index for index, line in enumerate(lines) if line.startswith("daemon_case() {"))
+        end = next(index for index in range(start + 1, len(lines)) if lines[index] == "}")
+        body = "\n".join(lines[start:end])
+        self.assertIn('>"${dir}/leftover-units"', body)
+        self.assertLess(body.index('>"${dir}/leftover-units"'), body.index("systemctl kill"))
+        self.assertLess(body.index("systemctl kill"), body.index("provision_runtime"))
+        before_functions = lines[:next(i for i, line in enumerate(lines) if re.match(r"\w+\(\) \{", line))]
+        self.assertEqual([line for line in before_functions if "systemctl" in line], [])
+
+    def test_the_straggler_must_not_outlive_the_attempt(self):
+        path = "guest/daemon/straggler/straggler-processes"
+        with self.assertRaisesRegex(checker.EvidenceError, "orphan outlived"):
+            self.verdict(change=lambda files: files.update({path: "812 adapter idle 600000\n"}))
+
+    def test_the_runtime_timeout_fixture_may_finish_cleanup_before_the_stop_post_read(self):
+        base = "guest/daemon/runtime-timeout"
+        record = encode_tme2_fixture({(24, 2): 25_000_000_000})
+        execution = self.verdict(change=lambda files: substitute_bundle_record(
+            files, base, "tme2", record))["provider_runtime"]["runtime-timeout"]["execution"]
+        self.assertEqual(execution["events"], "11,12,6")
+
+    def test_the_tme2_record_is_bound_to_the_report_and_the_managers_result(self):
+        base = "guest/daemon/start"
+        cases = (
+            (encode_tme2_fixture({(2,): b"\x01" * 16, (13,): [0, 1, 0], (28,): None}), "attempt identity differs"),
+            (encode_tme2(
+                {(2,): bytes.fromhex(EXECUTE_ATTEMPT), (13,): [0, 1, 0], (28,): None}, b"\x02" * 32),
+             "digest differs"),
+            (encode_tme2_fixture({(13,): [5, 2, 9], (28,): None}), "service result 5 differs"),
+            (encode_tme2_fixture({(13,): None, (28,): None}), "service result None differs"),
+        )
+        for record, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(checker.EvidenceError, error):
+                self.verdict(change=lambda files, record=record: substitute_bundle_record(
+                    files, base, "tme2", record))
+
+    def test_a_pre_release_failure_must_not_carry_a_service_result(self):
+        base = "guest/daemon/pre-release-input"
+        record = encode_tme2_fixture({(6,): 0, (11,): None, (13,): [0, 1, 0], (28,): None})
+        with self.assertRaisesRegex(checker.EvidenceError, "service result 0 differs"):
+            self.verdict(change=lambda files: substitute_bundle_record(files, base, "tme2", record))
+
+    def test_the_execute_bundle_must_be_exactly_the_hashed_records(self):
+        base = "guest/daemon/start"
+        report = f"{base}/execute-report"
+        agr1 = hashlib.sha256(b"agr1").hexdigest()
+        oversized = b"x" * (64 * 1024 + 1)
+
+        def over_limit(files):
+            substitute_bundle_record(files, base, "agr1", oversized)
+
+        def empty(files):
+            substitute_bundle_record(files, base, "agr1", b"")
+
+        changes = (
+            (lambda f: f.update({report: f[report].replace(f"bundle-record\tagr1\t{agr1}\n", "")}),
+             "guest verifier hashes do not cover"),
+            (lambda f: f.update({f"{base}/execute-bundle/extra": b"extra"}), "unexpected records"),
+            (empty, "differs from the guest verifier's record"),
+            (over_limit, "differs from the guest verifier's record"),
+        )
+        for change, message in changes:
+            with self.subTest(message=message), self.assertRaisesRegex(checker.EvidenceError, message):
+                self.verdict(change=change)
+
+    def test_cancel_and_signal_lines_belong_only_to_their_own_cases(self):
+        base = "guest/daemon/start"
+        report = f"{base}/execute-report"
+        for line, message in (("cancel\tcancelled-and-cleaned\n", "authenticated cancel result"),
+                              ("signal\tadapter-killed\n", "pidfd signal result")):
+            with self.subTest(line=line), self.assertRaisesRegex(checker.EvidenceError, message):
+                self.verdict(change=lambda f, line=line: f.update({report: f[report] + line}))
+
+    def test_a_failed_fixture_carries_no_signed_output(self):
+        base = "guest/daemon/nonzero-exit"
+        with self.assertRaisesRegex(checker.EvidenceError, "failed fixture has signed output"):
+            self.verdict(change=lambda f: f.update(
+                {f"{base}/execute-report": f[f"{base}/execute-report"] + f"output\t6\t{D1}\n"}))
+
+    def test_the_output_line_is_a_length_and_a_nonzero_digest(self):
+        report = "guest/daemon/start/execute-report"
+        zero = "0" * 64
+        for bad in ("output\t6", f"output\t06\t{D1}", f"output\t6\t{zero}", "output\t6\tbad",
+                    f"output\t6\t{D1}\textra"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(checker.EvidenceError, "malformed output line"):
+                self.verdict(change=lambda f, bad=bad: f.update(
+                    {report: EXECUTE_REPORT.replace(f"output\t6\t{D1}", bad)}))
+
+    def test_provider_death_fails_closed_on_every_unobserved_property(self):
+        base = "guest/daemon/provider-death"
+        report, died = f"{base}/execute-report", "0123456789abcdef0123456789abcdef"
+
+        def edit_report(old: str, new: str):
+            return lambda f: f.update({report: f[report].replace(old, new, 1)})
+
+        zero = "0" * 64
+        changes = [
+            (lambda f: f.update({f"{base}/execute-status": "1\n"}), "could not observe provider death"),
+            (lambda f: f.update({report: f[report] + "outcome\tCompleted\n"}), "did not bind interrupted"),
+            (edit_report("execute\tprovider-died", "execute\texecuted"), "did not bind interrupted"),
+            (edit_report(f"attempt\t{died}", f"attempt\t{'0' * 32}"), "did not bind interrupted"),
+            (edit_report(f"agr1\t{D1}", f"agr1\t{zero}"), "did not bind interrupted"),
+            (edit_report(f"agr1\t{D1}", "agr1\tnothex"), "did not bind interrupted"),
+            (edit_report(f"agr1\t{D1}\n", ""), "did not bind interrupted"),
+            (lambda f: f.update({f"{base}/execute-bundle/tme2": b"x"}), "emitted a terminal bundle"),
+            (lambda f: f.update({
+                f"{base}/runtime-log": f[f"{base}/runtime-log"].replace(
+                    "code=killed, status=9/KILL", "code=exited, status=1/FAILURE")
+            }), "SIGKILL exit"),
+            (lambda f: f.update({f"{base}/attempt-journal": ""}), "never shows the attempt unit"),
+            (lambda f: f.update({
+                f"{base}/attempt-journal":
+                    "[ 109.0] " + HOST + " systemd[1]: pigloros-attempt-ffffffffffffffffffffffffffffffff.service: Stopped.\n"
+            }), "never shows the attempt unit"),
+        ]
+        for change, message in changes:
+            with self.subTest(message=message), self.assertRaisesRegex(checker.EvidenceError, message):
+                self.verdict(change=change)
+
+    def test_a_provider_death_bundle_that_is_a_file_is_refused_as_evidence(self):
+        root = self.evidence()
+        bundle = root / "guest/daemon/provider-death/execute-bundle"
+        shutil.rmtree(bundle)
+        bundle.write_bytes(b"")
+        with self.assertRaisesRegex(checker.EvidenceError, "emitted a terminal bundle or left no empty"):
+            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK, untrusted_certificate=UNTRUSTED)
+
+    def test_a_stager_failure_reaches_the_error_message(self):
+        base = "guest/daemon/start"
+        stage_only = checker.DAEMON_STAGE_FILES | checker.DAEMON_LEFTOVER_FILES
+
+        def stage_failed(files, status="1\n", report=""):
+            for name in [n for n in files if n.startswith(f"{base}/")]:
+                if name.split("/", 3)[3] not in stage_only:
+                    del files[name]
+            files.update({f"{base}/stage-status": status, f"{base}/stage-report": report,
+                          f"{base}/stage-stderr": "stager exploded\n"})
+
+        with self.assertRaisesRegex(checker.EvidenceError, "stager did not stage.*stager exploded"):
+            self.verdict(change=stage_failed)
+        staged = f"staged\t{PROVIDER_BINARY}\nunstaged\n"
+        with self.assertRaisesRegex(checker.EvidenceError, "did not start and stop cleanly"):
+            self.verdict(change=lambda f: stage_failed(f, "0\n", staged))
+
+    def test_a_leaked_mount_or_a_failed_detach_fails_closed(self):
+        base = "guest/daemon/start"
+        for name in ("leftover-mounts", "leftover-umount-failures"):
+            for content in ("/run/pigloros/sandbox/attempts/x/root erofs\n", "\n", " "):
+                with self.subTest(name=name, content=content):
+                    with self.assertRaisesRegex(checker.EvidenceError, f"left mounts behind \\({name}\\)"):
+                        self.verdict(change=lambda f, n=name, c=content: f.update({f"{base}/{n}": c}))
+
+    def test_the_attempt_unit_line_may_follow_other_lines_of_the_journal(self):
+        noise = f"[ 109.0] {HOST} systemd[1]: Started something.service.\n"
+        journal = noise + ATTEMPT_JOURNAL + noise
+        self.assertEqual(
+            self.verdict(change=lambda f: f.update({"guest/daemon/start/attempt-journal": journal}))
+            ["provider_runtime"]["start"]["execution"]["outcome"], "Completed")
+
+    def test_another_attempt_unit_cannot_supply_the_execute_success_line(self):
+        journal = (
+            f"[ 110.0] {HOST} systemd[1]: "
+            "pigloros-attempt-ffffffffffffffffffffffffffffffff.service: Deactivated successfully.\n"
+        )
+        with self.assertRaisesRegex(checker.EvidenceError, "no Deactivated successfully line"):
+            self.verdict(change=lambda f: f.update({"guest/daemon/start/attempt-journal": journal}))
+
+    def test_execute_fabrication_fails_closed(self):
+        base = "guest/daemon/start"
+        report, journal = f"{base}/execute-report", f"{base}/attempt-journal"
+
+        def edit(old: str, new: str):
+            return lambda f: f.update({report: EXECUTE_REPORT.replace(old, new, 1)})
+
+        zero = "0" * 64
+        changes = [
+            (lambda f: f.pop(report), "malformed daemon record start"),
+            (lambda f: f.pop(journal), "malformed daemon record start"),
+            (lambda f: f.update({f"{base}/execute-status": "1\n"}), "did not execute"),
+            (lambda f: f.update({report: "execute\trefused\tSandboxUnavailable\n"}), "did not execute"),
+            (lambda f: f.update({report: ""}), "did not execute"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "\n"}), "malformed line"),
+            (edit("outcome\tCompleted", "outcome\tCancelled"), "not Completed"),
+            (edit("outcome\tCompleted\n", ""), "not Completed"),
+            (edit("outcome\tCompleted", "outcome\tCompleted\textra"), "not Completed"),
+            (edit("attempt\t0123456789abcdef0123456789abcdef", "attempt\tbad"),
+             "malformed attempt identity"),
+            (edit("attempt\t0123456789abcdef0123456789abcdef\n", ""), "no valid attempt identity"),
+            (edit("ready1\tpresent", "ready1\tabsent"), "no ready1"),
+            (edit("release1\tpresent", "release1\tabsent"), "no release1"),
+            (edit("release1\tpresent\n", ""), "no release1"),
+            *[(edit(f"{key}\t{digest}", f"{key}\t{bad}"), f"no nonzero digest for {key}")
+              for key, digest in (("rqe1", D1), ("koe1", D2), ("termination", D3), ("agr1", D1))
+              for bad in (zero, "x", D1[:-1], "A" * 64)],
+            *[(edit(f"raw\t{key}\t{digest}", f"raw\t{key}\t{zero}"), f"no nonzero digest for raw {key}")
+              for key, digest in (("agr1", D2), ("spr1", D3), ("spy1", D1))],
+            (edit("raw\tspy1\t" + D1 + "\n", ""), "no nonzero digest for raw spy1"),
+            (edit(f"raw\tsau1\t0\t{D2}\nraw\tsau1\t1\t{D3}\n", ""), "no SAU1 record"),
+            (edit(f"raw\tsau1\t0\t{D2}", f"raw\tsau1\tbad\t{D2}"), "unknown key"),
+            (edit(f"raw\tsau1\t0\t{D2}", f"raw\tsau1\t0\t{zero}"), "no nonzero digest for raw sau1 0"),
+            (edit("events\t11,12\n", ""), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\t"), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\t11,12\textra"), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\tgarbage"), "invalid lifecycle events"),
+            (edit("events\t11,12", "events\t12,11"), "invalid lifecycle events"),
+            (edit(f"raw\tsau1\t1\t{D3}\n", ""), "one raw SAU1 record per event"),
+            (edit(f"raw\tsau1\t1\t{D3}", f"raw\tsau1\t1\t{D3}\nraw\tsau1\t2\t{D1}"),
+             "one raw SAU1 record per event"),
+            (edit(f"output\t6\t{D1}\n", ""), "no nonempty output"),
+            (edit(f"output\t6\t{D1}", f"output\t0\t{D1}"), "no nonempty output"),
+            (edit("bundle\tverified\n", ""), "did not verify the terminal bundle"),
+            (lambda f: f.pop(f"{base}/execute-bundle/tme2"), "execute bundle is incomplete"),
+            (lambda f: f.update({f"{base}/execute-bundle/tme2": b"tampered"}), "differs from the guest verifier's record"),
+            # An `agr1` line is not satisfied by `raw agr1` alone, nor the other way round.
+            (edit(f"agr1\t{D1}\nraw", "raw"), "no nonzero digest for agr1"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "outcome\tCompleted\n"}), "malformed or repeated"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "execute\texecuted\n"}), "malformed or repeated"),
+            # A digest line holds exactly one digest, matched whole.
+            (edit(f"rqe1\t{D1}", f"rqe1\t{D1}\t{D1}"), "no nonzero digest for rqe1"),
+            (edit(f"koe1\t{D2}", f"koe1\tx{D2}"), "no nonzero digest for koe1"),
+            (edit(f"koe1\t{D2}", f"koe1\t{D2}0"), "no nonzero digest for koe1"),
+            (edit(f"koe1\t{D2}", f"koe1\t{D2}\n"), "malformed line"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "stray\n"}), "malformed or repeated"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "mystery\tvalue\n"}),
+             "unknown key"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "raw\tmystery\t" + D1 + "\n"}),
+             "unknown key"),
+            (lambda f: f.update({report: EXECUTE_REPORT + "output\t0\tbad\n"}),
+             "malformed or repeated line"),
+            (lambda f: f.update({
+                report: EXECUTE_REPORT.replace("raw\tsau1\t1\t" + D3, "raw\tsau1\t2\t" + D3)
+            }), "one raw SAU1 record per event"),
+            (lambda f: f.update({journal: ""}), "no Deactivated successfully"),
+            (lambda f: f.update({journal: DEACTIVATED}), "no Deactivated successfully"),
+            (lambda f: f.update({
+                journal: f"[ 110.0] {HOST} systemd[1]: systemd-sysctl.service: Deactivated successfully.\n"
+            }), "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("successfully", "with result")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("systemd[1]", "other[7]")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("systemd[1]", "systemd[2]")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("successfully.", "successfully.x")}),
+             "no Deactivated successfully"),
+            (lambda f: f.update({journal: ATTEMPT_JOURNAL.replace("successfully.", "successfully")}),
+             "no Deactivated successfully"),
+        ]
+        for change, message in changes:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(checker.EvidenceError, re.escape(message)):
+                    self.verdict(change=change)
 
     def test_provider_runtime_fabrication_fails_closed(self):
         base = "guest/daemon/start"

@@ -261,6 +261,7 @@ fn verified_start() -> TestResult<SystemdVerifiedStart> {
             "",
         ),
         requested: Vec::new(),
+        profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
     })
 }
 

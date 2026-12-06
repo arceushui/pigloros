@@ -59,6 +59,7 @@ pub use observed::{
 };
 pub use requested::{
     DbusProperty, DbusValue, RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
+    TERMINAL_STOP_TIMEOUT_USEC,
 };
 pub use terminated::{
     AdmissionLedger, CgroupEmptyBasis, CgroupSources, CleanupRecord, LocalNetworkRecord,
@@ -303,6 +304,20 @@ pub struct EffectiveLimitRecord<'a> {
     pub fixture_digest: [u8; 32],
     /// The runtime-attestation key ID.
     pub runtime_attestation_key_id: &'a str,
+}
+
+impl EffectiveLimitRecord<'_> {
+    pub(crate) fn digest(self) -> Result<[u8; 32]> {
+        super::admission::effective_limits_digest(
+            self.limits,
+            self.broker_caps_digest,
+            self.apt1_digest,
+            self.lps1_digest,
+            self.execution_profile_digest,
+            self.fixture_digest,
+            self.runtime_attestation_key_id,
+        )
+    }
 }
 
 /// The RQE1, KOE1 and TME1 of one attempt, verified together (R9 §6).
@@ -756,16 +771,7 @@ struct Limits {
 impl Limits {
     /// The limits of `record`, once it digests to `elm1_digest`.
     fn of(record: &EffectiveLimitRecord<'_>, elm1_digest: [u8; 32]) -> Result<Self> {
-        let digest = super::admission::effective_limits_digest(
-            record.limits,
-            record.broker_caps_digest,
-            record.apt1_digest,
-            record.lps1_digest,
-            record.execution_profile_digest,
-            record.fixture_digest,
-            record.runtime_attestation_key_id,
-        )?;
-        consistent(digest == elm1_digest)?;
+        consistent(record.digest()? == elm1_digest)?;
         let limit = |id| {
             record
                 .limits

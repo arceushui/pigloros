@@ -185,7 +185,10 @@ impl ProviderUnitRequest {
     ) -> Result<Self, TransientUnitRequestError> {
         Self::checked(binary_path, digest).map(|binary_path| Self {
             binary_path,
-            arguments: vec![RECOVERY_PEER_ARGUMENT.to_owned(), lower_hex(&endpoint_id)],
+            arguments: vec![
+                RECOVERY_PEER_ARGUMENT.to_owned(),
+                crate::hex::lower_hex(&endpoint_id),
+            ],
             timeout_start_usec: RECOVERY_PEER_START_TIMEOUT_USEC,
             runtime_max_usec: Some(RECOVERY_PEER_RUNTIME_MAX_USEC),
         })
@@ -193,7 +196,8 @@ impl ProviderUnitRequest {
 
     /// `binary_path`, when it is the digest's fixed SIC1 object path.
     fn checked(binary_path: &str, digest: [u8; 32]) -> Result<String, TransientUnitRequestError> {
-        if binary_path.strip_prefix(PROVIDER_BINARY_DIRECTORY) == Some(lower_hex(&digest).as_str())
+        if binary_path.strip_prefix(PROVIDER_BINARY_DIRECTORY)
+            == Some(crate::hex::lower_hex(&digest).as_str())
         {
             Ok(binary_path.to_owned())
         } else {
@@ -237,16 +241,6 @@ impl ProviderUnitRequest {
         })
         .collect()
     }
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        // Writing to a `String` cannot fail.
-        write!(hex, "{byte:02x}").ok();
-        hex
-    })
 }
 
 /// The systemd adapter of the selector-owned provider-runtime lifecycle.

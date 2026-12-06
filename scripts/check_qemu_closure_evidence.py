@@ -74,6 +74,7 @@ import pathlib
 import re
 import struct
 import sys
+from typing import NamedTuple
 
 
 PINNED_NIXPKGS_REV = "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0"
@@ -93,6 +94,7 @@ PROVENANCE_FILES = (
     "scripts/check_qemu_closure_evidence.py",
     "scripts/qemu-closure-evidence.sh",
     "scripts/qemu_qmp_query_kvm.py",
+    "scripts/qemu_timeout_proof.py",
     "deploy/nixos/flake.nix",
     "deploy/nixos/flake.lock",
     "deploy/nixos/modules/mountfsd-activation.nix",
@@ -168,7 +170,9 @@ GUEST_FILES = {
     "detect-virt-container", "container-markers", "proc-cmdline", "kernel-config",
     "kernel-log", "proc-keys", "builtin-trusted-keys", "verity-d", "mountfsd-units",
     "mountfsd-service-properties", "mountfsd-socket-properties", "manager-environment",
-    "pid1-namespaces", "cases", "network", "daemon", "provider-cases",
+    "pid1-namespaces", "cases", "network", "daemon",
+    "terminal-i13", "terminal-i13-stderr", "terminal-i13-status",
+    "provider-cases",
 }
 DRIVER_CASES = ("positive", "tampered", "wrong-key", "verity-d")
 MOUNTED_CASES = ("positive", "tampered")
@@ -186,19 +190,46 @@ NETWORK_ENTRIES = {"boot-sysctl", "init-netns", "init-links", "modules", *NETWOR
 # got as far as writing them, so a failed case still has an explaining record.
 NETWORK_RUN_FILES = {"sysctl", "status", "stderr", "journal"}
 NETWORK_PROBE_FILES = {"netns", "links", "addrs", "routes4", "routes6"}
-# The composed provider runtime: started as the staged provider binary, then stopped.
-# The unit is not the production `pigloros-provider-runtime-<hex32>.service` (R11 D7) and
-# carries no confinement beyond the R11 5.2 common property set; the shared confinement set
-# is later work. These rows are the ones R11 5.2 lists, and `Result` after the stop is read
-# from the journal, because the unit is collected (CollectMode=inactive-or-failed) once it
-# stops.
-DAEMON_CASES = ("start",)
+# The attempt unit's result as PID 1 reports it, and the TME2 service result code it must match.
+# "Deactivated successfully" is what systemd v260.5 says for Result=success.
+JOURNAL_SERVICE_RESULTS = {
+    "Deactivated successfully.": 0,
+    "Failed with result 'exit-code'.": 4,
+    "Failed with result 'signal'.": 5,
+    "Failed with result 'timeout'.": 3,
+}
+
+
+class ExecuteCase(NamedTuple):
+    expected_outcome: str
+    terminal_code: str | None
+    journal_result: str | None
+
+
+EXECUTE_CASES = {
+    "pre-release-input": ExecuteCase("UnavailableAfterAdmission", "10", None),
+    "start": ExecuteCase("Completed", None, "Deactivated successfully."),
+    "nonzero-exit": ExecuteCase("UnavailableAfterAdmission", "8", "Failed with result 'exit-code'."),
+    "signal": ExecuteCase("UnavailableAfterAdmission", "8", "Failed with result 'signal'."),
+    "straggler": ExecuteCase("Completed", None, "Deactivated successfully."),
+    # KillSignal=SIGKILL makes systemd report a daemon-requested stop as signal.
+    "cancelled": ExecuteCase("Cancelled", "1", "Failed with result 'signal'."),
+    "runtime-timeout": ExecuteCase("UnavailableAfterAdmission", "6", "Failed with result 'timeout'."),
+}
+DAEMON_CASES = (*EXECUTE_CASES, "provider-death")
+DAEMON_RECOVERY_FILES = {"recovery-status", "recovery-state", "recovery-stderr", "recovery-unit",
+                         "recovery-cgroup", "recovery-mounts", "recovery-attempt-files", "recovery-reconcile"}
 DAEMON_STAGE_FILES = {"stage-report", "stage-stderr", "stage-status", "start-status", "stop-status",
-                      "start-stderr", "launcher-sha256", "launcher-program-headers", "fb-tunnels-sysctl"}
+                      "start-stderr", "launcher-sha256", "launcher-program-headers", "fb-tunnels-sysctl",
+                      "leftover-units"}
 # `start-state` and `start-journal` are diagnostics: required to exist, and read only to explain
 # a failed start.
+DAEMON_LEFTOVER_FILES = {"leftover-mounts", "leftover-umount-failures"}
 DAEMON_RUNTIME_FILES = {"runtime-properties", "runtime-credentials", "runtime-exe", "runtime-tree",
-                        "runtime-log", "provider-sha256", "start-state", "start-journal"}
+                        "runtime-log", "provider-sha256", "start-state", "start-journal",
+                        "execute-report", "execute-stderr", "execute-status", "attempt-journal",
+                        "exchange-journal", "leftover-mounts", "leftover-umount-failures",
+                        "executable-diagnostics", "execute-bundle"}
 # R11 5.2 gives the unit no environment, no descriptor and no credential. These environment and
 # descriptor lists must be empty or omitted (systemctl show omits some empty lists); the
 # credential lists cannot be read that way and are checked through `runtime-credentials`
@@ -217,7 +248,24 @@ RUNTIME_STOPPED = re.compile(
     r"^\[[^\]]+\] \S+ systemd\[1\]: Stopping [^\n]*\n(?:[^\n]*\n)*?"
     r"\[[^\]]+\] \S+ systemd\[1\]: piglor-sandbox-runtime\.service: Deactivated successfully\.$",
     re.M)
+# The selector client's report of one execute exchange (`pos-sandboxd-conformance execute`): one
+# tab-separated line per observation, each key matched exactly (`agr1` is the execution's
+# authenticated digest, `raw agr1` the BLAKE3 of the raw signed bytes: different lines). These
+# are the selector's own observations. The pidfd-anchored /proc procedure that observed the
+# attempt unit is proven only by ReleaseV1 having been sent, a barrier that needed it; nothing
+# more is claimed. The report carries the digests of RQE1, KOE1 and TME2 ("termination"); the
+# guest verifier's per-record hashes bind the bundle records to them.
+EXECUTE_DIGESTS = ("rqe1", "koe1", "termination", "agr1")
+EXECUTE_RAW = ("agr1", "spr1", "spy1")
+HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
+# A Completed SPY1 has exactly the ReadyV1 and ReleaseV1 events, in that order.
+RELEASED_EVENTS = ("11", "12")
 PROVIDER_BINARY_PATH = re.compile(r"/var/lib/pigloros/sandbox/providers/[0-9a-f]{64}")
+# The composed provider runtime: started as the staged provider binary, then stopped. The unit
+# is not the production `pigloros-provider-runtime-<hex32>.service` and carries no confinement
+# beyond the common property set; the shared confinement set is later work. `Result` after the
+# stop is read from the journal, because the unit is collected (CollectMode=inactive-or-failed)
+# once it stops.
 RUNTIME_UNIT_PROPERTIES = {
     "Id": "piglor-sandbox-runtime.service", "ActiveState": "active", "SubState": "running",
     "Type": "notify", "NotifyAccess": "main", "ExitType": "main", "KillMode": "control-group",
@@ -501,10 +549,12 @@ class Evidence:
             raise EvidenceError("guest/daemon/ does not hold exactly the composed runtime cases")
         for name in DAEMON_CASES:
             found = {path.name for path in (daemon / name).iterdir()}
-            if found not in (DAEMON_STAGE_FILES, DAEMON_STAGE_FILES | DAEMON_RUNTIME_FILES):
+            extra = {"provider-death": DAEMON_RECOVERY_FILES, "straggler": {"straggler-processes"}}.get(name, set())
+            if found not in (DAEMON_STAGE_FILES, DAEMON_STAGE_FILES | DAEMON_LEFTOVER_FILES,
+                             DAEMON_STAGE_FILES | DAEMON_RUNTIME_FILES | extra):
                 raise EvidenceError(
                     f"malformed daemon record {name}: missing {sorted(DAEMON_STAGE_FILES - found)}, "
-                    f"unexpected {sorted(found - DAEMON_STAGE_FILES - DAEMON_RUNTIME_FILES)}, "
+                    f"unexpected {sorted(found - DAEMON_STAGE_FILES - DAEMON_RUNTIME_FILES - extra)}, "
                     f"runtime files {sorted(found & DAEMON_RUNTIME_FILES)}")
 
     def _inventory_network(self) -> None:
@@ -1403,6 +1453,230 @@ def check_network_case(evidence: Evidence, name: str, value: str, init: tuple[st
             "routes6": require_loopback_routes(evidence, f"{base}/routes6", ROUTES6_ALLOWED)}
 
 
+def execute_observations(report: list[str]) -> dict[tuple[str, ...], list[str]]:
+    """Parse the closed execute report, including indexed raw SAU1 digests."""
+    seen: dict[tuple[str, ...], list[str]] = {}
+    for line in report:
+        fields = line.split("\t")
+        if not fields or not fields[0]:
+            raise EvidenceError(f"the execute report has a malformed line: {line!r}")
+        width = 1
+        if fields[0] in {"raw", "bundle-record"}:
+            width = 3 if fields[:2] == ["raw", "sau1"] else 2
+        key = tuple(fields[:width])
+        if len(fields) <= width or key in seen:
+            raise EvidenceError(f"the execute report has a malformed or repeated line: {line!r}")
+        if key not in {
+            ("execute",), ("outcome",), ("attempt",), ("events",), ("ready1",), ("release1",), ("bundle",), ("cancel",), ("signal",),
+            ("rqe1",), ("koe1",), ("termination",), ("agr1",), ("output",),
+            ("raw", "agr1"), ("raw", "spr1"), ("raw", "spy1"),
+        } and not (
+            len(key) == 3 and key[:2] == ("raw", "sau1")
+            and re.fullmatch(r"0|[1-9][0-9]*", key[2])
+        ) and key[:1] != ("bundle-record",):
+            raise EvidenceError(f"the execute report has an unknown key: {line!r}")
+        values = fields[width:]
+        if key == ("attempt",) and (
+            len(values) != 1 or not re.fullmatch(r"[0-9a-f]{32}", values[0])
+        ):
+            raise EvidenceError(f"the execute report has a malformed attempt identity: {line!r}")
+        if key == ("output",) and (
+            len(values) != 2
+            or not re.fullmatch(r"0|[1-9][0-9]*", values[0])
+            or not HEX_DIGEST.fullmatch(values[1])
+            or values[1] == "0" * 64
+        ):
+            raise EvidenceError(f"the execute report has a malformed output line: {line!r}")
+        seen[key] = values
+    return seen
+
+
+def has_one_nonzero_digest(values: list[str]) -> bool:
+    return (
+        len(values) == 1
+        and HEX_DIGEST.fullmatch(values[0]) is not None
+        and values[0] != "0" * 64
+    )
+
+
+def check_execute(evidence: Evidence, base: str, name: str) -> dict:
+    """Bind the case's signed selector outcome and the manager's result to one attempt."""
+    execute_case = EXECUTE_CASES[name]
+    expected_outcome = execute_case.expected_outcome
+    terminal_code = execute_case.terminal_code
+    journal_result = execute_case.journal_result
+    released = journal_result is not None
+    if terminal_code is None:
+        expected_events = RELEASED_EVENTS
+    elif released:
+        expected_events = (*RELEASED_EVENTS, terminal_code)
+    else:
+        expected_events = (terminal_code,)
+    report = evidence.text(f"{base}/execute-report").splitlines()
+    if evidence.line(f"{base}/execute-status") != "0" or report[:1] != ["execute\texecuted"]:
+        raise EvidenceError(f"the {name} execute exchange did not execute: {report[:1]}; stderr: "
+                            f"{evidence.text(f'{base}/execute-stderr').strip()[:400]!r}")
+    seen = execute_observations(report)
+    expected_cancel = ["cancelled-and-cleaned"] if name == "cancelled" else None
+    if seen.get(("cancel",)) != expected_cancel:
+        raise EvidenceError(f"the {name} fixture has no matching authenticated cancel result")
+    expected_signal = ["adapter-killed"] if name == "signal" else None
+    if seen.get(("signal",)) != expected_signal:
+        raise EvidenceError(f"the {name} fixture has no matching pidfd signal result")
+    if seen.get(("outcome",)) != [expected_outcome]:
+        raise EvidenceError(f"the {name} attempt outcome is {seen.get(('outcome',))}, not {expected_outcome}")
+    for ordinal in ("ready1", "release1"):
+        presence = "present" if released else "absent"
+        if seen.get((ordinal,)) != [presence]:
+            raise EvidenceError(f"the {name} receipt has no {ordinal} {presence} observation: {seen.get((ordinal,))}")
+    events = seen.get(("events",))
+    if events != [",".join(expected_events)]:
+        raise EvidenceError(f"the {name} execute report has invalid lifecycle events")
+    for key in EXECUTE_DIGESTS + tuple(("raw", raw) for raw in EXECUTE_RAW):
+        key = (key,) if isinstance(key, str) else key
+        value = seen.get(key, [""])
+        if not has_one_nonzero_digest(value):
+            raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
+    sau1_keys = [key for key in seen if key[:2] == ("raw", "sau1")]
+    if not sau1_keys:
+        raise EvidenceError(f"the {name} execute report names no SAU1 record or no events")
+    if {key[2] for key in sau1_keys} != {str(index) for index in range(len(expected_events))}:
+        raise EvidenceError(f"the {name} execute report needs one raw SAU1 record per event in order")
+    for key in sau1_keys:
+        value = seen[key]
+        if not has_one_nonzero_digest(value):
+            raise EvidenceError(f"the {name} execute report has no nonzero digest for {' '.join(key)}")
+    output = seen.get(("output",))
+    if terminal_code is None and (output is None or output[0] == "0"):
+        raise EvidenceError(f"the {name} Completed fixture has no nonempty output")
+    if terminal_code is not None and output is not None:
+        raise EvidenceError(f"the {name} failed fixture has signed output")
+    attempt = seen.get(("attempt",))
+    if attempt is None or attempt[0] == "0" * 32:
+        raise EvidenceError(f"the {name} execute report has no valid attempt identity")
+    if seen.get(("bundle",)) != ["verified"]:
+        raise EvidenceError(f"the {name} selector did not verify the terminal bundle")
+    check_execute_bundle(evidence, base, seen, len(expected_events), released, name == "runtime-timeout",
+                         journal_result)
+    unit = f"pigloros-attempt-{attempt[0]}.service"
+    prefix = rf"^\[[^\]]+\] \S+ systemd\[1\]: {re.escape(unit)}: "
+    journal = evidence.text(f"{base}/attempt-journal")
+    if journal_result is None:
+        if names_unit_on_manager_line(journal, unit):
+            raise EvidenceError(f"the {name} failure started an attempt unit")
+    elif not re.search(prefix + re.escape(journal_result) + "$", journal, re.M):
+        raise EvidenceError(f"the {name} attempt unit {unit} has no {journal_result.removesuffix('.')} line from systemd[1]")
+    if name == "straggler" and evidence.text(f"{base}/straggler-processes") != "":
+        raise EvidenceError("the straggler adapter's orphan outlived the completed attempt: "
+                            f"{evidence.text(f'{base}/straggler-processes').strip()[:400]!r}")
+    return {"outcome": expected_outcome, "events": events[0]}
+
+
+def names_unit_on_manager_line(journal: str, unit: str) -> bool:
+    """Whether a line from PID 1 names the unit."""
+    pattern = (
+        rf"^\[[^\]]+\] \S+ systemd\[1\]: [^\n]*"
+        rf"(?<![a-zA-Z0-9_.-]){re.escape(unit)}(?![a-zA-Z0-9_-])"
+    )
+    return re.search(pattern, journal, re.M) is not None
+
+
+def check_execute_bundle(evidence: Evidence, base: str, observations: dict,
+                         audit_count: int, released: bool, expect_timeout: bool,
+                         journal_result: str | None) -> None:
+    # The certificate extraction CLI runs with Python's isolated mode.
+    from qemu_timeout_proof import MAX_RECORD_BYTES, TimeoutProofError, check_timeout_proof, tme2_binding
+
+    path = f"{base}/execute-bundle"
+    directory = evidence.root / path
+    expected = {"agr1", "rqe1", "koe1", "tme2", "spr1", "spy1"}
+    if released:
+        expected.update(("ready1", "release1"))
+    expected.update(f"sau1-{index}" for index in range(audit_count))
+    if not directory.is_dir() or {entry.name for entry in directory.iterdir()} != expected:
+        raise EvidenceError("the execute bundle is incomplete or contains unexpected records")
+    hashes = {key[1]: values for key, values in observations.items() if key[0] == "bundle-record"}
+    if set(hashes) != expected:
+        raise EvidenceError("the guest verifier hashes do not cover exactly the execute bundle")
+    records = {}
+    for name, digest in hashes.items():
+        with (directory / name).open("rb") as stream:
+            raw = stream.read(MAX_RECORD_BYTES + 1)
+        if not raw or len(raw) > MAX_RECORD_BYTES or digest != [hashlib.sha256(raw).hexdigest()]:
+            raise EvidenceError(f"the execute bundle record {name} differs from the guest verifier's record")
+        records[name] = raw
+    try:
+        timed_out = check_timeout_proof(records["tme2"])
+        attempt_id, service_result, termination = tme2_binding(records["tme2"])
+    except TimeoutProofError as error:
+        raise EvidenceError(f"the execute bundle has invalid TME2 timeout evidence: {error}") from error
+    if timed_out != expect_timeout:
+        raise EvidenceError("the TME2 timeout proof does not match the execute fixture")
+    if [attempt_id.hex()] != observations.get(("attempt",)):
+        raise EvidenceError("the TME2 attempt identity differs from the execute report's attempt")
+    if [termination.hex()] != observations.get(("termination",)):
+        raise EvidenceError("the TME2 digest differs from the execute report's termination digest")
+    if service_result != JOURNAL_SERVICE_RESULTS.get(journal_result):
+        raise EvidenceError(f"the TME2 service result {service_result} differs from the attempt unit's "
+                            f"journal result {journal_result!r}")
+
+
+def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: str) -> dict:
+    if evidence.line(f"{base}/execute-status") != "0":
+        raise EvidenceError(f"the selector could not observe provider death: {evidence.text(f'{base}/execute-stderr')[:400]}")
+    report = execute_observations(evidence.text(f"{base}/execute-report").splitlines())
+    attempt, digest = report.get(("attempt",), ["0" * 32])[0], report.get(("agr1",), [""])[0]
+    if (set(report) != {("attempt",), ("agr1",), ("execute",)}
+            or report[("execute",)] != ["provider-died"]
+            or attempt == "0" * 32 or not HEX_DIGEST.fullmatch(digest) or digest == "0" * 64
+            or len(report[("agr1",)]) != 1):
+        raise EvidenceError("the provider-death report did not bind interrupted execution to AGR1")
+    bundle = evidence.root / base / "execute-bundle"
+    if not bundle.is_dir() or any(bundle.iterdir()):
+        raise EvidenceError("the dead provider emitted a terminal bundle or left no empty bundle directory")
+    unit = f"pigloros-attempt-{attempt}.service"
+    if not names_unit_on_manager_line(evidence.text(f"{base}/attempt-journal"), unit):
+        raise EvidenceError(f"the journal never shows the attempt unit {unit} from systemd[1]")
+    killed = re.search(
+        r"^\[[^\]]+\] \S+ systemd\[1\]: piglor-sandbox-runtime\.service: Main process exited, code=killed, status=9/KILL$",
+        log, re.M,
+    )
+    if killed is None:
+        raise EvidenceError("systemd did not report the provider's SIGKILL exit")
+    if evidence.line(f"{base}/recovery-reconcile") != "0":
+        raise EvidenceError("the recovered provider's restart reconciliation did not finish in time")
+    restarted_log = log[killed.end():]
+    second_start = re.search(
+        r"^\[[^\]]+\] \S+ systemd\[1\]: Started .* provider-runtime\.$", restarted_log, re.M,
+    )
+    if second_start is None:
+        raise EvidenceError("the journal never shows the provider restarting after its SIGKILL")
+    recovered_log = restarted_log[second_start.end():]
+    if "restart reconciliation failed" in recovered_log:
+        raise EvidenceError("the recovered provider's restart reconciliation failed")
+    retired = re.search(
+        rf"^\[[^\]]+\] \S+ \S+: (?:retired held|stopped surviving) attempt unit {re.escape(unit)}$",
+        recovered_log, re.M,
+    )
+    if retired is None:
+        raise EvidenceError("the recovered provider did not record retiring or stopping the surviving attempt unit")
+    if re.search(
+        r"^\[[^\]]+\] \S+ \S+: pos-sandboxd: restart reconciliation finished$",
+        recovered_log[retired.end():], re.M,
+    ) is None:
+        raise EvidenceError("the recovered provider did not record finishing its restart reconciliation")
+    state = properties(evidence, f"{base}/recovery-state")
+    restarted = state.get("MainPID", "")
+    if (evidence.line(f"{base}/recovery-status") != "0" or not restarted.isdigit()
+            or restarted in ("0", original_pid) or state.get("Result") != "success"
+            or state.get("ActiveState") != "active" or state.get("SubState") != "running"):
+        raise EvidenceError(f"the provider did not restart and reach READY: {evidence.text(f'{base}/recovery-stderr')[:400]}")
+    for record in ("recovery-unit", "recovery-cgroup", "recovery-mounts", "recovery-attempt-files"):
+        if evidence.text(f"{base}/{record}"):
+            raise EvidenceError(f"the recovered provider left the original attempt behind ({record})")
+    return {"outcome": "ProviderDied", "restarted_pid": int(restarted)}
+
+
 def check_daemon_case(evidence: Evidence, name: str) -> dict:
     """The composed runtime started as exactly the staged provider binary and was stopped."""
     base = f"guest/daemon/{name}"
@@ -1412,8 +1686,12 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
             or not PROVIDER_BINARY_PATH.fullmatch(fields[1]) or report[1:] != ["unstaged"]:
         raise EvidenceError(f"the {name} stager did not stage and unstage the provider: {report}; "
                             f"stderr: {evidence.text(f'{base}/stage-stderr').strip()[:400]!r}")
+    if evidence.text(f"{base}/leftover-units") != "":
+        raise EvidenceError(f"an earlier case left attempt units behind before {name} started: "
+                            f"{evidence.text(f'{base}/leftover-units').strip()[:400]!r}")
     binary = fields[1]
-    if evidence.line(f"{base}/start-status") != "0" or evidence.line(f"{base}/stop-status") != "0":
+    started = (evidence.root / base / "runtime-log").exists()
+    if not started or evidence.line(f"{base}/start-status") != "0" or evidence.line(f"{base}/stop-status") != "0":
         log = evidence.text(f"{base}/runtime-log") if (evidence.root / base / "runtime-log").exists() else ""
         start_journal = evidence.text(f"{base}/start-journal") \
             if (evidence.root / base / "start-journal").exists() else ""
@@ -1450,11 +1728,22 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
     if evidence.line(f"{base}/runtime-exe") != binary:
         raise EvidenceError(f"the {name} runtime process is not the staged provider binary")
     log = evidence.text(f"{base}/runtime-log")
-    failures = [marker for marker in STOP_FAILURES if marker in log]
+    stop_log = log
+    if name == "provider-death":
+        stop_log = log.replace("piglor-sandbox-runtime.service: Failed with result 'signal'.", "")
+    failures = [marker for marker in STOP_FAILURES if marker in stop_log]
     if not RUNTIME_STOPPED.search(log) or failures:
         raise EvidenceError(f"the {name} runtime unit did not stop with Result=success: "
                             f"{failures or 'no Stopping and Deactivated successfully lines from systemd[1]'}; "
                             f"log: {log.strip()[-600:]!r}")
+    execution = (check_provider_death(evidence, base, unit["MainPID"], log) if name == "provider-death"
+                 else check_execute(evidence, base, name))
+    # A mount that outlives the runtime is a leak; the collector writes both files empty when
+    # nothing leaked and every detach succeeded.
+    for leftover in ("leftover-mounts", "leftover-umount-failures"):
+        if evidence.text(f"{base}/{leftover}") != "":
+            raise EvidenceError(f"the {name} runtime left mounts behind ({leftover}): "
+                                f"{evidence.text(f'{base}/{leftover}').strip()[:400]!r}")
     tree = {}
     for line in evidence.text(f"{base}/runtime-tree").splitlines():
         path, kind, mode = tab_fields(line, 3, "runtime-tree")
@@ -1468,7 +1757,8 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
     loose = sorted(path for path, (kind, mode) in tree.items() if kind == "d" and mode != DIRECTORY_MODE)
     if loose:
         raise EvidenceError(f"the {name} runtime directories {loose} are not mode {DIRECTORY_MODE}")
-    return {"binary": binary, "properties": unit, "endpoints": {e: tree[e] for e in RUNTIME_ENDPOINTS}}
+    return {"binary": binary, "properties": unit, "execution": execution,
+            "endpoints": {e: tree[e] for e in RUNTIME_ENDPOINTS}}
 
 
 def check_credentials(evidence: Evidence, path: str, name: str) -> None:
@@ -1510,6 +1800,23 @@ def check_launcher(evidence: Evidence, base: str, binary: str) -> None:
 
 def check_daemon(evidence: Evidence) -> dict:
     return {name: check_daemon_case(evidence, name) for name in DAEMON_CASES}
+
+
+def check_terminal_i13(evidence: Evidence) -> dict:
+    """Require the guest's I13 observation from the live stop-post helper."""
+    if evidence.line("guest/terminal-i13-status") != "0":
+        diagnostic = evidence.text("guest/terminal-i13-stderr").strip()
+        raise EvidenceError(f"the terminal I13 fixture failed: {diagnostic[:400]!r}")
+    report = evidence.text("guest/terminal-i13")
+    observed = re.fullmatch(
+        r"i13\tverified\nlauncher-exit\t64\ncontrol-pid\t([1-9][0-9]*)\n"
+        r"stdin-pipe\t([1-9][0-9]*)\t\2\nstdout-pipe\t([1-9][0-9]*)\t\3\n"
+        r"stderr\t/dev/null\nstdout-queue\t0\teagain\n", report
+    )
+    if observed is None or observed[2] == observed[3]:
+        raise EvidenceError("the terminal I13 fixture did not prove distinct inherited pipes and empty stdout")
+    return {"launcher_exit": 64, "control_pid": int(observed[1]), "stdout_queue": 0,
+            "stdout_read": "eagain"}
 
 
 def check_network(evidence: Evidence) -> dict:
@@ -1597,6 +1904,7 @@ def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
         "mount_image_cases": check_cases(evidence, architecture, paths, (der, description), untrusted),
         "private_network": check_network(evidence),
         "provider_runtime": check_daemon(evidence),
+        "terminal_i13": check_terminal_i13(evidence),
     }
 
 

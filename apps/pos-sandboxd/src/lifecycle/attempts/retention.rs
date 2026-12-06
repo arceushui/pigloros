@@ -84,8 +84,10 @@ impl<I> AttemptLifecycle<I> {
     {
         let attempt = (ended.attempt_id(), ended.admission().grant().digest());
         self.settled(attempt).unwrap_or_else(|| {
-            let response = ended.signed_response(signer, admitted).map(Arc::new);
-            self.store(attempt, None, response)
+            let response = ended.signed_response(signer, admitted, self.provider_namespaces);
+            #[cfg(feature = "test-support")]
+            let response = response.and_then(export_qualification);
+            self.store(attempt, None, response.map(Arc::new))
         })
     }
 
@@ -338,6 +340,27 @@ impl<I> AttemptLifecycle<I> {
         }
         signed.map_err(Into::into)
     }
+}
+
+#[cfg(feature = "test-support")]
+fn export_qualification(response: RetainedResponse) -> Result<RetainedResponse, ResponseFault> {
+    let directory = crate::QUALIFY_TERMINAL_EVIDENCE.then_some(std::path::Path::new(
+        crate::TERMINAL_QUALIFICATION_DIRECTORY,
+    ));
+    export_qualification_to(response, directory)
+}
+
+#[cfg(feature = "test-support")]
+pub(super) fn export_qualification_to(
+    response: RetainedResponse,
+    directory: Option<&std::path::Path>,
+) -> Result<RetainedResponse, ResponseFault> {
+    if let Some(directory) = directory {
+        response
+            .export_qualification(directory)
+            .map_err(ResponseFault::QualificationArtifact)?;
+    }
+    Ok(response)
 }
 
 /// A re-issue refusal that keeps the retained response, or the successor or
