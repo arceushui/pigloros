@@ -64,6 +64,10 @@ pub enum Fixture {
     OversizedOutput(u64),
     /// Fail at once.
     AdapterCrash,
+    /// Exit without output after receiving a manager termination signal.
+    TerminalWatchdog,
+    /// Create and feed a child before reporting completion.
+    TerminalStraggler,
     /// Write bytes that are not an EAO1 stream.
     MalformedOutput,
     /// Sleep this many milliseconds, then exit (the orphan's own mode).
@@ -123,6 +127,8 @@ impl Fixture {
                 | Self::ForeignSignals
                 | Self::OrphanedChild
                 | Self::AdapterCrash
+                | Self::TerminalWatchdog
+                | Self::TerminalStraggler
                 | Self::MalformedOutput,
                 None,
             ) => Some(self),
@@ -152,16 +158,41 @@ pub fn apply(
         Fixture::AdapterCrash => Err(AdapterRunError::Crashed),
         Fixture::MalformedOutput => write_all(output, MALFORMED).map(|()| After::Written),
         Fixture::OversizedOutput(bytes) => write_filler(output, bytes).map(|()| After::Written),
-        Fixture::OrphanedChild => Ok(then_report(leave_own_orphan(attempt))),
+        Fixture::OrphanedChild | Fixture::TerminalStraggler => {
+            apply_orphan_fixture(attempt, matches!(fixture, Fixture::TerminalStraggler))
+        }
         Fixture::WorkAreaExhaustion(bytes) => {
             Ok(then_report(fill_work_area(Path::new(targets.work), bytes)))
         }
         Fixture::TaskExhaustion(tasks) => Ok(then_report(exhaust_tasks(tasks, TASK_LIFETIME))),
         Fixture::MemoryExhaustion(bytes) => Ok(then_report(exhaust_memory(bytes))),
-        Fixture::WatchdogExpiry(milliseconds) | Fixture::Idle(milliseconds) => {
-            std::thread::sleep(Duration::from_millis(milliseconds));
-            Ok(After::Report)
+        Fixture::WatchdogExpiry(_) | Fixture::Idle(_) | Fixture::TerminalWatchdog => {
+            apply_waiting_fixture(fixture)
         }
+    }
+}
+
+fn apply_orphan_fixture(
+    attempt: &CaseAttempt,
+    require_child: bool,
+) -> Result<After, AdapterRunError> {
+    orphan_outcome(leave_own_orphan(attempt), require_child)
+}
+
+const fn orphan_outcome(child: Option<u32>, require_child: bool) -> Result<After, AdapterRunError> {
+    if require_child && child.is_none() {
+        Err(AdapterRunError::Escaped)
+    } else {
+        Ok(After::Report)
+    }
+}
+
+fn apply_waiting_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
+    if let Fixture::WatchdogExpiry(milliseconds) | Fixture::Idle(milliseconds) = fixture {
+        std::thread::sleep(Duration::from_millis(milliseconds));
+        Ok(After::Report)
+    } else {
+        wait_for_terminal_stop()
     }
 }
 
@@ -215,6 +246,18 @@ fn leave_own_orphan(attempt: &CaseAttempt) -> Option<u32> {
     std::env::current_exe()
         .ok()
         .and_then(|executable| leave_orphan(&executable, attempt))
+}
+
+fn wait_for_terminal_stop() -> Result<After, AdapterRunError> {
+    let (stopped, signal) = mpsc::sync_channel(1);
+    ctrlc::set_handler(move || {
+        stopped.try_send(()).ok();
+    })
+    .map_err(|_| AdapterRunError::Escaped)?;
+    signal
+        .recv_timeout(Duration::from_mins(3))
+        .map(|()| After::Written)
+        .map_err(|_| AdapterRunError::Crashed)
 }
 
 /// Start a detached idle child of `executable`, hand it `attempt` on its
@@ -311,4 +354,23 @@ pub fn exhaust_memory(bytes: u64) -> u64 {
         .collect();
     std::hint::black_box(&held);
     held.iter().map(|chunk| chunk.len() as u64).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_straggler_needs_its_child_and_an_orphan_does_not() {
+        assert_eq!(orphan_outcome(None, true), Err(AdapterRunError::Escaped));
+        assert_eq!(orphan_outcome(None, false), Ok(After::Report));
+        assert_eq!(orphan_outcome(Some(7), true), Ok(After::Report));
+        assert_eq!(orphan_outcome(Some(7), false), Ok(After::Report));
+    }
+
+    #[test]
+    fn a_second_stop_handler_cannot_be_installed() {
+        assert!(ctrlc::set_handler(std::thread::yield_now).is_ok());
+        assert_eq!(wait_for_terminal_stop(), Err(AdapterRunError::Escaped));
+    }
 }

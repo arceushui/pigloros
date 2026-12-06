@@ -164,7 +164,7 @@ fn verify_started_process(
         .and_then(|()| same_process())
 }
 
-fn remove_stale_endpoints(
+pub(super) fn remove_stale_endpoints(
     admitted: &AdmittedSelectorProvider,
 ) -> Result<(), SelectorBoundaryError> {
     let (execute, control) = admitted.selected_provider_sockets();

@@ -1,6 +1,9 @@
 //! Unit-first shutdown, failed-state release and independent absence observations.
 
-use tokio::time::{timeout_at, Instant};
+use std::{pin::pin, time::Duration};
+
+use futures_util::future::{select, Either, OptionFuture};
+use tokio::time::{sleep, timeout_at, Instant};
 
 use zbus::{proxy::CacheProperties, OwnedObjectPath};
 use zbus_systemd::systemd1::{ServiceProxy, UnitProxy};
@@ -124,6 +127,9 @@ impl SystemdTransientUnitTransport {
     }
 }
 
+/// How often a unit being stopped is checked for a holding stop-post helper.
+const HELD_POLL: Duration = Duration::from_millis(25);
+
 impl SystemdTransientUnitTransport {
     /// Stop a listed attempt unit that no start of this runtime bound.
     ///
@@ -133,6 +139,11 @@ impl SystemdTransientUnitTransport {
     /// unit-to-cgroup mapping is checked in both directions around the kernel
     /// open. The unit is then stopped, emptied and removed as by
     /// [`Self::stop_attempt_unit`] with the same deadlines.
+    ///
+    /// A unit held in `stop-post` by the terminal helper, which no live provider
+    /// is left to retire, is killed through the manager and its cgroup as soon as
+    /// it is seen held, before or while the unit is being stopped.
+    /// A unit stopped and removed is reported in one line on standard error.
     ///
     /// An empty `ControlGroup` cannot be bound for cgroup cleanup. This path
     /// accepts only `inactive` or `failed` units, clears a failed state with
@@ -169,14 +180,24 @@ impl SystemdTransientUnitTransport {
         root: Result<CgroupRoot, AttemptCgroupError>,
         (shutdown, deadline): (AttemptShutdownDeadlines, Instant),
     ) -> Result<(), SystemdAttemptUnitTeardownError> {
-        let listed = self.listed_control_group(unit_path).await;
-        match listed {
-            Ok(cgroup) if cgroup.is_empty() => {
-                return self.remove_cgroupless(unit_name, unit_path, deadline).await;
-            }
-            Ok(_) => {}
+        let listed = match self.listed_control_group(unit_path).await {
+            Ok(cgroup) => cgroup,
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
+        };
+        if listed.is_empty() {
+            return self.remove_cgroupless(unit_name, unit_path, deadline).await;
         }
+        self.bind_and_stop_listed_unit(unit_name, unit_path, root, (shutdown, deadline))
+            .await
+    }
+
+    async fn bind_and_stop_listed_unit(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        root: Result<CgroupRoot, AttemptCgroupError>,
+        (shutdown, deadline): (AttemptShutdownDeadlines, Instant),
+    ) -> Result<(), SystemdAttemptUnitTeardownError> {
         let bound = match root {
             Ok(root) => self.bind_unit_cgroup(unit_name, unit_path, root).await,
             Err(error) => Err(error.into()),
@@ -186,10 +207,119 @@ impl SystemdTransientUnitTransport {
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
         };
         let stopped = self
-            .stop_attempt_unit(&mut cgroup, shutdown, deadline)
-            .await
-            .map(drop);
+            .stop_bound_listed_unit(unit_name, unit_path, &mut cgroup, shutdown, deadline)
+            .await;
         stopped
+    }
+
+    async fn stop_bound_listed_unit(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        cgroup: &mut BoundAttemptCgroup,
+        shutdown: AttemptShutdownDeadlines,
+        deadline: Instant,
+    ) -> Result<(), SystemdAttemptUnitTeardownError> {
+        let retained = cgroup.retain_for_observation().ok();
+        let stop = pin!(self.stop_attempt_unit(cgroup, shutdown, deadline));
+        let retire = pin!(OptionFuture::from(retained.as_ref().map(|held| {
+            self.retire_when_held(unit_name, unit_path, held, shutdown)
+        })));
+        let stopped = match select(retire, stop).await {
+            Either::Left((_, stop)) => stop.await,
+            Either::Right((stopped, _)) => stopped,
+        }
+        .map(drop);
+        report_stopped(&mut std::io::stderr(), unit_name, &stopped);
+        stopped
+    }
+
+    /// Poll the unit while it is being stopped and retire it as soon as a
+    /// stop-post helper holds it: the stop is issued first, so the helper only
+    /// appears once the main process has died, and the grace wait must not
+    /// outlast the hold.
+    async fn retire_when_held(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        cgroup: &BoundAttemptCgroup,
+        shutdown: AttemptShutdownDeadlines,
+    ) {
+        while self
+            .retire_held_unit(unit_name, unit_path, cgroup, shutdown)
+            .await
+            .is_none()
+        {
+            sleep(HELD_POLL).await;
+        }
+    }
+
+    /// Kill a previous runtime's unit that a stop-post helper still holds: no live
+    /// provider remains to retire the helper, and a stop leaves it running.
+    ///
+    /// Returns `None` for a unit that is not held, otherwise whether both the
+    /// manager's kill and the cgroup kill were acknowledged. Either failure is
+    /// logged and left to the stop that follows, which fails closed.
+    pub(super) async fn retire_held_unit(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        cgroup: &BoundAttemptCgroup,
+        shutdown: AttemptShutdownDeadlines,
+    ) -> Option<bool> {
+        if !self.held_in_stop_post(unit_path).await {
+            return None;
+        }
+        let killed = timeout_at(shutdown.grace(), self.force_kill(unit_name.clone()))
+            .await
+            .is_ok_and(|result| result.is_ok());
+        let retired = cgroup.kill_all().is_ok() && killed;
+        crate::report(&format!(
+            "{} held attempt unit {}",
+            if retired {
+                "retired"
+            } else {
+                "could not retire"
+            },
+            unit_name.as_str()
+        ));
+        Some(retired)
+    }
+
+    async fn held_in_stop_post(&self, unit_path: &OwnedObjectPath) -> bool {
+        let unit = UnitProxy::builder(&self.connection)
+            .path(unit_path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await;
+        OptionFuture::from(unit.ok().map(|unit| async move {
+            matches!(
+                (
+                    unit.active_state().await.as_deref(),
+                    unit.sub_state().await.as_deref()
+                ),
+                (Ok("deactivating"), Ok("stop-post"))
+            )
+        }))
+        .await
+        .unwrap_or(false)
+    }
+}
+
+/// Write the line that records a surviving attempt unit stopped and removed;
+/// nothing after a failed stop.
+fn report_stopped<E>(
+    sink: &mut impl std::io::Write,
+    unit_name: &TransientServiceUnitName,
+    stopped: &Result<(), E>,
+) {
+    if stopped.is_ok() {
+        writeln!(
+            sink,
+            "stopped surviving attempt unit {}",
+            unit_name.as_str()
+        )
+        .ok();
     }
 }
 

@@ -1,7 +1,7 @@
 //! Kernel observations and escalation for one manager-bound attempt cgroup.
 
 use std::fs::{File, Metadata};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
@@ -32,7 +32,7 @@ pub use limit_events::{
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 const MAX_CONTROL_GROUP_BYTES: usize = 4096;
-const MAX_EVENTS_BYTES: u64 = 4096;
+const MAX_EVENTS_BYTES: usize = 4096;
 const RESOLVE_CHILD: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_MAGICLINKS)
@@ -301,11 +301,25 @@ fn probe_retained_events(events: &File) -> std::io::Result<()> {
 }
 
 /// Read the retained events file from its start, at most one byte past the limit.
-fn read_retained_events(events: &mut File) -> std::io::Result<Vec<u8>> {
-    events.seek(SeekFrom::Start(0))?;
+fn read_retained_events(events: &File) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
-    Read::take(&mut *events, MAX_EVENTS_BYTES + 1).read_to_end(&mut raw)?;
+    RetainedEvents { events, offset: 0 }
+        .take((MAX_EVENTS_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
     Ok(raw)
+}
+
+struct RetainedEvents<'a> {
+    events: &'a File,
+    offset: u64,
+}
+
+impl Read for RetainedEvents<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.events.read_at(buffer, self.offset)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
 }
 
 /// Whether `error` is kernfs's answer for a node that was removed: `ENODEV`.
@@ -329,6 +343,26 @@ fn events_basis(
 }
 
 impl BoundAttemptCgroup {
+    /// Duplicate only this binding for bounded observation work. The observer
+    /// uses checked directory-relative reads and never moves the events offset.
+    pub(crate) fn retain_for_observation(&self) -> Result<Self, AttemptCgroupError> {
+        self.retain_with(File::try_clone)
+    }
+
+    fn retain_with(
+        &self,
+        clone: impl Fn(&File) -> std::io::Result<File>,
+    ) -> Result<Self, AttemptCgroupError> {
+        let duplicate = |file: &File| clone(file).map_err(AttemptCgroupError::Metadata);
+        Ok(Self {
+            root: CgroupRoot(duplicate(&self.root.0)?),
+            directory: duplicate(&self.directory)?,
+            events: duplicate(&self.events)?,
+            identity: self.identity.clone(),
+            invocation: self.invocation,
+        })
+    }
+
     pub(crate) fn open(
         root: CgroupRoot,
         unit_name: TransientServiceUnitName,
@@ -365,7 +399,7 @@ impl BoundAttemptCgroup {
         )
         .map(File::from)
         .map_err(AttemptCgroupError::EventsOpen)?;
-        let mut bound = Self {
+        let bound = Self {
             root,
             directory,
             events,
@@ -452,10 +486,10 @@ impl BoundAttemptCgroup {
     /// removed between the path check and the events read answers `ENODEV` to `read_events` the
     /// same way.
     fn observe_empty_with(
-        &mut self,
+        &self,
         read_metadata: impl FnMut(&File) -> std::io::Result<Metadata>,
         probe_events: impl FnOnce(&File) -> std::io::Result<()>,
-        read_events: impl FnOnce(&mut File) -> std::io::Result<Vec<u8>>,
+        read_events: impl FnOnce(&File) -> std::io::Result<Vec<u8>>,
     ) -> Result<AttemptCgroupEmptyObservation, AttemptCgroupError> {
         let basis_and_raw = match self.inspect_path_with_metadata(read_metadata)? {
             BoundCgroupPath::Missing {
@@ -483,8 +517,8 @@ impl BoundAttemptCgroup {
     /// read finds the cgroup removed meanwhile (`ENODEV`, see [`removed_node`] for what that
     /// assumes of the retained descriptor).
     fn present_basis(
-        &mut self,
-        read_events: impl FnOnce(&mut File) -> std::io::Result<Vec<u8>>,
+        &self,
+        read_events: impl FnOnce(&File) -> std::io::Result<Vec<u8>>,
     ) -> Result<(AttemptCgroupEmptyBasis, Option<Vec<u8>>), AttemptCgroupError> {
         match self.read_events(read_events) {
             Err(AttemptCgroupError::EventsRead(error)) if removed_node(&error) => {
@@ -495,11 +529,11 @@ impl BoundAttemptCgroup {
     }
 
     fn read_events(
-        &mut self,
-        read: impl FnOnce(&mut File) -> std::io::Result<Vec<u8>>,
+        &self,
+        read: impl FnOnce(&File) -> std::io::Result<Vec<u8>>,
     ) -> Result<Vec<u8>, AttemptCgroupError> {
-        let raw = read(&mut self.events).map_err(AttemptCgroupError::EventsRead)?;
-        if raw.len() as u64 > MAX_EVENTS_BYTES {
+        let raw = read(&self.events).map_err(AttemptCgroupError::EventsRead)?;
+        if raw.len() > MAX_EVENTS_BYTES {
             return Err(AttemptCgroupError::EventsTooLong);
         }
         Ok(raw)
@@ -704,6 +738,37 @@ mod tests {
     }
 
     #[test]
+    fn every_retained_handle_must_duplicate() -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let relative = "system.slice/test.service";
+        let directory = temporary.path().join(relative);
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join("cgroup.events"), b"populated 1\n")?;
+        let bound = BoundAttemptCgroup::open(
+            CgroupRoot::for_test(File::open(temporary.path())?),
+            TransientServiceUnitName::from_attempt_id([1; 16])?,
+            OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/test")?,
+            format!("/{relative}"),
+        )?;
+        let retained = bound.retain_for_observation()?;
+        assert_eq!(retained.identity, bound.identity);
+        for failing in 0..3 {
+            let calls = std::cell::Cell::new(0);
+            let result = bound.retain_with(|file| {
+                calls.set(calls.get() + 1);
+                if calls.get() == failing + 1 {
+                    Err(std::io::Error::other("no descriptor"))
+                } else {
+                    file.try_clone()
+                }
+            });
+            assert!(matches!(result, Err(AttemptCgroupError::Metadata(_))));
+            assert_eq!(calls.get(), failing + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn path_replacement_cannot_prove_original_cgroup_empty() -> Result<(), Box<dyn Error>> {
         let temporary = tempfile::tempdir()?;
         let parent = temporary.path().join("system.slice");
@@ -811,7 +876,7 @@ mod tests {
             bound.observe_empty(),
             Err(AttemptCgroupError::MalformedEvents)
         ));
-        fs::write(&events, vec![b'x'; usize::try_from(MAX_EVENTS_BYTES)? + 1])?;
+        fs::write(&events, vec![b'x'; MAX_EVENTS_BYTES + 1])?;
         assert!(matches!(
             bound.observe_empty(),
             Err(AttemptCgroupError::EventsTooLong)
@@ -924,6 +989,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reading_retained_events_leaves_the_shared_file_offset_untouched(
+    ) -> Result<(), Box<dyn Error>> {
+        use std::io::{Seek as _, SeekFrom};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("cgroup.events");
+        let events = b"populated 0\nfrozen 0\n";
+        fs::write(&path, events)?;
+        let mut primary = File::open(path)?;
+        let clone = primary.try_clone()?;
+        primary.seek(SeekFrom::Start(3))?;
+
+        assert_eq!(read_retained_events(&clone)?, events);
+        assert_eq!(read_retained_events(&primary)?, events);
+        assert_eq!(primary.stream_position()?, 3);
+        Ok(())
+    }
+
     /// A cgroup removed between the path check and the events read answers `ENODEV` to the read.
     #[test]
     fn a_cgroup_removed_during_the_events_read_is_deleted() -> Result<(), Box<dyn Error>> {
@@ -931,7 +1015,7 @@ mod tests {
         let directory = temporary.path().join("system.slice/test.service");
         fs::create_dir_all(&directory)?;
         fs::write(directory.join("cgroup.events"), b"populated 1\n")?;
-        let mut bound = BoundAttemptCgroup::open(
+        let bound = BoundAttemptCgroup::open(
             CgroupRoot::for_test(File::open(temporary.path())?),
             TransientServiceUnitName::from_attempt_id([10; 16])?,
             OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/test")?,
@@ -958,6 +1042,8 @@ mod tests {
             Ok(vec![b'x'; 4097])
         });
         assert!(matches!(long, Err(AttemptCgroupError::EventsTooLong)));
+        let full = vec![b'x'; MAX_EVENTS_BYTES];
+        assert_eq!(bound.read_events(|_| Ok(full.clone()))?, full);
         Ok(())
     }
 
@@ -967,7 +1053,7 @@ mod tests {
         let directory = temporary.path().join("system.slice/test.service");
         fs::create_dir_all(&directory)?;
         fs::write(directory.join("cgroup.events"), b"populated 0\n")?;
-        let mut bound = BoundAttemptCgroup::open(
+        let bound = BoundAttemptCgroup::open(
             CgroupRoot::for_test(File::open(temporary.path())?),
             TransientServiceUnitName::from_attempt_id([8; 16])?,
             OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/test")?,

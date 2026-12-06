@@ -33,9 +33,19 @@ mod attempt_evidence;
 mod attempt_records;
 #[cfg(target_os = "linux")]
 mod attempt_registry;
+// Public module reachability keeps this crate-shared helper `pub(crate)` without
+// Clippy's `redundant_pub_crate` lint; it exports nothing.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod evidence_profile;
 #[cfg(target_os = "linux")]
 mod execute;
 mod hardening;
+// Public module reachability keeps this crate-shared helper `pub(crate)` without
+// Clippy's `redundant_pub_crate` lint; it exports nothing.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod hex;
 #[cfg(target_os = "linux")]
 mod image_activator;
 mod kernel_cgroup;
@@ -55,8 +65,6 @@ mod namespace_network;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod network_removal;
-// Public so that its crate-visible readers stay `pub(crate)` without Clippy's
-// `redundant_pub_crate`; it exports nothing.
 #[cfg(target_os = "linux")]
 mod provider_barrier;
 #[cfg(target_os = "linux")]
@@ -92,6 +100,10 @@ mod runtime_signer;
 #[cfg(target_os = "linux")]
 mod staging;
 mod system_bus;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[path = "system_bus/terminal_capture.rs"]
+pub mod terminal_capture;
 // Shared by the tests of several modules. Keeping it public, like the sibling
 // crates' test support modules, avoids suppressing visibility lints.
 #[cfg(all(test, unix))]
@@ -206,6 +218,39 @@ pub(crate) struct LauncherFacts {
     length: u64,
     identity: (u64, u64),
 }
+
+#[cfg(target_os = "linux")]
+impl LauncherFacts {
+    fn matches_executable(&self, file: &std::fs::File) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().is_ok_and(|metadata| {
+            (metadata.dev(), metadata.ino()) == self.identity && metadata.len() == self.length
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunningTimeoutWitness {
+    started_at: std::num::NonZeroU64,
+    checked_at: std::num::NonZeroU64,
+}
+
+#[cfg(target_os = "linux")]
+const QUALIFY_TERMINAL_EVIDENCE: bool =
+    cfg!(feature = "test-support") && option_env!("PIGLOROS_QEMU_TERMINAL_QUALIFICATION").is_some();
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+const TERMINAL_QUALIFICATION_DIRECTORY: &str = "/run/pigloros-terminal-qualification";
+
+#[cfg(target_os = "linux")]
+pub(crate) const ACTIVE_EVIDENCE_PROFILE:
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile = if QUALIFY_TERMINAL_EVIDENCE
+{
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold
+} else {
+    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical
+};
 
 #[cfg(target_os = "linux")]
 /// The root facts a PAI3 record retained at activation.
@@ -440,9 +485,10 @@ pub use kernel_cgroup::{AttemptShutdownDeadlines, AttemptShutdownError};
 pub use system_bus::{
     StopPostObservation, SystemdAttemptUnitAbsenceObservation, SystemdAttemptUnitObservation,
     SystemdJobFailure, SystemdMainExit, SystemdServiceResult, SystemdStartJob,
-    SystemdStopJobCompleted, SystemdTransientUnitTransport, SystemdTransientUnitTransportError,
-    SystemdUnitOutcome, SystemdUnitResultError, SystemdUnitResultObservation, SystemdVerifiedStart,
-    TransientServiceUnitName, TransientServiceUnitNameError,
+    SystemdStopJobCompleted, SystemdStopPostObservation, SystemdTransientUnitTransport,
+    SystemdTransientUnitTransportError, SystemdUnitOutcome, SystemdUnitResultError,
+    SystemdUnitResultObservation, SystemdVerifiedStart, TransientServiceUnitName,
+    TransientServiceUnitNameError,
 };
 #[cfg(target_os = "linux")]
 pub use system_bus::{SystemdAttemptUnitTeardownError, SystemdAttemptUnitTeardownObservation};
@@ -562,7 +608,7 @@ impl SystemdDynamicPropertyKind {
         }
     }
 
-    /// The start commands.
+    /// The final requested systemd properties.
     const fn last_name(self) -> &'static str {
         match self {
             Self::ExecStart => "ExecStart",

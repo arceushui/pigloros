@@ -6,7 +6,9 @@ use std::os::unix::ffi::OsStringExt as _;
 use super::{
     export_files, guest_limits, run_stage, write_export, StageCase, GUEST_BOUNDS, GUEST_LIMITS,
 };
-use crate::packaged_conformance::{describe, release, run_mode, ConformanceError, Mode};
+use crate::packaged_conformance::{
+    describe, release, run_mode, ConformanceError, Mode, SynchronousMode,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -242,8 +244,13 @@ fn the_export_writes_each_file_new_and_private() -> TestResult {
 #[test]
 fn the_first_argument_selects_the_mode() {
     for (first, mode) in [
-        ("stage", Some(Mode::Stage)),
-        ("execute", Some(Mode::Execute)),
+        ("stage", Some(Mode::Synchronous(SynchronousMode::Stage))),
+        ("execute", Some(Mode::Synchronous(SynchronousMode::Execute))),
+        (
+            "recover-endpoints",
+            Some(Mode::Synchronous(SynchronousMode::RecoverEndpoints)),
+        ),
+        ("terminal-i13", Some(Mode::TerminalI13)),
         ("image.raw", None),
         ("Stage", None),
         ("", None),
@@ -252,6 +259,21 @@ fn the_first_argument_selects_the_mode() {
     }
     assert_eq!(Mode::select(&[]), None);
     assert_eq!(Mode::select(&[OsString::from_vec(vec![0xff])]), None);
+}
+
+#[tokio::test]
+async fn the_stdio_witness_refuses_incomplete_fixture_arguments() {
+    let mut report = Vec::new();
+    let outcome = run_mode(
+        arguments(&["terminal-i13"]),
+        io::empty(),
+        &mut report,
+        describe,
+        release,
+    )
+    .await;
+    assert!(matches!(outcome, Err(ConformanceError::Execute(_))));
+    assert!(report.is_empty());
 }
 
 #[tokio::test]
@@ -265,6 +287,22 @@ async fn the_execute_argument_selects_the_execute_mode() {
     )
     .await;
     assert!(matches!(outcome, Err(ConformanceError::ExecuteUsage)));
+}
+
+#[tokio::test]
+async fn endpoint_recovery_rejects_extra_arguments_before_opening_installation() {
+    let outcome = run_mode(
+        arguments(&["recover-endpoints", "unexpected"]),
+        io::empty(),
+        &mut Vec::new(),
+        describe,
+        release,
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Err(ConformanceError::RecoverEndpointsUsage)
+    ));
 }
 
 #[test]

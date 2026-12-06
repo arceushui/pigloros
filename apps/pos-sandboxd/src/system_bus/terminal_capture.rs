@@ -1,0 +1,601 @@
+//! Read-only observations that bracket the original cgroup's terminal snapshot.
+
+use std::fs::File;
+use std::future::Future;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pos_reference::sandbox_provider_protocol::WATCHDOG_GRACE_NS;
+use tokio::time::timeout_at;
+
+use crate::{
+    AdmittedAttempt, AttemptCgroupError, AttemptCleanupDeadlines, AttemptLimitEventSnapshot,
+    BoundAttemptCgroup, CleanupBudget, KernelIdentity, KernelObservationError, LauncherFacts,
+    MainProcess, ObservedUnit, ReleaseOutcome, SystemdStopPostObservation,
+    SystemdTransientUnitTransport, SystemdUnitResultError, SystemdVerifiedStart, UnitCgroup,
+    WorkUsage,
+};
+
+const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
+const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
+
+/// The cleanup schedule starts at the first post-release stop request,
+/// enforcement expiry while awaiting the helper, or capture handoff. The
+/// lifecycle keeps it until teardown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TerminalDeadlines {
+    anchor: Instant,
+    cleanup: AttemptCleanupDeadlines,
+    terminal_ceiling: Instant,
+}
+
+impl TerminalDeadlines {
+    pub(crate) fn bounded(anchor: Instant, budget: CleanupBudget, ceiling: Instant) -> Self {
+        Self {
+            anchor,
+            cleanup: budget.deadlines(anchor.into()),
+            terminal_ceiling: ceiling,
+        }
+    }
+
+    pub(crate) fn helper_cutoff(self) -> Option<Instant> {
+        let cutoff = self.latest_terminal_time();
+        let grace = self.cleanup.shutdown().grace().into_std();
+        [
+            cutoff.saturating_duration_since(self.anchor),
+            grace.saturating_duration_since(cutoff),
+        ]
+        .into_iter()
+        .all(|gap| !gap.is_zero())
+        .then_some(cutoff)
+    }
+
+    pub(crate) fn capture_cutoff(self, started: Instant) -> Option<Instant> {
+        let budget_cutoff = started
+            .checked_add(TERMINAL_CAPTURE_BUDGET)
+            .unwrap_or(started);
+        let cutoff = budget_cutoff.min(self.latest_terminal_time());
+        (started < cutoff && cutoff < self.cleanup.shutdown().grace().into_std()).then_some(cutoff)
+    }
+
+    pub(crate) fn handoff_cutoff(self, start: Instant, earlier: Instant) -> Instant {
+        self.half_grace_after(start)
+            .min(earlier)
+            .min(self.terminal_ceiling)
+    }
+
+    pub(crate) fn abort_cutoff(self, start: Instant, earlier: Instant) -> Instant {
+        self.half_grace_after(start).min(earlier)
+    }
+
+    pub(crate) const fn cleanup(self) -> AttemptCleanupDeadlines {
+        self.cleanup
+    }
+
+    fn half_grace_after(self, start: Instant) -> Instant {
+        start
+            + self
+                .cleanup
+                .shutdown()
+                .grace()
+                .into_std()
+                .saturating_duration_since(start)
+                / 2
+    }
+
+    fn latest_terminal_time(self) -> Instant {
+        self.half_grace_after(self.anchor)
+            .min(self.terminal_ceiling)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TerminalCaptureError {
+    #[error("terminal capture is missing the released invocation or its original cgroup")]
+    ReleasedInvocation,
+    #[error("the stop-post helper, state or service result changed during terminal capture")]
+    Changed,
+    #[error("terminal capture reached its deadline")]
+    Deadline,
+    #[error("the terminal capture observer stopped unexpectedly")]
+    Observer(#[source] tokio::task::JoinError),
+    #[error("the retained /work handle could not be duplicated")]
+    RetainWork(#[source] std::io::Error),
+    #[error("the terminal capture time could not be represented")]
+    Clock(#[source] std::io::Error),
+    #[error("the Local proxy failed before terminal capture took custody")]
+    ProxyFailed,
+    #[error("the released timeout has no complete manager proof")]
+    TimeoutProof,
+    #[error(transparent)]
+    Local(#[from] crate::ServeError),
+    #[error(transparent)]
+    Settled(#[from] crate::TerminalServiceError),
+    #[error(transparent)]
+    Unpin(#[from] crate::SystemdTransientUnitTransportError),
+    #[error(transparent)]
+    Manager(#[from] SystemdUnitResultError),
+    #[error(transparent)]
+    Process(#[from] KernelObservationError),
+    #[error(transparent)]
+    Cgroup(#[from] AttemptCgroupError),
+}
+
+pub(crate) struct VerifiedTerminalHelper {
+    manager: SystemdTransientUnitTransport,
+    started: SystemdVerifiedStart,
+    invocation: [u8; 16],
+    observation: SystemdStopPostObservation,
+    kernel: Arc<TerminalKernel>,
+}
+
+struct TerminalKernel {
+    launcher: LauncherFacts,
+    helper: MainProcess,
+    cgroup: BoundAttemptCgroup,
+    work: Option<File>,
+}
+
+impl VerifiedTerminalHelper {
+    pub(crate) async fn capture(
+        self,
+        cutoff: Instant,
+    ) -> Result<TerminalSnapshot, TerminalCaptureError> {
+        let observation = self.observation;
+        let (terminal, work_after) =
+            read_terminal_events(Arc::clone(&self.kernel), observation, cutoff).await?;
+        self.recheck(cutoff).await?;
+        let checked_at = checked_from(crate::launcher::clock::monotonic_ns());
+        let kernel = self.kernel;
+        let verified = Arc::clone(&kernel);
+        let checked = kernel_read(cutoff, move || verified.check(observation)).await;
+        checked.and(checked_at).map(|checked_at| TerminalSnapshot {
+            terminal,
+            work_after,
+            observation,
+            checked_at,
+            kernel,
+        })
+    }
+
+    async fn recheck(&self, cutoff: Instant) -> Result<(), TerminalCaptureError> {
+        let observed = by(
+            cutoff,
+            self.manager.read_stop_post(&self.started, self.invocation),
+        )
+        .await??;
+        if observed == Some(self.observation) {
+            Ok(())
+        } else {
+            Err(TerminalCaptureError::Changed)
+        }
+    }
+}
+
+impl TerminalKernel {
+    fn check(&self, observation: SystemdStopPostObservation) -> Result<(), TerminalCaptureError> {
+        self.cgroup.require_sole_process(observation.control_pid)?;
+        self.helper.verify_helper_executable(&self.launcher)?;
+        Ok(())
+    }
+}
+
+/// The readings may be used only after the lifecycle observes helper retirement.
+pub(crate) struct TerminalSnapshot {
+    terminal: AttemptLimitEventSnapshot,
+    work_after: Option<WorkUsage>,
+    observation: SystemdStopPostObservation,
+    checked_at: NonZeroU64,
+    kernel: Arc<TerminalKernel>,
+}
+
+impl TerminalSnapshot {
+    /// Retire only the process proved by the final observation. This method
+    /// signals synchronously so a discarded observer can never signal a helper.
+    pub(crate) async fn retire(
+        self,
+        cutoff: Instant,
+    ) -> Result<RetiredTerminalSnapshot, TerminalCaptureError> {
+        if Instant::now() >= cutoff {
+            return Err(TerminalCaptureError::Deadline);
+        }
+        self.kernel.helper.retire_helper()?;
+        let waited = by(cutoff, async {
+            self.kernel
+                .helper
+                .wait_for_helper_exit()
+                .await
+                .map(|()| Instant::now())
+        })
+        .await;
+        waited
+            .and_then(|retired_at| retired_at.map_err(Into::into))
+            .map(|retired_at| RetiredTerminalSnapshot {
+                terminal: self.terminal,
+                work_after: self.work_after,
+                stop_post: self.observation,
+                checked_at: self.checked_at,
+                retired_at,
+            })
+    }
+}
+
+pub(crate) struct RetiredTerminalSnapshot {
+    pub(crate) terminal: AttemptLimitEventSnapshot,
+    pub(crate) work_after: Option<WorkUsage>,
+    pub(crate) stop_post: SystemdStopPostObservation,
+    pub(crate) checked_at: NonZeroU64,
+    pub(crate) retired_at: Instant,
+}
+
+pub(crate) async fn prove_empty(
+    original: &BoundAttemptCgroup,
+    cutoff: Instant,
+) -> Result<(), TerminalCaptureError> {
+    prove_retained_empty(
+        original.retain_for_observation().map_err(Into::into),
+        cutoff,
+    )
+    .await
+}
+
+async fn prove_retained_empty(
+    retained: Result<BoundAttemptCgroup, TerminalCaptureError>,
+    cutoff: Instant,
+) -> Result<(), TerminalCaptureError> {
+    by(cutoff, poll_empty(retained?, cutoff)).await?
+}
+
+async fn poll_empty(
+    mut cgroup: BoundAttemptCgroup,
+    cutoff: Instant,
+) -> Result<(), TerminalCaptureError> {
+    loop {
+        let (observed, empty) = kernel_read(cutoff, move || {
+            let empty = cgroup.is_empty_except(None)?;
+            Ok((cgroup, empty))
+        })
+        .await?;
+        if empty {
+            return Ok(());
+        }
+        cgroup = observed;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn read_terminal_events(
+    kernel: Arc<TerminalKernel>,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<(AttemptLimitEventSnapshot, Option<WorkUsage>), TerminalCaptureError> {
+    kernel_read(cutoff, move || {
+        kernel.helper.verify_helper_executable(&kernel.launcher)?;
+        let (terminal, work_after) = kernel
+            .cgroup
+            .capture_terminal_events(observation.control_pid, || {
+                kernel.work.as_ref().map(WorkUsage::observe).transpose()
+            })?;
+        Ok((terminal, work_after?))
+    })
+    .await
+}
+
+fn checked_from(clock: std::io::Result<u64>) -> Result<NonZeroU64, TerminalCaptureError> {
+    clock
+        .and_then(|time| {
+            NonZeroU64::new(time).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+        })
+        .map_err(TerminalCaptureError::Clock)
+}
+
+impl SystemdTransientUnitTransport {
+    /// Observe payload exit and prove the configured stop-post helper is the
+    /// sole live process of this released invocation's original cgroup.
+    pub(crate) async fn terminal_helper(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+        attempt: &AdmittedAttempt,
+        release: &ReleaseOutcome,
+        cutoff: Instant,
+    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
+        let (released, invocation) =
+            verify_release(started, cgroup, attempt, cgroup.identity(), release)?;
+        let Some(observation) = self
+            .exited_stop_post(started, released, invocation, cutoff)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let kernel = open_helper_kernel(cgroup, released, attempt, observation, cutoff).await?;
+        let verified = VerifiedTerminalHelper {
+            manager: self.clone(),
+            started: started.clone(),
+            invocation,
+            observation,
+            kernel,
+        };
+        let rechecked = verified.recheck(cutoff).await;
+        rechecked.map(|()| Some(verified))
+    }
+
+    async fn exited_stop_post(
+        &self,
+        started: &SystemdVerifiedStart,
+        released: &ObservedUnit,
+        invocation: [u8; 16],
+        cutoff: Instant,
+    ) -> Result<Option<SystemdStopPostObservation>, TerminalCaptureError> {
+        if !released.main_has_exited()? {
+            return Ok(None);
+        }
+        let stop_post = by(cutoff, self.read_stop_post(started, invocation)).await?;
+        stop_post
+            .or_else(|error| {
+                matches!(error, SystemdUnitResultError::MissingStopPostControlPid)
+                    .then_some(None)
+                    .ok_or(error)
+            })
+            .map_err(Into::into)
+    }
+}
+
+fn verify_release<'a>(
+    started: &SystemdVerifiedStart,
+    cgroup: &BoundAttemptCgroup,
+    attempt: &AdmittedAttempt,
+    identity: (u64, u64),
+    release: &'a ReleaseOutcome,
+) -> Result<(&'a ObservedUnit, [u8; 16]), TerminalCaptureError> {
+    let released = release
+        .released_observation()
+        .ok_or(TerminalCaptureError::ReleasedInvocation)?;
+    let invocation = released.observation().invocation_id();
+    if same_invocation(released, cgroup, identity, started, attempt)? {
+        Ok((released, invocation))
+    } else {
+        Err(TerminalCaptureError::ReleasedInvocation)
+    }
+}
+
+fn same_invocation(
+    released: &ObservedUnit,
+    cgroup: &BoundAttemptCgroup,
+    (device, inode): (u64, u64),
+    started: &SystemdVerifiedStart,
+    attempt: &AdmittedAttempt,
+) -> Result<bool, TerminalCaptureError> {
+    let original = released.observation();
+    Ok(Some(original.invocation_id()) == cgroup.invocation_id()
+        && original.cgroup() == KernelIdentity::of(device, inode)?
+        && started.unit_name() == attempt.unit_name())
+}
+
+async fn open_helper_kernel(
+    cgroup: &BoundAttemptCgroup,
+    released: &ObservedUnit,
+    attempt: &AdmittedAttempt,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<Arc<TerminalKernel>, TerminalCaptureError> {
+    loop {
+        let opened = open_helper_once(cgroup, released, attempt, observation, cutoff).await;
+        match opened {
+            Err(TerminalCaptureError::Process(KernelObservationError::Executable)) => {
+                by(cutoff, tokio::time::sleep(HELPER_EXEC_POLL)).await?;
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn open_helper_once(
+    cgroup: &BoundAttemptCgroup,
+    released: &ObservedUnit,
+    attempt: &AdmittedAttempt,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<Arc<TerminalKernel>, TerminalCaptureError> {
+    open_retained(
+        cgroup.retain_for_observation().map_err(Into::into),
+        retain_work(released.work(), File::try_clone),
+        attempt.launcher().clone(),
+        observation,
+        cutoff,
+    )
+    .await
+}
+
+fn retain_work(
+    work: Option<&File>,
+    clone: impl Fn(&File) -> std::io::Result<File>,
+) -> Result<Option<File>, TerminalCaptureError> {
+    work.map(clone)
+        .transpose()
+        .map_err(TerminalCaptureError::RetainWork)
+}
+
+async fn open_retained(
+    cgroup: Result<BoundAttemptCgroup, TerminalCaptureError>,
+    work: Result<Option<File>, TerminalCaptureError>,
+    launcher: LauncherFacts,
+    observation: SystemdStopPostObservation,
+    cutoff: Instant,
+) -> Result<Arc<TerminalKernel>, TerminalCaptureError> {
+    let (cgroup, work) = (cgroup?, work?);
+    kernel_read(cutoff, move || {
+        let helper = MainProcess::open_terminal_helper(observation.control_pid, &launcher)?;
+        cgroup.require_sole_process(observation.control_pid)?;
+        Ok(Arc::new(TerminalKernel {
+            launcher,
+            helper,
+            cgroup,
+            work,
+        }))
+    })
+    .await
+}
+
+async fn kernel_read<T: Send + 'static>(
+    cutoff: Instant,
+    read: impl FnOnce() -> Result<T, TerminalCaptureError> + Send + 'static,
+) -> Result<T, TerminalCaptureError> {
+    by(cutoff, tokio::task::spawn_blocking(read))
+        .await?
+        .map_err(TerminalCaptureError::Observer)?
+}
+
+fn before(now: Instant, cutoff: Instant) -> bool {
+    now < cutoff
+}
+
+pub(crate) async fn by<T>(
+    cutoff: Instant,
+    future: impl Future<Output = T>,
+) -> Result<T, TerminalCaptureError> {
+    let value = timeout_at(cutoff.into(), future)
+        .await
+        .map_err(|_| TerminalCaptureError::Deadline)?;
+    if before(Instant::now(), cutoff) {
+        Ok(value)
+    } else {
+        Err(TerminalCaptureError::Deadline)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "terminal_capture/tests.rs"]
+pub mod custody_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use std::time::Duration;
+
+    #[test]
+    fn a_deadline_is_met_only_strictly_before_the_cutoff() {
+        let earlier = Instant::now() + Duration::from_secs(1);
+        let cutoff = earlier + Duration::from_nanos(1);
+        let later = cutoff + Duration::from_nanos(1);
+        assert!(before(earlier, cutoff));
+        assert!(!before(cutoff, cutoff));
+        assert!(!before(later, cutoff));
+    }
+
+    #[test]
+    fn a_capture_cannot_start_when_its_cutoff_reaches_the_grace() -> crate::test_fixtures::TestResult
+    {
+        let at = Duration::from_nanos;
+        let budget = CleanupBudget::new(at(0), at(1), at(2), at(3), at(4))?;
+        let started = Instant::now();
+        let anchor = started + Duration::from_millis(1);
+        let deadlines = TerminalDeadlines::bounded(anchor, budget, anchor + Duration::from_secs(9));
+        assert_eq!(deadlines.helper_cutoff(), None);
+        assert_eq!(deadlines.capture_cutoff(started), None);
+        Ok(())
+    }
+
+    #[test]
+    fn helper_and_capture_deadlines_respect_grace_and_absolute_ceiling(
+    ) -> crate::test_fixtures::TestResult {
+        let at = Duration::from_nanos;
+        let budget = CleanupBudget::new(at(81), at(90), at(110), at(120), at(150))?;
+        let anchor = Instant::now() + Duration::from_secs(1);
+        let deadlines = TerminalDeadlines::bounded(anchor, budget, anchor + at(200));
+        let grace_cutoff = anchor + at(40);
+        assert_eq!(deadlines.helper_cutoff(), Some(grace_cutoff));
+        assert_eq!(deadlines.capture_cutoff(anchor), Some(grace_cutoff));
+
+        let milliseconds = Duration::from_millis;
+        let qualified_budget = CleanupBudget::new(
+            milliseconds(4_000),
+            milliseconds(4_250),
+            milliseconds(4_500),
+            milliseconds(4_750),
+            milliseconds(5_000),
+        )?;
+        let qualified_deadlines =
+            TerminalDeadlines::bounded(anchor, qualified_budget, anchor + Duration::from_secs(9));
+        assert_eq!(
+            qualified_deadlines.helper_cutoff(),
+            Some(anchor + Duration::from_secs(2))
+        );
+        assert_eq!(
+            qualified_deadlines.capture_cutoff(anchor + Duration::from_millis(500)),
+            Some(anchor + Duration::from_millis(1_500))
+        );
+
+        let runtime_deadlines =
+            TerminalDeadlines::bounded(anchor, qualified_budget, anchor + Duration::from_secs(1));
+        assert_eq!(
+            runtime_deadlines.helper_cutoff(),
+            Some(anchor + Duration::from_secs(1))
+        );
+        assert_eq!(
+            runtime_deadlines.capture_cutoff(anchor + Duration::from_millis(25)),
+            Some(anchor + Duration::from_secs(1))
+        );
+        assert_eq!(
+            runtime_deadlines.capture_cutoff(anchor + Duration::from_millis(950)),
+            Some(anchor + Duration::from_secs(1))
+        );
+        assert_eq!(
+            runtime_deadlines.capture_cutoff(anchor + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            runtime_deadlines.handoff_cutoff(
+                anchor + Duration::from_millis(950),
+                anchor + Duration::from_secs(2),
+            ),
+            anchor + Duration::from_secs(1)
+        );
+        assert_eq!(
+            deadlines.handoff_cutoff(anchor + at(39), anchor + at(81)),
+            anchor + at(60)
+        );
+        assert_eq!(
+            deadlines.handoff_cutoff(anchor + at(39), anchor + at(50)),
+            anchor + at(50)
+        );
+        assert_eq!(
+            runtime_deadlines.abort_cutoff(
+                anchor + Duration::from_millis(950),
+                anchor + Duration::from_secs(3),
+            ),
+            anchor + Duration::from_millis(2_475)
+        );
+        assert_eq!(
+            runtime_deadlines.abort_cutoff(
+                anchor + Duration::from_millis(950),
+                anchor + Duration::from_secs(1)
+            ),
+            anchor + Duration::from_secs(1)
+        );
+        assert_eq!(
+            deadlines.cleanup().shutdown().grace().into_std(),
+            anchor + at(81)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn evidence_must_arrive_strictly_before_the_capture_cutoff() {
+        let future = Instant::now() + Duration::from_secs(1);
+        assert!(matches!(by(future, ready(42)).await, Ok(42)));
+        let present = Instant::now();
+        assert!(matches!(
+            by(present, ready(42)).await,
+            Err(TerminalCaptureError::Deadline)
+        ));
+        assert!(matches!(
+            by(present, pending::<()>()).await,
+            Err(TerminalCaptureError::Deadline)
+        ));
+    }
+}

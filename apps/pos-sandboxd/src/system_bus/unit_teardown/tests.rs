@@ -82,6 +82,16 @@ pub(super) mod cases {
         activity: Option<String>,
         /// The service's reported `MainPID`.
         main_pid: u32,
+        /// The unit's `SubState`.
+        phase: String,
+        /// Whether the manager refuses `KillUnit`.
+        kill_denied: bool,
+        /// How many `KillUnit` calls leave the cgroup populated, as a stop-post
+        /// helper started after the first kill does.
+        resisted_kills: u32,
+        /// The `ActiveState` and `SubState` the unit takes once it is stopped:
+        /// the main process died and a stop-post helper holds the unit.
+        after_stop: Option<(String, String)>,
     }
 
     struct Manager {
@@ -111,11 +121,14 @@ pub(super) mod cases {
             mode: String,
             #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         ) -> fdo::Result<OwnedObjectPath> {
-            self.state
-                .lock()
-                .map_err(failed)?
-                .calls
-                .push(Call::Stop(name.clone(), mode));
+            {
+                let mut state = self.state.lock().map_err(failed)?;
+                state.calls.push(Call::Stop(name.clone(), mode));
+                if let Some((activity, phase)) = state.after_stop.take() {
+                    state.activity = Some(activity);
+                    state.phase = phase;
+                }
+            }
             if matches!(self.stop, Stop::Empty) {
                 fs::write(self.directory.join("cgroup.events"), b"populated 0\n")
                     .map_err(failed)?;
@@ -134,6 +147,15 @@ pub(super) mod cases {
                 .map_err(failed)?
                 .calls
                 .push(Call::Kill(name, whom, signal));
+            let mut state = self.state.lock().map_err(failed)?;
+            if state.kill_denied {
+                return Err(fdo::Error::AccessDenied("kill denied".to_owned()));
+            }
+            if state.resisted_kills > 0 {
+                state.resisted_kills -= 1;
+                return Ok(());
+            }
+            drop(state);
             fs::write(self.directory.join("cgroup.events"), b"populated 0\n").map_err(failed)
         }
 
@@ -268,6 +290,11 @@ pub(super) mod cases {
                 .clone()
                 .ok_or_else(|| fdo::Error::AccessDenied("ActiveState denied".to_owned()))
         }
+
+        #[zbus(property, name = "SubState")]
+        fn sub_state(&self) -> fdo::Result<String> {
+            Ok(self.0.lock().map_err(failed)?.phase.clone())
+        }
     }
 
     fn failed(error: impl std::fmt::Display) -> fdo::Error {
@@ -353,6 +380,10 @@ pub(super) mod cases {
                 control_groups: VecDeque::from(["/attempt".to_owned()]),
                 activity: Some("active".to_owned()),
                 main_pid: 0,
+                phase: "running".to_owned(),
+                kill_denied: false,
+                resisted_kills: 0,
+                after_stop: None,
             }));
             let manager = Manager {
                 state: Arc::clone(&state),
@@ -447,6 +478,77 @@ pub(super) mod cases {
             ]
         );
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_stopped_unit_is_reported() -> TestResult {
+        let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
+        let mut line = Vec::new();
+        super::super::report_stopped(&mut line, &unit, &Ok::<(), ()>(()));
+        assert_eq!(
+            String::from_utf8(line)?,
+            format!("stopped surviving attempt unit {}\n", unit.as_str())
+        );
+        let mut none = Vec::new();
+        super::super::report_stopped(&mut none, &unit, &Err::<(), _>("not stopped"));
+        assert!(none.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_holding_the_unit_after_the_stop_is_retired_within_the_grace() -> TestResult {
+        let fixture = Fixture::new(5, Stop::LeavesPopulated, Reset::Unload).await?;
+        hold(&fixture, "active", "running")?;
+        fixture
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .after_stop = Some(("deactivating".to_owned(), "stop-post".to_owned()));
+        let (shutdown, deadline) = budgets()?;
+        let started = Instant::now();
+        let listed = OwnedObjectPath::try_from(UNIT_PATH)?;
+        let root = CgroupRoot::for_test(File::open(fixture.cgroups.path())?);
+        fixture
+            .transport
+            .stop_listed_with_root(&fixture.unit, &listed, Ok(root), (shutdown, deadline))
+            .await?;
+        assert!(Instant::now() < started + Duration::from_millis(90));
+        let name = fixture.unit.as_str().to_owned();
+        let calls = &fixture.state.lock().map_err(|_| "poisoned fixture")?.calls;
+        let stop = calls
+            .iter()
+            .position(|call| matches!(call, Call::Stop(..)))
+            .ok_or("the unit was not stopped")?;
+        let kill = calls
+            .iter()
+            .position(|call| *call == Call::Kill(name.clone(), "all".to_owned(), 9))
+            .ok_or("the held unit was not killed")?;
+        assert!(stop < kill);
+        assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_started_by_the_first_kill_is_killed_again() -> TestResult {
+        let mut fixture = Fixture::new(2, Stop::LeavesPopulated, Reset::Unload).await?;
+        fixture
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .resisted_kills = 1;
+        let (shutdown, deadline) = budgets()?;
+        fixture
+            .transport
+            .stop_attempt_unit(&mut fixture.bound, shutdown, deadline)
+            .await?;
+        let name = fixture.unit.as_str().to_owned();
+        let calls = &fixture.state.lock().map_err(|_| "poisoned fixture")?.calls;
+        let kills = calls
+            .iter()
+            .filter(|call| **call == Call::Kill(name.clone(), "all".to_owned(), 9))
+            .count();
+        assert_eq!(kills, 2);
         Ok(())
     }
 
@@ -941,6 +1043,92 @@ pub(super) mod cases {
                 Call::Get(name),
             ]
         );
+        Ok(())
+    }
+
+    fn hold(fixture: &Fixture, activity: &str, phase: &str) -> TestResult {
+        let mut state = fixture.state.lock().map_err(|_| "poisoned fixture")?;
+        state.activity = Some(activity.to_owned());
+        state.phase = phase.to_owned();
+        drop(state);
+        Ok(())
+    }
+
+    async fn retire(fixture: &Fixture) -> TestResult<Option<bool>> {
+        let (shutdown, _) = budgets()?;
+        let listed = OwnedObjectPath::try_from(UNIT_PATH)?;
+        let retired = fixture
+            .transport
+            .retire_held_unit(&fixture.unit, &listed, &fixture.bound, shutdown)
+            .await;
+        Ok(retired)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listed_unit_already_held_in_stop_post_is_killed_and_stopped() -> TestResult {
+        let fixture = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        hold(&fixture, "deactivating", "stop-post")?;
+        let (shutdown, deadline) = budgets()?;
+        let listed = OwnedObjectPath::try_from(UNIT_PATH)?;
+        let root = CgroupRoot::for_test(File::open(fixture.cgroups.path())?);
+        fixture
+            .transport
+            .stop_listed_with_root(&fixture.unit, &listed, Ok(root), (shutdown, deadline))
+            .await?;
+        let name = fixture.unit.as_str().to_owned();
+        let calls = &fixture.state.lock().map_err(|_| "poisoned fixture")?.calls;
+        let kill = calls
+            .iter()
+            .position(|call| *call == Call::Kill(name.clone(), "all".to_owned(), 9))
+            .ok_or("the held unit was not killed")?;
+        assert!(calls.iter().any(|call| matches!(call, Call::Stop(..))));
+        assert!(kill < calls.len());
+        assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"1");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_is_reported_only_when_both_kills_are_acknowledged() -> TestResult {
+        let fixture = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        hold(&fixture, "deactivating", "stop-post")?;
+        assert_eq!(retire(&fixture).await?, Some(true));
+
+        let denied = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        hold(&denied, "deactivating", "stop-post")?;
+        denied
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .kill_denied = true;
+        assert_eq!(retire(&denied).await?, Some(false));
+        assert_eq!(fs::read(denied.directory.join("cgroup.kill"))?, b"1");
+
+        let unwritable = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        hold(&unwritable, "deactivating", "stop-post")?;
+        fs::remove_file(unwritable.directory.join("cgroup.kill"))?;
+        assert_eq!(retire(&unwritable).await?, Some(false));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_deactivating_stop_post_unit_is_retired() -> TestResult {
+        for (activity, phase) in [
+            ("active", "running"),
+            ("active", "stop-post"),
+            ("deactivating", "stop-sigterm"),
+        ] {
+            let fixture = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+            hold(&fixture, activity, phase)?;
+            assert_eq!(retire(&fixture).await?, None);
+            assert_eq!(fixture.calls().count()?, 0);
+        }
+        let unreadable = Fixture::new(5, Stop::Empty, Reset::Unload).await?;
+        unreadable
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .activity = None;
+        assert_eq!(retire(&unreadable).await?, None);
         Ok(())
     }
 

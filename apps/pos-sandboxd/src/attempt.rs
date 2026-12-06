@@ -379,6 +379,12 @@ impl AdmittedAttempt {
             })
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_launcher(mut self, launcher: LauncherFacts) -> Self {
+        self.launcher = launcher;
+        self
+    }
+
     /// The same facts with an input transfer the clock could not time.
     #[cfg(all(test, unix))]
     pub(crate) fn without_input_record(mut self) -> Self {

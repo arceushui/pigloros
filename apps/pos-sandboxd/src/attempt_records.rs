@@ -23,13 +23,14 @@
 //! [`TerminationFacts::classify`]: pos_reference::sandbox_provider_protocol::TerminationFacts::classify
 
 use pos_reference::sandbox_provider_protocol::{
-    attempt_watchdog_deadline, AttemptProgressCode, BarrierFailure, CgroupSources, CleanupRecord,
-    CleanupResult, EndingCode, KernelObservationEvidence, KernelObservationEvidenceFields,
-    KernelObservationStatus, LaunchFailure, LocalNetworkRecord, RequestedConfigurationEvidence,
-    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus, RuntimeTimeoutProof,
-    SandboxExecutionMode, SandboxProviderProtocolError, ServiceFacts, ServiceResultCode,
-    StartJobResult, TerminalClassification, TerminationEvidence, TerminationEvidenceFields,
-    TransferRecord, UnitIdentity, WorkMountFacts, WorkStatfsFacts,
+    attempt_watchdog_deadline, AttemptEvidenceProfile, AttemptProgressCode, BarrierFailure,
+    CgroupSources, CleanupRecord, CleanupResult, EndingCode, KernelObservationEvidence,
+    KernelObservationEvidenceFields, KernelObservationStatus, LaunchFailure, LocalNetworkRecord,
+    RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
+    RequestedConfigurationStatus, RuntimeTimeoutProof, SandboxExecutionMode,
+    SandboxProviderProtocolError, ServiceFacts, ServiceResultCode, StartJobResult,
+    TerminalClassification, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
+    UnitIdentity, WorkMountFacts, WorkStatfsFacts,
 };
 
 use crate::{
@@ -38,6 +39,11 @@ use crate::{
     RequestedConfiguration, ResourceEvidence, SystemdUnitResultObservation, UnitState,
     UnverifiedStart,
 };
+
+#[cfg(feature = "test-support")]
+mod qualification_artifact;
+mod qualified;
+use qualified::VerifiedQualification;
 
 /// ELM1 limit IDs the records read (ADR-069 §8).
 const WATCHDOG_LIMIT: u8 = 4;
@@ -58,11 +64,16 @@ const SOURCES: [AttemptLimitEventSource; 4] = [
 pub struct AttemptAdmission {
     grant: IssuedGrant,
     input: Option<TransferRecord>,
+    profile: AttemptEvidenceProfile,
 }
 
 impl AttemptAdmission {
     pub(crate) const fn new(grant: IssuedGrant, input: Option<TransferRecord>) -> Self {
-        Self { grant, input }
+        Self {
+            grant,
+            input,
+            profile: crate::ACTIVE_EVIDENCE_PROFILE,
+        }
     }
 
     /// The AGR1 the attempt was admitted under, with its admitted facts.
@@ -95,6 +106,8 @@ pub struct AttemptRecords {
     observed: KernelObservationEvidence,
     termination: TerminationEvidence,
     classification: TerminalClassification,
+    profile: AttemptEvidenceProfile,
+    qualification: Option<Box<VerifiedQualification>>,
 }
 
 impl AttemptRecords {
@@ -129,7 +142,11 @@ impl AttemptRecords {
     /// digest and the recomputed terminal code. `transfer` is `None` when a
     /// time of the output transfer could not be read: a provider fault
     /// ([`EvidenceFault::Clock`], R9 Amendment 1 change F).
-    fn successor(&self, transfer: Option<TransferRecord>) -> Result<Self, EvidenceFault> {
+    fn successor(
+        &self,
+        transfer: Option<TransferRecord>,
+        grant: &IssuedGrant,
+    ) -> Result<Self, EvidenceFault> {
         let transfer = self.reissued_transfer(transfer)?;
         let stored = self.termination.fields();
         // The transfer carries the retained output and starts after the
@@ -148,8 +165,25 @@ impl AttemptRecords {
             self.requested.clone(),
             self.observed.clone(),
             fields,
-            self.termination.runtime_timeout(),
+            EvidenceFormat {
+                profile: self.profile,
+                timeout: self.termination.runtime_timeout(),
+            },
         )
+        .and_then(|records| self.verify_successor(records, grant))
+    }
+
+    fn verify_successor(
+        &self,
+        mut records: Self,
+        grant: &IssuedGrant,
+    ) -> Result<Self, EvidenceFault> {
+        records.qualification = self
+            .qualification
+            .as_deref()
+            .map(|previous| previous.successor(&records, grant).map(Box::new))
+            .transpose()?;
+        Ok(records)
     }
 
     /// The output transfer a re-issue records: refused
@@ -214,21 +248,43 @@ fn classified(
     requested: RequestedConfigurationEvidence,
     observed: KernelObservationEvidence,
     mut fields: TerminationEvidenceFields,
-    proof: Option<RuntimeTimeoutProof>,
+    format: EvidenceFormat,
 ) -> Result<AttemptRecords, EvidenceFault> {
-    TerminationEvidence::new_systemd(&fields, proof)
+    format
+        .encode(&fields)
         .map(|draft| draft.facts(&requested, &observed).classify())
         .and_then(|classification| {
             fields.contradiction = classification.contradiction();
             fields.terminal_code = classification.code();
-            TerminationEvidence::new_systemd(&fields, proof).map(|termination| AttemptRecords {
+            format.encode(&fields).map(|termination| AttemptRecords {
                 requested,
                 observed,
                 termination,
                 classification,
+                profile: format.profile,
+                qualification: None,
             })
         })
         .map_err(EvidenceFault::from)
+}
+
+#[derive(Clone, Copy)]
+struct EvidenceFormat {
+    profile: AttemptEvidenceProfile,
+    timeout: Option<RuntimeTimeoutProof>,
+}
+
+impl EvidenceFormat {
+    fn encode(
+        &self,
+        fields: &TerminationEvidenceFields,
+    ) -> Result<TerminationEvidence, SandboxProviderProtocolError> {
+        crate::evidence_profile::choose(
+            self.profile,
+            || TerminationEvidence::new(fields),
+            || TerminationEvidence::new_systemd(fields, self.timeout),
+        )
+    }
 }
 
 /// Why no terminal records exist for an ended attempt.
@@ -400,18 +456,20 @@ impl<S: RequestedConfiguration> Start<'_, S> {
         &self,
         attempt_id: [u8; 16],
         agr1_digest: [u8; 32],
+        profile: AttemptEvidenceProfile,
     ) -> Result<RequestedConfigurationEvidence, EvidenceFault> {
         match self {
-            Self::NotRequested => {
-                RequestedConfigurationEvidence::new_systemd(&RequestedConfigurationEvidenceFields {
+            Self::NotRequested => crate::evidence_profile::requested_configuration(
+                &RequestedConfigurationEvidenceFields {
                     attempt_id,
                     agr1_digest,
                     status: RequestedConfigurationStatus::NotRequested,
                     requested: None,
                     readback: None,
-                })
-                .map_err(EvidenceFault::from)
-            }
+                },
+                profile,
+            )
+            .map_err(EvidenceFault::from),
             Self::Verified(started) => started
                 .requested_configuration_evidence(attempt_id, agr1_digest)
                 .map_err(EvidenceFault::from),
@@ -424,6 +482,7 @@ impl<S: RequestedConfiguration> Start<'_, S> {
                             agr1_digest,
                             start.requested(),
                             start.observed().readback.as_deref(),
+                            profile,
                         )
                         .map_err(EvidenceFault::from)
                     })
@@ -545,7 +604,8 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         let grant = admission.grant();
         let (attempt_id, agr1_digest) = (self.attempt_id(), grant.digest());
         let reached = Reached::of(self.progress());
-        let requested = reached.start.evidence(attempt_id, agr1_digest)?;
+        let profile = admission.profile;
+        let requested = reached.start.evidence(attempt_id, agr1_digest, profile)?;
         observation_evidence(
             reached.evidence,
             attempt_id,
@@ -554,8 +614,8 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         )
         .and_then(|observed| {
             let fields = self.termination_fields(&reached, observed.digest())?;
-            let proof = runtime_timeout_proof(reached.evidence, &fields);
-            classified(requested, observed, fields, proof)
+            evidence_format(profile, &reached, &fields)
+                .and_then(|format| classified(requested, observed, fields, format))
         })
     }
 
@@ -656,6 +716,30 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
             finished_at,
         })
     }
+}
+
+fn evidence_format<S>(
+    profile: AttemptEvidenceProfile,
+    reached: &Reached<'_, S>,
+    fields: &TerminationEvidenceFields,
+) -> Result<EvidenceFormat, EvidenceFault> {
+    let terminal = reached.evidence.and_then(ResourceEvidence::terminal);
+    let qualified = reached
+        .evidence
+        .and_then(ResourceEvidence::terminal_deadlines)
+        .is_some();
+    if reached.progress == AttemptProgressCode::Released
+        && (qualified != (profile == AttemptEvidenceProfile::SystemdTerminalHold)
+            || (qualified && terminal.is_none()))
+    {
+        return Err(EvidenceFault::Unrepresentable);
+    }
+    Ok(EvidenceFormat {
+        profile,
+        timeout: terminal
+            .and_then(crate::TerminalResources::timeout_proof)
+            .or_else(|| runtime_timeout_proof(reached.evidence, fields)),
+    })
 }
 
 /// TME1 `progress` of a failed execution: released once its `ReleaseV1`

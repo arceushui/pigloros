@@ -30,8 +30,9 @@ deadline and protocol-failure kill: the stop-post helper that holds the unit
 for the terminal capture is the control process and survives it, and the
 unit's `KillSignal=SIGKILL` stop pass kills every other process at once.
 `force_kill` signals every process of the unit and is the abort, shutdown and
-drop-guard kill; cancellation requests a stop instead. `kill_main` fails when
-the unit has no main process left, which the caller treats as an unacknowledged
+drop-guard kill; restart reconciliation also uses it, with the cgroup kill, to
+retire a previous runtime's unit still held in `stop-post`; cancellation
+requests a stop instead. `kill_main` fails when the unit has no main process left, which the caller treats as an unacknowledged
 kill and so fails closed. Stop uses `replace` mode so a queued start job cannot
 block cleanup; start retains `fail` mode. A completed stop job or acknowledged
 SIGKILL is not proof that the unit or cgroup is absent. The separate cgroup

@@ -940,14 +940,18 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
         "ExtraFileDescriptors"
     );
     // The descriptor names are read back under the descriptors' own names.
-    for (index, name) in [
-        (51, "StandardInputFileDescriptor"),
-        (52, "StandardOutputFileDescriptor"),
-        (53, "StandardErrorFileDescriptor"),
+    for name in [
+        "StandardInputFileDescriptor",
+        "StandardOutputFileDescriptor",
+        "StandardErrorFileDescriptor",
     ] {
-        assert_eq!(verified.requested_readback()[index].name(), name);
+        let property = verified
+            .requested_readback()
+            .iter()
+            .find(|property| property.name() == name)
+            .ok_or("standard descriptor readback is missing")?;
         assert_eq!(
-            verified.requested_readback()[index].value(),
+            property.value(),
             &crate::SystemdTransientUnitReadbackValue::String(String::new())
         );
     }
@@ -979,6 +983,184 @@ async fn generated_proxy_submits_the_exact_closed_request() -> Result<(), Box<dy
         ["piglor-host-service-v1", "piglor-release-v1"]
     );
     assert_eq!(call.auxiliary_count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn qualified_start_submits_and_records_the_exact_stop_post_properties(
+) -> Result<(), Box<dyn Error>> {
+    use crate::RequestedConfiguration;
+    use pos_reference::sandbox_provider_protocol::{DbusValue, RequestedConfigurationEvidence};
+
+    let observed = Arc::new(Mutex::new(None));
+    let service = RecordingService::exact(expected_system_call_filter()?);
+    let (transport, _server) =
+        transport(Arc::clone(&observed), ManagerBehavior::default(), service).await?;
+    let name = TransientServiceUnitName::from_attempt_id([0x42; 16])?;
+    let request = request_for_profile(
+        LaunchMode::Local {
+            host_service: descriptor()?,
+        },
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    )?;
+    let started = transport.start(name, request).await?;
+    let call = observed
+        .lock()
+        .map_err(|error| error.to_string())?
+        .take()
+        .ok_or("manager did not observe StartTransientUnit")?;
+    assert_eq!(call.property_names.len(), EXPECTED_PROPERTY_SHAPE.len());
+    let terminal_properties_start = EXPECTED_PROPERTY_SHAPE.len() - 5;
+    assert_eq!(
+        &call.property_names[terminal_properties_start - 1..],
+        [
+            "ExecStart",
+            "ExecStopPost",
+            "TimeoutStopUSec",
+            "StandardInputFileDescriptor",
+            "StandardOutputFileDescriptor",
+            "StandardErrorFileDescriptor",
+        ]
+    );
+    assert_eq!(
+        &call.property_signatures[terminal_properties_start..terminal_properties_start + 2],
+        ["a(sasb)", "t"]
+    );
+    let rqe1 = started.requested_configuration_evidence([0x42; 16], [0x61; 32])?;
+    let decoded =
+        RequestedConfigurationEvidence::from_systemd_canonical_cbor(rqe1.canonical_bytes())?;
+    assert_eq!(decoded, rqe1);
+    for properties in [&decoded.fields().requested, &decoded.fields().readback] {
+        let properties = properties.as_ref().ok_or("missing verified properties")?;
+        assert!(properties
+            .iter()
+            .any(|property| property.name == "ExecStopPost"));
+        assert!(properties.iter().any(|property| {
+            property.name == "TimeoutStopUSec" && property.value == DbusValue::U64(60_000_000)
+        }));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct UnreleasedBarrier;
+
+#[cfg(target_os = "linux")]
+impl crate::LaunchBarrier for UnreleasedBarrier {
+    type Error = std::io::Error;
+    type Evidence = crate::ReleaseOutcome;
+
+    fn prepare(
+        &mut self,
+        _attempt: &crate::AdmittedAttempt,
+    ) -> Result<(crate::LauncherInvocation, OwnedFd), Self::Error> {
+        let invocation = crate::test_fixtures::invocation()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let release = StdOwnedFd::from(File::open("/dev/null")?);
+        Ok((invocation, OwnedFd::from(release)))
+    }
+
+    async fn release(
+        &mut self,
+        _attempt: &crate::ActiveAttempt,
+        _cgroup: crate::CgroupView<'_>,
+        _network: Option<&(dyn crate::NetworkReadback + Sync)>,
+    ) -> Result<(), Self::Error> {
+        Err(std::io::Error::other(
+            "release followed an unverified start",
+        ))
+    }
+
+    fn evidence(&mut self) -> Self::Evidence {
+        crate::ReleaseOutcome::new(None, None, None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn qualified_execution_keeps_an_unverified_start_without_releasing(
+) -> Result<(), Box<dyn Error>> {
+    use crate::test_fixtures::{authority, capture_store, checked_root, execution_limits, ATTEMPT};
+    use crate::{
+        AdmittedAttempt, AttemptCancel, CleanupBudget, ExecuteError, ExecuteJob, UnitState,
+    };
+    use pos_reference::sandbox_provider_protocol::SandboxExecutionMode;
+    use std::time::Duration;
+
+    let observed = Arc::new(Mutex::new(None));
+    let behavior = ManagerBehavior {
+        result: "failed".to_owned(),
+        ..ManagerBehavior::default()
+    };
+    let calls = Arc::clone(&behavior.control_calls);
+    let service = RecordingService::exact(expected_system_call_filter()?);
+    let (transport, _server) = transport(Arc::clone(&observed), behavior, service).await?;
+    let attempt = AdmittedAttempt::for_test(ATTEMPT, authority(), SandboxExecutionMode::AirGapped)?
+        .with_limits(execution_limits(10_000));
+    let unit = attempt.unit_name().as_str().to_owned();
+    let admitted = attempt.clone();
+    let (_store, capture_store) = capture_store()?;
+    let steps = crate::SystemdAttemptSteps::<_, ()>::new(
+        &transport,
+        &crate::FailClosedLocalNetwork,
+        Arc::clone(&capture_store),
+        AttemptEvidenceProfile::SystemdTerminalHold,
+    );
+    let job = |attempt| ExecuteJob {
+        attempt,
+        mode: crate::ModePlan::AirGapped,
+        capture_store: Arc::clone(&capture_store),
+        cancel: AttemptCancel::new().signal(),
+    };
+    let recheck = || Ok(checked_root(&admitted));
+    let seconds = Duration::from_secs;
+    let budget = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+    let outcome =
+        Box::pin(steps.execute_barrier(UnreleasedBarrier, job(attempt), &recheck, budget)).await;
+    let duplicate =
+        Box::pin(steps.execute_barrier(UnreleasedBarrier, job(admitted.clone()), &recheck, budget))
+            .await;
+    assert!(matches!(duplicate, Err(failure) if failure.unit == UnitState::NotStarted));
+    let failure = outcome.err().ok_or("unverified start was accepted")?;
+    assert_eq!(failure.unit, UnitState::Killed);
+    let ExecuteError::Start(start) = failure.error else {
+        return Err("the execution did not retain the start failure".into());
+    };
+    assert_eq!(start.observed().job, Some(StartJobResult::Failed));
+    assert!(failure.started.is_none());
+    assert!(failure.cgroup.is_none());
+    let evidence = failure
+        .evidence
+        .ok_or("qualified failure lost its barrier outcome")?;
+    assert!(evidence.release().release().is_none());
+    assert!(evidence.terminal().is_none());
+    let call = observed
+        .lock()
+        .map_err(|error| error.to_string())?
+        .take()
+        .ok_or("manager did not receive the qualified submission")?;
+    assert_eq!(call.unit_name, unit);
+    assert!(call.property_names.ends_with(&[
+        "ExecStopPost".to_owned(),
+        "TimeoutStopUSec".to_owned(),
+        "StandardInputFileDescriptor".to_owned(),
+        "StandardOutputFileDescriptor".to_owned(),
+        "StandardErrorFileDescriptor".to_owned(),
+    ]));
+    assert_eq!(
+        *calls.lock().map_err(|error| error.to_string())?,
+        [
+            ObservedControl::Kill {
+                name: unit.clone(),
+                whom: "all".to_owned(),
+                signal: 9,
+            },
+            ObservedControl::Stop {
+                name: unit,
+                mode: "replace".to_owned(),
+            },
+        ]
+    );
     Ok(())
 }
 
@@ -1163,9 +1345,12 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
     let error = transport
         .start(
             TransientServiceUnitName::from_attempt_id([0x04; 16])?,
-            request(LaunchMode::Local {
-                host_service: descriptor()?,
-            })?,
+            request_for_profile(
+                LaunchMode::Local {
+                    host_service: descriptor()?,
+                },
+                AttemptEvidenceProfile::Historical,
+            )?,
         )
         .await
         .err()
@@ -1182,15 +1367,19 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
     assert_eq!(observed.job, Some(StartJobResult::Done));
     let readback = observed.readback.ok_or("no rejected readback")?;
     assert!(!readback.is_empty());
-    let requested = request(LaunchMode::Local {
-        host_service: descriptor()?,
-    })?
+    let requested = request_for_profile(
+        LaunchMode::Local {
+            host_service: descriptor()?,
+        },
+        AttemptEvidenceProfile::Historical,
+    )?
     .requested_configuration();
     let evidence = crate::unverified_requested_configuration(
         [0x04; 16],
         [0x05; 32],
         &requested,
         Some(&readback),
+        AttemptEvidenceProfile::Historical,
     )?;
     assert_eq!(
         evidence.fields().status,
@@ -2050,7 +2239,7 @@ async fn transport(
 }
 
 /// The manager's `a(sasbttttuii)` record of each command, with fixed timestamps and status.
-fn exec_records(commands: &ExecCommands) -> Vec<ExecStartRecord> {
+fn exec_records(commands: &[(String, Vec<String>, bool)]) -> Vec<ExecStartRecord> {
     commands
         .iter()
         .map(|(path, arguments, ignore)| {
@@ -2091,6 +2280,13 @@ fn expected_system_call_filter() -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 fn request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
+    request_for_profile(mode, AttemptEvidenceProfile::SystemdTerminalHold)
+}
+
+fn request_for_profile(
+    mode: LaunchMode,
+    profile: AttemptEvidenceProfile,
+) -> Result<TransientUnitRequest, Box<dyn Error>> {
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
     let filter = SystemCallFilter::from_selected_record(
         X86_64,
@@ -2108,7 +2304,9 @@ fn request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
         crate::UnitStdio::for_test()?,
     );
     let limits = SystemdServiceLimits::from_effective_limits(&complete_effective_limits())?;
-    Ok(TransientUnitRequest::compile(inputs, filter, &limits))
+    Ok(TransientUnitRequest::compile(
+        inputs, filter, &limits, profile,
+    ))
 }
 
 fn complete_effective_limits() -> Vec<SandboxLimit> {

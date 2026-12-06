@@ -3,12 +3,12 @@
 use std::time::Duration;
 
 use rustix::io::Errno;
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use super::{
     AttemptCgroupEmptyBasis, AttemptCgroupEmptyObservation, AttemptCgroupError, BoundAttemptCgroup,
 };
-use crate::UnitHost;
+use crate::{TransientServiceUnitName, UnitHost};
 
 const EMPTY_POLL: Duration = Duration::from_millis(10);
 
@@ -87,6 +87,8 @@ impl BoundAttemptCgroup {
     /// A stalled manager kill cannot consume the reserved kernel-observation
     /// budget. Within that budget, escalation requests unit-wide SIGKILL before
     /// descriptor-bound `cgroup.kill`, without addressing individual PIDs.
+    /// While the cgroup stays populated after that escalation, both kills are
+    /// repeated every poll until the overall deadline.
     /// If scheduling misses the unit-kill cutoff, kernel killing is still
     /// requested as a fail-safe, but the operation returns a deadline failure.
     /// Later emptiness cannot repair a missed phase or overall deadline.
@@ -130,14 +132,17 @@ impl BoundAttemptCgroup {
 
         let unit_kill_started = Instant::now() < deadlines.unit_kill;
         if unit_kill_started {
-            drop(timeout_at(deadlines.unit_kill, host.kill(unit_name)).await);
+            drop(timeout_at(deadlines.unit_kill, host.kill(unit_name.clone())).await);
         }
         let killed = self.kill_all();
         if !unit_kill_started {
             return Err(AttemptShutdownError::DeadlineElapsed);
         }
         match killed {
-            Ok(()) => self.wait_empty_before(deadlines.overall).await,
+            Ok(()) => {
+                self.wait_empty_killing(host, &unit_name, deadlines.overall)
+                    .await
+            }
             // A manager kill may have removed the original cgroup. A missing
             // pathname alone is insufficient; retain the exact deletion check.
             Err(AttemptCgroupError::KillTargetMissing) => self.observe_before(deadlines.overall),
@@ -175,6 +180,26 @@ impl BoundAttemptCgroup {
             return Err(AttemptShutdownError::DeadlineElapsed);
         }
         observed
+    }
+
+    /// Wait for emptiness until `deadline`, killing again on every poll while
+    /// the cgroup is populated: a stop-post helper that the manager starts
+    /// only after the first kill removed the main process is killed too.
+    async fn wait_empty_killing<H: UnitHost + Sync>(
+        &mut self,
+        host: &H,
+        unit_name: &TransientServiceUnitName,
+        deadline: Instant,
+    ) -> Result<AttemptCgroupEmptyObservation, AttemptShutdownError> {
+        loop {
+            match self.observe_before(deadline) {
+                Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => {}
+                result => return result,
+            }
+            drop(timeout(EMPTY_POLL, host.kill(unit_name.clone())).await);
+            let _rekilled = self.kill_all();
+            let _wake = timeout_at(deadline, sleep(EMPTY_POLL)).await;
+        }
     }
 
     async fn wait_empty_before(

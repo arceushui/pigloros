@@ -5,7 +5,8 @@
 //! when `stage` is the first argument: it stages the installation for the
 //! composed provider runtime, holds it until its control input closes and
 //! removes it. It runs the selector's side of one provider exchange
-//! (`execute`) when that is the first argument. Otherwise one run is one
+//! (`execute`) when that is the first argument. The `terminal-i13` mode
+//! observes the inherited stdio of a separate stop-post fixture. Otherwise one run is one
 //! case ([`run`]):
 //!
 //! 1. `ConformanceCase::stage` stages the signed test installation around
@@ -23,9 +24,14 @@
 //!
 //! The guest collector provisions the fixed runtime directories, records the
 //! kernel state and passes everything to the host checker, which owns every
-//! judgement. Nothing here creates a unit, a process or launch authority.
+//! judgement. The I13 fixture creates its own transient test unit and does
+//! not mint launch authority.
+
+//! The recover-endpoints mode exercises the production selector cleanup
+//! before the QEMU fixture restarts a provider that died under SIGKILL.
 
 mod execute;
+mod i13;
 mod stage;
 
 use std::ffi::OsString;
@@ -39,7 +45,7 @@ use std::time::Duration;
 use pos_reference::provider_admission::test_support::{StagedImage, StagedInstallation};
 use pos_reference::provider_admission::{HeldImageAdmission, ProviderImageSnapshot};
 use pos_reference::sandbox_provider_protocol::SandboxArchitecture;
-use pos_reference::selector::InstallationError;
+use pos_reference::selector::{InstallationError, SelectorBoundaryError};
 
 use crate::{
     activate_admitted_root, ImageActivationError, PlannedAttemptIntent, PreparedAttemptDirectory,
@@ -51,6 +57,8 @@ const STAGE_MODE: &str = "stage";
 
 /// The first argument that selects the execute mode (see `execute`).
 const EXECUTE_MODE: &str = "execute";
+/// The first argument that selects production endpoint recovery.
+const RECOVER_ENDPOINTS_MODE: &str = "recover-endpoints";
 
 /// The fixed nonzero `AttemptId` of every evidence case.
 const ATTEMPT_ID: [u8; 16] = *b"pigloros-444-evd";
@@ -88,9 +96,15 @@ pub enum ConformanceError {
          OUTPUT_BYTES WORK_BYTES [ADAPTER_ARGUMENT...]"
     )]
     StageUsage,
-    /// The execute arguments are not `execute EXPORT_DIRECTORY MAIN_PID`.
-    #[error("usage: pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID")]
+    /// The execute arguments do not select a valid fixture and provider process.
+    #[error(
+        "usage: pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID \
+         [--cancel|--fail-input|--provider-death|--qualify|--signal-adapter]"
+    )]
     ExecuteUsage,
+    /// The endpoint-recovery mode has unexpected arguments.
+    #[error("usage: pos-sandboxd-conformance recover-endpoints")]
+    RecoverEndpointsUsage,
     /// The selector's side of the exchange could not be set up.
     #[error("the provider exchange could not be set up: {0}")]
     Execute(String),
@@ -100,6 +114,9 @@ pub enum ConformanceError {
     /// The test installation could not be staged around the image.
     #[error("staging the test installation failed: {0}")]
     Stage(String),
+    /// The production endpoint recovery path refused stale provider endpoints.
+    #[error("stale provider endpoint recovery failed: {0}")]
+    RuntimeRecovery(#[from] SelectorBoundaryError),
     /// Production image admission refused the staged installation.
     #[error("provider image admission failed: {0}")]
     Admission(#[from] InstallationError),
@@ -323,7 +340,7 @@ where
         + Send,
 {
     if let Some(mode) = Mode::select(&arguments) {
-        return mode.run(&arguments[1..], control, report);
+        return mode.run(&arguments[1..], control, report).await;
     }
     run(arguments, control, report, describe, release).await
 }
@@ -332,21 +349,49 @@ where
 /// argument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
+    Synchronous(SynchronousMode),
+    TerminalI13,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SynchronousMode {
     Stage,
     Execute,
+    RecoverEndpoints,
 }
 
 impl Mode {
     /// The mode `arguments` start with, if any.
     fn select(arguments: &[OsString]) -> Option<Self> {
-        match arguments.first()?.to_str()? {
-            STAGE_MODE => Some(Self::Stage),
-            EXECUTE_MODE => Some(Self::Execute),
-            _ => None,
-        }
+        let name = arguments.first()?.to_str()?;
+        [
+            (STAGE_MODE, Self::Synchronous(SynchronousMode::Stage)),
+            (EXECUTE_MODE, Self::Synchronous(SynchronousMode::Execute)),
+            (
+                RECOVER_ENDPOINTS_MODE,
+                Self::Synchronous(SynchronousMode::RecoverEndpoints),
+            ),
+            ("terminal-i13", Self::TerminalI13),
+        ]
+        .into_iter()
+        .find_map(|(flag, mode)| (name == flag).then_some(mode))
     }
 
     /// Run the mode with the arguments after its name.
+    async fn run(
+        self,
+        arguments: &[OsString],
+        control: impl Read + Send,
+        report: &mut (impl Write + Send),
+    ) -> Result<(), ConformanceError> {
+        match self {
+            Self::Synchronous(mode) => mode.run(arguments, control, report),
+            Self::TerminalI13 => i13::run(arguments, report).await,
+        }
+    }
+}
+
+impl SynchronousMode {
     fn run(
         self,
         arguments: &[OsString],
@@ -356,6 +401,14 @@ impl Mode {
         match self {
             Self::Stage => stage::run_stage(arguments, control, report),
             Self::Execute => execute::run_execute(arguments, report),
+            Self::RecoverEndpoints => {
+                if arguments.is_empty() {
+                    pos_reference::root_selector::test_support::remove_stale_provider_endpoints()
+                        .map_err(ConformanceError::from)
+                } else {
+                    Err(ConformanceError::RecoverEndpointsUsage)
+                }
+            }
         }
     }
 }

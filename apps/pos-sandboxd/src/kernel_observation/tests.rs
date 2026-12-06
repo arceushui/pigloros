@@ -90,6 +90,7 @@ fn this_process_is_observed_through_its_anchored_procdir() -> TestResult {
     assert_eq!(observation.observed_fdl1_digest(), [7; 32]);
     assert_eq!(observation.work(), None);
     assert!(observed.work().is_none());
+    assert!(!observed.main_has_exited()?);
     let executable = std::fs::metadata(std::env::current_exe()?)?;
     assert_eq!(observation.launcher().inode, executable.ino());
     let metadata = cgroup.metadata()?;
@@ -267,6 +268,25 @@ fn a_process_directory_off_procfs_is_never_trusted() -> TestResult {
         ),
         Err(KernelObservationError::NotProcfs)
     ));
+    Ok(())
+}
+
+#[test]
+fn a_retained_main_pidfd_reports_exit_after_reaping() -> TestResult {
+    let observation = KernelObservation::fixture(INVOCATION);
+    let mut observed = ObservedUnit::new(&observation);
+    assert_eq!(
+        observed.main_has_exited(),
+        Err(KernelObservationError::NoMainProcess)
+    );
+
+    let mut child = short_lived()?;
+    let pid = Pid::from_raw(i32::try_from(child.id())?).ok_or("pid")?;
+    let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
+    exited(&pidfd)?;
+    child.wait()?;
+    observed.main_pidfd = Some(pidfd);
+    assert!(observed.main_has_exited()?);
     Ok(())
 }
 
@@ -537,6 +557,14 @@ fn the_providers_own_process_directory_is_trusted_only_on_procfs() -> TestResult
         ProviderNamespaces::observe_at("/proc/self"),
         ProviderNamespaces::observe()
     );
+    #[cfg(feature = "test-support")]
+    {
+        assert_eq!(
+            ProviderNamespaces::observe_process(own_pid())?,
+            ProviderNamespaces::observe()?,
+        );
+        assert!(ProviderNamespaces::observe_process(u32::MAX).is_err());
+    }
     Ok(())
 }
 
@@ -671,3 +699,158 @@ fn the_adapter_of_an_exited_process_is_not_observed() -> TestResult {
 }
 
 mod network;
+
+/// A main process that was killed and reaped, still anchored by its pidfd.
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn dead_main_process() -> TestResult<MainProcess> {
+    let mut child = Command::new("sleep")
+        .arg("90")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let process = MainProcess::open(child.id())?;
+    child.kill()?;
+    child.wait()?;
+    Ok(process)
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn an_exited_process_has_no_provider_namespaces() -> TestResult {
+    let mut child = short_lived()?;
+    let anchor = ProcessAnchor::open(PROC_PATHS.proc, child.id())?;
+    exited(&anchor.pidfd)?;
+    assert_eq!(
+        ProviderNamespaces::observe_process(child.id()),
+        Err(KernelObservationError::Exited)
+    );
+    child.wait()?;
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn an_exited_process_is_not_observed_or_signalled_by_the_qualification_guest() -> TestResult {
+    let process = dead_main_process()?;
+    assert!(process.catches_termination().is_err());
+    assert!(process.qualification_stdio().is_err());
+    assert!(process.signal_qualification_kill().is_err());
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_process_that_exits_during_a_read_is_not_alive_afterwards() -> TestResult {
+    let mut child = Command::new("sleep")
+        .arg("90")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let anchor = ProcessAnchor::open(PROC_PATHS.proc, child.id())?;
+    let pidfd = anchor.pidfd.as_fd();
+    let read = || {
+        child.kill().map_err(|_| KernelObservationError::Exited)?;
+        exited(&anchor.pidfd).map_err(|_| KernelObservationError::Exited)?;
+        Ok(7)
+    };
+    assert_eq!(
+        while_alive(pidfd, read, |error| error),
+        Err(KernelObservationError::Exited)
+    );
+    child.wait()?;
+    assert_eq!(
+        while_alive(pidfd, || Ok(7), |error| error),
+        Err(KernelObservationError::Exited)
+    );
+    let live = ProcessAnchor::open(PROC_PATHS.proc, own_pid())?;
+    assert_eq!(while_alive(live.pidfd.as_fd(), || Ok(7), |e| e), Ok(7));
+    assert_eq!(
+        while_alive(live.pidfd.as_fd(), || Err::<u8, _>(1), |_| 2),
+        Err(1)
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "test-support",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod qualification_reads {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("unreadable"))
+        }
+    }
+
+    #[test]
+    fn the_status_mask_decides_whether_termination_is_caught() {
+        let caught = |text: &str| sigterm_caught(Cursor::new(text.as_bytes().to_vec()));
+        assert_eq!(
+            caught("Name:\tx\nSigCgt:\t0000000000004000\n").ok(),
+            Some(true)
+        );
+        assert_eq!(caught("SigCgt:\t0000000000000000\n").ok(), Some(false));
+        for invalid in ["Name:\tx\n", "SigCgt:\tzz\n", ""] {
+            assert_eq!(
+                caught(invalid).map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::InvalidData)
+            );
+        }
+        let oversized = format!("SigCgt:\t4000\n{}", "x".repeat(16_400));
+        assert!(caught(&oversized).is_err());
+        assert_eq!(
+            sigterm_caught(Failing).map_err(|error| error.to_string()),
+            Err("unreadable".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_missing_process_file_is_an_error() -> TestResult {
+        let live = ProcessAnchor::open(PROC_PATHS.proc, own_pid())?;
+        assert!(open_proc(live.procdir.as_fd(), "no-such-file", READ).is_err());
+        assert!(open_proc(live.procdir.as_fd(), "status", READ).is_ok());
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "test-support",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn socket_descriptors_are_observed_without_opening_them() -> TestResult {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let mut child = Command::new("sleep")
+            .arg("90")
+            .stdin(Stdio::from(OwnedFd::from(socket.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(socket.try_clone()?)))
+            .stderr(Stdio::from(OwnedFd::from(socket.try_clone()?)))
+            .spawn()?;
+        let observed = MainProcess::open(child.id())?.qualification_stdio();
+        child.kill()?;
+        child.wait()?;
+        let inode = std::fs::File::from(OwnedFd::from(socket)).metadata()?.ino();
+        let observed = observed?;
+        assert_eq!(observed.map(|entry| entry.ino()), [inode; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_process_reports_its_own_standard_descriptors() -> TestResult {
+        let live = MainProcess::open(own_pid())?;
+        assert_eq!(live.qualification_stdio()?.len(), 3);
+        assert!(live.catches_termination().is_ok());
+        Ok(())
+    }
+}
