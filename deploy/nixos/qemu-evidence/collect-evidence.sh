@@ -278,6 +278,8 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     # are independent of that ownership.
     cp -a --no-preserve=ownership -- "${qualification}/${attempt}/." "$1/execute-bundle/"
     rm -r -- "${qualification:?}/${attempt:?}"
+  elif [[ -d ${qualification} ]]; then
+    rm -rf -- "${qualification:?}"
   fi
   if [[ $1 == daemon/straggler ]]; then
     # The orphan runs the attempt's /adapter as "idle 600000" (leave_orphan in the evidence adapter),
