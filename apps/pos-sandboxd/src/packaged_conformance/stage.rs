@@ -100,6 +100,20 @@ fn ceiling(argument: &OsString, bound: u64) -> Result<u64, ConformanceError> {
     Ok(value)
 }
 
+/// Read the optional guest CPU quota before the adapter's arguments.
+fn split_cpu_quota(arguments: &[OsString]) -> Result<(u64, &[OsString]), ConformanceError> {
+    let option = arguments.split_first().and_then(|(first, rest)| {
+        first
+            .to_str()
+            .and_then(|text| text.strip_prefix("--cpu-quota="))
+            .map(|quota| (quota, rest))
+    });
+    match option {
+        Some((quota, rest)) => Ok((ceiling(&OsString::from(quota), 1_000_000)?, rest)),
+        None => Ok((1_000_000, arguments)),
+    }
+}
+
 /// One stager run's files, read from its arguments.
 #[derive(Debug)]
 struct StageCase {
@@ -138,15 +152,7 @@ impl StageCase {
         // The text arguments first: a malformed one is a usage error before any I/O.
         let key_description = text(description)?;
         let key_file_name = text(name)?;
-        let (cpu_quota, rest) = if let Some(quota) = rest
-            .first()
-            .and_then(|argument| argument.to_str())
-            .and_then(|argument| argument.strip_prefix("--cpu-quota="))
-        {
-            (ceiling(&OsString::from(quota), 1_000_000)?, &rest[1..])
-        } else {
-            (1_000_000, rest)
-        };
+        let (cpu_quota, rest) = split_cpu_quota(rest)?;
         let adapter_arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
         let ceilings = ceilings(limits)?;
         let [image, certificate, adapter, spi1] = read_all([image, certificate, adapter, spi1])?;

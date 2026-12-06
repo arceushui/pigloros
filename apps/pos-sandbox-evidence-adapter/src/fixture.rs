@@ -158,13 +158,6 @@ pub fn apply(
         Fixture::ReadOnlyRootWrite => judge(&probe::read_only_root_write(Path::new(targets.root))),
         Fixture::NetworkEscape => judge(&probe::network_escape(targets)),
         Fixture::ForeignSignals => judge(&probe::foreign_signals(targets.last_pid)),
-        Fixture::CpuBurn => {
-            let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(2) {
-                std::hint::spin_loop();
-            }
-            Ok(After::Report)
-        }
         Fixture::AdapterCrash => Err(AdapterRunError::Crashed),
         Fixture::MalformedOutput => write_all(output, MALFORMED).map(|()| After::Written),
         Fixture::OversizedOutput(bytes) => write_filler(output, bytes).map(|()| After::Written),
@@ -176,9 +169,10 @@ pub fn apply(
         }
         Fixture::TaskExhaustion(tasks) => Ok(then_report(exhaust_tasks(tasks, TASK_LIFETIME))),
         Fixture::MemoryExhaustion(bytes) => Ok(then_report(exhaust_memory(bytes))),
-        Fixture::WatchdogExpiry(_) | Fixture::Idle(_) | Fixture::TerminalWatchdog => {
-            apply_waiting_fixture(fixture)
-        }
+        Fixture::WatchdogExpiry(_)
+        | Fixture::Idle(_)
+        | Fixture::TerminalWatchdog
+        | Fixture::CpuBurn => apply_timed_fixture(fixture),
     }
 }
 
@@ -194,6 +188,18 @@ const fn orphan_outcome(child: Option<u32>, require_child: bool) -> Result<After
         Err(AdapterRunError::Escaped)
     } else {
         Ok(After::Report)
+    }
+}
+
+fn apply_timed_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
+    if fixture == Fixture::CpuBurn {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            std::hint::spin_loop();
+        }
+        Ok(After::Report)
+    } else {
+        apply_waiting_fixture(fixture)
     }
 }
 

@@ -402,7 +402,9 @@ fn the_crash_and_escape_failures_have_their_own_codes() {
 
 #[test]
 fn the_cpu_burn_fixture_finishes_with_an_honest_observation() -> TestResult {
+    let started = Instant::now();
     let (result, output) = run_mode(&["cpu-burn"])?;
+    assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(result, Ok(()));
     let (_, honest) = run_mode(&["honest"])?;
     assert_eq!(output, honest);
