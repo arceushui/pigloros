@@ -285,14 +285,17 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     daemon/provider-death) option=--provider-death ;;
   esac
   local execute_arguments=(execute "$2" "${main_pid}" "${option}")
-  timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
-    >"$1/execute-report" 2>"$1/execute-stderr" &
-  local execute_pid=$!
   if [[ $1 == daemon/cpu-throttling ]]; then
     : >"$1/cpu-max"
+    timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
+      >"$1/execute-report" 2>"$1/execute-stderr" &
+    local execute_pid=$!
     record_cpu_quota "${execute_pid}" "$1"
+    wait "${execute_pid}" || status=$?
+  else
+    timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
+      >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
   fi
-  wait "${execute_pid}" || status=$?
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
