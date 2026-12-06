@@ -180,14 +180,24 @@ impl SystemdTransientUnitTransport {
         root: Result<CgroupRoot, AttemptCgroupError>,
         (shutdown, deadline): (AttemptShutdownDeadlines, Instant),
     ) -> Result<(), SystemdAttemptUnitTeardownError> {
-        let listed = self.listed_control_group(unit_path).await;
-        match listed {
-            Ok(cgroup) if cgroup.is_empty() => {
-                return self.remove_cgroupless(unit_name, unit_path, deadline).await;
-            }
-            Ok(_) => {}
+        let listed = match self.listed_control_group(unit_path).await {
+            Ok(cgroup) => cgroup,
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
+        };
+        if listed.is_empty() {
+            return self.remove_cgroupless(unit_name, unit_path, deadline).await;
         }
+        self.bind_and_stop_listed_unit(unit_name, unit_path, root, (shutdown, deadline))
+            .await
+    }
+
+    async fn bind_and_stop_listed_unit(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        root: Result<CgroupRoot, AttemptCgroupError>,
+        (shutdown, deadline): (AttemptShutdownDeadlines, Instant),
+    ) -> Result<(), SystemdAttemptUnitTeardownError> {
         let bound = match root {
             Ok(root) => self.bind_unit_cgroup(unit_name, unit_path, root).await,
             Err(error) => Err(error.into()),
@@ -197,13 +207,12 @@ impl SystemdTransientUnitTransport {
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
         };
         let stopped = self
-            .stop_listed_unit_and_retire_held(unit_name, unit_path, &mut cgroup, shutdown, deadline)
+            .stop_bound_listed_unit(unit_name, unit_path, &mut cgroup, shutdown, deadline)
             .await;
         stopped
     }
 
-    /// Stop the listed unit while retiring a stop-post helper if it appears.
-    async fn stop_listed_unit_and_retire_held(
+    async fn stop_bound_listed_unit(
         &self,
         unit_name: &TransientServiceUnitName,
         unit_path: &OwnedObjectPath,

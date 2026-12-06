@@ -278,6 +278,8 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     # are independent of that ownership.
     cp -a --no-preserve=ownership -- "${qualification}/${attempt}/." "$1/execute-bundle/"
     rm -r -- "${qualification:?}/${attempt:?}"
+  elif [[ -d ${qualification} ]]; then
+    rm -rf -- "${qualification:?}"
   fi
   if [[ $1 == daemon/straggler ]]; then
     # The orphan runs the attempt's /adapter as "idle 600000" (leave_orphan in the evidence adapter),
@@ -304,12 +306,11 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
 # records that reconciliation finished or ended otherwise. Everything it cleans is done by then.
 # A timeout is recorded and fails the case. Reconciliation may wait up to 70 s for a recent
 # activation, so the bound is 150 s.
-wait_for_recovery() { # ATTEMPT_UNIT SINCE
+wait_for_recovery() { # SINCE
   local attempts="${RECOVERY_WAIT_ATTEMPTS:-300}" log
   while ((attempts-- > 0)); do
-    log="$(journalctl --boot --since="@$2" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
-    if grep -Eq '^pos-sandboxd: restart reconciliation (finished|failed|could not start)' <<<"${log}" \
-      || grep -Fxq "could not retire held attempt unit $1" <<<"${log}"; then
+    log="$(journalctl --boot --since="@$1" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
+    if grep -Eq '^pos-sandboxd: restart reconciliation (finished|failed|could not start)' <<<"${log}"; then
       return 0
     fi
     sleep "${RECOVERY_WAIT_STEP:-0.5}"
@@ -330,7 +331,7 @@ recover_fixture_runtime() { # DIR BINARY
     start_runtime "$2" 2>>"$1/recovery-stderr" || status=$?
   fi
   if [[ $status == 0 ]]; then
-    wait_for_recovery "pigloros-attempt-${attempt}.service" "${since}" || reconciled=1
+    wait_for_recovery "${since}" || reconciled=1
   fi
   printf '%s\n' "${status}" >"$1/recovery-status"
   printf '%s\n' "${reconciled}" >"$1/recovery-reconcile"
@@ -393,7 +394,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     <"${fifo}" >"${dir}/stage-report" 2>"${dir}/stage-stderr" &
   pid=$!
   exec {control}>"${fifo}"
-  for _ in $(seq 600); do
+  for _ in $(seq "${STAGE_POLLS}"); do
     if [[ -s ${dir}/stage-report ]] || ! kill -0 "${pid}" 2>/dev/null; then
       break
     fi

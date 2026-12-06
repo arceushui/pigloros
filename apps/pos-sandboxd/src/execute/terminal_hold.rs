@@ -655,8 +655,22 @@ impl TerminalOwner<'_> {
             let cutoff = wait
                 .cutoff(self.enforcement)
                 .ok_or(TerminalCaptureError::Deadline)?;
-            let event = self.next_event(wait, cutoff).await;
-            if let Some(helper) = self.handle_event(wait, cutoff, event).await? {
+            let found = match self.next_event(wait, cutoff).await {
+                HelperEvent::Deadline => self.on_deadline(wait, cutoff).await?,
+                HelperEvent::KillFailed => self.on_kill_failed(wait).await?,
+                HelperEvent::Helper(found) => self.on_helper(wait, cutoff, *found).await?,
+                HelperEvent::ProxyFailed => return Err(TerminalCaptureError::ProxyFailed),
+                HelperEvent::Cancel => {
+                    wait.stop_requested = true;
+                    wait.pending_stop = self.request_payload_stop(wait)?;
+                    None
+                }
+                HelperEvent::StopFinished => {
+                    wait.pending_stop = None;
+                    None
+                }
+            };
+            if let Some(helper) = found {
                 return Ok(helper);
             }
         }
@@ -671,21 +685,22 @@ impl TerminalOwner<'_> {
             () = raised(self.kill_failed.clone()), if !stop_requested => HelperEvent::KillFailed,
             () = self.cancel.clone().requested(), if !stop_requested => HelperEvent::Cancel,
             () = poll_pending(&mut wait.pending_stop) => HelperEvent::StopFinished,
-            helper = self.find_sole_helper(cutoff) => HelperEvent::Helper(Box::new(helper)),
-        }
-    }
-
-    async fn handle_event(
-        &mut self,
-        wait: &mut HelperWait,
-        cutoff: Instant,
-        event: HelperEvent,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
-        match event {
-            HelperEvent::Deadline => self.on_deadline(wait, cutoff).await,
-            HelperEvent::KillFailed => self.on_kill_failed(wait).await,
-            HelperEvent::Helper(found) => self.on_helper(wait, cutoff, *found).await,
-            other => self.on_signal(wait, &other),
+            helper = async {
+                let helper = self
+                    .manager
+                    .terminal_helper(
+                        self.started,
+                        self.cgroup,
+                        self.attempt,
+                        self.release,
+                        cutoff,
+                    )
+                    .await;
+                if helper.as_ref().is_ok_and(Option::is_none) {
+                    tokio::time::sleep(WITNESS_POLL).await;
+                }
+                helper
+            } => HelperEvent::Helper(Box::new(helper)),
         }
     }
 
@@ -698,25 +713,6 @@ impl TerminalOwner<'_> {
         match found {
             Err(TerminalCaptureError::Deadline) => self.on_deadline(wait, cutoff).await,
             other => other,
-        }
-    }
-
-    fn on_signal(
-        &self,
-        wait: &mut HelperWait,
-        event: &HelperEvent,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
-        match event {
-            HelperEvent::ProxyFailed => Err(TerminalCaptureError::ProxyFailed),
-            HelperEvent::Cancel => {
-                wait.stop_requested = true;
-                wait.pending_stop = self.request_payload_stop(wait)?;
-                Ok(None)
-            }
-            _ => {
-                wait.pending_stop = None;
-                Ok(None)
-            }
         }
     }
 
@@ -777,26 +773,6 @@ impl TerminalOwner<'_> {
         )
         .await
         .ok();
-    }
-
-    async fn find_sole_helper(
-        &self,
-        cutoff: Instant,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
-        let helper = self
-            .manager
-            .terminal_helper(
-                self.started,
-                self.cgroup,
-                self.attempt,
-                self.release,
-                cutoff,
-            )
-            .await?;
-        if helper.is_none() {
-            tokio::time::sleep(WITNESS_POLL).await;
-        }
-        Ok(helper)
     }
 
     fn request_payload_stop(
