@@ -697,6 +697,7 @@ fn process_state(pid: u32) -> Option<char> {
     stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn wait_until_running_or_idle(pid: u32) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

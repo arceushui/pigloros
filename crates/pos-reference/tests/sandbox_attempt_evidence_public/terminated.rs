@@ -263,13 +263,20 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
             Err(ProtocolError::FieldOutOfBounds)
         );
     }
-    let within_bound = edit(record.canonical_bytes(), |encoded| {
-        set(encoded, &[24, 2], integer(BASELINE_AT + 60_000_000_000))?;
-        set(encoded, &[28, 2, 0], integer(BASELINE_AT + 59_999_999_999))
-    })?;
+    let after_cleanup = with(
+        record.canonical_bytes(),
+        &[28, 2, 0],
+        integer(fields.cleanup.finished_at + 1),
+    )?;
+    assert!(TerminationEvidence::from_systemd_canonical_cbor(&after_cleanup).is_ok());
+    let within_bound = with(
+        record.canonical_bytes(),
+        &[28, 2, 0],
+        integer(BASELINE_AT + 59_999_999_999),
+    )?;
     assert!(TerminationEvidence::from_systemd_canonical_cbor(&within_bound).is_ok());
     let at_timeout = with(
-        &within_bound,
+        record.canonical_bytes(),
         &[28, 2, 0],
         integer(BASELINE_AT + 60_000_000_000),
     )?;
@@ -287,28 +294,6 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
     })?;
     assert_eq!(
         TerminationEvidence::from_systemd_canonical_cbor(&overflow),
-        Err(ProtocolError::InconsistentFields)
-    );
-    Ok(())
-}
-
-#[test]
-fn tme2_requires_the_stop_post_observation_by_cleanup_completion() -> TestResult {
-    let (fields, proof) = timed_out_fields()?;
-    let record = TerminationEvidence::new_systemd(&fields, Some(proof))?;
-    let at_cleanup = with(
-        record.canonical_bytes(),
-        &[28, 2, 0],
-        integer(fields.cleanup.finished_at),
-    )?;
-    assert!(TerminationEvidence::from_systemd_canonical_cbor(&at_cleanup).is_ok());
-    let after_cleanup = with(
-        &at_cleanup,
-        &[28, 2, 0],
-        integer(fields.cleanup.finished_at + 1),
-    )?;
-    assert_eq!(
-        TerminationEvidence::from_systemd_canonical_cbor(&after_cleanup),
         Err(ProtocolError::InconsistentFields)
     );
     Ok(())

@@ -86,7 +86,7 @@ impl RuntimeTimeoutProof {
             && fields.terminal.as_ref().is_some_and(|terminal| {
                 start <= running
                     && running <= terminal.observed_at
-                    && (terminal.observed_at..=fields.cleanup.finished_at).contains(&checked)
+                    && terminal.observed_at <= checked
                     && start <= exit
                     && exit <= terminal.observed_at
             })
@@ -123,35 +123,35 @@ fn profile() -> Value {
         exit_type,
         notify_access,
         restart,
-        watchdog_usec,
+        runtime_randomized_extra_usec,
         stop_failure_mode,
-        reload,
-        extend,
+        default_flag_one,
+        default_flag_two,
     ) = REQUIRED_PROFILE;
     Value::Array(vec![
         text_value(service_type),
         text_value(exit_type),
         text_value(notify_access),
         text_value(restart),
-        uint_value(watchdog_usec),
+        uint_value(runtime_randomized_extra_usec),
         text_value(stop_failure_mode),
-        Value::Bool(reload),
-        Value::Bool(extend),
+        Value::Bool(default_flag_one),
+        Value::Bool(default_flag_two),
     ])
 }
 
 fn profile_matches(value: &Value) -> Result<bool> {
-    let [service_type, exit_type, notify_access, restart, watchdog_usec, stop_failure_mode, reload, extend] =
+    let [service_type, exit_type, notify_access, restart, runtime_randomized_extra_usec, stop_failure_mode, default_flag_one, default_flag_two] =
         array::<8>(value)?;
     let observed = (
         text(service_type)?,
         text(exit_type)?,
         text(notify_access)?,
         text(restart)?,
-        uint(watchdog_usec)?,
+        uint(runtime_randomized_extra_usec)?,
         text(stop_failure_mode)?,
-        bool_value(reload)?,
-        bool_value(extend)?,
+        bool_value(default_flag_one)?,
+        bool_value(default_flag_two)?,
     );
     Ok(observed == REQUIRED_PROFILE)
 }

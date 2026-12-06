@@ -2042,18 +2042,12 @@ class ImageMountPointTests(unittest.TestCase):
                     re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
                 )
 
-        launcher = ".pigloros/release-launcher"
-        mount_directories = ROOT_MOUNT_POINTS - {launcher}
         support_directories = {"usr/lib", "usr/share/pigloros", ".pigloros"}
         self.assertEqual(
             created_directories,
-            mount_directories | support_directories,
+            ROOT_DIRECTORY_MOUNT_POINTS | support_directories,
         )
-        self.assertEqual(created_files, {launcher})
-        self.assertLessEqual(ROOT_DIRECTORY_MOUNT_POINTS, created_directories)
-        self.assertTrue(ROOT_DIRECTORY_MOUNT_POINTS.isdisjoint(created_files))
-        self.assertIn(ROOT_FILE_MOUNT_POINT, created_files)
-        self.assertNotIn(ROOT_FILE_MOUNT_POINT, created_directories)
+        self.assertEqual(created_files, {ROOT_FILE_MOUNT_POINT})
 
     def test_every_hardening_property_is_classified(self):
         source = (ROOT / "apps/pos-sandboxd/src/hardening.rs").read_text()

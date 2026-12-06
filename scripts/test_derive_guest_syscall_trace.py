@@ -74,7 +74,14 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
 
     def test_a_number_with_two_names_is_ambiguous_and_the_trace_refuses_it(self) -> None:
         table = DERIVE.parse_table(
-            ["#define __NR_a 1", "#define __NR3264_b 2", "#define __NR_c 2", "#define x 3"]
+            [
+                "#define __NR_a 1",
+                "#define __NR3264_b 2",
+                "#define __NR_c 2",
+                "#define x 3",
+                "#define __NR_non_ascii ١٢",
+                "#define __NR_superscript ²",
+            ]
         )
         self.assertEqual(table, {1: "a", 2: "b|c"})
         with self.assertRaises(SystemExit):
