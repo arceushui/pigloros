@@ -7,7 +7,8 @@
 use axum::http::StatusCode;
 use pos_core::{
     store::SeqRange, AuthorityPersistencePortV1, AuthorizationDenialEvidenceV1,
-    AuthorizationOutcomeV1, CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind,
+    AuthorizationOutcomeV1, CanonicalBytes, ConsentAuthorityOriginV1, ErasureRecoveryLimitsV1,
+    EventDraft, Kind,
 };
 use pos_runtime::{
     PreviewClaimKeyV1, PreviewClaimV1, PreviewFailureCodeV1, PreviewOutcomeV1, PreviewRequestV1,
@@ -276,14 +277,14 @@ fn assert_catalogues_answer(profile: &str, gate: &Arc<dyn ErasureGate>) {
     let seam_registry = SeamActionCatalogueV1.world_action_registry(
         profile,
         &bodies,
-        ConsentAuthority::new(),
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
         Arc::clone(gate),
     );
     assert!(must(seam_registry).is_some(), "{profile}");
     let release = NoInstalledActionCatalogueV1.world_action_registry(
         profile,
         &bodies,
-        ConsentAuthority::new(),
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
         Arc::clone(gate),
     );
     assert!(must(release).is_none(), "{profile}");

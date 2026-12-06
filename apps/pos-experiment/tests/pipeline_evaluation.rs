@@ -15,12 +15,13 @@ use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactRedactionStateV1,
     ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityCommitOutcomeV1, AuthorityMutationPermitV1,
     AuthorityPersistenceBindingV1, AuthorityPersistenceErrorV1, AuthorityPersistencePortV1,
-    CapabilityGrantV1, CapabilityRevocationV1, ConsentAuthority, ConsentGrantedV1, CoreError,
-    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureKeyRoleV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, Hash, PersistedAuthorityV1, PipelineAdmissionBasisV1,
-    PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1, PipelineAdmissionPortV1,
-    PipelineIngressV1, PipelineOutcomeV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, ScheduledObservationProfileV1, Timeline, MODALITY_PERSONA,
+    CapabilityGrantV1, CapabilityRevocationV1, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentGrantPolicyV1, CoreError, ErasureArtifactClassV1, ErasureContainmentGateV1,
+    ErasureKeyRoleV1, ErasureReferenceV1, ErasureReplayClaimV1, Hash, PersistedAuthorityV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
+    PipelineAdmissionPortV1, PipelineIngressV1, PipelineOutcomeV1, RegisteredArtifactV1,
+    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, ScheduledObservationProfileV1, Timeline,
+    MODALITY_PERSONA,
 };
 use pos_experiment::{
     CalibrationReportEvaluatorV1, CommittedRangeIntegrityEvaluatorV1, Experiment, ExperimentConfig,
@@ -739,7 +740,7 @@ fn closed_consent_scope_refuses_evaluation() {
     let fixture = Fixture::new();
     let mut session = fixture
         .experiment("pipeline-consent", StoreConfig::Memory)
-        .with_consent_authority(ConsentAuthority::new())
+        .with_consent_authority(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared))
         .start()
         .test_ok();
     session
@@ -778,13 +779,13 @@ fn evaluator_inputs_withhold_protected_committed_events() {
         )
         .test_ok();
     let session = experiment.start().test_ok();
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let token = authority.record_grant_on_timeline(
         session.timeline().id(),
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: fixture.actor,
             grantee_id: EntityId::new(),
-            purpose: "pipeline-protected-evidence".to_owned(),
+            purpose_digest: [0; 32],
             modalities: MODALITY_PERSONA,
             min_geo_resolution: 0,
             fork_permitted: false,

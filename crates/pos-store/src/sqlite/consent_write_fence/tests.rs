@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use pos_core::{
-    ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
-    ConsentGrantedV1, ConsentLeaseGenerationV1, CoreError, EntityId, ErasureContainmentGateV1,
-    EventDraft, EventStore, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1, MODALITY_LOCATION,
+    AppendDedupScope, ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1,
+    ConsentAuthorityOriginV1, ConsentLeaseGenerationV1, ConsentRevokedV1, CoreError, EntityId,
+    ErasureContainmentGateV1, EventDraft, EventStore, Kind, TimelineId,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
 use crate::sqlite::SqliteStore;
@@ -16,29 +17,23 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn permit_at(generation: u64) -> Result<ConsentAppendPermit, Box<dyn std::error::Error>> {
     let generation = ConsentLeaseGenerationV1::new(generation).ok_or("zero generation")?;
     Ok(
-        ConsentAuthority::with_origin(ConsentAuthorityOriginV1::Leased(generation))
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(generation))
             .serving_append_permit()?,
     )
 }
 
-fn grant_draft() -> Result<EventDraft, Box<dyn std::error::Error>> {
+fn revocation_draft() -> Result<EventDraft, Box<dyn std::error::Error>> {
     let subject = EntityId::new();
-    let grant = ConsentGrantedV1 {
+    let revocation = ConsentRevokedV1 {
         subject_id: subject,
         grantee_id: EntityId::new(),
-        purpose: "write-fence".to_owned(),
-        modalities: MODALITY_LOCATION,
-        min_geo_resolution: 1,
-        fork_permitted: false,
-        export_permitted: false,
-        retention_days: 0,
-        expiry_secs: 0,
         grant_seq: 1,
+        fence_seq: 1,
     };
     Ok(EventDraft::new(
         subject,
-        Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
-        grant.encode()?,
+        Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1),
+        revocation.encode()?,
     ))
 }
 
@@ -78,8 +73,9 @@ fn append(
     timeline: TimelineId,
     permit: ConsentAppendPermit,
 ) -> Result<Option<Vec<pos_core::Event>>, CoreError> {
-    let draft = grant_draft().map_err(|error| CoreError::Storage(error.to_string()))?;
-    store.append_consent_bounded(timeline, &[draft], permit, 10)
+    let draft = revocation_draft().map_err(|error| CoreError::Storage(error.to_string()))?;
+    let scope = AppendDedupScope::from_keyed_hash([7; 32]);
+    store.append_consent_revocation_bounded(timeline, &[draft], permit, 10, scope)
 }
 
 fn is_fenced(result: &Result<Option<Vec<pos_core::Event>>, CoreError>) -> bool {
@@ -124,7 +120,8 @@ fn a_missing_generation_row_refuses() -> TestResult {
 #[test]
 fn an_unshared_permit_appends_without_a_lease_row() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
-    let permit = ConsentAuthority::new().serving_append_permit()?;
+    let permit =
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.bind_consent_authority(permit)?;
     let timeline = store.create_timeline("write-fence-unshared")?.id();

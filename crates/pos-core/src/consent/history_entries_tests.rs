@@ -23,18 +23,21 @@ fn policy() -> ConsentGrantPolicyV1 {
     }
 }
 
-fn plaintext_twin(policy: &ConsentGrantPolicyV1) -> ConsentGrantedV1 {
-    ConsentGrantedV1 {
-        subject_id: policy.subject_id,
-        grantee_id: policy.grantee_id,
-        purpose: "twin".to_owned(),
-        modalities: policy.modalities,
-        min_geo_resolution: policy.min_geo_resolution,
-        fork_permitted: policy.fork_permitted,
-        export_permitted: policy.export_permitted,
-        retention_days: policy.retention_days,
-        expiry_secs: policy.expiry_secs,
-        grant_seq: policy.grant_seq,
+fn event(event_type: &str, entity: EntityId, payload: CanonicalBytes, seq: u64) -> Event {
+    Event {
+        id: EventId::new(),
+        entity,
+        event_type: Kind::new(event_type),
+        payload,
+        wall_time: WallTime::from_micros(1),
+        seq: Seq::from_u64(seq),
+        causation_id: None,
+        correlation_id: None,
+        schema_version: SchemaVersion::V1,
+        signature: None,
+        signature_identity: None,
+        origin: None,
+        payload_hash: Hash::from_bytes([0; 32]),
     }
 }
 
@@ -48,21 +51,12 @@ fn revocation_event(
         grant_seq: policy.grant_seq,
         fence_seq,
     };
-    Ok(Event {
-        id: EventId::new(),
-        entity: policy.subject_id,
-        event_type: Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1),
-        payload: revocation.encode()?,
-        wall_time: WallTime::from_micros(1),
-        seq: Seq::from_u64(fence_seq),
-        causation_id: None,
-        correlation_id: None,
-        schema_version: SchemaVersion::V1,
-        signature: None,
-        signature_identity: None,
-        origin: None,
-        payload_hash: Hash::from_bytes([0; 32]),
-    })
+    Ok(event(
+        EVENT_TYPE_CONSENT_REVOKED_V1,
+        policy.subject_id,
+        revocation.encode()?,
+        fence_seq,
+    ))
 }
 
 fn restore_grant(
@@ -84,31 +78,26 @@ fn session_token(
 }
 
 #[test]
-fn the_policy_form_restores_the_session_of_the_plaintext_form() -> TestResult {
-    let authority = ConsentAuthority::new();
+fn the_policy_form_records_a_session_for_its_clear_fields() {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
-    let twin = plaintext_twin(&policy);
-    let from_plaintext = authority.record_grant_on_timeline(timeline, &twin);
-    restore_grant(&authority, timeline, policy)?;
-    let from_policy = session_token(&authority, timeline, policy.subject_id)?;
-    assert_eq!(from_policy, from_plaintext);
-    let valid = authority.validate_on_timeline(timeline, &from_policy, 0, 0);
+    let token = authority.record_grant_on_timeline(timeline, &policy);
+    let valid = authority.validate_on_timeline(timeline, &token, 0, 0);
     assert_eq!(valid, Ok(()));
+    assert_eq!(token.grant_seq(), policy.grant_seq);
 
     let narrower = ConsentGrantPolicyV1 {
         modalities: MODALITY_LOCATION,
         ..policy
     };
-    restore_grant(&authority, timeline, narrower)?;
-    let other = session_token(&authority, timeline, policy.subject_id)?;
-    assert_ne!(other, from_plaintext);
-    Ok(())
+    let other = authority.record_grant_on_timeline(timeline, &narrower);
+    assert_ne!(other, token);
 }
 
 #[test]
 fn a_policy_outside_the_grant_bounds_is_refused_and_restores_nothing() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let valid = policy();
     let nil = EntityId::from_ulid(ulid::Ulid::nil());
@@ -147,7 +136,7 @@ fn a_policy_outside_the_grant_bounds_is_refused_and_restores_nothing() -> TestRe
 
 #[test]
 fn entries_restore_a_verified_grant_and_apply_a_revocation_event() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
@@ -173,7 +162,7 @@ fn entries_restore_a_verified_grant_and_apply_a_revocation_event() -> TestResult
 
 #[test]
 fn an_unmatched_revocation_leaves_the_restored_sessions_unchanged() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
@@ -197,7 +186,7 @@ fn an_unmatched_revocation_leaves_the_restored_sessions_unchanged() -> TestResul
 
 #[test]
 fn entries_replace_only_the_restored_timeline() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let restored = TimelineId::new();
     let untouched = TimelineId::new();
     let policy = policy();
@@ -213,7 +202,7 @@ fn entries_replace_only_the_restored_timeline() -> TestResult {
 
 #[test]
 fn the_history_limit_applies_to_entries() -> TestResult {
-    let authority = ConsentAuthority::new();
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let count = MAX_CONSENT_HISTORY_EVENTS + 1;
     let grant = ConsentHistoryEntry::Grant(policy());
@@ -221,5 +210,104 @@ fn the_history_limit_applies_to_entries() -> TestResult {
     let refused = authority.restore_from_history_entries(timeline, &entries);
     assert_eq!(refused, Err(ConsentCodecError::HistoryTooLong { count }));
     authority.restore_from_history_entries(timeline, &entries[1..])?;
+    Ok(())
+}
+
+#[test]
+fn a_grant_event_handed_over_undecoded_is_refused() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    restore_grant(&authority, timeline, policy)?;
+    let token = session_token(&authority, timeline, policy.subject_id)?;
+    let grant = event(
+        EVENT_TYPE_CONSENT_GRANTED_V1,
+        policy.subject_id,
+        CanonicalBytes::from_static(b"payload"),
+        policy.grant_seq,
+    );
+    let entries = [ConsentHistoryEntry::Event(&grant)];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::WrongVersion));
+    let valid = authority.validate_on_timeline(timeline, &token, 100, 0);
+    assert_eq!(valid, Ok(()));
+    Ok(())
+}
+
+#[test]
+fn revocation_events_must_decode_and_name_their_own_coordinates() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    restore_grant(&authority, timeline, policy)?;
+    let token = session_token(&authority, timeline, policy.subject_id)?;
+    let malformed = event(
+        EVENT_TYPE_CONSENT_REVOKED_V1,
+        policy.subject_id,
+        CanonicalBytes::from_static(b"malformed"),
+        9,
+    );
+    let entries = [ConsentHistoryEntry::Event(&malformed)];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::CborError));
+
+    let mut shifted = revocation_event(&policy, 9)?;
+    shifted.seq = Seq::from_u64(10);
+    let entries = [
+        ConsentHistoryEntry::Grant(policy),
+        ConsentHistoryEntry::Event(&shifted),
+    ];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::HistoryCoordinateMismatch));
+
+    let mut foreign = revocation_event(&policy, 9)?;
+    foreign.entity = EntityId::new();
+    let entries = [
+        ConsentHistoryEntry::Grant(policy),
+        ConsentHistoryEntry::Event(&foreign),
+    ];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::HistoryCoordinateMismatch));
+    let unfenced = authority.validate_on_timeline(timeline, &token, 100, 0);
+    assert_eq!(unfenced, Ok(()));
+
+    let aligned = revocation_event(&policy, 9)?;
+    let entries = [
+        ConsentHistoryEntry::Grant(policy),
+        ConsentHistoryEntry::Event(&aligned),
+    ];
+    authority.restore_from_history_entries(timeline, &entries)?;
+    let fenced = authority.validate_on_timeline(timeline, &token, 100, 0);
+    assert_eq!(fenced, Err(ConsentError::Revoked));
+    Ok(())
+}
+
+#[test]
+fn events_outside_the_consent_namespace_are_ignored() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    let other = event(
+        "world.observation.v1",
+        policy.subject_id,
+        CanonicalBytes::from_static(b"ignored"),
+        1,
+    );
+    let entries = [
+        ConsentHistoryEntry::Grant(policy),
+        ConsentHistoryEntry::Event(&other),
+    ];
+    authority.restore_from_history_entries(timeline, &entries)?;
+    session_token(&authority, timeline, policy.subject_id)?;
+
+    let consent_kind = event(
+        "consent.unknown.v1",
+        policy.subject_id,
+        CanonicalBytes::from_static(b"refused"),
+        1,
+    );
+    let entries = [ConsentHistoryEntry::Event(&consent_kind)];
+    let refused = authority.restore_from_history_entries(timeline, &entries);
+    assert_eq!(refused, Err(ConsentCodecError::WrongVersion));
     Ok(())
 }

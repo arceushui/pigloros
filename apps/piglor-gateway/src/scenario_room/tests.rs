@@ -57,8 +57,9 @@ mod served {
     use crate::{
         executor::scenario_room::{RoomOutcomeV1, RoomStoreErrorV1},
         local_principal::{
-            load_local_principal, local_gateway, provision_local_principal, provision_on_host,
-            LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+            load_local_principal, local_gateway, owner_seed::seed_owner_grants,
+            provision_local_principal, provision_on_host, LocalConsentDraftV1,
+            LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
         },
         mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
         operation::ACTOR_ENTITY_HEADER,
@@ -151,6 +152,8 @@ mod served {
                 &ErasureCoordinatorCompositionV1::closed(),
             )
         };
+        provision_on_host(&mut host()?, provision)?;
+        seed_owner_grants(&path, provision)?;
         provision_on_host(&mut host()?, provision)?;
         let binding = test_binding(GatewayModeProfileIdV1::Local, []);
         let host = host()?;

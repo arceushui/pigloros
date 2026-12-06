@@ -11,8 +11,8 @@ use pos_core::{
     event::{CanonicalBytes, Event, EventDraft, Kind},
     ids::{EntityId, EventId, PluginId, TimelineId},
     store::SeqRange,
-    Capability, ConsentAuthority, ConsentCapabilityToken, ConsentGrantedV1,
-    ErasureContainmentGateV1, Plugin, MODALITY_PERSONA,
+    Capability, ConsentAuthority, ConsentAuthorityOriginV1, ConsentCapabilityToken,
+    ConsentGrantPolicyV1, ErasureContainmentGateV1, Plugin, MODALITY_PERSONA,
 };
 use pos_plugin_eval::{
     EvalDerivationConfigV1, EvalDerivationDriver, EvalDiagnosticsV1,
@@ -160,10 +160,10 @@ fn persona_token(
 ) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
-            purpose: "eval-source-quarantine-seam".to_owned(),
+            purpose_digest: [0; 32],
             modalities: MODALITY_PERSONA,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -253,7 +253,7 @@ fn each_bad_eligible_source_is_quarantined_while_the_pass_commits_and_recurs() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("quarantine").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = ids(
             store.as_mut(),
             timeline,
@@ -316,7 +316,7 @@ fn invalid_probabilities_are_quarantined_and_the_closed_bounds_derive() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("probabilities").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let observed = PredictionOutcomeV1::Observed(true);
         let probabilities = [
             0.0,
@@ -368,7 +368,7 @@ fn a_later_mapping_derives_a_quarantined_source_exactly_once() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("later-mapping").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = ids(
             store.as_mut(),
             timeline,
@@ -436,7 +436,7 @@ fn a_mapping_rollback_records_findings_only_and_never_rederives() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("rollback").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let derived = ids(
             store.as_mut(),
             timeline,
@@ -494,7 +494,7 @@ fn the_host_publishes_partial_pair_findings_and_the_decoded_sources() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("precedence").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let sources = ids(
             store.as_mut(),
             timeline,
@@ -537,7 +537,7 @@ fn an_invalid_verified_prefix_still_discards_the_pass() {
     for (name, mut store) in stores() {
         let timeline = store.create_timeline("invalid-prefix").test_ok().id();
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         store
             .append(
                 timeline,
@@ -575,7 +575,7 @@ fn an_invalid_verified_prefix_still_discards_the_pass() {
 fn a_timeline_inside_a_frozen_erasure_scope_never_reaches_eval() {
     for (name, mut store) in stores() {
         let entity = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let bad_sources = [
             draft_prediction_source(entity, 0.6, PredictionOutcomeV1::Observed(true)),
             unreadable(entity),

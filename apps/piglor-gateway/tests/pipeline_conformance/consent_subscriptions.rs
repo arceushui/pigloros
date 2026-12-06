@@ -16,8 +16,8 @@ use std::sync::{
 };
 
 use pos_core::{
-    ActionApprover, ConsentAuthority, ConsentCapabilityToken, ConsentGrantedV1, EntityId, Hash,
-    Kind, TimelineId,
+    ActionApprover, ConsentAuthority, ConsentAuthorityOriginV1, ConsentCapabilityToken,
+    ConsentGrantPolicyV1, EntityId, Hash, Kind, TimelineId,
 };
 use pos_runtime::{
     DomainImplementationKindV1, Driver, ManifestSlotV1, ObservationView, OutputAdmissionErrorV1,
@@ -361,10 +361,10 @@ fn bare_token(
 ) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: subject,
             grantee_id: EntityId::new(),
-            purpose: "pipeline-conformance".to_owned(),
+            purpose_digest: [0; 32],
             modalities: 0,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -388,7 +388,7 @@ pub fn verified_prefix_delivery_loses_nothing() -> Capture {
         let timeline = backend.create_timeline("r4-verified").test_ok().id();
         let subject = EntityId::new();
         let other = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut registry = gated_registry(Some(&authority));
         let driver = SubscriptionDriver::new(subject, &[PERSONA, ORDINARY], true);
         let subscriber = Subscriber::register(&mut registry, "r4.verified", driver);
@@ -434,7 +434,7 @@ pub fn cursor_subscription_to_ordinary_types_is_unchanged() -> Capture {
     for (store, mut backend) in stores() {
         let timeline = backend.create_timeline("r4-cursor").test_ok().id();
         let subject = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut registry = gated_registry(Some(&authority));
         let driver = SubscriptionDriver::new(subject, &[ORDINARY, LATER], false);
         let subscriber = Subscriber::register(&mut registry, "r4.cursor", driver);
@@ -480,7 +480,7 @@ pub fn registration_snapshot_governs() -> Capture {
         let timeline = backend.create_timeline("r4-snapshot").test_ok().id();
         let subject = EntityId::new();
         let other = EntityId::new();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let mut registry = gated_registry(Some(&authority));
         let mut cursor = SubscriptionDriver::new(subject, &[ORDINARY], false);
         cursor.changed_subscriptions = kinds(&[ORDINARY, LATER, PERSONA]);

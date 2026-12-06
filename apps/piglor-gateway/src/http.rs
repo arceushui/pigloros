@@ -1088,8 +1088,7 @@ const UNAVAILABLE: ProblemShape = (
 const fn request_problem(error: &GatewayError) -> ProblemShape {
     use ProblemCodeV1 as Code;
     match error {
-        GatewayError::ConsentGrantSequenceMismatch
-        | GatewayError::ConsentRevocationFenceMismatch => {
+        GatewayError::ConsentRevocationFenceMismatch => {
             (Code::ConsentInvalid, StatusCode::BAD_REQUEST, false)
         }
         GatewayError::LedgerWriteDisabled | GatewayError::AuthorizationDenied(_) => {
@@ -2391,7 +2390,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 18] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 17] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2444,11 +2443,6 @@ osf_link = \"https://osf.io/example\"\n";
             (
                 GatewayError::AuthorizationUnavailable,
                 "unauthenticated",
-                false,
-            ),
-            (
-                GatewayError::ConsentGrantSequenceMismatch,
-                "consent-invalid",
                 false,
             ),
             (
@@ -3279,7 +3273,9 @@ osf_link = \"https://osf.io/example\"\n";
                     bus: broadcast::channel(EVENT_BUS_CAPACITY).0,
                     limits: crate::GatewayLimits::LOCAL_DEFAULT,
                     owntracks_enabled: false,
-                    consent_authority: pos_core::ConsentAuthority::new(),
+                    consent_authority: pos_core::ConsentAuthority::new(
+                        pos_core::ConsentAuthorityOriginV1::Unshared,
+                    ),
                     consent_history_locks: crate::new_consent_history_locks(),
                     pending_consent_cleanup: crate::new_pending_consent_cleanup(),
                     action_registry: crate::gateway_action_registry(),

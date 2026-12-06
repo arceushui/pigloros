@@ -2,8 +2,8 @@
 //! I1 binding digest and I3 step 5 stitched checks.
 
 use pos_core::{
-    CanonicalBytes, ConsentGrantPolicyV1, ConsentGrantedV1, ConsentRevokedV1, EntityId, EventStore,
-    TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    CanonicalBytes, ConsentGrantPolicyV1, ConsentRevokedV1, EntityId, EventStore, TimelineId,
+    EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
@@ -260,42 +260,6 @@ fn a_revocation_of_another_grantee_does_not_name_the_session() -> TestResult {
 #[test]
 fn a_revocation_of_another_grant_does_not_name_the_session() -> TestResult {
     assert!(!names_session(entity(0), entity(16), 2)?);
-    Ok(())
-}
-
-fn v1_grant_names_session(subject: EntityId, grantee: EntityId) -> Result<bool, Failure> {
-    let grant = ConsentGrantedV1 {
-        subject_id: subject,
-        grantee_id: grantee,
-        purpose: "journal".to_owned(),
-        modalities: pos_core::MODALITY_LOCATION,
-        min_geo_resolution: 1,
-        fork_permitted: false,
-        export_permitted: false,
-        retention_days: 1,
-        expiry_secs: 0,
-        grant_seq: 1,
-    };
-    let payload = grant.encode()?;
-    let named = request(TimelineId::from_ulid(Ulid::from_bytes([3; 16])), entity(16));
-    Ok(grant_names_session(payload.as_slice(), &named).map_err(|_| "corrupt")?)
-}
-
-#[test]
-fn a_v1_grant_matching_subject_and_grantee_names_the_session() -> TestResult {
-    assert!(v1_grant_names_session(entity(0), entity(16))?);
-    Ok(())
-}
-
-#[test]
-fn a_v1_grant_of_another_subject_does_not_name_the_session() -> TestResult {
-    assert!(!v1_grant_names_session(entity(40), entity(16))?);
-    Ok(())
-}
-
-#[test]
-fn a_v1_grant_of_another_grantee_does_not_name_the_session() -> TestResult {
-    assert!(!v1_grant_names_session(entity(0), entity(40))?);
     Ok(())
 }
 

@@ -10,10 +10,11 @@ use std::sync::{
 };
 
 use pos_core::{
-    fork_ancestry, CanonicalBytes, ConsentAuthority, ConsentCapabilityToken, ConsentGrantedV1,
-    EntityId, ErasureContainmentErrorV1, ErasureContainmentGateV1, ErasureHostErrorV1,
-    ErasureProtectedOperationV1, ErasureRecoveryLimitsV1, EventDraft, EventStore, Kind,
-    SchemaVersion, Seq, TimelineId, TimelineMeta,
+    fork_ancestry, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentCapabilityToken, ConsentGrantPolicyV1, EntityId, ErasureContainmentErrorV1,
+    ErasureContainmentGateV1, ErasureHostErrorV1, ErasureProtectedOperationV1,
+    ErasureRecoveryLimitsV1, EventDraft, EventStore, Kind, SchemaVersion, Seq, TimelineId,
+    TimelineMeta,
 };
 use pos_runtime::{
     Driver, ErasureExecutionHostV1, ObservationView, PluginRegistry, RuntimeError, StepOutput,
@@ -61,10 +62,10 @@ fn draft() -> EventDraft {
 fn grant(timeline: TimelineId, authority: &ConsentAuthority) -> ConsentCapabilityToken {
     authority.record_grant_on_timeline(
         timeline,
-        &ConsentGrantedV1 {
+        &ConsentGrantPolicyV1 {
             subject_id: EntityId::new(),
             grantee_id: EntityId::new(),
-            purpose: "inherited-scope".to_owned(),
+            purpose_digest: [0; 32],
             modalities: pos_core::MODALITY_PERSONA,
             min_geo_resolution: 0,
             fork_permitted: false,
@@ -97,7 +98,7 @@ impl Fixture {
         store.append(root, &[draft(), draft()]).test_ok();
         let child = store.fork(root, Seq::from_u64(2), "child").test_ok().id();
         let unrelated = store.create_timeline("unrelated").test_ok().id();
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let token = grant(child, &authority);
         let steps = Arc::new(AtomicUsize::new(0));
         let mut registry = PluginRegistry::new()

@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
-    ConsentAuthority, ConsentGrantPolicyV1, ErasureContainmentGateV1, EventId,
-    GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRoleV1, OwnerIdV1, PreparedSubjectAppendAuthorizationV1, Seq, Signature,
-    TimelineEventEnvelopeV1, TimelineId,
+    ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantPolicyV1, ErasureContainmentGateV1,
+    EventId, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1, PreparedSubjectAppendAuthorizationV1,
+    Seq, Signature, TimelineEventEnvelopeV1, TimelineId,
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
@@ -693,7 +693,8 @@ fn the_permit_gate_refuses_an_unbound_a_foreign_and_a_gateway_bound_store() -> T
     closed(unbound)?;
     // A store that binds the Gateway permit instead refuses every grant.
     let mut gateway = world.open_unbound()?;
-    let consent_permit = ConsentAuthority::new().serving_append_permit()?;
+    let consent_permit =
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
     gateway.guarded(|binding| binding.store().bind_consent_authority(consent_permit))??;
     assert_eq!(
         append(&mut world, &mut gateway, &grant(0)),

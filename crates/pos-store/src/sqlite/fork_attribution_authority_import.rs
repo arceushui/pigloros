@@ -19,7 +19,7 @@ use pos_core::{
 };
 use rusqlite::{params, types::Value, Connection, OptionalExtension};
 
-use super::{begin_immediate_sql, SqliteStore};
+use super::{immediate_begin_sql, SqliteStore};
 use crate::fork_attribution_authority_import::{
     core_failure, run_import, ForkAttributionAuthorityImportErrorV1 as ImportError,
     ForkAttributionAuthorityImportPortV1, ForkAttributionAuthorityImportReceiptV1,
@@ -640,7 +640,7 @@ impl ImportBackendV1 for SqliteStore {
     where
         F: FnOnce(&mut Self) -> Result<T, ImportError>,
     {
-        self.conn.execute_batch(begin_immediate_sql())?;
+        self.conn.execute_batch(immediate_begin_sql())?;
         let result = body(self);
         finish_import(&self.conn, result)
     }

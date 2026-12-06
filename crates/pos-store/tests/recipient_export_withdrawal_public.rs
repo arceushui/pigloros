@@ -14,8 +14,9 @@ use std::{
 use pos_core::{
     local_erasure_export_recipient_v1, ArtifactClaimInputV1, ArtifactDataClassV1,
     ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, CanonicalBytes,
-    ConsentAuthority, ConsentGrantedV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
-    ErasureErrorV1, ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
+    ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantPolicyV1, EntityId,
+    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureErrorV1,
+    ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
     ErasureReplayClaimV1, EventDraft, EventStore, Hash, Kind, LocalErasureOwnerResultV1,
     LocalErasureRecipientExportWithdrawalV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1,
     OwnerIdV1, PreparedLocalOwnerEffectV1, RecipientExportPublicationRowV1,
@@ -100,7 +101,7 @@ impl Fixture {
         let database = temporary.path().join("recipient.sqlite");
         let mut store = SqliteStore::open(database.to_str().ok_or("database path is not UTF-8")?)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-        let authority = ConsentAuthority::new();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         store.bind_consent_authority(authority.serving_append_permit()?)?;
         let grantee = EntityId::new();
         let owner = RecipientKeyOwnerV1::open(directory, grantee)?;
@@ -147,10 +148,10 @@ impl Fixture {
         )?;
         let token = self.authority.record_grant_on_timeline(
             timeline,
-            &ConsentGrantedV1 {
+            &ConsentGrantPolicyV1 {
                 subject_id: subject,
                 grantee_id: self.grantee,
-                purpose: "recipient-export-withdrawal".to_owned(),
+                purpose_digest: [0; 32],
                 modalities: pos_core::MODALITY_EXPORT,
                 min_geo_resolution: 0,
                 fork_permitted: false,
