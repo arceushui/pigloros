@@ -72,6 +72,7 @@ pub const MODES: &[(&str, Mode)] = &[
         "oversized-output",
         Mode::Fixture(Fixture::OversizedOutput(0)),
     ),
+    ("cpu-burn", Mode::Fixture(Fixture::CpuBurn)),
     ("adapter-crash", Mode::Fixture(Fixture::AdapterCrash)),
     (
         "terminal-watchdog",

@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pos_reference::adapter_transport::write_attempt;
 use pos_reference::evaluator::CaseAttempt;
@@ -66,6 +66,8 @@ pub enum Fixture {
     AdapterCrash,
     /// Exit without output after receiving a manager termination signal.
     TerminalWatchdog,
+    /// Keep one thread runnable across several cgroup CPU periods.
+    CpuBurn,
     /// Create and feed a child before reporting completion.
     TerminalStraggler,
     /// Write bytes that are not an EAO1 stream.
@@ -127,6 +129,7 @@ impl Fixture {
                 | Self::ForeignSignals
                 | Self::OrphanedChild
                 | Self::AdapterCrash
+                | Self::CpuBurn
                 | Self::TerminalWatchdog
                 | Self::TerminalStraggler
                 | Self::MalformedOutput,
@@ -155,6 +158,13 @@ pub fn apply(
         Fixture::ReadOnlyRootWrite => judge(&probe::read_only_root_write(Path::new(targets.root))),
         Fixture::NetworkEscape => judge(&probe::network_escape(targets)),
         Fixture::ForeignSignals => judge(&probe::foreign_signals(targets.last_pid)),
+        Fixture::CpuBurn => {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2) {
+                std::hint::spin_loop();
+            }
+            Ok(After::Report)
+        }
         Fixture::AdapterCrash => Err(AdapterRunError::Crashed),
         Fixture::MalformedOutput => write_all(output, MALFORMED).map(|()| After::Written),
         Fixture::OversizedOutput(bytes) => write_filler(output, bytes).map(|()| After::Written),

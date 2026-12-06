@@ -202,6 +202,7 @@ fn an_image_that_is_not_a_ddi_is_refused_before_anything_is_staged() -> TestResu
         key_file_name: "runtime.key".to_owned(),
         provider_binary: binary,
         export: directory.path().to_owned(),
+        cpu_quota: 1_000_000,
     };
     let refused = case.stage();
     assert!(
@@ -475,6 +476,48 @@ fn each_ceiling_must_be_a_positive_integer_within_the_guest_bound() -> TestResul
 }
 
 #[test]
+fn a_case_can_set_cpu_quota_without_passing_it_to_the_adapter() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("file");
+    std::fs::write(&file, "bytes")?;
+    let mut arguments = vec![
+        file.clone().into_os_string(),
+        file.clone().into_os_string(),
+        "CN: 01".into(),
+        file.clone().into_os_string(),
+        file.into_os_string(),
+        "runtime.key".into(),
+        "/provider/binary".into(),
+        "/export/directory".into(),
+    ];
+    arguments.extend(
+        [
+            "67108864",
+            "64",
+            "30000",
+            "1048576",
+            "16777216",
+            "--cpu-quota=750000",
+            "cpu-burn",
+        ]
+        .map(OsString::from),
+    );
+    let staged = StageCase::from_arguments(&arguments)?;
+    assert_eq!(staged.adapter_arguments, ["cpu-burn"]);
+    let limits = guest_limits(staged.ceilings, staged.cpu_quota);
+    assert_eq!(limits.broker[3], 750_000);
+    assert_eq!(limits.launch[3], 750_000);
+    for invalid in ["--cpu-quota=0", "--cpu-quota=1000001", "--cpu-quota="] {
+        arguments[13] = invalid.into();
+        assert!(matches!(
+            StageCase::from_arguments(&arguments),
+            Err(ConformanceError::StageUsage)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_ceiling_that_is_not_text_is_a_usage_error() {
     let mut values: Vec<OsString> = (0..13)
         .map(|index| OsString::from(if index < 8 { "x" } else { "1" }))
@@ -488,7 +531,7 @@ fn a_ceiling_that_is_not_text_is_a_usage_error() {
 
 #[test]
 fn the_staged_limits_are_the_ceilings_with_the_fixed_cpu_and_file_limits() {
-    let limits = guest_limits([67_108_864, 64, 30_000, 1_048_576, 16_777_216]);
+    let limits = guest_limits([67_108_864, 64, 30_000, 1_048_576, 16_777_216], 1_000_000);
     for each in [limits.broker, limits.launch] {
         assert_eq!(each[0], 67_108_864, "memory");
         assert_eq!(each[2], 64, "tasks");

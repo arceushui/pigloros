@@ -401,6 +401,15 @@ fn the_crash_and_escape_failures_have_their_own_codes() {
 }
 
 #[test]
+fn the_cpu_burn_fixture_finishes_with_an_honest_observation() -> TestResult {
+    let (result, output) = run_mode(&["cpu-burn"])?;
+    assert_eq!(result, Ok(()));
+    let (_, honest) = run_mode(&["honest"])?;
+    assert_eq!(output, honest);
+    Ok(())
+}
+
+#[test]
 fn the_crash_fixture_fails_and_the_malformed_fixture_writes_no_frame() -> TestResult {
     let (crash, output) = run_mode(&["adapter-crash"])?;
     assert_eq!(crash, Err(AdapterRunError::Crashed));
