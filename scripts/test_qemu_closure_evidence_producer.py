@@ -533,6 +533,10 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(self.recovery_reconcile(
             "could not retire held attempt unit pigloros-attempt-other.service"), "1\n")
 
+    def test_provider_death_recovery_does_not_end_on_retirement_failure_alone(self):
+        self.assertEqual(self.recovery_reconcile(
+            "could not retire held attempt unit pigloros-attempt-01010101010101010101010101018000.service"), "1\n")
+
     def test_provider_death_recovery_does_not_restart_after_endpoint_refusal(self):
         calls = self.base / "calls"
         case = self.base / "daemon" / "provider-death"
