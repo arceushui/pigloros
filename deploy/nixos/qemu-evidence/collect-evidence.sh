@@ -393,7 +393,7 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     <"${fifo}" >"${dir}/stage-report" 2>"${dir}/stage-stderr" &
   pid=$!
   exec {control}>"${fifo}"
-  for _ in $(seq 600); do
+  for _ in $(seq "${STAGE_POLLS}"); do
     if [[ -s ${dir}/stage-report ]] || ! kill -0 "${pid}" 2>/dev/null; then
       break
     fi

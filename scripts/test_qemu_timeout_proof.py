@@ -13,6 +13,7 @@ from qemu_timeout_proof import (
 
 
 INVOCATION = bytes(range(16))
+DIGEST = bytes(range(32))
 RUNNING_START = 20_000_000_000
 TERMINAL_TIME = 25_000_000_000
 STOP_CHECKED = 26_000_000_000
@@ -120,7 +121,7 @@ def encode(value: CborValue) -> bytes:
 
 def timeout_fields() -> list[CborValue]:
     fields: list[CborValue] = [None] * TME2_FIELD_COUNT
-    fields[:HEADER_FIELD_COUNT] = ["TME2", 1, bytes(16), bytes(32), bytes(32), bytes(32), 2]
+    fields[:HEADER_FIELD_COUNT] = ["TME2", 1, INVOCATION, DIGEST, DIGEST, DIGEST, 2]
     fields[TERMINAL_REQUESTED_FIELD] = [INVOCATION, [[0, 22], 23]]
     fields[TERMINAL_OBSERVED_FIELD] = [
         [[0, 22], 23],
@@ -141,7 +142,7 @@ def timeout_fields() -> list[CborValue]:
 
 
 def record(
-    changes: dict[tuple[int, ...], CborValue] | None = None, digest: bytes = bytes(32)
+    changes: dict[tuple[int, ...], CborValue] | None = None, digest: bytes = DIGEST
 ) -> bytes:
     fields = timeout_fields()
     for path, value in (changes or {}).items():
@@ -199,6 +200,17 @@ class TimeoutProofTests(unittest.TestCase):
         for path, value in cases:
             with self.subTest(path=path, value=value), self.assertRaises(TimeoutProofError):
                 check_timeout_proof(record({path: value}))
+        with self.assertRaises(TimeoutProofError):
+            check_timeout_proof(
+                record(
+                    {
+                        (TERMINAL_REQUESTED_FIELD, 0): bytes(16),
+                        (RUNTIME_TIMEOUT_PROOF_FIELD, PROOF_INVOCATION_INDEX): bytes(16),
+                    }
+                )
+            )
+        with self.assertRaises(TimeoutProofError):
+            check_timeout_proof(record(digest=bytes(32)))
 
     def test_each_temporal_constraint_is_enforced(self):
         cases = (
@@ -250,9 +262,11 @@ class TimeoutProofTests(unittest.TestCase):
         self.assertEqual(
             tme2_binding(record({SERVICE_FACTS_PATH: None}))[1], None
         )
-        for changes in ({(2,): b"short"}, {SERVICE_FACTS_PATH: [11, 0, 0]}):
+        for changes in ({(2,): b"short"}, {(2,): bytes(16)}, {SERVICE_FACTS_PATH: [11, 0, 0]}):
             with self.subTest(changes=changes), self.assertRaises(TimeoutProofError):
                 tme2_binding(record(changes))
+        with self.assertRaises(TimeoutProofError):
+            tme2_binding(record(digest=bytes(32)))
         with self.assertRaises(TimeoutProofError):
             tme2_binding(encode([timeout_fields(), bytes(31)]))
 

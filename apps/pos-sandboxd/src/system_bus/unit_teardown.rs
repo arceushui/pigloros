@@ -196,8 +196,22 @@ impl SystemdTransientUnitTransport {
             Ok(cgroup) => cgroup,
             Err(error) => return Err(SystemdAttemptUnitTeardownError::Transport(error)),
         };
+        let stopped = self
+            .stop_bound_listed_unit(unit_name, unit_path, &mut cgroup, shutdown, deadline)
+            .await;
+        stopped
+    }
+
+    async fn stop_bound_listed_unit(
+        &self,
+        unit_name: &TransientServiceUnitName,
+        unit_path: &OwnedObjectPath,
+        cgroup: &mut BoundAttemptCgroup,
+        shutdown: AttemptShutdownDeadlines,
+        deadline: Instant,
+    ) -> Result<(), SystemdAttemptUnitTeardownError> {
         let retained = cgroup.retain_for_observation().ok();
-        let stop = pin!(self.stop_attempt_unit(&mut cgroup, shutdown, deadline));
+        let stop = pin!(self.stop_attempt_unit(cgroup, shutdown, deadline));
         let retire = pin!(OptionFuture::from(retained.as_ref().map(|held| {
             self.retire_when_held(unit_name, unit_path, held, shutdown)
         })));

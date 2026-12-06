@@ -1359,8 +1359,9 @@ async fn the_owner_fails_closed_when_the_payload_pidfd_is_unavailable() -> TestR
     assert!(no_process(
         owner.request_payload_stop(&mut wait).map(|_| ())
     ));
+    cancel.cancel(CancelSource::CancelRequest);
     assert!(no_process(
-        owner.on_signal(&mut wait, &HelperEvent::Cancel).map(|_| ())
+        owner.await_sole_helper(&mut wait).await.map(|_| ())
     ));
     assert!(wait.stop_requested);
     let mut wait = HelperWait::default();
@@ -1549,18 +1550,17 @@ async fn a_found_helper_is_handed_back_by_the_event_and_a_missing_one_is_not() -
     let mut owner = owner_of(&mut fixture, &cancel)?;
     let mut wait = HelperWait::default();
     let cutoff = Instant::now() + LIMIT;
-    let helper = owner.find_sole_helper(cutoff).await?;
+    let HelperEvent::Helper(found) = owner.next_event(&mut wait, cutoff).await else {
+        return Err("expected a helper event".into());
+    };
+    let helper = (*found)?;
     assert!(helper.is_some());
     assert!(matches!(
-        owner
-            .handle_event(&mut wait, cutoff, HelperEvent::Helper(Box::new(Ok(helper))))
-            .await,
+        owner.on_helper(&mut wait, cutoff, Ok(helper)).await,
         Ok(Some(_))
     ));
     assert!(matches!(
-        owner
-            .handle_event(&mut wait, cutoff, HelperEvent::Helper(Box::new(Ok(None))))
-            .await,
+        owner.on_helper(&mut wait, cutoff, Ok(None)).await,
         Ok(None)
     ));
     Ok(())

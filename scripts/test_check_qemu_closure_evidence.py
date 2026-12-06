@@ -1864,9 +1864,9 @@ class EvidenceTests(unittest.TestCase):
     def test_the_tme2_record_is_bound_to_the_report_and_the_managers_result(self):
         base = "guest/daemon/start"
         cases = (
-            (encode_tme2_fixture({(2,): bytes(16), (13,): [0, 1, 0], (28,): None}), "attempt identity differs"),
+            (encode_tme2_fixture({(2,): b"\x01" * 16, (13,): [0, 1, 0], (28,): None}), "attempt identity differs"),
             (encode_tme2(
-                {(2,): bytes.fromhex(EXECUTE_ATTEMPT), (13,): [0, 1, 0], (28,): None}, bytes(32)),
+                {(2,): bytes.fromhex(EXECUTE_ATTEMPT), (13,): [0, 1, 0], (28,): None}, b"\x02" * 32),
              "digest differs"),
             (encode_tme2_fixture({(13,): [5, 2, 9], (28,): None}), "service result 5 differs"),
             (encode_tme2_fixture({(13,): None, (28,): None}), "service result None differs"),

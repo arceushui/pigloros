@@ -664,13 +664,21 @@ fn presence(digest: Option<&[u8; 32]>) -> &'static str {
     digest.map_or("absent", |_| "present")
 }
 
+const fn termination_label(qualified: bool) -> &'static str {
+    if qualified {
+        "termination"
+    } else {
+        "tme1"
+    }
+}
+
 fn outcome_lines(
     result: &SandboxProviderResult,
     receipt: &SandboxProviderReceipt,
     qualified: bool,
 ) -> Vec<String> {
     let attempt = qualified.then(|| format!("attempt\t{}", lower_hex(&result.attempt_id)));
-    let termination = if qualified { "termination" } else { "tme1" };
+    let termination = termination_label(qualified);
     let mut lines = vec![format!("outcome\t{:?}", result.outcome)];
     lines.extend(attempt);
     lines.extend([

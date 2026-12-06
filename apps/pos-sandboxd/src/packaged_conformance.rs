@@ -99,7 +99,7 @@ pub enum ConformanceError {
     /// The execute arguments do not select a valid fixture and provider process.
     #[error(
         "usage: pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID \
-         [--cancel|--fail-input|--provider-death|--signal-adapter]"
+         [--cancel|--fail-input|--provider-death|--qualify|--signal-adapter]"
     )]
     ExecuteUsage,
     /// The endpoint-recovery mode has unexpected arguments.

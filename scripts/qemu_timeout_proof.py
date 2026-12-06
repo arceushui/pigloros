@@ -84,7 +84,7 @@ def _array(value: CborValue, size: int, label: str) -> list[CborValue]:
 
 
 def _bytes(value: CborValue, size: int, label: str) -> bytes:
-    if not isinstance(value, bytes) or len(value) != size:
+    if not isinstance(value, bytes) or len(value) != size or not any(value):
         raise TimeoutProofError(f"invalid {label} byte string")
     return value
 
