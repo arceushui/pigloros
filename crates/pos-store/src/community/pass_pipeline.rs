@@ -30,8 +30,10 @@
 //!   recorded failures to be reported;
 //! - a context-closing failure stops the loop and drops everything recorded.
 //!
-//! Every output is discarded when any failure is recorded. Everything but the
-//! port side is crate-private once the pipeline function uses it.
+//! Every output is discarded when any failure is recorded.
+//!
+//! `MemoryCommunityDomainV1::run_pass` composes the guard, the planner, the
+//! Reserve and this loop.
 
 use pos_core::community_lifecycle::{
     CommunityGuestErrorV1, CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationV1,
@@ -391,8 +393,13 @@ const fn work_failure(
 
 #[cfg(any(test, feature = "test-support"))]
 mod fixture;
+mod run;
 #[cfg(any(test, feature = "test-support"))]
 pub use fixture::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
+pub use run::{
+    CommunityPassAbortInputV1, CommunityPassAuthorityV1, CommunityPassPlanInputV1,
+    CommunityPassReserveV1, CommunityPassRunOutcomeV1, CommunityPassRunV1,
+};
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

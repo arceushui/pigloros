@@ -520,7 +520,7 @@ fn launch_refusals_carry_no_invocation() -> TestResult {
     Ok(())
 }
 
-fn declared(coordinate: Option<Vec<u8>>) -> GuestPluginErrorV1 {
+pub(super) fn declared(coordinate: Option<Vec<u8>>) -> GuestPluginErrorV1 {
     GuestPluginErrorV1 {
         code: PluginErrorCodeV1::DeterministicBudgetExhausted,
         canonical_coordinate: coordinate,

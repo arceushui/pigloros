@@ -47,11 +47,11 @@ mod materialization;
 mod transaction;
 
 /// The reservation identity of the first Reserve.
-const OPERATION: [u8; 16] = [0x30; 16];
+pub(in crate::community) const OPERATION: [u8; 16] = [0x30; 16];
 /// The reservation identity of the second Reserve.
 const SECOND: [u8; 16] = [0x31; 16];
 /// `t_r`.
-const SAMPLE: u64 = 1_000;
+pub(in crate::community) const SAMPLE: u64 = 1_000;
 /// The pass metadata key's protection ID.
 const METADATA: [u8; 16] = [0x61; 16];
 /// The failure cohort key's protection ID.
@@ -71,10 +71,10 @@ const AUTHORITY: Hash = hash(88);
 
 /// An initialized domain with the Reserve's installed horizons and one
 /// observation to reuse.
-struct Case<'a> {
-    domain: Bootstrapped,
-    profile: CommunityDurableProfileV1<'a>,
-    policy: CommunityMetadataPolicyV1,
+pub(in crate::community) struct Case<'a> {
+    pub(in crate::community) domain: Bootstrapped,
+    pub(in crate::community) profile: CommunityDurableProfileV1<'a>,
+    pub(in crate::community) policy: CommunityMetadataPolicyV1,
     head: Hash,
 }
 
@@ -123,7 +123,10 @@ fn initialized(
 }
 
 impl<'a> Case<'a> {
-    fn new(roster: &Roster, rows: &'a [CommunityProfileMemberV1<'a>]) -> Fallible<Self> {
+    pub(in crate::community) fn new(
+        roster: &Roster,
+        rows: &'a [CommunityProfileMemberV1<'a>],
+    ) -> Fallible<Self> {
         let (mut domain, profile) = bootstrapped(roster, rows)?;
         let head = initialized(&mut domain, roster, &profile)?;
         let policy = CommunityMetadataPolicyV1::new(*domain.policy.as_input())?;
@@ -181,7 +184,10 @@ impl<'a> Case<'a> {
     }
 
     /// A Reserve of two due members, reusing the retained observation.
-    fn input(&self, operation: [u8; 16]) -> Fallible<CommunityReserveInputV1> {
+    pub(in crate::community) fn input(
+        &self,
+        operation: [u8; 16],
+    ) -> Fallible<CommunityReserveInputV1> {
         let state = self
             .domain
             .world
@@ -252,7 +258,7 @@ fn member(roster_index: usize, cmb1: u8) -> CommunityPassMemberDigestsV1 {
     }
 }
 
-fn reference() -> CommunityNativeNodeReferenceV1 {
+pub(in crate::community) fn reference() -> CommunityNativeNodeReferenceV1 {
     CommunityNativeNodeReferenceV1 {
         store_incarnation: [0x5a; 16],
         producer_ordinal: 3,
@@ -261,7 +267,7 @@ fn reference() -> CommunityNativeNodeReferenceV1 {
     }
 }
 
-fn publication<'a>(
+pub(in crate::community) fn publication<'a>(
     profile: &'a CommunityDurableProfileV1<'a>,
     policy: &'a CommunityMetadataPolicyV1,
 ) -> CommunityReservePublicationV1<'a> {

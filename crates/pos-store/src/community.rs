@@ -127,9 +127,10 @@ pub use pass_install::{
 };
 #[cfg(target_os = "linux")]
 pub use pass_pipeline::{
-    run_member, run_pass_workers, CommunityPassWorkFailureV1, CommunityPassWorkStopV1,
-    CommunityPassWorkerV1, CommunityWorkerFailureV1, CommunityWorkerLimitsV1,
-    CommunityWorkerRequestV1,
+    run_member, run_pass_workers, CommunityPassAbortInputV1, CommunityPassAuthorityV1,
+    CommunityPassPlanInputV1, CommunityPassReserveV1, CommunityPassRunOutcomeV1,
+    CommunityPassRunV1, CommunityPassWorkFailureV1, CommunityPassWorkStopV1, CommunityPassWorkerV1,
+    CommunityWorkerFailureV1, CommunityWorkerLimitsV1, CommunityWorkerRequestV1,
 };
 #[cfg(target_os = "linux")]
 #[cfg(any(test, feature = "test-support"))]

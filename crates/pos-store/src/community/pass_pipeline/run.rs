@@ -1,0 +1,292 @@
+//! The Memory pass pipeline from the guard to the end of the worker loop.
+//!
+//! [`MemoryCommunityDomainV1::run_pass`] runs, in one lifecycle call:
+//!
+//! 1. the context guard, which gives 17 before 15;
+//! 2. the planner, which ends the call with `NoPass` when no member is due;
+//! 3. the retained-outcome and recording admission and the pass quote;
+//! 4. the Reserve writer and its record publication;
+//! 5. the due members' invocations through the worker loop, whose gate the
+//!    caller supplies.
+//!
+//! The Reserve's inputs come from the caller: the planner's quote gates the
+//! call, but the writer receives the facts the caller assembled and checks
+//! them itself. The guard and the pass record's live flag are the pass's
+//! single permit: the call holds the guard until the workers stop and the
+//! record stays live until the pass is resolved.
+//!
+//! What the workers return decides what happens next:
+//!
+//! - outputs for every due member end the call with those outputs, and the
+//!   pass stays Reserved;
+//! - a failed invocation or a launch refusal is a failure Abort. The call
+//!   releases the guard first, because the Abort is a lifecycle call of its
+//!   own;
+//! - a failure that records nothing latches the context closed and gives 17.
+
+use pos_core::community_lifecycle::{
+    community_quarantine_reason_v1, CommunityAbortReasonV1 as Reason,
+    CommunityLifecycleErrorV1 as Error,
+};
+use pos_core::{AuthorityTrustRootSealV1, TimelineId};
+
+use super::super::context_guard::ContextCallV1;
+use super::super::lifecycle_authority::CommunityLifecycleAuthorityV1;
+use super::super::memory_domain::MemoryCommunityDomainV1;
+use super::super::metadata_authority::CommunityMetadataAuthorityV1;
+use super::super::pass_abort::{
+    CommunityObservedFailureV1, CommunityPassAbortFailureCallV1, CommunityPassAbortFailureInputV1,
+    CommunityPassAbortFailureV1, CommunityPassAbortReceiptV1, CommunityPassAbortScopeV1,
+};
+use super::super::pass_candidate::CommunityPassWorkerOutputV1;
+use super::super::pass_planner::{
+    plan_community_pass_v1, CommunityPassDueV1, CommunityPassInstallationV1,
+    CommunityPassObservationUseV1, CommunityPassPlanV1, CommunityPassRequestV1,
+    CommunityPassStepInputsV1, CommunityPassViewV1,
+};
+use super::super::pass_publish::{
+    CommunityObservationPublicationV1, CommunityReservePublicationV1,
+};
+use super::super::pass_writer::CommunityReserveInputV1;
+use super::{
+    run_pass_workers, CommunityPassWorkFailureV1, CommunityPassWorkStopV1, CommunityPassWorkerV1,
+    CommunityWorkerRequestV1,
+};
+
+/// What the planner and the quote judge.
+#[derive(Clone, Copy)]
+pub struct CommunityPassPlanInputV1<'a> {
+    /// The installed composition.
+    pub installation: CommunityPassInstallationV1<'a>,
+    /// T's selected state, read under the call's guard.
+    pub view: CommunityPassViewV1<'a>,
+    /// The request values the planner judges.
+    pub request: CommunityPassRequestV1,
+    /// One entry per due member, in due order.
+    pub steps: &'a [CommunityPassStepInputsV1<'a>],
+    /// The observation the pass mints or reuses.
+    pub observation: CommunityPassObservationUseV1<'a>,
+}
+
+/// The Reserve the caller assembled.
+pub struct CommunityPassReserveV1<'a> {
+    /// The writer's inputs.
+    pub input: CommunityReserveInputV1,
+    /// The installed composition the Reserve's records are sealed under.
+    pub publication: CommunityReservePublicationV1<'a>,
+    /// The materialization's publication: present exactly when the pass
+    /// mints one.
+    pub observation: Option<CommunityObservationPublicationV1>,
+}
+
+/// What a failure Abort needs beyond the failures the workers report.
+#[derive(Clone, Copy)]
+pub struct CommunityPassAbortInputV1<'a> {
+    /// The pass scope bytes of the live call.
+    pub scope: CommunityPassAbortScopeV1<'a>,
+    /// The identity of the in-Abort `SetReason` of each roster member, by
+    /// roster index. A member whose failure quarantines nothing uses none.
+    pub control_operation_ids: &'a [[u8; 16]],
+}
+
+/// One call of the pipeline.
+pub struct CommunityPassRunV1<'a> {
+    /// The planner's and the quote's inputs.
+    pub plan: CommunityPassPlanInputV1<'a>,
+    /// The Reserve.
+    pub reserve: CommunityPassReserveV1<'a>,
+    /// One request per due member, in ascending roster order.
+    pub requests: &'a [CommunityWorkerRequestV1<'a>],
+    /// The failure Abort's inputs.
+    pub abort: CommunityPassAbortInputV1<'a>,
+}
+
+/// The authorities a failure Abort decides under.
+pub struct CommunityPassAuthorityV1<'a> {
+    /// The lifecycle authority.
+    pub lifecycle: &'a mut CommunityLifecycleAuthorityV1,
+    /// The metadata authority.
+    pub metadata: &'a mut CommunityMetadataAuthorityV1,
+}
+
+/// How a call of the pipeline ended without a refusal.
+pub enum CommunityPassRunOutcomeV1 {
+    /// No member was due: nothing was reserved.
+    NoPass,
+    /// Every due member returned its output, in roster order. The pass is
+    /// still Reserved.
+    Workers(Vec<CommunityPassWorkerOutputV1>),
+    /// A member failed and the pass was Aborted.
+    Aborted(CommunityPassAbortReceiptV1),
+}
+
+/// The pass a failure Abort resolves.
+#[derive(Clone, Copy)]
+struct AbortCallV1<'a> {
+    timeline: TimelineId,
+    reservation_operation_id: [u8; 16],
+    publication: CommunityReservePublicationV1<'a>,
+    input: CommunityPassAbortInputV1<'a>,
+}
+
+impl MemoryCommunityDomainV1 {
+    /// Run one pass from the guard to the end of the worker loop.
+    ///
+    /// `gate` answers whether the guard and every bound still hold; it is
+    /// asked around each delivery and a `false` closes the context.
+    ///
+    /// # Errors
+    /// Returns `ContextClosed` (17) once the context has latched, then
+    /// `OperationActive` (15) while another call holds it. After those the
+    /// planner's, the admission's, the quote's and the Reserve writer's
+    /// refusals, each leaving the domain unchanged until the Reserve
+    /// publishes. A failure that records nothing latches the context and
+    /// gives `ContextClosed`. A failure Abort gives its own refusals.
+    pub fn run_pass<W: CommunityPassWorkerV1>(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        run: CommunityPassRunV1<'_>,
+        authority: CommunityPassAuthorityV1<'_>,
+        worker: &mut W,
+        gate: &mut impl FnMut() -> bool,
+    ) -> Result<CommunityPassRunOutcomeV1, Error> {
+        let held = self.enter_context()?;
+        let abort = AbortCallV1 {
+            timeline: run.reserve.input.timeline,
+            reservation_operation_id: run.reserve.input.reservation_operation_id,
+            publication: run.reserve.publication,
+            input: run.abort,
+        };
+        if !self.reserve_due(seal, run.plan, run.reserve)? {
+            return Ok(CommunityPassRunOutcomeV1::NoPass);
+        }
+        let stopped = run_pass_workers(worker, run.requests, gate);
+        match stopped {
+            Ok(outputs) => Ok(CommunityPassRunOutcomeV1::Workers(outputs)),
+            Err(stop) => self.stop_pass(seal, held, stop, abort, authority),
+        }
+    }
+
+    /// Plan, admit, quote and reserve: whether a pass was reserved.
+    fn reserve_due(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        plan: CommunityPassPlanInputV1<'_>,
+        reserve: CommunityPassReserveV1<'_>,
+    ) -> Result<bool, Error> {
+        match plan_community_pass_v1(&*self, plan.installation, plan.view, plan.request)? {
+            CommunityPassPlanV1::NoPass => Ok(false),
+            CommunityPassPlanV1::Due(due) => {
+                self.check_due(&due, &plan, reserve.input.minted.is_some())?;
+                self.reserve(seal, reserve).map(|()| true)
+            }
+        }
+    }
+
+    fn check_due(
+        &self,
+        due: &CommunityPassDueV1<'_>,
+        plan: &CommunityPassPlanInputV1<'_>,
+        minting: bool,
+    ) -> Result<(), Error> {
+        due.admit(self, minting)?;
+        due.quote(self, plan.steps, plan.observation).map(|_| ())
+    }
+
+    fn reserve(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        reserve: CommunityPassReserveV1<'_>,
+    ) -> Result<(), Error> {
+        let staged = self.stage_reserve(reserve.input)?;
+        self.publish_reserved_pass(seal, staged, reserve.publication, reserve.observation)
+    }
+
+    /// Resolve a stopped worker loop: a failure Abort, or the latch.
+    fn stop_pass(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        held: ContextCallV1,
+        stop: CommunityPassWorkStopV1,
+        abort: AbortCallV1<'_>,
+        authority: CommunityPassAuthorityV1<'_>,
+    ) -> Result<CommunityPassRunOutcomeV1, Error> {
+        match stop {
+            CommunityPassWorkStopV1::ContextClosing => {
+                held.latch();
+                Err(Error::ContextClosed)
+            }
+            CommunityPassWorkStopV1::Failed(failures) => {
+                drop(held);
+                self.abort_failures(
+                    seal,
+                    (Reason::ValidatedInvocationFailure, failures.as_slice()),
+                    abort,
+                    authority,
+                )
+            }
+            CommunityPassWorkStopV1::Refused(failure) => {
+                drop(held);
+                self.abort_failures(
+                    seal,
+                    (Reason::AdmissionRefused, std::slice::from_ref(&*failure)),
+                    abort,
+                    authority,
+                )
+            }
+        }
+    }
+
+    fn abort_failures(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        (reason, failures): (Reason, &[CommunityPassWorkFailureV1]),
+        abort: AbortCallV1<'_>,
+        CommunityPassAuthorityV1 {
+            lifecycle,
+            metadata,
+        }: CommunityPassAuthorityV1<'_>,
+    ) -> Result<CommunityPassRunOutcomeV1, Error> {
+        let rows: Vec<CommunityObservedFailureV1<'_>> = failures
+            .iter()
+            .filter_map(|failure| failure_row(failure, abort.input.control_operation_ids))
+            .collect();
+        let sealed = CommunityPassAbortFailureV1::new(
+            seal,
+            CommunityPassAbortFailureInputV1 {
+                timeline: abort.timeline,
+                reservation_operation_id: abort.reservation_operation_id,
+                reason,
+                failures: &rows,
+            },
+        );
+        self.abort_pass_failure(
+            seal,
+            abort.publication.context,
+            lifecycle,
+            metadata,
+            CommunityPassAbortFailureCallV1 {
+                failure: &sealed,
+                scope: abort.input.scope,
+            },
+        )
+        .map(CommunityPassRunOutcomeV1::Aborted)
+    }
+}
+
+/// The failure as an Abort observes it, with the control identity of its
+/// member when the failure quarantines it.
+fn failure_row<'f>(
+    failure: &'f CommunityPassWorkFailureV1,
+    control_operation_ids: &[[u8; 16]],
+) -> Option<CommunityObservedFailureV1<'f>> {
+    let control = failure
+        .observed(None)
+        .filter(|row| community_quarantine_reason_v1(row.host_failure).is_some())
+        .and_then(|_| control_operation_ids.get(failure.roster_index()).copied());
+    failure.observed(control)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
