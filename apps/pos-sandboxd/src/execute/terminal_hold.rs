@@ -722,6 +722,14 @@ impl TerminalOwner<'_> {
         if !self.main_running()? {
             return Ok(());
         }
+        self.kill_main_by(wait, cutoff).await
+    }
+
+    async fn kill_main_by(
+        &mut self,
+        wait: &mut HelperWait,
+        cutoff: Instant,
+    ) -> Result<(), TerminalCaptureError> {
         let killed = by(
             cutoff,
             super::sigkill_main(self.manager, self.attempt.unit_name(), self.call),
