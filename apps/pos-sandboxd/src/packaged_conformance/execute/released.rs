@@ -21,15 +21,15 @@ const ADAPTER_PATH: &str = "/adapter";
 const RELEASE_WINDOW: Duration = Duration::from_mins(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-pub(super) fn execute<T: Send>(
+pub(super) fn execute<Adapter, T: Send>(
     client: &(impl GuestExchange + Sync),
     admitted: &AdmittedSandboxProvider,
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
     input: &mut Cursor<Vec<u8>>,
-    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
+    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError>
         + Send,
-    effect: impl FnOnce(MainProcess, [u8; 16], [u8; 32]) -> Result<T, ConformanceError> + Send,
+    effect: impl FnOnce(Adapter, [u8; 16], [u8; 32]) -> Result<T, ConformanceError> + Send,
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
     let (attempt_id, unit) = staged_unit(job.spx1)?;
     let (notify, authenticated_grant) = sync_channel(1);
@@ -78,6 +78,22 @@ pub(super) fn wait_for_adapter(
     unit: &TransientServiceUnitName,
     exchanged: &AtomicBool,
 ) -> Result<MainProcess, ConformanceError> {
+    wait_until(unit, exchanged, handling_adapter)
+}
+
+/// [`wait_for_adapter`] for an adapter that is running, whether or not it handles termination.
+pub(super) fn wait_for_started_adapter(
+    unit: &TransientServiceUnitName,
+    exchanged: &AtomicBool,
+) -> Result<MainProcess, ConformanceError> {
+    wait_until(unit, exchanged, started_adapter)
+}
+
+fn wait_until(
+    unit: &TransientServiceUnitName,
+    exchanged: &AtomicBool,
+    ready: fn(&MainProcess, &str) -> Option<bool>,
+) -> Result<MainProcess, ConformanceError> {
     crate::packaged_conformance::runtime().and_then(|runtime| {
         runtime.block_on(within(
             RELEASE_WINDOW,
@@ -85,6 +101,7 @@ pub(super) fn wait_for_adapter(
                 SystemdTransientUnitTransport::connect_system(),
                 unit,
                 exchanged,
+                ready,
             ),
         ))
     })
@@ -104,11 +121,12 @@ async fn poll_connected<Transport: UnitIdentitySource + Sync, Failure: Display>(
     connect: impl Future<Output = Result<Transport, Failure>>,
     unit: &TransientServiceUnitName,
     exchanged: &AtomicBool,
+    ready: fn(&MainProcess, &str) -> Option<bool>,
 ) -> Result<MainProcess, ConformanceError> {
     let found = match connect.await {
         Ok(transport) => {
             poll_until_exchanged(exchanged, || {
-                adapter_is_main_process(&transport, unit, ADAPTER_PATH)
+                adapter_is_main_process(&transport, unit, ADAPTER_PATH, ready)
             })
             .await
         }
@@ -137,10 +155,11 @@ async fn adapter_is_main_process(
     transport: &(impl UnitIdentitySource + Sync),
     unit: &TransientServiceUnitName,
     adapter_path: &str,
+    ready: fn(&MainProcess, &str) -> Option<bool>,
 ) -> Option<MainProcess> {
     let identity = unit_identity(transport, unit).await?;
     let process = MainProcess::open(identity.1).ok()?;
-    if !running_adapter(&process, adapter_path)? {
+    if !ready(&process, adapter_path)? {
         return None;
     }
     let latest = unit_identity(transport, unit).await;
@@ -158,12 +177,16 @@ async fn unit_identity(
     (invocation != [0; 16]).then_some((invocation, pid))
 }
 
-fn running_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
+fn handling_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
+    let termination_handler = process.catches_termination().ok()?;
+    started_adapter(process, adapter_path).map(|started| started && termination_handler)
+}
+
+fn started_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
     let executable = process.executable().ok()?;
     let image = crate::launcher::process_identity::descriptor_identity(executable)?;
     let adapter = process.adapter(adapter_path).ok()?;
-    let termination_handler = process.catches_termination().ok()?;
-    Some((image, termination_handler) == (adapter, true))
+    Some(image == adapter)
 }
 
 #[cfg(test)]
@@ -261,15 +284,17 @@ mod tests {
                 pid,
                 invocations: Mutex::new(invocations.into_iter()),
             };
-            assert!(adapter_is_main_process(&unit, &name, executable)
-                .await
-                .is_none());
+            assert!(
+                adapter_is_main_process(&unit, &name, executable, handling_adapter)
+                    .await
+                    .is_none()
+            );
         }
         let unit = Unit {
             pid,
             invocations: Mutex::new([[1; 16]; 2].into_iter()),
         };
-        let target = adapter_is_main_process(&unit, &name, executable)
+        let target = adapter_is_main_process(&unit, &name, executable, handling_adapter)
             .await
             .ok_or("the unchanged invocation did not supply its process")?;
         target.signal_qualification_kill()?;
@@ -290,16 +315,29 @@ mod tests {
             pid,
             invocations: Mutex::new([[1; 16]; 2].into_iter()),
         };
-        assert!(adapter_is_main_process(&unit, &name, executable)
-            .await
-            .is_none());
+        assert!(
+            adapter_is_main_process(&unit, &name, executable, handling_adapter)
+                .await
+                .is_none()
+        );
+        let started = Unit {
+            pid,
+            invocations: Mutex::new([[1; 16]; 2].into_iter()),
+        };
+        assert!(
+            adapter_is_main_process(&started, &name, executable, started_adapter)
+                .await
+                .is_some()
+        );
         let again = Unit {
             pid,
             invocations: Mutex::new([[1; 16]; 2].into_iter()),
         };
-        assert!(adapter_is_main_process(&again, &name, "/another/adapter")
-            .await
-            .is_none());
+        assert!(
+            adapter_is_main_process(&again, &name, "/another/adapter", handling_adapter)
+                .await
+                .is_none()
+        );
         Ok(())
     }
 
@@ -312,7 +350,12 @@ mod tests {
         };
         let exchanged = AtomicBool::new(false);
         let (polled, ()) = tokio::join!(
-            poll_connected(std::future::ready(Ok::<_, String>(unit)), &name, &exchanged),
+            poll_connected(
+                std::future::ready(Ok::<_, String>(unit)),
+                &name,
+                &exchanged,
+                handling_adapter
+            ),
             async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 exchanged.store(true, Ordering::Release);
@@ -328,6 +371,7 @@ mod tests {
             std::future::ready(Err::<Unit, _>("no bus")),
             &name,
             &AtomicBool::new(false),
+            handling_adapter,
         )
         .await;
         assert_eq!(
@@ -370,6 +414,7 @@ mod tests {
     fn the_production_wait_ends_with_an_exchange_that_already_ended() -> TestResult {
         let name = TransientServiceUnitName::from_attempt_id([3; 16])?;
         assert!(wait_for_adapter(&name, &AtomicBool::new(true)).is_err());
+        assert!(wait_for_started_adapter(&name, &AtomicBool::new(true)).is_err());
         Ok(())
     }
 
@@ -422,7 +467,9 @@ mod tests {
             &case.grant,
             &job,
             &mut Cursor::new(Vec::new()),
-            |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("never waited")),
+            |_: &TransientServiceUnitName, _: &AtomicBool| {
+                Err::<MainProcess, _>(refused("never waited"))
+            },
             |_, _, _| Ok(()),
         );
         assert!(refused_job.is_err());
@@ -442,7 +489,9 @@ mod tests {
             &case.grant,
             &case.job(),
             &mut Cursor::new(Vec::new()),
-            |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("no adapter")),
+            |_: &TransientServiceUnitName, _: &AtomicBool| {
+                Err::<MainProcess, _>(refused("no adapter"))
+            },
             |_, _, _| Ok(()),
         );
         assert_eq!(

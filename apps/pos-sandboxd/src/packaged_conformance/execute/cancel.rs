@@ -1,21 +1,24 @@
 //! Cancel the exact running adapter witnessed by the guest selector.
 
-use std::fmt::Display;
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
+    GuestCommitment, GuestControlError, GuestExchange, GuestExecuteJob, GuestExecution,
+    GuestRefusal,
 };
 use pos_reference::sandbox_provider_protocol::{
-    AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelResponse,
-    SandboxCancellationResult, SandboxProviderResult, SandboxTerminalOutcome,
+    AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelRequest,
+    SandboxCancelResponse, SandboxCancellationResult, SandboxProviderResult,
+    SandboxTerminalOutcome,
 };
 
 use super::{refused, released, ConformanceError};
 use crate::{MainProcess, TransientServiceUnitName};
 const CONTROL_WINDOW: Duration = Duration::from_secs(30);
+const KNOWN_WINDOW: Duration = Duration::from_secs(30);
+const RETRY_PAUSE: Duration = Duration::from_millis(2);
 
 pub(super) fn execute(
     client: &(impl GuestExchange + Sync),
@@ -33,42 +36,91 @@ pub(super) fn execute(
         job,
         input,
         wait,
-        |_, attempt_id, agr1_digest| cancel(client, admitted, attempt_id, agr1_digest),
+        |_, attempt_id, agr1_digest| {
+            cancel_by(Instant::now(), client, admitted, attempt_id, agr1_digest)
+        },
     )
-    .and_then(|(execution, cancellation, attempt_id)| {
-        check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id)
-            .map(|()| execution)
-    })
+    .and_then(bound)
 }
 
-fn cancel(
+/// Cancel as soon as the provider knows the attempt, before it can have released the adapter.
+pub(super) fn execute_before_release(
+    client: &(impl GuestExchange + Sync),
+    admitted: &AdmittedSandboxProvider,
+    grant: &GuestCommitment,
+    job: &GuestExecuteJob<'_>,
+    input: &mut Cursor<Vec<u8>>,
+) -> Result<GuestExecution, ConformanceError> {
+    released::execute(
+        client,
+        admitted,
+        grant,
+        job,
+        input,
+        |_, _| Ok(()),
+        |(), attempt_id, agr1_digest| {
+            cancel_by(
+                Instant::now() + KNOWN_WINDOW,
+                client,
+                admitted,
+                attempt_id,
+                agr1_digest,
+            )
+        },
+    )
+    .and_then(bound)
+}
+
+fn bound(
+    (execution, cancellation, attempt_id): (GuestExecution, AuthenticatedCancellation, [u8; 16]),
+) -> Result<GuestExecution, ConformanceError> {
+    check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id).map(|()| execution)
+}
+
+/// Send the cancellation, again with a fresh identity while the provider does not know the
+/// attempt yet and `deadline` has not passed.
+fn cancel_by(
+    deadline: Instant,
     client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
     attempt_id: [u8; 16],
     agr1_digest: [u8; 32],
 ) -> Result<AuthenticatedCancellation, ConformanceError> {
-    let (request_id, nonce) = fixture_ids(attempt_id);
-    submit(
-        admitted.cancel_request(request_id, nonce, attempt_id, agr1_digest),
-        |request, bytes| client.cancel(admitted, request, bytes, None, CONTROL_WINDOW),
-    )
+    let mut tries = 0_u32;
+    loop {
+        let (request, bytes) = cancel_request(admitted, attempt_id, agr1_digest, tries)?;
+        match client.cancel(admitted, &request, &bytes, None, CONTROL_WINDOW) {
+            Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))
+                if Instant::now() < deadline =>
+            {
+                std::thread::sleep(RETRY_PAUSE);
+                tries = tries.saturating_add(1);
+            }
+            answer => return answer.map_err(refused),
+        }
+    }
 }
 
-fn fixture_ids(attempt_id: [u8; 16]) -> ([u8; 16], [u8; 16]) {
-    let identity = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &attempt_id);
+fn cancel_request(
+    admitted: &AdmittedSandboxProvider,
+    attempt_id: [u8; 16],
+    agr1_digest: [u8; 32],
+    tries: u32,
+) -> Result<(SandboxCancelRequest, Vec<u8>), ConformanceError> {
+    let (request_id, nonce) = fixture_ids(attempt_id, tries);
+    admitted
+        .cancel_request(request_id, nonce, attempt_id, agr1_digest)
+        .map_err(refused)
+}
+
+fn fixture_ids(attempt_id: [u8; 16], tries: u32) -> ([u8; 16], [u8; 16]) {
+    let mut seed = attempt_id.to_vec();
+    seed.extend(tries.to_le_bytes());
+    let identity = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &seed);
     (
         std::array::from_fn(|index| identity[index]),
         std::array::from_fn(|index| identity[index + 16]),
     )
-}
-
-fn submit<Request, Answer, Refusal: Display, Failure: Display>(
-    request: Result<(Request, Vec<u8>), Refusal>,
-    send: impl FnOnce(&Request, &[u8]) -> Result<Answer, Failure>,
-) -> Result<Answer, ConformanceError> {
-    request
-        .map_err(refused)
-        .and_then(|(request, bytes)| send(&request, &bytes).map_err(refused))
 }
 
 fn check_cancelled(
@@ -100,7 +152,6 @@ fn check_cancelled(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::cell::Cell;
     use std::error::Error;
 
     use std::sync::{Arc, Mutex};
@@ -108,8 +159,7 @@ mod tests {
     use super::super::tests::fake_exchange::{execution, runtime_child, Case, FakeExchange};
     use super::*;
     use crate::RetainedResponse;
-    use pos_reference::provider_transport::guest::{GuestControlError, GuestRefusal};
-    use pos_reference::sandbox_provider_protocol::{SandboxCancelRequest, TerminalEvidenceCheck};
+    use pos_reference::sandbox_provider_protocol::TerminalEvidenceCheck;
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -132,44 +182,14 @@ mod tests {
     #[test]
     fn the_request_and_nonce_are_the_halves_of_one_derived_identity() {
         let attempt = [9; 16];
-        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &attempt);
-        let (request_id, nonce) = fixture_ids(attempt);
+        let mut seed = attempt.to_vec();
+        seed.extend(0_u32.to_le_bytes());
+        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &seed);
+        let (request_id, nonce) = fixture_ids(attempt, 0);
         assert_eq!(request_id[..], derived[..16]);
         assert_eq!(nonce[..], derived[16..]);
-        assert_ne!(fixture_ids([8; 16]), (request_id, nonce));
-    }
-
-    #[test]
-    fn a_refused_request_is_never_sent_and_a_failed_send_is_refused() {
-        let calls = Cell::new(0);
-        let send = |request: &u8, bytes: &[u8]| {
-            calls.set(calls.get() + 1);
-            if bytes == b"send fails" {
-                Err("transport down")
-            } else {
-                Ok((*request, bytes.len()))
-            }
-        };
-        let no_request: Result<(u8, Vec<u8>), &str> = Err("no request");
-        assert_eq!(
-            submit(no_request, send)
-                .err()
-                .map(|error| error.to_string()),
-            Some("the provider exchange could not be set up: no request".to_owned())
-        );
-        assert_eq!(calls.get(), 0);
-        assert_eq!(
-            submit(Ok::<_, &str>((7, b"send fails".to_vec())), send)
-                .err()
-                .map(|error| error.to_string()),
-            Some("the provider exchange could not be set up: transport down".to_owned())
-        );
-        assert_eq!(calls.get(), 1);
-        assert_eq!(
-            submit(Ok::<_, &str>((7, b"bytes".to_vec())), send).ok(),
-            Some((7, 5))
-        );
-        assert_eq!(calls.get(), 2);
+        assert_ne!(fixture_ids([8; 16], 0), (request_id, nonce));
+        assert_ne!(fixture_ids(attempt, 1), (request_id, nonce));
     }
 
     #[test]
@@ -371,6 +391,163 @@ mod tests {
                     .to_owned()
             )
         );
+        Ok(())
+    }
+
+    fn counting(
+        calls: &Arc<Mutex<Vec<[u8; 16]>>>,
+        unknown: usize,
+        granted: SandboxCancelResponse,
+    ) -> impl Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
+           + Send
+           + Sync
+           + use<> {
+        let calls = Arc::clone(calls);
+        move |request| {
+            let seen = calls
+                .lock()
+                .map(|mut seen| {
+                    seen.push(request.request.request_id);
+                    seen.len()
+                })
+                .unwrap_or_default();
+            if seen <= unknown {
+                Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))
+            } else {
+                Ok(AuthenticatedCancellation::from_response_for_test(
+                    granted.clone(),
+                    TerminalEvidenceCheck::Unverified,
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancellation_is_repeated_with_a_fresh_identity_until_the_attempt_is_known() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fake = granting(ended.spy1.clone()).cancelling(counting(
+            &calls,
+            2,
+            answer(
+                SandboxCancellationResult::CancelledAndCleaned,
+                ended.digest,
+                ended.attempt,
+            ),
+        ));
+        let answered = cancel_by(
+            Instant::now() + Duration::from_secs(30),
+            &fake,
+            case.provider(),
+            ended.attempt,
+            GRANT,
+        )?;
+        assert_eq!(
+            answered.response().result,
+            SandboxCancellationResult::CancelledAndCleaned
+        );
+        let identities = calls.lock().map(|seen| seen.clone()).unwrap_or_default();
+        assert_eq!(identities.len(), 3);
+        assert!(identities[0] != identities[1] && identities[1] != identities[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancellation_gives_up_at_its_deadline_and_never_repeats_another_refusal() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let never = granting(ended.spy1.clone()).cancelling(counting(
+            &calls,
+            usize::MAX,
+            answer(
+                SandboxCancellationResult::CancelledAndCleaned,
+                ended.digest,
+                ended.attempt,
+            ),
+        ));
+        let unknown = format!(
+            "the provider exchange could not be set up: {}",
+            GuestControlError::Refused(GuestRefusal::UnknownAttempt)
+        );
+        let given_up = |now| cancel_by(now, &never, case.provider(), ended.attempt, GRANT);
+        assert_eq!(
+            given_up(Instant::now())
+                .err()
+                .map(|error| error.to_string()),
+            Some(unknown.clone())
+        );
+        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
+        assert_eq!(
+            given_up(Instant::now() + Duration::from_millis(30))
+                .err()
+                .map(|error| error.to_string()),
+            Some(unknown)
+        );
+        assert!(calls.lock().map(|seen| seen.len()).unwrap_or_default() > 2);
+        let other = granting(ended.spy1)
+            .cancelling(|_| Err(GuestControlError::Refused(GuestRefusal::Other)));
+        assert!(cancel_by(
+            Instant::now() + Duration::from_secs(30),
+            &other,
+            case.provider(),
+            ended.attempt,
+            GRANT
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_built_is_never_sent() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fake = granting(ended.spy1).cancelling(counting(
+            &calls,
+            0,
+            answer(
+                SandboxCancellationResult::CancelledAndCleaned,
+                [1; 32],
+                ended.attempt,
+            ),
+        ));
+        let failed = cancel_by(
+            Instant::now(),
+            &fake,
+            case.provider(),
+            ended.attempt,
+            [0; 32],
+        );
+        assert!(failed.is_err());
+        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancellation_before_the_release_waits_for_no_adapter() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fake = granting(ended.spy1.clone()).cancelling(counting(
+            &calls,
+            1,
+            answer(
+                SandboxCancellationResult::CancelledAndCleaned,
+                ended.digest,
+                ended.attempt,
+            ),
+        ));
+        let execution = execute_before_release(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(Vec::new()),
+        )?;
+        assert_eq!(execution.spy1_bytes(), ended.spy1);
+        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(2));
         Ok(())
     }
 }
