@@ -154,10 +154,10 @@ impl MainProcessKill {
         )
     }
 
-    const fn ending(self, cancelled: bool, watchdog_kill: bool) -> AttemptEnding {
+    fn ending(self, cancelled: bool, watchdog_kill: bool) -> AttemptEnding {
         if cancelled {
             return AttemptEnding::Cancelled {
-                watchdog: if watchdog_kill { Some(true) } else { None },
+                watchdog: watchdog_kill.then_some(true),
             };
         }
         match self {
@@ -726,8 +726,7 @@ impl TerminalOwner<'_> {
             cutoff,
             super::sigkill_main(self.manager, self.attempt.unit_name(), self.call),
         )
-        .await
-        .unwrap_or(false);
+        .await?;
         if !killed {
             self.reap_unacknowledged(wait, cutoff).await;
             return Err(TerminalCaptureError::MainKillUnacknowledged);

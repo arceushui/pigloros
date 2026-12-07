@@ -334,18 +334,13 @@ impl RequestedConfiguration for QualifiedStart {
             property("TimeoutStopUSec", DbusValue::U64(60_000_000)),
             property("SystemCallErrorNumber", DbusValue::I32(1)),
         ];
-        let sort_properties = |properties: &mut [DbusProperty]| {
-            properties.sort_by(|left, right| {
-                (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
-            });
-        };
-        sort_properties(&mut requested);
+        crate::test_fixtures::sort_properties(&mut requested);
         let mut readback = requested.clone();
         readback.push(property(
             "RootImagePolicy",
             DbusValue::String("root=verity".to_owned()),
         ));
-        sort_properties(&mut readback);
+        crate::test_fixtures::sort_properties(&mut readback);
         RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,

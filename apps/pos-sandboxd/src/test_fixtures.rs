@@ -55,6 +55,14 @@ pub(crate) fn provider_namespaces() -> crate::ProviderNamespaces {
     )
 }
 
+/// Sort D-Bus properties in canonical length-then-name order.
+pub(crate) fn sort_properties(
+    properties: &mut [pos_reference::sandbox_provider_protocol::DbusProperty],
+) {
+    properties
+        .sort_by(|left, right| (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name)));
+}
+
 /// One independently measured executable fixture per test process. Reusing
 /// immutable facts avoids hashing the large instrumented test binary per case.
 pub(crate) fn launcher_facts() -> TestResult<crate::LauncherFacts> {

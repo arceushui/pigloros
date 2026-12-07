@@ -258,11 +258,6 @@ impl UnitCgroup for FakeCgroup {
     }
 }
 
-fn sort_properties(properties: &mut [pos_reference::sandbox_provider_protocol::DbusProperty]) {
-    properties
-        .sort_by(|left, right| (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name)));
-}
-
 /// The fake's RQE1 records the unit name in its root directory. An
 /// empty name represents a start with no valid RQE1.
 impl RequestedConfiguration for String {
@@ -313,13 +308,13 @@ impl RequestedConfiguration for String {
                 value: DbusValue::I32(1),
             },
         ];
-        sort_properties(&mut requested);
+        crate::test_fixtures::sort_properties(&mut requested);
         let mut readback = requested.clone();
         readback.push(DbusProperty {
             name: "RootImagePolicy".to_owned(),
             value: DbusValue::String(Self::new()),
         });
-        sort_properties(&mut readback);
+        crate::test_fixtures::sort_properties(&mut readback);
         RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,

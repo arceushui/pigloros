@@ -652,8 +652,8 @@ pub enum AttemptEnding {
     /// escalation and emptiness proof follow through the retained cgroup.
     /// Cancellation outranks every other ending (ADR-069 §8).
     Cancelled {
-        /// `Some` when the watchdog also expired while the Local proxy was
-        /// being joined: whether its SIGKILL was acknowledged.
+        /// `Some` when the watchdog also expired and issued a SIGKILL:
+        /// whether that kill was acknowledged.
         watchdog: Option<bool>,
     },
 }
