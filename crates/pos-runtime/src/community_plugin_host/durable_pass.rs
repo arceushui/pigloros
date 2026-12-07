@@ -6,11 +6,11 @@ use pos_store::community::{
     CommunityPassWorkerOutputV1, CommunityPassWorkerV1, CommunityWorkerFailureV1,
     CommunityWorkerRequestV1,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     plugin_output_digest_v1, CommunityPluginHostErrorV1, HostInputs, InvocationOptionsV1,
-    InvocationReportV1, MeteringV1, PluginInvocationV1, PluginOutputV1,
+    InvocationReportV1, MeteringV1, OperationalLogRecord, PluginInvocationV1, PluginOutputV1,
 };
 
 /// Runs one member's invocation inside the host's supervised worker.
@@ -92,11 +92,27 @@ fn settle(
     invocation_id: [u8; 16],
 ) -> Result<CommunityPassWorkerOutputV1, CommunityWorkerFailureV1> {
     let InvocationReportV1 {
-        result, metering, ..
+        result,
+        metering,
+        operational_log,
     } = report;
+    let _log = WipedLog(operational_log);
     result
         .map_err(CommunityWorkerFailureV1::guest_declared)
         .and_then(|output| output_of(output, metering, invocation_id))
+}
+
+/// The guest's operational log, wiped when dropped.
+struct WipedLog(Vec<OperationalLogRecord>);
+
+impl Drop for WipedLog {
+    fn drop(&mut self) {
+        self.0
+            .iter_mut()
+            .for_each(|record| record.message.zeroize());
+        #[cfg(test)]
+        tests::observe_log_erasure(&self.0);
+    }
 }
 
 fn output_of(

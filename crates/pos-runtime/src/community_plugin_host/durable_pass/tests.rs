@@ -11,6 +11,17 @@ use super::super::{EventDraftV1, TraceAnnotationV1};
 use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+thread_local! {
+    static LOG_ERASURE: std::cell::RefCell<Option<Vec<usize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn observe_log_erasure(log: &[OperationalLogRecord]) {
+    LOG_ERASURE.with_borrow_mut(|seen| {
+        *seen = Some(log.iter().map(|record| record.message.len()).collect());
+    });
+}
+
 type Answer = Result<InvocationReportV1<PluginOutputV1>, CommunityPluginHostErrorV1>;
 
 const INVOCATION_ID: [u8; 16] = [3; 16];
@@ -315,5 +326,21 @@ fn an_unrecordable_guest_error_is_invalid_output() -> TestResult {
             CommunityPluginHostErrorV1::InvalidGuestOutput
         ))
     );
+    Ok(())
+}
+
+#[test]
+fn the_operational_log_is_wiped_when_the_report_is_settled() -> TestResult {
+    let mut answered = report(Ok(output(INVOCATION_ID)));
+    answered.operational_log = ["secret-a", "secret-b"]
+        .map(|message| OperationalLogRecord {
+            category: 1,
+            message: message.to_owned(),
+        })
+        .to_vec();
+    LOG_ERASURE.with_borrow_mut(Option::take);
+    let (result, _) = run(Ok(answered))?;
+    assert!(result.is_ok());
+    assert_eq!(LOG_ERASURE.with_borrow_mut(Option::take), Some(vec![0, 0]));
     Ok(())
 }
