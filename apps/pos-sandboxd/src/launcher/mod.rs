@@ -105,9 +105,10 @@ fn sleep_terminal_hold(
 /// | 73 | the adapter exec failed |
 /// | 74 | the adapter's ELF header could not be read |
 /// | 75 | the adapter is not a 64-bit little-endian ELF executable for this architecture |
-/// | 100 + n | the adapter could not be opened beneath the root, with OS error number n (at most 127; statuses 100..=227) |
+/// | 100 | the adapter could not be opened beneath the root and has no supported OS error number |
+/// | 100 + n | the adapter could not be opened beneath the root, with Linux error number n in 1..=133 (statuses 101..=233) |
 #[must_use]
-pub fn failure_status(error: &LauncherError) -> u8 {
+pub const fn failure_status(error: &LauncherError) -> u8 {
     match error {
         LauncherError::Parameters => 64,
         LauncherError::Environment => 65,
@@ -123,13 +124,19 @@ pub fn failure_status(error: &LauncherError) -> u8 {
 }
 
 /// The exit status of an adapter that could not be held (see [`failure_status`]).
-fn adapter_status(fault: AdapterFault) -> u8 {
+const fn adapter_status(fault: AdapterFault) -> u8 {
     match fault {
         AdapterFault::NotRegular => 68,
         AdapterFault::Unreadable => 74,
         AdapterFault::NotNative => 75,
-        // The mask keeps the sum below 256 for any error number (Linux's are at most 133).
-        AdapterFault::Open(number) => 100 + u8::try_from(number & 0x7f).unwrap_or_default(),
+        AdapterFault::Open(number) => adapter_open_status(number),
+    }
+}
+
+const fn adapter_open_status(number: i32) -> u8 {
+    match number {
+        1..=133 => 100 + number.to_le_bytes()[0],
+        _ => 100,
     }
 }
 

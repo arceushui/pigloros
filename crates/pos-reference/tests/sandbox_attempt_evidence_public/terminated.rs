@@ -241,7 +241,6 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
         (&[28, 1, 2][..], text("stop-post")),
         (&[28, 1, 3][..], integer(1)),
         (&[28, 2, 0][..], integer(TERMINAL_AT - 1)),
-        (&[28, 2, 0][..], integer(BASELINE_AT + 60_000_000_000)),
         (&[28, 2, 1][..], text("running")),
         (&[28, 2, 3, 2][..], integer(9)),
         (&[28, 3][..], integer(BASELINE_AT - 1)),
@@ -264,18 +263,27 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
             Err(ProtocolError::FieldOutOfBounds)
         );
     }
-    let within_bound = with(
-        record.canonical_bytes(),
-        &[28, 2, 0],
-        integer(BASELINE_AT + 59_999_999_999),
-    )?;
-    assert!(TerminationEvidence::from_systemd_canonical_cbor(&within_bound).is_ok());
     let after_cleanup = with(
         record.canonical_bytes(),
         &[28, 2, 0],
         integer(fields.cleanup.finished_at + 1),
     )?;
     assert!(TerminationEvidence::from_systemd_canonical_cbor(&after_cleanup).is_ok());
+    let within_bound = with(
+        record.canonical_bytes(),
+        &[28, 2, 0],
+        integer(BASELINE_AT + 59_999_999_999),
+    )?;
+    assert!(TerminationEvidence::from_systemd_canonical_cbor(&within_bound).is_ok());
+    let at_timeout = with(
+        record.canonical_bytes(),
+        &[28, 2, 0],
+        integer(BASELINE_AT + 60_000_000_000),
+    )?;
+    assert_eq!(
+        TerminationEvidence::from_systemd_canonical_cbor(&at_timeout),
+        Err(ProtocolError::InconsistentFields)
+    );
     let overflow = edit(record.canonical_bytes(), |encoded| {
         set(encoded, &[28, 1, 0], integer(u64::MAX - 1))?;
         set(encoded, &[28, 1, 1], integer(u64::MAX - 1))?;
@@ -316,6 +324,45 @@ fn tme2_rejects_malformed_shared_fields_and_timeout_observations() -> TestResult
             TerminationEvidence::from_systemd_canonical_cbor(&malformed),
             Err(error),
             "malformed evidence field {path:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tme2_checks_the_cbor_shape_of_runtime_timeout_literals() -> TestResult {
+    let (fields, proof) = timed_out_fields()?;
+    let record = TerminationEvidence::new_systemd(&fields, Some(proof))?;
+    for path in [&[28, 1, 2][..], &[28, 1, 3][..], &[28, 2, 1][..]] {
+        let malformed = with(record.canonical_bytes(), path, Value::Null)?;
+        assert_eq!(
+            TerminationEvidence::from_systemd_canonical_cbor(&malformed),
+            Err(ProtocolError::InvalidEncoding),
+            "malformed state or result {path:?}",
+        );
+    }
+    let wrong_length = with(record.canonical_bytes(), &[28, 4], Value::Array(Vec::new()))?;
+    assert_eq!(
+        TerminationEvidence::from_systemd_canonical_cbor(&wrong_length),
+        Err(ProtocolError::InvalidEncoding)
+    );
+    for position in 0..8 {
+        let malformed = with(record.canonical_bytes(), &[28, 4, position], Value::Null)?;
+        assert_eq!(
+            TerminationEvidence::from_systemd_canonical_cbor(&malformed),
+            Err(ProtocolError::InvalidEncoding),
+            "malformed service setting {position}",
+        );
+    }
+    for path in [&[28, 0][..], &[28, 4, 7][..]] {
+        let wrong_literal_and_type = edit(record.canonical_bytes(), |encoded| {
+            set(encoded, &[28, 1, 2], text("stop-post"))?;
+            set(encoded, path, Value::Null)
+        })?;
+        assert_eq!(
+            TerminationEvidence::from_systemd_canonical_cbor(&wrong_literal_and_type),
+            Err(ProtocolError::InvalidEncoding),
+            "malformed evidence field {path:?} alongside an inconsistent state"
         );
     }
     Ok(())

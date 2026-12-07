@@ -697,6 +697,26 @@ fn process_state(pid: u32) -> Option<char> {
     stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn wait_until_running_or_idle(pid: u32) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let state = process_state(pid);
+        match state {
+            Some('S' | 'R') => return Ok(()),
+            Some('D') if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                return Err(format!(
+                    "orphan {pid} did not reach a running or idle state: {state:?}"
+                )
+                .into())
+            }
+        }
+    }
+}
+
 /// Wait for the child `pid`, again if a signal interrupted the wait.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn wait_for(pid: Pid) -> TestResult<WaitStatus> {
@@ -832,14 +852,14 @@ fn the_orphan_outlives_the_adapter_that_left_it() -> TestResult {
     assert_eq!(orphans.len(), 1, "{orphans:?}");
     // It is alive and idle: it decoded the attempt it was fed, which an
     // adapter that failed to read it would not have survived.
-    assert!(matches!(process_state(orphans[0]), Some('S' | 'R')));
+    wait_until_running_or_idle(orphans[0])?;
     kill_and_wait(orphans[0])?;
     assert!(idle_orphans(&marker)?.is_empty());
 
     // Directly: the orphan is a child of this process, left running.
     let direct = leave_orphan(Path::new(BINARY), &attempt()?).ok_or("no orphan")?;
     let mut guard = Orphan::of(direct)?;
-    assert!(matches!(process_state(direct), Some('S' | 'R')));
+    wait_until_running_or_idle(direct)?;
     assert_eq!(
         cmdline_after_exec(direct)?,
         format!("{BINARY}\0idle\0600000\0").into_bytes()

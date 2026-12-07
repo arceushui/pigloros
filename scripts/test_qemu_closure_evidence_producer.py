@@ -2015,13 +2015,14 @@ HARDENING_MOUNT_POINTS = {
 }
 # The mount points that transient_unit.rs names as constants, by constant, as image paths.
 TRANSIENT_UNIT_MOUNT_POINTS = {"LAUNCHER_DESTINATION": ".pigloros/release-launcher", "WORK_MOUNT_PATH": "work"}
-# What the evidence image holds, for the properties above and these constants.
-ROOT_MOUNT_POINTS = {point for points in HARDENING_MOUNT_POINTS.values() for point in points} | set(
-    TRANSIENT_UNIT_MOUNT_POINTS.values())
+ROOT_DIRECTORY_MOUNT_POINTS = {
+    point for points in HARDENING_MOUNT_POINTS.values() for point in points
+} | {TRANSIENT_UNIT_MOUNT_POINTS["WORK_MOUNT_PATH"]}
+ROOT_FILE_MOUNT_POINT = TRANSIENT_UNIT_MOUNT_POINTS["LAUNCHER_DESTINATION"]
 
 
 class ImageMountPointTests(unittest.TestCase):
-    def test_the_evidence_image_holds_exactly_the_mount_points_of_the_unit(self):
+    def test_the_evidence_image_provisions_required_mount_points_with_the_right_types(self):
         script = (ROOT / "deploy/nixos/qemu-evidence/build-images.sh").read_text()
         created_directories = set()
         created_files = set()
@@ -2040,14 +2041,12 @@ class ImageMountPointTests(unittest.TestCase):
                     re.findall(r'"\$\{work\}/tree/([^"]+)"', line)
                 )
 
-        launcher = ".pigloros/release-launcher"
-        mount_directories = ROOT_MOUNT_POINTS - {launcher}
         support_directories = {"usr/lib", "usr/share/pigloros", ".pigloros"}
         self.assertEqual(
             created_directories,
-            mount_directories | support_directories,
+            ROOT_DIRECTORY_MOUNT_POINTS | support_directories,
         )
-        self.assertEqual(created_files, {launcher})
+        self.assertEqual(created_files, {ROOT_FILE_MOUNT_POINT})
 
     def test_every_hardening_property_is_classified(self):
         source = (ROOT / "apps/pos-sandboxd/src/hardening.rs").read_text()
