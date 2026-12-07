@@ -23,13 +23,15 @@ use crate::sandbox_provider_protocol::{
     RevocationUpdateRequest, SandboxArchitecture, SandboxExecuteRequest,
     SandboxRevocationUpdateError, SelfDigested, Verified,
 };
-use crate::selector::installation::authority::AdmittedSelectorProvider;
+use crate::selector::installation::authority::{
+    AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
+};
 pub use crate::selector::installation::fixture::ProviderDefect;
 use crate::selector::installation::fixture::{
     admitted_state, admitted_state_with_arguments, admitted_state_with_limits, ddi_fixture,
-    execution_state, materialize_refused_state, materialize_state, provider_executable_path,
-    provider_revocation_update, runtime_acknowledgement, slot_evaluation, ImageSigning,
-    ProviderFixture, SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
+    ddi_salt, execution_state, materialize_refused_state, materialize_state,
+    provider_executable_path, provider_revocation_update, runtime_acknowledgement, slot_evaluation,
+    ImageSigning, ProviderFixture, SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
 };
 use crate::selector::installation::{
     InstallationObjectKind, InstalledSelectorState, SANDBOX_ARTIFACT_ROOT,
@@ -556,6 +558,31 @@ impl StagedInstallation {
             .verify(signature, &key.verifying_key())
             .map_err(std::io::Error::other)
     }
+}
+
+/// The authenticated bootstrap of an in-memory installation with `defect`, held in memory.
+///
+/// # Errors
+/// Invalid fixture material.
+pub fn bootstrap_with_defect(
+    defect: ProviderDefect,
+) -> Result<AuthenticatedSelectorBootstrap, Box<dyn Error>> {
+    let (image, partitions) = ddi_fixture("x86-64")?;
+    let state = admitted_state_with_limits(
+        &image,
+        b"adapter",
+        &partitions,
+        &ImageSigning::ddi("x86-64")?,
+        ddi_salt("x86-64")?,
+        &[],
+        ProviderFixture {
+            binary: b"provider",
+            limits: &StagedLimits::DEFAULT,
+            syscalls: SyscallPolicy::Fixture,
+            defect,
+        },
+    )?;
+    Ok(state.authenticate_bootstrap()?)
 }
 
 /// The execution fixture's EVR1 and its admitted selector provider, held in

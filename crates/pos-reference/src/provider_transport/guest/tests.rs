@@ -4,9 +4,8 @@ use std::thread::JoinHandle;
 
 use super::super::{read_frame, write_frame, Deadline};
 use super::*;
-use crate::provider_admission::test_support::{admitted_execution, ProviderDefect, StagedLimits};
-use crate::selector::installation::fixture::{
-    admitted_state_with_limits, ddi_fixture, ddi_salt, ImageSigning, ProviderFixture, SyscallPolicy,
+use crate::provider_admission::test_support::{
+    admitted_execution, bootstrap_with_defect, ProviderDefect,
 };
 use crate::selector::InstallationError;
 use crate::selector_transport_test_fixture::{
@@ -1232,37 +1231,20 @@ fn a_revocation_refuses_a_malformed_attempt_set_and_a_garbled_answer() -> TestRe
     Ok(())
 }
 
-fn bootstrap_with(defect: ProviderDefect) -> TestResult<AuthenticatedSelectorBootstrap> {
-    let (image, partitions) = ddi_fixture("x86-64")?;
-    let state = admitted_state_with_limits(
-        &image,
-        b"adapter",
-        &partitions,
-        &ImageSigning::ddi("x86-64")?,
-        ddi_salt("x86-64")?,
-        &[],
-        ProviderFixture {
-            binary: b"provider",
-            limits: &StagedLimits::DEFAULT,
-            syscalls: SyscallPolicy::Fixture,
-            defect,
-        },
-    )?;
-    Ok(state.authenticate_bootstrap()?)
-}
-
 #[test]
 fn a_refused_admission_has_the_code_of_its_cause() -> TestResult {
     assert_eq!(
-        admission_refusal(bootstrap_with(ProviderDefect::RevokedReviewer([9; 32]))?)?,
+        admission_refusal(bootstrap_with_defect(ProviderDefect::RevokedReviewer(
+            [9; 32]
+        ))?)?,
         SandboxProviderErrorCode::TrustRevoked
     );
     assert_eq!(
-        admission_refusal(bootstrap_with(ProviderDefect::HostFeatureFailed)?)?,
+        admission_refusal(bootstrap_with_defect(ProviderDefect::HostFeatureFailed)?)?,
         SandboxProviderErrorCode::ProviderCapabilityMissing
     );
     assert!(matches!(
-        admission_refusal(bootstrap_with(ProviderDefect::None)?),
+        admission_refusal(bootstrap_with_defect(ProviderDefect::None)?),
         Err(GuestAdmissionError::Admitted)
     ));
     Ok(())

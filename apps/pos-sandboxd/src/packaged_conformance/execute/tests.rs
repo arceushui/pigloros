@@ -277,7 +277,9 @@ mod host {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
-    use pos_reference::provider_admission::test_support::admitted_execution;
+    use pos_reference::provider_admission::test_support::{
+        admitted_execution, bootstrap_with_defect, ProviderDefect,
+    };
     use pos_reference::provider_transport::guest::{GuestExecuteError, GuestWaitError};
     use pos_reference::sandbox_provider_protocol::{
         AuthenticatedCancellation, SandboxCancelResponse, SandboxCancellationResult,
@@ -574,7 +576,6 @@ mod host {
             &flagged(directory.path(), &pid.to_string(), "--provider-death"),
         );
         assert!(outcome.is_ok());
-        assert_eq!(host.waited(), ["handling"]);
         assert_eq!(
             report,
             rows(&[
@@ -632,9 +633,11 @@ mod host {
             let lines: Vec<&str> = text.lines().collect();
             let expected = format!("act\t{act}\tdelivered");
             assert_eq!(lines.first(), Some(&"execute\texecuted"));
-            assert!(lines.iter().any(|line| line.starts_with("outcome\t")));
+            assert_eq!(lines.get(1), Some(&"outcome\tCancelled"));
             assert_eq!(lines.last().copied(), Some(expected.as_str()));
             assert_eq!(host.controls(), vec![true]);
+            let waited = host.started_waits.lock().map(|waits| *waits).ok();
+            assert_eq!(waited, Some(usize::from(flag == "--cancel-running")));
         }
         Ok(())
     }
@@ -673,6 +676,26 @@ mod host {
             );
             assert!(host.controls().is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_refusal_of_an_installation_is_the_code_of_its_defect() -> TestResult {
+        for (defect, code) in [
+            (
+                ProviderDefect::RevokedReviewer([9; 32]),
+                SandboxProviderErrorCode::TrustRevoked,
+            ),
+            (
+                ProviderDefect::HostFeatureFailed,
+                SandboxProviderErrorCode::ProviderCapabilityMissing,
+            ),
+        ] {
+            let refused = super::super::refusal_of(bootstrap_with_defect(defect)?);
+            assert_eq!(refused.ok(), Some(code));
+        }
+        let admitted = super::super::refusal_of(bootstrap_with_defect(ProviderDefect::None)?);
+        assert!(admitted.is_err());
         Ok(())
     }
 
@@ -895,7 +918,7 @@ mod host {
                 "act\tbroker-kill\tdelivered".to_owned(),
             ])
         );
-        assert_eq!(host.waited(), ["started"]);
+        assert_eq!(host.started_waits.lock().map(|waits| *waits).ok(), Some(1));
         assert_eq!(host.controls(), vec![false]);
 
         let unqualified = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
@@ -1290,10 +1313,10 @@ pub(super) mod fake_exchange {
         pub(in super::super) admits: bool,
         pub(in super::super) exchange: Mutex<Vec<FakeExchange>>,
         pub(in super::super) controls: Mutex<Vec<bool>>,
+        pub(in super::super) started_waits: Mutex<usize>,
         pub(in super::super) runtime: (u32, [u8; 32]),
         pub(in super::super) verified: Result<Vec<String>, String>,
         pub(in super::super) refusal: Result<SandboxProviderErrorCode, String>,
-        pub(in super::super) waited: Mutex<Vec<&'static str>>,
     }
 
     impl FakeHost {
@@ -1308,18 +1331,11 @@ pub(super) mod fake_exchange {
                 admits: true,
                 exchange: Mutex::new(exchanges),
                 controls: Mutex::new(Vec::new()),
+                started_waits: Mutex::new(0),
                 runtime: (1, [0; 32]),
                 verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
                 refusal: Ok(SandboxProviderErrorCode::TrustRevoked),
-                waited: Mutex::new(Vec::new()),
             }
-        }
-
-        pub(in super::super) fn waited(&self) -> Vec<&'static str> {
-            self.waited
-                .lock()
-                .map(|seen| seen.clone())
-                .unwrap_or_default()
         }
 
         pub(in super::super) fn controls(&self) -> Vec<bool> {
@@ -1381,20 +1397,16 @@ pub(super) mod fake_exchange {
             _: &TransientServiceUnitName,
             _: &AtomicBool,
         ) -> Result<MainProcess, ConformanceError> {
-            self.waited
-                .lock()
-                .map(|mut seen| seen.push("handling"))
-                .ok();
             MainProcess::open(self.runtime.0).map_err(refused)
         }
 
         fn wait_for_started_adapter(
             &self,
-            _: &TransientServiceUnitName,
-            _: &AtomicBool,
+            unit: &TransientServiceUnitName,
+            exchanged: &AtomicBool,
         ) -> Result<MainProcess, ConformanceError> {
-            self.waited.lock().map(|mut seen| seen.push("started")).ok();
-            MainProcess::open(self.runtime.0).map_err(refused)
+            self.started_waits.lock().map(|mut waits| *waits += 1).ok();
+            self.wait_for_adapter(unit, exchanged)
         }
 
         fn check(

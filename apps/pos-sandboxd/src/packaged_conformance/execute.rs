@@ -377,9 +377,10 @@ impl Environment for Installed {
     }
 
     fn admission_refusal(&self) -> Result<SandboxProviderErrorCode, ConformanceError> {
-        let bootstrap = InstalledSelectorState::open()
-            .and_then(InstalledSelectorState::authenticate_bootstrap)?;
-        admission_refusal(bootstrap).map_err(refused)
+        InstalledSelectorState::open()
+            .and_then(InstalledSelectorState::authenticate_bootstrap)
+            .map_err(ConformanceError::from)
+            .and_then(refusal_of)
     }
 
     fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError> {
@@ -466,6 +467,12 @@ fn run_qualified<Host: Environment>(
         ));
     }
     QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
+}
+
+fn refusal_of(
+    bootstrap: AuthenticatedSelectorBootstrap,
+) -> Result<SandboxProviderErrorCode, ConformanceError> {
+    admission_refusal(bootstrap).map_err(refused)
 }
 
 fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
@@ -802,7 +809,7 @@ fn run_signed(
             job,
             &mut input,
             wait,
-            |process, _, _| process.signal_qualification_kill().map_err(refused),
+            |process, _, _, _| process.signal_qualification_kill().map_err(refused),
         )
         .map(|(execution, (), _)| execution),
         SignedCase::Run => client

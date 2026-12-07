@@ -29,8 +29,8 @@ pub(super) fn execute(
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
         + Send,
 ) -> Result<GuestExecution, ConformanceError> {
-    let execution = cancel::execute(client, admitted.provider(), grant, job, input, wait)?;
     let (attempt_id, _) = released::staged_unit(job.spx1)?;
+    let execution = cancel::execute(client, admitted.provider(), grant, job, input, wait)?;
     revoke_provider(client, admitted, attempt_id).map(|()| execution)
 }
 
@@ -152,6 +152,17 @@ mod tests {
             Ok(Vec::new())
         });
         assert!(run(&fake, &case, pid).is_err());
+        assert_eq!(seen.lock().map(|seen| seen.len()).ok(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_revocation_that_cannot_name_its_attempt_fails_before_the_exchange() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fake = revoking(&ended, Ok(vec![ended.attempt]), &seen);
+        assert!(revoke_provider(&fake, &case.selector, [0; 16]).is_err());
         assert_eq!(seen.lock().map(|seen| seen.len()).ok(), Some(0));
         Ok(())
     }
