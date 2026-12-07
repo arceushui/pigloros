@@ -526,7 +526,7 @@ mod host {
             assert_eq!(lines.last().copied(), Some(expected.as_str()));
             assert_eq!(host.controls(), vec![true]);
             let waited = host.started_waits.lock().map(|waits| *waits).ok();
-            assert_eq!(waited, Some(usize::from(flag == "--cancel-running")));
+            assert_eq!(waited, Some(usize::from(flag != "--cancel-before-release")));
         }
         Ok(())
     }

@@ -565,7 +565,19 @@ mod tests {
         let ended = cancelled()?;
         let case = Case::new(ended.attempt)?;
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let fake = granting(ended.spy1.clone()).cancelling(counting(
+        let (requests, spy1) = (Arc::clone(&calls), ended.spy1.clone());
+        let fake = FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            (0..500).any(|_| {
+                let answered = requests.lock().is_ok_and(|seen| seen.len() >= 2);
+                if !answered {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                answered
+            });
+            Ok(execution(&spy1))
+        })
+        .cancelling(counting(
             &calls,
             1,
             answer(
