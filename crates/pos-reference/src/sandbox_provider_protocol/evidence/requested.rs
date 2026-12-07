@@ -472,6 +472,7 @@ fn requested_with_hold(requested: &[DbusProperty]) -> bool {
     contains_terminal_hold(requested) && requested_codes_match(requested)
 }
 
+// `requested_with_hold` validates `STOP_POST` and `STOP_TIMEOUT` via `contains_terminal_hold`.
 fn requested_codes_match(requested: &[DbusProperty]) -> bool {
     requested
         .iter()

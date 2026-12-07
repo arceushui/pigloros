@@ -845,18 +845,18 @@ fn request_with_limits(
     mode: LaunchMode,
     effective_limits: &[SandboxLimit],
 ) -> Result<TransientUnitRequest, Box<dyn Error>> {
-    let limits = SystemdServiceLimits::from_effective_limits(effective_limits)?;
-    compile_request(mode, &limits)
+    compile_request(mode, effective_limits)
 }
 
 fn compile_request(
     mode: LaunchMode,
-    limits: &SystemdServiceLimits,
+    effective_limits: &[SandboxLimit],
 ) -> Result<TransientUnitRequest, Box<dyn Error>> {
+    let limits = SystemdServiceLimits::from_effective_limits(effective_limits)?;
     Ok(TransientUnitRequest::compile(
         inputs(mode)?,
         filter()?,
-        limits,
+        &limits,
     ))
 }
 
