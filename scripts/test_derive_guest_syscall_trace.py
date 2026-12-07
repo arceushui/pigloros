@@ -74,7 +74,14 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
 
     def test_a_number_with_two_names_is_ambiguous_and_the_trace_refuses_it(self) -> None:
         table = DERIVE.parse_table(
-            ["#define __NR_a 1", "#define __NR3264_b 2", "#define __NR_c 2", "#define x 3"]
+            [
+                "#define __NR_a 1",
+                "#define __NR3264_b 2",
+                "#define __NR_c 2",
+                "#define x 3",
+                "#define __NR_non_ascii ١٢",
+                "#define __NR_superscript ²",
+            ]
         )
         self.assertEqual(table, {1: "a", 2: "b|c"})
         with self.assertRaises(SystemExit):
@@ -96,7 +103,7 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
             DERIVE.trace_names([(9, "launcher")], {1: "read"})
 
     def test_a_malformed_audit_line_fails(self) -> None:
-        for line in ["", "12", "12 ", "x launcher", " 12 launcher"]:
+        for line in ["", "12", "12 ", "x launcher", " 12 launcher", "١٢ launcher", "² launcher"]:
             with self.subTest(line=line), self.assertRaises(SystemExit):
                 DERIVE.parse_audit([line])
 
@@ -110,6 +117,7 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
 
     def test_the_guest_allow_lists_are_exactly_the_reviewed_sets(self) -> None:
         """The same arithmetic as the Rust test of that name, so it is pinned without a build."""
+        hold = {"clock_nanosleep", "exit_group", "execve"}
         default = names("guest-syscalls-systemd-default.txt")
         for architecture in DERIVE.ARCHITECTURES:
             trace = names(f"guest-syscall-trace-{architecture}.txt")
@@ -120,10 +128,10 @@ class DeriveGuestSyscallTrace(unittest.TestCase):
             self.assertTrue(extras.isdisjoint(others | omitted), architecture)
             listed = names(f"guest-syscalls-{architecture}.txt")
             self.assertEqual(listed, others | extras, architecture)
-            self.assertLessEqual({"clock_nanosleep", "exit_group", "execve"}, listed, architecture)
+            self.assertLessEqual(hold, listed, architecture)
 
     def test_a_malformed_table_line_fails(self) -> None:
-        for line in ["", "12", "12 a b", "x read"]:
+        for line in ["", "12", "12 a b", "x read", "١٢ read", "² read"]:
             with self.subTest(line=line), self.assertRaises(SystemExit):
                 read_table_of(line + "\n")
 

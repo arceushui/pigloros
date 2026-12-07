@@ -25,30 +25,34 @@ The allow-lists are checked against the trace, systemd's default sets and the ex
 against this script by `scripts/test_derive_guest_syscall_trace.py`.
 """
 
+from __future__ import annotations
+
 import pathlib
 import re
 import sys
+from collections.abc import Iterable, Mapping, Sequence
+from typing import NoReturn
 
 DIRECTORY = pathlib.Path(__file__).resolve().parent
 AUDIT_OWN_COMMAND = "auditctl"
-DEFINE = re.compile(r"^#define\s+__NR(?:3264)?_(\w+)\s+(\d+)\s*$")
+DEFINE = re.compile(r"^#define\s+__NR(?:3264)?_(\w+)\s+([0-9]+)\s*$")
 ARCHITECTURES = ("x86_64", "aarch64")
 
 
-def fail(message):
+def fail(message: str) -> NoReturn:
     """Stop with `message` on standard error and a failing status."""
     sys.exit(f"derive-guest-syscall-trace: {message}")
 
 
-def read_lines(path):
+def read_lines(path: str | pathlib.Path) -> list[str]:
     """The lines of the file at `path`."""
     with open(path, encoding="utf-8") as handle:
         return handle.read().splitlines()
 
 
-def parse_table(lines, architecture=None):
+def parse_table(lines: Iterable[str], architecture: str | None = None) -> dict[int, str]:
     """The `{number: name}` table for an architecture's effective syscall names."""
-    names = {}
+    names: dict[int, set[str]] = {}
     for line in lines:
         match = DEFINE.match(line)
         if match is not None:
@@ -61,12 +65,12 @@ def parse_table(lines, architecture=None):
     return {number: "|".join(sorted(found)) for number, found in names.items()}
 
 
-def read_table(path):
+def read_table(path: str | pathlib.Path) -> dict[int, str]:
     """The `{number: name}` of a `<number> <name>` table file."""
     numbers = {}
     for line in read_lines(path):
         number, _, name = line.partition(" ")
-        if not number.isdigit() or not name or " " in name:
+        if not (number.isascii() and number.isdigit()) or not name or " " in name:
             fail(f"{path}: malformed table line {line!r}")
         if int(number) in numbers:
             fail(f"{path}: number {number} twice")
@@ -74,18 +78,18 @@ def read_table(path):
     return numbers
 
 
-def parse_audit(lines):
+def parse_audit(lines: Iterable[str]) -> list[tuple[int, str]]:
     """The `(number, command)` of each `<number> <command>` audit line."""
     pairs = []
     for line in lines:
         number, _, command = line.partition(" ")
-        if not number.isdigit() or not command.strip():
+        if not (number.isascii() and number.isdigit()) or not command.strip():
             fail(f"malformed audit line {line!r}")
         pairs.append((int(number), command.strip()))
     return pairs
 
 
-def trace_names(pairs, numbers):
+def trace_names(pairs: Iterable[tuple[int, str]], numbers: Mapping[int, str]) -> list[str]:
     """The sorted, distinct names of `pairs`, without the audit rule's own process."""
     names = set()
     for number, command in pairs:
@@ -99,13 +103,13 @@ def trace_names(pairs, numbers):
     return sorted(names)
 
 
-def derive(architecture):
+def derive(architecture: str) -> list[str]:
     """The trace names of `architecture`, from the files of this directory."""
     pairs = parse_audit(read_lines(DIRECTORY / f"guest-syscall-audit-{architecture}.txt"))
     return trace_names(pairs, read_table(DIRECTORY / f"syscall-table-{architecture}.txt"))
 
 
-def main(arguments):
+def main(arguments: Sequence[str]) -> None:
     """Run `table` or `trace`."""
     if len(arguments) == 3 and arguments[0] == "table" and arguments[1] in ARCHITECTURES:
         table = parse_table(read_lines(arguments[2]), arguments[1])
