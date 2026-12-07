@@ -1362,6 +1362,133 @@ fn a_revision_erased_after_the_cut_degrades_the_export() {
     );
 }
 
+/// A host holding one stored Preference revision of the returned subject.
+fn host_with_one_revision() -> (ErasureExecutionHostV1, EntityId) {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    committed_revision(&mut host, GatewayRevisionKindV1::Preference, actor, false);
+    (host, actor)
+}
+
+/// The refusal text of a revisions-only export under `limits`, or `ok`.
+fn revisions_export_outcome(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    key: &str,
+    limits: ExportLimitsV1,
+) -> String {
+    let outcome = admit_export(
+        host,
+        &fresh_export_commit(actor, key, REVISIONS_ONLY),
+        &export_admission_of(limits),
+    );
+    if outcome.is_ok() {
+        "ok".to_owned()
+    } else {
+        refusal_text(outcome)
+    }
+}
+
+/// The encoded size of the one revision member of `actor`.
+fn revision_member_len(host: &mut ErasureExecutionHostV1, actor: EntityId) -> usize {
+    let admitted = export_ok(admit_export(
+        host,
+        &fresh_export_commit(actor, "k-size", REVISIONS_ONLY),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    export_ok(member_bytes_of(host, actor, admitted.export_id, 0))
+        .must()
+        .len()
+}
+
+/// A revision member counts against `export_bytes` at its exact size.
+#[test]
+fn a_revision_member_trips_the_export_byte_limit_at_its_exact_size() {
+    let (mut host, actor) = host_with_one_revision();
+    let size = revision_member_len(&mut host, actor);
+    let limits = |bytes| ExportLimitsV1 {
+        bytes,
+        ..ExportLimitsV1::SERVED
+    };
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-1", limits(size - 1)),
+        format!("Gateway(ExportBuildTooLarge {{ maximum: {} }})", size - 1)
+    );
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-2", limits(size)),
+        "ok"
+    );
+}
+
+/// A revision charges its content and 64 bytes to `export_read_bytes`.
+#[test]
+fn a_revision_member_trips_the_read_byte_limit_at_its_exact_cost() {
+    let (mut host, actor) = host_with_one_revision();
+    let limits = |read_bytes| ExportLimitsV1 {
+        read_bytes,
+        ..ExportLimitsV1::SERVED
+    };
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-1", limits(65)),
+        "Gateway(ExportBuildTooLarge { maximum: 65 })"
+    );
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-2", limits(66)),
+        "ok"
+    );
+}
+
+/// A stored revision contributes its commit epoch to `mode_profiles`.
+#[test]
+fn a_revision_member_trips_the_mode_profiles_limit_at_its_epoch_count() {
+    let (mut host, actor) = host_with_one_revision();
+    let limits = |mode_profiles| ExportLimitsV1 {
+        mode_profiles,
+        ..ExportLimitsV1::SERVED
+    };
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-1", limits(0)),
+        "Gateway(ExportBuildTooLarge { maximum: 0 })"
+    );
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-2", limits(1)),
+        "ok"
+    );
+}
+
+/// A revision erased between the pin and the first read is rebuilt by its
+/// current state: a tombstone member and a structural-only claim.
+#[test]
+fn a_revision_erased_between_the_pin_and_the_first_read_is_a_tombstone() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let kind = GatewayRevisionKindV1::Preference;
+    let reference = raw_revision(&mut host, kind, EntityId::new().inner(), actor, vec![1]).must();
+    let key = GatewayRevisionKeyV1::new(kind, reference.id.to_bytes(), reference.revision);
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", REVISIONS_ONLY),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    assert_eq!(admitted.claim.revisions, [pinned_revision(key, true)]);
+    erase(&mut host, kind, &reference).must();
+    let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(
+        (read.members[0].state, read.replay_claim),
+        (
+            ArtifactRedactionStateV1::StructuralOnly,
+            ErasureReplayClaimV1::StructuralOnly
+        )
+    );
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 0)).must();
+    let tombstone = decode_export_revision_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
+    assert_eq!((tombstone.key, tombstone.present), (key, None));
+}
+
 /// An export that does not ask for revisions pins none, and a subject whose
 /// only revision is erased contributes no produced-under epoch.
 #[test]
