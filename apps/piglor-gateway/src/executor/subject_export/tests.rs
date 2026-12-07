@@ -1397,7 +1397,7 @@ fn revision_member_len(host: &mut ErasureExecutionHostV1, actor: EntityId) -> us
         &export_admission_of(ExportLimitsV1::SERVED),
     ))
     .must();
-    export_ok(member_bytes_of(host, actor, admitted.export_id, 0))
+    export_ok(member_bytes_of(host, actor, admitted.export_id, 1))
         .must()
         .len()
 }
@@ -1476,13 +1476,13 @@ fn a_revision_erased_between_the_pin_and_the_first_read_is_a_tombstone() {
     erase(&mut host, kind, &reference).must();
     let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
     assert_eq!(
-        (read.members[0].state, read.replay_claim),
+        (read.members[1].state, read.replay_claim),
         (
             ArtifactRedactionStateV1::StructuralOnly,
             ErasureReplayClaimV1::StructuralOnly
         )
     );
-    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 0)).must();
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 1)).must();
     let tombstone = decode_export_revision_member_v1(&bytes, actor)
         .map_err(|error| error.to_string())
         .must();
