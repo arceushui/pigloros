@@ -9,8 +9,8 @@ use pos_store::community::{
 use zeroize::Zeroizing;
 
 use super::{
-    CommunityPluginHostErrorV1, HostInputs, InvocationOptionsV1, InvocationReportV1, MeteringV1,
-    PluginInvocationV1, PluginOutputV1,
+    plugin_output_digest_v1, CommunityPluginHostErrorV1, HostInputs, InvocationOptionsV1,
+    InvocationReportV1, MeteringV1, PluginInvocationV1, PluginOutputV1,
 };
 
 /// Runs one member's invocation inside the host's supervised worker.
@@ -100,22 +100,39 @@ fn settle(
 }
 
 fn output_of(
-    mut output: PluginOutputV1,
+    output: PluginOutputV1,
     metering: MeteringV1,
     invocation_id: [u8; 16],
 ) -> Result<CommunityPassWorkerOutputV1, CommunityWorkerFailureV1> {
-    if output.invocation_id != invocation_id || !output.event_drafts.is_empty() {
-        return Err(CommunityWorkerFailureV1::host(
-            CommunityPluginHostErrorV1::InvalidGuestOutput,
-        ));
-    }
-    Ok(CommunityPassWorkerOutputV1 {
+    refusal(&output, invocation_id).map_or_else(
+        || Ok(passed(output, metering)),
+        |host| Err(CommunityWorkerFailureV1::host(host)),
+    )
+}
+
+fn refusal(output: &PluginOutputV1, invocation_id: [u8; 16]) -> Option<CommunityPluginHostErrorV1> {
+    [
+        (output.invocation_id != invocation_id)
+            .then_some(CommunityPluginHostErrorV1::InvalidGuestOutput),
+        (!output.event_drafts.is_empty()).then_some(CommunityPluginHostErrorV1::InvalidGuestOutput),
+        (plugin_output_digest_v1(output) != output.output_digest)
+            .then_some(CommunityPluginHostErrorV1::InvalidGuestOutput),
+        (!output.consumed_dependencies.is_empty())
+            .then_some(CommunityPluginHostErrorV1::UnsupportedSchema),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+}
+
+fn passed(mut output: PluginOutputV1, metering: MeteringV1) -> CommunityPassWorkerOutputV1 {
+    CommunityPassWorkerOutputV1 {
         state_schema_digest: Hash::from_bytes(output.next_state_schema),
         state: Zeroizing::new(std::mem::take(&mut output.next_state_bytes)),
         validated_output_digest: Hash::from_bytes(output.output_digest),
         metering,
         validated_annotation_count: output.trace_annotations.len() as u64,
-    })
+    }
 }
 
 #[cfg(test)]

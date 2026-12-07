@@ -75,8 +75,13 @@ const fn metering() -> MeteringV1 {
     }
 }
 
+fn sealed(mut output: PluginOutputV1) -> PluginOutputV1 {
+    output.output_digest = plugin_output_digest_v1(&output);
+    output
+}
+
 fn output(invocation_id: [u8; 16]) -> PluginOutputV1 {
-    PluginOutputV1 {
+    sealed(PluginOutputV1 {
         invocation_id,
         event_drafts: Vec::new(),
         next_state_schema: [5; 32],
@@ -94,8 +99,8 @@ fn output(invocation_id: [u8; 16]) -> PluginOutputV1 {
             },
         ],
         consumed_dependencies: Vec::new(),
-        output_digest: [9; 32],
-    }
+        output_digest: [0; 32],
+    })
 }
 
 fn report(
@@ -168,7 +173,10 @@ fn a_prepared_invocation_runs_as_the_host_invocation() -> TestResult {
     let produced = result.map_err(|_| "worker failed")?;
     assert_eq!(produced.state_schema_digest, Hash::from_bytes([5; 32]));
     assert_eq!(produced.state.as_slice(), b"next");
-    assert_eq!(produced.validated_output_digest, Hash::from_bytes([9; 32]));
+    assert_eq!(
+        produced.validated_output_digest,
+        Hash::from_bytes(plugin_output_digest_v1(&output(INVOCATION_ID)))
+    );
     assert_eq!(produced.metering, metering());
     assert_eq!(produced.validated_annotation_count, 2);
     let [(index, digest, invocation, options)] = invoker.seen.as_slice() else {
@@ -255,7 +263,52 @@ fn an_output_with_event_drafts_is_invalid() -> TestResult {
         canonical_payload: Vec::new(),
         dependency_digests: Vec::new(),
     });
+    let (result, _) = run(Ok(report(Ok(sealed(produced)))))?;
+    assert_eq!(
+        result.err(),
+        Some(CommunityWorkerFailureV1::host(
+            CommunityPluginHostErrorV1::InvalidGuestOutput
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_output_with_a_wrong_digest_is_invalid() -> TestResult {
+    let mut produced = output(INVOCATION_ID);
+    produced.output_digest = [0; 32];
     let (result, _) = run(Ok(report(Ok(produced))))?;
+    assert_eq!(
+        result.err(),
+        Some(CommunityWorkerFailureV1::host(
+            CommunityPluginHostErrorV1::InvalidGuestOutput
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_output_with_consumed_dependencies_is_unsupported() -> TestResult {
+    let mut produced = output(INVOCATION_ID);
+    produced.consumed_dependencies.push([8; 32]);
+    let (result, _) = run(Ok(report(Ok(sealed(produced)))))?;
+    assert_eq!(
+        result.err(),
+        Some(CommunityWorkerFailureV1::host(
+            CommunityPluginHostErrorV1::UnsupportedSchema
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unrecordable_guest_error_is_invalid_output() -> TestResult {
+    let error = GuestPluginErrorV1 {
+        code: PluginErrorCodeV1::DeterministicBudgetExhausted,
+        canonical_coordinate: Some(vec![0; 129]),
+        related_digest: None,
+    };
+    let (result, _) = run(Ok(report(Err(error))))?;
     assert_eq!(
         result.err(),
         Some(CommunityWorkerFailureV1::host(
