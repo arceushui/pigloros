@@ -14,6 +14,8 @@ pub mod cbor;
 mod contract;
 mod durable_initialization;
 mod durable_invocation;
+#[cfg(target_os = "linux")]
+mod durable_pass;
 mod durable_tuple;
 mod error;
 mod failure;
@@ -38,6 +40,8 @@ pub use contract::{
     MAX_STATE_BYTES_V1, MAX_TRACE_ANNOTATION_BYTES_V1, PLUGIN_OUTPUT_DIGEST_DOMAIN_V1,
 };
 pub use durable_initialization::CommunityInitializationStateReferenceV1;
+#[cfg(target_os = "linux")]
+pub use durable_pass::{CommunityDurablePassWorkerV1, CommunityMemberInvokerV1};
 pub use durable_tuple::{community_state_limits_v1, CommunityNegotiatedTupleV1};
 pub use error::{
     AtomicCommitFailureV1, BundleContentReasonV1, CommunityPluginHostErrorV1, ComponentTrapClassV1,
