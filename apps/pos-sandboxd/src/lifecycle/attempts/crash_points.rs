@@ -583,11 +583,15 @@ mod cases {
         let ledger = crate::StagingLedger::new(crate::StagingLimits {
             aggregate_bytes: 1024,
         });
+        let namespaces = crate::ProviderNamespaces::for_test(
+            *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+        );
         Ok(AttemptLifecycle::new(
             registry(runtime)??,
             ledger,
             &crate::ReconciledRestart::for_test(),
-        ))
+        )
+        .with_provider_namespaces(namespaces))
     }
 
     /// The planned intent of the attempt `[id; 16]`.

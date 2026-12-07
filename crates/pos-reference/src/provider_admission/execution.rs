@@ -530,6 +530,14 @@ impl FailedInput {
         self.grant = self.grant.with_bytes(bytes);
         self
     }
+
+    /// The same failed input carrying `grant`, for tests that sign the stored
+    /// response under a complete issued grant.
+    #[must_use]
+    pub fn with_grant(mut self, grant: IssuedGrant) -> Self {
+        self.grant = grant;
+        self
+    }
 }
 
 /// The input-transfer window in `CLOCK_MONOTONIC` nanoseconds: its start

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     release_unit, with_removal, AttemptEnding, AttemptExecution, Bound, CancelSignal, ExecuteError,
-    ExecuteFailure, ExecuteJob, Failure, LaunchBarrier, NetworkEvidence, PrepareUnit, ReleasedUnit,
+    ExecuteFailure, ExecuteJob, Failure, LaunchBarrier, NetworkEvidence, ReleasedUnit,
     SubmissionGuard, UnitHost as _, UnitState,
 };
 use crate::network_removal::RemovalReport;
@@ -240,16 +240,8 @@ impl SystemdTransientUnitTransport {
             })?;
         let mut guard = SubmissionGuard::new();
         let report = RemovalReport::default();
-        let released = release_unit(
-            self,
-            barrier,
-            network,
-            job,
-            recheck,
-            &mut guard,
-            PrepareUnit { report: &report },
-        )
-        .await;
+        let released =
+            release_unit(self, barrier, network, job, recheck, &mut guard, &report).await;
         let release = barrier.evidence();
         let result = self.settle_release(released, release, cleanup_budget).await;
         guard.disarm();

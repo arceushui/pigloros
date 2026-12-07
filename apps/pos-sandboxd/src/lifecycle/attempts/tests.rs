@@ -458,9 +458,13 @@ mod cases {
                 aggregate_bytes: 1024,
             });
             let reconciled = crate::ReconciledRestart::for_test();
+            let namespaces = crate::ProviderNamespaces::for_test(
+                *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+            );
             Ok(Self {
                 directory,
-                lifecycle: AttemptLifecycle::new(registry, ledger.clone(), &reconciled),
+                lifecycle: AttemptLifecycle::new(registry, ledger.clone(), &reconciled)
+                    .with_provider_namespaces(namespaces),
                 ledger,
             })
         }
@@ -739,8 +743,12 @@ mod cases {
         let ledger = crate::StagingLedger::new(crate::StagingLimits {
             aggregate_bytes: 1024,
         });
+        let namespaces = crate::ProviderNamespaces::for_test(
+            *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+        );
         let lifecycle: AttemptLifecycle =
-            AttemptLifecycle::new(registry, ledger, &crate::ReconciledRestart::for_test());
+            AttemptLifecycle::new(registry, ledger, &crate::ReconciledRestart::for_test())
+                .with_provider_namespaces(namespaces);
         let failed = FailedInput::fixture([7; 16], grant(7));
         let ended = lifecycle.failed_granted(&failed)?;
         assert_eq!(ended.attempt_id(), [7; 16]);
@@ -2348,11 +2356,15 @@ mod cases {
                 crate::test_fixtures::staged_execution::verified_input(&installation, &ledger)
                     .map_err(|error| error.to_string())?;
             fixed_registry().map_err(|error| error.to_string())?;
+            let namespaces = crate::ProviderNamespaces::for_test(
+                *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+            );
             let lifecycle: AttemptLifecycle = AttemptLifecycle::new(
                 SystemdAttemptRegistry::open()?,
                 ledger.clone(),
                 &crate::ReconciledRestart::for_test(),
-            );
+            )
+            .with_provider_namespaces(namespaces);
             let request = input.entry().admission().snapshot().request().clone();
             let grant_digest = input.entry().grant_digest();
             let owned = lifecycle
@@ -2471,11 +2483,15 @@ mod cases {
                 .issued_at()
                 .is_some_and(|issued_at| issued_at <= transfer.finish));
             fixed_registry().map_err(|error| error.to_string())?;
+            let namespaces = crate::ProviderNamespaces::for_test(
+                *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+            );
             let lifecycle: AttemptLifecycle = AttemptLifecycle::new(
                 SystemdAttemptRegistry::open()?,
                 ledger,
                 &crate::ReconciledRestart::for_test(),
-            );
+            )
+            .with_provider_namespaces(namespaces);
             let ended = lifecycle.failed_granted(&failed)?;
             assert_eq!(ended.attempt_id(), failed.attempt_id());
             assert!(matches!(ended.progress(), AttemptProgress::InputFailed));

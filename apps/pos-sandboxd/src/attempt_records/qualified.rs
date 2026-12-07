@@ -26,7 +26,7 @@ impl VerifiedQualification {
         grant: &IssuedGrant,
         ready: Option<LauncherReady>,
         namespaces: ProviderNamespaces,
-    ) -> Result<Self, EvidenceFault> {
+    ) -> Result<(Self, AdmissionGrant), EvidenceFault> {
         Self::check(
             records,
             grant,
@@ -43,7 +43,7 @@ impl VerifiedQualification {
         &self,
         records: &AttemptRecords,
         grant: &IssuedGrant,
-    ) -> Result<Self, EvidenceFault> {
+    ) -> Result<(Self, AdmissionGrant), EvidenceFault> {
         Self::check(
             records,
             grant,
@@ -59,7 +59,7 @@ impl VerifiedQualification {
         ready: Option<LauncherReady>,
         namespaces: [NamespaceIdentity; 6],
         previous: Option<&AttemptEvidence>,
-    ) -> Result<Self, EvidenceFault> {
+    ) -> Result<(Self, AdmissionGrant), EvidenceFault> {
         let (architecture, limits) = grant
             .evidence_authority()
             .ok_or(EvidenceFault::Unrepresentable)?;
@@ -85,11 +85,14 @@ impl VerifiedQualification {
             previous,
             &context,
         )?;
-        Ok(Self {
-            evidence,
-            ready,
-            namespaces,
-        })
+        Ok((
+            Self {
+                evidence,
+                ready,
+                namespaces,
+            },
+            admitted,
+        ))
     }
 
     pub(super) fn verify_response(

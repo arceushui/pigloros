@@ -139,7 +139,13 @@ impl AttemptRecords {
         &self,
         transfer: Option<TransferRecord>,
         grant: &IssuedGrant,
-    ) -> Result<Self, EvidenceFault> {
+    ) -> Result<
+        (
+            Self,
+            pos_reference::sandbox_provider_protocol::AdmissionGrant,
+        ),
+        EvidenceFault,
+    > {
         let transfer = self.reissued_transfer(transfer)?;
         let stored = self.termination.fields();
         // The transfer carries the retained output and starts after the
@@ -167,13 +173,20 @@ impl AttemptRecords {
         &self,
         mut records: Self,
         grant: &IssuedGrant,
-    ) -> Result<Self, EvidenceFault> {
-        records.qualification = self
+    ) -> Result<
+        (
+            Self,
+            pos_reference::sandbox_provider_protocol::AdmissionGrant,
+        ),
+        EvidenceFault,
+    > {
+        let previous = self
             .qualification
             .as_deref()
-            .map(|previous| previous.successor(&records, grant).map(Box::new))
-            .transpose()?;
-        Ok(records)
+            .ok_or(EvidenceFault::Unrepresentable)?;
+        let (qualification, admitted) = previous.successor(&records, grant)?;
+        records.qualification = Some(Box::new(qualification));
+        Ok((records, admitted))
     }
 
     /// The output transfer a re-issue records: refused

@@ -81,7 +81,7 @@ const EXPECTED_PROPERTY_NAMES: [&str; 54] = [
 #[test]
 fn local_request_has_the_exact_ordered_dynamic_properties_and_dbus_signatures(
 ) -> Result<(), Box<dyn Error>> {
-    let request = systemd_request(LaunchMode::Local {
+    let request = request(LaunchMode::Local {
         host_service: descriptor()?,
     })?;
     let properties = request.requested_properties();
@@ -274,7 +274,7 @@ fn the_launcher_argument_is_exactly_the_lpv1_record() -> Result<(), Box<dyn Erro
 
 #[test]
 fn exec_stop_post_runs_the_terminal_hold() -> Result<(), Box<dyn Error>> {
-    let request = systemd_request(LaunchMode::AirGapped)?;
+    let request = request(LaunchMode::AirGapped)?;
     let properties = request.requested_properties();
     let exec_stop_post = properties
         .iter()
@@ -853,10 +853,6 @@ fn request_with_limits(
     ))
 }
 
-fn systemd_request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
-    request(mode)
-}
-
 fn complete_effective_limits() -> Vec<SandboxLimit> {
     (0..=16)
         .map(|limit_id| SandboxLimit {
@@ -1120,7 +1116,7 @@ fn the_two_name_list_kinds_clone_as_themselves() -> Result<(), zbus::Error> {
 #[test]
 fn the_requested_configuration_is_the_submitted_values_with_descriptor_names_only(
 ) -> Result<(), Box<dyn Error>> {
-    let request = systemd_request(LaunchMode::Local {
+    let request = request(LaunchMode::Local {
         host_service: descriptor()?,
     })?;
     let requested_names = filter()?.requested_property().1;
@@ -1174,7 +1170,7 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
         } else {
             LaunchMode::AirGapped
         };
-        let request = systemd_request(mode)?;
+        let request = request(mode)?;
         let readback = exact_readback(&request, &authority.expected_effective_names);
         request.verify_readback(&readback)?;
         let manager = SystemdManagerReadback::new(
@@ -1281,7 +1277,7 @@ fn a_start_with_no_requested_properties_is_no_rqe1() -> Result<(), Box<dyn Error
 /// submission: afterwards the request holds no unit end (ADR-069 R10 §4.1).
 #[test]
 fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn Error>> {
-    let mut request = systemd_request(LaunchMode::AirGapped)?;
+    let mut request = request(LaunchMode::AirGapped)?;
     let standard = |properties: &[SystemdTransientUnitProperty]| {
         properties
             .iter()
@@ -1321,7 +1317,7 @@ fn the_standard_descriptors_move_into_the_one_submission() -> Result<(), Box<dyn
 #[test]
 fn the_verifier_rejects_any_other_stdio_readback() -> Result<(), Box<dyn Error>> {
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
-    let request = systemd_request(LaunchMode::AirGapped)?;
+    let request = request(LaunchMode::AirGapped)?;
     let exact = exact_readback(&request, &authority.expected_effective_names);
     assert_eq!(request.verify_readback(&exact), Ok(()));
     for (index, name) in [
@@ -1380,7 +1376,7 @@ fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Err
         },
         LaunchMode::AirGapped,
     ] {
-        let request = systemd_request(mode)?;
+        let request = request(mode)?;
         let names = request
             .requested_properties()
             .iter()
@@ -1405,7 +1401,7 @@ fn no_tty_and_no_other_command_property_is_requested() -> Result<(), Box<dyn Err
 fn a_verified_start_records_the_stdio_rows() -> Result<(), Box<dyn Error>> {
     use pos_reference::sandbox_provider_protocol::DbusValue;
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
-    let request = systemd_request(LaunchMode::AirGapped)?;
+    let request = request(LaunchMode::AirGapped)?;
     let readback = exact_readback(&request, &authority.expected_effective_names);
     request.verify_readback(&readback)?;
     let evidence = crate::verified_requested_configuration(

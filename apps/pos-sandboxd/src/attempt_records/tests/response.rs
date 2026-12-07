@@ -56,7 +56,7 @@ impl RetainedResponse {
         let grant: SignedGrant = signed_grant()?;
         let ended = EndedAttempt::<String>::for_test(
             ATTEMPT,
-            admission_of(Some(&grant), SandboxExecutionMode::Local, Some(input(true))),
+            admission_of(Some(&grant), SandboxExecutionMode::Local, Some(input(true)))?,
             Some(CancelSource::Revocation),
             AttemptProgress::Withdrawn,
             (Ok(None), Some(CLEANED_AT)),
@@ -156,7 +156,7 @@ fn a_denied_release_is_event_13() -> TestResult {
             Some(&grant),
             pos_reference::sandbox_provider_protocol::SandboxExecutionMode::AirGapped,
             Some(input(true)),
-        ),
+        )?,
         None,
         progress,
         (cleanup(true)?, Some(CLEANED_AT)),
@@ -176,12 +176,26 @@ fn a_denied_release_is_event_13() -> TestResult {
 fn a_failed_observation_is_bound_by_events_11_and_13() -> TestResult {
     let grant = signed_grant()?;
     let run = Released::default();
+    let observation = KernelObservation::fixture([0x11; 16]);
+    let ready = LauncherReady::new(LauncherReadyFields {
+        attempt_id: ATTEMPT,
+        nonce: [0x61; 32],
+        launch_instance_id: observation.invocation_id(),
+        launcher_digest: [0xb1; 32],
+        launcher_identity: observation.launcher(),
+        sim1_digest: grant.grant.authority.sim1_digest,
+        adapter_digest: [0x02; 32],
+        adapter_identity: observation.adapter(),
+        launch_parameter_digest: [0x05; 32],
+        expected_fdl1_digest: observation.observed_fdl1_digest(),
+        observed_fdl1_digest: observation.observed_fdl1_digest(),
+    })?;
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence(
-            crate::ReleaseOutcome::new(Some(super::READY1), None, None),
+            crate::ReleaseOutcome::new(Some(ready.digest), None, None).with_ready(Some(ready)),
             super::quiet(),
             terminal(&run)?,
         )?),
@@ -192,7 +206,7 @@ fn a_failed_observation_is_bound_by_events_11_and_13() -> TestResult {
             Some(&grant),
             pos_reference::sandbox_provider_protocol::SandboxExecutionMode::AirGapped,
             Some(input(true)),
-        ),
+        )?,
         None,
         progress,
         (cleanup(true)?, Some(CLEANED_AT)),
@@ -221,7 +235,7 @@ fn a_withdrawn_attempt_is_one_cancelled_event() -> TestResult {
             Some(&grant),
             pos_reference::sandbox_provider_protocol::SandboxExecutionMode::Local,
             Some(input(true)),
-        ),
+        )?,
         Some(CancelSource::Revocation),
         AttemptProgress::Withdrawn,
         (Ok(None), Some(CLEANED_AT)),
@@ -246,7 +260,7 @@ fn every_fault_emits_nothing() -> TestResult {
     let filler = Released::default().ended()?;
     assert!(matches!(
         sign(filler),
-        Err(ResponseFault::Sign(RuntimeSignerError::Protocol(_)))
+        Err(ResponseFault::Evidence(EvidenceFault::Unrepresentable))
     ));
     let ended = Released {
         grant: Some(signed_grant()?),
@@ -697,23 +711,7 @@ fn a_successor_must_chain_to_its_predecessor() -> TestResult {
 
 #[cfg(feature = "test-support")]
 #[test]
-fn only_a_qualified_response_exports_and_a_failed_write_stops_the_export() -> TestResult {
-    let unqualified = sign(
-        Released {
-            grant: Some(signed_grant()?),
-            ..Released::default()
-        }
-        .ended()?,
-    )?;
-    let root = tempfile::tempdir()?;
-    assert_eq!(
-        unqualified
-            .export_qualification(root.path())
-            .map_err(|error| error.kind()),
-        Err(std::io::ErrorKind::InvalidData)
-    );
-    assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
-
+fn a_failed_write_stops_the_export() -> TestResult {
     let (ended, namespaces) = completed_qualified()?;
     let public = signing_key().verifying_key();
     let first = ended.signed_response(

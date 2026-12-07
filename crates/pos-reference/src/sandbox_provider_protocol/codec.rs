@@ -32,9 +32,24 @@ pub(super) fn self_digested<'a, const N: usize>(
     magic: &str,
 ) -> Result<(&'a [Value; N], [u8; 32]), SandboxProviderProtocolError> {
     let wrapper = array::<2>(value)?;
-    let unsigned = array::<N>(&wrapper[0])?;
-    validate_magic(unsigned, magic)?;
+    let unsigned = unsigned_array::<N>(&wrapper[0], magic)?;
     Ok((unsigned, digest32(&wrapper[1])?))
+}
+
+fn unsigned_array<'a, const N: usize>(
+    value: &'a Value,
+    magic: &str,
+) -> Result<&'a [Value; N], SandboxProviderProtocolError> {
+    let Value::Array(items) = value else {
+        return Err(SandboxProviderProtocolError::InvalidEncoding);
+    };
+    if items.len() >= 2 {
+        validate_magic(items, magic)?;
+    }
+    items
+        .as_slice()
+        .try_into()
+        .map_err(|_| SandboxProviderProtocolError::InvalidEncoding)
 }
 
 pub(super) fn verify_digest(

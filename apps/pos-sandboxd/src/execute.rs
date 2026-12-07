@@ -891,11 +891,6 @@ struct ReleasedUnit<S, C, E, N> {
     channels: AdapterChannels,
 }
 
-#[derive(Clone, Copy)]
-struct PrepareUnit<'a> {
-    report: &'a RemovalReport,
-}
-
 type Released<H, N> = ReleasedUnit<
     <H as UnitHost>::Started,
     <H as UnitHost>::Cgroup,
@@ -927,16 +922,7 @@ where
         bounds,
         cancel,
         channels,
-    } = release_unit(
-        host,
-        barrier,
-        network,
-        job,
-        recheck,
-        guard,
-        PrepareUnit { report },
-    )
-    .await?;
+    } = release_unit(host, barrier, network, job, recheck, guard, report).await?;
     let unit = active.unit_name();
     // The feed and the capture run from the release to the attempt's ending.
     let (ended, on_end) = watch::channel(None);
@@ -981,7 +967,7 @@ async fn release_unit<H, B, N>(
     job: ExecuteJob,
     recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError> + Send,
     guard: &mut SubmissionGuard<H::Killer>,
-    prepare_unit: PrepareUnit<'_>,
+    report: &RemovalReport,
 ) -> Result<Released<H, N>, Failure<H>>
 where
     H: UnitHost + Sync,
@@ -989,7 +975,7 @@ where
     N: LocalNetworkPort + Sync,
 {
     let prepared =
-        prepare(barrier, network, job, recheck, prepare_unit).map_err(|error| ExecuteFailure {
+        prepare(barrier, network, job, recheck, report).map_err(|error| ExecuteFailure {
             network_removal: None,
             error,
             unit: UnitState::NotStarted,
@@ -1347,13 +1333,12 @@ fn prepare<B, N>(
     network: &N,
     job: ExecuteJob,
     recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError>,
-    options: PrepareUnit<'_>,
+    report: &RemovalReport,
 ) -> Result<Prepared<OwnedConnector<N::Connector>>, ExecuteError>
 where
     B: LaunchBarrier,
     N: LocalNetworkPort,
 {
-    let PrepareUnit { report } = options;
     let ExecuteJob {
         attempt,
         mode,

@@ -88,7 +88,7 @@ const fn input(complete: bool) -> TransferRecord {
 }
 
 fn admission(mode: SandboxExecutionMode, input: Option<TransferRecord>) -> AttemptAdmission {
-    admission_of(None, mode, input)
+    AttemptAdmission::new(IssuedGrant::fixture(AGR1, limits(), mode), input)
 }
 
 /// The admission under `grant`'s AGR1, or under filler AGR1 bytes of
@@ -97,22 +97,18 @@ fn admission_of(
     grant: Option<&SignedGrant>,
     mode: SandboxExecutionMode,
     input: Option<TransferRecord>,
-) -> AttemptAdmission {
+) -> TestResult<AttemptAdmission> {
     let caps = limits();
-    let issued = grant.map_or_else(
-        || IssuedGrant::fixture(AGR1, caps.clone(), mode),
-        |signed| {
+    let issued = match grant {
+        None => IssuedGrant::fixture(AGR1, caps, mode),
+        Some(signed) => {
             let authority = qualified_authority(&caps);
             IssuedGrant::fixture(signed.grant.grant_digest(), caps.clone(), mode)
                 .with_bytes(&signed.bytes)
-                .with_evidence_authority(SandboxArchitecture::X86_64, authority)
-                .unwrap_or_else(|_| {
-                    IssuedGrant::fixture(signed.grant.grant_digest(), caps.clone(), mode)
-                        .with_bytes(&signed.bytes)
-                })
-        },
-    );
-    AttemptAdmission::new(issued, input)
+                .with_evidence_authority(SandboxArchitecture::X86_64, authority)?
+        }
+    };
+    Ok(AttemptAdmission::new(issued, input))
 }
 
 /// The runtime-attestation key ID the test signer holds.
@@ -257,7 +253,7 @@ pub(super) fn signed_admission() -> TestResult<(
         complete: true,
     };
     Ok((
-        admission_of(Some(&grant), SandboxExecutionMode::AirGapped, Some(input)),
+        admission_of(Some(&grant), SandboxExecutionMode::AirGapped, Some(input))?,
         digest,
         signer(),
         signing_key().verifying_key(),
@@ -576,7 +572,7 @@ impl Released {
             self.grant.as_ref(),
             SandboxExecutionMode::AirGapped,
             self.input,
-        );
+        )?;
         let progress = AttemptProgress::Executed {
             started,
             ending: self.ending,
@@ -1630,11 +1626,15 @@ fn failed_after_release() -> TestResult<EndedAttempt<String>> {
         Some(sent),
     );
     let run = Released::default();
+    let mut evidence = evidence(release, quiet(), terminal(&run)?)?;
+    let seconds = Duration::from_secs;
+    let budget = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+    evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
     let progress = AttemptProgress::Failed {
         error: ExecuteError::Cgroup(Box::new(std::io::Error::other("cgroup read failed"))),
         unit: UnitState::Killed,
         started: Some(start()),
-        evidence: Some(evidence(release, quiet(), terminal(&run)?)?),
+        evidence: Some(evidence),
     };
     Ok(EndedAttempt::for_test(
         ATTEMPT,
@@ -1690,7 +1690,8 @@ impl crate::RetainedResponse {
             aggregate_bytes: 1024,
         });
         let lifecycle: crate::AttemptLifecycle =
-            crate::AttemptLifecycle::new(registry, ledger, &crate::ReconciledRestart::for_test());
+            crate::AttemptLifecycle::new(registry, ledger, &crate::ReconciledRestart::for_test())
+                .with_provider_namespaces(response::test_namespaces());
         lifecycle.completed_for_test()
     }
 }

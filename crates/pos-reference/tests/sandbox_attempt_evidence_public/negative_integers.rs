@@ -77,8 +77,12 @@ fn a_negative_integer_in_an_unsigned_field_is_invalid() -> TestResult {
         );
     }
     assert_eq!(
-        TerminationEvidence::from_canonical_cbor(&with(&unhex(TME1_A)?, &[6], minus_one.clone())?)
-            .map(|_| ()),
+        TerminationEvidence::from_canonical_cbor(&with(
+            &super::terminated::tme2_from_vector(TME1_A)?,
+            &[6],
+            minus_one.clone()
+        )?)
+        .map(|_| ()),
         Err(ProtocolError::InvalidEncoding)
     );
     // SAU1 `sequence`: the first event's `0` after its attempt ID.

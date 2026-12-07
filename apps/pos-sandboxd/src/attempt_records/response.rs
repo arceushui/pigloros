@@ -168,11 +168,11 @@ impl RetainedResponse {
         signer: &R,
         admitted: AdmittedRuntimeKey<'_>,
     ) -> Result<Self, ResponseFault> {
-        let records = self.records.successor(transfer, &self.grant)?;
+        let (records, admitted_grant) = self.records.successor(transfer, &self.grant)?;
         Ok(assemble(
             signer,
             admitted,
-            &self.grant,
+            (&admitted_grant, &self.grant),
             (records, self.sent.clone()),
             self.chain.clone(),
             None,
@@ -611,15 +611,14 @@ fn retained_output(
 fn assemble<R: RuntimeAttestationSigner>(
     signer: &R,
     admitted: AdmittedRuntimeKey<'_>,
-    issued: &IssuedGrant,
+    (grant, issued): (&AdmissionGrant, &IssuedGrant),
     (records, sent): (AttemptRecords, Sent),
     prefix: Vec<SandboxAuditRecord>,
     output: Option<ReleasedOutput>,
 ) -> Result<RetainedResponse, RuntimeSignerError> {
-    let grant = AdmissionGrant::from_canonical_cbor(issued.bytes())?;
     let (chain, receipt, result) =
-        sign_records(signer, admitted, (&grant, issued), &records, &sent, prefix)?;
-    retained_output(output, &grant, &result)
+        sign_records(signer, admitted, (grant, issued), &records, &sent, prefix)?;
+    retained_output(output, grant, &result)
         .and_then(|output| {
             encoded(&chain, &receipt, &result, sent.release.as_ref())
                 .map(|encoded| (encoded, output))
@@ -642,9 +641,12 @@ pub(super) fn authenticate_qualification(
     response: RetainedResponse,
     admitted: AdmittedRuntimeKey<'_>,
 ) -> Result<RetainedResponse, SandboxProviderProtocolError> {
-    if let Some(records) = &response.records.qualification {
-        records.verify_response(&response.response(), &response.grant, admitted)?;
-    }
+    let records = response
+        .records
+        .qualification
+        .as_deref()
+        .ok_or(SandboxProviderProtocolError::InconsistentFields)?;
+    records.verify_response(&response.response(), &response.grant, admitted)?;
     Ok(response)
 }
 
@@ -665,7 +667,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         admitted: AdmittedRuntimeKey<'_>,
         namespaces: Option<ProviderNamespaces>,
     ) -> Result<RetainedResponse, ResponseFault> {
-        let records = self
+        let (records, admitted_grant) = self
             .records()
             .and_then(|records| self.verify_qualified(records, namespaces))?;
         let sent = Sent::of(self.progress());
@@ -673,7 +675,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         Ok(assemble(
             signer,
             admitted,
-            &grant,
+            (&admitted_grant, &grant),
             (records, sent),
             Vec::new(),
             released(self.into_parts().0),
@@ -684,19 +686,16 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         &self,
         mut records: AttemptRecords,
         namespaces: Option<ProviderNamespaces>,
-    ) -> Result<AttemptRecords, EvidenceFault> {
+    ) -> Result<(AttemptRecords, AdmissionGrant), EvidenceFault> {
         let namespaces = namespaces.ok_or(EvidenceFault::Unrepresentable)?;
         let ready = Reached::of(self.progress())
             .evidence
             .and_then(|evidence| evidence.release().ready())
             .cloned();
-        records.qualification = Some(Box::new(VerifiedQualification::first(
-            &records,
-            self.admission().grant(),
-            ready,
-            namespaces,
-        )?));
-        Ok(records)
+        let (qualification, admitted) =
+            VerifiedQualification::first(&records, self.admission().grant(), ready, namespaces)?;
+        records.qualification = Some(Box::new(qualification));
+        Ok((records, admitted))
     }
 }
 
