@@ -186,6 +186,15 @@ fn a_missing_main_file_is_reported_as_store_lock_unavailable() -> TestResult {
 }
 
 #[test]
+fn closing_the_root_closes_the_store_and_releases_the_encryptor_lock() -> TestResult {
+    let fixture = installed(true)?;
+    let root = OwnerRootV1::compose(&fixture.paths())?;
+    assert_eq!(root.close(), Ok(()));
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+    Ok(())
+}
+
+#[test]
 fn a_key_refusal_after_the_open_closes_the_store() -> TestResult {
     let fixture = installed(true)?;
     let blocked = fixture.leaf().join(APPEND_MAC_KEY_FILE_NAME);

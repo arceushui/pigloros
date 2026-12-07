@@ -120,10 +120,11 @@ pub struct OwnerRootSeamsV1<'root> {
 #[derive(Debug)]
 #[must_use = "the owner root holds the encryptor lock and the store"]
 pub struct OwnerRootV1 {
-    lock: SubjectEncryptorLock,
     store: QualifiedSqliteStoreV1,
     mac_key: SubjectAppendMacKeyV1,
     permit: OwnerConsentPermitV1,
+    // Declared last so the encryptor lock is released after the store.
+    lock: SubjectEncryptorLock,
 }
 
 impl OwnerRootV1 {
@@ -142,10 +143,10 @@ impl OwnerRootV1 {
         let bound = bind_seams(&mut store, paths.state_directory);
         match bound {
             Ok((permit, mac_key)) => Ok(Self {
-                lock,
                 store,
                 mac_key,
                 permit,
+                lock,
             }),
             Err(error) => {
                 dispose(store);
@@ -173,13 +174,26 @@ impl OwnerRootV1 {
         }
     }
 
+    /// Close the store, then release the encryptor lock.
+    ///
+    /// # Errors
+    /// Returns `StoreLockUnavailable` when the close is not proven; the
+    /// connection is then retained until process exit.
+    pub fn close(self) -> Result<(), OwnerRootErrorV1> {
+        self.store
+            .close()
+            .ok()
+            .ok_or(OwnerRootErrorV1::StoreLockUnavailable)
+    }
+
     /// Register the owner's own signing identity at `epoch`, under the fixed
     /// owner id and role that the startup destruction recovery resumes.
     ///
     /// # Errors
     /// Returns `SigningIdentityRefused` when the registry refuses the epoch or
-    /// the key, and the report of the store's refusal when the guarded
-    /// operation did not run.
+    /// the key, or when the commit outcome is unknown (registering the same
+    /// key again is idempotent, so the caller may retry), and the report of
+    /// the store's refusal when the guarded operation did not run.
     pub fn register_signing_identity(
         &mut self,
         epoch: u64,
