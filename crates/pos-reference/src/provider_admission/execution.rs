@@ -523,14 +523,6 @@ impl FailedInput {
         }
     }
 
-    /// The same failed input whose AGR1 is the canonical `bytes`, for tests
-    /// that sign the stored response it ends in.
-    #[must_use]
-    pub fn with_grant_bytes(mut self, bytes: &[u8]) -> Self {
-        self.grant = self.grant.with_bytes(bytes);
-        self
-    }
-
     /// The same failed input carrying `grant`, for tests that sign the stored
     /// response under a complete issued grant.
     #[must_use]

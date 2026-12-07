@@ -319,7 +319,7 @@ fn events(
         .collect()
 }
 
-/// The terminal SAU1 event `[agr1, elm1, tme1]`, unless TME2 Completed.
+/// The terminal SAU1 event `[agr1, elm1, tme2]`, unless TME2 Completed.
 fn terminal_event(records: &AttemptRecords, grant: &AdmissionGrant) -> Option<Event> {
     records.classification().code().map(|code| {
         (

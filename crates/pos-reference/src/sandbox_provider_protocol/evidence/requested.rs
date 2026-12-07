@@ -307,13 +307,13 @@ impl RequestedConfigurationEvidenceFields {
         match (self.status, &self.requested, &self.readback) {
             (Status::NotRequested, None, None) => Ok(()),
             (Status::ReadbackUnavailable, Some(requested), None) => {
-                consistent(requested_codes_match(requested))
+                consistent(requested_with_hold(requested))
             }
             (Status::Verified, Some(requested), Some(readback)) => consistent(
-                requested_codes_match(requested) && readback_verified(requested, readback),
+                requested_with_hold(requested) && readback_with_hold(requested, readback),
             ),
             (Status::Mismatch, Some(requested), Some(readback)) => consistent(
-                requested_codes_match(requested) && readback_codes_match(requested, readback),
+                requested_with_hold(requested) && readback_codes_match(requested, readback),
             ),
             _ => Err(SandboxProviderProtocolError::InconsistentFields),
         }
@@ -468,12 +468,15 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
 
 /// Only names and signatures in the submission table may be encoded, together
 /// with the exact R17 §3.3 terminal-hold properties.
+fn requested_with_hold(requested: &[DbusProperty]) -> bool {
+    contains_terminal_hold(requested) && requested_codes_match(requested)
+}
+
 fn requested_codes_match(requested: &[DbusProperty]) -> bool {
-    contains_terminal_hold(requested)
-        && requested
-            .iter()
-            .filter(|property| !matches!(property.name.as_str(), STOP_POST | STOP_TIMEOUT))
-            .all(submission_code_matches)
+    requested
+        .iter()
+        .filter(|property| !matches!(property.name.as_str(), STOP_POST | STOP_TIMEOUT))
+        .all(submission_code_matches)
 }
 
 fn submission_code_matches(property: &DbusProperty) -> bool {
@@ -545,11 +548,14 @@ fn readback_complete(requested: &[DbusProperty], readback: &[DbusProperty]) -> b
 /// A verified readback carries the R9 §4.3, R10 §4.3 and R17 §3.3 value code
 /// of each property, exactly the requested names and `RootImagePolicy`, the
 /// R10 §4.3 value of every stdio property, and the terminal-hold properties.
+fn readback_with_hold(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
+    readback_verified(requested, readback) && contains_terminal_hold(readback)
+}
+
 fn readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
     readback_codes_match(requested, readback)
         && readback_complete(requested, readback)
         && stdio_verified(readback)
-        && contains_terminal_hold(readback)
 }
 
 /// A verified readback has the R10 §4.3 value of every stdio property it

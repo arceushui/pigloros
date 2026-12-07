@@ -843,6 +843,16 @@ async fn a_running_unit_is_observed_at_the_release() -> TestResult {
     Ok(())
 }
 
+async fn assert_no_timeout_witness(fixture: &Fixture) {
+    assert!(matches!(
+        fixture
+            .transport
+            .release_resources(&fixture.started, &fixture.cgroup)
+            .await,
+        Err(SystemdTransientUnitTransportError::NoRunningTimeoutWitness)
+    ));
+}
+
 #[tokio::test]
 async fn a_unit_that_is_not_running_is_not_observed_running() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
@@ -851,13 +861,7 @@ async fn a_unit_that_is_not_running_is_not_observed_running() -> TestResult {
         fixture.transport.observe_running(&fixture.started).await,
         None
     );
-    assert!(matches!(
-        fixture
-            .transport
-            .release_resources(&fixture.started, &fixture.cgroup)
-            .await,
-        Err(SystemdTransientUnitTransportError::NoRunningTimeoutWitness)
-    ));
+    assert_no_timeout_witness(&fixture).await;
     Ok(())
 }
 
