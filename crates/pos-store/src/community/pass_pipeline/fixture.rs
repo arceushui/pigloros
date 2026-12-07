@@ -87,7 +87,7 @@ impl CommunityPassWorkerV1 for CommunityFixtureWorkerV1 {
 fn output(request: &CommunityWorkerRequestV1<'_>) -> CommunityPassWorkerOutputV1 {
     let invocation_id = request.prepared.as_input().invocation_id;
     let limits = request.limits.effective;
-    let room = usize::try_from(limits.state_bytes).unwrap_or(usize::MAX);
+    let room = usize::try_from(limits.state_bytes).map_or(16, |bytes| bytes.min(16));
     let mut digest = [0xF1; 32];
     digest[..16].copy_from_slice(&invocation_id);
     CommunityPassWorkerOutputV1 {

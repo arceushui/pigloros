@@ -2,7 +2,8 @@
 //! mixed failures and the gate's latch, all through the pipeline's loop.
 
 use pos_core::community_lifecycle::{
-    CommunityPluginHostErrorV1 as HostError, GuestPluginErrorV1, PluginErrorCodeV1,
+    CommunityGuestErrorV1, CommunityPluginHostErrorV1 as HostError, GuestPluginErrorV1,
+    PluginErrorCodeV1,
 };
 use pos_core::Hash;
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -149,7 +150,7 @@ fn a_guest_declared_failure_carries_its_error() -> TestResult {
     let observed = failures[0].observed(None).ok_or("observable")?;
     assert_eq!(observed.host_failure, HostError::GuestDeclaredFailure);
     assert_eq!(observed.invocation_id, Some([0x23; 16]));
-    assert!(observed.guest_error.is_some());
+    assert!(observed.guest_error == Some(CommunityGuestErrorV1::from_guest_error(&guest_error())));
     Ok(())
 }
 
