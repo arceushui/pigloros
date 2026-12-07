@@ -247,6 +247,7 @@ fn scene(check: impl FnOnce(&mut Case<'_>, Parts) -> TestResult) -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
+    case.install(HORIZON, HORIZON);
     let parts = Parts::new(&case)?;
     check(&mut case, parts)
 }

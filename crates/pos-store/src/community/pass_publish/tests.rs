@@ -144,7 +144,7 @@ impl<'a> Case<'a> {
     /// Install horizons with the failure horizon `quarantine` and the owner
     /// evidence horizon `evidence`, so `H_g` is the earlier of `evidence`
     /// and [`HORIZON`].
-    fn install(&mut self, quarantine: u64, evidence: u64) {
+    pub(in crate::community) fn install(&mut self, quarantine: u64, evidence: u64) {
         self.domain.world.domain.pass_horizons = Some(CommunityHorizonPolicyV1 {
             retention: CommunityProfileRetentionV1 {
                 generation_not_after_micros: HORIZON,
