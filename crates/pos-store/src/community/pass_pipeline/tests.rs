@@ -64,13 +64,13 @@ fn prepared_input(member: u8) -> CommunityPreparedInvocationInputV1<'static> {
     }
 }
 
-fn prepared(
+pub(super) fn prepared(
     member: u8,
 ) -> Result<CommunityPreparedInvocationV1<'static>, Box<dyn std::error::Error>> {
     Ok(CommunityPreparedInvocationV1::new(prepared_input(member))?)
 }
 
-const fn limits() -> CommunityWorkerLimitsV1 {
+pub(super) const fn limits() -> CommunityWorkerLimitsV1 {
     CommunityWorkerLimitsV1 {
         state_schema_digest: hash(5),
         effective: DeterministicBudgetV1 {
@@ -138,7 +138,7 @@ const fn scripted<F>(answer: F) -> Scripted<F> {
     }
 }
 
-const fn request<'a>(
+pub(super) const fn request<'a>(
     roster_index: usize,
     prepared: &'a CommunityPreparedInvocationV1<'a>,
 ) -> CommunityWorkerRequestV1<'a> {
@@ -180,7 +180,7 @@ fn run_three(answer: impl FnMut(usize) -> Answer) -> Result<Run, Box<dyn std::er
 }
 
 /// A gate that holds until its `closing`th question.
-fn closes_at(closing: usize) -> impl FnMut() -> bool {
+pub(super) fn closes_at(closing: usize) -> impl FnMut() -> bool {
     let mut asked = 0;
     move || {
         asked += 1;

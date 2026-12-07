@@ -389,6 +389,11 @@ const fn work_failure(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub use fixture::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
