@@ -548,6 +548,49 @@ mod host {
     }
 
     #[test]
+    fn a_control_case_fails_when_it_cannot_be_admitted_or_reported() -> TestResult {
+        let frames = Frames::new()?;
+        let ended = frames.execution();
+        let result = SandboxProviderResult::from_canonical_cbor(ended.spy1_bytes())?;
+        let (attempt, digest) = (result.attempt_id, result.result_digest());
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
+        let directory = admitted_export(&spx1)?;
+        let (_child, pid) = runtime_child()?;
+        let arguments = flagged(directory.path(), &pid.to_string(), "--cancel-running");
+
+        let mut closed = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+        closed.admits = false;
+        assert!(run(&closed, false, &arguments).0.is_err());
+
+        let terminal = ended.spy1_bytes().to_vec();
+        let mut unreportable = FakeHost::serving(
+            FakeExchange::running(move |_, granted| {
+                granted(GRANT);
+                Ok(execution(&terminal))
+            })
+            .cancelling(move |_| {
+                Ok(AuthenticatedCancellation::from_response_for_test(
+                    SandboxCancelResponse {
+                        request_id: [1; 16],
+                        attempt_id: attempt,
+                        result: SandboxCancellationResult::CancelledAndCleaned,
+                        terminal_spy1_digest: digest,
+                        runtime_attestation_key_id: String::new(),
+                        response_digest: [2; 32],
+                        signature: [3; 64],
+                    },
+                    TerminalEvidenceCheck::Unverified,
+                ))
+            }),
+        );
+        unreportable.runtime = (pid, [0; 32]);
+        let (outcome, report) = run(&unreportable, false, &arguments);
+        assert!(outcome.is_err());
+        assert!(report.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn the_installed_environment_hands_each_step_to_the_host() -> TestResult {
         assert!(matches!(
             Installed.admit(),

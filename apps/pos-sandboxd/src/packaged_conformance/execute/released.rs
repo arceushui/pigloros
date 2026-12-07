@@ -179,7 +179,8 @@ async fn unit_identity(
 
 fn handling_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
     let termination_handler = process.catches_termination().ok()?;
-    started_adapter(process, adapter_path).map(|started| started && termination_handler)
+    started_adapter(process, adapter_path)
+        .map(|started| (started, termination_handler) == (true, true))
 }
 
 fn started_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
@@ -319,6 +320,10 @@ mod tests {
             adapter_is_main_process(&unit, &name, executable, handling_adapter)
                 .await
                 .is_none()
+        );
+        assert_eq!(
+            handling_adapter(&MainProcess::open(pid)?, "/bin/true"),
+            Some(false)
         );
         let started = Unit {
             pid,
