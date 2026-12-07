@@ -603,7 +603,7 @@ fn export_cut(
 /// The revisions of `commit`'s actor, each pinned unavailable once erased;
 /// none when revisions are not requested.
 ///
-/// Reads rebuild each revision pinned available by its current state.
+/// A revision pinned available is rebuilt from its current state on read.
 ///
 /// The members of the cut and the revisions together stay within
 /// `limits.data_members`; `cut_members` Timelines are already pinned.
