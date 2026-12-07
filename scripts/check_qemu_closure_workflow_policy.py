@@ -44,14 +44,14 @@ PRODUCER_SHA256 = {
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "64ad9106023f2229f807b854e36c32ea43682a8f01cc5f455345f0e004019fd2",
-    "scripts/check_provider_conformance.py": "b2036db61dcf20285f8cb3d8cfe19a46b8baa13e06831445c72dcfb698db55c7",
-    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "6140980899b2e9f1c4e5878ab1dd0fa0b841756817db7ce1a823e820febb467d",
+    "scripts/check_provider_conformance.py": "3e322eca2c9c04114af5e33574b441ce1ff06be38ef7e5d0c00bdf85a0edd33b",
+    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "784b97a48adb0eed6e7928ede884bf61ac30ec7a4876c882569d1a66bf2ec8b3",
     "scripts/check_qemu_closure_evidence.py": "b0b6fdf3821947feebba9bafb84d4be6b3d323dd99d67cb75739121370622e72",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
-    "deploy/nixos/qemu-evidence/guest.nix": "e43fa180ee7cb8555e0b4ca9016a7fc0ef9126958af4fc56040429ef2a4dccb3",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "3f558b128a3f694de07cb382b87c9f1a5e49a6f7b19bb0ad767670a0b58beead",
+    "deploy/nixos/qemu-evidence/guest.nix": "c3698f1d82fc795569665a54057a5b3c073640caf29def8ad3b06a294b30b479",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "a3795dbacfe09dca1780e6f9a1b1d215aa76952efe1e184d943436743b99d96c",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
@@ -168,7 +168,6 @@ EXPECTED = {
                         f" {EVIDENCE}\n"},
                 {"name": "Judge the provider conformance cases",
                  "run": "python scripts/check_provider_conformance.py"
-                        " --allow-not-run control,concurrent"
                         " crates/pos-conformance/tests/vectors/provider-cases-v1.json"
                         ' "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"\n'},
                 {"name": "Hash every evidence file",

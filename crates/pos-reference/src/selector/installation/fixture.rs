@@ -1177,11 +1177,44 @@ pub(crate) fn execution_state(
     Ok((request, state))
 }
 
+/// The EVR1 of attempt `slot` of a concurrent run: the execution fixture's request under the
+/// request identity that differs from it in one byte per slot, so that every slot names its own
+/// request and attempt. Slot 0 is `request` itself.
+pub(crate) fn slot_evaluation(
+    request: &EvaluationRequest,
+    slot: u8,
+) -> TestResult<EvaluationRequest> {
+    let mut slotted = request.clone();
+    slotted.request_id[13] = slotted.request_id[13].wrapping_add(slot);
+    slotted.output_capability.capability_digest = slotted.expected_output_capability_digest()?;
+    slotted.request_digest = slotted.digest()?;
+    Ok(slotted)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+
+    #[test]
+    fn a_slot_changes_only_the_request_identity_and_what_binds_it() -> TestResult {
+        let corpus = crate::selector_test_support::air_gapped_corpus()?;
+        let request = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
+        assert_eq!(slot_evaluation(&request, 0)?, request);
+        let slotted = slot_evaluation(&request, 3)?;
+        assert_eq!(slotted.request_id[13], request.request_id[13] + 3);
+        assert_eq!(slotted.request_id[..13], request.request_id[..13]);
+        assert_eq!(slotted.request_id[14..], request.request_id[14..]);
+        assert_eq!(slotted.request_digest, slotted.digest()?);
+        assert_ne!(slotted.request_digest, request.request_digest);
+        assert_eq!(slotted.fixture_bundle_digest, request.fixture_bundle_digest);
+        assert_eq!(
+            EvaluationRequest::from_canonical_cbor(&slotted.to_canonical_cbor()?)?,
+            slotted
+        );
+        Ok(())
+    }
 
     #[test]
     fn every_syscall_policy_is_a_valid_canonical_scs1() -> TestResult {

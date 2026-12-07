@@ -90,7 +90,7 @@ MAX_EVIDENCE_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 # The SHA-256 of the canonical JSON (sorted keys, no spaces) of the committed
 # provider-cases-v1.json: the 19 cases this judge is written for.
-PINNED_SHA256 = "ffddf44b877ddf41b0ec1dc911d907a956844c10c8e2c44653feef066ec37261"
+PINNED_SHA256 = "19792d77c188de6cfcdac4e1f5c6b975c09f78d9795a0d45f8b77a1cdbba8e70"
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 IDENTIFIER = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -111,7 +111,7 @@ SINGLE_EXECUTE = "single-execute"
 CONCURRENT = "concurrent"
 # The runners whose cases stay `not run` until the guest records evidence for them.
 NOT_RUN_REASONS = {
-    "control": "the guest recorded no control exchange (broker crash)",
+    "control": "the guest recorded no control exchange",
     "admission": "the guest recorded no refusal before any attempt",
     CONCURRENT: "the guest recorded no concurrent attempts",
 }

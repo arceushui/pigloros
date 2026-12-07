@@ -2,7 +2,8 @@
 //!
 //! `pos-sandboxd-conformance stage IMAGE CERTIFICATE_DER KEY_DESCRIPTION
 //! ADAPTER SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES
-//! TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [ADAPTER_ARGUMENT...]` stages
+//! TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [--concurrent=ATTEMPTS]
+//! [ADAPTER_ARGUMENT...]` stages
 //! the signed test installation around the caller's image, adapter and
 //! provider binary ([`StagedInstallation::stage_provider_execution_limited`])
 //! with the five ceilings the caller gives as the attempt's limits, so that
@@ -10,7 +11,11 @@
 //! selector's side of the staged execution into the existing
 //! `EXPORT_DIRECTORY`, one new
 //! private file each: the SPX1 request, the EVR1 evaluation and the EAI1
-//! input, which the `execute` mode reads. Its report is one line, `staged`
+//! input, which the `execute` mode reads. With `--concurrent=ATTEMPTS` the one installation
+//! serves that many distinct attempts, and each attempt's three files are written to its own
+//! directory `attempt-1` to `attempt-ATTEMPTS` of the export directory instead; the exchange
+//! deadline is then twice the single attempt's, because every attempt mounts its image at once.
+//! Its report is one line, `staged`
 //! and the installed provider executable's path. It then holds the
 //! installation until its control input closes, and removes it again.
 
@@ -24,7 +29,7 @@ use pos_reference::provider_admission::test_support::{
     ProviderDefect, StagedImage, StagedInstallation, StagedLimits, StagedProvider,
 };
 
-use super::execute::{EVALUATION_FILE, INPUT_FILE, SPX1_FILE};
+use super::execute::{ATTEMPT_DIRECTORY, EVALUATION_FILE, INPUT_FILE, SPX1_FILE};
 use super::{hold, report_line, ConformanceError, HOST_ARCHITECTURE};
 
 /// ELM1 limit 3, `CpuQuotaPerMillion`: one whole CPU. The default fixture's 2000 (0.2 %) throttles
@@ -49,11 +54,14 @@ const GUEST_BOUNDS: [u64; 5] = [
     16 * 1024 * 1024,
 ];
 
+/// The most attempts of one concurrent run.
+const MAX_ATTEMPTS: u8 = 8;
+
 /// The limits of the attempt that the guest runs for the five `ceilings` (memory, tasks, attempt
 /// watchdog in ms, output, work area), with the given CPU quota and 16 MiB files, and the case's exchange
-/// deadline of `StagedLimits::EXCHANGE_MS`. The default fixture's tiny limits (2000 bytes, 0.2 %
-/// of a CPU) kill or stall any real attempt.
-const fn guest_limits(ceilings: [u64; 5], cpu_quota: u64) -> StagedLimits {
+/// deadline of `StagedLimits::EXCHANGE_MS`, doubled when `attempts` run at once. The default
+/// fixture's tiny limits (2000 bytes, 0.2 % of a CPU) kill or stall any real attempt.
+const fn guest_limits(ceilings: [u64; 5], cpu_quota: u64, attempts: u8) -> StagedLimits {
     let [memory, tasks, watchdog, output, work] = ceilings;
     let mut limits = StagedLimits::probing(memory, tasks, watchdog, output, work);
     limits.broker[CPU_LIMIT] = cpu_quota;
@@ -62,12 +70,15 @@ const fn guest_limits(ceilings: [u64; 5], cpu_quota: u64) -> StagedLimits {
     limits.launch[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
     limits.broker[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
     limits.launch[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
+    if attempts > 1 {
+        limits.watchdog_ms = StagedLimits::EXCHANGE_MS * 2;
+    }
     limits
 }
 
 /// The limits at the most the guest stages.
 #[cfg(test)]
-const GUEST_LIMITS: StagedLimits = guest_limits(GUEST_BOUNDS, 1_000_000);
+const GUEST_LIMITS: StagedLimits = guest_limits(GUEST_BOUNDS, 1_000_000, 1);
 
 /// The five ceiling arguments, in the order of [`GUEST_BOUNDS`].
 fn ceilings(arguments: &[OsString; 5]) -> Result<[u64; 5], ConformanceError> {
@@ -120,6 +131,33 @@ fn split_cpu_quota(arguments: &[OsString]) -> Result<(u64, &[OsString]), Conform
     }
 }
 
+/// The number of attempts of the run: the option `--concurrent=ATTEMPTS` before the adapter's
+/// arguments, or one.
+fn split_concurrent(arguments: &[OsString]) -> Result<(u8, &[OsString]), ConformanceError> {
+    let option = arguments.split_first().and_then(|(first, rest)| {
+        first
+            .to_str()
+            .and_then(|text| text.strip_prefix("--concurrent="))
+            .map(|count| (count, rest))
+    });
+    match option {
+        Some((count, rest)) => Ok((attempts(count)?, rest)),
+        None => Ok((1, arguments)),
+    }
+}
+
+/// A canonical count of 1 to [`MAX_ATTEMPTS`].
+fn attempts(count: &str) -> Result<u8, ConformanceError> {
+    if !is_canonical(count) {
+        return Err(ConformanceError::StageUsage);
+    }
+    count
+        .parse()
+        .ok()
+        .filter(|attempts| (1..=MAX_ATTEMPTS).contains(attempts))
+        .ok_or(ConformanceError::StageUsage)
+}
+
 /// The defect option of a staged installation that provider admission refuses.
 #[derive(Debug, Eq, PartialEq)]
 enum DefectOption {
@@ -160,11 +198,12 @@ fn split_defect(arguments: &[OsString]) -> (DefectOption, &[OsString]) {
 /// Parse the staged quota, defect and adapter arguments before reading fixture files.
 fn adapter_configuration(
     arguments: &[OsString],
-) -> Result<(u64, DefectOption, Vec<String>), ConformanceError> {
+) -> Result<(u64, u8, DefectOption, Vec<String>), ConformanceError> {
     let (quota, rest) = split_cpu_quota(arguments)?;
+    let (attempts, rest) = split_concurrent(rest)?;
     let (defect, rest) = split_defect(rest);
     let arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
-    Ok((quota, defect, arguments))
+    Ok((quota, attempts, defect, arguments))
 }
 
 /// One stager run's files, read from its arguments.
@@ -177,6 +216,7 @@ struct StageCase {
     adapter_arguments: Vec<String>,
     ceilings: [u64; 5],
     cpu_quota: u64,
+    attempts: u8,
     defect: DefectOption,
     spi1: Vec<u8>,
     key_file_name: String,
@@ -187,7 +227,7 @@ struct StageCase {
 impl StageCase {
     /// Read `IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER SPI1
     /// KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS
-    /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION]
+    /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [--concurrent=ATTEMPTS]
     /// [--host-feature-failed|--revoked-reviewer-key=FILE] [ADAPTER_ARGUMENT...]`.
     ///
     /// # Errors
@@ -207,7 +247,7 @@ impl StageCase {
         // The text arguments first: a malformed one is a usage error before any I/O.
         let key_description = text(description)?;
         let key_file_name = text(name)?;
-        let (cpu_quota, defect, adapter_arguments) = adapter_configuration(rest)?;
+        let (cpu_quota, attempts, defect, adapter_arguments) = adapter_configuration(rest)?;
         let ceilings = ceilings(limits)?;
         let [image, certificate, adapter, spi1] = read_all([image, certificate, adapter, spi1])?;
         Ok(Self {
@@ -218,6 +258,7 @@ impl StageCase {
             adapter_arguments,
             ceilings,
             cpu_quota,
+            attempts,
             defect,
             spi1,
             key_file_name,
@@ -248,26 +289,56 @@ impl StageCase {
             installation: &self.spi1,
             key_file_name: &self.key_file_name,
         };
-        let limits = guest_limits(self.ceilings, self.cpu_quota);
+        let limits = guest_limits(self.ceilings, self.cpu_quota, self.attempts);
         match self.defect.resolve()? {
-            ProviderDefect::None => {
-                StagedInstallation::stage_provider_execution_limited(&provider, &limits)
-            }
+            ProviderDefect::None => StagedInstallation::stage_provider_execution_concurrent(
+                &provider,
+                &limits,
+                self.attempts,
+            ),
             defect => StagedInstallation::stage_provider_refused(&provider, &limits, defect),
         }
         .map_err(|error| ConformanceError::Stage(error.to_string()))
         .and_then(|staged| {
-            write_export(
-                &self.export,
-                &[
-                    (SPX1_FILE, staged.request()),
-                    (EVALUATION_FILE, staged.evaluation()),
-                    (INPUT_FILE, staged.input()),
-                ],
-            )
-            .map(|()| staged)
+            export_attempts(&self.export, &Self::attempt_files(&staged)).map(|()| staged)
         })
     }
+
+    /// The request, evaluation and input of every staged attempt, the first one first.
+    fn attempt_files(staged: &StagedInstallation) -> Vec<[&[u8]; 3]> {
+        std::iter::once([staged.request(), staged.evaluation(), staged.input()])
+            .chain(staged.further_attempts().iter().map(|attempt| {
+                [
+                    attempt.request.as_slice(),
+                    attempt.evaluation.as_slice(),
+                    attempt.input.as_slice(),
+                ]
+            }))
+            .collect()
+    }
+}
+
+/// Write the files of the attempts: those of the only attempt into `directory`, or those of each
+/// of several into its own directory of it.
+fn export_attempts(directory: &Path, attempts: &[[&[u8]; 3]]) -> Result<(), ConformanceError> {
+    match attempts {
+        [only] => write_export(directory, &named(*only)),
+        several => several.iter().zip(1..).try_for_each(|(files, number)| {
+            let attempt = directory.join(format!("{ATTEMPT_DIRECTORY}{number}"));
+            fs::create_dir(&attempt)?;
+            write_export(&attempt, &named(*files))
+        }),
+    }
+}
+
+/// The request, evaluation and input of one attempt under the names of their files.
+const fn named(files: [&[u8]; 3]) -> [(&'static str, &[u8]); 3] {
+    let [request, evaluation, input] = files;
+    [
+        (SPX1_FILE, request),
+        (EVALUATION_FILE, evaluation),
+        (INPUT_FILE, input),
+    ]
 }
 
 /// Write each of `files` as a new file of `directory`, readable and writable

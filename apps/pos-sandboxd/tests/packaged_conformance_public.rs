@@ -28,6 +28,7 @@ use std::{
 };
 
 use pos_reference::provider_admission::test_support::StagedInstallation;
+use pos_reference::sandbox_provider_protocol::SandboxExecuteRequest;
 use pos_sandboxd::packaged_conformance::{
     activate, describe, release, run, run_mode, runtime, ConformanceError,
 };
@@ -436,6 +437,40 @@ async fn a_failing_report_or_control_input_still_removes_the_installation() -> T
     let uncontrolled = run_mode(arguments, BrokenControl, &mut Vec::new(), describe, release).await;
     assert!(matches!(uncontrolled, Err(ConformanceError::Io(_))));
     assert!(!Path::new("/var/lib/pigloros").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_stager_exports_one_directory_for_each_concurrent_attempt() -> TestResult {
+    if std::env::var_os(PRIVILEGED_COMPOSITION_TEST).is_none() {
+        return run_isolated("the_stager_exports_one_directory_for_each_concurrent_attempt");
+    }
+    if fs::metadata("/proc/self")?.uid() != 0 {
+        return Err("the isolated conformance child is not root".into());
+    }
+    let scratch = tempfile::tempdir()?;
+    let mut arguments = stager_arguments(scratch.path())?;
+    arguments.insert(arguments.len() - 1, "--concurrent=3".into());
+    run_mode(arguments, io::empty(), &mut Vec::new(), describe, release).await?;
+    assert!(!Path::new("/var/lib/pigloros").exists());
+
+    let export = scratch.path().join("export");
+    assert!(!export.join("spx1").exists());
+    let mut attempts = Vec::new();
+    for number in 1..=3 {
+        let directory = export.join(format!("attempt-{number}"));
+        for name in ["spx1", "evaluation", "input"] {
+            let metadata = fs::metadata(directory.join(name))?;
+            assert!(metadata.len() > 0, "attempt {number} {name}");
+            assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+        }
+        let request =
+            SandboxExecuteRequest::from_canonical_cbor(&fs::read(directory.join("spx1"))?)?;
+        attempts.push(request.attempt_id);
+    }
+    attempts.sort_unstable();
+    attempts.dedup();
+    assert_eq!(attempts.len(), 3);
     Ok(())
 }
 

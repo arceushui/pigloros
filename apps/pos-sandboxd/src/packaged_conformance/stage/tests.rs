@@ -6,8 +6,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use pos_reference::provider_admission::test_support::ProviderDefect;
 
 use super::{
-    export_files, guest_limits, run_stage, write_export, DefectOption, StageCase, GUEST_BOUNDS,
-    GUEST_LIMITS,
+    attempts, export_attempts, export_files, guest_limits, run_stage, write_export, DefectOption,
+    StageCase, GUEST_BOUNDS, GUEST_LIMITS, MAX_ATTEMPTS,
 };
 use crate::packaged_conformance::{
     describe, release, run_mode, ConformanceError, Mode, SynchronousMode,
@@ -206,6 +206,7 @@ fn an_image_that_is_not_a_ddi_is_refused_before_anything_is_staged() -> TestResu
         provider_binary: binary,
         export: directory.path().to_owned(),
         cpu_quota: 1_000_000,
+        attempts: 1,
         defect: DefectOption::None,
     };
     let refused = case.stage();
@@ -589,7 +590,7 @@ fn a_case_can_set_cpu_quota_without_passing_it_to_the_adapter() -> TestResult {
     );
     let staged = StageCase::from_arguments(&arguments)?;
     assert_eq!(staged.adapter_arguments, ["cpu-burn"]);
-    let limits = guest_limits(staged.ceilings, staged.cpu_quota);
+    let limits = guest_limits(staged.ceilings, staged.cpu_quota, staged.attempts);
     assert_eq!(limits.broker[3], 750_000);
     assert_eq!(limits.launch[3], 750_000);
     for invalid in ["--cpu-quota=0", "--cpu-quota=1000001", "--cpu-quota="] {
@@ -616,7 +617,11 @@ fn a_ceiling_that_is_not_text_is_a_usage_error() {
 
 #[test]
 fn the_staged_limits_are_the_ceilings_with_the_fixed_cpu_and_file_limits() {
-    let limits = guest_limits([67_108_864, 64, 30_000, 1_048_576, 16_777_216], 1_000_000);
+    let limits = guest_limits(
+        [67_108_864, 64, 30_000, 1_048_576, 16_777_216],
+        1_000_000,
+        1,
+    );
     for each in [limits.broker, limits.launch] {
         assert_eq!(each[0], 67_108_864, "memory");
         assert_eq!(each[2], 64, "tasks");
@@ -670,5 +675,126 @@ fn the_guest_bounds_are_these_literal_numbers() -> TestResult {
             "ceiling {index}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_concurrent_run_has_a_longer_exchange_deadline_and_the_same_attempt_limits() {
+    let ceilings = [67_108_864, 64, 30_000, 1_048_576, 16_777_216];
+    let single = guest_limits(ceilings, 1_000_000, 1);
+    let several = guest_limits(ceilings, 1_000_000, 8);
+    assert_eq!(single.watchdog_ms, 300_000);
+    assert_eq!(several.watchdog_ms, 600_000);
+    assert_eq!(
+        (several.broker, several.launch, several.budget),
+        (single.broker, single.launch, single.budget)
+    );
+    assert_eq!(guest_limits(ceilings, 1_000_000, 2).watchdog_ms, 600_000);
+}
+
+#[test]
+fn a_case_selects_its_attempt_count_after_the_cpu_quota() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("file");
+    std::fs::write(&file, "bytes")?;
+    let case = |extra: &[&str]| {
+        let mut arguments = vec![
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "CN: 01".into(),
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "runtime.key".into(),
+            "/provider/binary".into(),
+            "/export/directory".into(),
+        ];
+        arguments.extend(
+            ["67108864", "64", "30000", "1048576", "16777216"]
+                .iter()
+                .chain(extra)
+                .map(OsString::from),
+        );
+        StageCase::from_arguments(&arguments)
+    };
+    assert_eq!(case(&["honest"])?.attempts, 1);
+    let several = case(&["--cpu-quota=500000", "--concurrent=8", "honest"])?;
+    assert_eq!((several.attempts, several.cpu_quota), (8, 500_000));
+    assert_eq!(several.adapter_arguments, ["honest"]);
+    assert_eq!(case(&["--concurrent=1", "honest"])?.attempts, 1);
+    assert_eq!(
+        case(&["--concurrent=2", "--host-feature-failed", "honest"])?.defect,
+        DefectOption::HostFeatureFailed
+    );
+    for invalid in [
+        "--concurrent=0",
+        "--concurrent=9",
+        "--concurrent=",
+        "--concurrent=02",
+        "--concurrent=256",
+        "--concurrent=x",
+        "--concurrent=-1",
+    ] {
+        assert!(
+            matches!(
+                case(&[invalid, "honest"]),
+                Err(ConformanceError::StageUsage)
+            ),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_attempt_count_is_canonical_and_within_the_bound() {
+    assert_eq!(MAX_ATTEMPTS, 8);
+    for (count, expected) in [
+        ("1", Some(1)),
+        ("8", Some(8)),
+        ("0", None),
+        ("9", None),
+        ("", None),
+    ] {
+        assert_eq!(attempts(count).ok(), expected, "{count:?}");
+    }
+}
+
+#[test]
+fn one_attempt_is_exported_flat_and_several_each_into_their_own_directory() -> TestResult {
+    let first: [&[u8]; 3] = [b"request 1", b"evaluation 1", b"input 1"];
+    let second: [&[u8]; 3] = [b"request 2", b"evaluation 2", b"input 2"];
+
+    let flat = tempfile::tempdir()?;
+    export_attempts(flat.path(), &[first])?;
+    for (name, bytes) in [
+        ("spx1", "request 1"),
+        ("evaluation", "evaluation 1"),
+        ("input", "input 1"),
+    ] {
+        assert_eq!(std::fs::read_to_string(flat.path().join(name))?, bytes);
+    }
+    assert!(!flat.path().join("attempt-1").exists());
+
+    let nested = tempfile::tempdir()?;
+    export_attempts(nested.path(), &[first, second])?;
+    assert!(!nested.path().join("spx1").exists());
+    for (number, bytes) in [(1, "request 1"), (2, "request 2")] {
+        let path = nested.path().join(format!("attempt-{number}")).join("spx1");
+        assert_eq!(std::fs::read_to_string(path)?, bytes);
+    }
+    assert_eq!(
+        std::fs::read_to_string(nested.path().join("attempt-2").join("input"))?,
+        "input 2"
+    );
+
+    // A directory that exists already, or a missing export directory, is refused.
+    assert!(matches!(
+        export_attempts(nested.path(), &[first, second]),
+        Err(ConformanceError::Io(_))
+    ));
+    assert!(matches!(
+        export_attempts(&nested.path().join("missing"), &[first, second]),
+        Err(ConformanceError::Io(_))
+    ));
     Ok(())
 }

@@ -1,11 +1,12 @@
 use std::error::Error;
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
 use super::{
-    run_execute, unix_seconds, AdmissionCase, ControlCase, ExecuteAction, ExecuteCase,
-    QualifiedAction, SignedCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE,
+    interruption_rows, run_execute, unix_seconds, AdmissionCase, ControlCase, ExecuteAction,
+    ExecuteCase, QualifiedAction, SignedCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE,
 };
 use crate::packaged_conformance::ConformanceError;
 
@@ -58,6 +59,10 @@ fn the_case_selects_only_explicit_qualification_options() -> TestResult {
         (
             "--provider-death",
             ExecuteAction::Qualified(QualifiedAction::ProviderDeath),
+        ),
+        (
+            "--broker-kill",
+            ExecuteAction::Qualified(QualifiedAction::BrokerKill),
         ),
         (
             "--signal-adapter",
@@ -139,6 +144,88 @@ fn a_missing_file_is_an_io_error_and_a_bad_evaluation_is_refused() -> TestResult
         Err(ConformanceError::Execute(_))
     ));
     Ok(())
+}
+
+/// An export directory of `attempts` attempt directories, each with its own SPX1 bytes.
+fn concurrent_export(attempts: usize) -> TestResult<tempfile::TempDir> {
+    let directory = tempfile::tempdir()?;
+    let corpus = pos_reference::selector_test_support::air_gapped_corpus()?;
+    for number in 1..=attempts {
+        let files = directory.path().join(format!("attempt-{number}"));
+        std::fs::create_dir(&files)?;
+        for (name, bytes) in [
+            (EVALUATION_FILE, corpus.request.clone()),
+            (SPX1_FILE, format!("spx1 attempt {number}").into_bytes()),
+            (INPUT_FILE, b"input bytes".to_vec()),
+        ] {
+            std::fs::write(files.join(name), bytes)?;
+        }
+    }
+    Ok(directory)
+}
+
+#[test]
+fn a_concurrent_case_reads_its_first_attempt_and_keeps_the_export_directory() -> TestResult {
+    let directory = concurrent_export(2)?;
+    let mut concurrent = arguments(directory.path(), "4242");
+    concurrent.push("--concurrent=2".into());
+    let case = ExecuteCase::from_arguments(&concurrent)?;
+    assert_eq!(
+        case.action,
+        Some(ExecuteAction::Concurrent(
+            NonZeroUsize::new(2).ok_or("two")?
+        ))
+    );
+    assert_eq!(case.spx1, b"spx1 attempt 1");
+    assert_eq!(case.directory, directory.path());
+
+    let flat = export()?;
+    let mut missing = arguments(flat.path(), "4242");
+    missing.push("--concurrent=2".into());
+    assert!(matches!(
+        ExecuteCase::from_arguments(&missing),
+        Err(ConformanceError::Io(_))
+    ));
+    for invalid in [
+        "--concurrent=0",
+        "--concurrent=x",
+        "--concurrent=",
+        "--concurrent=-1",
+    ] {
+        let mut wrong = arguments(directory.path(), "4242");
+        wrong.push(invalid.into());
+        assert!(
+            matches!(
+                ExecuteCase::from_arguments(&wrong),
+                Err(ConformanceError::ExecuteUsage)
+            ),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broker_kill_reports_the_rows_of_a_result_the_selector_could_not_read() {
+    let lines = [
+        "execute\tprovider-died".to_owned(),
+        "attempt\t01".to_owned(),
+        "agr1\t02".to_owned(),
+    ];
+    assert_eq!(
+        interruption_rows(QualifiedAction::BrokerKill, lines.clone()),
+        [
+            "execute\texecuted",
+            "outcome\tUnavailableAfterAdmission",
+            "events\t",
+            "agr1\t02",
+            "act\tbroker-kill\tdelivered",
+        ]
+    );
+    assert_eq!(
+        interruption_rows(QualifiedAction::ProviderDeath, lines.clone()),
+        lines
+    );
 }
 
 #[test]
@@ -316,7 +403,7 @@ mod host {
         assert!(report.is_empty());
 
         let host = FakeHost::serving(replying(&frames));
-        host.exchange.lock().map(|mut slot| slot.take()).ok();
+        host.exchange.lock().map(|mut slot| slot.clear()).ok();
         let (outcome, _) = run(&host, false, &arguments);
         assert_eq!(written(outcome), refusal("no client"));
 
@@ -487,6 +574,7 @@ mod host {
             &flagged(directory.path(), &pid.to_string(), "--provider-death"),
         );
         assert!(outcome.is_ok());
+        assert_eq!(host.waited(), ["handling"]);
         assert_eq!(
             report,
             rows(&[
@@ -682,6 +770,144 @@ mod host {
         unreportable.runtime = (pid, [0; 32]);
         let (outcome, report) = run(&unreportable, false, &arguments);
         assert!(outcome.is_err());
+        assert!(report.is_empty());
+        Ok(())
+    }
+
+    /// An export directory of `attempts` attempts whose evaluation the fake installation admits.
+    fn admitted_concurrent(attempts: usize) -> TestResult<tempfile::TempDir> {
+        let directory = super::concurrent_export(attempts)?;
+        let (evaluation, _) = admitted_execution().map_err(|error| error.to_string())?;
+        for number in 1..=attempts {
+            std::fs::write(
+                directory
+                    .path()
+                    .join(format!("attempt-{number}"))
+                    .join(EVALUATION_FILE),
+                evaluation.to_canonical_cbor()?,
+            )?;
+        }
+        Ok(directory)
+    }
+
+    #[test]
+    fn a_concurrent_run_reports_every_attempt_with_its_interval() -> TestResult {
+        let directory = admitted_concurrent(3)?;
+        let frames = Arc::new(Frames::new()?);
+        let host = FakeHost::serving_all((0..3).map(|_| replying(&frames)).collect());
+        let (outcome, report) = run(
+            &host,
+            false,
+            &flagged(directory.path(), "4242", "--concurrent=3"),
+        );
+        assert!(outcome.is_ok(), "{}", written(outcome));
+        assert_eq!(host.controls(), vec![false; 3]);
+        let expected = frames
+            .execution()
+            .report()
+            .map_err(|error| error.to_string())?;
+        let text = String::from_utf8(report)?;
+        let mut lines = text.lines();
+        for number in 1..=3 {
+            for row in &expected {
+                assert_eq!(lines.next(), Some(format!("{number}\t{row}").as_str()));
+            }
+            let interval = lines.next().ok_or("no interval row")?;
+            let fields: Vec<&str> = interval.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{interval}");
+            assert_eq!(fields[..2], [number.to_string().as_str(), "interval"]);
+            let (started, ended): (u128, u128) = (fields[2].parse()?, fields[3].parse()?);
+            assert!(started < ended, "{interval}");
+        }
+        assert_eq!(lines.next(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_concurrent_run_that_cannot_be_prepared_or_reported_ends_with_a_failure() -> TestResult {
+        let directory = admitted_concurrent(2)?;
+        let frames = Arc::new(Frames::new()?);
+        let arguments = flagged(directory.path(), "4242", "--concurrent=2");
+
+        let mut closed = FakeHost::serving_all(vec![replying(&frames), replying(&frames)]);
+        closed.admits = false;
+        let (outcome, report) = run(&closed, false, &arguments);
+        assert_eq!(written(outcome), refusal("no installation"));
+        assert!(report.is_empty());
+
+        let (outcome, _) = run(&FakeHost::serving_all(Vec::new()), false, &arguments);
+        assert_eq!(written(outcome), refusal("no client"));
+
+        let missing = flagged(directory.path(), "4242", "--concurrent=3");
+        let host = FakeHost::serving_all(vec![replying(&frames)]);
+        let (outcome, report) = run(&host, false, &missing);
+        assert!(matches!(outcome, Err(ConformanceError::Io(_))));
+        assert!(report.is_empty());
+        assert!(host.controls().is_empty());
+
+        let host = FakeHost::serving_all(vec![replying(&frames), replying(&frames)]);
+        let outcome = run_with(&host, false, &arguments, &mut Closed);
+        assert!(matches!(outcome, Err(ConformanceError::Io(_))));
+
+        let stopping = FakeExchange::running(|_, _| {
+            std::panic::resume_unwind(Box::new("the attempt stopped"))
+        });
+        let host = FakeHost::serving_all(vec![stopping, replying(&frames)]);
+        let (outcome, _) = run(&host, false, &arguments);
+        assert_eq!(
+            written(outcome),
+            "the provider exchange could not be set up: a concurrent attempt stopped unexpectedly"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_broker_kill_case_waits_for_a_started_adapter_and_reports_the_unavailable_exchange(
+    ) -> TestResult {
+        let attempt = [0x71; 16];
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
+        let directory = admitted_export(&spx1)?;
+        let (child, pid) = runtime_child()?;
+        let digest = *blake3::hash(&std::fs::read(format!("/proc/{pid}/exe"))?).as_bytes();
+        let child: Arc<Mutex<ChildGuard>> = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let mut host = FakeHost::serving(FakeExchange::running(move |_, granted| {
+            granted(GRANT);
+            assert!(ends(&watched));
+            Err(GuestWaitError::Execute(
+                GuestExecuteError::TerminalUnavailable { agr1_digest: GRANT },
+            ))
+        }));
+        host.runtime = (pid, digest);
+        let (outcome, report) = run(
+            &host,
+            true,
+            &flagged(directory.path(), &pid.to_string(), "--broker-kill"),
+        );
+        assert!(outcome.is_ok(), "{}", written(outcome));
+        assert_eq!(
+            report,
+            rows(&[
+                "execute\texecuted".to_owned(),
+                "outcome\tUnavailableAfterAdmission".to_owned(),
+                "events\t".to_owned(),
+                format!("agr1\t{}", crate::hex::lower_hex(&GRANT)),
+                "act\tbroker-kill\tdelivered".to_owned(),
+            ])
+        );
+        assert_eq!(host.waited(), ["started"]);
+        assert_eq!(host.controls(), vec![false]);
+
+        let unqualified = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+        let (outcome, report) = run(
+            &unqualified,
+            false,
+            &flagged(directory.path(), "4242", "--broker-kill"),
+        );
+        assert_eq!(
+            written(outcome),
+            refusal("the selected case requires the qualified evidence profile")
+        );
         assert!(report.is_empty());
         Ok(())
     }
@@ -1062,24 +1288,38 @@ pub(super) mod fake_exchange {
     pub(in super::super) struct FakeHost {
         pub(in super::super) now: u64,
         pub(in super::super) admits: bool,
-        pub(in super::super) exchange: Mutex<Option<FakeExchange>>,
+        pub(in super::super) exchange: Mutex<Vec<FakeExchange>>,
         pub(in super::super) controls: Mutex<Vec<bool>>,
         pub(in super::super) runtime: (u32, [u8; 32]),
         pub(in super::super) verified: Result<Vec<String>, String>,
         pub(in super::super) refusal: Result<SandboxProviderErrorCode, String>,
+        pub(in super::super) waited: Mutex<Vec<&'static str>>,
     }
 
     impl FakeHost {
         pub(in super::super) fn serving(exchange: FakeExchange) -> Self {
+            Self::serving_all(vec![exchange])
+        }
+
+        /// A host that gives each client it is asked for one of `exchanges`, last first.
+        pub(in super::super) fn serving_all(exchanges: Vec<FakeExchange>) -> Self {
             Self {
                 now: 1_800_000_000,
                 admits: true,
-                exchange: Mutex::new(Some(exchange)),
+                exchange: Mutex::new(exchanges),
                 controls: Mutex::new(Vec::new()),
                 runtime: (1, [0; 32]),
                 verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
                 refusal: Ok(SandboxProviderErrorCode::TrustRevoked),
+                waited: Mutex::new(Vec::new()),
             }
+        }
+
+        pub(in super::super) fn waited(&self) -> Vec<&'static str> {
+            self.waited
+                .lock()
+                .map(|seen| seen.clone())
+                .unwrap_or_default()
         }
 
         pub(in super::super) fn controls(&self) -> Vec<bool> {
@@ -1120,7 +1360,7 @@ pub(super) mod fake_exchange {
             self.exchange
                 .lock()
                 .ok()
-                .and_then(|mut slot| slot.take())
+                .and_then(|mut slot| slot.pop())
                 .ok_or_else(|| refused("no client"))
         }
 
@@ -1141,15 +1381,20 @@ pub(super) mod fake_exchange {
             _: &TransientServiceUnitName,
             _: &AtomicBool,
         ) -> Result<MainProcess, ConformanceError> {
+            self.waited
+                .lock()
+                .map(|mut seen| seen.push("handling"))
+                .ok();
             MainProcess::open(self.runtime.0).map_err(refused)
         }
 
         fn wait_for_started_adapter(
             &self,
-            unit: &TransientServiceUnitName,
-            exchanged: &AtomicBool,
+            _: &TransientServiceUnitName,
+            _: &AtomicBool,
         ) -> Result<MainProcess, ConformanceError> {
-            self.wait_for_adapter(unit, exchanged)
+            self.waited.lock().map(|mut seen| seen.push("started")).ok();
+            MainProcess::open(self.runtime.0).map_err(refused)
         }
 
         fn check(
