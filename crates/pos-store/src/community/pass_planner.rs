@@ -648,6 +648,17 @@ pub enum CommunityPassObservationUseV1<'a> {
     Reused(CommunityNativeNodeReferenceV1),
 }
 
+impl CommunityPassObservationUseV1<'_> {
+    /// The Observation CPN1 this call reuses, or `None` when it mints one.
+    #[must_use]
+    pub const fn reused(self) -> Option<CommunityNativeNodeReferenceV1> {
+        match self {
+            Self::Minted(_) => None,
+            Self::Reused(reference) => Some(reference),
+        }
+    }
+}
+
 /// The observation's share of the quote: its CBQ1 row when minted, its
 /// closure additions, its store keys and, when minted, its scope rows.
 fn share<P: CommunityPassReadPortV1>(

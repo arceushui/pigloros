@@ -9,20 +9,26 @@
 //! 5. the due members' invocations through the worker loop, whose gate the
 //!    caller supplies.
 //!
-//! The Reserve's inputs come from the caller: the planner's quote gates the
-//! call, but the writer receives the facts the caller assembled and checks
-//! them itself. The guard and the pass record's live flag are the pass's
-//! single permit: the call holds the guard until the workers stop and the
-//! record stays live until the pass is resolved.
+//! The gate is asked once before anything else, so a guard or bound that is
+//! already lost latches the context before a pass is planned.
+//!
+//! The Reserve's inputs come from the caller. Before anything is reserved
+//! the call checks that they agree with the plan: the Reserve's members, the
+//! requests and the control identities name the due members, the quote's
+//! digest and maxima and the observation use are the Reserve's, and the pass
+//! scope bytes match the pass facts. The writer then checks the rest itself.
+//! The call holds the guard from entry to the end of a failure Abort, and
+//! the record stays live until the pass is resolved.
 //!
 //! What the workers return decides what happens next:
 //!
 //! - outputs for every due member end the call with those outputs, and the
 //!   pass stays Reserved;
-//! - a failed invocation or a launch refusal is a failure Abort. The call
-//!   releases the guard first, because the Abort is a lifecycle call of its
-//!   own;
+//! - a failed invocation or a launch refusal is a failure Abort, decided
+//!   under the guard the call already holds;
 //! - a failure that records nothing latches the context closed and gives 17.
+
+mod binding;
 
 use pos_core::community_lifecycle::{
     community_quarantine_reason_v1, CommunityAbortReasonV1 as Reason,
@@ -30,6 +36,7 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::{AuthorityTrustRootSealV1, TimelineId};
 
+use self::binding::BindingV1;
 use super::super::context_guard::ContextCallV1;
 use super::super::lifecycle_authority::CommunityLifecycleAuthorityV1;
 use super::super::memory_domain::MemoryCommunityDomainV1;
@@ -120,6 +127,14 @@ pub enum CommunityPassRunOutcomeV1 {
     Aborted(CommunityPassAbortReceiptV1),
 }
 
+/// What the planner, the quote and the bindings read.
+#[derive(Clone, Copy)]
+struct PlanCallV1<'a> {
+    plan: CommunityPassPlanInputV1<'a>,
+    requests: &'a [CommunityWorkerRequestV1<'a>],
+    abort: CommunityPassAbortInputV1<'a>,
+}
+
 /// The pass a failure Abort resolves.
 #[derive(Clone, Copy)]
 struct AbortCallV1<'a> {
@@ -133,7 +148,8 @@ impl MemoryCommunityDomainV1 {
     /// Run one pass from the guard to the end of the worker loop.
     ///
     /// `gate` answers whether the guard and every bound still hold; it is
-    /// asked around each delivery and a `false` closes the context.
+    /// asked before the pass is planned and around each delivery, and a
+    /// `false` closes the context.
     ///
     /// # Errors
     /// Returns `ContextClosed` (17) once the context has latched, then
@@ -151,19 +167,31 @@ impl MemoryCommunityDomainV1 {
         gate: &mut impl FnMut() -> bool,
     ) -> Result<CommunityPassRunOutcomeV1, Error> {
         let held = self.enter_context()?;
+        if !gate() {
+            held.latch();
+            return Err(Error::ContextClosed);
+        }
         let abort = AbortCallV1 {
             timeline: run.reserve.input.timeline,
             reservation_operation_id: run.reserve.input.reservation_operation_id,
             publication: run.reserve.publication,
             input: run.abort,
         };
-        if !self.reserve_due(seal, run.plan, run.reserve)? {
+        if !self.reserve_due(
+            seal,
+            PlanCallV1 {
+                plan: run.plan,
+                requests: run.requests,
+                abort: run.abort,
+            },
+            run.reserve,
+        )? {
             return Ok(CommunityPassRunOutcomeV1::NoPass);
         }
         let stopped = run_pass_workers(worker, run.requests, gate);
         match stopped {
             Ok(outputs) => Ok(CommunityPassRunOutcomeV1::Workers(outputs)),
-            Err(stop) => self.stop_pass(seal, held, stop, abort, authority),
+            Err(stop) => self.stop_pass(seal, &held, stop, abort, authority),
         }
     }
 
@@ -171,26 +199,40 @@ impl MemoryCommunityDomainV1 {
     fn reserve_due(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
-        plan: CommunityPassPlanInputV1<'_>,
+        due: PlanCallV1<'_>,
         reserve: CommunityPassReserveV1<'_>,
     ) -> Result<bool, Error> {
+        let plan = due.plan;
         match plan_community_pass_v1(&*self, plan.installation, plan.view, plan.request)? {
             CommunityPassPlanV1::NoPass => Ok(false),
-            CommunityPassPlanV1::Due(due) => {
-                self.check_due(&due, &plan, reserve.input.minted.is_some())?;
+            CommunityPassPlanV1::Due(planned) => {
+                self.check_due(&planned, &due, &reserve)?;
                 self.reserve(seal, reserve).map(|()| true)
             }
         }
     }
 
+    /// Admit and quote the due set, then require the caller's inputs to
+    /// agree with it.
     fn check_due(
         &self,
-        due: &CommunityPassDueV1<'_>,
-        plan: &CommunityPassPlanInputV1<'_>,
-        minting: bool,
+        planned: &CommunityPassDueV1<'_>,
+        due: &PlanCallV1<'_>,
+        reserve: &CommunityPassReserveV1<'_>,
     ) -> Result<(), Error> {
-        due.admit(self, minting)?;
-        due.quote(self, plan.steps, plan.observation).map(|_| ())
+        let reused = due.plan.observation.reused();
+        planned.admit(self, reused.is_none())?;
+        let quoted = planned.quote(self, due.plan.steps, due.plan.observation)?;
+        BindingV1 {
+            due: planned.due_members(),
+            quoted: &quoted,
+            reserve: &reserve.input,
+            requests: due.requests,
+            reused,
+            scope: due.abort.scope,
+            control_operation_ids: due.abort.control_operation_ids,
+        }
+        .check()
     }
 
     fn reserve(
@@ -206,7 +248,7 @@ impl MemoryCommunityDomainV1 {
     fn stop_pass(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
-        held: ContextCallV1,
+        held: &ContextCallV1,
         stop: CommunityPassWorkStopV1,
         abort: AbortCallV1<'_>,
         authority: CommunityPassAuthorityV1<'_>,
@@ -216,24 +258,18 @@ impl MemoryCommunityDomainV1 {
                 held.latch();
                 Err(Error::ContextClosed)
             }
-            CommunityPassWorkStopV1::Failed(failures) => {
-                drop(held);
-                self.abort_failures(
-                    seal,
-                    (Reason::ValidatedInvocationFailure, failures.as_slice()),
-                    abort,
-                    authority,
-                )
-            }
-            CommunityPassWorkStopV1::Refused(failure) => {
-                drop(held);
-                self.abort_failures(
-                    seal,
-                    (Reason::AdmissionRefused, std::slice::from_ref(&*failure)),
-                    abort,
-                    authority,
-                )
-            }
+            CommunityPassWorkStopV1::Failed(failures) => self.abort_failures(
+                seal,
+                (Reason::ValidatedInvocationFailure, failures.as_slice()),
+                abort,
+                authority,
+            ),
+            CommunityPassWorkStopV1::Refused(failure) => self.abort_failures(
+                seal,
+                (Reason::AdmissionRefused, std::slice::from_ref(&*failure)),
+                abort,
+                authority,
+            ),
         }
     }
 
@@ -260,7 +296,7 @@ impl MemoryCommunityDomainV1 {
                 failures: &rows,
             },
         );
-        self.abort_pass_failure(
+        self.abort_failure_in_context(
             seal,
             abort.publication.context,
             lifecycle,

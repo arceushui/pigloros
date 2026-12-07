@@ -3,12 +3,11 @@
 
 use pos_core::community_lifecycle::{
     CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityArtifactOperationV1,
-    CommunityBudgetQuoteInputV1, CommunityBudgetQuoteV1, CommunityDueMemberBudgetV1,
-    CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
+    CommunityBudgetQuoteV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassKeyV1,
-    CommunityPreparedInvocationV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
-    CommunityScopeCoverageRowsV1, CommunityScopeMembersV1, CommunitySharedCountsV1,
-    CommunityTypedInputRefsV1,
+    CommunityPluginHostErrorV1, CommunityPreparedInvocationV1, CommunityScopeBindingInputV1,
+    CommunityScopeBindingV1, CommunityScopeCoverageRowsV1, CommunityScopeMembersV1,
+    CommunityTypedInputRefsV1, ComponentTrapClassV1, TrapReproductionV1,
 };
 use pos_core::AuthorityTrustRootSealV1;
 
@@ -18,15 +17,21 @@ use super::{
     CommunityPassAbortInputV1, CommunityPassAuthorityV1, CommunityPassPlanInputV1,
     CommunityPassReserveV1, CommunityPassRunOutcomeV1, CommunityPassRunV1,
 };
-use crate::community::pass_abort::CommunityPassAbortScopeV1;
+use crate::community::pass_abort::{
+    CommunityObservedFailureV1, CommunityPassAbortFailureCallV1, CommunityPassAbortFailureInputV1,
+    CommunityPassAbortFailureV1, CommunityPassAbortScopeV1,
+};
 use crate::community::pass_planner::{
-    CommunityPassInstallationV1, CommunityPassMemberViewV1, CommunityPassObservationUseV1,
-    CommunityPassRequestV1, CommunityPassStepInputsV1, CommunityPassViewV1,
+    plan_community_pass_v1, CommunityPassInstallationV1, CommunityPassMemberViewV1,
+    CommunityPassObservationUseV1, CommunityPassPlanV1, CommunityPassRequestV1,
+    CommunityPassStepInputsV1, CommunityPassViewV1,
 };
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
 use crate::community::pass_record::CommunityPassStatusV1;
+use crate::community::pass_writer::CommunityReserveInputV1;
 use crate::community_initialization_fixture::{
-    hash, target, Fallible, Roster, GENERATION, HORIZON, INCARNATION,
+    hash, metadata_authority, metadata_registry, target, Fallible, Roster, GENERATION, HORIZON,
+    INCARNATION,
 };
 
 /// The trust-root seal of the test composition.
@@ -43,30 +48,13 @@ struct ScopeBytes {
     cpv1: Vec<u8>,
     cbq1: Vec<u8>,
     digests: [pos_core::Hash; 3],
+    maxima: [u64; 3],
 }
 
 impl ScopeBytes {
-    fn new(profile_digest: pos_core::Hash) -> Fallible<Self> {
+    fn new(quote: &CommunityBudgetQuoteV1) -> Fallible<Self> {
         let operation =
             CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(target(), GENERATION, 7)?);
-        let quote = CommunityBudgetQuoteV1::new(CommunityBudgetQuoteInputV1 {
-            timeline: target(),
-            generation: GENERATION,
-            profile_digest,
-            prior_shared_counts: CommunitySharedCountsV1 {
-                nodes: 0,
-                edges: 0,
-                declared_inputs: 0,
-                encoded_record_bytes: 0,
-            },
-            due_members: vec![CommunityDueMemberBudgetV1 {
-                member_binding_digest: hash(MEMBERS[0]),
-                negotiated_tuple_digest: hash(88),
-            }],
-            maximum_required_nodes: 0,
-            maximum_required_edges: 0,
-            maximum_required_bytes: 16_384,
-        })?;
         let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
             store_incarnation: INCARNATION,
             timeline: target(),
@@ -95,6 +83,11 @@ impl ScopeBytes {
             cpv1: provenance.to_canonical_cbor().to_vec(),
             cbq1: quote.to_canonical_cbor().to_vec(),
             digests: [quote.digest(), scope.digest(), provenance.digest()],
+            maxima: [
+                quote.as_input().maximum_required_nodes,
+                quote.as_input().maximum_required_edges,
+                quote.as_input().maximum_required_bytes,
+            ],
         })
     }
 
@@ -117,6 +110,7 @@ struct Parts {
     control_ids: Vec<[u8; 16]>,
     unresolved: bool,
     steps: usize,
+    request_indices: [usize; 2],
 }
 
 fn generation(case: &Case<'_>) -> Fallible<[u8; 16]> {
@@ -153,18 +147,97 @@ fn prepared_pair() -> Fallible<[CommunityPreparedInvocationV1<'static>; 2]> {
     Ok([prepared(MEMBERS[0])?, prepared(MEMBERS[1])?])
 }
 
+/// The prepared invocations as the planner's steps, `count` of them.
+fn steps_of<'a>(
+    prepared: &'a [CommunityPreparedInvocationV1<'static>; 2],
+    count: usize,
+) -> Vec<CommunityPassStepInputsV1<'a>> {
+    prepared
+        .iter()
+        .take(count)
+        .map(|prepared| CommunityPassStepInputsV1 {
+            prepared_invocation: *prepared.as_input(),
+            step_inputs: &[],
+            consumes_minted_observation: false,
+        })
+        .collect()
+}
+
+const STATE_LIMITS: [u64; 2] = [100, 100];
+
+fn plan_view<'a>(
+    progress: &'a CommunityHostProgressV1,
+    members: &'a [CommunityPassMemberViewV1],
+    unresolved_pass: bool,
+) -> CommunityPassViewV1<'a> {
+    CommunityPassViewV1 {
+        host_progress: progress,
+        members,
+        operation_active: false,
+        unresolved_pass,
+        selected_root_not_after_micros: HORIZON,
+    }
+}
+
+const REQUEST: CommunityPassRequestV1 = CommunityPassRequestV1 {
+    tick: 1,
+    simulation_time: 10,
+    reservation_sample_micros: SAMPLE,
+};
+
+/// The CBQ1 the planner quotes for the two members.
+fn planned_quote(
+    case: &Case<'_>,
+    progress: &CommunityHostProgressV1,
+    members: &[CommunityPassMemberViewV1],
+    prepared: &[CommunityPreparedInvocationV1<'static>; 2],
+) -> Fallible<CommunityBudgetQuoteV1> {
+    let port = &case.domain.world.domain;
+    let installation = CommunityPassInstallationV1 {
+        profile: &case.profile,
+        state_limit_bytes: &STATE_LIMITS,
+    };
+    let view = plan_view(progress, members, false);
+    let CommunityPassPlanV1::Due(due) = plan_community_pass_v1(port, installation, view, REQUEST)?
+    else {
+        return Err("a due pass".into());
+    };
+    let steps = steps_of(prepared, 2);
+    let observation = CommunityPassObservationUseV1::Reused(reference());
+    Ok(due
+        .quote(port, &steps, observation)?
+        .quote()
+        .quote()
+        .clone())
+}
+
 impl Parts {
     fn new(case: &Case<'_>) -> Fallible<Self> {
+        let progress = progress(case)?;
+        let members = member_views();
+        let prepared = prepared_pair()?;
+        let quote = planned_quote(case, &progress, &members, &prepared)?;
         Ok(Self {
-            progress: progress(case)?,
-            members: member_views(),
-            prepared: prepared_pair()?,
-            bytes: ScopeBytes::new(case.profile.digest())?,
+            progress,
+            members,
+            prepared,
+            bytes: ScopeBytes::new(&quote)?,
             control_ids: vec![[0x71; 16], [0x72; 16]],
             unresolved: false,
             steps: 2,
+            request_indices: [0, 1],
         })
     }
+}
+
+/// The Reserve facts bound to the planner's quote and the scope bytes.
+fn bound_input(case: &Case<'_>, parts: &Parts) -> Fallible<CommunityReserveInputV1> {
+    let mut input = case.input(OPERATION)?;
+    input.pass.cbq1_digest = parts.bytes.digests[0];
+    input.pass.csb1_digest = parts.bytes.digests[1];
+    input.pass.cpv1_digest = parts.bytes.digests[2];
+    input.pass.quote_maxima = parts.bytes.maxima;
+    Ok(input)
 }
 
 /// One call of `run_pass` over `case`.
@@ -174,17 +247,14 @@ fn drive<W: super::CommunityPassWorkerV1>(
     worker: &mut W,
     gate: &mut impl FnMut() -> bool,
 ) -> Fallible<Result<CommunityPassRunOutcomeV1, Error>> {
-    let mut input = case.input(OPERATION)?;
-    input.pass.cbq1_digest = parts.bytes.digests[0];
-    input.pass.csb1_digest = parts.bytes.digests[1];
-    input.pass.cpv1_digest = parts.bytes.digests[2];
+    let input = bound_input(case, parts)?;
     Ok(drive_with(case, parts, input, worker, gate))
 }
 
 fn drive_with<W: super::CommunityPassWorkerV1>(
     case: &mut Case<'_>,
     parts: &Parts,
-    input: crate::community::pass_writer::CommunityReserveInputV1,
+    input: CommunityReserveInputV1,
     worker: &mut W,
     gate: &mut impl FnMut() -> bool,
 ) -> Result<CommunityPassRunOutcomeV1, Error> {
@@ -194,39 +264,21 @@ fn drive_with<W: super::CommunityPassWorkerV1>(
         policy,
         ..
     } = case;
-    let steps: Vec<CommunityPassStepInputsV1<'_>> = parts
-        .prepared
-        .iter()
-        .take(parts.steps)
-        .map(|prepared| CommunityPassStepInputsV1 {
-            prepared_invocation: *prepared.as_input(),
-            step_inputs: &[],
-            consumes_minted_observation: false,
-        })
-        .collect();
+    let steps = steps_of(&parts.prepared, parts.steps);
+    let [first, second] = parts.request_indices;
     let requests = [
-        request(0, &parts.prepared[0]),
-        request(1, &parts.prepared[1]),
+        request(first, &parts.prepared[0]),
+        request(second, &parts.prepared[1]),
     ];
-    let view = CommunityPassViewV1 {
-        host_progress: &parts.progress,
-        members: &parts.members,
-        operation_active: false,
-        unresolved_pass: parts.unresolved,
-        selected_root_not_after_micros: HORIZON,
-    };
+    let view = plan_view(&parts.progress, &parts.members, parts.unresolved);
     let run = CommunityPassRunV1 {
         plan: CommunityPassPlanInputV1 {
             installation: CommunityPassInstallationV1 {
                 profile,
-                state_limit_bytes: &[100, 100],
+                state_limit_bytes: &STATE_LIMITS,
             },
             view,
-            request: CommunityPassRequestV1 {
-                tick: 1,
-                simulation_time: 10,
-                reservation_sample_micros: SAMPLE,
-            },
+            request: REQUEST,
             steps: &steps,
             observation: CommunityPassObservationUseV1::Reused(reference()),
         },
@@ -272,16 +324,24 @@ fn scene(check: impl FnOnce(&mut Case<'_>, Parts) -> TestResult) -> TestResult {
     check(&mut case, parts)
 }
 
-/// The reason of the CAB1 of an Aborted outcome.
-fn abort_reason(outcome: CommunityPassRunOutcomeV1) -> Fallible<Reason> {
+/// The CAB1 of an Aborted outcome.
+fn abort_of(outcome: CommunityPassRunOutcomeV1) -> Fallible<CommunityAbortV1> {
     match outcome {
         CommunityPassRunOutcomeV1::Aborted(receipt) => {
-            Ok(CommunityAbortV1::from_canonical_cbor(receipt.abort())?
-                .as_input()
-                .reason)
+            Ok(CommunityAbortV1::from_canonical_cbor(receipt.abort())?)
         }
         _ => Err("an Abort".into()),
     }
+}
+
+/// The reason of the CAB1 of an Aborted outcome.
+fn abort_reason(outcome: CommunityPassRunOutcomeV1) -> Fallible<Reason> {
+    Ok(abort_of(outcome)?.as_input().reason)
+}
+
+/// Whether a later call can enter the context: the last call released it.
+fn released(case: &Case<'_>) -> bool {
+    case.domain.world.domain.enter_context().is_ok()
 }
 
 fn always() -> impl FnMut() -> bool {
@@ -300,6 +360,7 @@ fn every_due_member_runs_and_the_pass_stays_reserved() -> TestResult {
         assert_eq!(worker.invoked(), [0, 1]);
         assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
         assert!(live(case));
+        assert!(released(case));
         Ok(())
     })
 }
@@ -326,12 +387,17 @@ fn a_failed_invocation_aborts_the_pass_and_the_later_member_still_runs() -> Test
             CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Invocation);
         let outcome = drive(case, &parts, &mut worker, &mut always())??;
         assert_eq!(worker.invoked(), [0, 1]);
-        assert!(matches!(
-            abort_reason(outcome)?,
-            Reason::ValidatedInvocationFailure
-        ));
+        let abort = abort_of(outcome)?;
+        let fields = abort.as_input();
+        assert!(matches!(fields.reason, Reason::ValidatedInvocationFailure));
+        assert!(fields.failure_evidence_digest.is_some());
+        assert!(fields.quarantine_delta_digest.is_some());
         assert_eq!(status(case), Some(CommunityPassStatusV1::Aborted));
         assert!(!live(case));
+        assert!(released(case));
+        let controls = &case.domain.world.domain.quarantine_controls;
+        assert!(controls.contains_key(&(target(), parts.control_ids[0])));
+        assert!(!controls.contains_key(&(target(), parts.control_ids[1])));
         Ok(())
     })
 }
@@ -381,16 +447,20 @@ fn a_refusal_after_a_failed_invocation_leaves_the_failed_invocation() -> TestRes
 }
 
 #[test]
-fn a_failure_that_quarantines_a_member_needs_its_control_identity() -> TestResult {
-    scene(|case, mut parts| {
-        parts.control_ids.clear();
-        let mut worker =
-            CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Invocation);
-        let result = drive(case, &parts, &mut worker, &mut always())?;
-        assert_eq!(result.err(), Some(Error::InvalidBinding));
-        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
-        Ok(())
-    })
+fn every_due_member_needs_a_control_identity_before_anything_is_reserved() -> TestResult {
+    for ids in [vec![], vec![[0x71; 16]], vec![[0x71; 16], [0; 16]]] {
+        scene(|case, mut parts| {
+            parts.control_ids = ids.clone();
+            let mut worker = CommunityFixtureWorkerV1::new();
+            let result = drive(case, &parts, &mut worker, &mut always())?;
+            assert_eq!(result.err(), Some(Error::InvalidBinding));
+            assert_eq!(status(case), None);
+            assert!(worker.invoked().is_empty());
+            assert!(released(case));
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -401,6 +471,7 @@ fn a_failure_that_records_nothing_latches_the_context() -> TestResult {
         let result = drive(case, &parts, &mut worker, &mut always())?;
         assert_eq!(result.err(), Some(Error::ContextClosed));
         assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        assert!(live(case));
         let mut later = CommunityFixtureWorkerV1::new();
         let again = drive(case, &parts, &mut later, &mut always())?;
         assert_eq!(again.err(), Some(Error::ContextClosed));
@@ -410,12 +481,27 @@ fn a_failure_that_records_nothing_latches_the_context() -> TestResult {
 }
 
 #[test]
-fn a_gate_that_fails_latches_the_context_before_any_delivery() -> TestResult {
+fn a_gate_that_fails_at_entry_latches_the_context_before_a_reserve() -> TestResult {
     scene(|case, parts| {
         let mut worker = CommunityFixtureWorkerV1::new();
         let result = drive(case, &parts, &mut worker, &mut closes_at(1))?;
         assert_eq!(result.err(), Some(Error::ContextClosed));
         assert!(worker.invoked().is_empty());
+        assert_eq!(status(case), None);
+        let enter = case.domain.world.domain.enter_context();
+        assert_eq!(enter.err(), Some(Error::ContextClosed));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_gate_that_fails_before_a_delivery_latches_a_reserved_pass() -> TestResult {
+    scene(|case, parts| {
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &parts, &mut worker, &mut closes_at(2))?;
+        assert_eq!(result.err(), Some(Error::ContextClosed));
+        assert!(worker.invoked().is_empty());
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
         let enter = case.domain.world.domain.enter_context();
         assert_eq!(enter.err(), Some(Error::ContextClosed));
         Ok(())
@@ -483,13 +569,143 @@ fn the_quote_refuses_steps_that_do_not_cover_the_due_set() -> TestResult {
 #[test]
 fn the_reserve_writer_refuses_facts_it_cannot_check() -> TestResult {
     scene(|case, parts| {
-        let mut input = case.input(OPERATION)?;
+        let mut input = bound_input(case, &parts)?;
         input.pass.trace_rows += 1;
         let mut worker = CommunityFixtureWorkerV1::new();
         let result = drive_with(case, &parts, input, &mut worker, &mut always());
         assert_eq!(result.err(), Some(Error::InvalidBinding));
         assert_eq!(status(case), None);
         assert!(worker.invoked().is_empty());
+        Ok(())
+    })
+}
+
+/// One run over `case` whose Reserve input `edit` changes after it is bound.
+fn refused_with(edit: impl FnOnce(&mut CommunityReserveInputV1, &mut Parts)) -> TestResult {
+    scene(|case, mut parts| {
+        let mut input = bound_input(case, &parts)?;
+        edit(&mut input, &mut parts);
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive_with(case, &parts, input, &mut worker, &mut always());
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(worker.invoked().is_empty());
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_name_the_due_members() -> TestResult {
+    refused_with(|input, _| input.pass.members[1].roster_index = 2)
+}
+
+#[test]
+fn the_reserve_must_name_the_members_by_the_requests_digests() -> TestResult {
+    refused_with(|input, _| input.pass.members[1].cmb1_digest = hash(0x66))
+}
+
+#[test]
+fn the_requests_must_be_the_due_members() -> TestResult {
+    refused_with(|_, parts| parts.request_indices = [0, 2])
+}
+
+#[test]
+fn the_reserve_must_carry_the_planned_quote_digest() -> TestResult {
+    refused_with(|input, _| input.pass.cbq1_digest = hash(0x67))
+}
+
+#[test]
+fn the_reserve_must_carry_the_planned_quote_maxima() -> TestResult {
+    refused_with(|input, _| input.pass.quote_maxima[2] += 1)
+}
+
+#[test]
+fn the_reserve_must_use_the_planned_observation() -> TestResult {
+    refused_with(|input, _| input.reused = None)
+}
+
+#[test]
+fn the_pass_scope_bytes_must_be_the_reserves() -> TestResult {
+    refused_with(|input, _| input.pass.csb1_digest = hash(0x68))?;
+    refused_with(|input, _| input.pass.cpv1_digest = hash(0x69))?;
+    scene(|case, mut parts| {
+        parts.bytes.cbq1.clear();
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &parts, &mut worker, &mut always())?;
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_reused_observation_needs_no_control_operation() -> TestResult {
+    scene(|case, parts| {
+        let domain = &mut case.domain.world.domain;
+        let state = domain.pass_states.get_mut(&target()).ok_or("state")?;
+        state
+            .generations
+            .entry(state.generation)
+            .or_default()
+            .materializations = pos_core::community_lifecycle::COMMUNITY_CONTROL_OPERATIONS_V1;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let outcome = drive(case, &parts, &mut worker, &mut always())??;
+        assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refused_abort_leaves_the_pass_for_the_caller_to_abort() -> TestResult {
+    scene(|case, parts| {
+        let mut denied = metadata_authority(&SEAL, metadata_registry(&SEAL)?, 0)?;
+        std::mem::swap(&mut case.domain.metadata, &mut denied);
+        let mut worker =
+            CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Invocation);
+        let refused = drive(case, &parts, &mut worker, &mut always())?;
+        assert_eq!(refused.err(), Some(Error::EvidenceUnavailable));
+        std::mem::swap(&mut case.domain.metadata, &mut denied);
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        assert!(live(case));
+        assert!(released(case));
+        let trapped = [CommunityObservedFailureV1 {
+            member_binding_digest: hash(MEMBERS[0]),
+            invocation_id: Some([MEMBERS[0]; 16]),
+            host_failure: CommunityPluginHostErrorV1::ComponentTrap {
+                class: ComponentTrapClassV1::Other,
+                reproduction: TrapReproductionV1::Unverified,
+            },
+            guest_error: None,
+            control_operation_id: Some(parts.control_ids[0]),
+        }];
+        let sealed = CommunityPassAbortFailureV1::new(
+            &SEAL,
+            CommunityPassAbortFailureInputV1 {
+                timeline: target(),
+                reservation_operation_id: OPERATION,
+                reason: Reason::ValidatedInvocationFailure,
+                failures: &trapped,
+            },
+        );
+        let Case {
+            domain,
+            profile,
+            policy,
+            ..
+        } = case;
+        let world = &mut domain.world;
+        world.domain.abort_pass_failure(
+            &SEAL,
+            publication(profile, policy).context,
+            &mut world.authority,
+            &mut domain.metadata,
+            CommunityPassAbortFailureCallV1 {
+                failure: &sealed,
+                scope: parts.bytes.scope(),
+            },
+        )?;
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Aborted));
         Ok(())
     })
 }

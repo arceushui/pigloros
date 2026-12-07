@@ -727,6 +727,7 @@ fn the_quote_names_the_due_rows_limits_and_guarded_counts() -> TestResult {
     let refs = refs();
     let steps = steps(&payload, &refs, false);
     let reused = CommunityPassObservationUseV1::Reused(REUSED);
+    assert!(reused.reused() == Some(REUSED));
     let quoted = due.quote(&port, &steps, reused)?;
     let quote = quoted.quote();
     // No actor bounds T's budget in the fake.
@@ -952,6 +953,7 @@ fn a_minted_observation_shares_its_rows_terms_and_keys() -> TestResult {
     let none: [CommunityTypedInputRefV1<'_>; 0] = [];
     let steps = steps(&payload, &none, true);
     let minted = CommunityPassObservationUseV1::Minted(&sources);
+    assert!(minted.reused().is_none());
     let quoted = due.quote(&port, &steps, minted)?;
     let quote = quoted.quote();
     let sizes = CommunityProtectionSizesV1::new(timeline(), G)?;
