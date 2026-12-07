@@ -6,11 +6,80 @@
 mod cases {
     use super::super::*;
     use crate::RecordedRootEntry;
-    use crate::{SystemdAttemptRecovery, TransientServiceUnitName};
+    use crate::{SystemdAttemptRecovery, SystemdAttemptRegistryError, TransientServiceUnitName};
 
     /// The recorded root entry of attempt `[7; 16]` after its owner crashed;
     /// with `recorded`, its PAI3 root facts were committed first.
     fn recovered_entry(recorded: bool) -> Result<(tempfile::TempDir, RecordedRootEntry), BoxError> {
+        prepare_with_retry(|| prepare_recovered_entry(recorded))
+    }
+
+    fn prepare_with_retry<T>(
+        mut prepare: impl FnMut() -> Result<T, BoxError>,
+    ) -> Result<T, BoxError> {
+        // Each try creates a fresh private fixture. A transient registry I/O
+        // refusal during setup must not skip any of the detach assertions.
+        for _ in 0..2 {
+            let result = prepare();
+            if !matches!(&result, Err(error) if fixture_would_block(error.as_ref())) {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        prepare()
+    }
+
+    fn fixture_would_block(error: &(dyn std::error::Error + 'static)) -> bool {
+        matches!(
+            error.downcast_ref::<SystemdAttemptRegistryError>(),
+            Some(SystemdAttemptRegistryError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+        )
+    }
+
+    #[test]
+    fn fixture_setup_retries_only_transient_registry_io_twice() -> TestResult {
+        use std::io::{Error, ErrorKind};
+
+        let mut calls = 0;
+        let ready = prepare_with_retry(|| {
+            calls += 1;
+            if calls == 2 {
+                return Ok("ready");
+            }
+            Err(SystemdAttemptRegistryError::Io(ErrorKind::WouldBlock.into()).into())
+        })?;
+        assert_eq!((ready, calls), ("ready", 2));
+
+        calls = 0;
+        let stalled = prepare_with_retry::<()>(|| {
+            calls += 1;
+            Err(SystemdAttemptRegistryError::Io(ErrorKind::WouldBlock.into()).into())
+        });
+        assert_eq!(calls, 3);
+        assert!(matches!(stalled, Err(error) if fixture_would_block(error.as_ref())));
+
+        calls = 0;
+        let refused = prepare_with_retry::<()>(|| {
+            calls += 1;
+            Err(SystemdAttemptRegistryError::Io(ErrorKind::PermissionDenied.into()).into())
+        });
+        assert_eq!(calls, 1);
+        let Err(error) = refused else {
+            return Err("permission errors must propagate".into());
+        };
+        assert!(matches!(
+            error.downcast_ref::<SystemdAttemptRegistryError>(),
+            Some(SystemdAttemptRegistryError::Io(error))
+                if error.kind() == ErrorKind::PermissionDenied
+        ));
+        assert!(!fixture_would_block(&Error::from(ErrorKind::WouldBlock)));
+        Ok(())
+    }
+
+    fn prepare_recovered_entry(
+        recorded: bool,
+    ) -> Result<(tempfile::TempDir, RecordedRootEntry), BoxError> {
         let PreparedTree {
             runtime,
             prepared,

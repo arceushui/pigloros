@@ -288,7 +288,7 @@ fn every_probe_fixture_lists_the_attempts_it_makes() -> TestResult {
 #[test]
 fn the_table_names_every_mode_once_and_marks_the_bounded_rows() -> TestResult {
     let names: Vec<&str> = MODES.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 16);
+    assert_eq!(names.len(), 17);
     for (index, name) in names.iter().enumerate() {
         assert!(!names[index + 1..].contains(name), "{name}");
     }
@@ -398,6 +398,17 @@ fn the_crash_and_escape_failures_have_their_own_codes() {
         AdapterRunError::Escaped.to_string(),
         AdapterRunError::Crashed.to_string()
     );
+}
+
+#[test]
+fn the_cpu_burn_fixture_finishes_with_an_honest_observation() -> TestResult {
+    let started = Instant::now();
+    let (result, output) = run_mode(&["cpu-burn"])?;
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(result, Ok(()));
+    let (_, honest) = run_mode(&["honest"])?;
+    assert_eq!(output, honest);
+    Ok(())
 }
 
 #[test]

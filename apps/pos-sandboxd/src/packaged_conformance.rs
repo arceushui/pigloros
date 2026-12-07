@@ -93,7 +93,7 @@ pub enum ConformanceError {
     #[error(
         "usage: pos-sandboxd-conformance stage IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER \
          SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS WATCHDOG_MS \
-         OUTPUT_BYTES WORK_BYTES [ADAPTER_ARGUMENT...]"
+         OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [ADAPTER_ARGUMENT...]"
     )]
     StageUsage,
     /// The execute arguments do not select a valid fixture and provider process.

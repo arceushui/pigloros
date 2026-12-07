@@ -218,7 +218,7 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
     files.update(case_files())
     files.update(executable_files(architecture))
     files.update(network_files())
-    for name in ("start", "nonzero-exit", "signal", "straggler", "runtime-timeout", "cancelled",
+    for name in ("start", "cpu-throttling", "nonzero-exit", "signal", "straggler", "runtime-timeout", "cancelled",
                  "pre-release-input", "provider-death"):
         files.update(daemon_files(name))
     # The provider conformance cases are judged by scripts/check_provider_conformance.py.
@@ -664,6 +664,14 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
                                                 "recovery-mounts", "recovery-attempt-files")},
             f"{base}/recovery-stderr": "", f"{base}/recovery-reconcile": "0\n",
         }
+    if case == "cpu-throttling":
+        raw["tme2"] = encode_tme2_fixture({
+            (10,): [[[0, 22], 23], 24, [b"unused"] * 3 + [b"nr_throttled 2\nthrottled_usec 5\n"]],
+            (11, 2, 3): b"nr_throttled 3\nthrottled_usec 6\n",
+            (13,): [0, 1, 0],
+            (28,): None,
+        })
+        recovery = {f"{base}/cpu-max": f"pigloros-attempt-{EXECUTE_ATTEMPT}.service\t23\t75000 100000\n"}
     if case == "straggler":
         recovery = {f"{base}/straggler-processes": ""}
     return {
@@ -1848,6 +1856,23 @@ class EvidenceTests(unittest.TestCase):
         self.assertLess(body.index("systemctl kill"), body.index("provision_runtime"))
         before_functions = lines[:next(i for i, line in enumerate(lines) if re.match(r"\w+\(\) \{", line))]
         self.assertEqual([line for line in before_functions if "systemctl" in line], [])
+
+    def test_cpu_case_rejects_wrong_quota_and_no_throttling_delta(self):
+        base = "guest/daemon/cpu-throttling"
+        path = f"{base}/cpu-max"
+        for changed in ("23\t100000 100000", "24\t75000 100000"):
+            with self.subTest(changed=changed), self.assertRaisesRegex(checker.EvidenceError, "cpu.max readback"):
+                self.verdict(change=lambda files: files.update({
+                    path: f"pigloros-attempt-{EXECUTE_ATTEMPT}.service\t{changed}\n",
+                }))
+        record = encode_tme2_fixture({
+            (10,): [[[0, 22], 23], 24, [b"unused"] * 3 + [b"nr_throttled 2\nthrottled_usec 5\n"]],
+            (11, 2, 3): b"nr_throttled 2\nthrottled_usec 6\n",
+            (13,): [0, 1, 0],
+            (28,): None,
+        })
+        with self.assertRaisesRegex(checker.EvidenceError, "nr_throttled did not increase"):
+            self.verdict(change=lambda files: substitute_bundle_record(files, base, "tme2", record))
 
     def test_the_straggler_must_not_outlive_the_attempt(self):
         path = "guest/daemon/straggler/straggler-processes"
