@@ -28,6 +28,8 @@ use crate::AdapterRunError;
 
 /// How long each task of the task-exhaustion fixture stays alive.
 const TASK_LIFETIME: Duration = Duration::from_millis(1_500);
+/// How long the CPU fixture keeps its thread runnable.
+const CPU_BURN_DURATION: Duration = Duration::from_secs(2);
 /// How long the orphan idles, in milliseconds: far past any attempt.
 const ORPHAN_MILLISECONDS: &str = "600000";
 /// The size of one memory-exhaustion allocation.
@@ -194,13 +196,17 @@ const fn orphan_outcome(child: Option<u32>, require_child: bool) -> Result<After
 fn apply_timed_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
     if fixture == Fixture::CpuBurn {
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(2) {
+        while cpu_burn_pending(started.elapsed()) {
             std::hint::spin_loop();
         }
         Ok(After::Report)
     } else {
         apply_waiting_fixture(fixture)
     }
+}
+
+fn cpu_burn_pending(elapsed: Duration) -> bool {
+    elapsed < CPU_BURN_DURATION
 }
 
 fn apply_waiting_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
@@ -375,6 +381,13 @@ pub fn exhaust_memory(bytes: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_burn_stops_at_the_exact_duration() {
+        assert!(cpu_burn_pending(Duration::from_nanos(1_999_999_999)));
+        assert!(!cpu_burn_pending(Duration::from_secs(2)));
+        assert!(!cpu_burn_pending(Duration::from_nanos(2_000_000_001)));
+    }
 
     #[test]
     fn a_straggler_needs_its_child_and_an_orphan_does_not() {

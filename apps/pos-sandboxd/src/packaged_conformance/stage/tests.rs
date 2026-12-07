@@ -410,6 +410,7 @@ fn the_guest_case_has_the_limits_of_a_real_attempt() {
         assert_eq!(limits[6], 16_777_216, "files: 16 MiB");
         assert_eq!(limits[8], 1_048_576, "output: 1 MiB");
         assert_eq!(limits[9], 16_777_216, "work area: 16 MiB");
+        assert_eq!(limits[16], 5_000, "transfer window, ms");
     }
     assert_eq!(GUEST_LIMITS.budget[0], 134_217_728);
     assert_eq!(GUEST_LIMITS.budget[4], 1_048_576);

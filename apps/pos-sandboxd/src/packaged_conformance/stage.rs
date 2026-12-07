@@ -32,6 +32,10 @@ use super::{hold, report_line, ConformanceError, HOST_ARCHITECTURE};
 const CPU_LIMIT: usize = 3;
 /// ELM1 limit 6, `LimitFSIZE`: 16 MiB, in place of the default fixture's 2000 bytes.
 const FILE_SIZE_LIMIT: usize = 6;
+/// ELM1 limit 16, the control and transfer window used by the staged guest.
+const TRANSFER_WINDOW_LIMIT: usize = 16;
+/// TCG can take longer than the default fixture's two seconds to verify input.
+const GUEST_TRANSFER_WINDOW_MS: u64 = 5_000;
 
 /// The most each ceiling may be: 128 MiB of memory, 256 tasks, a 57.999 s attempt watchdog, 1 MiB of
 /// output and a 16 MiB work area. They are fixed upper bounds of the guest, not derived from the
@@ -56,6 +60,8 @@ const fn guest_limits(ceilings: [u64; 5], cpu_quota: u64) -> StagedLimits {
     limits.launch[CPU_LIMIT] = cpu_quota;
     limits.broker[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
     limits.launch[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
+    limits.broker[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
+    limits.launch[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
     limits
 }
 
@@ -114,6 +120,13 @@ fn split_cpu_quota(arguments: &[OsString]) -> Result<(u64, &[OsString]), Conform
     }
 }
 
+/// Parse the staged quota and adapter arguments before reading fixture files.
+fn adapter_configuration(arguments: &[OsString]) -> Result<(u64, Vec<String>), ConformanceError> {
+    let (quota, rest) = split_cpu_quota(arguments)?;
+    let arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
+    Ok((quota, arguments))
+}
+
 /// One stager run's files, read from its arguments.
 #[derive(Debug)]
 struct StageCase {
@@ -152,8 +165,7 @@ impl StageCase {
         // The text arguments first: a malformed one is a usage error before any I/O.
         let key_description = text(description)?;
         let key_file_name = text(name)?;
-        let (cpu_quota, rest) = split_cpu_quota(rest)?;
-        let adapter_arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
+        let (cpu_quota, adapter_arguments) = adapter_configuration(rest)?;
         let ceilings = ceilings(limits)?;
         let [image, certificate, adapter, spi1] = read_all([image, certificate, adapter, spi1])?;
         Ok(Self {
