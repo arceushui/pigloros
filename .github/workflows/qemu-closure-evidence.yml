@@ -173,7 +173,7 @@ jobs:
       - name: Judge the provider conformance cases
         run: >
           python scripts/check_provider_conformance.py
-          --allow-not-run control,admission,concurrent
+          --allow-not-run control,concurrent
           crates/pos-conformance/tests/vectors/provider-cases-v1.json
           "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"
       - name: Hash every evidence file

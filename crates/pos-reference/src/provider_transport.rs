@@ -898,6 +898,33 @@ impl ProviderTransport {
             })
     }
 
+    /// One RCC1 and one RCU1 on the control socket of the admitted provider process, and the
+    /// RCA1 frame it answers with. The caller authenticates the answer.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn exchange_revocation(
+        &self,
+        context_bytes: &[u8],
+        update_bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SelectorBoundaryError> {
+        let mut connected = self.control_endpoint.connect(timeout)?;
+        self.require_admitted_process(connected.process)?;
+        let deadline = Deadline::new(timeout)?;
+        write_frame(&mut connected.stream, context_bytes, &deadline)
+            .map_err(selector_unavailable)?;
+        write_frame(&mut connected.stream, update_bytes, &deadline)
+            .map_err(selector_unavailable)?;
+        connected
+            .stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(selector_unavailable)?;
+        let response = read_frame(&mut connected.stream, &deadline)
+            .map_err(selector_unavailable)?
+            .ok_or(SelectorBoundaryError::SelectorUnavailable)?;
+        ensure_eof(&mut connected.stream, &deadline).map_err(selector_unavailable)?;
+        Ok(response)
+    }
+
     /// Execute exact constructed SPX1/input bytes and authenticate the full reply.
     ///
     /// A connection loss gets one exact recovery connection. Invalid frames or
@@ -1907,6 +1934,80 @@ mod tests {
             .provider
             .join()
             .map_err(|_| "provider thread panicked")??;
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    type RevocationFrames = std::thread::JoinHandle<std::io::Result<(Vec<u8>, Vec<u8>)>>;
+
+    #[cfg(feature = "test-support")]
+    fn revocation_provider(
+        path: &Path,
+        answer: Option<(&'static [u8], &'static [u8])>,
+    ) -> TestResult<RevocationFrames> {
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept()?;
+            let context = read_test_frame(&mut stream)?;
+            let update = read_test_frame(&mut stream)?;
+            let mut trailing = Vec::new();
+            stream.read_to_end(&mut trailing)?;
+            if let Some((response, extra)) = answer {
+                let length = u32::try_from(response.len()).map_err(std::io::Error::other)?;
+                stream.write_all(&length.to_be_bytes())?;
+                stream.write_all(response)?;
+                stream.write_all(extra)?;
+            }
+            stream.shutdown(std::net::Shutdown::Write)?;
+            Ok((context, update))
+        }))
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_revocation_exchange_sends_both_frames_and_returns_the_one_answer() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("control.sock");
+        let provider = revocation_provider(&path, Some((b"rca1", b"")))?;
+        let transport = ProviderTransport::from_path_for_test(&path)?;
+        let answer = transport.exchange_revocation(b"rcc1", b"rcu1", Duration::from_secs(1))?;
+        assert_eq!(answer, b"rca1");
+        let (context, update) = provider.join().map_err(|_| "provider thread panicked")??;
+        assert_eq!((context, update), (b"rcc1".to_vec(), b"rcu1".to_vec()));
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_revocation_exchange_without_an_exact_answer_fails() -> TestResult {
+        for answer in [None, Some((b"rca1".as_slice(), b"x".as_slice()))] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("control.sock");
+            let provider = revocation_provider(&path, answer)?;
+            let transport = ProviderTransport::from_path_for_test(&path)?;
+            let failed = transport.exchange_revocation(b"rcc1", b"rcu1", Duration::from_secs(1));
+            assert_eq!(failed, Err(SelectorBoundaryError::SelectorUnavailable));
+            provider.join().map_err(|_| "provider thread panicked")??;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_revocation_exchange_needs_the_admitted_process_and_a_listener() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("control.sock");
+        let provider = revocation_provider(&path, None)?;
+        let transport = ProviderTransport::from_path_for_test(&path)?.expecting(1, 1);
+        let wrong = transport.exchange_revocation(b"rcc1", b"rcu1", Duration::from_secs(1));
+        assert_eq!(wrong, Err(SelectorBoundaryError::ArtifactInvalid));
+        drop(provider);
+        let absent = ProviderTransport::from_path_for_test(&path)?;
+        std::fs::remove_file(&path)?;
+        assert!(absent
+            .exchange_revocation(b"rcc1", b"rcu1", Duration::from_millis(100))
+            .is_err());
         Ok(())
     }
 

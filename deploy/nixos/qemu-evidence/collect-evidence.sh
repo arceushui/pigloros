@@ -574,6 +574,18 @@ case_option() { # ID
   case $1 in
     cancel-before-release) printf '%s\n' --cancel-before-release ;;
     cancel-while-running) printf '%s\n' --cancel-running ;;
+    revoked-while-running) printf '%s\n' --revoke-running ;;
+    revoked-before-admission) printf '%s\n' --revoked-admission ;;
+    missing-host-feature) printf '%s\n' --missing-host-feature ;;
+  esac
+}
+
+# The stager option that gives a case its refused installation, nothing for any other case. Such
+# a case runs no runtime: its provider admission is refused before any provider starts.
+stage_defect() { # ID
+  case $1 in
+    revoked-before-admission) printf '%s\n' "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
+    missing-host-feature) printf '%s\n' --host-feature-failed ;;
   esac
 }
 
@@ -596,7 +608,7 @@ split_act_report() { # DIR
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT...
   local ceilings=("${@:2:5}") arguments=("${@:7}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start before option
+  local status=0 execute=0 start before option defect runtime_up=0
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
@@ -604,6 +616,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   fi
   mkdir -p "${dir}"
   option="$(case_option "$1")"
+  defect="$(stage_defect "$1")"
   # provision_runtime is a plain mkdir: a root the last case left would stop the collector. Clear
   # it again first (a mount may have gone since), and skip the case only if it is still there.
   if [[ -e ${RUNTIME_ROOT} ]]; then
@@ -626,7 +639,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   report="$(mktemp)"
   pos-sandboxd-conformance stage "${images}/positive.raw" "${images}/positive.der" \
     "$(cat "${images}/positive.description")" "${images}/adapter" "${spi1}" "${RUNTIME_KEY_FILE}" \
-    "${launcher}" "${exports}" "${ceilings[@]}" "${arguments[@]}" <"${fifo}" >"${report}" \
+    "${launcher}" "${exports}" "${ceilings[@]}" ${defect:+"${defect}"} "${arguments[@]}" <"${fifo}" >"${report}" \
     2>"${dir}/execute-stderr" &
   pid=$!
   exec {control}>"${fifo}"
@@ -641,8 +654,16 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
     kill -KILL "${pid}" 2>/dev/null || true
   fi
   line="$(head -n 1 "${report}")"
-  if [[ ${line} == staged$'\t'* ]] && start_runtime "${line#*$'\t'}" 2>>"${dir}/execute-stderr"; then
-    main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+  main_pid=1
+  if [[ ${line} == staged$'\t'* ]]; then
+    if [[ -n ${defect} ]]; then
+      runtime_up=1
+    elif start_runtime "${line#*$'\t'}" 2>>"${dir}/execute-stderr"; then
+      runtime_up=1
+      main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+    fi
+  fi
+  if [[ ${runtime_up} -eq 1 ]]; then
     start="$(cut -d ' ' -f 1 /proc/uptime)"
     # The exchange's own deadline bounds it; this only keeps a hung driver from hanging the guest.
     # The driver prints its report only after the whole exchange (execute.rs builds every line
@@ -869,6 +890,7 @@ launcher="${PIGLOR_EVIDENCE_LAUNCHER:?}"
 # One row per single-execute provider conformance case, written from the committed vector:
 # ID, the five ceilings (memory, tasks, watchdog ms, output, work) and the adapter arguments.
 provider_cases="${PIGLOR_EVIDENCE_PROVIDER_CASES:?}"
+FIXTURE_REVIEWER_KEY="${PIGLOR_EVIDENCE_FIXTURE_REVIEWER_KEY:?}"
 mkdir cases
 # The raw call runs first. Its first MountImage also loads what mountfsd's
 # probing needs, which under aarch64 TCG took longer than the provider's 60 s

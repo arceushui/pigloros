@@ -22,8 +22,8 @@ use super::{InstallationObjectKind, InstalledSelectorState, MANIFEST_LIMIT};
 use crate::provider_admission::AdmittedProviderBinary;
 use crate::sandbox_provider_protocol::{
     AdmittedSandboxProvider, ProviderConformanceReport, SandboxAdministratorPolicy,
-    SandboxProviderAdmissionInputs, SandboxRevocationSnapshot, SandboxTrustKey, SandboxTrustRole,
-    SandboxTrustSnapshot,
+    SandboxAdmissionError, SandboxProviderAdmissionInputs, SandboxRevocationSnapshot,
+    SandboxTrustKey, SandboxTrustRole, SandboxTrustSnapshot,
 };
 use crate::sandbox_provider_protocol::{RecoveryCancellationContext, RevocationUpdateRequest};
 use crate::selector::{InstallationError, SelectorBoundaryError};
@@ -244,6 +244,17 @@ fn authenticate_selected_artifacts(
     .try_for_each(|(kind, identity)| installed.artifact(kind, identity).map(|_| ()))
 }
 
+/// Why the admission of the selected provider failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProviderAdmissionFailure {
+    /// A retained artifact could not be read or does not match its identity.
+    #[error(transparent)]
+    Installation(#[from] InstallationError),
+    /// The retained artifacts were read and the admission checks refused them.
+    #[error(transparent)]
+    Admission(SandboxAdmissionError),
+}
+
 impl AuthenticatedSelectorBootstrap {
     /// Performs complete provider admission from retained SIC1 artifacts.
     ///
@@ -252,6 +263,17 @@ impl AuthenticatedSelectorBootstrap {
     /// profile, capability evidence, or immutable artifact bindings fail
     /// admission. This does not expose an evaluator socket.
     pub fn admit_provider(self) -> Result<AdmittedSelectorProvider, InstallationError> {
+        self.admit_provider_classified()
+            .map_err(|failure| match failure {
+                ProviderAdmissionFailure::Installation(error) => error,
+                ProviderAdmissionFailure::Admission(_) => InstallationError::ArtifactInvalid,
+            })
+    }
+
+    /// [`Self::admit_provider`] that says which admission check refused the provider.
+    pub(crate) fn admit_provider_classified(
+        self,
+    ) -> Result<AdmittedSelectorProvider, ProviderAdmissionFailure> {
         let selection = self.policy.selection().clone();
         let conformance_report = self
             .installed
@@ -291,7 +313,7 @@ impl AuthenticatedSelectorBootstrap {
                 required_features: self.installed.manifest.required_features(),
             },
         )
-        .map_err(|_| InstallationError::ArtifactInvalid)
+        .map_err(ProviderAdmissionFailure::Admission)
         .map(|provider| AdmittedSelectorProvider {
             bootstrap: self,
             provider,

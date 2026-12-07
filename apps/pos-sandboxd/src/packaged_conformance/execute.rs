@@ -21,9 +21,15 @@
 //! - `execute<TAB>unreportable`, an execution whose signed records cannot be
 //!   reported.
 //!
-//! The control options `--cancel-before-release` and `--cancel-running` cancel the
-//! attempt and report the plain rows above followed by the row
-//! `act<TAB>ACT<TAB>delivered`, which the guest collector moves to its own file.
+//! The control options `--cancel-before-release`, `--cancel-running` and `--revoke-running`
+//! cancel the attempt (the last also revokes the provider) and report the plain rows above
+//! followed by the row `act<TAB>ACT<TAB>delivered`, which the guest collector moves to its
+//! own file.
+//!
+//! The admission options `--revoked-admission` and `--missing-host-feature` run no exchange.
+//! They report that the staged installation's provider admission is refused, as the rows
+//! `execute<TAB>refused<TAB>CODE`, `request<TAB>REQUEST_ID` (the staged request's identity)
+//! and the act row.
 //!
 //! A provider that does not execute is an outcome, not an error: the guest
 //! checker judges every line.
@@ -39,15 +45,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pos_reference::evaluator_protocol::EvaluationRequest;
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution, GuestInstantClock,
-    GuestProviderClient,
+    admission_refusal, GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
+    GuestInstantClock, GuestProviderClient,
 };
+use pos_reference::sandbox_provider_protocol::{SandboxExecuteRequest, SandboxProviderErrorCode};
 use pos_reference::selector::installation::authority::{
     AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
 };
 use pos_reference::selector::installation::InstalledSelectorState;
 
 use super::{report_line, ConformanceError};
+use crate::hex::lower_hex;
 use crate::{MainProcess, TransientServiceUnitName};
 
 mod cancel;
@@ -55,6 +63,7 @@ mod input_failure;
 mod provider_death;
 mod qualified;
 mod released;
+mod revoke;
 
 /// The file the stager writes the SPX1 request to, and this mode reads.
 pub(super) const SPX1_FILE: &str = "spx1";
@@ -84,6 +93,7 @@ struct ExecuteCase {
 enum ExecuteAction {
     Qualified(QualifiedAction),
     Control(ControlCase),
+    Admission(AdmissionCase),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,6 +107,7 @@ enum QualifiedAction {
 enum ControlCase {
     CancelBeforeRelease,
     CancelRunning,
+    RevokeRunning,
 }
 
 impl ControlCase {
@@ -104,6 +115,30 @@ impl ControlCase {
         match self {
             Self::CancelBeforeRelease => "cancel-before-release",
             Self::CancelRunning => "cancel",
+            Self::RevokeRunning => "revoke",
+        }
+    }
+}
+
+/// A conformance case whose provider admission is refused before any attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmissionCase {
+    RevokedAdmission,
+    MissingHostFeature,
+}
+
+impl AdmissionCase {
+    const fn act(self) -> &'static str {
+        match self {
+            Self::RevokedAdmission => "revoke-fixture",
+            Self::MissingHostFeature => "missing-feature",
+        }
+    }
+
+    const fn expected(self) -> SandboxProviderErrorCode {
+        match self {
+            Self::RevokedAdmission => SandboxProviderErrorCode::TrustRevoked,
+            Self::MissingHostFeature => SandboxProviderErrorCode::ProviderCapabilityMissing,
         }
     }
 }
@@ -184,6 +219,18 @@ impl ExecuteAction {
                 "--cancel-running",
                 Self::Control(ControlCase::CancelRunning),
             ),
+            (
+                "--revoke-running",
+                Self::Control(ControlCase::RevokeRunning),
+            ),
+            (
+                "--revoked-admission",
+                Self::Admission(AdmissionCase::RevokedAdmission),
+            ),
+            (
+                "--missing-host-feature",
+                Self::Admission(AdmissionCase::MissingHostFeature),
+            ),
         ]
         .into_iter()
         .find_map(|(name, action)| (flag == name).then_some(action))
@@ -221,6 +268,9 @@ trait Environment: Sync {
     ) -> Result<Self::Client, ConformanceError>;
 
     fn runtime_digest(&self, admitted: &AdmittedSelectorProvider) -> [u8; 32];
+
+    /// The SPE1 code that matches why the installed provider's admission is refused.
+    fn admission_refusal(&self) -> Result<SandboxProviderErrorCode, ConformanceError>;
 
     fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError>;
 
@@ -276,6 +326,12 @@ impl Environment for Installed {
 
     fn runtime_digest(&self, admitted: &AdmittedSelectorProvider) -> [u8; 32] {
         admitted.provider().manifest().binary_digest
+    }
+
+    fn admission_refusal(&self) -> Result<SandboxProviderErrorCode, ConformanceError> {
+        let bootstrap = InstalledSelectorState::open()
+            .and_then(InstalledSelectorState::authenticate_bootstrap)?;
+        admission_refusal(bootstrap).map_err(refused)
     }
 
     fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError> {
@@ -339,6 +395,7 @@ fn run_with<Host: Environment>(
     match case.action {
         None => run_historical(host, case, report),
         Some(ExecuteAction::Control(control)) => run_control(host, case, control, report),
+        Some(ExecuteAction::Admission(admission)) => run_admission(host, &case, admission, report),
         Some(ExecuteAction::Qualified(action)) if qualified => {
             QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
         }
@@ -413,6 +470,14 @@ fn run_control<Host: Environment>(
             &mut input,
             |unit, exchanged| host.wait_for_started_adapter(unit, exchanged),
         ),
+        ControlCase::RevokeRunning => revoke::execute(
+            &client,
+            &admitted,
+            &grant,
+            &job,
+            &mut input,
+            |unit, exchanged| host.wait_for_started_adapter(unit, exchanged),
+        ),
     }?;
     execution
         .report()
@@ -420,6 +485,29 @@ fn run_control<Host: Environment>(
         .into_iter()
         .chain([format!("act\t{}\tdelivered", control.act())])
         .try_for_each(|line| report_line(report, &line))
+}
+
+fn run_admission<Host: Environment>(
+    host: &Host,
+    case: &ExecuteCase,
+    admission: AdmissionCase,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    let code = host.admission_refusal()?;
+    if code != admission.expected() {
+        return Err(refused(format!(
+            "the admission was refused with {code:?}, not {:?}",
+            admission.expected()
+        )));
+    }
+    let request = SandboxExecuteRequest::from_canonical_cbor(&case.spx1).map_err(refused)?;
+    [
+        format!("execute\trefused\t{code:?}"),
+        format!("request\t{}", lower_hex(&request.request.request_id)),
+        format!("act\t{}\tdelivered", admission.act()),
+    ]
+    .iter()
+    .try_for_each(|line| report_line(report, line))
 }
 
 struct QualifiedExecute<'host, Host: Environment> {

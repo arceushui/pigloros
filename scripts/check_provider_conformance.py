@@ -111,8 +111,8 @@ SINGLE_EXECUTE = "single-execute"
 CONCURRENT = "concurrent"
 # The runners whose cases stay `not run` until the guest records evidence for them.
 NOT_RUN_REASONS = {
-    "control": "the guest recorded no control exchange (revoke, broker crash)",
-    "admission": "the guest recorded no refusal before any attempt (revocation, feature)",
+    "control": "the guest recorded no control exchange (broker crash)",
+    "admission": "the guest recorded no refusal before any attempt",
     CONCURRENT: "the guest recorded no concurrent attempts",
 }
 SHOWN_LIMIT = 200

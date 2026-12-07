@@ -4,6 +4,11 @@ use std::thread::JoinHandle;
 
 use super::super::{read_frame, write_frame, Deadline};
 use super::*;
+use crate::provider_admission::test_support::{admitted_execution, ProviderDefect, StagedLimits};
+use crate::selector::installation::fixture::{
+    admitted_state_with_limits, ddi_fixture, ddi_salt, ImageSigning, ProviderFixture, SyscallPolicy,
+};
+use crate::selector::InstallationError;
 use crate::selector_transport_test_fixture::{
     authenticated_transport_fixture, derived_nonce, TransportAdmissionFixture,
 };
@@ -1149,4 +1154,139 @@ fn a_readable_output_is_reported_with_its_length_and_digest() -> TestResult {
         Some(format!("output\t6\t{}", digest_hex(b"output")).as_str())
     );
     Ok(())
+}
+
+fn revocation_served(
+    revocation: &ProviderRevocation,
+    answer: Option<Vec<u8>>,
+) -> TestResult<Served> {
+    let (context, update) = (
+        revocation.context_bytes().to_vec(),
+        revocation.update_bytes().to_vec(),
+    );
+    serve(move |listener| {
+        let deadline = deadline()?;
+        let mut stream = accept(&listener)?;
+        for expected in [&context, &update] {
+            let frame = read_frame(&mut stream, &deadline)
+                .map_err(|error| format!("{error:?}"))?
+                .ok_or("frame missing")?;
+            if &frame != expected {
+                return Err("unexpected revocation frame".to_owned());
+            }
+        }
+        drain(&mut stream, &deadline)?;
+        if let Some(answer) = answer {
+            send(&mut stream, &answer, &deadline)?;
+        }
+        finish(&stream)
+    })
+}
+
+#[test]
+fn a_revocation_is_acknowledged_for_exactly_the_attempts_it_names() -> TestResult {
+    let (_, admitted) = admitted_execution().map_err(|error| error.to_string())?;
+    let attempt = [7; 16];
+    let revocation = ProviderRevocation::of_provider(&admitted, &[attempt])?;
+    assert_eq!(revocation.required_attempts(), [attempt]);
+    for (reported, expected) in [
+        (vec![attempt], Ok(vec![attempt])),
+        (Vec::new(), Err(GuestRevocationError::Rejected)),
+    ] {
+        let answer = revocation.acknowledgement(&reported)?;
+        let served = revocation_served(&revocation, Some(answer))?;
+        let result = served
+            .client
+            .revoke(admitted.provider(), &revocation, Duration::from_secs(2));
+        assert_eq!(result, expected);
+        join(served)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_provider_that_gives_no_acknowledgement_leaves_the_revocation_unreachable() -> TestResult {
+    let (_, admitted) = admitted_execution().map_err(|error| error.to_string())?;
+    let revocation = ProviderRevocation::of_provider(&admitted, &[[7; 16]])?;
+    let served = revocation_served(&revocation, None)?;
+    let result = served
+        .client
+        .revoke(admitted.provider(), &revocation, Duration::from_secs(2));
+    assert_eq!(
+        result,
+        Err(GuestRevocationError::Unreachable(
+            SelectorBoundaryError::SelectorUnavailable
+        ))
+    );
+    join(served)
+}
+
+#[test]
+fn a_revocation_refuses_a_malformed_attempt_set_and_a_garbled_answer() -> TestResult {
+    let (_, admitted) = admitted_execution().map_err(|error| error.to_string())?;
+    let revocation = ProviderRevocation::of_provider(&admitted, &[[7; 16]])?;
+    assert!(ProviderRevocation::of_provider(&admitted, &[[7; 16], [7; 16]]).is_err());
+    let answer = revocation.acknowledgement(&[[7; 16]])?;
+    let other = revocation.acknowledged_attempts(admitted.provider(), &answer[1..]);
+    assert!(other.is_err());
+    Ok(())
+}
+
+fn bootstrap_with(defect: ProviderDefect) -> TestResult<AuthenticatedSelectorBootstrap> {
+    let (image, partitions) = ddi_fixture("x86-64")?;
+    let state = admitted_state_with_limits(
+        &image,
+        b"adapter",
+        &partitions,
+        &ImageSigning::ddi("x86-64")?,
+        ddi_salt("x86-64")?,
+        &[],
+        ProviderFixture {
+            binary: b"provider",
+            limits: &StagedLimits::DEFAULT,
+            syscalls: SyscallPolicy::Fixture,
+            defect,
+        },
+    )?;
+    Ok(state.authenticate_bootstrap()?)
+}
+
+#[test]
+fn a_refused_admission_has_the_code_of_its_cause() -> TestResult {
+    assert_eq!(
+        admission_refusal(bootstrap_with(ProviderDefect::RevokedReviewer([9; 32]))?)?,
+        SandboxProviderErrorCode::TrustRevoked
+    );
+    assert_eq!(
+        admission_refusal(bootstrap_with(ProviderDefect::HostFeatureFailed)?)?,
+        SandboxProviderErrorCode::ProviderCapabilityMissing
+    );
+    assert!(matches!(
+        admission_refusal(bootstrap_with(ProviderDefect::None)?),
+        Err(GuestAdmissionError::Admitted)
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_admission_that_fails_for_another_reason_has_no_code() {
+    for failure in [
+        ProviderAdmissionFailure::Installation(InstallationError::Io),
+        ProviderAdmissionFailure::Admission(SandboxAdmissionError::PolicyMismatch),
+    ] {
+        let shown = failure.to_string();
+        assert!(matches!(
+            refusal_code(failure),
+            Err(GuestAdmissionError::Unclassified(text)) if text == shown
+        ));
+    }
+    for revoked in [
+        SandboxAdmissionError::Revoked,
+        SandboxAdmissionError::Trust(SandboxTrustError::Revoked),
+    ] {
+        assert_eq!(
+            refusal_code(ProviderAdmissionFailure::Admission(revoked)).ok(),
+            Some(SandboxProviderErrorCode::TrustRevoked)
+        );
+    }
 }

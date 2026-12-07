@@ -22,14 +22,17 @@ use super::{
     ProviderTransportError, SelectedProviderEndpoint, UnfencedProviderRequest, ROOT_UID,
 };
 use crate::evaluator_protocol::EvaluationRequest;
+use crate::provider_admission::test_support::ProviderRevocation;
 use crate::root_selector::selected_image_and_launch;
 use crate::sandbox_provider_protocol::{
     AdmittedSandboxProvider, AuthenticatedCancellation, AuthenticatedReconciliation,
     PayloadDescriptor, ReconciliationEvidenceFields, SandboxAdmissionError, SandboxCancelRequest,
     SandboxProviderError, SandboxProviderErrorCode, SandboxProviderReceipt, SandboxProviderResult,
-    SandboxReconcileRequest, SelectorGrantCommitment,
+    SandboxReconcileRequest, SandboxTrustError, SelectorGrantCommitment,
 };
-use crate::selector::installation::authority::AdmittedSelectorProvider;
+use crate::selector::installation::authority::{
+    AdmittedSelectorProvider, AuthenticatedSelectorBootstrap, ProviderAdmissionFailure,
+};
 use crate::selector::SelectorBoundaryError;
 
 /// How long a guest execute waits, after one `SandboxUnavailable` refusal (SPE1 `11`), before it
@@ -308,6 +311,20 @@ pub trait GuestExchange {
         accepted_spy1_digest: Option<[u8; 32]>,
         timeout: Duration,
     ) -> Result<AuthenticatedCancellation, GuestControlError>;
+
+    /// Send one RCC1 and RCU1 on the control socket and authenticate the RCA1 that answers
+    /// them, as the selector does for a committed live update. The result is the attempt set
+    /// that the acknowledgement reports cancelled.
+    ///
+    /// # Errors
+    /// [`GuestRevocationError`] for an unreachable provider, or an answer that fails
+    /// authentication or does not bind `revocation`.
+    fn revoke(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        revocation: &ProviderRevocation,
+        timeout: Duration,
+    ) -> Result<Vec<[u8; 16]>, GuestRevocationError>;
 }
 
 impl GuestExchange for GuestProviderClient {
@@ -349,6 +366,26 @@ impl GuestExchange for GuestProviderClient {
         self.0
             .cancel(admitted, request, bytes, accepted_spy1_digest, timeout)
             .map_err(GuestControlError::from)
+    }
+
+    fn revoke(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        revocation: &ProviderRevocation,
+        timeout: Duration,
+    ) -> Result<Vec<[u8; 16]>, GuestRevocationError> {
+        self.0
+            .exchange_revocation(
+                revocation.context_bytes(),
+                revocation.update_bytes(),
+                timeout,
+            )
+            .map_err(GuestRevocationError::Unreachable)
+            .and_then(|answer| {
+                revocation
+                    .acknowledged_attempts(admitted, &answer)
+                    .map_err(|_| GuestRevocationError::Rejected)
+            })
     }
 }
 
@@ -809,6 +846,59 @@ pub enum GuestControlError {
     /// The answer failed authentication or contradicted the selector.
     #[error("provider control answer was rejected: {0}")]
     Rejected(SandboxAdmissionError),
+}
+
+/// Why one revocation produced no authenticated acknowledgement.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum GuestRevocationError {
+    /// The provider could not be reached or framed its answer incorrectly.
+    #[error("provider revocation exchange failed: {0}")]
+    Unreachable(SelectorBoundaryError),
+    /// The answer failed authentication or does not bind the revocation.
+    #[error("provider revocation answer was rejected")]
+    Rejected,
+}
+
+/// Why the admission of an installed provider is no refusal that a conformance case witnesses.
+#[derive(Debug, thiserror::Error)]
+pub enum GuestAdmissionError {
+    /// The provider was admitted.
+    #[error("the provider was admitted")]
+    Admitted,
+    /// The admission failed for a reason that no SPE1 code names.
+    #[error("the provider admission failed without a matching refusal code: {0}")]
+    Unclassified(String),
+}
+
+/// The SPE1 code that matches why the selected provider's admission is refused.
+///
+/// A revoked signer or artifact is `TrustRevoked`, and a required host feature that is absent or
+/// failed is `ProviderCapabilityMissing`.
+///
+/// # Errors
+/// [`GuestAdmissionError`] when the provider is admitted or refused for another reason.
+pub fn admission_refusal(
+    bootstrap: AuthenticatedSelectorBootstrap,
+) -> Result<SandboxProviderErrorCode, GuestAdmissionError> {
+    match bootstrap.admit_provider_classified() {
+        Ok(_) => Err(GuestAdmissionError::Admitted),
+        Err(failure) => refusal_code(failure),
+    }
+}
+
+fn refusal_code(
+    failure: ProviderAdmissionFailure,
+) -> Result<SandboxProviderErrorCode, GuestAdmissionError> {
+    match failure {
+        ProviderAdmissionFailure::Admission(
+            SandboxAdmissionError::Revoked
+            | SandboxAdmissionError::Trust(SandboxTrustError::Revoked),
+        ) => Ok(SandboxProviderErrorCode::TrustRevoked),
+        ProviderAdmissionFailure::Admission(SandboxAdmissionError::HostCapabilityMismatch) => {
+            Ok(SandboxProviderErrorCode::ProviderCapabilityMissing)
+        }
+        other => Err(GuestAdmissionError::Unclassified(other.to_string())),
+    }
 }
 
 impl From<ProviderControlError> for GuestControlError {

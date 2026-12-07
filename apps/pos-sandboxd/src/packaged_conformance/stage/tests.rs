@@ -3,8 +3,11 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStringExt as _;
 
+use pos_reference::provider_admission::test_support::ProviderDefect;
+
 use super::{
-    export_files, guest_limits, run_stage, write_export, StageCase, GUEST_BOUNDS, GUEST_LIMITS,
+    export_files, guest_limits, run_stage, write_export, DefectOption, StageCase, GUEST_BOUNDS,
+    GUEST_LIMITS,
 };
 use crate::packaged_conformance::{
     describe, release, run_mode, ConformanceError, Mode, SynchronousMode,
@@ -203,12 +206,93 @@ fn an_image_that_is_not_a_ddi_is_refused_before_anything_is_staged() -> TestResu
         provider_binary: binary,
         export: directory.path().to_owned(),
         cpu_quota: 1_000_000,
+        defect: DefectOption::None,
     };
     let refused = case.stage();
     assert!(
         matches!(&refused, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
         "{refused:?}"
     );
+    let defective = StageCase {
+        defect: DefectOption::HostFeatureFailed,
+        ..case
+    };
+    let refused = defective.stage();
+    assert!(
+        matches!(&refused, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_case_selects_the_defect_of_its_installation_before_the_adapter_arguments() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("file");
+    std::fs::write(&file, "bytes")?;
+    let arguments = |extra: &[&str]| {
+        let mut arguments = vec![
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "CN: 01".into(),
+            file.clone().into_os_string(),
+            file.clone().into_os_string(),
+            "runtime.key".into(),
+            "/provider/binary".into(),
+            "/export/directory".into(),
+        ];
+        arguments.extend(
+            ["67108864", "64", "30000", "1048576", "16777216"]
+                .iter()
+                .chain(extra)
+                .map(OsString::from),
+        );
+        arguments
+    };
+    let plain = StageCase::from_arguments(&arguments(&["honest"]))?;
+    assert_eq!(plain.defect, DefectOption::None);
+    let failed = StageCase::from_arguments(&arguments(&[
+        "--cpu-quota=500000",
+        "--host-feature-failed",
+        "honest",
+    ]))?;
+    assert_eq!(failed.defect, DefectOption::HostFeatureFailed);
+    assert_eq!(failed.cpu_quota, 500_000);
+    assert_eq!(failed.adapter_arguments, ["honest"]);
+    let revoked =
+        StageCase::from_arguments(&arguments(&["--revoked-reviewer-key=/key", "honest"]))?;
+    assert_eq!(revoked.defect, DefectOption::RevokedReviewer("/key".into()));
+    assert_eq!(revoked.adapter_arguments, ["honest"]);
+    let mut not_text = arguments(&["--host-feature-failed"]);
+    not_text[13] = OsString::from_vec(vec![0xff]);
+    assert!(matches!(
+        StageCase::from_arguments(&not_text),
+        Err(ConformanceError::StageUsage)
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_defect_resolves_with_the_reviewer_seed_from_its_key_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let key = directory.path().join("reviewer.key");
+    std::fs::write(&key, format!("{}\n", "09".repeat(32)))?;
+    assert_eq!(DefectOption::None.resolve()?, ProviderDefect::None);
+    assert_eq!(
+        DefectOption::HostFeatureFailed.resolve()?,
+        ProviderDefect::HostFeatureFailed
+    );
+    assert_eq!(
+        DefectOption::RevokedReviewer(key.clone()).resolve()?,
+        ProviderDefect::RevokedReviewer([9; 32])
+    );
+    std::fs::write(&key, "not a seed")?;
+    assert!(matches!(
+        DefectOption::RevokedReviewer(key).resolve(),
+        Err(ConformanceError::Stage(_))
+    ));
+    let missing = DefectOption::RevokedReviewer(directory.path().join("missing"));
+    assert!(matches!(missing.resolve(), Err(ConformanceError::Io(_))));
     Ok(())
 }
 
