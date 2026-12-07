@@ -2,7 +2,7 @@
 //! §4.4 and §4.6, R10 §4.8).
 //!
 //! [`EndedAttempt::records`] assembles, only from what the lifecycle
-//! retained of the attempt, its RQE1, KOE1 and TME1:
+//! retained of the attempt, its RQE1, KOE1 and TME2:
 //!
 //! * RQE1 is the verified start's (status 0), the rejected or unobtainable
 //!   readback of a start that was not verified (2 or 3), or `NotRequested`
@@ -10,13 +10,13 @@
 //! * KOE1 is the observation frozen after `ReadyV1` (0), `ObservationFailed`
 //!   when `ReadyV1` was accepted and no observation made (2), or
 //!   `NotReached` (1); it binds the RQE1 digest;
-//! * TME1 records how far the attempt got, its unit, its cgroup snapshots,
+//! * TME2 records how far the attempt got, its unit, its cgroup snapshots,
 //!   its result, ending and barrier failure, its transfers and capture, the
 //!   admission ledger, `/work`, the watchdog deadline, the cancellation and
 //!   the cleanup, then the contradiction and terminal code that the shared
 //!   [`TerminationFacts::classify`] selects from exactly those records.
 //!
-//! Nothing here signs anything. A time TME1 requires that the monotonic
+//! Nothing here signs anything. A time TME2 requires that the monotonic
 //! clock could not report is a provider fault (owner reading G2, Redmine
 //! #443 journal 22723): no record is made, and the caller emits no response.
 //!

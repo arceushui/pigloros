@@ -24,10 +24,11 @@
 //!    input is fed to the adapter's stdin and its stdout captured (R10 §4.5
 //!    and §4.6), until the attempt's ending stops both;
 //! 6. a Local proxy serves FD 3 until the channel ends or the attempt
-//!    watchdog closes it, and the unit is observed until its cgroup is empty
-//!    or the broker's escalation deadline `D + G` passes, which kills the unit;
-//!    systemd's `RuntimeMaxUSec` has stopped it at `D` already. A proxy
-//!    protocol failure kills the unit at once and keeps the evidence.
+//!    watchdog closes it, and the terminal-hold owner waits for the stop-post
+//!    helper to capture and retire the terminal cgroup snapshot under the
+//!    attempt's `CleanupBudget`, issuing main-process SIGKILL at `D` if the
+//!    main process is still running. A proxy protocol failure kills the unit
+//!    at once and keeps the evidence.
 //!
 //! Cancellation ([`AttemptCancel`]) is observed from step 5 on: before the
 //! release it kills the unit and fails with [`ExecuteError::Cancelled`]; after

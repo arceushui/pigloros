@@ -202,12 +202,19 @@ fn tme2_binds_the_runtime_timeout_observations_in_ordinal_28() -> TestResult {
             Value::Bool(false),
         ]),
     ]);
+    let mut wrong_magic = expected.clone();
+    wrong_magic[0] = text("TME1");
+    let wrong_magic = super::oracle::seal("TME1", wrong_magic)?;
     let expected = super::oracle::seal("TME2", expected)?;
     assert_eq!(record.canonical_bytes(), expected.as_slice());
     assert_eq!(record.runtime_timeout(), Some(proof));
     assert_eq!(TerminationEvidence::from_canonical_cbor(&expected)?, record);
     assert_eq!(
         TerminationEvidence::from_canonical_cbor(&unhex(TME1_A)?),
+        Err(ProtocolError::InvalidEncoding)
+    );
+    assert_eq!(
+        TerminationEvidence::from_canonical_cbor(&wrong_magic),
         Err(ProtocolError::UnsupportedVersion)
     );
     for short in [vec![], vec![text("TME2")]] {
@@ -554,7 +561,7 @@ fn tme2_vectors_decode_and_encode_byte_for_byte() -> TestResult {
     ] {
         assert_eq!(
             TerminationEvidence::from_canonical_cbor(&unhex(vector)?),
-            Err(ProtocolError::UnsupportedVersion)
+            Err(ProtocolError::InvalidEncoding)
         );
         let bytes = tme2_from_vector(vector)?;
         let decoded = TerminationEvidence::from_canonical_cbor(&bytes)?;
