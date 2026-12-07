@@ -637,7 +637,7 @@ fn run_signed(
             job,
             &mut input,
             wait,
-            |process, _, _| process.signal_qualification_kill().map_err(refused),
+            |process, _, _, _| process.signal_qualification_kill().map_err(refused),
         )
         .map(|(execution, (), _)| execution),
         SignedCase::Run => client

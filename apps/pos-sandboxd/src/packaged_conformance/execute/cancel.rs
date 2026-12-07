@@ -1,7 +1,7 @@
 //! Cancel the exact running adapter witnessed by the guest selector.
 
 use std::io::Cursor;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pos_reference::provider_transport::guest::{
@@ -36,8 +36,14 @@ pub(super) fn execute(
         job,
         input,
         wait,
-        |_, attempt_id, agr1_digest| {
-            cancel_by(Instant::now(), client, admitted, attempt_id, agr1_digest)
+        |_, attempt_id, agr1_digest, exchanged| {
+            cancel_by(
+                Instant::now(),
+                exchanged,
+                client,
+                admitted,
+                (attempt_id, agr1_digest),
+            )
         },
     )
     .and_then(bound)
@@ -58,13 +64,13 @@ pub(super) fn execute_before_release(
         job,
         input,
         |_, _| Ok(()),
-        |(), attempt_id, agr1_digest| {
+        |(), attempt_id, agr1_digest, exchanged| {
             cancel_by(
                 Instant::now() + KNOWN_WINDOW,
+                exchanged,
                 client,
                 admitted,
-                attempt_id,
-                agr1_digest,
+                (attempt_id, agr1_digest),
             )
         },
     )
@@ -77,21 +83,32 @@ fn bound(
     check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id).map(|()| execution)
 }
 
+/// Whether a cancellation the provider did not recognise may be sent again: `deadline` has not
+/// passed and the exchange has not ended.
+fn may_retry(deadline: Instant, exchanged: &AtomicBool) -> bool {
+    [
+        Instant::now() < deadline,
+        !exchanged.load(Ordering::Acquire),
+    ]
+    .into_iter()
+    .all(std::convert::identity)
+}
+
 /// Send the cancellation, again with a fresh identity while the provider does not know the
-/// attempt yet and `deadline` has not passed.
+/// attempt yet and [`may_retry`] holds.
 fn cancel_by(
     deadline: Instant,
+    exchanged: &AtomicBool,
     client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
-    attempt_id: [u8; 16],
-    agr1_digest: [u8; 32],
+    (attempt_id, agr1_digest): ([u8; 16], [u8; 32]),
 ) -> Result<AuthenticatedCancellation, ConformanceError> {
     let mut tries = 0_u32;
     loop {
         let (request, bytes) = cancel_request(admitted, attempt_id, agr1_digest, tries)?;
         match client.cancel(admitted, &request, &bytes, None, CONTROL_WINDOW) {
             Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))
-                if Instant::now() < deadline =>
+                if may_retry(deadline, exchanged) =>
             {
                 std::thread::sleep(RETRY_PAUSE);
                 tries = tries.saturating_add(1);
@@ -438,10 +455,10 @@ pub(super) mod tests {
         ));
         let answered = cancel_by(
             Instant::now() + Duration::from_secs(30),
+            &AtomicBool::new(false),
             &fake,
             case.provider(),
-            ended.attempt,
-            GRANT,
+            (ended.attempt, GRANT),
         )?;
         assert_eq!(
             answered.response().result,
@@ -471,7 +488,16 @@ pub(super) mod tests {
             "the provider exchange could not be set up: {}",
             GuestControlError::Refused(GuestRefusal::UnknownAttempt)
         );
-        let given_up = |now| cancel_by(now, &never, case.provider(), ended.attempt, GRANT);
+        let exchanged = AtomicBool::new(false);
+        let given_up = |deadline| {
+            cancel_by(
+                deadline,
+                &exchanged,
+                &never,
+                case.provider(),
+                (ended.attempt, GRANT),
+            )
+        };
         assert_eq!(
             given_up(Instant::now())
                 .err()
@@ -480,20 +506,29 @@ pub(super) mod tests {
         );
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
         assert_eq!(
-            given_up(Instant::now() + Duration::from_millis(30))
+            given_up(Instant::now() + Duration::from_millis(200))
+                .err()
+                .map(|error| error.to_string()),
+            Some(unknown.clone())
+        );
+        assert!(calls.lock().map(|seen| seen.len()).unwrap_or_default() >= 3);
+        let before = calls.lock().map(|seen| seen.len()).unwrap_or_default();
+        exchanged.store(true, Ordering::Release);
+        assert_eq!(
+            given_up(Instant::now() + Duration::from_secs(30))
                 .err()
                 .map(|error| error.to_string()),
             Some(unknown)
         );
-        assert!(calls.lock().map(|seen| seen.len()).unwrap_or_default() > 2);
+        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(before + 1));
         let other = granting(ended.spy1)
             .cancelling(|_| Err(GuestControlError::Refused(GuestRefusal::Other)));
         assert!(cancel_by(
             Instant::now() + Duration::from_secs(30),
+            &AtomicBool::new(false),
             &other,
             case.provider(),
-            ended.attempt,
-            GRANT
+            (ended.attempt, GRANT)
         )
         .is_err());
         Ok(())
@@ -515,10 +550,10 @@ pub(super) mod tests {
         ));
         let failed = cancel_by(
             Instant::now(),
+            &AtomicBool::new(false),
             &fake,
             case.provider(),
-            ended.attempt,
-            [0; 32],
+            (ended.attempt, [0; 32]),
         );
         assert!(failed.is_err());
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(0));
