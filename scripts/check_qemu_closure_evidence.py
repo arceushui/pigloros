@@ -208,6 +208,7 @@ class ExecuteCase(NamedTuple):
 
 EXECUTE_CASES = {
     "pre-release-input": ExecuteCase("UnavailableAfterAdmission", "10", None),
+    "cpu-throttling": ExecuteCase("Completed", None, "Deactivated successfully."),
     "start": ExecuteCase("Completed", None, "Deactivated successfully."),
     "nonzero-exit": ExecuteCase("UnavailableAfterAdmission", "8", "Failed with result 'exit-code'."),
     "signal": ExecuteCase("UnavailableAfterAdmission", "8", "Failed with result 'signal'."),
@@ -549,7 +550,11 @@ class Evidence:
             raise EvidenceError("guest/daemon/ does not hold exactly the composed runtime cases")
         for name in DAEMON_CASES:
             found = {path.name for path in (daemon / name).iterdir()}
-            extra = {"provider-death": DAEMON_RECOVERY_FILES, "straggler": {"straggler-processes"}}.get(name, set())
+            extra = {
+                "provider-death": DAEMON_RECOVERY_FILES,
+                "straggler": {"straggler-processes"},
+                "cpu-throttling": {"cpu-max"},
+            }.get(name, set())
             if found not in (DAEMON_STAGE_FILES, DAEMON_STAGE_FILES | DAEMON_LEFTOVER_FILES,
                              DAEMON_STAGE_FILES | DAEMON_RUNTIME_FILES | extra):
                 raise EvidenceError(
@@ -1619,6 +1624,31 @@ def check_execute_bundle(evidence: Evidence, base: str, observations: dict,
     if service_result != JOURNAL_SERVICE_RESULTS.get(journal_result):
         raise EvidenceError(f"the TME2 service result {service_result} differs from the attempt unit's "
                             f"journal result {journal_result!r}")
+
+    if base == "guest/daemon/cpu-throttling":
+        check_cpu_throttling(evidence.line(f"{base}/cpu-max"), attempt_id.hex(), records["tme2"])
+
+
+def check_cpu_throttling(cpu_max: str, attempt_id: str, tme2: bytes) -> None:
+    from qemu_timeout_proof import TimeoutProofError, tme2_cpu_snapshots
+
+    try:
+        inode, baseline, terminal = tme2_cpu_snapshots(tme2)
+    except TimeoutProofError as error:
+        raise EvidenceError(f"invalid TME2 CPU snapshots: {error}") from error
+    reading = re.fullmatch(r"([^\t]+)\t([0-9]{1,20})\t([0-9]{1,20}) ([0-9]{1,20})", cpu_max)
+    if reading is None or reading[1] != f"pigloros-attempt-{attempt_id}.service":
+        raise EvidenceError("cpu.max readback does not identify the completed attempt")
+    observed_inode, quota, period = map(int, reading.groups()[1:])
+    if observed_inode != inode or not 1_000 <= period <= 1_000_000 or quota != period * 3 // 4:
+        raise EvidenceError("cpu.max readback differs from the staged 75% CPU quota or cgroup")
+
+    for name in (b"nr_throttled", b"throttled_usec"):
+        pattern = rb"^" + name + rb" ([0-9]{1,20})$"
+        before = re.findall(pattern, baseline, re.M)
+        after = re.findall(pattern, terminal, re.M)
+        if len(before) != 1 or len(after) != 1 or int(after[0]) <= int(before[0]):
+            raise EvidenceError(f"cpu.stat {name.decode('ascii')} did not increase during the attempt")
 
 
 def check_provider_death(evidence: Evidence, base: str, original_pid: str, log: str) -> dict:

@@ -181,3 +181,18 @@ def tme2_binding(record: bytes) -> tuple[bytes, int | None, bytes]:
     service = fields[13]
     result = None if service is None else _service(service, "settled service")[0]
     return _bytes(fields[2], 16, "TME2 attempt identity"), result, _bytes(digest, 32, "TME2 digest")
+
+def tme2_cpu_snapshots(record: bytes) -> tuple[int, bytes, bytes]:
+    """Read the cgroup inode and its baseline and terminal cpu.stat bytes."""
+    unsigned, _ = _array(_Cbor(record).read(), 2, "TME2")
+    fields = _array(unsigned, 29, "unsigned TME2")
+    before, _, before_sources = _array(fields[10], 3, "baseline snapshot")
+    after, _, after_sources = _array(fields[11], 3, "terminal snapshot")
+    if before != after:
+        raise TimeoutProofError("CPU snapshots identify different cgroups")
+    _, inode = _array(after, 2, "cgroup identity")
+    baseline = _array(before_sources, 4, "baseline sources")[3]
+    terminal = _array(after_sources, 4, "terminal sources")[3]
+    if not isinstance(baseline, bytes) or not isinstance(terminal, bytes):
+        raise TimeoutProofError("cpu.stat sources are not byte strings")
+    return _uint(inode, 1, MAX_U64, "cgroup inode"), baseline, terminal

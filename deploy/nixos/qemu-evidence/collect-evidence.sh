@@ -244,6 +244,22 @@ start_runtime() { # BINARY
     --property=StandardInput=null -- "$1" provider-runtime
 }
 
+# Capture one live kernel read and the identity used to bind it to the terminal bundle.
+record_cpu_quota() { # EXECUTE_PID DIRECTORY
+  local group inode quota
+  while kill -0 "$1" 2>/dev/null; do
+    for group in /sys/fs/cgroup/system.slice/pigloros-attempt-*.service; do
+      if inode="$(stat --format='%i' "${group}" 2>/dev/null)" &&
+         quota="$(cat "${group}/cpu.max" 2>/dev/null)" &&
+         [[ ${quota} =~ ^[0-9]+\ [0-9]+$ ]]; then
+        printf '%s\t%s\t%s\n' "${group##*/}" "${inode}" "${quota}" >"$2/cpu-max"
+        return
+      fi
+    done
+    sleep 0.05
+  done
+}
+
 # Stage the installation (the stager mode of the evidence driver), start the
 # composed runtime as the staged provider binary, record what the manager and
 # the kernel show of it, stop it, and unstage. The stop's outcome is read from
@@ -269,8 +285,17 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     daemon/provider-death) option=--provider-death ;;
   esac
   local execute_arguments=(execute "$2" "${main_pid}" "${option}")
-  timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
-    >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
+  if [[ $1 == daemon/cpu-throttling ]]; then
+    : >"$1/cpu-max"
+    timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
+      >"$1/execute-report" 2>"$1/execute-stderr" &
+    local execute_pid=$!
+    record_cpu_quota "${execute_pid}" "$1"
+    wait "${execute_pid}" || status=$?
+  else
+    timeout 240 pos-sandboxd-conformance "${execute_arguments[@]}" \
+      >"$1/execute-report" 2>"$1/execute-stderr" || status=$?
+  fi
   printf '%s\n' "${status}" >"$1/execute-status"
   attempt="$(awk -F '\t' '$1 == "attempt" && NF == 2 { print $2 }' "$1/execute-report")"
   if [[ ${status} == 0 && ${attempt} =~ ^[0-9a-f]{32}$ && -d ${qualification}/${attempt} ]]; then
@@ -846,6 +871,8 @@ mkdir daemon
 positive_description="$(cat "${images}/positive.description")"
 daemon_case pre-release-input "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
 daemon_case start "${images}/positive.raw" "${images}/positive.der" "${positive_description}" honest
+daemon_case cpu-throttling "${images}/positive.raw" "${images}/positive.der" "${positive_description}" \
+  --cpu-quota=750000 cpu-burn
 daemon_case nonzero-exit "${images}/positive.raw" "${images}/positive.der" "${positive_description}" adapter-crash
 daemon_case signal "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-watchdog
 daemon_case straggler "${images}/positive.raw" "${images}/positive.der" "${positive_description}" terminal-straggler

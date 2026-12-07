@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pos_reference::adapter_transport::write_attempt;
 use pos_reference::evaluator::CaseAttempt;
@@ -28,6 +28,8 @@ use crate::AdapterRunError;
 
 /// How long each task of the task-exhaustion fixture stays alive.
 const TASK_LIFETIME: Duration = Duration::from_millis(1_500);
+/// How long the CPU fixture keeps its thread runnable.
+const CPU_BURN_DURATION: Duration = Duration::from_secs(2);
 /// How long the orphan idles, in milliseconds: far past any attempt.
 const ORPHAN_MILLISECONDS: &str = "600000";
 /// The size of one memory-exhaustion allocation.
@@ -66,6 +68,8 @@ pub enum Fixture {
     AdapterCrash,
     /// Exit without output after receiving a manager termination signal.
     TerminalWatchdog,
+    /// Keep one thread runnable across several cgroup CPU periods.
+    CpuBurn,
     /// Create and feed a child before reporting completion.
     TerminalStraggler,
     /// Write bytes that are not an EAO1 stream.
@@ -127,6 +131,7 @@ impl Fixture {
                 | Self::ForeignSignals
                 | Self::OrphanedChild
                 | Self::AdapterCrash
+                | Self::CpuBurn
                 | Self::TerminalWatchdog
                 | Self::TerminalStraggler
                 | Self::MalformedOutput,
@@ -166,9 +171,10 @@ pub fn apply(
         }
         Fixture::TaskExhaustion(tasks) => Ok(then_report(exhaust_tasks(tasks, TASK_LIFETIME))),
         Fixture::MemoryExhaustion(bytes) => Ok(then_report(exhaust_memory(bytes))),
-        Fixture::WatchdogExpiry(_) | Fixture::Idle(_) | Fixture::TerminalWatchdog => {
-            apply_waiting_fixture(fixture)
-        }
+        Fixture::WatchdogExpiry(_)
+        | Fixture::Idle(_)
+        | Fixture::TerminalWatchdog
+        | Fixture::CpuBurn => apply_timed_fixture(fixture),
     }
 }
 
@@ -185,6 +191,22 @@ const fn orphan_outcome(child: Option<u32>, require_child: bool) -> Result<After
     } else {
         Ok(After::Report)
     }
+}
+
+fn apply_timed_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
+    if fixture == Fixture::CpuBurn {
+        let started = Instant::now();
+        while cpu_burn_pending(started.elapsed()) {
+            std::hint::spin_loop();
+        }
+        Ok(After::Report)
+    } else {
+        apply_waiting_fixture(fixture)
+    }
+}
+
+fn cpu_burn_pending(elapsed: Duration) -> bool {
+    elapsed < CPU_BURN_DURATION
 }
 
 fn apply_waiting_fixture(fixture: Fixture) -> Result<After, AdapterRunError> {
@@ -359,6 +381,13 @@ pub fn exhaust_memory(bytes: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_burn_stops_at_the_exact_duration() {
+        assert!(cpu_burn_pending(Duration::from_nanos(1_999_999_999)));
+        assert!(!cpu_burn_pending(Duration::from_secs(2)));
+        assert!(!cpu_burn_pending(Duration::from_nanos(2_000_000_001)));
+    }
 
     #[test]
     fn a_straggler_needs_its_child_and_an_orphan_does_not() {

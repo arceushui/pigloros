@@ -2,7 +2,7 @@
 //!
 //! `pos-sandboxd-conformance stage IMAGE CERTIFICATE_DER KEY_DESCRIPTION
 //! ADAPTER SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES
-//! TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [ADAPTER_ARGUMENT...]` stages
+//! TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [ADAPTER_ARGUMENT...]` stages
 //! the signed test installation around the caller's image, adapter and
 //! provider binary ([`StagedInstallation::stage_provider_execution_limited`])
 //! with the five ceilings the caller gives as the attempt's limits, so that
@@ -32,6 +32,10 @@ use super::{hold, report_line, ConformanceError, HOST_ARCHITECTURE};
 const CPU_LIMIT: usize = 3;
 /// ELM1 limit 6, `LimitFSIZE`: 16 MiB, in place of the default fixture's 2000 bytes.
 const FILE_SIZE_LIMIT: usize = 6;
+/// ELM1 limit 16, the control and transfer window used by the staged guest.
+const TRANSFER_WINDOW_LIMIT: usize = 16;
+/// TCG can take longer than the default fixture's two seconds to verify input.
+const GUEST_TRANSFER_WINDOW_MS: u64 = 5_000;
 
 /// The most each ceiling may be: 128 MiB of memory, 256 tasks, a 57.999 s attempt watchdog, 1 MiB of
 /// output and a 16 MiB work area. They are fixed upper bounds of the guest, not derived from the
@@ -46,22 +50,24 @@ const GUEST_BOUNDS: [u64; 5] = [
 ];
 
 /// The limits of the attempt that the guest runs for the five `ceilings` (memory, tasks, attempt
-/// watchdog in ms, output, work area), with one CPU and 16 MiB files, and the case's exchange
+/// watchdog in ms, output, work area), with the given CPU quota and 16 MiB files, and the case's exchange
 /// deadline of `StagedLimits::EXCHANGE_MS`. The default fixture's tiny limits (2000 bytes, 0.2 %
 /// of a CPU) kill or stall any real attempt.
-const fn guest_limits(ceilings: [u64; 5]) -> StagedLimits {
+const fn guest_limits(ceilings: [u64; 5], cpu_quota: u64) -> StagedLimits {
     let [memory, tasks, watchdog, output, work] = ceilings;
     let mut limits = StagedLimits::probing(memory, tasks, watchdog, output, work);
-    limits.broker[CPU_LIMIT] = 1_000_000;
-    limits.launch[CPU_LIMIT] = 1_000_000;
+    limits.broker[CPU_LIMIT] = cpu_quota;
+    limits.launch[CPU_LIMIT] = cpu_quota;
     limits.broker[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
     limits.launch[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
+    limits.broker[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
+    limits.launch[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
     limits
 }
 
 /// The limits at the most the guest stages.
 #[cfg(test)]
-const GUEST_LIMITS: StagedLimits = guest_limits(GUEST_BOUNDS);
+const GUEST_LIMITS: StagedLimits = guest_limits(GUEST_BOUNDS, 1_000_000);
 
 /// The five ceiling arguments, in the order of [`GUEST_BOUNDS`].
 fn ceilings(arguments: &[OsString; 5]) -> Result<[u64; 5], ConformanceError> {
@@ -100,6 +106,27 @@ fn ceiling(argument: &OsString, bound: u64) -> Result<u64, ConformanceError> {
     Ok(value)
 }
 
+/// Read the optional guest CPU quota before the adapter's arguments.
+fn split_cpu_quota(arguments: &[OsString]) -> Result<(u64, &[OsString]), ConformanceError> {
+    let option = arguments.split_first().and_then(|(first, rest)| {
+        first
+            .to_str()
+            .and_then(|text| text.strip_prefix("--cpu-quota="))
+            .map(|quota| (quota, rest))
+    });
+    match option {
+        Some((quota, rest)) => Ok((ceiling(&OsString::from(quota), 1_000_000)?, rest)),
+        None => Ok((1_000_000, arguments)),
+    }
+}
+
+/// Parse the staged quota and adapter arguments before reading fixture files.
+fn adapter_configuration(arguments: &[OsString]) -> Result<(u64, Vec<String>), ConformanceError> {
+    let (quota, rest) = split_cpu_quota(arguments)?;
+    let arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
+    Ok((quota, arguments))
+}
+
 /// One stager run's files, read from its arguments.
 #[derive(Debug)]
 struct StageCase {
@@ -109,6 +136,7 @@ struct StageCase {
     adapter: Vec<u8>,
     adapter_arguments: Vec<String>,
     ceilings: [u64; 5],
+    cpu_quota: u64,
     spi1: Vec<u8>,
     key_file_name: String,
     provider_binary: PathBuf,
@@ -118,7 +146,7 @@ struct StageCase {
 impl StageCase {
     /// Read `IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER SPI1
     /// KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS
-    /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [ADAPTER_ARGUMENT...]`.
+    /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [ADAPTER_ARGUMENT...]`.
     ///
     /// # Errors
     /// [`ConformanceError::StageUsage`] for fewer arguments, text
@@ -137,7 +165,7 @@ impl StageCase {
         // The text arguments first: a malformed one is a usage error before any I/O.
         let key_description = text(description)?;
         let key_file_name = text(name)?;
-        let adapter_arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
+        let (cpu_quota, adapter_arguments) = adapter_configuration(rest)?;
         let ceilings = ceilings(limits)?;
         let [image, certificate, adapter, spi1] = read_all([image, certificate, adapter, spi1])?;
         Ok(Self {
@@ -147,6 +175,7 @@ impl StageCase {
             adapter,
             adapter_arguments,
             ceilings,
+            cpu_quota,
             spi1,
             key_file_name,
             provider_binary: PathBuf::from(binary),
@@ -177,7 +206,7 @@ impl StageCase {
                 installation: &self.spi1,
                 key_file_name: &self.key_file_name,
             },
-            &guest_limits(self.ceilings),
+            &guest_limits(self.ceilings, self.cpu_quota),
         )
         .map_err(|error| ConformanceError::Stage(error.to_string()))
         .and_then(|staged| {
