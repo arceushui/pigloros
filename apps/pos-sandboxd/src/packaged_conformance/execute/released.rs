@@ -321,8 +321,10 @@ mod tests {
                 .await
                 .is_none()
         );
+        let other = std::env::current_exe()?.canonicalize()?;
+        let other = other.to_str().ok_or("invalid test executable path")?;
         assert_eq!(
-            handling_adapter(&MainProcess::open(pid)?, "/bin/true"),
+            handling_adapter(&MainProcess::open(pid)?, other),
             Some(false)
         );
         let started = Unit {
