@@ -914,10 +914,7 @@ impl ProviderTransport {
             .map_err(selector_unavailable)?;
         write_frame(&mut connected.stream, update_bytes, &deadline)
             .map_err(selector_unavailable)?;
-        connected
-            .stream
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(selector_unavailable)?;
+        connected.stream.shutdown(std::net::Shutdown::Write).ok();
         let response = read_frame(&mut connected.stream, &deadline)
             .map_err(selector_unavailable)?
             .ok_or(SelectorBoundaryError::SelectorUnavailable)?;
@@ -1989,6 +1986,26 @@ mod tests {
             let failed = transport.exchange_revocation(b"rcc1", b"rcu1", Duration::from_secs(1));
             assert_eq!(failed, Err(SelectorBoundaryError::SelectorUnavailable));
             provider.join().map_err(|_| "provider thread panicked")??;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_revocation_exchange_fails_on_an_unusable_frame_or_answer() -> TestResult {
+        let cases: [(&[u8], &[u8], bool); 3] = [
+            (b"", b"rcu1", false),
+            (b"rcc1", b"", false),
+            (b"rcc1", b"rcu1", true),
+        ];
+        for (context, update, garbled) in cases {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("control.sock");
+            let provider = revocation_provider(&path, garbled.then_some((b"", b"")))?;
+            let transport = ProviderTransport::from_path_for_test(&path)?;
+            let failed = transport.exchange_revocation(context, update, Duration::from_secs(1));
+            assert_eq!(failed, Err(SelectorBoundaryError::SelectorUnavailable));
+            drop(provider);
         }
         Ok(())
     }

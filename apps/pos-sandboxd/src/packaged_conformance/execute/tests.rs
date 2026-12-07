@@ -190,7 +190,9 @@ mod host {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
-    use pos_reference::provider_admission::test_support::admitted_execution;
+    use pos_reference::provider_admission::test_support::{
+        admitted_execution, bootstrap_with_defect, ProviderDefect,
+    };
     use pos_reference::provider_transport::guest::{GuestExecuteError, GuestWaitError};
     use pos_reference::sandbox_provider_protocol::{
         AuthenticatedCancellation, SandboxCancelResponse, SandboxCancellationResult,
@@ -585,6 +587,26 @@ mod host {
             );
             assert!(host.controls().is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_refusal_of_an_installation_is_the_code_of_its_defect() -> TestResult {
+        for (defect, code) in [
+            (
+                ProviderDefect::RevokedReviewer([9; 32]),
+                SandboxProviderErrorCode::TrustRevoked,
+            ),
+            (
+                ProviderDefect::HostFeatureFailed,
+                SandboxProviderErrorCode::ProviderCapabilityMissing,
+            ),
+        ] {
+            let refused = super::super::refusal_of(bootstrap_with_defect(defect)?);
+            assert_eq!(refused.ok(), Some(code));
+        }
+        let admitted = super::super::refusal_of(bootstrap_with_defect(ProviderDefect::None)?);
+        assert!(admitted.is_err());
         Ok(())
     }
 
