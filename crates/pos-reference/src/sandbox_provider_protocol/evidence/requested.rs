@@ -36,7 +36,6 @@ const LAUNCHER_PATH: &str = "/.pigloros/release-launcher";
 const HOLD_MODE: &str = "terminal-hold";
 /// The terminal-hold stop-phase timeout in microseconds.
 pub const TERMINAL_STOP_TIMEOUT_USEC: u64 = STOP_TIMEOUT_NS / 1_000;
-const STOP_TIMEOUT_USEC: u64 = TERMINAL_STOP_TIMEOUT_USEC;
 const SYSTEM_CALL_ERROR_NUMBER: &str = "SystemCallErrorNumber";
 const KILL_SIGNAL: &str = "KillSignal";
 const SIGKILL: i32 = 9;
@@ -559,7 +558,7 @@ fn holds_stop_post_helper(properties: &[DbusProperty]) -> bool {
 }
 
 fn holds_stop_limits(properties: &[DbusProperty]) -> bool {
-    property_value(properties, STOP_TIMEOUT) == Some(&DbusValue::U64(STOP_TIMEOUT_USEC))
+    property_value(properties, STOP_TIMEOUT) == Some(&DbusValue::U64(TERMINAL_STOP_TIMEOUT_USEC))
         && property_value(properties, SYSTEM_CALL_ERROR_NUMBER) == Some(&DbusValue::I32(1))
         && property_value(properties, KILL_SIGNAL) == Some(&DbusValue::I32(SIGKILL))
 }

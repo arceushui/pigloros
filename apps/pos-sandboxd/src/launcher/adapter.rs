@@ -10,9 +10,10 @@ use std::{
 };
 
 use pos_reference::sandbox_provider_protocol::{blake3_digest_of, FdIdentity};
-use rustix::fs::{openat, statx, AtFlags, Mode, OFlags, StatxFlags};
+use rustix::fs::{openat, Mode, OFlags};
 
 use super::error::{AdapterFault, LauncherError};
+use super::process_identity::descriptor_identity;
 
 /// The ELF header bytes needed to classify an executable.
 pub(super) const ELF_HEADER_BYTES: usize = 20;
@@ -38,7 +39,6 @@ const DIRECTORY_FLAGS: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
-const MOUNT_ID_REQUEST: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::MNT_ID);
 
 /// An executable held open, with the digest and identity `ReadyV1` binds.
 #[derive(Debug)]
@@ -120,16 +120,11 @@ fn check_adapter(file: &File) -> Result<(), AdapterFault> {
 /// Hold the launcher's own executable image.
 pub(super) fn hold(file: File) -> Result<HeldExecutable, LauncherError> {
     let digest = blake3_digest_of(&file).map_err(|_| LauncherError::Identity)?;
-    statx(&file, "", AtFlags::EMPTY_PATH, MOUNT_ID_REQUEST)
-        .ok()
-        .filter(|stat| StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID))
-        .map(|stat| HeldExecutable {
+    descriptor_identity(&file)
+        .map(|identity| HeldExecutable {
             file,
             digest,
-            identity: FdIdentity {
-                mount_id: stat.stx_mnt_id,
-                inode: stat.stx_ino,
-            },
+            identity,
         })
         .ok_or(LauncherError::Identity)
 }

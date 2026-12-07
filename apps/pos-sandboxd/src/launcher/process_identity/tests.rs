@@ -63,9 +63,9 @@ const B: FdIdentity = FdIdentity {
 };
 
 #[test]
-fn an_identity_needs_the_mount_id_in_the_statx_mask() {
+fn an_identity_needs_both_mount_id_and_inode_in_the_statx_mask() {
     let mount = rustix::fs::StatxFlags::MNT_ID.bits();
-    assert_eq!(identity_of_stat(mount, 8, 100), Some(A));
+    assert_eq!(identity_of_stat(mount, 8, 100), None);
     assert_eq!(
         identity_of_stat(mount | rustix::fs::StatxFlags::INO.bits(), 8, 100),
         Some(A)

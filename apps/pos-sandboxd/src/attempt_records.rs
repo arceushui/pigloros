@@ -560,7 +560,7 @@ fn snapshots(
     if released && (baseline.is_none() || terminal.is_none()) {
         return Err(EvidenceFault::Unrepresentable);
     }
-    Ok(if released || (baseline.is_some() && terminal.is_some()) {
+    Ok(if baseline.is_some() && terminal.is_some() {
         (baseline, terminal)
     } else {
         (None, None)
