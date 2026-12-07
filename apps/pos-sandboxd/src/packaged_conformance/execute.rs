@@ -339,13 +339,25 @@ fn run_with<Host: Environment>(
     match case.action {
         None => run_historical(host, case, report),
         Some(ExecuteAction::Control(control)) => run_control(host, case, control, report),
-        Some(ExecuteAction::Qualified(action)) if qualified => {
-            QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
+        Some(ExecuteAction::Qualified(action)) => {
+            run_qualified(host, qualified, case, action, report)
         }
-        Some(ExecuteAction::Qualified(_)) => Err(refused(
-            "the selected case requires the qualified evidence profile",
-        )),
     }
+}
+
+fn run_qualified<Host: Environment>(
+    host: &Host,
+    qualified: bool,
+    case: ExecuteCase,
+    action: QualifiedAction,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    if !qualified {
+        return Err(refused(
+            "the selected case requires the qualified evidence profile",
+        ));
+    }
+    QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
 }
 
 fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
