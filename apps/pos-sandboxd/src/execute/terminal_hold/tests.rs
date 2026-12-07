@@ -1109,7 +1109,7 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
         watchdog_kill,
     } = decision;
     let (capture, capture_cutoff) = capture?;
-    assert_eq!(watchdog_kill, Some(true));
+    assert!(watchdog_kill);
     let running = running.ok_or("the release-time running witness was lost")?;
     assert_eq!(running.started_at, release_witness.started_at);
     assert_eq!(running.checked_at, release_witness.checked_at);
@@ -1617,39 +1617,6 @@ fn only_a_protocol_failure_kill_that_was_not_acknowledged_is_unacknowledged() {
         acknowledged: false
     }
     .unacknowledged());
-    assert_eq!(
-        MainProcessKill::NotRequested.ending(false, Some(false)),
-        AttemptEnding::WatchdogKillFailed
-    );
-    assert_eq!(
-        MainProcessKill::ProtocolFailure {
-            acknowledged: false
-        }
-        .ending(false, None),
-        AttemptEnding::ProtocolFailureKillFailed
-    );
-}
-
-#[test]
-fn a_hold_ends_cleanly_unless_a_kill_went_unacknowledged_or_the_watchdog_kill_failed() {
-    let kills = [
-        (MainProcessKill::NotRequested, true),
-        (
-            MainProcessKill::ProtocolFailure { acknowledged: true },
-            true,
-        ),
-        (
-            MainProcessKill::ProtocolFailure {
-                acknowledged: false,
-            },
-            false,
-        ),
-    ];
-    for (kill, kill_is_clean) in kills {
-        assert_eq!(ended_cleanly(kill, None), kill_is_clean);
-        assert_eq!(ended_cleanly(kill, Some(true)), kill_is_clean);
-        assert!(!ended_cleanly(kill, Some(false)));
-    }
 }
 
 #[tokio::test]

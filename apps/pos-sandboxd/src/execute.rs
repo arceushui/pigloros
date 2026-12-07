@@ -1414,15 +1414,12 @@ async fn finish_unacknowledged_kill<H>(
     host: &H,
     unit: &TransientServiceUnitName,
     cgroup: Option<&mut H::Cgroup>,
-    killed: bool,
     call: Duration,
 ) where
     H: UnitHost + Sync,
 {
-    if !killed {
-        let held = held_process(host, unit, Instant::now() + call).await;
-        finish_kill(host, unit, cgroup, held, call).await;
-    }
+    let held = held_process(host, unit, Instant::now() + call).await;
+    finish_kill(host, unit, cgroup, held, call).await;
 }
 
 /// SIGKILL the unit, kill its cgroup when bound, then stop its job, each host

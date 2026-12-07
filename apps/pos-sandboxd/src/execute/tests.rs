@@ -1262,7 +1262,7 @@ async fn faulted(
 async fn a_unit_that_fails_to_start_is_killed() -> TestResult {
     let (scenario, failed) = faulted(&[Fault::Start]).await?;
     // The requested properties and the host's observation travel with the
-    // failure (TME1 `start-job-result`, RQE1 status 3).
+    // failure (TME2 `start-job-result`, RQE1 status 3).
     let start = failed
         .error
         .unverified_start()
@@ -1808,6 +1808,47 @@ async fn a_setup_that_could_not_be_removed_is_reported_beside_its_launch_failure
         failed.error.launch_failure(),
         Some(pos_reference::sandbox_provider_protocol::LaunchFailure::NetworkSetupFailed)
     );
+    assert!(failed.network_removal.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_removal_attaches_network_removal_to_ok_and_err_results() -> TestResult {
+    let mut scenario = Scenario::new()?;
+    let released = scenario.air_gapped().await??;
+    let (ended, on_end) = watch::channel(Some(true));
+    let adapter = released.channels.run(on_end).await;
+    drop(ended);
+    let execution = AttemptExecution {
+        network_removal: None,
+        attempt_id: released.active.attempt_id(),
+        started: released.started,
+        cgroup: released.cgroup,
+        ending: AttemptEnding::CgroupEmpty,
+        network: NetworkEvidence::None,
+        evidence: released.evidence,
+        adapter,
+    };
+    let report = RemovalReport::default();
+    report.record(NetworkRemovalFailure::new("removal failed"));
+    let updated = with_removal(Ok(execution), &report).map_err(|failed| failed.error)?;
+    assert!(updated.network_removal.is_some());
+
+    let report = RemovalReport::default();
+    report.record(NetworkRemovalFailure::new("removal failed"));
+    let failed = with_removal::<String, FakeCgroup, u64>(
+        Err(ExecuteFailure {
+            network_removal: None,
+            error: ExecuteError::ModeMismatch,
+            unit: UnitState::NotStarted,
+            cgroup: None,
+            evidence: None,
+            started: None,
+        }),
+        &report,
+    )
+    .err()
+    .ok_or("expected Err")?;
     assert!(failed.network_removal.is_some());
     Ok(())
 }

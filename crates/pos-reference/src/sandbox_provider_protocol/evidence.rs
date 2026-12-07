@@ -341,12 +341,11 @@ impl AttemptEvidence {
     /// holds. `previous` is the verified evidence whose termination the new
     /// record succeeds, if it is a successor (R9 §4.7).
     ///
-    /// The rules are R9 §6 rules 4, 5 and 9, R17 §6.3, and the parts of rules
-    /// 2, 6 and 7 that the records, the grant and ELM1 decide: the KOE1
-    /// bindings to RQE1, `ReadyV1` and the runtime; every attempt and grant
-    /// binding; the nullability that follows the mode and ELM1; the admission
-    /// ledger and the output ceiling; the recomputed contradiction and terminal
-    /// code; and the successor copy rule.
+    /// The rules check the KOE1 bindings to RQE1, `ReadyV1` and the runtime;
+    /// every attempt and grant binding; the nullability that follows the mode
+    /// and ELM1; the terminal-hold configuration and runtime-timeout proof
+    /// invariants; the admission ledger and the output ceiling; the recomputed
+    /// contradiction and terminal code; and the successor copy rule.
     ///
     /// # Errors
     /// `InconsistentFields` when any rule fails.

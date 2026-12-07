@@ -1071,8 +1071,7 @@ impl crate::RetainedResponse {
             .with_bytes(&grant.bytes);
         let public = signing_key().verifying_key();
         let key = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
-        let observed = KernelObservation::fixture(INVOCATION);
-        let namespaces = crate::ProviderNamespaces::for_test(*observed.provider_namespaces());
+        let namespaces = crate::test_fixtures::provider_namespaces();
         let end = |grant| {
             let transfer = TransferRecord {
                 accepted_bytes: 0,

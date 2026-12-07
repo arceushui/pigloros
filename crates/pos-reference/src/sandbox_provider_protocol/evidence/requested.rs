@@ -298,10 +298,10 @@ impl RequestedConfigurationEvidenceFields {
         decoded.validate().map(|()| decoded)
     }
 
-    /// The status decides which lists exist; a readback carries the R9 §4.3
-    /// value code of each property, and a verified one exactly the requested
-    /// names and `RootImagePolicy`, with the R10 §4.3 value of every stdio
-    /// property and the R17 §3.3 terminal-hold properties.
+    /// The status decides which lists exist; a readback carries the expected
+    /// value code of each property, and a verified one carries exactly the
+    /// requested names and `RootImagePolicy`, with verified stdio and
+    /// terminal-hold properties.
     fn validate(&self) -> Result<()> {
         use RequestedConfigurationStatus as Status;
         match (self.status, &self.requested, &self.readback) {
@@ -329,7 +329,7 @@ pub struct RequestedConfigurationEvidence {
 }
 
 impl RequestedConfigurationEvidence {
-    /// Encode and seal `fields` for the single R17 terminal-hold profile.
+    /// Encode and seal `fields` for the single terminal-hold evidence profile.
     ///
     /// # Errors
     /// Rejects invalid fields, a property outside the submission table, or a
@@ -341,8 +341,8 @@ impl RequestedConfigurationEvidence {
     /// Decode and validate exact canonical RQE1 bytes.
     ///
     /// # Errors
-    /// A closed protocol error for every R9 §6 and R17 §3.3 rule the record
-    /// alone decides.
+    /// A closed protocol error for every validation rule the record alone
+    /// decides.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         open(
             bytes,
@@ -467,7 +467,7 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
 }
 
 /// Only names and signatures in the submission table may be encoded, together
-/// with the exact R17 §3.3 terminal-hold properties.
+/// with the exact terminal-hold properties.
 fn requested_with_hold(requested: &[DbusProperty]) -> bool {
     contains_terminal_hold(requested) && requested_codes_match(requested)
 }
@@ -546,9 +546,9 @@ fn readback_complete(requested: &[DbusProperty], readback: &[DbusProperty]) -> b
     expected == actual
 }
 
-/// A verified readback carries the R9 §4.3, R10 §4.3 and R17 §3.3 value code
-/// of each property, exactly the requested names and `RootImagePolicy`, the
-/// R10 §4.3 value of every stdio property, and the terminal-hold properties.
+/// A verified readback carries the expected value code of each property,
+/// exactly the requested names and `RootImagePolicy`, verified stdio
+/// properties, and the terminal-hold properties.
 fn readback_with_hold(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
     readback_verified(requested, readback) && contains_terminal_hold(readback)
 }

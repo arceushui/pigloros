@@ -46,7 +46,7 @@ pub(super) struct TerminalCaptureDecision {
     pub(super) deadlines: TerminalDeadlines,
     pub(super) capture: Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError>,
     pub(super) running: Option<RunningTimeoutWitness>,
-    pub(super) watchdog_kill: Option<bool>,
+    pub(super) watchdog_kill: bool,
 }
 
 struct TerminalRunWitness {
@@ -59,7 +59,7 @@ type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Default)]
 struct HelperWait {
     schedule: Option<TerminalDeadlines>,
-    watchdog_kill: Option<bool>,
+    watchdog_kill: bool,
     watchdog_enforced: bool,
     stop_requested: bool,
     pending_stop: Option<Pending<'static, ()>>,
@@ -98,7 +98,7 @@ struct CapturedTerminal {
     cutoff: Instant,
     deadlines: TerminalDeadlines,
     running: Option<RunningTimeoutWitness>,
-    watchdog_kill: Option<bool>,
+    watchdog_kill: bool,
 }
 
 struct AbortedHold {
@@ -128,7 +128,7 @@ struct SettledTerminalHold {
     network: NetworkEvidence,
     adapter: AdapterIo,
     main_process_kill: MainProcessKill,
-    watchdog_kill: Option<bool>,
+    watchdog_kill: bool,
 }
 
 struct TerminalNetworkControl {
@@ -154,22 +154,16 @@ impl MainProcessKill {
         )
     }
 
-    const fn ending(self, cancelled: bool, watchdog_kill: Option<bool>) -> AttemptEnding {
+    const fn ending(self, cancelled: bool, watchdog_kill: bool) -> AttemptEnding {
         if cancelled {
             return AttemptEnding::Cancelled {
-                watchdog: watchdog_kill,
+                watchdog: if watchdog_kill { Some(true) } else { None },
             };
         }
         match self {
-            Self::NotRequested => match watchdog_kill {
-                Some(true) => AttemptEnding::WatchdogKilled,
-                Some(false) => AttemptEnding::WatchdogKillFailed,
-                None => AttemptEnding::CgroupEmpty,
-            },
-            Self::ProtocolFailure { acknowledged: true } => AttemptEnding::ProtocolFailureKilled,
-            Self::ProtocolFailure {
-                acknowledged: false,
-            } => AttemptEnding::ProtocolFailureKillFailed,
+            Self::NotRequested if watchdog_kill => AttemptEnding::WatchdogKilled,
+            Self::NotRequested => AttemptEnding::CgroupEmpty,
+            Self::ProtocolFailure { .. } => AttemptEnding::ProtocolFailureKilled,
         }
     }
 }
@@ -435,10 +429,7 @@ impl SystemdTransientUnitTransport {
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
         prove_empty(cgroup, settle_by).await?;
         let network = joined_acknowledged_network(settle_by, &mut workers.network).await?;
-        workers.ended.send_replace(Some(ended_cleanly(
-            network.main_process_kill,
-            watchdog_kill,
-        )));
+        workers.ended.send_replace(Some(true));
         let witness = TerminalRunWitness {
             invocation_id: cgroup.invocation_id(),
             running_timeout: running,
@@ -462,7 +453,7 @@ impl SystemdTransientUnitTransport {
         capture: RetiredTerminalSnapshot,
         settle_by: Instant,
         network: TerminalNetworkResult,
-        watchdog_kill: Option<bool>,
+        watchdog_kill: bool,
         adapter: &mut tokio::task::JoinHandle<AdapterIo>,
     ) -> TerminalHoldOutcome {
         let unit = witness.invocation_id.map(|id| (started, id));
@@ -495,10 +486,6 @@ impl SystemdTransientUnitTransport {
                 watchdog_kill,
             })
     }
-}
-
-const fn ended_cleanly(kill: MainProcessKill, watchdog_kill: Option<bool>) -> bool {
-    !kill.unacknowledged() && !matches!(watchdog_kill, Some(false))
 }
 
 fn timeout_proof(
@@ -741,11 +728,11 @@ impl TerminalOwner<'_> {
         )
         .await
         .unwrap_or(false);
-        wait.watchdog_kill = Some(killed);
         if !killed {
             self.reap_unacknowledged(wait, cutoff).await;
             return Err(TerminalCaptureError::MainKillUnacknowledged);
         }
+        wait.watchdog_kill = true;
         Ok(())
     }
 
@@ -757,7 +744,6 @@ impl TerminalOwner<'_> {
                 self.manager,
                 self.attempt.unit_name(),
                 Some(self.cgroup),
-                false,
                 self.call,
             ),
         )
