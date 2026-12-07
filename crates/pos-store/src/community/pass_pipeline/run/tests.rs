@@ -119,26 +119,46 @@ struct Parts {
     steps: usize,
 }
 
+fn generation(case: &Case<'_>) -> Fallible<[u8; 16]> {
+    Ok(case
+        .domain
+        .world
+        .domain
+        .pass_states
+        .get(&target())
+        .ok_or("state")?
+        .generation)
+}
+
+fn progress(case: &Case<'_>) -> Fallible<CommunityHostProgressV1> {
+    Ok(CommunityHostProgressV1::new(
+        target(),
+        generation(case)?,
+        None,
+        None,
+    )?)
+}
+
+fn member_views() -> Vec<CommunityPassMemberViewV1> {
+    MEMBERS
+        .iter()
+        .map(|member| CommunityPassMemberViewV1 {
+            member_binding_digest: hash(*member),
+            last_step_simulation_time: None,
+        })
+        .collect()
+}
+
+fn prepared_pair() -> Fallible<[CommunityPreparedInvocationV1<'static>; 2]> {
+    Ok([prepared(MEMBERS[0])?, prepared(MEMBERS[1])?])
+}
+
 impl Parts {
     fn new(case: &Case<'_>) -> Fallible<Self> {
-        let generation = case
-            .domain
-            .world
-            .domain
-            .pass_states
-            .get(&target())
-            .ok_or("state")?
-            .generation;
         Ok(Self {
-            progress: CommunityHostProgressV1::new(target(), generation, None, None)?,
-            members: MEMBERS
-                .iter()
-                .map(|member| CommunityPassMemberViewV1 {
-                    member_binding_digest: hash(*member),
-                    last_step_simulation_time: None,
-                })
-                .collect(),
-            prepared: [prepared(MEMBERS[0])?, prepared(MEMBERS[1])?],
+            progress: progress(case)?,
+            members: member_views(),
+            prepared: prepared_pair()?,
             bytes: ScopeBytes::new(case.profile.digest())?,
             control_ids: vec![[0x71; 16], [0x72; 16]],
             unresolved: false,
