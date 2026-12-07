@@ -210,6 +210,16 @@ fn tme2_binds_the_runtime_timeout_observations_in_ordinal_28() -> TestResult {
         TerminationEvidence::from_canonical_cbor(&unhex(TME1_A)?),
         Err(ProtocolError::UnsupportedVersion)
     );
+    for short in [vec![], vec![text("TME2")]] {
+        let short_wrapper = super::oracle::encode(&Value::Array(vec![
+            Value::Array(short),
+            Value::Bytes(vec![0x11; 32]),
+        ]))?;
+        assert_eq!(
+            TerminationEvidence::from_canonical_cbor(&short_wrapper),
+            Err(ProtocolError::InvalidEncoding)
+        );
+    }
     let ordinary = TerminationEvidence::new(&vector_a_fields()?, None)?;
     assert_eq!(ordinary.runtime_timeout(), None);
     Ok(())

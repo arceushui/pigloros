@@ -463,8 +463,7 @@ mod cases {
             );
             Ok(Self {
                 directory,
-                lifecycle: AttemptLifecycle::new(registry, ledger.clone(), &reconciled)
-                    .with_provider_namespaces(namespaces),
+                lifecycle: AttemptLifecycle::new(registry, ledger.clone(), &reconciled, namespaces),
                 ledger,
             })
         }
@@ -746,9 +745,12 @@ mod cases {
         let namespaces = crate::ProviderNamespaces::for_test(
             *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
         );
-        let lifecycle: AttemptLifecycle =
-            AttemptLifecycle::new(registry, ledger, &crate::ReconciledRestart::for_test())
-                .with_provider_namespaces(namespaces);
+        let lifecycle: AttemptLifecycle = AttemptLifecycle::new(
+            registry,
+            ledger,
+            &crate::ReconciledRestart::for_test(),
+            namespaces,
+        );
         let failed = FailedInput::fixture([7; 16], grant(7));
         let ended = lifecycle.failed_granted(&failed)?;
         assert_eq!(ended.attempt_id(), [7; 16]);
@@ -2363,8 +2365,8 @@ mod cases {
                 SystemdAttemptRegistry::open()?,
                 ledger.clone(),
                 &crate::ReconciledRestart::for_test(),
-            )
-            .with_provider_namespaces(namespaces);
+                namespaces,
+            );
             let request = input.entry().admission().snapshot().request().clone();
             let grant_digest = input.entry().grant_digest();
             let owned = lifecycle
@@ -2490,8 +2492,8 @@ mod cases {
                 SystemdAttemptRegistry::open()?,
                 ledger,
                 &crate::ReconciledRestart::for_test(),
-            )
-            .with_provider_namespaces(namespaces);
+                namespaces,
+            );
             let ended = lifecycle.failed_granted(&failed)?;
             assert_eq!(ended.attempt_id(), failed.attempt_id());
             assert!(matches!(ended.progress(), AttemptProgress::InputFailed));

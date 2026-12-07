@@ -100,7 +100,6 @@ pub struct AttemptRecords {
     observed: KernelObservationEvidence,
     termination: TerminationEvidence,
     classification: TerminalClassification,
-    qualification: Option<Box<VerifiedQualification>>,
 }
 
 impl AttemptRecords {
@@ -138,10 +137,12 @@ impl AttemptRecords {
     fn successor(
         &self,
         transfer: Option<TransferRecord>,
+        previous: &VerifiedQualification,
         grant: &IssuedGrant,
     ) -> Result<
         (
             Self,
+            VerifiedQualification,
             pos_reference::sandbox_provider_protocol::AdmissionGrant,
         ),
         EvidenceFault,
@@ -166,27 +167,11 @@ impl AttemptRecords {
             fields,
             self.termination.runtime_timeout(),
         )
-        .and_then(|records| self.verify_successor(records, grant))
-    }
-
-    fn verify_successor(
-        &self,
-        mut records: Self,
-        grant: &IssuedGrant,
-    ) -> Result<
-        (
-            Self,
-            pos_reference::sandbox_provider_protocol::AdmissionGrant,
-        ),
-        EvidenceFault,
-    > {
-        let previous = self
-            .qualification
-            .as_deref()
-            .ok_or(EvidenceFault::Unrepresentable)?;
-        let (qualification, admitted) = previous.successor(&records, grant)?;
-        records.qualification = Some(Box::new(qualification));
-        Ok((records, admitted))
+        .and_then(|records| {
+            previous
+                .successor(&records, grant)
+                .map(|(qualification, admitted)| (records, qualification, admitted))
+        })
     }
 
     /// The output transfer a re-issue records: refused
@@ -263,7 +248,6 @@ fn classified(
                 observed,
                 termination,
                 classification,
-                qualification: None,
             })
         })
         .map_err(EvidenceFault::from)
@@ -705,7 +689,7 @@ fn timeout_for_attempt<S>(
         .evidence
         .and_then(ResourceEvidence::terminal_deadlines)
         .is_some();
-    if reached.progress == AttemptProgressCode::Released && (!held || terminal.is_none()) {
+    if reached.progress == AttemptProgressCode::Released && !held {
         return Err(EvidenceFault::Unrepresentable);
     }
     Ok(terminal

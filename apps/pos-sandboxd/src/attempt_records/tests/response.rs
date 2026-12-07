@@ -36,7 +36,7 @@ pub(super) fn sign(ended: EndedAttempt<String>) -> Result<RetainedResponse, Resp
     ended.signed_response(
         &signer(),
         AdmittedRuntimeKey::new(KEY_ID, &public),
-        Some(test_namespaces()),
+        test_namespaces(),
     )
 }
 
@@ -47,7 +47,7 @@ impl RetainedResponse {
         let (ended, namespaces) = completed_qualified()?;
         let public = signing_key().verifying_key();
         let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
-        Ok(ended.signed_response(&signer(), admitted, Some(namespaces))?)
+        Ok(ended.signed_response(&signer(), admitted, namespaces)?)
     }
 
     /// The signed response of an attempt that a revocation withdrew: SPY1 `Cancelled`.
@@ -273,7 +273,7 @@ fn every_fault_emits_nothing() -> TestResult {
         ended.signed_response(
             &other_id,
             AdmittedRuntimeKey::new(KEY_ID, &public),
-            Some(test_namespaces()),
+            test_namespaces(),
         ),
         Err(ResponseFault::Sign(RuntimeSignerError::KeyIdMismatch))
     ));
@@ -290,7 +290,7 @@ fn every_fault_emits_nothing() -> TestResult {
         ended.signed_response(
             &other_key,
             AdmittedRuntimeKey::new(KEY_ID, &public),
-            Some(test_namespaces()),
+            test_namespaces(),
         ),
         Err(ResponseFault::Sign(RuntimeSignerError::Unverified))
     ));
@@ -456,7 +456,7 @@ fn a_qualified_released_response_refuses_another_providers_namespaces() -> TestR
     let public = signing_key().verifying_key();
     let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
     assert!(matches!(
-        ended.signed_response(&signer(), admitted, Some(foreign)),
+        ended.signed_response(&signer(), admitted, foreign),
         Err(ResponseFault::Evidence(EvidenceFault::Record(
             SandboxProviderProtocolError::InconsistentFields
         )))
@@ -469,7 +469,7 @@ fn a_qualified_completed_response_is_reissued_with_a_tme2_successor() -> TestRes
     let (ended, namespaces) = completed_qualified()?;
     let public = signing_key().verifying_key();
     let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
-    let first = ended.signed_response(&signer(), admitted, Some(namespaces))?;
+    let first = ended.signed_response(&signer(), admitted, namespaces)?;
     let (result, events) = verified(&first)?;
     assert_eq!(result.outcome, SandboxTerminalOutcome::Completed);
     assert_eq!(events, [11, 12]);
@@ -645,22 +645,14 @@ fn other_key() -> ed25519_dalek::VerifyingKey {
 }
 
 #[test]
-fn a_qualified_response_must_be_signed_under_the_admitted_key_with_the_provider_namespaces(
-) -> TestResult {
-    let (ended, _) = completed_qualified()?;
-    let public = signing_key().verifying_key();
-    let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
-    assert!(matches!(
-        ended.signed_response(&signer(), admitted, None),
-        Err(ResponseFault::Evidence(EvidenceFault::Unrepresentable))
-    ));
+fn a_qualified_response_must_be_signed_under_the_admitted_key() -> TestResult {
     let (ended, namespaces) = completed_qualified()?;
     let other = other_key();
     assert!(matches!(
         ended.signed_response(
             &signer(),
             AdmittedRuntimeKey::new(KEY_ID, &other),
-            Some(namespaces)
+            namespaces
         ),
         Err(ResponseFault::Sign(RuntimeSignerError::Unverified))
     ));
@@ -673,12 +665,12 @@ fn a_qualified_grant_must_carry_its_canonical_bytes_and_a_terminal_schedule() ->
     let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
     let (ended, namespaces) = qualified_attempt(Some(b"not an admission grant"), true)?;
     assert!(matches!(
-        ended.signed_response(&signer(), admitted, Some(namespaces)),
+        ended.signed_response(&signer(), admitted, namespaces),
         Err(ResponseFault::Evidence(_))
     ));
     let (ended, namespaces) = qualified_attempt(None, false)?;
     assert!(matches!(
-        ended.signed_response(&signer(), admitted, Some(namespaces)),
+        ended.signed_response(&signer(), admitted, namespaces),
         Err(ResponseFault::Evidence(EvidenceFault::Unrepresentable))
     ));
     Ok(())
@@ -689,11 +681,10 @@ fn a_successor_must_chain_to_its_predecessor() -> TestResult {
     let (ended, namespaces) = completed_qualified()?;
     let public = signing_key().verifying_key();
     let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
-    let first = ended.signed_response(&signer(), admitted, Some(namespaces))?;
+    let first = ended.signed_response(&signer(), admitted, namespaces)?;
     let (_, grant) = qualified_grant(None)?;
-    let records = first.records();
     assert!(matches!(
-        records.verify_successor(records.clone(), &grant),
+        first.qualification.successor(first.records(), &grant),
         Err(EvidenceFault::Record(
             SandboxProviderProtocolError::InconsistentFields
         ))
@@ -717,7 +708,7 @@ fn a_failed_write_stops_the_export() -> TestResult {
     let first = ended.signed_response(
         &signer(),
         AdmittedRuntimeKey::new(KEY_ID, &public),
-        Some(namespaces),
+        namespaces,
     )?;
     for failing in ["agr1", "tme2", "spy1", "sau1-0", "release1", "ready1"] {
         let root = tempfile::tempdir()?;

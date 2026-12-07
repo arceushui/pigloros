@@ -368,10 +368,16 @@ pub(super) fn test_port(limits: StagingLimits) -> TestResult<(PortFixture, Execu
         Ok::<_, Box<dyn Error>>((manager, transport))
     })?;
     let ledger = StagingLedger::new(limits);
-    let namespaces = crate::ProviderNamespaces::observe()?;
+    let namespaces = crate::ProviderNamespaces::for_test(
+        *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+    );
     let port = ExecutePort {
-        lifecycle: AttemptLifecycle::new(registry, ledger.clone(), &ReconciledRestart::for_test())
-            .with_provider_namespaces(namespaces),
+        lifecycle: AttemptLifecycle::new(
+            registry,
+            ledger.clone(),
+            &ReconciledRestart::for_test(),
+            namespaces,
+        ),
         ledger,
         staging,
         captures: Arc::new(captures),

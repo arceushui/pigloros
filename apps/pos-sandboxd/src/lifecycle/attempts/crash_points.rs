@@ -590,8 +590,8 @@ mod cases {
             registry(runtime)??,
             ledger,
             &crate::ReconciledRestart::for_test(),
-        )
-        .with_provider_namespaces(namespaces))
+            namespaces,
+        ))
     }
 
     /// The planned intent of the attempt `[id; 16]`.

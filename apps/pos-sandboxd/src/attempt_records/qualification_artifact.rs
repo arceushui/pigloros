@@ -33,17 +33,12 @@ impl RetainedResponse {
         let wire = self.response();
         let unit =
             TransientServiceUnitName::from_attempt_id(records.termination().fields().attempt_id);
-        let qualification = records.qualification.as_ref();
-        let ready = qualification
-            .and_then(|qualification| qualification.ready())
+        let ready = self
+            .qualification
+            .ready()
             .map(|ready| ready.to_canonical_cbor().ok())
             .map_or(Some(None), |encoded| encoded.map(Some));
-        let (unit, ready) = present(
-            unit.ok()
-                .zip(qualification)
-                .zip(ready)
-                .map(|((unit, _), ready)| (unit, ready)),
-        )?;
+        let (unit, ready) = present(unit.ok().zip(ready))?;
         let fixed = [
             ("agr1", wire.grant),
             ("rqe1", records.requested().canonical_bytes()),

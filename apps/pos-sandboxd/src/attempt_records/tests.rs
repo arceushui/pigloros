@@ -1088,13 +1088,13 @@ impl crate::RetainedResponse {
         };
 
         assert!(matches!(
-            end(signed.clone()).signed_response(&signer(), key, Some(namespaces)),
+            end(signed.clone()).signed_response(&signer(), key, namespaces),
             Err(crate::ResponseFault::Evidence(
                 EvidenceFault::Unrepresentable
             ))
         ));
         let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
-        let response = end(verified).signed_response(&signer(), key, Some(namespaces))?;
+        let response = end(verified).signed_response(&signer(), key, namespaces)?;
         Ok((response, namespaces, public))
     }
 }
@@ -1566,7 +1566,7 @@ fn an_unreadable_pre_release_time_is_a_provider_fault() -> TestResult {
             ended.signed_response(
                 &signer(),
                 crate::AdmittedRuntimeKey::new(KEY_ID, &public),
-                None
+                response::test_namespaces()
             ),
             Err(super::ResponseFault::Evidence(EvidenceFault::Clock))
         ));
@@ -1586,9 +1586,40 @@ fn a_failure_after_the_release_is_a_provider_fault() -> TestResult {
         ended.signed_response(
             &signer(),
             crate::AdmittedRuntimeKey::new(KEY_ID, &public),
-            None
+            response::test_namespaces()
         ),
         Err(super::ResponseFault::Evidence(EvidenceFault::Record(_)))
+    ));
+    Ok(())
+}
+
+/// A released attempt without recorded terminal-hold deadlines is
+/// unrepresentable under the single R17 contract.
+#[test]
+fn a_released_attempt_without_terminal_deadlines_is_unrepresentable() -> TestResult {
+    let run = Released::default();
+    let adapter = adapter(&run)?;
+    let evidence = evidence(
+        release_of(None, run.work, true)?,
+        run.baseline.clone(),
+        terminal(&run)?,
+    )?;
+    let ended = EndedAttempt::for_test(
+        ATTEMPT,
+        admission(SandboxExecutionMode::AirGapped, run.input),
+        None,
+        AttemptProgress::Executed {
+            started: start(),
+            ending: run.ending,
+            network: run.network,
+            evidence,
+            adapter,
+        },
+        (cleanup(true)?, Some(CLEANED_AT)),
+    );
+    assert!(matches!(
+        ended.records(),
+        Err(EvidenceFault::Unrepresentable)
     ));
     Ok(())
 }
@@ -1689,9 +1720,12 @@ impl crate::RetainedResponse {
         let ledger = crate::StagingLedger::new(crate::StagingLimits {
             aggregate_bytes: 1024,
         });
-        let lifecycle: crate::AttemptLifecycle =
-            crate::AttemptLifecycle::new(registry, ledger, &crate::ReconciledRestart::for_test())
-                .with_provider_namespaces(response::test_namespaces());
+        let lifecycle: crate::AttemptLifecycle = crate::AttemptLifecycle::new(
+            registry,
+            ledger,
+            &crate::ReconciledRestart::for_test(),
+            response::test_namespaces(),
+        );
         lifecycle.completed_for_test()
     }
 }

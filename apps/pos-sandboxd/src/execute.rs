@@ -1,6 +1,6 @@
 //! The bounded provider execute path (ADR-069 sections 4, 6 and 7, #441).
 //!
-//! [`execute`] composes one reserved, admitted attempt from its rechecked
+//! `execute_terminal_hold` composes one reserved, admitted attempt from its rechecked
 //! root to its end:
 //!
 //! 1. the admitted execution mode must be the planned one; Replay resolves
@@ -53,13 +53,18 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::future::{join, select, Either};
+#[cfg(test)]
+use futures_util::future::join;
+use futures_util::future::{select, Either};
+#[cfg(test)]
 use futures_util::TryFutureExt as _;
+#[cfg(test)]
+use pos_reference::sandbox_provider_protocol::NetworkEndpointConnector;
 use pos_reference::sandbox_provider_protocol::{
     CancelSource, LaunchFailure, LocalNetworkAdmission, LocalNetworkTermination,
-    NetworkCaptureStore, NetworkCaptureStoreError, NetworkEndpointConnector, NetworkExchangePlan,
-    NetworkExchangeTranscript, ReplayedNetworkExchange, SandboxExecutionMode,
-    SandboxProviderProtocolError, StartJobResult, WATCHDOG_GRACE_NS,
+    NetworkCaptureStore, NetworkCaptureStoreError, NetworkExchangePlan, NetworkExchangeTranscript,
+    ReplayedNetworkExchange, SandboxExecutionMode, SandboxProviderProtocolError, StartJobResult,
+    WATCHDOG_GRACE_NS,
 };
 use rustix::time::{clock_gettime, ClockId};
 use tokio::sync::watch;
@@ -87,9 +92,11 @@ const MIN_TERMINATION_CALL: Duration = Duration::from_secs(1);
 const MAX_TERMINATION_CALL: Duration = Duration::from_secs(10);
 
 /// How often the attempt cgroup is polled for emptiness.
+#[cfg(test)]
 const CGROUP_EMPTY_POLL: Duration = Duration::from_millis(10);
 /// The time past its deadline that the last poll of the cgroup is given to read the stop-post
 /// control process, so a cgroup down to that helper alone is still judged empty.
+#[cfg(test)]
 const HELD_READ_GRACE: Duration = Duration::from_millis(100);
 
 /// How long after the watchdog deadline `D` the broker escalates (ADR-069 R9
@@ -803,7 +810,8 @@ struct Prepared<C> {
 /// An [`ExecuteFailure`] names the error and what is known of the unit. Any
 /// failure after the unit was submitted kills it. A failure after the cgroup
 /// was bound returns that cgroup, so the controller can prove it empty.
-pub async fn execute<H, B, N>(
+#[cfg(test)]
+async fn execute<H, B, N>(
     host: &H,
     barrier: &mut B,
     network: &N,
@@ -898,6 +906,7 @@ type Released<H, N> = ReleasedUnit<
     OwnedConnector<<N as LocalNetworkPort>::Connector>,
 >;
 
+#[cfg(test)]
 async fn drive<H, B, N>(
     host: &H,
     barrier: &mut B,
@@ -1471,6 +1480,7 @@ fn bind_planned<C>(planned: Planned<C>) -> Bound<C> {
 }
 
 /// How the supervision of a released attempt ended.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum Finish {
     /// The attempt's cgroup was observed empty before the watchdog expired.
@@ -1481,6 +1491,7 @@ enum Finish {
     ProtocolFailure { killed: bool },
 }
 
+#[cfg(test)]
 impl Finish {
     const fn ending(self) -> AttemptEnding {
         match self {
@@ -1494,6 +1505,7 @@ impl Finish {
 }
 
 /// How a supervision ended: on its own, or by cancellation.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum Supervised {
     /// The supervision finished without a cancellation.
@@ -1503,6 +1515,7 @@ enum Supervised {
     Cancelled { watchdog: Option<bool> },
 }
 
+#[cfg(test)]
 impl Supervised {
     const fn ending(self) -> AttemptEnding {
         match self {
@@ -1516,6 +1529,7 @@ impl Supervised {
 /// the watchdog expires. A watchdog expiry or a proxy protocol failure kills
 /// the unit; the network evidence is kept either way. Cancellation requests a
 /// stop of the unit and ends the supervision.
+#[cfg(test)]
 async fn supervise<H, C>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1546,6 +1560,7 @@ where
 /// Cancellation requests a stop of the unit, which closes the adapter's end
 /// of the channel, while the join continues until the session ends or the
 /// watchdog closes it; the session's evidence is kept.
+#[cfg(test)]
 async fn serve_local<H, C>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1575,6 +1590,7 @@ where
 
 /// Await `serving` to its end; once cancellation is requested meanwhile,
 /// request a stop of the unit first. `true` when it was requested.
+#[cfg(test)]
 async fn stop_on_cancel<H, T>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1598,6 +1614,7 @@ where
 /// How a Local session's supervision ends, from how the session ended,
 /// whether the watchdog expired during the join and whether cancellation was
 /// requested; cancellation outranks every other ending.
+#[cfg(test)]
 async fn finish_local<H>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1627,6 +1644,7 @@ where
 
 /// Observe the cgroup until it is empty or the watchdog expires, unless
 /// cancellation is requested first: then request a stop of the unit instead.
+#[cfg(test)]
 async fn observe_unless_cancelled<H>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1654,6 +1672,7 @@ where
 }
 
 /// An empty cgroup ends the attempt; at the watchdog the unit is killed.
+#[cfg(test)]
 async fn observe<H>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1679,6 +1698,7 @@ where
 /// requested stop (5) the cgroup is observed again until it is empty, at most
 /// for one termination call. An unacknowledged kill (2, 4 and 7) or a failed
 /// supervision (`None`) is never observed: its capture aborts.
+#[cfg(test)]
 async fn observed_empty<H>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1735,6 +1755,7 @@ where
 }
 
 /// Kill every process of the cgroup but the held one, when reaping and a helper holds the unit.
+#[cfg(test)]
 fn reap_except<C: UnitCgroup>(cgroup: &mut C, held: Option<NonZeroU32>, reap: bool) {
     if reap && held.is_some() {
         cgroup.kill_except(held).ok();
@@ -1743,6 +1764,7 @@ fn reap_except<C: UnitCgroup>(cgroup: &mut C, held: Option<NonZeroU32>, reap: bo
 
 /// Poll until the cgroup holds nothing but the unit's stop-post control process (`true`) or
 /// `deadline` passes (`false`). With `reap`, every other process is killed meanwhile.
+#[cfg(test)]
 async fn wait_cgroup_empty<H>(
     host: &H,
     unit: &TransientServiceUnitName,
@@ -1841,6 +1863,7 @@ async fn finish_kill<H>(
 /// before the helper starts, and the wait that follows reaps anything that pass missed. The unit
 /// is stopped only when the kill was not acknowledged, and the cleanup then spares whatever
 /// helper holds the unit by reading it again.
+#[cfg(test)]
 async fn kill_attempt<H>(
     host: &H,
     unit: &TransientServiceUnitName,

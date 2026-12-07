@@ -1131,7 +1131,7 @@ fn revoke<I>(
 pub struct AttemptLifecycle<I = VerifiedStagedInput> {
     registry: SystemdAttemptRegistry,
     ledger: StagingLedger,
-    provider_namespaces: Option<crate::ProviderNamespaces>,
+    provider_namespaces: crate::ProviderNamespaces,
     // Set by the first recovery fence; no attempt is admitted afterwards.
     fenced: AtomicBool,
     // Set once a recovery snapshot was handed out.
@@ -1191,11 +1191,12 @@ impl<I> AttemptLifecycle<I> {
         registry: SystemdAttemptRegistry,
         ledger: StagingLedger,
         _reconciled: &ReconciledRestart,
+        provider_namespaces: crate::ProviderNamespaces,
     ) -> Self {
         Self {
             registry,
             ledger,
-            provider_namespaces: None,
+            provider_namespaces,
             fenced: AtomicBool::new(false),
             snapshot_taken: AtomicBool::new(false),
             attempts: Mutex::new(Table::new()),
@@ -1204,14 +1205,6 @@ impl<I> AttemptLifecycle<I> {
             #[cfg(test)]
             evidence_built: std::sync::atomic::AtomicUsize::new(0),
         }
-    }
-
-    pub(crate) const fn with_provider_namespaces(
-        mut self,
-        namespaces: crate::ProviderNamespaces,
-    ) -> Self {
-        self.provider_namespaces = Some(namespaces);
-        self
     }
 
     /// Close admission until restart reconciliation: no new intent can be

@@ -677,8 +677,11 @@ mod cases {
         let ledger = crate::StagingLedger::new(crate::StagingLimits {
             aggregate_bytes: 1024,
         });
+        let namespaces = crate::ProviderNamespaces::for_test(
+            *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+        );
         let _lifecycle: crate::AttemptLifecycle =
-            crate::AttemptLifecycle::new(registry, ledger.clone(), &reconciled);
+            crate::AttemptLifecycle::new(registry, ledger.clone(), &reconciled, namespaces);
         ledger.reserve_storage(0)?;
         Ok(())
     }
