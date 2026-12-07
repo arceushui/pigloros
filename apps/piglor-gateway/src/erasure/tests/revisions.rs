@@ -472,20 +472,26 @@ const EXPORTED: [GatewayOperationV1; 9] = [
 /// A world whose Principal holds [`EXPORTED`] and the actor's one consent
 /// that governs `export.create`.
 fn export_world(mode: ServeMode) -> TestResult<World> {
+    let (actor, other) = (actor()?, other_actor()?);
     mode.provisioned(&LocalPrincipalProvisionV1::try_new_with_consent(
         &principal()?,
-        [actor()?, other_actor()?],
+        [actor, other],
         EXPORTED,
-        Some(&LocalConsentDraftV1 {
-            subject: actor()?,
-            grantee: actor()?,
-            grants: vec![LocalConsentGrantDraftV1 {
-                purpose: "operation".to_owned(),
-                data_categories: vec!["export".to_owned()],
-                export_permitted: true,
-            }],
-        }),
+        Some(&export_consent(actor)),
     )?)
+}
+
+/// The actor's consent that governs `export.create`.
+fn export_consent(actor: EntityId) -> LocalConsentDraftV1 {
+    LocalConsentDraftV1 {
+        subject: actor,
+        grantee: actor,
+        grants: vec![LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: vec!["export".to_owned()],
+            export_permitted: true,
+        }],
+    }
 }
 
 /// A Served export world, its driver and the two actors.

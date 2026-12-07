@@ -550,8 +550,7 @@ fn build_export_claim(
     now: Instant,
 ) -> ExportResult<ExportClaimV1> {
     let limits = &admission.limits;
-    let cut = export_cut(host, commit, &admission.host_roots, limits)?;
-    let revisions = export_revision_pins(host, commit, cut.len(), limits)?;
+    let (cut, revisions) = export_pins(host, commit, &admission.host_roots, limits)?;
     let mut budget = export_budget(limits, now);
     let admitted = build_export_cut(host, commit.actor, (&cut, &revisions), &mut budget, limits)
         .and_then(|built| {
@@ -570,6 +569,18 @@ fn build_export_claim(
         produced_under_epochs,
         timelines: export_claim_timelines(&cut, &built),
         revisions,
+    })
+}
+
+/// The cut of `commit`'s actor and the revisions pinned beside it.
+fn export_pins(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    host_roots: &[TimelineId],
+    limits: &ExportLimitsV1,
+) -> ExportResult<(Vec<ExportCutTimelineV1>, Vec<ExportClaimRevisionV1>)> {
+    export_cut(host, commit, host_roots, limits).and_then(|cut| {
+        export_revision_pins(host, commit, cut.len(), limits).map(|revisions| (cut, revisions))
     })
 }
 
@@ -719,19 +730,34 @@ fn build_export_cut(
     limits: &ExportLimitsV1,
 ) -> BuildResult<Vec<BuiltExportMemberV1>> {
     let mut total = 0;
-    let mut members = cut
+    let members = cut
         .iter()
         .map(|timeline| {
             build_cut_member(host, actor, timeline, budget, limits)
                 .and_then(|member| charge_export_member(&mut total, member, budget, limits))
         })
         .collect::<BuildResult<Vec<_>>>()?;
-    members.extend(build_revision_members(
+    append_revision_members(
+        members,
         host,
         actor,
         revisions,
         (&mut total, budget),
         limits,
+    )
+}
+
+/// `members` followed by the members of the pinned `revisions`.
+fn append_revision_members(
+    mut members: Vec<BuiltExportMemberV1>,
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    revisions: &[ExportClaimRevisionV1],
+    running: (&mut usize, &mut ExportReadBudgetV1),
+    limits: &ExportLimitsV1,
+) -> BuildResult<Vec<BuiltExportMemberV1>> {
+    members.extend(build_revision_members(
+        host, actor, revisions, running, limits,
     )?);
     Ok(members)
 }
