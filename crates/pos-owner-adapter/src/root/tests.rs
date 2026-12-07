@@ -1,0 +1,350 @@
+#![cfg(any(test, feature = "test-support"))]
+//! The owner root: the startup order, the reports, the closed store, the
+//! nonce ledger seam and the signing identity registrar.
+
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+
+use pos_core::{
+    EntityId, GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
+    GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, OwnerIdV1,
+};
+use pos_crypto::signing::generate_keypair;
+use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
+use pos_crypto::subject_key::subject_owner_id;
+use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerRowV1, SubjectNonceLedgerV1};
+use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::sqlite::gateway_consent_lease::GatewayConsentLeaseErrorV1;
+use pos_store::sqlite::subject_append_receipts::APPEND_MAC_KEY_FILE_NAME;
+use pos_store::sqlite::SqliteStore;
+use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectNonceReservationPortV1};
+use sha2::{Digest, Sha256};
+use ulid::Ulid;
+
+use super::*;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const MAIN: &str = "store.db";
+const LEDGER: &str = "subject-nonce-ledger.v1";
+
+/// `N` bytes derived one-way from `label`, so no literal key material is used.
+fn derived<const N: usize>(label: &str) -> [u8; N] {
+    std::array::from_fn(|index| {
+        let mut hasher = Sha256::new();
+        hasher.update(label.as_bytes());
+        hasher.update([u8::try_from(index / 32).unwrap_or(u8::MAX)]);
+        hasher.finalize()[index % 32]
+    })
+}
+
+struct Fixture {
+    state: tempfile::TempDir,
+    database: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn paths(&self) -> OwnerRootPathsV1<'_> {
+        OwnerRootPathsV1 {
+            state_directory: self.state.path(),
+            database_directory: self.database.path(),
+            main_basename: MAIN,
+        }
+    }
+
+    fn leaf(&self) -> std::path::PathBuf {
+        self.state.path().join(STATE_LEAF)
+    }
+}
+
+fn private_directory() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+fn profile() -> TestResult<GatewayModeProfileRefV1> {
+    Ok(GatewayModeProfileRefV1::try_new(
+        "owner-root-test",
+        derived("owner root profile"),
+    )?)
+}
+
+/// A new store at `MAIN`, optionally bound to a mode, made private.
+fn create_store(directory: &Path, bind: bool) -> TestResult {
+    let path = directory.join(MAIN);
+    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+    if bind {
+        store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile()?))?;
+    }
+    drop(store);
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn fixture_without_store() -> TestResult<Fixture> {
+    Ok(Fixture {
+        state: private_directory()?,
+        database: private_directory()?,
+    })
+}
+
+fn uninstalled(bind: bool) -> TestResult<Fixture> {
+    let fixture = fixture_without_store()?;
+    create_store(fixture.database.path(), bind)?;
+    Ok(fixture)
+}
+
+fn installed(bind: bool) -> TestResult<Fixture> {
+    let fixture = uninstalled(bind)?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    Ok(fixture)
+}
+
+fn refusal(fixture: &Fixture) -> Option<OwnerRootErrorV1> {
+    OwnerRootV1::compose(&fixture.paths()).err()
+}
+
+#[test]
+fn composing_an_installed_store_binds_the_permit_and_creates_the_key() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let key = fixture.leaf().join(APPEND_MAC_KEY_FILE_NAME);
+    assert_eq!(fs::metadata(key)?.permissions().mode() & 0o777, 0o600);
+    let seams = root.seams();
+    assert_eq!(bind_owner_consent_permit(seams.store, seams.permit), Ok(()));
+    assert_eq!(
+        bind_owner_consent_permit(seams.store, mint_owner_consent_permit()?),
+        Err(OwnerStoreBindingErrorV1::Unavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_encryptor_lock_is_held_for_the_root_lifetime() -> TestResult {
+    let fixture = installed(true)?;
+    let root = OwnerRootV1::compose(&fixture.paths())?;
+    assert_eq!(
+        SubjectEncryptorLock::acquire(fixture.state.path()).err(),
+        Some(pos_owner_bridge::BridgeError::Unavailable(
+            pos_owner_bridge::UnavailableCode::InterfaceUnavailable
+        ))
+    );
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert!(std::ptr::eq(root.lock(), std::ptr::addr_of!(root.lock)));
+    Ok(())
+}
+
+#[test]
+fn a_held_exclusive_mode_lock_is_reported_before_the_store_opens() -> TestResult {
+    let fixture = installed(true)?;
+    let holder = OwnerStoreRootGuardV1::lock_lease_free(
+        fixture.database.path(),
+        MAIN,
+        OwnerStoreModeLockKindV1::Exclusive,
+    )?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::StoreLockUnavailable)
+    );
+    drop(holder);
+    assert!(OwnerRootV1::compose(&fixture.paths()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn an_unbound_store_is_reported_as_interface_unavailable() -> TestResult {
+    let fixture = installed(false)?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_store_that_is_not_installed_is_reported_as_store_lock_unavailable() -> TestResult {
+    let fixture = uninstalled(true)?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::StoreLockUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_main_file_is_reported_as_store_lock_unavailable() -> TestResult {
+    let fixture = fixture_without_store()?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::StoreLockUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_key_refusal_after_the_open_closes_the_store() -> TestResult {
+    let fixture = installed(true)?;
+    let blocked = fixture.leaf().join(APPEND_MAC_KEY_FILE_NAME);
+    fs::create_dir_all(&blocked)?;
+    fs::set_permissions(fixture.leaf(), Permissions::from_mode(0o700))?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    fs::remove_dir(blocked)?;
+    assert!(OwnerRootV1::compose(&fixture.paths()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn every_composition_refusal_has_its_reported_form() {
+    let store_lock = OwnerRootErrorV1::StoreLockUnavailable;
+    let interface = OwnerRootErrorV1::InterfaceUnavailable;
+    let binding = OwnerStoreCompositionErrorV1::Store;
+    let cases = [
+        (
+            OwnerStoreCompositionErrorV1::StoreLockUnavailable,
+            store_lock,
+        ),
+        (
+            OwnerStoreCompositionErrorV1::Lease(GatewayConsentLeaseErrorV1::LeaseHeld),
+            store_lock,
+        ),
+        (binding(OwnerStoreBindingErrorV1::Unavailable), store_lock),
+        (
+            binding(OwnerStoreBindingErrorV1::IdentityMismatch),
+            store_lock,
+        ),
+        (binding(OwnerStoreBindingErrorV1::Quarantined), store_lock),
+        (
+            binding(OwnerStoreBindingErrorV1::Admission(
+                SubjectFieldOwnerReadErrorV1::OperationActive,
+            )),
+            interface,
+        ),
+        (
+            binding(OwnerStoreBindingErrorV1::ModeBinding(
+                GatewayModeBindingErrorV1::Unbound,
+            )),
+            interface,
+        ),
+    ];
+    for (error, reported) in cases {
+        assert_eq!(report(error), reported);
+    }
+}
+
+fn subject() -> EntityId {
+    EntityId::from_ulid(Ulid::from_bytes(derived("owner root subject")))
+}
+
+fn encryption_identity() -> TestResult<KeyIdentityV1> {
+    Ok(KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(subject())?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    ))
+}
+
+fn ledger_row(root: Hash, root_store: &OwnerRootV1) -> TestResult<SubjectNonceLedgerRowV1> {
+    Ok(SubjectNonceLedgerRowV1 {
+        owner_id: subject_owner_id(subject())?,
+        epoch: 1,
+        root_material_digest: *root.as_bytes(),
+        store_file_id: root_store.store.store_file_id(),
+        data_next: 12,
+        bootstrap_next: 3,
+    })
+}
+
+fn write_ledger(fixture: &Fixture, row: SubjectNonceLedgerRowV1) -> TestResult {
+    let path = fixture.leaf().join(LEDGER);
+    fs::write(&path, SubjectNonceLedgerV1::new([row])?.as_bytes())?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn ledger_data_next(fixture: &Fixture) -> TestResult<u64> {
+    let bytes = fs::read(fixture.leaf().join(LEDGER))?;
+    let ledger = SubjectNonceLedgerV1::from_bytes(&bytes)?;
+    let next = ledger.rows().next().ok_or("no row")?.data_next;
+    Ok(next)
+}
+
+#[test]
+fn the_nonce_seam_reserves_through_the_held_ledger_for_the_proven_store() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let digest = Hash::from_bytes(derived("owner root subject root"));
+    write_ledger(&fixture, ledger_row(digest, &root)?)?;
+    let identity = encryption_identity()?;
+    let mut seams = root.seams();
+    assert_eq!(seams.nonces.reserve_data_counter(identity, digest), Ok(12));
+    assert_eq!(ledger_data_next(&fixture)?, 13);
+    let other = Hash::from_bytes(derived("another subject root"));
+    assert_eq!(
+        seams.nonces.reserve_data_counter(identity, other),
+        Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
+    );
+    assert_eq!(ledger_data_next(&fixture)?, 13);
+    Ok(())
+}
+
+#[test]
+fn the_nonce_seam_refuses_without_a_ledger_and_creates_none() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let digest = Hash::from_bytes(derived("owner root subject root"));
+    let identity = encryption_identity()?;
+    let mut ledger = OwnerNonceLedgerV1 { lock: &root.lock };
+    assert_eq!(
+        ledger.read_ledger_bytes(),
+        Err(SubjectNonceLedgerStorageErrorV1)
+    );
+    assert_eq!(
+        ledger.replace_ledger_bytes(b"replacement"),
+        Err(SubjectNonceLedgerStorageErrorV1)
+    );
+    assert_eq!(
+        root.seams().nonces.reserve_data_counter(identity, digest),
+        Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
+    );
+    assert!(!fixture.leaf().join(LEDGER).exists());
+    Ok(())
+}
+
+fn signing_material() -> SigningKeyMaterial {
+    SigningKeyMaterial::new(generate_keypair().0)
+}
+
+#[test]
+fn the_registrar_registers_the_owner_identity_once_per_key_and_epoch() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let first = signing_material();
+    assert_eq!(
+        root.register_signing_identity(1, &first),
+        Ok(KeyRegistrationOutcomeV1::Registered)
+    );
+    assert_eq!(
+        root.register_signing_identity(1, &first),
+        Ok(KeyRegistrationOutcomeV1::AlreadyRegistered)
+    );
+    assert_eq!(
+        root.register_signing_identity(1, &signing_material()),
+        Err(OwnerRootErrorV1::SigningIdentityRefused)
+    );
+    assert_eq!(
+        root.register_signing_identity(0, &signing_material()),
+        Err(OwnerRootErrorV1::SigningIdentityRefused)
+    );
+    assert_eq!(
+        root.register_signing_identity(2, &signing_material()),
+        Ok(KeyRegistrationOutcomeV1::Registered)
+    );
+    Ok(())
+}

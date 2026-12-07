@@ -44,6 +44,8 @@ TYPES = (
     # ADR-137 L4/L5: the composition root guard is the only entry to the
     # qualified owner store and the L5 generation commit.
     "OwnerStoreRootGuardV1",
+    # The only registration path of the reserved owner id.
+    "register_owner_process_key",
 )
 PORTS = ("EnrollmentPort", "UnlockPort")
 NAMES = "|".join((*TYPES, *PORTS))

@@ -44,7 +44,7 @@
 
 use pos_core::{
     error::CoreError, ids::TimelineId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, RESERVED_OWNER_PROCESS_OWNER_ID,
 };
 use rusqlite::{params, Connection, TransactionState, MAIN_DB};
 
@@ -157,7 +157,7 @@ impl<'a> SubjectKeyStagingIdentityV1<'a> {
 }
 
 /// The owner id of the owner's own signing identity (ADR-137 D4, amended).
-pub const OWNER_SIGNING_OWNER_ID: &str = "piglor-owner";
+pub const OWNER_SIGNING_OWNER_ID: &str = RESERVED_OWNER_PROCESS_OWNER_ID;
 
 /// The registry role of the owner's own signing identity (ADR-137 D4, amended).
 pub const OWNER_SIGNING_ROLE: KeyRoleV1 = KeyRoleV1::TimelineIntegritySigning;
@@ -772,6 +772,8 @@ impl SqliteStore {
         })
     }
 }
+
+mod owner_signing;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
