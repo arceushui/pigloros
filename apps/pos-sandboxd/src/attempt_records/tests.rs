@@ -115,7 +115,8 @@ fn admission_of(
 const KEY_ID: &str = "runtime";
 
 fn signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[42; 32])
+    // Matches `StagedInstallation` / `provider_runtime::tests::RUNTIME_SEED`.
+    ed25519_dalek::SigningKey::from_bytes(&[4; 32])
 }
 
 fn signer() -> crate::KeyFileRuntimeSigner {

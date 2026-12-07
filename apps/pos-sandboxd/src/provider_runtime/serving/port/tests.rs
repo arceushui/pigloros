@@ -590,8 +590,7 @@ mod served {
             return Ok(());
         }
         let _staged = StagedInstallation::stage_execution()?;
-        // Use the same runtime key seed `[42; 32]` that `completed_for_test` signs its AGR1 with.
-        install_spi1(&spi1(22)?, &[42; 32])?;
+        install_spi1(&spi1(22)?, &RUNTIME_SEED)?;
         let (admitted, _, signer) = bind_as_provider()??;
         let (admitted, signer) = (Arc::new(admitted), Arc::new(signer));
         let limits = StagingLimits {
@@ -839,8 +838,7 @@ mod served {
             return Ok(());
         }
         let _staged = StagedInstallation::stage_execution()?;
-        // Use the same runtime key seed `[42; 32]` that `completed_for_test` signs its AGR1 with.
-        install_spi1(&spi1(22)?, &[42; 32])?;
+        install_spi1(&spi1(22)?, &RUNTIME_SEED)?;
         let (admitted, _, signer) = bind_as_provider()??;
         let (admitted, signer) = (Arc::new(admitted), Arc::new(signer));
         let (_tree, port_value) = test_port(StagingLimits {

@@ -18,17 +18,18 @@
 //! 5. the launcher barrier releases the adapter, exactly once, before the
 //!    watchdog deadline `D`: the unit's `ActiveEnterTimestampMonotonic` plus
 //!    the watchdog (ADR-069 R9 §4.6.5), unless a pre-release time the clock
-//!    could not report (the admission's TME1 `input` or the baseline
+//!    could not report (the admission's TME2 `input` or the baseline
 //!    snapshot's `observed-at`) makes the attempt a provider fault that sends
 //!    no `ReleaseV1` (R9 Amendment 1 change F); from then on the verified
 //!    input is fed to the adapter's stdin and its stdout captured (R10 §4.5
 //!    and §4.6), until the attempt's ending stops both;
-//! 6. a Local proxy serves FD 3 until the channel ends or the attempt
-//!    watchdog closes it, and the terminal-hold owner waits for the stop-post
-//!    helper to capture and retire the terminal cgroup snapshot under the
-//!    attempt's `CleanupBudget`, issuing main-process SIGKILL at `D` if the
-//!    main process is still running. A proxy protocol failure kills the unit
-//!    at once and keeps the evidence.
+//! 6. a Local proxy serves FD 3 until the channel ends or the escalation
+//!    deadline `D + G` closes it, and the terminal-hold owner waits for the
+//!    stop-post helper to capture and retire the terminal cgroup snapshot
+//!    under the attempt's `CleanupBudget`, issuing main-process SIGKILL at
+//!    `D + G` if the main process is still running (systemd's `RuntimeMaxUSec`
+//!    stops it at `D`). A proxy protocol failure kills the main process at
+//!    once so the stop-post helper captures the evidence.
 //!
 //! Cancellation ([`AttemptCancel`]) is observed from step 5 on: before the
 //! release it kills the unit and fails with [`ExecuteError::Cancelled`]; after
@@ -310,7 +311,7 @@ impl ModePlan {
 ///
 /// A request is sticky: every [`CancelSignal`] subscribed from this handle
 /// observes it, whenever it subscribed. Dropping the handle without a request
-/// never cancels. The first request's source is kept: it is TME1
+/// never cancels. The first request's source is kept: it is TME2
 /// `cancel-source` (ADR-069 R9 §4.6.1).
 #[derive(Debug)]
 pub struct AttemptCancel(watch::Sender<Option<CancelSource>>);
@@ -388,7 +389,7 @@ pub struct ExecuteJob {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StartFailure {
     /// systemd's start-job result, once the job's `JobRemoved` was matched:
-    /// TME1 `start-job-result`. `None` when no result was observed, or
+    /// TME2 `start-job-result`. `None` when no result was observed, or
     /// systemd named one R9 does not know; that is missing evidence (owner
     /// reading G1, Redmine #443 journal 22723).
     pub job: Option<StartJobResult>,
@@ -397,7 +398,7 @@ pub struct StartFailure {
     pub readback: Option<Vec<SystemdTransientUnitReadback>>,
 }
 
-/// A unit start that was requested and not verified: TME1 progress 1 with
+/// A unit start that was requested and not verified: TME2 progress 1 with
 /// its `start-job-result`, and RQE1 status 2 or 3 with the requested
 /// properties (ADR-069 R9 §4.3).
 #[derive(Debug, thiserror::Error)]
@@ -438,11 +439,11 @@ pub enum ExecuteError {
     #[error("the attempt's output was already reserved")]
     OutputAlreadyReserved,
     /// The staging ledger refused the attempt's output reservation, so the
-    /// unit was not started (TME1 `launch-failure` 3 or 5, R10 §4.7).
+    /// unit was not started (TME2 `launch-failure` 3 or 5, R10 §4.7).
     #[error("the attempt's output reservation was refused")]
     OutputReservation(#[source] OutputReservationRefused),
     /// The adapter's standard channels could not be created, so the unit
-    /// was not started (TME1 `launch-failure` 4, R10 §4.1).
+    /// was not started (TME2 `launch-failure` 4, R10 §4.1).
     #[error("the adapter's standard channels could not be created")]
     StdioChannel(#[source] StdioChannelError),
     /// The authenticated limits cannot be enforced exactly on systemd.
@@ -479,7 +480,7 @@ pub enum ExecuteError {
     #[error("the attempt was cancelled before its release")]
     Cancelled,
     /// The clock could not report a time a pre-release record holds: the
-    /// admission's TME1 `input` or the baseline snapshot's `observed-at`.
+    /// admission's TME2 `input` or the baseline snapshot's `observed-at`.
     /// `ReleaseV1` was not sent, and the attempt is a provider fault with no
     /// response (ADR-069 R9 Amendment 1 change F).
     #[error("a pre-release time could not be read")]
@@ -513,7 +514,7 @@ pub enum ExecuteError {
 }
 
 impl ExecuteError {
-    /// TME1 `launch-failure` of an execution refused before its unit start
+    /// TME2 `launch-failure` of an execution refused before its unit start
     /// by the recheck immediately before it (1), for its output reservation
     /// (3 or 5) or its standard channels (4), ADR-069 R9 §4.6.1 and R10
     /// §4.7 and §4.1, whose unit could not be pinned (2, R9 §4.6.7), whose
@@ -1047,7 +1048,7 @@ where
 }
 
 /// Whether the clock reported every time a pre-release record holds: the
-/// admission's TME1 `input` and the baseline snapshot's `observed-at` (R9
+/// admission's TME2 `input` and the baseline snapshot's `observed-at` (R9
 /// Amendment 1 change F).
 fn pre_release_timed<H: UnitHost>(attempt: &AdmittedAttempt, evidence: &H::Evidence) -> bool {
     attempt.input_recorded() && H::evidence_timed(evidence)

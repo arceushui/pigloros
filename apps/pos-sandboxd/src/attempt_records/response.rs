@@ -90,7 +90,7 @@ impl RetainedResponse {
         self.grant.digest()
     }
 
-    /// The RQE1, KOE1 and TME1 the response binds, with TME1's
+    /// The RQE1, KOE1 and TME2 the response binds, with TME2's
     /// classification.
     #[must_use]
     pub const fn records(&self) -> &AttemptRecords {
@@ -121,7 +121,7 @@ impl RetainedResponse {
     }
 
     /// The output SBC1 records of a Completed response, from index zero,
-    /// and the payload bytes they carry: TME1 `output-capture.accepted-bytes`,
+    /// and the payload bytes they carry: TME2 `output-capture.accepted-bytes`,
     /// which an output transfer must deliver (R9 §4.7). Empty, with zero
     /// bytes, for any other response.
     #[must_use]
@@ -152,7 +152,7 @@ impl RetainedResponse {
     }
 
     /// Re-issue this Completed response once its output transfer timed out
-    /// (R9 §4.7): the successor TME1 records `transfer`, which is
+    /// (R9 §4.7): the successor TME2 records `transfer`, which is
     /// incomplete, and SAU1 event 10, SPR1 and SPY1 follow it. The earlier
     /// records stay in the chain. `transfer` is `None` when a time of the
     /// output transfer could not be read.
@@ -319,7 +319,7 @@ fn events(
         .collect()
 }
 
-/// The terminal SAU1 event `[agr1, elm1, tme1]`, unless TME1 Completed.
+/// The terminal SAU1 event `[agr1, elm1, tme1]`, unless TME2 Completed.
 fn terminal_event(records: &AttemptRecords, grant: &AdmissionGrant) -> Option<Event> {
     records.classification().code().map(|code| {
         (
@@ -456,7 +456,7 @@ fn receipt_fields(
     }
 }
 
-/// The SPY1 body: TME1's outcome, the output descriptor only when
+/// The SPY1 body: TME2's outcome, the output descriptor only when
 /// Completed, and the chain's event codes (R9 §6 rule 8).
 fn result_fields(
     grant: &AdmissionGrant,
