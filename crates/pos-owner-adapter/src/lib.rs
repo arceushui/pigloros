@@ -11,6 +11,8 @@
 //! and only on Linux, where the E16 encryptor lock exists. A normal build of
 //! this crate is empty.
 
+#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod enrollment;
 // The artifact inventory both adapters read. Its items are crate-only, but in
