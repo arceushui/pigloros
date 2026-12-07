@@ -48,6 +48,13 @@ pub(crate) fn checked_root(attempt: &AdmittedAttempt) -> crate::CheckedRoot {
     )
 }
 
+/// Fixture provider namespaces matching [`crate::KernelObservation::fixture`].
+pub(crate) fn provider_namespaces() -> crate::ProviderNamespaces {
+    crate::ProviderNamespaces::for_test(
+        *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+    )
+}
+
 /// One independently measured executable fixture per test process. Reusing
 /// immutable facts avoids hashing the large instrumented test binary per case.
 pub(crate) fn launcher_facts() -> TestResult<crate::LauncherFacts> {

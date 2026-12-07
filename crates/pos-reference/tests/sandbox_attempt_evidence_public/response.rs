@@ -19,8 +19,8 @@ use pos_reference::sandbox_provider_protocol::{
 use super::bundle::{elm1_digest, Fixture, APT1, LPS1, RUNTIME_KEY};
 use super::oracle::{encode, integer, self_digest, text, unhex, TestResult};
 use super::vectors::{
-    KOE1_A_DIGEST, SAU1_EVENT_11_AUTHORITY, SAU1_EVENT_1_AUTHORITY, SAU1_EVENT_2_AUTHORITY, TME1_A,
-    TME1_B_DIGEST, TME1_C, TME1_C_DIGEST,
+    KOE1_A_DIGEST, SAU1_EVENT_11_AUTHORITY, SAU1_EVENT_1_AUTHORITY, SAU1_EVENT_2_AUTHORITY, TME2_A,
+    TME2_B_DIGEST, TME2_C, TME2_C_DIGEST,
 };
 
 /// The admitted runtime-attestation key of every response.
@@ -400,7 +400,7 @@ fn result_record(bound: &Bound, spr1: [u8; 32], plan: &Plan<'_>) -> TestResult<V
 }
 
 fn completed(plan: &Plan<'_>) -> TestResult<Built> {
-    build(Fixture::released(TME1_A)?, plan)
+    build(Fixture::released(TME2_A)?, plan)
 }
 
 fn unstarted(plan: &Plan<'_>) -> TestResult<Built> {
@@ -421,17 +421,17 @@ fn a_complete_signed_response_is_accepted() -> TestResult {
     completed(&COMPLETED)?.verify()?;
     unstarted(&UNSTARTED)?.verify()?;
     // TME1-C: cancelled after release (code 1), so SPY1 is Cancelled.
-    build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 1], 1))?.verify()?;
+    build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 1], 1))?.verify()?;
     Ok(())
 }
 
 #[test]
-fn rule_8_the_outcome_and_terminal_event_are_the_tme1_code() -> TestResult {
+fn rule_8_the_outcome_and_terminal_event_are_the_tme2_code() -> TestResult {
     completed(&Plan::new(&[11, 12, 8], 4))?.rejects("Completed evidence reported unavailable");
     unstarted(&Plan::new(&[10], 4))?.rejects("code 2 reported as event 10");
     unstarted(&Plan::new(&[0], 4))?.rejects("code 0 BrokerDied (D6)");
     unstarted(&Plan::new(&[1], 1))?.rejects("code 2 reported as Cancelled");
-    build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 2], 4))?
+    build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 2], 4))?
         .rejects("Cancelled reported as unavailable");
     Ok(())
 }
@@ -508,7 +508,7 @@ fn rule_6_the_release_binds_koe1_and_exists_exactly_when_spr1_names_it() -> Test
     // KOE1 status 2: the observation failed, which selects code 2, so no
     // ReleaseV1 may bind it. It opened no `/work`, so `work-after` is null
     // (owner decision 2026-11-19).
-    let failed = Fixture::released(TME1_A)?
+    let failed = Fixture::released(TME2_A)?
         .koe1(&[4], integer(2))?
         .koe1(&[7], Value::Null)?
         .tme1(&[21], Value::Null)?
@@ -562,7 +562,7 @@ fn the_encoders_reproduce_the_oracle_records() -> TestResult {
     for built in [
         completed(&COMPLETED)?,
         unstarted(&UNSTARTED)?,
-        build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 1], 1))?,
+        build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 1], 1))?,
     ] {
         for oracle in &built.audit {
             let decoded = SandboxAuditRecord::from_canonical_cbor(oracle)?;
@@ -668,8 +668,8 @@ fn sau1_binds_the_r9_authority_vectors_and_signs_its_domain() -> TestResult {
     for (event, vector, evidence) in [
         (11, SAU1_EVENT_11_AUTHORITY, KOE1_A_DIGEST),
         // R10 §8.3 replaced R9 §7.6 and §7.6a for these two (R10 D6).
-        (2, SAU1_EVENT_2_AUTHORITY, TME1_B_DIGEST),
-        (1, SAU1_EVENT_1_AUTHORITY, TME1_C_DIGEST),
+        (2, SAU1_EVENT_2_AUTHORITY, TME2_B_DIGEST),
+        (1, SAU1_EVENT_1_AUTHORITY, TME2_C_DIGEST),
     ] {
         let digests = authority(vector)?;
         // The last digest is the KOE1 or TME1 the event binds.
@@ -927,7 +927,7 @@ fn the_result_encoder_refuses_each_out_of_bounds_field_alone() -> TestResult {
 #[test]
 fn the_result_encoder_binds_each_admission_digest_to_the_outcome() -> TestResult {
     let cancelled = result_fields(&SandboxProviderResult::from_canonical_cbor(
-        &build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 1], 1))?.result,
+        &build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 1], 1))?.result,
     )?);
     assert_eq!(cancelled.outcome, SandboxTerminalOutcome::Cancelled);
     let with_output = result_fields(&SandboxProviderResult::from_canonical_cbor(

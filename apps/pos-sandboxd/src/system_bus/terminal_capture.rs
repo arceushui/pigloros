@@ -106,6 +106,8 @@ pub(crate) enum TerminalCaptureError {
     Clock(#[source] std::io::Error),
     #[error("the Local proxy failed before terminal capture took custody")]
     ProxyFailed,
+    #[error("the main process kill was not acknowledged")]
+    MainKillUnacknowledged,
     #[error("the released timeout has no complete manager proof")]
     TimeoutProof,
     #[error(transparent)]

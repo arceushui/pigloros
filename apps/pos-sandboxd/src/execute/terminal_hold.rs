@@ -434,7 +434,7 @@ impl SystemdTransientUnitTransport {
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
         prove_empty(cgroup, settle_by).await?;
-        let network = joined_network(settle_by, &mut workers.network).await?;
+        let network = joined_acknowledged_network(settle_by, &mut workers.network).await?;
         workers.ended.send_replace(Some(ended_cleanly(
             network.main_process_kill,
             watchdog_kill,
@@ -723,7 +723,7 @@ impl TerminalOwner<'_> {
     ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
         let cutoff = self.anchored_cutoff(wait)?;
         self.reap_unacknowledged(wait, cutoff).await;
-        Ok(None)
+        Err(TerminalCaptureError::MainKillUnacknowledged)
     }
 
     async fn enforce_watchdog(
@@ -744,6 +744,7 @@ impl TerminalOwner<'_> {
         wait.watchdog_kill = Some(killed);
         if !killed {
             self.reap_unacknowledged(wait, cutoff).await;
+            return Err(TerminalCaptureError::MainKillUnacknowledged);
         }
         Ok(())
     }
@@ -793,6 +794,17 @@ async fn capture_helper(
         Err(error) => Err(error),
     };
     retired.map(|capture| (capture, cutoff))
+}
+
+async fn joined_acknowledged_network(
+    cutoff: Instant,
+    task: &mut tokio::task::JoinHandle<Result<TerminalNetworkResult, crate::ServeError>>,
+) -> Result<TerminalNetworkResult, TerminalCaptureError> {
+    let network = joined_network(cutoff, task).await?;
+    if network.main_process_kill.unacknowledged() {
+        return Err(TerminalCaptureError::MainKillUnacknowledged);
+    }
+    Ok(network)
 }
 
 async fn joined_network(

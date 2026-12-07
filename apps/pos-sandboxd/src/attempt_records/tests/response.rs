@@ -26,9 +26,7 @@ use crate::{
 const NEGATIVE_PROBE: [u8; 32] = [0x97; 32];
 
 pub(super) fn test_namespaces() -> ProviderNamespaces {
-    ProviderNamespaces::for_test(
-        *KernelObservation::fixture(super::INVOCATION).provider_namespaces(),
-    )
+    crate::test_fixtures::provider_namespaces()
 }
 
 pub(super) fn sign(ended: EndedAttempt<String>) -> Result<RetainedResponse, ResponseFault> {

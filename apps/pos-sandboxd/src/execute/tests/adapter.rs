@@ -6,8 +6,9 @@
 //! adapter on them, which reads its input and writes its output once the
 //! provider feeds it.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
+use std::thread;
 
 use pos_reference::sandbox_provider_protocol::{OutputCaptureRecord, SandboxLimit};
 
@@ -222,7 +223,23 @@ impl FakeHost {
 /// `output_limit`.
 struct StdioRun {
     scenario: Scenario,
-    outcome: Outcome,
+    outcome: Result<AdapterIo, ExecuteFailure<FakeCgroup, u64, String>>,
+}
+
+async fn finish_stdio(
+    done: Arc<AtomicBool>,
+    released: Released<FakeHost, LoopbackNetwork>,
+) -> AdapterIo {
+    let (ended, on_end) = watch::channel(None);
+    let deadline = released.bounds.deadline;
+    let wait = async move {
+        while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ended.send_replace(Some(true));
+    };
+    let ((), adapter) = futures_util::future::join(wait, released.channels.run(on_end)).await;
+    adapter
 }
 
 /// The fixture limits with ELM1\[8\] and ELM1\[16\] replaced.
@@ -260,7 +277,12 @@ impl StdioRun {
             .with_limits(limits)
             .with_payload(Arc::new(payload));
         let recheck = root_for(&scenario.log, &job.attempt);
-        let outcome = scenario.run_on(&LoopbackNetwork, job, recheck).await;
+        let outcome = match scenario.run_on(&LoopbackNetwork, job, recheck).await {
+            Ok(released) => {
+                Ok(finish_stdio(Arc::clone(&scenario.host.adapter_done), released).await)
+            }
+            Err(failed) => Err(failed),
+        };
         Ok(Self { scenario, outcome })
     }
 
@@ -275,7 +297,7 @@ impl StdioRun {
         Self::with(script, TestPayload::with_input(INPUT), limits).await
     }
 
-    fn execution(self) -> TestResult<AttemptExecution<String, FakeCgroup, u64>> {
+    fn adapter(self) -> TestResult<AdapterIo> {
         self.outcome
             .map_err(|failure| format!("the execution failed: {}", failure.error).into())
     }
@@ -296,23 +318,23 @@ const fn capture_record(
 /// One R10 §8.1 row: `output` then end of stream, under ELM1\[8\] = `limit`.
 async fn captured(output: Vec<u8>, limit: u64) -> TestResult<OutputCaptureRecord> {
     let run = StdioRun::writing(output, limit).await?;
-    Ok(run.execution()?.adapter.output().capture())
+    Ok(run.adapter()?.output().capture())
 }
 
 #[tokio::test]
 async fn a_complete_framed_output_is_captured_after_the_whole_input_was_fed() -> TestResult {
     let run = StdioRun::writing(stream(), 100).await?;
     let report = run.scenario.host.stdio_report();
-    let execution = run.execution()?;
+    let adapter = run.adapter()?;
     // The adapter read exactly the verified input, after the release only.
     assert_eq!(report.input, INPUT);
     assert_eq!(report.released_before_input, Some(true));
-    let fed = execution.adapter.input().ok_or("the feed was not timed")?;
+    let fed = adapter.input().ok_or("the feed was not timed")?;
     assert_eq!((fed.expected_bytes, fed.accepted_bytes), (5, 5));
     assert!(fed.complete);
     assert_eq!(fed.deadline - fed.start, 1_000_000_000);
     assert!(fed.start <= fed.finish && fed.finish <= fed.deadline);
-    let output = execution.adapter.output();
+    let output = adapter.output();
     assert_eq!(output.capture(), capture_record(70, false, true));
     let descriptor = output.descriptor();
     assert_eq!(descriptor.byte_length, 70);
@@ -320,7 +342,6 @@ async fn a_complete_framed_output_is_captured_after_the_whole_input_was_fed() ->
     digest.update(b"PiglorOS.SandboxOutputBytes.v1\0");
     digest.update(&stream());
     assert_eq!(&descriptor.digest, digest.finalize().as_bytes());
-    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
     Ok(())
 }
 
@@ -340,7 +361,7 @@ async fn the_provider_holds_no_unit_end_once_the_unit_was_started() -> TestResul
             run.scenario.host.stdio_report().provider_unit_ends,
             Some((0, 0))
         );
-        run.execution()?;
+        run.adapter()?;
     }
     Ok(())
 }
@@ -417,295 +438,8 @@ async fn an_empty_cgroup_drains_the_output_while_systemd_still_holds_its_end() -
     };
     let limits = limits(100, 1_000, GENEROUS_WATCHDOG_MS);
     let run = StdioRun::with(script, TestPayload::with_input(INPUT), limits).await?;
-    let execution = run.execution()?;
-    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
-    assert_eq!(
-        execution.adapter.output().capture(),
-        capture_record(70, false, true)
-    );
-    Ok(())
-}
-
-/// How a hung attempt is driven to its ending.
-#[derive(Clone, Copy, Default)]
-struct Ending {
-    /// A Local attempt whose FD 3 adapter does this; Air-Gapped otherwise.
-    local: Option<Fd3>,
-    /// Injected host faults.
-    faults: &'static [Fault],
-    /// Cancel the attempt as it is released.
-    cancel: bool,
-    /// Report an activation so long ago that the watchdog's `D + G` has
-    /// passed when the release arrives: the supervision ends at its first
-    /// poll, as on a host that stalled the provider after the release.
-    late: bool,
-}
-
-/// What a hung Local adapter does on FD 3.
-#[derive(Clone, Copy)]
-enum Fd3 {
-    /// Send a zero-length frame: a protocol failure kills the unit.
-    Violation,
-    /// Hold FD 3 open: the watchdog closes it.
-    Silent,
-}
-
-impl Ending {
-    /// Script `scenario`'s adapter to write `S` at once and then never exit,
-    /// with this ending's faults, cancellation and FD 3 adapter; the
-    /// attempt's mode and plan.
-    fn script(self, scenario: &mut Scenario) -> TestResult<(SandboxExecutionMode, ModePlan)> {
-        // The output is queued before the release, so the ending, however
-        // early, finds it on the channel.
-        scenario.host.stdio = Some(StdioScript {
-            output: stream(),
-            input: InputUse::Ignore,
-            never_finish: true,
-            ..StdioScript::default()
-        });
-        scenario.host.faults.extend_from_slice(self.faults);
-        if self.late {
-            let stalled = u64::try_from(2 * NANOSECONDS_PER_SECOND).unwrap_or_default();
-            scenario.host.activated = Some(monotonic_now_ns().saturating_sub(stalled));
-        }
-        if self.cancel {
-            scenario.barrier.cancel_on_release = Some(Arc::new(AttemptCancel::new()));
-        }
-        match self.local {
-            Some(fd3) => {
-                scenario.host.adapter = fd3.script();
-                Ok((SandboxExecutionMode::Local, local_plan(UNUSED_ENDPOINT)?.1))
-            }
-            None => Ok((SandboxExecutionMode::AirGapped, ModePlan::AirGapped)),
-        }
-    }
-}
-
-impl Fd3 {
-    const fn script(self) -> AdapterScript {
-        match self {
-            Self::Violation => AdapterScript::ProtocolViolation,
-            Self::Silent => AdapterScript::Silent,
-        }
-    }
-}
-
-/// The job of a hung attempt under a 200 ms watchdog, cancelled as its
-/// release is if `scenario` cancels on release.
-fn hung_job(
-    scenario: &Scenario,
-    mode: SandboxExecutionMode,
-    plan: ModePlan,
-) -> TestResult<ExecuteJob> {
-    let mut job = scenario.job(ATTEMPT, mode, plan, 200)?;
-    if let Some(cancel) = &scenario.barrier.cancel_on_release {
-        job.cancel = cancel.signal();
-    }
-    job.attempt = job
-        .attempt
-        .with_limits(limits(100, 1_000, 200))
-        .with_payload(Arc::new(TestPayload::with_input(INPUT)));
-    Ok(job)
-}
-
-/// A scenario whose adapter writes `S` at once and then never exits, under a
-/// 200 ms watchdog, driven to its ending as `ending` says; the execution and
-/// how long it took.
-async fn hung(ending: Ending) -> TestResult<(Duration, AttemptExecution<String, FakeCgroup, u64>)> {
-    let mut scenario = Scenario::new()?;
-    let (mode, plan) = ending.script(&mut scenario)?;
-    let job = hung_job(&scenario, mode, plan)?;
-    let recheck = root_for(&scenario.log, &job.attempt);
-    let started = Instant::now();
-    let outcome = scenario.run_on(&LoopbackNetwork, job, recheck).await;
-    let elapsed = started.elapsed();
-    outcome
-        .map(|execution| (elapsed, execution))
-        .map_err(|failure| format!("the execution failed: {}", failure.error).into())
-}
-
-/// The capture of an attempt that ended as `ending` with ending code
-/// `expected`.
-async fn captured_at(ending: Ending, expected: AttemptEnding) -> TestResult<OutputCaptureRecord> {
-    let (_, execution) = hung(ending).await?;
-    assert_eq!(execution.ending, expected);
-    Ok(execution.adapter.output().capture())
-}
-
-/// ADR-069 R14 N7: a Local network whose removal failed is reported by each
-/// ending that serves the proxy: the watchdog, a protocol failure and a
-/// cancellation.
-#[tokio::test]
-async fn a_failed_removal_is_reported_on_every_ending_that_serves_the_proxy() -> TestResult {
-    type Reaches = fn(&AttemptEnding) -> bool;
-    let endings: [(&str, Ending, Reaches); 3] = [
-        (
-            "watchdog",
-            Ending {
-                local: Some(Fd3::Silent),
-                ..Ending::default()
-            },
-            |ending| matches!(ending, AttemptEnding::WatchdogKilled),
-        ),
-        (
-            "protocol failure",
-            Ending {
-                local: Some(Fd3::Violation),
-                ..Ending::default()
-            },
-            |ending| matches!(ending, AttemptEnding::ProtocolFailureKilled),
-        ),
-        (
-            "cancellation",
-            Ending {
-                cancel: true,
-                local: Some(Fd3::Silent),
-                ..Ending::default()
-            },
-            |ending| matches!(ending, AttemptEnding::Cancelled { .. }),
-        ),
-    ];
-    for (name, ending, reaches) in endings {
-        for removal_fails in [false, true] {
-            let mut scenario = Scenario::new()?;
-            let (mode, plan) = ending.script(&mut scenario)?;
-            let job = hung_job(&scenario, mode, plan)?;
-            let recheck = root_for(&scenario.log, &job.attempt);
-            let torn_down = Arc::new(AtomicUsize::new(0));
-            let network = TornDownNetwork::new(&torn_down, removal_fails);
-            let execution = scenario
-                .run_on(&network, job, recheck)
-                .await
-                .map_err(|failed| failed.error)?;
-            assert!(reaches(&execution.ending), "{name}: {:?}", execution.ending);
-            assert_eq!(torn_down.load(Ordering::SeqCst), 1, "{name}");
-            assert_eq!(execution.network_removal.is_some(), removal_fails, "{name}");
-        }
-    }
-    Ok(())
-}
-
-const DRAINED: OutputCaptureRecord = capture_record(70, false, true);
-const ABORTED: OutputCaptureRecord = capture_record(70, false, false);
-
-#[tokio::test]
-async fn every_acknowledged_kill_or_stop_drains_the_output_once_the_cgroup_is_empty() -> TestResult
-{
-    // R10 §4.6 (E), m6: endings 1, 3, 5 and 6 observe the cgroup empty.
-    let watchdog = Ending::default();
-    assert_eq!(
-        captured_at(watchdog, AttemptEnding::WatchdogKilled).await?,
-        DRAINED
-    );
-    let violation = Ending {
-        local: Some(Fd3::Violation),
-        ..Ending::default()
-    };
-    assert_eq!(
-        captured_at(violation, AttemptEnding::ProtocolFailureKilled).await?,
-        DRAINED
-    );
-    let cancelled = Ending {
-        cancel: true,
-        ..Ending::default()
-    };
-    assert_eq!(
-        captured_at(cancelled, AttemptEnding::Cancelled { watchdog: None }).await?,
-        DRAINED
-    );
-    let cancelled_then_killed = Ending {
-        local: Some(Fd3::Silent),
-        cancel: true,
-        ..Ending::default()
-    };
-    assert_eq!(
-        captured_at(
-            cancelled_then_killed,
-            AttemptEnding::Cancelled {
-                watchdog: Some(true)
-            }
-        )
-        .await?,
-        DRAINED
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn every_unacknowledged_kill_aborts_the_capture() -> TestResult {
-    // Endings 2, 4 and 7: the cgroup is never observed empty. Every byte
-    // read is kept, but an aborted capture is no complete frame.
-    let unkilled = Ending {
-        faults: &[Fault::Kill],
-        ..Ending::default()
-    };
-    assert_eq!(
-        captured_at(unkilled, AttemptEnding::WatchdogKillFailed).await?,
-        ABORTED
-    );
-    let violation = Ending {
-        local: Some(Fd3::Violation),
-        faults: &[Fault::Kill],
-        ..Ending::default()
-    };
-    assert_eq!(
-        captured_at(violation, AttemptEnding::ProtocolFailureKillFailed).await?,
-        ABORTED
-    );
-    let cancelled = Ending {
-        local: Some(Fd3::Silent),
-        faults: &[Fault::Kill],
-        cancel: true,
-        ..Ending::default()
-    };
-    assert_eq!(
-        captured_at(
-            cancelled,
-            AttemptEnding::Cancelled {
-                watchdog: Some(false)
-            }
-        )
-        .await?,
-        ABORTED
-    );
-    // The supervision ends at its first poll, before the capture was ever
-    // told the channel is readable; the kill answers once the queued output
-    // was read, so the abort keeps it.
-    let late = Ending {
-        late: true,
-        ..unkilled
-    };
-    assert_eq!(
-        captured_at(late, AttemptEnding::WatchdogKillFailed).await?,
-        ABORTED
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_cgroup_still_busy_after_one_termination_call_aborts_the_capture() -> TestResult {
-    // The kill is acknowledged but the tasks linger: the cgroup is observed
-    // for one termination call (the 200 ms watchdog clamped to 1 s), no
-    // longer, and the capture aborts.
-    let lingering = Ending {
-        faults: &[Fault::Lingering],
-        ..Ending::default()
-    };
-    let (elapsed, execution) = hung(lingering).await?;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert_eq!(execution.adapter.output().capture(), ABORTED);
-    // Nothing holds the unit, so the reap pass kills nothing however long it waits.
-    assert_eq!(
-        execution
-            .cgroup
-            .kills
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
-    // D (200 ms) and G (1 s) pass before the kill, then one 1 s call.
-    let call = Duration::from_secs(1);
-    assert!(elapsed >= Duration::from_millis(200) + ESCALATION_GRACE + call);
-    assert!(elapsed < Duration::from_millis(200) + ESCALATION_GRACE + 3 * call);
+    let adapter = run.adapter()?;
+    assert_eq!(adapter.output().capture(), capture_record(70, false, true));
     Ok(())
 }
 
@@ -813,11 +547,7 @@ async fn an_adapter_that_closes_stdin_leaves_the_feed_incomplete() -> TestResult
     };
     let limits = limits(100, 1_000, GENEROUS_WATCHDOG_MS);
     let run = StdioRun::with(script, TestPayload::with_input(INPUT), limits).await?;
-    let fed = run
-        .execution()?
-        .adapter
-        .input()
-        .ok_or("the feed was not timed")?;
+    let fed = run.adapter()?.input().ok_or("the feed was not timed")?;
     // EPIPE: nothing was accepted, and the feed stopped well before its deadline.
     assert_eq!((fed.expected_bytes, fed.accepted_bytes), (5, 0));
     assert!(!fed.complete);
@@ -833,11 +563,7 @@ async fn a_zero_input_window_is_a_literal_zero_window() -> TestResult {
     };
     let limits = limits(100, 0, GENEROUS_WATCHDOG_MS);
     let run = StdioRun::with(script, TestPayload::with_input(INPUT), limits).await?;
-    let fed = run
-        .execution()?
-        .adapter
-        .input()
-        .ok_or("the feed was not timed")?;
+    let fed = run.adapter()?.input().ok_or("the feed was not timed")?;
     // The closed window stops the feed before its first write.
     assert_eq!(fed.deadline, fed.start);
     assert_eq!(fed.accepted_bytes, 0);
@@ -857,11 +583,7 @@ async fn an_input_the_adapter_never_reads_closes_the_feed_at_its_deadline() -> T
     let input = vec![0x5a; 4 * 1024 * 1024];
     let limits = limits(100, 50, 400);
     let run = StdioRun::with(script, TestPayload::with_input(&input), limits).await?;
-    let fed = run
-        .execution()?
-        .adapter
-        .input()
-        .ok_or("the feed was not timed")?;
+    let fed = run.adapter()?.input().ok_or("the feed was not timed")?;
     assert_eq!(fed.expected_bytes, input.len() as u64);
     assert!(fed.accepted_bytes < fed.expected_bytes);
     assert!(fed.finish >= fed.deadline);
@@ -977,9 +699,10 @@ async fn the_output_reservation_is_held_until_the_output_is_released() -> TestRe
         .with_limits(limits(100, 1_000, GENEROUS_WATCHDOG_MS))
         .with_payload(payload);
     let recheck = root_for(&scenario.log, &job.attempt);
-    let execution = scenario.run_on(&LoopbackNetwork, job, recheck).await?;
+    let released = scenario.run_on(&LoopbackNetwork, job, recheck).await?;
+    let adapter = finish_stdio(Arc::clone(&scenario.host.adapter_done), released).await;
     assert_eq!(ledger.usage().reserved_bytes, 1_000);
-    let output = execution.adapter.into_output();
+    let output = adapter.into_output();
     let terminal = crate::TerminalResources::new(
         Err(crate::AttemptCgroupError::WrongFilesystem),
         None,

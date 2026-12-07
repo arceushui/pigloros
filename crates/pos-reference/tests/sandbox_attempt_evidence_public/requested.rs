@@ -11,7 +11,7 @@ use super::oracle::{
     bounds_raw_size, checks_envelope, encode, filled, integer, rejects_every_retyped_node,
     rejects_malformed_encodings, seal, text, unhex, with, TestResult,
 };
-use super::vectors::{RQE1_A, RQE1_B, RQE1_B_DIGEST, RQE1_C};
+use super::vectors::{RQE1_A, RQE1_B, RQE1_B_DIGEST, RQE1_C, RQE1_HELD_A, RQE1_HELD_A_DIGEST};
 
 fn decode(bytes: &[u8]) -> Result<(), ProtocolError> {
     RequestedConfigurationEvidence::from_canonical_cbor(bytes).map(|_| ())
@@ -231,10 +231,14 @@ fn rqe1_vectors_decode_and_encode_byte_for_byte() -> TestResult {
         Err(ProtocolError::InconsistentFields)
     );
     let held_a = with_terminal_hold(&vector_a_fields(), "exec");
-    let encoded = RequestedConfigurationEvidence::new(&held_a)?;
-    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(encoded.canonical_bytes())?;
+    let held_bytes = unhex(RQE1_HELD_A)?;
+    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(&held_bytes)?;
     assert_eq!(decoded.fields(), &held_a);
-    assert_eq!(encoded, decoded);
+    assert_eq!(decoded.digest().to_vec(), unhex(RQE1_HELD_A_DIGEST)?);
+    assert_eq!(
+        RequestedConfigurationEvidence::new(&held_a)?.canonical_bytes(),
+        held_bytes.as_slice()
+    );
 
     let bytes = unhex(RQE1_B)?;
     let fields = RequestedConfigurationEvidenceFields {

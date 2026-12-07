@@ -21,10 +21,10 @@ use super::oracle::{
 };
 use super::requested::{shorten_stop_timeout_readback, vector_a_fields, with_terminal_hold};
 use super::response::{runtime_key, sign};
-use super::terminated::{at_progress, timed_out_fields, tme2_from_vector};
+use super::terminated::{at_progress, timed_out_fields};
 use super::vectors::{
-    KOE1_A, KOE1_B, KOE1_C, KOE1_D, RQE1_B, TME1_A, TME1_B, TME1_C, TME1_D, TME1_E, TME1_F, TME1_G,
-    TME1_H,
+    KOE1_A, KOE1_B, KOE1_C, KOE1_D, RQE1_B, TME2_A, TME2_B, TME2_C, TME2_D, TME2_E, TME2_F, TME2_G,
+    TME2_H,
 };
 
 const WORK_LIMIT: u64 = 1_048_576;
@@ -38,7 +38,7 @@ fn attempt_evidence_requires_terminal_hold_service_for_runtime_timeout() -> Test
         (RequestedConfigurationStatus::Verified, "simple", false),
         (RequestedConfigurationStatus::Mismatch, "exec", false),
     ] {
-        let mut fixture = Fixture::released(TME1_A)?;
+        let mut fixture = Fixture::released(TME2_A)?;
         let mut requested_fields = with_terminal_hold(&vector_a_fields(), service_type);
         requested_fields.status = status;
         if status == RequestedConfigurationStatus::Mismatch {
@@ -222,7 +222,7 @@ impl Fixture {
     }
 
     pub(super) fn released(vector: &str) -> TestResult<Self> {
-        Self::observed(tme2_from_vector(vector)?)
+        Self::observed(unhex(vector)?)
     }
 
     /// The Local attempt of `fixture`, whose status-0 KOE1 holds the
@@ -364,14 +364,14 @@ impl Fixture {
 #[test]
 fn verify_accepts_the_vectors_and_every_progress() -> TestResult {
     for (fixture, contradiction, code) in [
-        (Fixture::released(TME1_A)?, None, None),
+        (Fixture::released(TME2_A)?, None, None),
         (
-            Fixture::released(TME1_B)?,
+            Fixture::released(TME2_B)?,
             Some(Contradiction::CounterDecreased),
             Some(TerminalCode::CleanupFailed),
         ),
         (
-            Fixture::released(TME1_C)?,
+            Fixture::released(TME2_C)?,
             None,
             Some(TerminalCode::Cancelled),
         ),
@@ -386,17 +386,17 @@ fn verify_accepts_the_vectors_and_every_progress() -> TestResult {
             Some(TerminalCode::CleanupFailed),
         ),
         (
-            Fixture::released(TME1_D)?.with_limits(limits(OUTPUT_LIMIT - 1, WORK_LIMIT, 1, 0))?,
+            Fixture::released(TME2_D)?.with_limits(limits(OUTPUT_LIMIT - 1, WORK_LIMIT, 1, 0))?,
             None,
             Some(TerminalCode::FileOrOutputLimit),
         ),
         (
-            Fixture::released(TME1_E)?,
+            Fixture::released(TME2_E)?,
             None,
             Some(TerminalCode::ProtocolFailure),
         ),
         (
-            Fixture::unstarted(tme2_from_vector(TME1_F)?)?,
+            Fixture::unstarted(unhex(TME2_F)?)?,
             None,
             Some(TerminalCode::ProtocolFailure),
         ),
@@ -412,45 +412,45 @@ fn verify_accepts_the_vectors_and_every_progress() -> TestResult {
 
 #[test]
 fn rule_5_one_attempt_and_grant_throughout() -> TestResult {
-    let mut other_attempt = Fixture::released(TME1_A)?;
+    let mut other_attempt = Fixture::released(TME2_A)?;
     other_attempt.grant.0 = [0x12; 16];
     other_attempt.rejects("context attempt")?;
-    let mut other_grant = Fixture::released(TME1_A)?;
+    let mut other_grant = Fixture::released(TME2_A)?;
     other_grant.grant.1 = [0x23; 32];
     other_grant.rejects("context grant")?;
-    let mut other_limits = Fixture::released(TME1_A)?;
+    let mut other_limits = Fixture::released(TME2_A)?;
     other_limits.elm1 = Some([0x34; 32]);
     other_limits.rejects("context ELM1")?;
-    let mut unbound_limits = Fixture::released(TME1_A)?;
+    let mut unbound_limits = Fixture::released(TME2_A)?;
     unbound_limits.broker_caps = [0x66; 32];
     unbound_limits.rejects("ELM1 limits that do not digest to the grant's ELM1")?;
     let attempt = filled(0x12, 16);
     let digest = filled(0x23, 32);
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .rqe1(&[2], attempt.clone())?
         .rejects("RQE1 attempt")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .rqe1(&[3], digest.clone())?
         .rejects("RQE1 grant")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .koe1(&[2], attempt.clone())?
         .rejects("KOE1 attempt")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .koe1(&[3], digest.clone())?
         .rejects("KOE1 grant")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[2], attempt)?
         .rejects("TME1 attempt")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[3], digest.clone())?
         .rejects("TME1 grant")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[4], digest.clone())?
         .rejects("TME1 ELM1")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[5], digest.clone())?
         .rejects("TME1 KOE1")?;
-    let mut unbound = Fixture::released(TME1_A)?;
+    let mut unbound = Fixture::released(TME2_A)?;
     unbound.koe1 = with(&unbound.koe1, &[6], digest)?;
     unbound.tme1 = with(
         &unbound.tme1,
@@ -463,10 +463,10 @@ fn rule_5_one_attempt_and_grant_throughout() -> TestResult {
 #[test]
 fn rule_6_rqe1_is_not_requested_exactly_at_progress_0() -> TestResult {
     let mut requested = Fixture::not_started()?;
-    requested.rqe1 = Fixture::released(TME1_A)?.rqe1;
+    requested.rqe1 = Fixture::released(TME2_A)?.rqe1;
     requested.rebind()?;
     requested.rejects("verified RQE1 at progress 0")?;
-    let mut unrequested = Fixture::released(TME1_A)?.tme1(&[26], integer(2))?;
+    let mut unrequested = Fixture::released(TME2_A)?.tme1(&[26], integer(2))?;
     unrequested.rqe1 = unhex(RQE1_B)?;
     unrequested.rebind()?;
     unrequested.rejects("unrequested RQE1 at progress 2")
@@ -474,13 +474,13 @@ fn rule_6_rqe1_is_not_requested_exactly_at_progress_0() -> TestResult {
 
 #[test]
 fn rule_4_koe1_binds_the_accepted_ready_v1() -> TestResult {
-    let mut missing = Fixture::released(TME1_A)?;
+    let mut missing = Fixture::released(TME2_A)?;
     missing.ready = None;
     missing.rejects("observed without ReadyV1")?;
     let mut unexpected = Fixture::not_started()?;
     unexpected.ready = Some(LauncherReady::new(ready_fields())?);
     unexpected.rejects("not reached with ReadyV1")?;
-    let mut other = Fixture::released(TME1_A)?;
+    let mut other = Fixture::released(TME2_A)?;
     other.ready = Some(LauncherReady::new(LauncherReadyFields {
         nonce: [0x09; 32],
         ..ready_fields()
@@ -491,7 +491,7 @@ fn rule_4_koe1_binds_the_accepted_ready_v1() -> TestResult {
     // else is a candidate, so the cascade ends in the fail-closed fallback,
     // code 2 (R9 §4.6.5): a released attempt Completes only after a
     // status-0 KOE1.
-    let failed = Fixture::released(TME1_A)?
+    let failed = Fixture::released(TME2_A)?
         .koe1(&[4], integer(2))?
         .koe1(&[7], Value::Null)?
         .tme1(&[21], Value::Null)?
@@ -555,11 +555,11 @@ fn rule_4_koe1_binds_the_accepted_ready_v1() -> TestResult {
     ] {
         let ready = LauncherReady::new(fields)?;
         let mut fixture =
-            Fixture::released(TME1_A)?.koe1(&[5], Value::Bytes(ready.digest.to_vec()))?;
+            Fixture::released(TME2_A)?.koe1(&[5], Value::Bytes(ready.digest.to_vec()))?;
         fixture.ready = Some(ready);
         fixture.rejects(case)?;
     }
-    let mut runtime = Fixture::released(TME1_A)?;
+    let mut runtime = Fixture::released(TME2_A)?;
     runtime.provider[1].inode += 100;
     runtime.rejects("provider namespaces of another runtime")
 }
@@ -567,7 +567,7 @@ fn rule_4_koe1_binds_the_accepted_ready_v1() -> TestResult {
 /// TME1-A with `/work` capacity `capacity` in KOE1 and `work-after`,
 /// verified against ELM1 limit 9 `limit`.
 fn work(limit: u64, capacity: u64) -> TestResult<Fixture> {
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, limit, 1, 0))?
         .koe1(&[7, 11, 1], integer(capacity))?
         .tme1(&[21, 1], integer(capacity))
@@ -596,11 +596,11 @@ fn rule_4_work_capacity_is_exactly_the_limit_rounded_up_to_a_block() -> TestResu
     work(1_000_000, 1_000_001)?.rejects("an unaligned capacity")?;
     // The rounding of a limit near `u64::MAX` overflows and is refused.
     work(u64::MAX - 1, u64::MAX)?.rejects("a rounding that overflows")?;
-    let unobserved = Fixture::released(TME1_A)?
+    let unobserved = Fixture::released(TME2_A)?
         .koe1(&[7, 11], Value::Null)?
         .tme1(&[26], integer(2))?;
     unobserved.rejects("no KOE1 work with a nonzero limit")?;
-    let none = Fixture::released(TME1_A)?
+    let none = Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, 0, 1, 0))?
         .koe1(&[7, 11], Value::Null)?
         .tme1(&[21], Value::Null)?;
@@ -610,14 +610,14 @@ fn rule_4_work_capacity_is_exactly_the_limit_rounded_up_to_a_block() -> TestResu
 #[test]
 fn rule_2_local_network_and_work_after_follow_mode_and_elm1() -> TestResult {
     let network = Value::Array(vec![Value::Null, Value::Bool(false)]);
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .local(KOE1_C, Vec::new())?
         .rejects("Local released without a proxy session")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[19], network.clone())?
         .local(KOE1_C, Vec::new())?
         .accepts()?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[19], network.clone())?
         .rejects("air-gapped with a proxy session")?;
 
@@ -630,7 +630,7 @@ fn rule_2_local_network_and_work_after_follow_mode_and_elm1() -> TestResult {
     Fixture::observed(with(&at_progress(1)?, &[19], network)?)?
         .rejects("air-gapped started with a proxy session")?;
 
-    let unlimited = Fixture::released(TME1_A)?
+    let unlimited = Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, 0, 1, 0))?
         .koe1(&[7, 11], Value::Null)?
         .tme1(&[26], integer(2))?;
@@ -652,7 +652,7 @@ fn rule_2_local_network_and_work_after_follow_mode_and_elm1() -> TestResult {
 #[test]
 fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
     let ledger = |output, live, incomplete| -> TestResult<Fixture> {
-        Fixture::released(TME1_A)?.with_limits(limits(output, WORK_LIMIT, live, incomplete))
+        Fixture::released(TME2_A)?.with_limits(limits(output, WORK_LIMIT, live, incomplete))
     };
     ledger(OUTPUT_LIMIT, 0, 0)?.rejects("live attempts above ELM1 13")?;
     ledger(OUTPUT_LIMIT, 1, 0)?
@@ -678,16 +678,16 @@ fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
     ledger(OUTPUT_LIMIT, 1, 0)?.accepts()?;
     ledger(OUTPUT_LIMIT - 1, 1, 0)?.rejects("a capture above ELM1 8")?;
     // TME1-D: the ceiling at ELM1[8] = 69, and the same capture over 68.
-    Fixture::released(TME1_D)?
+    Fixture::released(TME2_D)?
         .with_limits(limits(OUTPUT_LIMIT - 1, WORK_LIMIT, 1, 0))?
         .accepts()?;
-    Fixture::released(TME1_D)?
+    Fixture::released(TME2_D)?
         .with_limits(limits(OUTPUT_LIMIT - 2, WORK_LIMIT, 1, 0))?
         .rejects("TME1-D over ELM1 8 = 68")?;
     for missing in [8, 9, 13, 14] {
         let mut remaining = limits(OUTPUT_LIMIT, WORK_LIMIT, 1, 0);
         remaining.retain(|limit| limit.limit_id != missing);
-        Fixture::released(TME1_A)?
+        Fixture::released(TME2_A)?
             .with_limits(remaining)?
             .rejects(&format!("ELM1 {missing} missing"))?;
     }
@@ -696,13 +696,13 @@ fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
 
 #[test]
 fn rule_7_contradiction_and_terminal_code_are_recomputed() -> TestResult {
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[26], integer(8))?
         .rejects("Completed recorded as a crash")?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[12], integer(0))?
         .rejects("a contradiction that does not hold")?;
-    Fixture::released(TME1_B)?
+    Fixture::released(TME2_B)?
         .tme1(&[12], Value::Null)?
         .rejects("an omitted contradiction")
 }
@@ -726,9 +726,9 @@ fn successor_of(previous: &[u8]) -> TestResult<Vec<u8>> {
 
 #[test]
 fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
-    let first = Fixture::released(TME1_A)?;
+    let first = Fixture::released(TME2_A)?;
     let successor = |change: &dyn Fn(&mut Vec<Value>) -> TestResult| -> TestResult<Fixture> {
-        let mut fixture = Fixture::released(TME1_A)?;
+        let mut fixture = Fixture::released(TME2_A)?;
         fixture.tme1 = edit(&successor_of(&first.tme1)?, |fields| change(fields))?;
         fixture.previous = Some(first.tme1.clone());
         Ok(fixture)
@@ -737,11 +737,11 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
     let mut orphan = successor(&|_| Ok(()))?;
     orphan.previous = None;
     orphan.rejects("a successor without its predecessor")?;
-    let mut first_with_previous = Fixture::released(TME1_A)?;
+    let mut first_with_previous = Fixture::released(TME2_A)?;
     first_with_previous.previous = Some(first.tme1.clone());
     first_with_previous.rejects("a first TME1 given a predecessor")?;
     let mut wrong = successor(&|_| Ok(()))?;
-    wrong.previous = Some(Fixture::released(TME1_C)?.tme1);
+    wrong.previous = Some(Fixture::released(TME2_C)?.tme1);
     wrong.rejects("another predecessor")?;
     successor(&|fields| set(fields, &[22], integer(1_005_000_000_001)))?
         .rejects("a changed field")?;
@@ -759,14 +759,14 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
     .rejects("no output transfer")?;
 
     let second = successor_of(&successor(&|_| Ok(()))?.tme1)?;
-    let mut chained = Fixture::released(TME1_A)?;
+    let mut chained = Fixture::released(TME2_A)?;
     chained.previous = Some(successor(&|_| Ok(()))?.tme1);
     chained.tme1 = second;
     chained.rejects("a successor of a successor")?;
 
     // R9 §4.7: the output transfer is "now present", so a predecessor had
     // none.
-    let transferred = Fixture::released(TME1_A)?.tme1(
+    let transferred = Fixture::released(TME2_A)?.tme1(
         &[18],
         Value::Array(vec![
             integer(1_001_000_000_000),
@@ -778,7 +778,7 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
         ]),
     )?;
     transferred.accepts()?;
-    let mut after_transfer = Fixture::released(TME1_A)?;
+    let mut after_transfer = Fixture::released(TME2_A)?;
     after_transfer.tme1 = successor_of(&transferred.tme1)?;
     after_transfer.previous = Some(transferred.tme1);
     after_transfer.rejects("a predecessor whose output transfer had started")
@@ -827,7 +827,7 @@ fn receipt(fixture: &Fixture) -> TestResult<SandboxProviderReceipt> {
 
 #[test]
 fn rules_5_and_6_spr1_binds_the_records() -> TestResult {
-    for fixture in [Fixture::released(TME1_A)?, Fixture::not_started()?] {
+    for fixture in [Fixture::released(TME2_A)?, Fixture::not_started()?] {
         let evidence = fixture.accepts()?;
         let bound = receipt(&fixture)?;
         assert_eq!(evidence.verify_receipt(&bound), Ok(()));
@@ -883,16 +883,16 @@ fn rules_5_and_6_spr1_binds_the_records() -> TestResult {
 #[test]
 fn r10_rule_7_the_feed_and_launch_failures_select_their_codes() -> TestResult {
     // A released attempt without `adapter-input` lacks evidence: code 2.
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[27], Value::Null)?
         .tme1(&[26], integer(2))?
         .accepts()?;
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[27], Value::Null)?
         .rejects("Completed without the stdin feed")?;
     // A closed ledger quarantines (code 2); a channel failure is code 9.
     for (failure, code) in [(5, 2), (4, 9)] {
-        let record = edit(&tme2_from_vector(TME1_F)?, |fields| {
+        let record = edit(&unhex(TME2_F)?, |fields| {
             set(fields, &[7], integer(failure))?;
             set(fields, &[26], integer(code))
         })?;
@@ -900,7 +900,7 @@ fn r10_rule_7_the_feed_and_launch_failures_select_their_codes() -> TestResult {
         Fixture::unstarted(with(&record, &[26], integer(10))?)?
             .rejects(&format!("launch failure {failure} as code 10"))?;
     }
-    Fixture::released(TME1_E)?
+    Fixture::released(TME2_E)?
         .tme1(&[26], Value::Null)?
         .rejects("an incomplete feed recorded as Completed")
 }
@@ -910,7 +910,7 @@ fn r10_rule_7_the_feed_and_launch_failures_select_their_codes() -> TestResult {
 #[test]
 fn rule_2_work_after_follows_a_status_0_koe1() -> TestResult {
     // Status 0 with `work-after`: unchanged.
-    let present = Fixture::released(TME1_A)?;
+    let present = Fixture::released(TME2_A)?;
     let (requested, observed, termination, _) = present.records()?;
     present.accepts()?;
     assert_eq!(
@@ -919,7 +919,7 @@ fn rule_2_work_after_follows_a_status_0_koe1() -> TestResult {
     );
     // Status 0 with a null `work-after`: missing evidence, code 2 and
     // quarantine; the D5 `/work` identity check is skipped.
-    let unread = Fixture::released(TME1_A)?
+    let unread = Fixture::released(TME2_A)?
         .tme1(&[21], Value::Null)?
         .tme1(&[26], integer(2))?;
     let (requested, observed, termination, _) = unread.records()?;
@@ -964,7 +964,7 @@ fn rule_2_work_after_follows_a_status_0_koe1() -> TestResult {
         .koe1(&[7], Value::Null)?
         .rejects("work-after after a failed KOE1")?;
     // Limit 9 zero with `work-after`: still refused.
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, 0, 1, 0))?
         .koe1(&[7, 11], Value::Null)?
         .tme1(&[26], integer(2))?
@@ -974,7 +974,7 @@ fn rule_2_work_after_follows_a_status_0_koe1() -> TestResult {
 /// A released Local attempt whose KOE1 holds the readback of `koe1`.
 fn local_released(koe1: &str, endpoints: Vec<SocketAddr>) -> TestResult<Fixture> {
     let network = Value::Array(vec![Value::Null, Value::Bool(false)]);
-    Fixture::released(TME1_A)?
+    Fixture::released(TME2_A)?
         .tme1(&[19], network)?
         .local(koe1, endpoints)
 }
@@ -998,7 +998,7 @@ fn r14_rule_2_the_network_readback_follows_the_mode() -> TestResult {
         let mut present = local_released(KOE1_C, Vec::new())?;
         present.mode = mode;
         present.rejects(&format!("a readback in {mode:?}"))?;
-        let mut absent = Fixture::released(TME1_A)?;
+        let mut absent = Fixture::released(TME2_A)?;
         absent.mode = mode;
         absent.accepts()?;
     }
@@ -1138,17 +1138,17 @@ fn r14_rule_4_routes_chains_and_egress_are_exact() -> TestResult {
 fn r14_launch_failures_6_and_7_follow_their_modes() -> TestResult {
     for (vector, mode, code) in [
         (
-            TME1_G,
+            TME2_G,
             SandboxExecutionMode::Local,
             TerminalCode::IpcFailure,
         ),
         (
-            TME1_H,
+            TME2_H,
             SandboxExecutionMode::Replay,
             TerminalCode::ProtocolFailure,
         ),
     ] {
-        let mut fixture = Fixture::unstarted(tme2_from_vector(vector)?)?;
+        let mut fixture = Fixture::unstarted(unhex(vector)?)?;
         fixture.mode = mode;
         let (requested, observed, termination, _) = fixture.records()?;
         fixture.accepts()?;
@@ -1157,14 +1157,14 @@ fn r14_launch_failures_6_and_7_follow_their_modes() -> TestResult {
         assert!(!classification.quarantined());
     }
     for (vector, mode) in [
-        (TME1_G, SandboxExecutionMode::Replay),
-        (TME1_G, SandboxExecutionMode::AirGapped),
-        (TME1_G, SandboxExecutionMode::Fork),
-        (TME1_H, SandboxExecutionMode::Local),
-        (TME1_H, SandboxExecutionMode::AirGapped),
-        (TME1_H, SandboxExecutionMode::Fork),
+        (TME2_G, SandboxExecutionMode::Replay),
+        (TME2_G, SandboxExecutionMode::AirGapped),
+        (TME2_G, SandboxExecutionMode::Fork),
+        (TME2_H, SandboxExecutionMode::Local),
+        (TME2_H, SandboxExecutionMode::AirGapped),
+        (TME2_H, SandboxExecutionMode::Fork),
     ] {
-        let mut fixture = Fixture::unstarted(tme2_from_vector(vector)?)?;
+        let mut fixture = Fixture::unstarted(unhex(vector)?)?;
         fixture.mode = mode;
         fixture.rejects(&format!("{mode:?}"))?;
     }

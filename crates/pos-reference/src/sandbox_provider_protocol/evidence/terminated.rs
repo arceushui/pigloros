@@ -35,7 +35,7 @@ const MAX_SIGNAL: u8 = 64;
 /// body prefix, each after its 4-byte length (R10 §4.6).
 const MIN_FRAMED_BYTES: u64 = 21;
 
-/// TME1 `cleanup.empty-basis`: how the cgroup was proved empty.
+/// TME2 `cleanup.empty-basis`: how the cgroup was proved empty.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum CgroupEmptyBasis {
@@ -45,7 +45,7 @@ pub enum CgroupEmptyBasis {
     Deleted = 1,
 }
 
-/// TME1 `baseline` or `terminal`: one cgroup snapshot with its four raw
+/// TME2 `baseline` or `terminal`: one cgroup snapshot with its four raw
 /// sources (R9 §4.6.2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CgroupSources {
@@ -98,7 +98,7 @@ impl CgroupSources {
     }
 }
 
-/// TME1 `input`, `output-transfer` or `adapter-input`.
+/// TME2 `input`, `output-transfer` or `adapter-input`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferRecord {
     /// When the transfer started (`CLOCK_MONOTONIC` nanoseconds).
@@ -150,7 +150,7 @@ impl TransferRecord {
     }
 }
 
-/// TME1 `output-capture`.
+/// TME2 `output-capture`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputCaptureRecord {
     /// The output bytes accepted, at most 128 MiB.
@@ -186,7 +186,7 @@ impl OutputCaptureRecord {
     }
 }
 
-/// TME1 `local-network`.
+/// TME2 `local-network`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalNetworkRecord {
     /// Why the proxy session ended; `None` for a clean close at a frame
@@ -213,7 +213,7 @@ impl LocalNetworkRecord {
     }
 }
 
-/// TME1 `admission`: the shared admission ledger at AGR1.
+/// TME2 `admission`: the shared admission ledger at AGR1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdmissionLedger {
     /// Live attempts after this attempt's acquire (ELM1 ID 13), `1..=256`.
@@ -239,7 +239,7 @@ impl AdmissionLedger {
     }
 }
 
-/// TME1 `cleanup`: what the terminal cleanup achieved.
+/// TME2 `cleanup`: what the terminal cleanup achieved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CleanupRecord {
     /// The result.
@@ -270,7 +270,7 @@ impl CleanupRecord {
     }
 }
 
-/// The unsigned fields of one TME1, in R9 order.
+/// The unsigned fields of one TME2, in R9 order (before ordinal 28).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminationEvidenceFields {
     /// 2: the attempt.
@@ -582,7 +582,7 @@ impl TerminationEvidence {
         &self.bytes
     }
 
-    /// The classification view of this TME1 with the RQE1 and KOE1 it
+    /// The classification view of this TME2 with the RQE1 and KOE1 it
     /// binds, which the caller has bound: a verifier recomputes the
     /// contradiction and terminal code from it (R9 §6 rule 7).
     #[must_use]

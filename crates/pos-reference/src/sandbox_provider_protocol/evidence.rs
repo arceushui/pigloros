@@ -10,7 +10,7 @@
 //!   requested properties and the typed readback that verified them;
 //! * [`KernelObservationEvidence`] (KOE1): the kernel observation of the
 //!   released unit. Its self-digest *is* `observed_state_digest`;
-//! * [`TerminationEvidence`] (TME1): everything the terminal code depends on,
+//! * [`TerminationEvidence`] (TME2): everything the terminal code depends on,
 //!   with the cgroup counter sources as read.
 //!
 //! Each record has one encoder and one strict decoder, and the encoder
@@ -309,7 +309,7 @@ impl EffectiveLimitRecord<'_> {
     }
 }
 
-/// The RQE1, KOE1 and TME1 of one attempt, verified together (R9 §6).
+/// The RQE1, KOE1 and TME2 of one attempt, verified together (R9 §6).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttemptEvidence {
     requested: RequestedConfigurationEvidence,
@@ -397,7 +397,7 @@ impl AttemptEvidence {
 
     /// Verify that SPR1 binds these records (R9 §6 rules 5 and 6): the
     /// attempt, grant and ELM1; ordinals 19, 20 and 22; the `ReadyV1` digest
-    /// that KOE1 binds; and a `ReleaseV1` exactly when TME1 progress is 2.
+    /// that KOE1 binds; and a `ReleaseV1` exactly when TME2 progress is 2.
     ///
     /// Ordinal 21 is checked against the admitted HCP1 when the receipt is
     /// authenticated.
@@ -433,11 +433,11 @@ impl AttemptEvidence {
     /// SPR1 and SPY1 name, with its request, attempt, ELM1, authority and
     /// epochs. SPR1 must bind these records and copy
     /// `negative_probe_evidence`, the admitted HCP1 ordinal 7. The SAU1 chain
-    /// must be complete and bind KOE1 (events 11 to 13) and TME1 (events 0
-    /// to 10). SPY1's outcome and its terminal event must be TME1's terminal
+    /// must be complete and bind KOE1 (events 11 to 13) and TME2 (events 0
+    /// to 10). SPY1's outcome and its terminal event must be TME2's terminal
     /// code, and a `ReleaseV1` exists exactly when SPR1 names one: it binds
     /// the KOE1 digest, which must then have status 0. A `Completed` SPY1's
-    /// output descriptor must be exactly as long as TME1
+    /// output descriptor must be exactly as long as TME2
     /// `output-capture.accepted-bytes` (R10 I6).
     ///
     /// # Errors
@@ -467,10 +467,10 @@ impl AttemptEvidence {
         self.released(response.release, &receipt, key)
     }
 
-    /// Rule 8: SPY1's outcome is the one TME1's code selects, and its last
+    /// Rule 8: SPY1's outcome is the one TME2's code selects, and its last
     /// event is that code; `Completed` has no terminal event, and code 0
     /// never occurs. A `Completed` output descriptor is exactly as long as
-    /// the captured output TME1 records (R10 I6).
+    /// the captured output TME2 records (R10 I6).
     fn reported(&self, result: &SandboxProviderResult) -> bool {
         let termination = self.termination.fields();
         let code = termination.terminal_code;
@@ -535,8 +535,8 @@ impl AttemptEvidence {
     }
 
     /// Rule 5, and rule 6's RQE1 binding: one attempt and grant throughout,
-    /// TME1 binds KOE1 and ELM1, KOE1 binds RQE1, and RQE1 is
-    /// `NotRequested` exactly when TME1 progress is 0.
+    /// TME2 binds KOE1 and ELM1, KOE1 binds RQE1, and RQE1 is
+    /// `NotRequested` exactly when TME2 progress is 0.
     fn bound(&self, context: &AttemptEvidenceContext<'_>) -> bool {
         let (requested, observed, termination) = (
             self.requested.fields(),

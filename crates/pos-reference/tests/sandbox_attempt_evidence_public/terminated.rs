@@ -1,7 +1,7 @@
-//! TME1: the R10 §8.3 vectors as R14 §4.5 replaces them, the R14 §4.6
+//! TME2: the R10 §8.3 vectors as R14 §4.5 replaces them, the R14 §4.6
 //! vectors, the R9 §4.6.2 parser, the R9 §4.6.3 and R10 §4.8 shape tables,
-//! and R9 §6 rules 1, 2, 7 and 9 within the record, as R10 §7 and R14 §3.5
-//! extend them.
+//! and R9 §6 rules 1, 2, 7 and 9 within the record, as R10 §7, R14 §3.5 and
+//! R17 extend them.
 
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -22,21 +22,12 @@ use super::oracle::{
     rejects_malformed_encodings, set, text, unhex, unsigned, with, TestResult,
 };
 use super::vectors::{
-    KOE1_A, KOE1_A_DIGEST, KOE1_B_DIGEST, TME1_A, TME1_B, TME1_C, TME1_D, TME1_E, TME1_F, TME1_G,
-    TME1_H,
+    KOE1_A, KOE1_A_DIGEST, KOE1_B_DIGEST, TME1_A, TME2_A, TME2_B, TME2_C, TME2_D, TME2_E, TME2_F,
+    TME2_G, TME2_H,
 };
 
 pub(super) fn decode(bytes: &[u8]) -> Result<(), ProtocolError> {
     TerminationEvidence::from_canonical_cbor(bytes).map(|_| ())
-}
-
-/// Upgrade a historical 28-element TME1 hex vector to a 29-element TME2 record
-/// with no runtime-timeout proof.
-pub(super) fn tme2_from_vector(hex: &str) -> TestResult<Vec<u8>> {
-    let mut fields = unsigned(&unhex(hex)?)?;
-    fields[0] = text("TME2");
-    fields.push(Value::Null);
-    super::oracle::seal("TME2", fields)
 }
 
 const CGROUP: CgroupIdentity = CgroupIdentity {
@@ -503,14 +494,14 @@ fn transfer(values: [u64; 5], complete: bool) -> Value {
 }
 
 /// A unit identity, snapshot, service, capture and `/work` reading copied
-/// from TME1-A.
+/// from TME2-A.
 fn vector_field(index: usize) -> TestResult<Value> {
-    Ok(unsigned(&tme2_from_vector(TME1_A)?)?[index].clone())
+    Ok(unsigned(&unhex(TME2_A)?)?[index].clone())
 }
 
-/// A decodable TME2 at each progress, derived from TME1-A.
+/// A decodable TME2 at each progress, derived from TME2-A.
 pub(super) fn at_progress(progress: u64) -> TestResult<Vec<u8>> {
-    let vector = tme2_from_vector(TME1_A)?;
+    let vector = unhex(TME2_A)?;
     match progress {
         0 => edit(&vector, |fields| {
             fields[6] = integer(0);
@@ -536,7 +527,7 @@ pub(super) fn at_progress(progress: u64) -> TestResult<Vec<u8>> {
 
 /// Every optional field present at once.
 fn every_field_present() -> TestResult<Vec<u8>> {
-    edit(&tme2_from_vector(TME1_A)?, |fields| {
+    edit(&unhex(TME2_A)?, |fields| {
         fields[12] = integer(0);
         fields[18] = transfer([1, 3, 2, 4, 4], true);
         fields[19] = Value::Array(vec![integer(2), Value::Bool(true)]);
@@ -549,21 +540,21 @@ fn every_field_present() -> TestResult<Vec<u8>> {
 
 #[test]
 fn tme2_vectors_decode_and_encode_byte_for_byte() -> TestResult {
+    assert_eq!(
+        TerminationEvidence::from_canonical_cbor(&unhex(TME1_A)?),
+        Err(ProtocolError::InvalidEncoding)
+    );
     for (vector, fields) in [
-        (TME1_A, vector_a_fields()?),
-        (TME1_B, vector_b_fields()?),
-        (TME1_C, vector_c_fields()?),
-        (TME1_D, vector_d_fields()?),
-        (TME1_E, vector_e_fields()?),
-        (TME1_F, vector_f_fields()?),
-        (TME1_G, vector_g_fields()?),
-        (TME1_H, vector_h_fields()?),
+        (TME2_A, vector_a_fields()?),
+        (TME2_B, vector_b_fields()?),
+        (TME2_C, vector_c_fields()?),
+        (TME2_D, vector_d_fields()?),
+        (TME2_E, vector_e_fields()?),
+        (TME2_F, vector_f_fields()?),
+        (TME2_G, vector_g_fields()?),
+        (TME2_H, vector_h_fields()?),
     ] {
-        assert_eq!(
-            TerminationEvidence::from_canonical_cbor(&unhex(vector)?),
-            Err(ProtocolError::InvalidEncoding)
-        );
-        let bytes = tme2_from_vector(vector)?;
+        let bytes = unhex(vector)?;
         let decoded = TerminationEvidence::from_canonical_cbor(&bytes)?;
         assert_eq!(decoded.fields(), &fields);
         assert_eq!(decoded.canonical_bytes(), bytes.as_slice());
@@ -632,17 +623,14 @@ fn tme2_facts_are_the_classification_view() -> TestResult {
     };
     assert_eq!(termination.facts(&requested, &observed), expected);
 
-    let unreadable = TerminationEvidence::from_canonical_cbor(&with(
-        &tme2_from_vector(TME1_A)?,
-        &[22],
-        integer(0),
-    )?)?;
+    let unreadable =
+        TerminationEvidence::from_canonical_cbor(&with(&unhex(TME2_A)?, &[22], integer(0))?)?;
     assert_eq!(
         unreadable.facts(&requested, &observed).watchdog_deadline,
         None
     );
     let counted = TerminationEvidence::from_canonical_cbor(&with(
-        &tme2_from_vector(TME1_A)?,
+        &unhex(TME2_A)?,
         &[10, 2, 0],
         Value::Bytes(b"oom_kill 007\nmax 18446744073709551615\n".to_vec()),
     )?)?;
@@ -656,19 +644,19 @@ fn tme2_facts_are_the_classification_view() -> TestResult {
 }
 
 #[test]
-fn tme1_rule_1_envelope_size_and_types() -> TestResult {
-    checks_envelope(&tme2_from_vector(TME1_A)?, decode)?;
-    rejects_malformed_encodings(&tme2_from_vector(TME1_A)?, decode);
+fn tme2_rule_1_envelope_size_and_types() -> TestResult {
+    checks_envelope(&unhex(TME2_A)?, decode)?;
+    rejects_malformed_encodings(&unhex(TME2_A)?, decode);
     bounds_raw_size(64 * 1024, decode);
     for record in [
-        tme2_from_vector(TME1_A)?,
-        tme2_from_vector(TME1_B)?,
-        tme2_from_vector(TME1_C)?,
-        tme2_from_vector(TME1_D)?,
-        tme2_from_vector(TME1_E)?,
-        tme2_from_vector(TME1_F)?,
-        tme2_from_vector(TME1_G)?,
-        tme2_from_vector(TME1_H)?,
+        unhex(TME2_A)?,
+        unhex(TME2_B)?,
+        unhex(TME2_C)?,
+        unhex(TME2_D)?,
+        unhex(TME2_E)?,
+        unhex(TME2_F)?,
+        unhex(TME2_G)?,
+        unhex(TME2_H)?,
         every_field_present()?,
         at_progress(0)?,
         with(&at_progress(1)?, &[7], integer(2))?,
@@ -680,7 +668,7 @@ fn tme1_rule_1_envelope_size_and_types() -> TestResult {
 }
 
 #[test]
-fn tme1_rule_2_zero_identities_and_closed_codes() -> TestResult {
+fn tme2_rule_2_zero_identities_and_closed_codes() -> TestResult {
     let every = every_field_present()?;
     for (path, value) in [
         (vec![2], filled(0, 16)),
@@ -768,7 +756,7 @@ fn ordered_transfer() -> Value {
 }
 
 #[test]
-fn tme1_rule_2_shape_at_progress_0() -> TestResult {
+fn tme2_rule_2_shape_at_progress_0() -> TestResult {
     let baseline = vector_field(10)?;
     check_shapes(
         0,
@@ -808,7 +796,7 @@ fn tme1_rule_2_shape_at_progress_0() -> TestResult {
 }
 
 #[test]
-fn tme1_rule_2_shape_at_progress_1() -> TestResult {
+fn tme2_rule_2_shape_at_progress_1() -> TestResult {
     let null = || Value::Null;
     check_shapes(
         1,
@@ -864,7 +852,7 @@ fn tme1_rule_2_shape_at_progress_1() -> TestResult {
 }
 
 #[test]
-fn tme1_rule_2_shape_at_progress_2() -> TestResult {
+fn tme2_rule_2_shape_at_progress_2() -> TestResult {
     let null = || Value::Null;
     check_shapes(
         2,
@@ -888,8 +876,8 @@ fn tme1_rule_2_shape_at_progress_2() -> TestResult {
 }
 
 #[test]
-fn tme1_main_exit_status_and_empty_basis_rules() -> TestResult {
-    let vector = tme2_from_vector(TME1_A)?;
+fn tme2_main_exit_status_and_empty_basis_rules() -> TestResult {
+    let vector = unhex(TME2_A)?;
     for (result, exit, status, accepted) in [
         (0, 0, 0, true),
         (0, 0, 1, false),
@@ -939,10 +927,10 @@ fn tme1_main_exit_status_and_empty_basis_rules() -> TestResult {
 }
 
 #[test]
-fn tme1_rule_9_transfers_and_cleanup_are_ordered() -> TestResult {
+fn tme2_rule_9_transfers_and_cleanup_are_ordered() -> TestResult {
     // Without the stdin feed, whose own ordering against `input` is tested
     // separately, so each input transfer is checked alone.
-    let vector = with(&tme2_from_vector(TME1_A)?, &[27], Value::Null)?;
+    let vector = with(&unhex(TME2_A)?, &[27], Value::Null)?;
     let (start, deadline, finish) = (999_000_000_000, 1_001_000_000_000, 999_500_000_000);
     for (input, accepted) in [
         (transfer([deadline, deadline, deadline, 5, 5], true), true),
@@ -989,7 +977,7 @@ fn tme1_rule_9_transfers_and_cleanup_are_ordered() -> TestResult {
 type SourceCase = (usize, Vec<u8>, Result<(), ProtocolError>);
 
 fn check_sources(cases: Vec<SourceCase>) -> TestResult {
-    let vector = tme2_from_vector(TME1_A)?;
+    let vector = unhex(TME2_A)?;
     for (source, bytes, expected) in cases {
         let description = format!("source {source}: {:?}", String::from_utf8_lossy(&bytes));
         assert_eq!(
@@ -1002,7 +990,7 @@ fn check_sources(cases: Vec<SourceCase>) -> TestResult {
 }
 
 #[test]
-fn tme1_rule_7_parser_accepts_the_normative_forms() -> TestResult {
+fn tme2_rule_7_parser_accepts_the_normative_forms() -> TestResult {
     // 17 + 400 * 10 + 76 + 3 = 4096 bytes.
     let mut largest = b"oom_kill 0\nmax 0\n".to_vec();
     for index in 0..400 {
@@ -1025,7 +1013,7 @@ fn tme1_rule_7_parser_accepts_the_normative_forms() -> TestResult {
         ),
         (0, b"oom_kill\r0\nmax 0\n".to_vec(), Ok(())),
     ])?;
-    let vector = tme2_from_vector(TME1_A)?;
+    let vector = unhex(TME2_A)?;
     assert_eq!(
         decode(&with(
             &vector,
@@ -1046,7 +1034,7 @@ fn tme1_rule_7_parser_accepts_the_normative_forms() -> TestResult {
 }
 
 #[test]
-fn tme1_rule_7_parser_rejects_every_other_form() -> TestResult {
+fn tme2_rule_7_parser_rejects_every_other_form() -> TestResult {
     let invalid = |source: usize, bytes: &[u8]| -> SourceCase {
         (source, bytes.to_vec(), Err(ProtocolError::InvalidEncoding))
     };
@@ -1074,7 +1062,7 @@ fn tme1_rule_7_parser_rejects_every_other_form() -> TestResult {
 }
 
 #[test]
-fn tme1_encoder_applies_the_decoder_rules() -> TestResult {
+fn tme2_encoder_applies_the_decoder_rules() -> TestResult {
     let mut fields = vector_a_fields()?;
     fields.ending = None;
     assert_eq!(
@@ -1099,7 +1087,7 @@ const fn expect(accepted: bool) -> Result<(), ProtocolError> {
 }
 
 #[test]
-fn tme1_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestResult {
+fn tme2_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestResult {
     let capture = |accepted: u64, ceiling: bool, frame: bool| {
         Value::Array(vec![
             integer(accepted),
@@ -1107,7 +1095,7 @@ fn tme1_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestRes
             Value::Bool(frame),
         ])
     };
-    let vector = tme2_from_vector(TME1_A)?;
+    let vector = unhex(TME2_A)?;
     for (value, accepted) in [
         // R10 §8.3: `[5, false, true]` is too short to be framed.
         (capture(5, false, true), false),
@@ -1123,21 +1111,17 @@ fn tme1_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestRes
             "{value:?}"
         );
     }
-    // TME1-D with `complete-frame` true.
+    // TME2-D with `complete-frame` true.
     assert_eq!(
-        decode(&with(
-            &tme2_from_vector(TME1_D)?,
-            &[17, 2],
-            Value::Bool(true)
-        )?),
+        decode(&with(&unhex(TME2_D)?, &[17, 2], Value::Bool(true))?),
         Err(ProtocolError::InconsistentFields)
     );
     Ok(())
 }
 
 #[test]
-fn tme1_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
-    let vector = tme2_from_vector(TME1_A)?;
+fn tme2_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
+    let vector = unhex(TME2_A)?;
     let window = |start: u64, finish: u64, expected: u64, complete: bool| {
         transfer([start, FEED_DEADLINE, finish, expected, expected], complete)
     };
@@ -1175,18 +1159,18 @@ fn tme1_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
     }
     // A feed recorded before `ReleaseV1` or without a start is rejected.
     assert_eq!(
-        decode(&with(&tme2_from_vector(TME1_F)?, &[27], vector_field(27)?)?),
+        decode(&with(&unhex(TME2_F)?, &[27], vector_field(27)?)?),
         Err(ProtocolError::InconsistentFields)
     );
     Ok(())
 }
 
-/// R14 §4.6: launch failures 6 and 7 require progress 0, so TME1-G at
+/// R14 §4.6: launch failures 6 and 7 require progress 0, so TME2-G at
 /// progress 1 (a start job, no unit) is refused.
 #[test]
-fn tme1_r14_launch_failures_6_and_7_require_progress_0() -> TestResult {
-    for vector in [TME1_G, TME1_H] {
-        let started = edit(&tme2_from_vector(vector)?, |fields| {
+fn tme2_r14_launch_failures_6_and_7_require_progress_0() -> TestResult {
+    for vector in [TME2_G, TME2_H] {
+        let started = edit(&unhex(vector)?, |fields| {
             fields[6] = integer(1);
             fields[8] = integer(0);
             Ok(())

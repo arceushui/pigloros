@@ -286,7 +286,7 @@ def _check_row(row: list[str]) -> tuple[Any, ...]:
     name, fields = row[0], row[1:]
     if name in ("ready1", "release1") and len(fields) == 1 and fields[0] in ("present", "absent"):
         return (name,)
-    if name in ("rqe1", "koe1", "tme1") and len(fields) == 1 and HEX.match(fields[0]):
+    if name in ("rqe1", "koe1", "tme2") and len(fields) == 1 and HEX.match(fields[0]):
         return (name,)
     if name == "outcome" and len(fields) == 1 and fields[0]:
         return (name,)

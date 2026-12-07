@@ -1,30 +1,24 @@
 use std::{
     fs::File,
     future::Future,
-    io::Write,
     net::SocketAddr,
-    os::{
-        fd::{AsFd, OwnedFd as StdOwnedFd},
-        unix::net::UnixStream,
-    },
+    os::fd::{AsFd, OwnedFd as StdOwnedFd},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    thread,
     time::Duration,
 };
 
 use pos_reference::sandbox_provider_protocol::{
-    LocalNetworkTermination, NetworkCapability, NetworkCaptureStore, NetworkExchangePlan,
-    NetworkExchangeReply, NetworkExchangeRequest, SandboxExecutionMode,
+    NetworkCapability, NetworkCaptureStore, NetworkExchangePlan, SandboxExecutionMode,
 };
 use zbus::OwnedFd;
 
 use super::*;
 use crate::test_fixtures::{
-    authority, capability, capture_store, grant_authority, plan, remote, LoopbackConnector,
-    TestResult, ATTEMPT, OTHER, REQUEST, RESPONSE,
+    authority, capability, capture_store, grant_authority, plan, LoopbackConnector, TestResult,
+    ATTEMPT, OTHER,
 };
 use crate::ActivatedRootDirectory;
 use crate::{
@@ -76,17 +70,6 @@ struct Observed {
     kill_signal: Option<i32>,
 }
 
-enum AdapterScript {
-    /// Do nothing with FD 3.
-    None,
-    /// Send one planned NXQ1, read its reply, then close.
-    Exchange(NetworkExchangePlan),
-    /// Hold FD 3 open and silent until the test ends.
-    Silent,
-    /// Send a zero-length frame, then hold FD 3 open.
-    ProtocolViolation,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fault {
     Start,
@@ -98,42 +81,20 @@ enum Fault {
     UntimedEvidence,
     HangEvidence,
     Kill,
-    ReadCgroup,
-    /// The cgroup's second emptiness poll fails.
-    ReadCgroupAfterFirst,
-    KillCgroup,
     HangStart,
     HangBind,
     HangKill,
     HangStop,
-    HangControlPid,
-    /// A kill or stop is acknowledged, but the unit's tasks linger.
-    Lingering,
-    /// A task keeps the attempt cgroup populated after the adapter is done, until a kill or stop.
-    CgroupRemainsPopulated,
-    /// A task the unit's stop pass missed keeps the cgroup populated until it is reaped.
-    Straggler,
-    /// A child of the main process: only the unit's own stop pass, which kills every process
-    /// but the main one when `KillSignal` is `SIGKILL`, ends it.
-    Child,
 }
 
 type ExecCommands = Vec<(String, Vec<String>, bool)>;
-
-type Reply = Arc<Mutex<Option<Result<Vec<u8>, String>>>>;
 
 struct FakeHost {
     log: Log,
     faults: Vec<Fault>,
     observed: Arc<Mutex<Observed>>,
     exec_start: Arc<Mutex<ExecCommands>>,
-    adapter: AdapterScript,
-    adapter_reply: Reply,
-    held: Arc<Mutex<Vec<UnixStream>>>,
-    empty_after: usize,
-    polls: Arc<AtomicUsize>,
     cgroup_kills: Arc<AtomicUsize>,
-    killed: Arc<AtomicBool>,
     /// The `ActiveEnterTimestampMonotonic` reported, in nanoseconds; `None`
     /// reports the time of the read.
     activated: Option<u64>,
@@ -141,19 +102,6 @@ struct FakeHost {
     stdio: Option<adapter::StdioScript>,
     /// Set once the stdio adapter finished; until then the cgroup is busy.
     adapter_done: Arc<AtomicBool>,
-    /// Set once an acknowledged kill or a stop ended the unit's tasks: the
-    /// cgroup is then empty, however many polls it had to see otherwise.
-    host_ended: Arc<AtomicBool>,
-    /// The stop-post control process the manager reports, if any.
-    hold: Option<NonZeroU32>,
-    /// Set once the stragglers of a held cgroup were killed.
-    reaped: Arc<AtomicBool>,
-    /// The main process was killed.
-    main_ended: Arc<AtomicBool>,
-    /// A kill of every process also ended the stop-post helper.
-    helper_ended: Arc<AtomicBool>,
-    /// The unit's stop pass killed every process but the main one.
-    stop_pass: Arc<AtomicBool>,
     /// What the stdio adapter observed.
     stdio_report: Arc<Mutex<adapter::StdioReport>>,
     /// The releases the barrier made, seen by the stdio adapter.
@@ -161,7 +109,7 @@ struct FakeHost {
     /// Descriptors held as systemd holds its duplicates of the unit ends.
     systemd_held: Arc<Mutex<Vec<StdOwnedFd>>>,
     /// A duplicate of each stdout write end a never-finishing stdio adapter
-    /// keeps open, which the kill watches.
+    /// keeps open.
     adapter_stdout: Arc<Mutex<Vec<StdOwnedFd>>>,
 }
 
@@ -181,22 +129,10 @@ impl FakeHost {
             faults: Vec::new(),
             observed: Arc::default(),
             exec_start: Arc::default(),
-            adapter: AdapterScript::None,
-            adapter_reply: Arc::default(),
-            held: Arc::default(),
-            empty_after: 0,
-            polls: Arc::default(),
             cgroup_kills: Arc::default(),
-            killed: Arc::default(),
             activated: None,
             stdio: None,
             adapter_done: Arc::default(),
-            host_ended: Arc::default(),
-            hold: None,
-            reaped: Arc::default(),
-            main_ended: Arc::default(),
-            helper_ended: Arc::default(),
-            stop_pass: Arc::default(),
             stdio_report: Arc::default(),
             released: Arc::default(),
             systemd_held: Arc::default(),
@@ -204,7 +140,7 @@ impl FakeHost {
         }
     }
 
-    fn observe(&self, request: &TransientUnitRequest) -> Option<StdOwnedFd> {
+    fn observe(&self, request: &TransientUnitRequest) {
         let mut observed = Observed::default();
         for property in request.requested_properties() {
             absorb(&mut observed, property.value());
@@ -229,101 +165,24 @@ impl FakeHost {
         if let Ok(mut slot) = self.exec_start.lock() {
             *slot = exec_start_of(request);
         }
-        extra_descriptors(request)
-            .iter()
-            .find(|(_, name)| name == HOST_SERVICE)
-            .and_then(|(descriptor, _)| descriptor.as_fd().try_clone_to_owned().ok())
-    }
-
-    fn hold(&self, stream: UnixStream) {
-        if let Ok(mut held) = self.held.lock() {
-            held.push(stream);
-        }
-    }
-
-    fn drive(&self, adapter_end: StdOwnedFd) {
-        let mut stream = UnixStream::from(adapter_end);
-        match &self.adapter {
-            AdapterScript::None => {}
-            AdapterScript::Silent => self.hold(stream),
-            AdapterScript::ProtocolViolation => {
-                stream.write_all(&[0, 0, 0, 0]).ok();
-                self.hold(stream);
-            }
-            AdapterScript::Exchange(plan) => {
-                let plan = plan.clone();
-                let reply = Arc::clone(&self.adapter_reply);
-                thread::spawn(move || {
-                    let outcome = NetworkExchangeRequest::new(&plan, REQUEST)
-                        .map_err(|error| error.to_string())
-                        .and_then(|request| {
-                            request
-                                .write_to(&mut stream)
-                                .map_err(|error| error.to_string())
-                        })
-                        .and_then(|()| {
-                            NetworkExchangeReply::read_from(&mut stream, ATTEMPT, &plan)
-                                .map_err(|error| error.to_string())
-                        })
-                        .and_then(|reply| {
-                            reply
-                                .response_bytes()
-                                .map(<[u8]>::to_vec)
-                                .ok_or_else(|| "the reply was not captured".to_owned())
-                        });
-                    if let Ok(mut slot) = reply.lock() {
-                        *slot = Some(outcome);
-                    }
-                });
-            }
-        }
     }
 
     fn faulty(&self, fault: Fault) -> bool {
         self.faults.contains(&fault)
     }
 
-    /// An acknowledged kill or a stop ends the unit's tasks, unless they
-    /// linger.
-    fn end_tasks(&self) {
-        if !self.faulty(Fault::Lingering) {
-            self.host_ended.store(true, Ordering::SeqCst);
-            self.stop_pass.store(true, Ordering::SeqCst);
-        }
-    }
-
     /// A SIGKILL of every process (`all`) or of the main process only.
     fn send_kill(&self, all: bool) -> impl Future<Output = Result<(), Injected>> + Send + use<> {
         record(&self.log, if all { "kill" } else { "kill_main" });
-        self.killed.store(true, Ordering::SeqCst);
         let outcome = if self.faulty(Fault::Kill) {
             Err(Injected)
         } else {
-            if all {
-                self.helper_ended.store(true, Ordering::SeqCst);
-                self.end_tasks();
-            } else {
-                self.end_main();
-            }
             Ok(())
         };
         let hang = self.faulty(Fault::HangKill);
-        let stdout = Arc::clone(&self.adapter_stdout);
         async move {
-            output_read(&stdout).await;
             hang_if(hang).await;
             outcome
-        }
-    }
-
-    /// The kill ended the main process; the unit's stop pass then ends the other processes when
-    /// the unit asks for `SIGKILL`.
-    fn end_main(&self) {
-        if !self.faulty(Fault::Lingering) {
-            self.main_ended.store(true, Ordering::SeqCst);
-            if self.observed().kill_signal == Some(9) {
-                self.stop_pass.store(true, Ordering::SeqCst);
-            }
         }
     }
 
@@ -374,98 +233,20 @@ fn extra_descriptors(request: &TransientUnitRequest) -> &[(OwnedFd, String)] {
 struct FakeCgroup {
     directory: File,
     log: Log,
-    polls: Arc<AtomicUsize>,
     kills: Arc<AtomicUsize>,
-    empty_after: usize,
-    first_read_finishes_at: Option<Instant>,
-    read_failure: CgroupReadFailure,
-    fail_kill: bool,
-    /// A task keeps the cgroup populated until a kill or stop ends the unit's tasks.
-    remains_populated: bool,
-    /// No unit task remains once the stdio adapter finished.
-    adapter_done: Arc<AtomicBool>,
-    /// No unit task remains once a kill or stop ended them.
-    host_ended: Arc<AtomicBool>,
-    /// The task that remains beyond the main process and the helper.
-    remaining: Remaining,
-    reaped: Arc<AtomicBool>,
-    main_ended: Arc<AtomicBool>,
-    stop_pass: Arc<AtomicBool>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Remaining {
-    Nothing,
-    /// A task the stop pass missed, until it is reaped.
-    Straggler,
-    /// A child of the main process, until the unit's stop pass.
-    Child,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum CgroupReadFailure {
-    Never,
-    FirstRead,
-    AfterFirst,
-}
-
-impl FakeCgroup {
-    /// Whether no unit task remains at poll `polls`: the adapter finished and
-    /// enough polls passed, or a kill or stop ended the tasks.
-    fn tasks_gone(&self, polls: usize) -> bool {
-        let finished = polls > self.empty_after && self.adapter_done.load(Ordering::SeqCst);
-        let child_left =
-            self.remaining == Remaining::Child && !self.stop_pass.load(Ordering::SeqCst);
-        let ended = (finished && !self.remains_populated)
-            || self.host_ended.load(Ordering::SeqCst)
-            || self.main_ended.load(Ordering::SeqCst);
-        ended && !child_left
-    }
-
-    /// Whether a task other than the held helper remains.
-    fn others_remain(&self, held: Option<NonZeroU32>) -> bool {
-        self.remaining == Remaining::Straggler
-            && held.is_some()
-            && !self.reaped.load(Ordering::SeqCst)
-    }
 }
 
 impl UnitCgroup for FakeCgroup {
     type Error = Injected;
 
-    fn is_empty_except(&mut self, held: Option<NonZeroU32>) -> Result<bool, Injected> {
-        if let Some(deadline) = self.first_read_finishes_at.take() {
-            let before_read = Instant::now();
-            assert!(
-                before_read < deadline,
-                "the read must start before the cutoff"
-            );
-            thread::sleep(deadline.duration_since(before_read));
-        }
-        let polls = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
-        let failed = match self.read_failure {
-            CgroupReadFailure::Never => false,
-            CgroupReadFailure::FirstRead => polls == 1,
-            CgroupReadFailure::AfterFirst => polls > 1,
-        };
-        if failed {
-            Err(Injected)
-        } else {
-            Ok(!self.others_remain(held) && self.tasks_gone(polls))
-        }
+    fn is_empty_except(&mut self, _held: Option<NonZeroU32>) -> Result<bool, Injected> {
+        Ok(true)
     }
 
-    fn kill_except(&mut self, held: Option<NonZeroU32>) -> Result<(), Injected> {
+    fn kill_except(&mut self, _held: Option<NonZeroU32>) -> Result<(), Injected> {
         record(&self.log, "cgroup_kill");
-        if held.is_some() {
-            self.reaped.store(true, Ordering::SeqCst);
-        }
         self.kills.fetch_add(1, Ordering::SeqCst);
-        if self.fail_kill {
-            Err(Injected)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     fn identity(&self) -> (u64, u64) {
@@ -475,6 +256,11 @@ impl UnitCgroup for FakeCgroup {
     fn directory(&self) -> BorrowedFd<'_> {
         self.directory.as_fd()
     }
+}
+
+fn sort_properties(properties: &mut [pos_reference::sandbox_provider_protocol::DbusProperty]) {
+    properties
+        .sort_by(|left, right| (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name)));
 }
 
 /// The fake's RQE1 records the unit name in its root directory. An
@@ -527,17 +313,13 @@ impl RequestedConfiguration for String {
                 value: DbusValue::I32(1),
             },
         ];
-        requested.sort_by(|left, right| {
-            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
-        });
+        sort_properties(&mut requested);
         let mut readback = requested.clone();
         readback.push(DbusProperty {
             name: "RootImagePolicy".to_owned(),
             value: DbusValue::String(Self::new()),
         });
-        readback.sort_by(|left, right| {
-            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
-        });
+        sort_properties(&mut readback);
         RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,
@@ -591,13 +373,10 @@ impl UnitHost for FakeHost {
     ) -> impl Future<Output = Result<String, Injected>> + Send {
         record(&self.log, "start");
         self.run_stdio(&request);
-        let adapter_end = self.observe(&request);
+        self.observe(&request);
         let outcome = if self.faulty(Fault::Start) {
             Err(Injected)
         } else {
-            if let Some(adapter_end) = adapter_end {
-                self.drive(adapter_end);
-            }
             Ok(self.started(&unit_name))
         };
         let hang = self.faulty(Fault::HangStart);
@@ -620,31 +399,7 @@ impl UnitHost for FakeHost {
                 .map(|directory| FakeCgroup {
                     directory,
                     log: Arc::clone(&self.log),
-                    polls: Arc::clone(&self.polls),
                     kills: Arc::clone(&self.cgroup_kills),
-                    empty_after: self.empty_after,
-                    first_read_finishes_at: None,
-                    read_failure: if self.faulty(Fault::ReadCgroup) {
-                        CgroupReadFailure::FirstRead
-                    } else if self.faulty(Fault::ReadCgroupAfterFirst) {
-                        CgroupReadFailure::AfterFirst
-                    } else {
-                        CgroupReadFailure::Never
-                    },
-                    fail_kill: self.faulty(Fault::KillCgroup),
-                    remains_populated: self.faulty(Fault::CgroupRemainsPopulated),
-                    adapter_done: Arc::clone(&self.adapter_done),
-                    host_ended: Arc::clone(&self.host_ended),
-                    remaining: if self.faulty(Fault::Straggler) {
-                        Remaining::Straggler
-                    } else if self.faulty(Fault::Child) {
-                        Remaining::Child
-                    } else {
-                        Remaining::Nothing
-                    },
-                    reaped: Arc::clone(&self.reaped),
-                    main_ended: Arc::clone(&self.main_ended),
-                    stop_pass: Arc::clone(&self.stop_pass),
                 })
         };
         let hang = self.faulty(Fault::HangBind);
@@ -686,7 +441,6 @@ impl UnitHost for FakeHost {
         _unit_name: TransientServiceUnitName,
     ) -> impl Future<Output = Result<(), Injected>> + Send {
         record(&self.log, "stop");
-        self.end_tasks();
         let hang = self.faulty(Fault::HangStop);
         async move {
             hang_if(hang).await;
@@ -694,17 +448,8 @@ impl UnitHost for FakeHost {
         }
     }
 
-    fn control_pid(
-        &self,
-        _unit_name: &TransientServiceUnitName,
-    ) -> impl Future<Output = Option<NonZeroU32>> + Send {
-        let hang = self.faulty(Fault::HangControlPid);
-        let hold = self.hold;
-        async move {
-            tokio::task::yield_now().await;
-            hang_if(hang).await;
-            hold
-        }
+    async fn control_pid(&self, _unit_name: &TransientServiceUnitName) -> Option<NonZeroU32> {
+        None
     }
 
     fn kill(
@@ -720,34 +465,6 @@ impl UnitHost for FakeHost {
     ) -> impl Future<Output = Result<(), Injected>> + Send {
         self.send_kill(false)
     }
-}
-
-/// Until the provider read every byte the stdio adapters queued on `stdout`.
-///
-/// A kill answers only then, so the ending it leads to never overtakes the
-/// capture's first read, however late the supervision was first polled. Each
-/// yield lets the runtime poll its I/O driver, which reports the channel
-/// readable to the capture. The wait is bounded by the termination call (at
-/// least `MIN_TERMINATION_CALL`, 1 s), acknowledged kills included: the
-/// capture's read needs one driver turn on an idle runtime, so a capture
-/// still unread after a whole termination call is a real fault, and the kill
-/// then counts as unanswered and the test fails on its ending.
-async fn output_read(stdout: &Mutex<Vec<StdOwnedFd>>) {
-    while queued(stdout) > 0 {
-        tokio::task::yield_now().await;
-    }
-}
-
-/// The bytes queued on every channel in `stdout`.
-fn queued(stdout: &Mutex<Vec<StdOwnedFd>>) -> u64 {
-    stdout
-        .lock()
-        .map(|held| {
-            held.iter()
-                .filter_map(|end| rustix::io::ioctl_fionread(end).ok())
-                .sum()
-        })
-        .unwrap_or_default()
 }
 
 /// Never finishes when `hang` is set.
@@ -783,8 +500,6 @@ struct FakeBarrier {
     /// The RQE1 digest each release was handed.
     requested: Arc<Mutex<Vec<[u8; 32]>>>,
     fault: BarrierFault,
-    /// Requested as the release completes, so supervision sees it first.
-    cancel_on_release: Option<Arc<AttemptCancel>>,
 }
 
 impl FakeBarrier {
@@ -801,7 +516,6 @@ impl FakeBarrier {
             released: Arc::default(),
             requested: Arc::default(),
             fault: BarrierFault::None,
-            cancel_on_release: None,
         }
     }
 }
@@ -850,7 +564,10 @@ impl LaunchBarrier for FakeBarrier {
             Ok(())
         };
         let hang = self.fault == BarrierFault::Hang;
-        released(hang, self.cancel_on_release.clone(), outcome)
+        async move {
+            hang_if(hang).await;
+            outcome
+        }
     }
 
     fn evidence(&mut self) -> usize {
@@ -866,22 +583,6 @@ impl FakeBarrier {
             .map(|released| released.len())
             .unwrap_or_default()
     }
-}
-
-/// A release that never ends when `hang`, and otherwise requests `cancel`
-/// as it completes.
-async fn released(
-    hang: bool,
-    cancel: Option<Arc<AttemptCancel>>,
-    outcome: Result<(), Injected>,
-) -> Result<(), Injected> {
-    if hang {
-        std::future::pending::<()>().await;
-    }
-    if let Some(cancel) = cancel {
-        cancel.cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
-    }
-    outcome
 }
 
 struct LoopbackNetwork;
@@ -1019,8 +720,7 @@ impl LocalNetworkPort for TornDownNetwork {
     }
 }
 
-type Outcome =
-    Result<AttemptExecution<String, FakeCgroup, u64>, ExecuteFailure<FakeCgroup, u64, String>>;
+type Outcome<N = LoopbackNetwork> = Result<Released<FakeHost, N>, Failure<FakeHost>>;
 
 fn root_for(
     log: &Log,
@@ -1114,15 +814,34 @@ impl Scenario {
         network: &N,
         job: ExecuteJob,
         recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError> + Send,
-    ) -> Outcome {
-        Box::pin(execute(
+    ) -> Outcome<N> {
+        job.attempt
+            .claim_execution()
+            .map_err(|error| ExecuteFailure {
+                network_removal: None,
+                error,
+                unit: UnitState::NotStarted,
+                cgroup: None,
+                evidence: None,
+                started: None,
+            })?;
+        let mut guard = SubmissionGuard::new();
+        let report = RemovalReport::default();
+        let result = release_unit(
             &self.host,
             &mut self.barrier,
             network,
             job,
             recheck,
-        ))
-        .await
+            &mut guard,
+            &report,
+        )
+        .await;
+        guard.disarm();
+        result.map_err(|failure| ExecuteFailure {
+            network_removal: report.take(),
+            ..failure
+        })
     }
 
     async fn run_as(
@@ -1194,57 +913,15 @@ fn local_plan(address: SocketAddr) -> TestResult<(NetworkExchangePlan, ModePlan)
 const UNUSED_ENDPOINT: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9);
 
-/// A finished Local attempt with its remote and adapter observations.
-struct LocalRun {
-    scenario: Scenario,
-    execution: AttemptExecution<String, FakeCgroup, u64>,
-    plan: NetworkExchangePlan,
-    remote: thread::JoinHandle<std::io::Result<Vec<u8>>>,
-}
-
-type LocalSetup = (
-    thread::JoinHandle<std::io::Result<Vec<u8>>>,
-    NetworkExchangePlan,
-    ModePlan,
-);
-
-fn local_setup() -> TestResult<LocalSetup> {
-    let (address, remote) = remote()?;
-    let (plan, mode) = local_plan(address)?;
-    Ok((remote, plan, mode))
-}
-
-impl LocalRun {
-    async fn start() -> TestResult<Self> {
-        let (remote, plan, mode) = local_setup()?;
-        let mut scenario = Scenario::new()?;
-        scenario.host.adapter = AdapterScript::Exchange(plan.clone());
-        let outcome = scenario.run(SandboxExecutionMode::Local, mode).await?;
-        Ok(Self {
-            execution: outcome?,
-            scenario,
-            plan,
-            remote,
-        })
-    }
-
-    fn remote_request(self) -> TestResult<Vec<u8>> {
-        Ok(self.remote.join().map_err(|_| "remote thread")??)
-    }
-
-    fn adapter_reply(&self) -> TestResult<Option<Result<Vec<u8>, String>>> {
-        let reply = self.scenario.host.adapter_reply.lock();
-        Ok(reply.map_err(|error| error.to_string())?.clone())
-    }
-}
-
 #[tokio::test]
-async fn a_local_attempt_serves_fd3_once_released_and_reports_its_transcripts() -> TestResult {
-    let run = LocalRun::start().await?;
+async fn a_local_attempt_releases_with_fd3_and_readback_in_order() -> TestResult {
+    let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
+    let mut scenario = Scenario::new()?;
+    let released = scenario.run(SandboxExecutionMode::Local, mode).await??;
     // The recheck sits last before the start, and nothing is served before
     // the launcher releases the adapter.
     assert_eq!(
-        run.scenario.entries(),
+        scenario.entries(),
         [
             "take_unit_end",
             "recheck",
@@ -1255,7 +932,7 @@ async fn a_local_attempt_serves_fd3_once_released_and_reports_its_transcripts() 
         ]
     );
     assert_eq!(
-        run.scenario.host.observed(),
+        scenario.host.observed(),
         Observed {
             root: root_path(ATTEMPT),
             descriptors: names(&[HOST_SERVICE, RELEASE]),
@@ -1264,12 +941,8 @@ async fn a_local_attempt_serves_fd3_once_released_and_reports_its_transcripts() 
             kill_signal: Some(9),
         }
     );
-    assert_eq!(run.execution.attempt_id, ATTEMPT);
-    assert_eq!(run.execution.ending, AttemptEnding::CgroupEmpty);
-    assert_eq!(run.execution.network.termination(), None);
-    assert_eq!(run.execution.network.transcript_digests().len(), 1);
-    assert_eq!(run.adapter_reply()?, Some(Ok(RESPONSE.to_vec())));
-    assert_eq!(run.remote_request()?, REQUEST.to_vec());
+    assert_eq!(released.active.attempt_id(), ATTEMPT);
+    assert!(matches!(released.bound, Bound::Local(_, _)));
     Ok(())
 }
 
@@ -1328,25 +1001,40 @@ async fn the_barrier_is_handed_the_verified_start_as_rqe1() -> TestResult {
 
 #[tokio::test]
 async fn a_retained_capture_replays_offline_into_a_later_attempt() -> TestResult {
-    let run = LocalRun::start().await?;
-    let digests = run.execution.network.transcript_digests();
-    let mut replay = Scenario::sharing(&run.scenario.store);
+    let (_root, store) = capture_store()?;
+    let plan = plan()?;
+    let captured = pos_reference::sandbox_provider_protocol::NetworkExchangeRequest::new(
+        &plan,
+        crate::test_fixtures::REQUEST,
+    )?
+    .capture(ATTEMPT, crate::test_fixtures::RESPONSE)?;
+    let digest = captured
+        .transcript()
+        .ok_or("captured reply has a transcript")?
+        .digest();
+    store.persist(&captured)?;
+    let mut replay = Scenario::sharing(&store);
     let replay_attempt = [0x43; 16];
     let exchanges = vec![ReplayRequest {
         attempt_id: ATTEMPT,
-        plan: run.plan.clone(),
-        transcript_digest: digests[0],
+        plan,
+        transcript_digest: digest,
     }];
-    let outcome = replay
+    let released = replay
         .run_as(
             replay_attempt,
             SandboxExecutionMode::Replay,
             ModePlan::Replay { exchanges },
         )
-        .await?;
-    let replayed = outcome?;
-    assert_eq!(replayed.network.transcript_digests(), digests);
-    assert_eq!(replayed.network.termination(), None);
+        .await??;
+    let Bound::Replay(replayed) = released.bound else {
+        return Err("expected Replay bound".into());
+    };
+    let evidence = NetworkEvidence::Replay(replayed);
+    assert_eq!(evidence.transcript_digests(), vec![digest]);
+    assert_eq!(evidence.termination(), None);
+    assert!(NetworkEvidence::None.transcript_digests().is_empty());
+    assert_eq!(NetworkEvidence::None.termination(), None);
     assert_eq!(
         replay.host.observed(),
         Observed {
@@ -1367,11 +1055,8 @@ async fn air_gapped_and_fork_attempts_get_only_the_release_descriptor() -> TestR
         (SandboxExecutionMode::Fork, ModePlan::Fork),
     ] {
         let mut scenario = Scenario::new()?;
-        let execution = scenario.run(mode, plan).await??;
-        assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
-        assert!(matches!(execution.network, NetworkEvidence::None));
-        assert!(execution.network.transcript_digests().is_empty());
-        assert_eq!(execution.network.termination(), None);
+        let released = scenario.run(mode, plan).await??;
+        assert!(matches!(released.bound, Bound::None));
         assert_eq!(scenario.host.observed().descriptors, names(&[RELEASE]));
         assert_eq!(scenario.host.observed().families, (true, Vec::new()));
     }
@@ -1384,7 +1069,7 @@ async fn air_gapped_and_fork_attempts_get_only_the_release_descriptor() -> TestR
 #[tokio::test]
 async fn a_replay_with_no_exchanges_is_evidence_only() -> TestResult {
     let mut scenario = Scenario::new()?;
-    let execution = scenario
+    let released = scenario
         .run(
             SandboxExecutionMode::Replay,
             ModePlan::Replay {
@@ -1392,10 +1077,7 @@ async fn a_replay_with_no_exchanges_is_evidence_only() -> TestResult {
             },
         )
         .await??;
-    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
-    assert!(matches!(execution.network, NetworkEvidence::Replay(_)));
-    assert!(execution.network.transcript_digests().is_empty());
-    assert_eq!(execution.network.termination(), None);
+    assert!(matches!(released.bound, Bound::Replay(ref items) if items.is_empty()));
     assert_eq!(scenario.host.observed().descriptors, names(&[RELEASE]));
     assert_eq!(scenario.host.observed().families, (true, Vec::new()));
     Ok(())
@@ -2030,8 +1712,8 @@ async fn a_failed_network_removal_is_reported_by_every_failure_before_the_end() 
         ("release refused", |scenario| {
             scenario.barrier.fault = BarrierFault::Release;
         }),
-        ("cgroup unreadable", |scenario| {
-            scenario.host.faults.push(Fault::ReadCgroup);
+        ("evidence unreadable", |scenario| {
+            scenario.host.faults.push(Fault::Evidence);
         }),
         ("start failure", |scenario| {
             scenario.host.faults.push(Fault::Start);
@@ -2074,28 +1756,6 @@ async fn a_failed_removal_is_reported_when_the_local_binding_is_refused() -> Tes
         ));
         assert_eq!(foreign.network_removal.is_some(), removal_fails);
         assert_eq!(torn_down.load(Ordering::SeqCst), 2);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_failed_removal_after_a_normal_end_is_reported() -> TestResult {
-    for removal_fails in [false, true] {
-        let torn_down = Arc::new(AtomicUsize::new(0));
-        let network = TornDownNetwork::new(&torn_down, removal_fails);
-        let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
-        let mut scenario = Scenario::new()?;
-        let job = scenario.job(
-            ATTEMPT,
-            SandboxExecutionMode::Local,
-            mode,
-            GENEROUS_WATCHDOG_MS,
-        )?;
-        let recheck = root_for(&scenario.log, &job.attempt);
-        let execution = scenario.run_on(&network, job, recheck).await;
-        let execution = execution.map_err(|failed| failed.error)?;
-        assert_eq!(torn_down.load(Ordering::SeqCst), 1);
-        assert_eq!(execution.network_removal.is_some(), removal_fails);
     }
     Ok(())
 }
@@ -2149,449 +1809,6 @@ async fn a_setup_that_could_not_be_removed_is_reported_beside_its_launch_failure
         Some(pos_reference::sandbox_provider_protocol::LaunchFailure::NetworkSetupFailed)
     );
     assert!(failed.network_removal.is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_unreadable_cgroup_terminates_the_unit() -> TestResult {
-    let (scenario, failed) = faulted(&[Fault::ReadCgroup]).await?;
-    assert!(matches!(failed.error, ExecuteError::Cgroup(_)));
-    assert_eq!(failed.unit, UnitState::Killed);
-    assert!(scenario
-        .entries()
-        .ends_with(&names(&["release", "kill", "cgroup_kill", "stop"])));
-    Ok(())
-}
-
-/// Run an Air-Gapped attempt whose cgroup never empties, under `faults`.
-async fn expired(
-    faults: &[Fault],
-) -> TestResult<(Scenario, AttemptExecution<String, FakeCgroup, u64>)> {
-    let mut scenario = Scenario::new()?;
-    scenario.host.empty_after = usize::MAX;
-    scenario.host.faults.extend_from_slice(faults);
-    // A watchdog that does not fire would wait forever: bound the wait.
-    let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
-    let outcome = tokio::time::timeout(Duration::from_secs(10), run).await??;
-    Ok((scenario, outcome?))
-}
-
-/// A populated cgroup cannot produce the `CgroupEmpty` ending; the watchdog must end it instead.
-#[tokio::test]
-async fn a_populated_cgroup_cannot_end_as_empty() -> TestResult {
-    let (scenario, execution) = expired(&[Fault::CgroupRemainsPopulated]).await?;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(scenario.entries().contains(&"kill_main".to_owned()));
-    assert!(!scenario.entries().contains(&"kill".to_owned()));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_populated_read_that_crosses_the_cutoff_does_not_wait_again() -> TestResult {
-    let scenario = Scenario::new()?;
-    let mut cgroup = scenario.host.bind_cgroup(&String::new()).await?;
-    cgroup.remains_populated = true;
-    let cutoff = Instant::now() + Duration::from_millis(250);
-    cgroup.first_read_finishes_at = Some(cutoff);
-
-    let unit = TransientServiceUnitName::from_attempt_id(ATTEMPT)?;
-    let empty = tokio::time::timeout(
-        Duration::from_secs(5),
-        wait_cgroup_empty(&scenario.host, &unit, &mut cgroup, cutoff, false),
-    )
-    .await??;
-    assert!(!empty);
-    assert_eq!(cgroup.polls.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_failed_second_cgroup_read_is_reported() -> TestResult {
-    let (_, failed) =
-        faulted(&[Fault::CgroupRemainsPopulated, Fault::ReadCgroupAfterFirst]).await?;
-    assert!(matches!(failed.error, ExecuteError::Cgroup(_)));
-    Ok(())
-}
-
-/// A unit that reports its main phase not ended (the fake's default answer) and whose cgroup never
-/// empties is ended by the watchdog alone: the hold changes nothing for a payload that does not
-/// exit.
-#[tokio::test]
-async fn the_watchdog_kills_an_attempt_that_never_empties() -> TestResult {
-    let started = Instant::now();
-    let (scenario, execution) = expired(&[]).await?;
-    assert!(started.elapsed() >= Duration::from_millis(100));
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(scenario
-        .entries()
-        .ends_with(&names(&["release", "kill_main"])));
-    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
-    assert_eq!(scenario.cgroup_kills(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_failed_cgroup_kill_does_not_change_the_unacknowledged_kill_outcome() -> TestResult {
-    let (scenario, execution) = expired(&[Fault::Kill, Fault::KillCgroup]).await?;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
-    assert_eq!(scenario.cgroup_kills(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_watchdog_reaps_every_process_but_the_stop_post_helper() -> TestResult {
-    let mut scenario = Scenario::new()?;
-    scenario.host.hold = NonZeroU32::new(7);
-    scenario.host.empty_after = usize::MAX;
-    scenario.host.faults.push(Fault::Straggler);
-    let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
-    let execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert_eq!(scenario.cgroup_kills(), 1);
-    Ok(())
-}
-
-/// The kill signals the main process only: a child that survives it is ended by the unit's own
-/// stop pass, which the unit's `KillSignal` of `SIGKILL` makes immediate. With no helper holding
-/// the unit nothing is reaped, so the cgroup is empty afterwards only because of that pass.
-#[tokio::test]
-async fn the_units_stop_pass_ends_the_children_of_a_killed_main_process() -> TestResult {
-    let mut scenario = Scenario::new()?;
-    scenario.host.empty_after = usize::MAX;
-    scenario.host.faults.push(Fault::Child);
-    let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
-    let mut execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert_eq!(scenario.host.observed().kill_signal, Some(9));
-    assert_eq!(scenario.cgroup_kills(), 0);
-    assert!(execution.cgroup.is_empty_except(None)?);
-    Ok(())
-}
-
-/// A host that never answers the control process read leaves it unreadable at the deadline.
-#[tokio::test]
-async fn a_silent_host_leaves_the_control_process_unreadable() -> TestResult {
-    let scenario = Scenario::new()?;
-    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
-    let mut host = scenario.host;
-    host.hold = NonZeroU32::new(7);
-    host.faults.push(Fault::HangControlPid);
-    let deadline = Instant::now() + Duration::from_millis(50);
-    let read =
-        tokio::time::timeout(Duration::from_secs(5), held_process(&host, &unit, deadline)).await?;
-    assert_eq!(read, None);
-    host.faults.clear();
-    assert_eq!(
-        held_process(&host, &unit, Instant::now() + Duration::from_secs(1)).await,
-        NonZeroU32::new(7)
-    );
-    Ok(())
-}
-
-/// The last poll of the cgroup reads the control process even when the deadline has passed.
-#[tokio::test]
-async fn the_last_cgroup_poll_still_reads_the_control_process() -> TestResult {
-    let scenario = Scenario::new()?;
-    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
-    let mut host = scenario.host;
-    host.hold = NonZeroU32::new(7);
-    host.faults.push(Fault::Straggler);
-    let mut cgroup = host.bind_cgroup(&String::new()).await?;
-    let emptied = tokio::time::timeout(
-        Duration::from_secs(5),
-        wait_cgroup_empty(&host, &unit, &mut cgroup, Instant::now(), true),
-    )
-    .await??;
-    assert!(!emptied);
-    assert_eq!(host.cgroup_kills.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
-/// An unacknowledged kill cleans up around the stop-post helper.
-#[tokio::test]
-async fn an_unacknowledged_kill_spares_the_stop_post_helper() -> TestResult {
-    let scenario = Scenario::new()?;
-    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
-    let mut host = scenario.host;
-    host.hold = NonZeroU32::new(7);
-    host.faults.push(Fault::Kill);
-    let mut cgroup = host.bind_cgroup(&String::new()).await?;
-    assert!(!kill_attempt(&host, &unit, &mut cgroup, Duration::from_secs(1)).await);
-    assert!(host.reaped.load(Ordering::SeqCst));
-    assert!(!host.helper_ended.load(Ordering::SeqCst));
-    assert!(recorded(&host.log).contains(&"kill_main".to_owned()));
-    assert!(recorded(&host.log).contains(&"stop".to_owned()));
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_unacknowledged_kill_is_reported_not_hidden() -> TestResult {
-    let (_scenario, execution) = expired(&[Fault::Kill]).await?;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_watchdog_closes_a_silent_fd3_and_kills_the_unit() -> TestResult {
-    let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
-    let mut scenario = Scenario::new()?;
-    scenario.host.adapter = AdapterScript::Silent;
-    let execution = scenario
-        .run_watched(SandboxExecutionMode::Local, mode, 150)
-        .await??;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert!(matches!(
-        &execution.network,
-        NetworkEvidence::Local(served) if served.watchdog_expired
-    ));
-    assert!(execution.network.transcript_digests().is_empty());
-    assert!(scenario
-        .entries()
-        .ends_with(&names(&["release", "kill_main"])));
-    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
-    Ok(())
-}
-
-/// The kill of every process ends the stop-post helper too.
-#[tokio::test]
-async fn the_kill_of_every_process_ends_the_stop_post_helper() -> TestResult {
-    let scenario = Scenario::new()?;
-    let unit = TransientServiceUnitName::from_attempt_id([9; 16])?;
-    let mut host = scenario.host;
-    host.hold = NonZeroU32::new(7);
-    assert!(kill_everything(&host, &unit, None, Duration::from_secs(1)).await);
-    assert!(host.helper_ended.load(Ordering::SeqCst));
-    assert!(!recorded(&host.log).contains(&"kill_main".to_owned()));
-    Ok(())
-}
-
-/// An unacknowledged Local watchdog kill cleans up around the stop-post helper.
-#[tokio::test]
-async fn an_unacknowledged_local_watchdog_kill_spares_the_stop_post_helper() -> TestResult {
-    let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
-    let mut scenario = Scenario::new()?;
-    scenario.host.adapter = AdapterScript::Silent;
-    scenario.host.hold = NonZeroU32::new(7);
-    scenario.host.faults.push(Fault::Kill);
-    let execution = scenario
-        .run_watched(SandboxExecutionMode::Local, mode, 150)
-        .await??;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
-    assert_eq!(scenario.cgroup_kills(), 1);
-    assert!(scenario.host.reaped.load(Ordering::SeqCst));
-    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
-    assert!(scenario.entries().contains(&"kill_main".to_owned()));
-    assert!(scenario.entries().contains(&"stop".to_owned()));
-    Ok(())
-}
-
-struct PanickingNetwork {
-    removal_fails: bool,
-}
-
-struct PanickingConnector {
-    removal_fails: bool,
-}
-
-impl crate::RemoveNetwork for PanickingConnector {
-    fn remove(&mut self) -> Result<(), crate::NetworkRemovalFailure> {
-        if self.removal_fails {
-            Err(crate::NetworkRemovalFailure::new("the kernel refused"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl crate::NetworkReadback for PanickingConnector {
-    fn readback(
-        &self,
-        _deadline: std::time::Instant,
-    ) -> Result<pos_reference::sandbox_provider_protocol::LocalNetworkReadback, crate::ReadbackError>
-    {
-        Err(crate::ReadbackError::Transport)
-    }
-}
-
-impl pos_reference::sandbox_provider_protocol::NetworkEndpointConnector for PanickingConnector {
-    fn connect(
-        &mut self,
-        _endpoint: std::net::SocketAddr,
-        _timeout: Duration,
-    ) -> std::io::Result<std::net::TcpStream> {
-        std::panic::resume_unwind(Box::new("the connector failed"))
-    }
-}
-
-impl LocalNetworkPort for PanickingNetwork {
-    type Connector = PanickingConnector;
-    type Error = Injected;
-
-    fn establish(
-        &self,
-        attempt_id: [u8; 16],
-        _endpoints: &[SocketAddr],
-    ) -> Result<EstablishedNetwork<PanickingConnector>, Injected> {
-        Ok(EstablishedNetwork::new(
-            attempt_id,
-            PanickingConnector {
-                removal_fails: self.removal_fails,
-            },
-        ))
-    }
-}
-
-async fn protocol_violation(
-    faults: &[Fault],
-) -> TestResult<(Scenario, AttemptExecution<String, FakeCgroup, u64>)> {
-    let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
-    let mut scenario = Scenario::new()?;
-    scenario.host.adapter = AdapterScript::ProtocolViolation;
-    scenario.host.faults.extend_from_slice(faults);
-    let execution = scenario.run(SandboxExecutionMode::Local, mode).await??;
-    Ok((scenario, execution))
-}
-
-#[tokio::test]
-async fn a_protocol_violation_on_fd3_kills_the_unit_and_keeps_the_evidence() -> TestResult {
-    let (scenario, execution) = protocol_violation(&[]).await?;
-    assert_eq!(execution.ending, AttemptEnding::ProtocolFailureKilled);
-    assert_eq!(
-        execution.network.termination(),
-        Some(LocalNetworkTermination::ProtocolFailure)
-    );
-    assert!(execution.network.transcript_digests().is_empty());
-    assert!(scenario
-        .entries()
-        .ends_with(&names(&["release", "kill_main"])));
-    assert!(!scenario.host.helper_ended.load(Ordering::SeqCst));
-    assert_eq!(scenario.cgroup_kills(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_unacknowledged_kill_after_a_protocol_violation_is_reported() -> TestResult {
-    let (_scenario, execution) = protocol_violation(&[Fault::Kill]).await?;
-    assert_eq!(execution.ending, AttemptEnding::ProtocolFailureKillFailed);
-    assert_eq!(
-        execution.network.termination(),
-        Some(LocalNetworkTermination::ProtocolFailure)
-    );
-    Ok(())
-}
-
-/// Connects only once the unit kill was issued, like a connector that hangs.
-struct KillAwareConnector {
-    killed: Arc<AtomicBool>,
-    saw_kill: Arc<AtomicBool>,
-}
-
-impl crate::NetworkReadback for KillAwareConnector {
-    fn readback(
-        &self,
-        _deadline: std::time::Instant,
-    ) -> Result<pos_reference::sandbox_provider_protocol::LocalNetworkReadback, crate::ReadbackError>
-    {
-        Err(crate::ReadbackError::Transport)
-    }
-}
-
-impl crate::RemoveNetwork for KillAwareConnector {
-    fn remove(&mut self) -> Result<(), crate::NetworkRemovalFailure> {
-        Ok(())
-    }
-}
-
-impl pos_reference::sandbox_provider_protocol::NetworkEndpointConnector for KillAwareConnector {
-    fn connect(
-        &mut self,
-        _endpoint: std::net::SocketAddr,
-        _timeout: Duration,
-    ) -> std::io::Result<std::net::TcpStream> {
-        for _ in 0..1_000 {
-            if self.killed.load(Ordering::SeqCst) {
-                self.saw_kill.store(true, Ordering::SeqCst);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        Err(std::io::ErrorKind::ConnectionRefused.into())
-    }
-}
-
-struct KillAwareNetwork {
-    killed: Arc<AtomicBool>,
-    saw_kill: Arc<AtomicBool>,
-}
-
-impl LocalNetworkPort for KillAwareNetwork {
-    type Connector = KillAwareConnector;
-    type Error = Injected;
-
-    fn establish(
-        &self,
-        attempt_id: [u8; 16],
-        _endpoints: &[SocketAddr],
-    ) -> Result<EstablishedNetwork<KillAwareConnector>, Injected> {
-        Ok(EstablishedNetwork::new(
-            attempt_id,
-            KillAwareConnector {
-                killed: Arc::clone(&self.killed),
-                saw_kill: Arc::clone(&self.saw_kill),
-            },
-        ))
-    }
-}
-
-#[tokio::test]
-async fn the_unit_is_killed_while_a_slow_connector_is_still_being_joined() -> TestResult {
-    let (plan, mode) = local_plan(UNUSED_ENDPOINT)?;
-    let mut scenario = Scenario::new()?;
-    scenario.host.adapter = AdapterScript::Exchange(plan);
-    let network = KillAwareNetwork {
-        killed: Arc::clone(&scenario.host.killed),
-        saw_kill: Arc::default(),
-    };
-    let job = scenario.job(ATTEMPT, SandboxExecutionMode::Local, mode, 200)?;
-    let recheck = root_for(&scenario.log, &job.attempt);
-    let started = Instant::now();
-    let execution = scenario
-        .run_on(&network, job, recheck)
-        .await
-        .map_err(|failed| failed.error)?;
-    // A kill that waited for the join would never have been seen by the
-    // connector, which gives up after five seconds.
-    assert!(network.saw_kill.load(Ordering::SeqCst));
-    assert!(started.elapsed() < Duration::from_secs(4));
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
-    assert_eq!(scenario.cgroup_kills(), 0);
-    Ok(())
-}
-
-/// A proxy task that panics drops its connector while it unwinds; a removal
-/// that fails then is still reported with the failure.
-#[tokio::test]
-async fn a_failed_proxy_task_terminates_the_unit() -> TestResult {
-    for removal_fails in [false, true] {
-        let (plan, mode) = local_plan(UNUSED_ENDPOINT)?;
-        let mut scenario = Scenario::new()?;
-        scenario.host.adapter = AdapterScript::Exchange(plan);
-        let job = scenario.job(
-            ATTEMPT,
-            SandboxExecutionMode::Local,
-            mode,
-            GENEROUS_WATCHDOG_MS,
-        )?;
-        let recheck = root_for(&scenario.log, &job.attempt);
-        let network = PanickingNetwork { removal_fails };
-        let outcome = scenario.run_on(&network, job, recheck).await;
-        let failed = failure(outcome)?;
-        assert!(matches!(failed.error, ExecuteError::Serve(_)));
-        assert_eq!(failed.unit, UnitState::Killed);
-        assert_eq!(scenario.cgroup_kills(), 1);
-        assert!(failed.cgroup.is_some());
-        assert_eq!(failed.network_removal.is_some(), removal_fails);
-    }
     Ok(())
 }
 
@@ -2681,16 +1898,6 @@ mod release_evidence {
             failed.started.as_deref(),
             Some(TransientServiceUnitName::from_attempt_id(ATTEMPT)?.as_str())
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_supervision_failure_keeps_the_evidence_read_before_the_release() -> TestResult {
-        let mut scenario = Scenario::new()?;
-        scenario.host.faults.push(Fault::ReadCgroup);
-        let failed = scenario.fails().await?;
-        assert!(matches!(failed.error, ExecuteError::Cgroup(_)));
-        assert!(failed.evidence.is_some());
         Ok(())
     }
 
@@ -2829,19 +2036,6 @@ mod release_evidence {
         scenario.air_gapped().await??;
         let left = release_deadline(&scenario)?.saturating_duration_since(Instant::now());
         assert!(left > Duration::from_hours(1));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_broker_kills_only_a_grace_after_the_watchdog_deadline() -> TestResult {
-        let mut scenario = Scenario::new()?;
-        scenario.host.empty_after = usize::MAX;
-        let started = Instant::now();
-        let run = scenario.run_watched(SandboxExecutionMode::AirGapped, ModePlan::AirGapped, 100);
-        let execution = tokio::time::timeout(Duration::from_secs(10), run).await???;
-        // systemd's RuntimeMaxUSec stops the unit at D; the broker waits G.
-        assert!(started.elapsed() >= Duration::from_millis(100) + ESCALATION_GRACE);
-        assert_eq!(execution.ending, AttemptEnding::WatchdogKilled);
         Ok(())
     }
 }

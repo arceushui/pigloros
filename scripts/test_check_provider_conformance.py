@@ -307,7 +307,7 @@ class JudgeTests(unittest.TestCase):
             "release1\tabsent",
             f"rqe1\t{AGR1}",
             f"koe1\t{AGR1}",
-            f"tme1\t{AGR1}",
+            f"tme2\t{AGR1}",
             f"raw\tagr1\t{AGR1}",
             f"raw\tspr1\t{AGR1}",
             f"raw\tspy1\t{AGR1}",

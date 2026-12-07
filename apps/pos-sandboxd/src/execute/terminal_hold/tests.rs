@@ -685,29 +685,30 @@ async fn a_local_protocol_failure_kills_main_and_keeps_terminal_capture() -> Tes
 }
 
 #[tokio::test]
-async fn a_failed_local_protocol_kill_falls_back_before_the_payload_exits() -> TestResult {
+async fn a_failed_local_protocol_kill_aborts_capture_with_no_terminal_evidence() -> TestResult {
     let run = Box::pin(run_supervisor(
         Finish::LocalProtocolFailureKillFails,
         INVOCATION,
     ))
     .await?;
-    assert!(run.cgroup_empty);
     assert!(run.cgroup_killed);
-    assert!(run.unpinned);
+    assert!(!run.unpinned);
     assert_eq!(run.stop_calls, 1);
     assert_eq!(run.main_kill_calls, 1);
-    let execution = run.execution?;
-    assert_eq!(execution.ending, AttemptEnding::ProtocolFailureKillFailed);
-    assert_eq!(
-        execution.network.termination(),
-        Some(LocalNetworkTermination::ProtocolFailure)
-    );
-    let terminal = execution
+    let Err(failure) = run.execution else {
+        return Err("an unacknowledged Local kill cannot produce terminal evidence".into());
+    };
+    assert!(failure
         .evidence
-        .terminal()
-        .ok_or("the failed Local kill lost terminal evidence")?;
-    assert!(terminal.terminal().is_ok());
-    assert!(terminal.unpinned().is_ok());
+        .as_ref()
+        .is_some_and(|evidence| evidence.terminal().is_none()));
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not report the unacknowledged kill".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::MainKillUnacknowledged)
+    ));
     Ok(())
 }
 
@@ -729,19 +730,26 @@ async fn watchdog_main_kill_causes_the_helper_and_keeps_terminal_capture() -> Te
 }
 
 #[tokio::test]
-async fn an_unacknowledged_watchdog_kill_reaps_then_captures_the_helper() -> TestResult {
+async fn an_unacknowledged_watchdog_kill_aborts_capture_with_no_terminal_evidence() -> TestResult {
     let run = Box::pin(run_supervisor(Finish::WatchdogKillFails, INVOCATION)).await?;
-    assert!(run.cgroup_empty);
     assert!(run.cgroup_killed);
+    assert!(!run.unpinned);
     assert_eq!(run.stop_calls, 1);
     assert_eq!(run.main_kill_calls, 1);
-    let execution = run.execution?;
-    assert_eq!(execution.ending, AttemptEnding::WatchdogKillFailed);
-    let terminal = execution
+    let Err(failure) = run.execution else {
+        return Err("an unacknowledged watchdog kill cannot produce terminal evidence".into());
+    };
+    assert!(failure
         .evidence
-        .terminal()
-        .ok_or("unacknowledged watchdog capture was lost")?;
-    assert!(terminal.terminal().is_ok());
+        .as_ref()
+        .is_some_and(|evidence| evidence.terminal().is_none()));
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not report the unacknowledged watchdog kill".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::MainKillUnacknowledged)
+    ));
     Ok(())
 }
 
@@ -1163,7 +1171,7 @@ async fn a_stalled_watchdog_kill_is_bounded_by_the_helper_schedule() -> TestResu
 }
 
 #[tokio::test]
-async fn cancellation_after_an_unacknowledged_watchdog_kill_sends_no_further_stop() -> TestResult {
+async fn cancellation_after_an_unacknowledged_watchdog_kill_aborts_capture() -> TestResult {
     let run = Box::pin(run_supervisor(
         Finish::CancelledAfterFailedWatchdogKill,
         INVOCATION,
@@ -1171,14 +1179,21 @@ async fn cancellation_after_an_unacknowledged_watchdog_kill_sends_no_further_sto
     .await?;
     assert_eq!(run.stop_calls, 1);
     assert_eq!(run.main_kill_calls, 1);
-    assert!(run.unpinned);
-    let execution = run.execution?;
-    assert_eq!(
-        execution.ending,
-        AttemptEnding::Cancelled {
-            watchdog: Some(false)
-        }
-    );
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err("an unacknowledged watchdog kill cannot produce terminal evidence".into());
+    };
+    assert!(failure
+        .evidence
+        .as_ref()
+        .is_some_and(|evidence| evidence.terminal().is_none()));
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not report the unacknowledged watchdog kill".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::MainKillUnacknowledged)
+    ));
     Ok(())
 }
 
@@ -1602,6 +1617,17 @@ fn only_a_protocol_failure_kill_that_was_not_acknowledged_is_unacknowledged() {
         acknowledged: false
     }
     .unacknowledged());
+    assert_eq!(
+        MainProcessKill::NotRequested.ending(false, Some(false)),
+        AttemptEnding::WatchdogKillFailed
+    );
+    assert_eq!(
+        MainProcessKill::ProtocolFailure {
+            acknowledged: false
+        }
+        .ending(false, None),
+        AttemptEnding::ProtocolFailureKillFailed
+    );
 }
 
 #[test]
@@ -1647,5 +1673,22 @@ async fn dropping_the_workers_reports_an_unclean_end_and_stops_both_tasks() -> T
     assert_eq!(*observed.borrow(), Some(false));
     assert!(tokio::time::timeout(LIMIT, network_dropped).await?.is_err());
     assert!(tokio::time::timeout(LIMIT, adapter_dropped).await?.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn joined_acknowledged_network_rejects_an_unacknowledged_kill() -> TestResult {
+    let mut task = tokio::spawn(async {
+        Ok(TerminalNetworkResult {
+            evidence: NetworkEvidence::None,
+            main_process_kill: MainProcessKill::ProtocolFailure {
+                acknowledged: false,
+            },
+        })
+    });
+    assert!(matches!(
+        joined_acknowledged_network(Instant::now() + LIMIT, &mut task).await,
+        Err(TerminalCaptureError::MainKillUnacknowledged)
+    ));
     Ok(())
 }
