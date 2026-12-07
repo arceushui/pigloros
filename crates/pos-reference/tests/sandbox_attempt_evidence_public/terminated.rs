@@ -18,17 +18,25 @@ use pos_reference::sandbox_provider_protocol::{
 };
 
 use super::oracle::{
-    bounds_raw_size, checks_envelope, edit, encode, filled, integer, rejects_every_retyped_node,
+    bounds_raw_size, checks_envelope, edit, filled, integer, rejects_every_retyped_node,
     rejects_malformed_encodings, set, text, unhex, unsigned, with, TestResult,
 };
 use super::vectors::{
-    KOE1_A, KOE1_A_DIGEST, KOE1_B_DIGEST, RQE1_A, SAU1_EVENT_1_AUTHORITY, SAU1_EVENT_2_AUTHORITY,
-    TME1_A, TME1_A_DIGEST, TME1_B, TME1_B_DIGEST, TME1_C, TME1_C_DIGEST, TME1_D, TME1_D_DIGEST,
-    TME1_E, TME1_E_DIGEST, TME1_F, TME1_F_DIGEST, TME1_G, TME1_G_DIGEST, TME1_H, TME1_H_DIGEST,
+    KOE1_A, KOE1_A_DIGEST, KOE1_B_DIGEST, TME1_A, TME1_B, TME1_C, TME1_D, TME1_E, TME1_F, TME1_G,
+    TME1_H,
 };
 
 pub(super) fn decode(bytes: &[u8]) -> Result<(), ProtocolError> {
     TerminationEvidence::from_canonical_cbor(bytes).map(|_| ())
+}
+
+/// Upgrade a historical 28-element TME1 hex vector to a 29-element TME2 record
+/// with no runtime-timeout proof.
+pub(super) fn tme2_from_vector(hex: &str) -> TestResult<Vec<u8>> {
+    let mut fields = unsigned(&unhex(hex)?)?;
+    fields[0] = text("TME2");
+    fields.push(Value::Null);
+    super::oracle::seal("TME2", fields)
 }
 
 const CGROUP: CgroupIdentity = CgroupIdentity {
@@ -166,11 +174,9 @@ pub(super) fn timed_out_fields() -> TestResult<(TerminationEvidenceFields, Runti
 #[test]
 fn tme2_binds_the_runtime_timeout_observations_in_ordinal_28() -> TestResult {
     let (fields, proof) = timed_out_fields()?;
-    let record = TerminationEvidence::new_systemd(&fields, Some(proof))?;
-    let historical = TerminationEvidence::new(&fields)?;
-    let mut expected = unsigned(historical.canonical_bytes())?;
-    expected[0] = text("TME2");
-    expected.push(Value::Array(vec![
+    let record = TerminationEvidence::new(&fields, Some(proof))?;
+    let mut expected = unsigned(record.canonical_bytes())?;
+    expected[28] = Value::Array(vec![
         filled(0x77, 16),
         Value::Array(vec![
             integer(BASELINE_AT),
@@ -195,20 +201,16 @@ fn tme2_binds_the_runtime_timeout_observations_in_ordinal_28() -> TestResult {
             Value::Bool(false),
             Value::Bool(false),
         ]),
-    ]));
+    ]);
     let expected = super::oracle::seal("TME2", expected)?;
     assert_eq!(record.canonical_bytes(), expected.as_slice());
     assert_eq!(record.runtime_timeout(), Some(proof));
+    assert_eq!(TerminationEvidence::from_canonical_cbor(&expected)?, record);
     assert_eq!(
-        TerminationEvidence::from_systemd_canonical_cbor(&expected)?,
-        record
+        TerminationEvidence::from_canonical_cbor(&unhex(TME1_A)?),
+        Err(ProtocolError::UnsupportedVersion)
     );
-    assert_eq!(historical.runtime_timeout(), None);
-    assert!(TerminationEvidence::from_canonical_cbor(&expected).is_err());
-    assert!(
-        TerminationEvidence::from_systemd_canonical_cbor(historical.canonical_bytes()).is_err()
-    );
-    let ordinary = TerminationEvidence::new_systemd(&vector_a_fields()?, None)?;
+    let ordinary = TerminationEvidence::new(&vector_a_fields()?, None)?;
     assert_eq!(ordinary.runtime_timeout(), None);
     Ok(())
 }
@@ -216,19 +218,19 @@ fn tme2_binds_the_runtime_timeout_observations_in_ordinal_28() -> TestResult {
 #[test]
 fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResult {
     let (fields, proof) = timed_out_fields()?;
-    let record = TerminationEvidence::new_systemd(&fields, Some(proof))?;
+    let record = TerminationEvidence::new(&fields, Some(proof))?;
     assert_eq!(
-        TerminationEvidence::new_systemd(&fields, None),
+        TerminationEvidence::new(&fields, None),
         Err(ProtocolError::InconsistentFields)
     );
     assert_eq!(
-        TerminationEvidence::new_systemd(&vector_a_fields()?, Some(proof)),
+        TerminationEvidence::new(&vector_a_fields()?, Some(proof)),
         Err(ProtocolError::InconsistentFields)
     );
     for path in [&[28][..], &[28, 1][..], &[28, 2][..]] {
         let mutated = with(record.canonical_bytes(), path, Value::Array(Vec::new()))?;
         assert_eq!(
-            TerminationEvidence::from_systemd_canonical_cbor(&mutated),
+            TerminationEvidence::from_canonical_cbor(&mutated),
             Err(ProtocolError::InvalidEncoding),
             "wrong array length at {path:?}",
         );
@@ -251,7 +253,7 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
     ] {
         let mutated = with(record.canonical_bytes(), path, value)?;
         assert_eq!(
-            TerminationEvidence::from_systemd_canonical_cbor(&mutated),
+            TerminationEvidence::from_canonical_cbor(&mutated),
             Err(ProtocolError::InconsistentFields),
             "mutated position {path:?}",
         );
@@ -259,7 +261,7 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
     for path in [&[28, 1, 0][..], &[28, 2, 2][..]] {
         let mutated = with(record.canonical_bytes(), path, integer(0))?;
         assert_eq!(
-            TerminationEvidence::from_systemd_canonical_cbor(&mutated),
+            TerminationEvidence::from_canonical_cbor(&mutated),
             Err(ProtocolError::FieldOutOfBounds)
         );
     }
@@ -268,20 +270,20 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
         &[28, 2, 0],
         integer(fields.cleanup.finished_at + 1),
     )?;
-    assert!(TerminationEvidence::from_systemd_canonical_cbor(&after_cleanup).is_ok());
+    assert!(TerminationEvidence::from_canonical_cbor(&after_cleanup).is_ok());
     let within_bound = with(
         record.canonical_bytes(),
         &[28, 2, 0],
         integer(BASELINE_AT + 59_999_999_999),
     )?;
-    assert!(TerminationEvidence::from_systemd_canonical_cbor(&within_bound).is_ok());
+    assert!(TerminationEvidence::from_canonical_cbor(&within_bound).is_ok());
     let at_timeout = with(
         record.canonical_bytes(),
         &[28, 2, 0],
         integer(BASELINE_AT + 60_000_000_000),
     )?;
     assert_eq!(
-        TerminationEvidence::from_systemd_canonical_cbor(&at_timeout),
+        TerminationEvidence::from_canonical_cbor(&at_timeout),
         Err(ProtocolError::InconsistentFields)
     );
     let overflow = edit(record.canonical_bytes(), |encoded| {
@@ -293,7 +295,7 @@ fn tme2_rejects_missing_stale_or_mismatched_runtime_timeout_proof() -> TestResul
         set(encoded, &[24, 2], integer(u64::MAX))
     })?;
     assert_eq!(
-        TerminationEvidence::from_systemd_canonical_cbor(&overflow),
+        TerminationEvidence::from_canonical_cbor(&overflow),
         Err(ProtocolError::InconsistentFields)
     );
     Ok(())
@@ -304,7 +306,7 @@ fn tme2_rejects_malformed_shared_fields_and_timeout_observations() -> TestResult
     use ProtocolError::{FieldOutOfBounds, InvalidEncoding};
 
     let (fields, proof) = timed_out_fields()?;
-    let record = TerminationEvidence::new_systemd(&fields, Some(proof))?;
+    let record = TerminationEvidence::new(&fields, Some(proof))?;
     for (path, value, error) in [
         (&[6][..], Value::Null, InvalidEncoding),
         (&[28, 0][..], filled(0, 16), FieldOutOfBounds),
@@ -321,7 +323,7 @@ fn tme2_rejects_malformed_shared_fields_and_timeout_observations() -> TestResult
     ] {
         let malformed = with(record.canonical_bytes(), path, value)?;
         assert_eq!(
-            TerminationEvidence::from_systemd_canonical_cbor(&malformed),
+            TerminationEvidence::from_canonical_cbor(&malformed),
             Err(error),
             "malformed evidence field {path:?}"
         );
@@ -332,24 +334,24 @@ fn tme2_rejects_malformed_shared_fields_and_timeout_observations() -> TestResult
 #[test]
 fn tme2_checks_the_cbor_shape_of_runtime_timeout_literals() -> TestResult {
     let (fields, proof) = timed_out_fields()?;
-    let record = TerminationEvidence::new_systemd(&fields, Some(proof))?;
+    let record = TerminationEvidence::new(&fields, Some(proof))?;
     for path in [&[28, 1, 2][..], &[28, 1, 3][..], &[28, 2, 1][..]] {
         let malformed = with(record.canonical_bytes(), path, Value::Null)?;
         assert_eq!(
-            TerminationEvidence::from_systemd_canonical_cbor(&malformed),
+            TerminationEvidence::from_canonical_cbor(&malformed),
             Err(ProtocolError::InvalidEncoding),
             "malformed state or result {path:?}",
         );
     }
     let wrong_length = with(record.canonical_bytes(), &[28, 4], Value::Array(Vec::new()))?;
     assert_eq!(
-        TerminationEvidence::from_systemd_canonical_cbor(&wrong_length),
+        TerminationEvidence::from_canonical_cbor(&wrong_length),
         Err(ProtocolError::InvalidEncoding)
     );
     for position in 0..8 {
         let malformed = with(record.canonical_bytes(), &[28, 4, position], Value::Null)?;
         assert_eq!(
-            TerminationEvidence::from_systemd_canonical_cbor(&malformed),
+            TerminationEvidence::from_canonical_cbor(&malformed),
             Err(ProtocolError::InvalidEncoding),
             "malformed service setting {position}",
         );
@@ -360,7 +362,7 @@ fn tme2_checks_the_cbor_shape_of_runtime_timeout_literals() -> TestResult {
             set(encoded, path, Value::Null)
         })?;
         assert_eq!(
-            TerminationEvidence::from_systemd_canonical_cbor(&wrong_literal_and_type),
+            TerminationEvidence::from_canonical_cbor(&wrong_literal_and_type),
             Err(ProtocolError::InvalidEncoding),
             "malformed evidence field {path:?} alongside an inconsistent state"
         );
@@ -486,12 +488,12 @@ fn transfer(values: [u64; 5], complete: bool) -> Value {
 /// A unit identity, snapshot, service, capture and `/work` reading copied
 /// from TME1-A.
 fn vector_field(index: usize) -> TestResult<Value> {
-    Ok(unsigned(&unhex(TME1_A)?)?[index].clone())
+    Ok(unsigned(&tme2_from_vector(TME1_A)?)?[index].clone())
 }
 
-/// A decodable TME1 at each progress, derived from TME1-A.
+/// A decodable TME2 at each progress, derived from TME1-A.
 pub(super) fn at_progress(progress: u64) -> TestResult<Vec<u8>> {
-    let vector = unhex(TME1_A)?;
+    let vector = tme2_from_vector(TME1_A)?;
     match progress {
         0 => edit(&vector, |fields| {
             fields[6] = integer(0);
@@ -517,7 +519,7 @@ pub(super) fn at_progress(progress: u64) -> TestResult<Vec<u8>> {
 
 /// Every optional field present at once.
 fn every_field_present() -> TestResult<Vec<u8>> {
-    edit(&unhex(TME1_A)?, |fields| {
+    edit(&tme2_from_vector(TME1_A)?, |fields| {
         fields[12] = integer(0);
         fields[18] = transfer([1, 3, 2, 4, 4], true);
         fields[19] = Value::Array(vec![integer(2), Value::Bool(true)]);
@@ -529,49 +531,38 @@ fn every_field_present() -> TestResult<Vec<u8>> {
 }
 
 #[test]
-fn tme1_vectors_decode_and_encode_byte_for_byte() -> TestResult {
-    for (vector, digest, fields) in [
-        (TME1_A, TME1_A_DIGEST, vector_a_fields()?),
-        (TME1_B, TME1_B_DIGEST, vector_b_fields()?),
-        (TME1_C, TME1_C_DIGEST, vector_c_fields()?),
-        (TME1_D, TME1_D_DIGEST, vector_d_fields()?),
-        (TME1_E, TME1_E_DIGEST, vector_e_fields()?),
-        (TME1_F, TME1_F_DIGEST, vector_f_fields()?),
-        (TME1_G, TME1_G_DIGEST, vector_g_fields()?),
-        (TME1_H, TME1_H_DIGEST, vector_h_fields()?),
+fn tme2_vectors_decode_and_encode_byte_for_byte() -> TestResult {
+    for (vector, fields) in [
+        (TME1_A, vector_a_fields()?),
+        (TME1_B, vector_b_fields()?),
+        (TME1_C, vector_c_fields()?),
+        (TME1_D, vector_d_fields()?),
+        (TME1_E, vector_e_fields()?),
+        (TME1_F, vector_f_fields()?),
+        (TME1_G, vector_g_fields()?),
+        (TME1_H, vector_h_fields()?),
     ] {
-        let bytes = unhex(vector)?;
+        assert_eq!(
+            TerminationEvidence::from_canonical_cbor(&unhex(vector)?),
+            Err(ProtocolError::UnsupportedVersion)
+        );
+        let bytes = tme2_from_vector(vector)?;
         let decoded = TerminationEvidence::from_canonical_cbor(&bytes)?;
         assert_eq!(decoded.fields(), &fields);
-        assert_eq!(decoded.digest().to_vec(), unhex(digest)?);
         assert_eq!(decoded.canonical_bytes(), bytes.as_slice());
-        assert_eq!(TerminationEvidence::new(&fields)?, decoded);
+        assert_eq!(TerminationEvidence::new(&fields, None)?, decoded);
     }
     let every = TerminationEvidence::from_canonical_cbor(&every_field_present()?)?;
-    assert_eq!(TerminationEvidence::new(every.fields())?, every);
+    assert_eq!(TerminationEvidence::new(every.fields(), None)?, every);
     Ok(())
 }
 
 #[test]
-fn tme1_digests_are_the_sau1_terminal_authority_digests() -> TestResult {
-    for (vector, authority) in [
-        (TME1_B, SAU1_EVENT_2_AUTHORITY),
-        (TME1_C, SAU1_EVENT_1_AUTHORITY),
-    ] {
-        let termination = TerminationEvidence::from_canonical_cbor(&unhex(vector)?)?;
-        let digests = Value::Array(vec![
-            filled(0x22, 32),
-            filled(0x33, 32),
-            Value::Bytes(termination.digest().to_vec()),
-        ]);
-        assert_eq!(encode(&digests)?, unhex(authority)?);
-    }
-    Ok(())
-}
-
-#[test]
-fn tme1_facts_are_the_classification_view() -> TestResult {
-    let requested = RequestedConfigurationEvidence::from_canonical_cbor(&unhex(RQE1_A)?)?;
+fn tme2_facts_are_the_classification_view() -> TestResult {
+    let requested = RequestedConfigurationEvidence::new(&super::requested::with_terminal_hold(
+        &super::requested::vector_a_fields(),
+        "exec",
+    ))?;
     let observed = KernelObservationEvidence::from_canonical_cbor(&unhex(KOE1_A)?)?;
     let termination = TerminationEvidence::from_canonical_cbor(&every_field_present()?)?;
     let snapshot = |observed_at| CgroupSnapshot {
@@ -624,14 +615,17 @@ fn tme1_facts_are_the_classification_view() -> TestResult {
     };
     assert_eq!(termination.facts(&requested, &observed), expected);
 
-    let unreadable =
-        TerminationEvidence::from_canonical_cbor(&with(&unhex(TME1_A)?, &[22], integer(0))?)?;
+    let unreadable = TerminationEvidence::from_canonical_cbor(&with(
+        &tme2_from_vector(TME1_A)?,
+        &[22],
+        integer(0),
+    )?)?;
     assert_eq!(
         unreadable.facts(&requested, &observed).watchdog_deadline,
         None
     );
     let counted = TerminationEvidence::from_canonical_cbor(&with(
-        &unhex(TME1_A)?,
+        &tme2_from_vector(TME1_A)?,
         &[10, 2, 0],
         Value::Bytes(b"oom_kill 007\nmax 18446744073709551615\n".to_vec()),
     )?)?;
@@ -646,18 +640,18 @@ fn tme1_facts_are_the_classification_view() -> TestResult {
 
 #[test]
 fn tme1_rule_1_envelope_size_and_types() -> TestResult {
-    checks_envelope(&unhex(TME1_A)?, decode)?;
-    rejects_malformed_encodings(&unhex(TME1_A)?, decode);
+    checks_envelope(&tme2_from_vector(TME1_A)?, decode)?;
+    rejects_malformed_encodings(&tme2_from_vector(TME1_A)?, decode);
     bounds_raw_size(64 * 1024, decode);
     for record in [
-        unhex(TME1_A)?,
-        unhex(TME1_B)?,
-        unhex(TME1_C)?,
-        unhex(TME1_D)?,
-        unhex(TME1_E)?,
-        unhex(TME1_F)?,
-        unhex(TME1_G)?,
-        unhex(TME1_H)?,
+        tme2_from_vector(TME1_A)?,
+        tme2_from_vector(TME1_B)?,
+        tme2_from_vector(TME1_C)?,
+        tme2_from_vector(TME1_D)?,
+        tme2_from_vector(TME1_E)?,
+        tme2_from_vector(TME1_F)?,
+        tme2_from_vector(TME1_G)?,
+        tme2_from_vector(TME1_H)?,
         every_field_present()?,
         at_progress(0)?,
         with(&at_progress(1)?, &[7], integer(2))?,
@@ -878,7 +872,7 @@ fn tme1_rule_2_shape_at_progress_2() -> TestResult {
 
 #[test]
 fn tme1_main_exit_status_and_empty_basis_rules() -> TestResult {
-    let vector = unhex(TME1_A)?;
+    let vector = tme2_from_vector(TME1_A)?;
     for (result, exit, status, accepted) in [
         (0, 0, 0, true),
         (0, 0, 1, false),
@@ -931,7 +925,7 @@ fn tme1_main_exit_status_and_empty_basis_rules() -> TestResult {
 fn tme1_rule_9_transfers_and_cleanup_are_ordered() -> TestResult {
     // Without the stdin feed, whose own ordering against `input` is tested
     // separately, so each input transfer is checked alone.
-    let vector = with(&unhex(TME1_A)?, &[27], Value::Null)?;
+    let vector = with(&tme2_from_vector(TME1_A)?, &[27], Value::Null)?;
     let (start, deadline, finish) = (999_000_000_000, 1_001_000_000_000, 999_500_000_000);
     for (input, accepted) in [
         (transfer([deadline, deadline, deadline, 5, 5], true), true),
@@ -978,7 +972,7 @@ fn tme1_rule_9_transfers_and_cleanup_are_ordered() -> TestResult {
 type SourceCase = (usize, Vec<u8>, Result<(), ProtocolError>);
 
 fn check_sources(cases: Vec<SourceCase>) -> TestResult {
-    let vector = unhex(TME1_A)?;
+    let vector = tme2_from_vector(TME1_A)?;
     for (source, bytes, expected) in cases {
         let description = format!("source {source}: {:?}", String::from_utf8_lossy(&bytes));
         assert_eq!(
@@ -1014,7 +1008,7 @@ fn tme1_rule_7_parser_accepts_the_normative_forms() -> TestResult {
         ),
         (0, b"oom_kill\r0\nmax 0\n".to_vec(), Ok(())),
     ])?;
-    let vector = unhex(TME1_A)?;
+    let vector = tme2_from_vector(TME1_A)?;
     assert_eq!(
         decode(&with(
             &vector,
@@ -1067,13 +1061,13 @@ fn tme1_encoder_applies_the_decoder_rules() -> TestResult {
     let mut fields = vector_a_fields()?;
     fields.ending = None;
     assert_eq!(
-        TerminationEvidence::new(&fields),
+        TerminationEvidence::new(&fields, None),
         Err(ProtocolError::InconsistentFields)
     );
     let mut fields = vector_a_fields()?;
     fields.baseline = Some(sources(BASELINE_AT, b"max\n", CPU_BASELINE));
     assert_eq!(
-        TerminationEvidence::new(&fields),
+        TerminationEvidence::new(&fields, None),
         Err(ProtocolError::InvalidEncoding)
     );
     Ok(())
@@ -1096,7 +1090,7 @@ fn tme1_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestRes
             Value::Bool(frame),
         ])
     };
-    let vector = unhex(TME1_A)?;
+    let vector = tme2_from_vector(TME1_A)?;
     for (value, accepted) in [
         // R10 §8.3: `[5, false, true]` is too short to be framed.
         (capture(5, false, true), false),
@@ -1114,7 +1108,11 @@ fn tme1_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestRes
     }
     // TME1-D with `complete-frame` true.
     assert_eq!(
-        decode(&with(&unhex(TME1_D)?, &[17, 2], Value::Bool(true))?),
+        decode(&with(
+            &tme2_from_vector(TME1_D)?,
+            &[17, 2],
+            Value::Bool(true)
+        )?),
         Err(ProtocolError::InconsistentFields)
     );
     Ok(())
@@ -1122,7 +1120,7 @@ fn tme1_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestRes
 
 #[test]
 fn tme1_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
-    let vector = unhex(TME1_A)?;
+    let vector = tme2_from_vector(TME1_A)?;
     let window = |start: u64, finish: u64, expected: u64, complete: bool| {
         transfer([start, FEED_DEADLINE, finish, expected, expected], complete)
     };
@@ -1160,7 +1158,7 @@ fn tme1_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
     }
     // A feed recorded before `ReleaseV1` or without a start is rejected.
     assert_eq!(
-        decode(&with(&unhex(TME1_F)?, &[27], vector_field(27)?)?),
+        decode(&with(&tme2_from_vector(TME1_F)?, &[27], vector_field(27)?)?),
         Err(ProtocolError::InconsistentFields)
     );
     Ok(())
@@ -1171,7 +1169,7 @@ fn tme1_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
 #[test]
 fn tme1_r14_launch_failures_6_and_7_require_progress_0() -> TestResult {
     for vector in [TME1_G, TME1_H] {
-        let started = edit(&unhex(vector)?, |fields| {
+        let started = edit(&tme2_from_vector(vector)?, |fields| {
             fields[6] = integer(1);
             fields[8] = integer(0);
             Ok(())

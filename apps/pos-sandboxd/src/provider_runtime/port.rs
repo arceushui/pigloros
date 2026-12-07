@@ -289,12 +289,8 @@ impl ExecutePort {
         signer: &Arc<KeyFileRuntimeSigner>,
         key: AdmittedRuntimeKey<'_>,
     ) -> Result<Arc<RetainedResponse>, AttemptLifecycleError> {
-        let steps = SystemdAttemptSteps::new(
-            &self.transport,
-            &*self.network,
-            Arc::clone(&self.captures),
-            crate::ACTIVE_EVIDENCE_PROFILE,
-        );
+        let steps =
+            SystemdAttemptSteps::new(&self.transport, &*self.network, Arc::clone(&self.captures));
         let launch = AttemptLaunch {
             mode,
             barrier: RuntimeBarriers {

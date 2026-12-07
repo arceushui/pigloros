@@ -21,8 +21,8 @@ use crate::{
     SystemdVerifiedStart, TerminalResources,
 };
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, LocalNetworkTermination, NetworkEndpointConnector, RuntimeTimeoutProof,
-    ServiceFacts, WATCHDOG_GRACE_NS,
+    LocalNetworkTermination, NetworkEndpointConnector, RuntimeTimeoutProof, ServiceFacts,
+    WATCHDOG_GRACE_NS,
 };
 
 const WITNESS_POLL: Duration = Duration::from_millis(10);
@@ -247,10 +247,7 @@ impl SystemdTransientUnitTransport {
             job,
             recheck,
             &mut guard,
-            PrepareUnit {
-                report: &report,
-                profile: AttemptEvidenceProfile::SystemdTerminalHold,
-            },
+            PrepareUnit { report: &report },
         )
         .await;
         let release = barrier.evidence();

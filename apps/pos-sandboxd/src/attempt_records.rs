@@ -23,14 +23,13 @@
 //! [`TerminationFacts::classify`]: pos_reference::sandbox_provider_protocol::TerminationFacts::classify
 
 use pos_reference::sandbox_provider_protocol::{
-    attempt_watchdog_deadline, AttemptEvidenceProfile, AttemptProgressCode, BarrierFailure,
-    CgroupSources, CleanupRecord, CleanupResult, EndingCode, KernelObservationEvidence,
-    KernelObservationEvidenceFields, KernelObservationStatus, LaunchFailure, LocalNetworkRecord,
-    RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
-    RequestedConfigurationStatus, RuntimeTimeoutProof, SandboxExecutionMode,
-    SandboxProviderProtocolError, ServiceFacts, ServiceResultCode, StartJobResult,
-    TerminalClassification, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
-    UnitIdentity, WorkMountFacts, WorkStatfsFacts,
+    attempt_watchdog_deadline, AttemptProgressCode, BarrierFailure, CgroupSources, CleanupRecord,
+    CleanupResult, EndingCode, KernelObservationEvidence, KernelObservationEvidenceFields,
+    KernelObservationStatus, LaunchFailure, LocalNetworkRecord, RequestedConfigurationEvidence,
+    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus, RuntimeTimeoutProof,
+    SandboxExecutionMode, SandboxProviderProtocolError, ServiceFacts, ServiceResultCode,
+    StartJobResult, TerminalClassification, TerminationEvidence, TerminationEvidenceFields,
+    TransferRecord, UnitIdentity, WorkMountFacts, WorkStatfsFacts,
 };
 
 use crate::{
@@ -64,16 +63,11 @@ const SOURCES: [AttemptLimitEventSource; 4] = [
 pub struct AttemptAdmission {
     grant: IssuedGrant,
     input: Option<TransferRecord>,
-    profile: AttemptEvidenceProfile,
 }
 
 impl AttemptAdmission {
     pub(crate) const fn new(grant: IssuedGrant, input: Option<TransferRecord>) -> Self {
-        Self {
-            grant,
-            input,
-            profile: crate::ACTIVE_EVIDENCE_PROFILE,
-        }
+        Self { grant, input }
     }
 
     /// The AGR1 the attempt was admitted under, with its admitted facts.
@@ -106,7 +100,6 @@ pub struct AttemptRecords {
     observed: KernelObservationEvidence,
     termination: TerminationEvidence,
     classification: TerminalClassification,
-    profile: AttemptEvidenceProfile,
     qualification: Option<Box<VerifiedQualification>>,
 }
 
@@ -165,10 +158,7 @@ impl AttemptRecords {
             self.requested.clone(),
             self.observed.clone(),
             fields,
-            EvidenceFormat {
-                profile: self.profile,
-                timeout: self.termination.runtime_timeout(),
-            },
+            self.termination.runtime_timeout(),
         )
         .and_then(|records| self.verify_successor(records, grant))
     }
@@ -242,49 +232,28 @@ fn runtime_timeout_proof(
     }
 }
 
-/// Classify the TME1 of `fields` from the records themselves, and record
+/// Classify the TME2 of `fields` from the records themselves, and record
 /// its contradiction and terminal code (R9 §6 rule 7).
 fn classified(
     requested: RequestedConfigurationEvidence,
     observed: KernelObservationEvidence,
     mut fields: TerminationEvidenceFields,
-    format: EvidenceFormat,
+    timeout: Option<RuntimeTimeoutProof>,
 ) -> Result<AttemptRecords, EvidenceFault> {
-    format
-        .encode(&fields)
+    TerminationEvidence::new(&fields, timeout)
         .map(|draft| draft.facts(&requested, &observed).classify())
         .and_then(|classification| {
             fields.contradiction = classification.contradiction();
             fields.terminal_code = classification.code();
-            format.encode(&fields).map(|termination| AttemptRecords {
+            TerminationEvidence::new(&fields, timeout).map(|termination| AttemptRecords {
                 requested,
                 observed,
                 termination,
                 classification,
-                profile: format.profile,
                 qualification: None,
             })
         })
         .map_err(EvidenceFault::from)
-}
-
-#[derive(Clone, Copy)]
-struct EvidenceFormat {
-    profile: AttemptEvidenceProfile,
-    timeout: Option<RuntimeTimeoutProof>,
-}
-
-impl EvidenceFormat {
-    fn encode(
-        &self,
-        fields: &TerminationEvidenceFields,
-    ) -> Result<TerminationEvidence, SandboxProviderProtocolError> {
-        crate::evidence_profile::choose(
-            self.profile,
-            || TerminationEvidence::new(fields),
-            || TerminationEvidence::new_systemd(fields, self.timeout),
-        )
-    }
 }
 
 /// Why no terminal records exist for an ended attempt.
@@ -456,20 +425,18 @@ impl<S: RequestedConfiguration> Start<'_, S> {
         &self,
         attempt_id: [u8; 16],
         agr1_digest: [u8; 32],
-        profile: AttemptEvidenceProfile,
     ) -> Result<RequestedConfigurationEvidence, EvidenceFault> {
         match self {
-            Self::NotRequested => crate::evidence_profile::requested_configuration(
-                &RequestedConfigurationEvidenceFields {
+            Self::NotRequested => {
+                RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
                     attempt_id,
                     agr1_digest,
                     status: RequestedConfigurationStatus::NotRequested,
                     requested: None,
                     readback: None,
-                },
-                profile,
-            )
-            .map_err(EvidenceFault::from),
+                })
+                .map_err(EvidenceFault::from)
+            }
             Self::Verified(started) => started
                 .requested_configuration_evidence(attempt_id, agr1_digest)
                 .map_err(EvidenceFault::from),
@@ -482,7 +449,6 @@ impl<S: RequestedConfiguration> Start<'_, S> {
                             agr1_digest,
                             start.requested(),
                             start.observed().readback.as_deref(),
-                            profile,
                         )
                         .map_err(EvidenceFault::from)
                     })
@@ -604,8 +570,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         let grant = admission.grant();
         let (attempt_id, agr1_digest) = (self.attempt_id(), grant.digest());
         let reached = Reached::of(self.progress());
-        let profile = admission.profile;
-        let requested = reached.start.evidence(attempt_id, agr1_digest, profile)?;
+        let requested = reached.start.evidence(attempt_id, agr1_digest)?;
         observation_evidence(
             reached.evidence,
             attempt_id,
@@ -614,8 +579,8 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         )
         .and_then(|observed| {
             let fields = self.termination_fields(&reached, observed.digest())?;
-            evidence_format(profile, &reached, &fields)
-                .and_then(|format| classified(requested, observed, fields, format))
+            timeout_for_attempt(&reached, &fields)
+                .and_then(|timeout| classified(requested, observed, fields, timeout))
         })
     }
 
@@ -718,28 +683,21 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
     }
 }
 
-fn evidence_format<S>(
-    profile: AttemptEvidenceProfile,
+fn timeout_for_attempt<S>(
     reached: &Reached<'_, S>,
     fields: &TerminationEvidenceFields,
-) -> Result<EvidenceFormat, EvidenceFault> {
+) -> Result<Option<RuntimeTimeoutProof>, EvidenceFault> {
     let terminal = reached.evidence.and_then(ResourceEvidence::terminal);
-    let qualified = reached
+    let held = reached
         .evidence
         .and_then(ResourceEvidence::terminal_deadlines)
         .is_some();
-    if reached.progress == AttemptProgressCode::Released
-        && (qualified != (profile == AttemptEvidenceProfile::SystemdTerminalHold)
-            || (qualified && terminal.is_none()))
-    {
+    if reached.progress == AttemptProgressCode::Released && (!held || terminal.is_none()) {
         return Err(EvidenceFault::Unrepresentable);
     }
-    Ok(EvidenceFormat {
-        profile,
-        timeout: terminal
-            .and_then(crate::TerminalResources::timeout_proof)
-            .or_else(|| runtime_timeout_proof(reached.evidence, fields)),
-    })
+    Ok(terminal
+        .and_then(crate::TerminalResources::timeout_proof)
+        .or_else(|| runtime_timeout_proof(reached.evidence, fields)))
 }
 
 /// TME1 `progress` of a failed execution: released once its `ReleaseV1`

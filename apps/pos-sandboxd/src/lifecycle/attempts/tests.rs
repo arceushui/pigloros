@@ -2274,12 +2274,7 @@ mod cases {
             barrier: Opening,
         ) -> TestResult<EndedAttempt<SystemdVerifiedStart>> {
             let (_store_root, store) = crate::test_fixtures::capture_store()?;
-            let steps = SystemdAttemptSteps::new(
-                transport,
-                &FailClosedLocalNetwork,
-                store,
-                pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
-            );
+            let steps = SystemdAttemptSteps::new(transport, &FailClosedLocalNetwork, store);
             let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
             let budget = budget()?;
             let ended = Box::pin(owned.run_with(&steps, launch(barrier), budget)).await;
@@ -2372,12 +2367,8 @@ mod cases {
             assert_eq!(ledger.usage().attempts, 1);
             let fixture = manager(1).await?;
             let (_store_root, store) = crate::test_fixtures::capture_store()?;
-            let steps = SystemdAttemptSteps::new(
-                &fixture.transport,
-                &FailClosedLocalNetwork,
-                store,
-                pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
-            );
+            let steps =
+                SystemdAttemptSteps::new(&fixture.transport, &FailClosedLocalNetwork, store);
             let ended = Box::pin(owned.run(&steps, launch(Opening::default()), budget()?)).await;
             assert_eq!(ended.attempt_id(), request.attempt_id);
             // No mountfsd serves the container: nothing was mounted or started.
@@ -2524,74 +2515,6 @@ mod cases {
             assert_eq!(settle_deadline(now, grace), now + Duration::from_millis(50));
             // Past the grace deadline nothing is waited for.
             assert_eq!(settle_deadline(grace, now), grace);
-        }
-
-        #[test]
-        fn a_release_outcome_joins_both_execution_results() {
-            let executed: Result<AttemptExecution<(), (), ReleaseResources>, _> =
-                Err(ExecuteFailure {
-                    network_removal: Some(crate::NetworkRemovalFailure::new("the kernel refused")),
-                    error: ExecuteError::HostTimeout,
-                    unit: UnitState::Killed,
-                    cgroup: Some(()),
-                    evidence: None,
-                    started: None,
-                });
-            let joined = with_release(executed, ReleaseOutcome::new(Some([3; 32]), None, None));
-            let failure = joined.err();
-            // The removal failure survives the join.
-            assert!(failure
-                .as_ref()
-                .is_some_and(|failure| failure.network_removal.is_some()));
-            let evidence = failure
-                .as_ref()
-                .and_then(|failure| failure.evidence.as_ref());
-            assert!(evidence.is_some_and(|evidence| {
-                evidence.resources().is_none()
-                    && evidence.release().ready1_digest() == Some([3; 32])
-                    && evidence.terminal().is_none()
-            }));
-        }
-
-        #[tokio::test]
-        async fn an_execution_keeps_its_pre_release_evidence_with_the_outcome() -> TestResult {
-            let fixture = manager(1).await?;
-            let directory = fixture.cgroup_directory();
-            for (name, bytes) in [
-                ("memory.events.local", "max 0\noom_kill 0\n"),
-                ("memory.swap.events", "max 0\n"),
-                ("pids.events.local", "max 0\n"),
-                ("cpu.stat", "nr_throttled 0\nthrottled_usec 0\n"),
-                ("memory.max", "max\n"),
-                ("memory.swap.max", "0\n"),
-                ("pids.max", "64\n"),
-                ("cpu.max", "50000 100000\n"),
-            ] {
-                fs::write(directory.join(name), bytes)?;
-            }
-            let resources = ReleaseResources::new(
-                5,
-                fixture.bound.capture_limit_events()?,
-                fixture.bound.read_effective_limits()?,
-                None,
-            );
-            let executed: Result<_, ExecuteFailure<(), ReleaseResources>> = Ok(AttemptExecution {
-                network_removal: Some(crate::NetworkRemovalFailure::new("the kernel refused")),
-                attempt_id: [1; 16],
-                started: (),
-                cgroup: (),
-                ending: AttemptEnding::CgroupEmpty,
-                network: NetworkEvidence::None,
-                evidence: resources,
-                adapter: crate::test_fixtures::adapter_io().ok_or("no empty charge")?,
-            });
-            let joined = with_release(executed, ReleaseOutcome::new(None, None, None))
-                .map_err(|failure| failure.error)?;
-            let kept = joined.evidence.resources().ok_or("no resources")?;
-            assert_eq!(kept.activated_monotonic_ns(), 5);
-            // The removal failure survives the join.
-            assert!(joined.network_removal.is_some());
-            Ok(())
         }
 
         #[tokio::test]
@@ -2794,8 +2717,7 @@ mod cases {
                         evidence: Some(evidence),
                     }
                 };
-                conclude_for_profile(&manager, &mut progress, &unit, Some(&cgroup), settle_by)
-                    .await;
+                conclude_attempt(&manager, &mut progress, &unit, Some(&cgroup), settle_by).await;
                 let (_, evidence) = progress.reached().ok_or("missing qualified evidence")?;
                 assert!(evidence.release().work().is_none());
                 assert_eq!(read_after_work_closed(&mut reader).await?, 0);

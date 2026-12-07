@@ -6,9 +6,7 @@ use crate::{
     AdmittedRuntimeKey, AttemptLimitEventSource, CgroupRoot, KeyFileRuntimeSigner, ObservedUnit,
     TransientServiceUnitName,
 };
-use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, ExecutionReleaseFields, SandboxExecutionMode,
-};
+use pos_reference::sandbox_provider_protocol::{ExecutionReleaseFields, SandboxExecutionMode};
 use std::io::Write as _;
 use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
@@ -976,7 +974,6 @@ async fn a_qualified_start_requires_a_running_witness_before_release() -> TestRe
         processes,
         ..
     } = terminal_fixture([0x22; 16], true).await?;
-    let started = started.with_profile_for_test(AttemptEvidenceProfile::SystemdTerminalHold);
     let unbound_root = tempfile::tempdir()?;
     let unbound = cgroup_fixture(unbound_root.path(), processes.helper.0.id(), &started)?;
     assert!(matches!(

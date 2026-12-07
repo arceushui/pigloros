@@ -496,20 +496,54 @@ impl RequestedConfiguration for String {
         if self.is_empty() {
             return Err(SandboxProviderProtocolError::FieldOutOfBounds);
         }
-        let unit = DbusProperty {
-            name: "RootDirectory".to_owned(),
-            value: DbusValue::String(format!("/attempts/{self}")),
-        };
-        let policy = DbusProperty {
+        let launcher = "/.pigloros/release-launcher";
+        let mut requested = vec![
+            DbusProperty {
+                name: "Type".to_owned(),
+                value: DbusValue::String("exec".to_owned()),
+            },
+            DbusProperty {
+                name: "KillSignal".to_owned(),
+                value: DbusValue::I32(9),
+            },
+            DbusProperty {
+                name: "ExecStopPost".to_owned(),
+                value: DbusValue::Commands(vec![(
+                    launcher.to_owned(),
+                    vec![launcher.to_owned(), "terminal-hold".to_owned()],
+                    true,
+                )]),
+            },
+            DbusProperty {
+                name: "RootDirectory".to_owned(),
+                value: DbusValue::String(format!("/attempts/{self}")),
+            },
+            DbusProperty {
+                name: "TimeoutStopUSec".to_owned(),
+                value: DbusValue::U64(60_000_000),
+            },
+            DbusProperty {
+                name: "SystemCallErrorNumber".to_owned(),
+                value: DbusValue::I32(1),
+            },
+        ];
+        requested.sort_by(|left, right| {
+            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
+        });
+        let mut readback = requested.clone();
+        readback.push(DbusProperty {
             name: "RootImagePolicy".to_owned(),
             value: DbusValue::String(Self::new()),
-        };
+        });
+        readback.sort_by(|left, right| {
+            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
+        });
         RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,
             status: RequestedConfigurationStatus::Verified,
-            requested: Some(vec![unit.clone()]),
-            readback: Some(vec![unit, policy]),
+            requested: Some(requested),
+            readback: Some(readback),
         })
     }
 }

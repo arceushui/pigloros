@@ -23,9 +23,7 @@ use crate::{
     TransientUnitRequest, TransientUnitRequestError,
 };
 use crate::{SystemdDynamicPropertyKind, SystemdOperatingLimitProperty};
-use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, LaunchFailure, StartJobResult,
-};
+use pos_reference::sandbox_provider_protocol::{LaunchFailure, StartJobResult};
 
 const START_JOB_MODE: &str = "fail";
 // A stop must displace a conflicting queued start job for the same attempt unit.
@@ -259,7 +257,6 @@ pub struct SystemdVerifiedStart {
     requested_readback: Vec<SystemdTransientUnitReadback>,
     manager_readback: SystemdManagerReadback,
     requested: Vec<crate::RequestedConfigurationProperty>,
-    profile: AttemptEvidenceProfile,
 }
 
 impl SystemdVerifiedStart {
@@ -320,14 +317,7 @@ impl SystemdVerifiedStart {
                 "",
             ),
             requested: Vec::new(),
-            profile: AttemptEvidenceProfile::Historical,
         })
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) const fn with_profile_for_test(mut self, profile: AttemptEvidenceProfile) -> Self {
-        self.profile = profile;
-        self
     }
 }
 
@@ -346,7 +336,6 @@ impl crate::RequestedConfiguration for SystemdVerifiedStart {
             &self.requested,
             &self.requested_readback,
             &self.manager_readback,
-            self.profile,
         )
     }
 }
@@ -1094,7 +1083,6 @@ async fn verify_service(
             root_image_policy,
         ),
         requested: request.requested_configuration(),
-        profile: request.profile(),
     })
 }
 

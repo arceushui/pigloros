@@ -4,11 +4,11 @@
 use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidence, AttemptEvidenceProfile, AttemptProgressCode, CancelSource, DbusProperty,
-    DbusValue, LauncherReady, LauncherReadyFields, RequestedConfigurationEvidence,
-    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus, SandboxArchitecture,
-    SandboxAuditRecord, SandboxExecutionMode, SandboxProviderProtocolError, SandboxProviderResult,
-    SandboxTerminalOutcome, TerminalCode, TerminationEvidence, TransferRecord,
+    AttemptEvidence, AttemptProgressCode, CancelSource, DbusProperty, DbusValue, LauncherReady,
+    LauncherReadyFields, RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
+    RequestedConfigurationStatus, SandboxArchitecture, SandboxAuditRecord, SandboxExecutionMode,
+    SandboxProviderProtocolError, SandboxProviderResult, SandboxTerminalOutcome, TerminalCode,
+    TerminationEvidence, TransferRecord,
 };
 
 use super::{
@@ -25,9 +25,19 @@ use crate::{
 /// The negative-probe digest `IssuedGrant::fixture` admits (HCP1 ordinal 7).
 const NEGATIVE_PROBE: [u8; 32] = [0x97; 32];
 
+pub(super) fn test_namespaces() -> ProviderNamespaces {
+    ProviderNamespaces::for_test(
+        *KernelObservation::fixture(super::INVOCATION).provider_namespaces(),
+    )
+}
+
 pub(super) fn sign(ended: EndedAttempt<String>) -> Result<RetainedResponse, ResponseFault> {
     let public = signing_key().verifying_key();
-    ended.signed_response(&signer(), AdmittedRuntimeKey::new(KEY_ID, &public), None)
+    ended.signed_response(
+        &signer(),
+        AdmittedRuntimeKey::new(KEY_ID, &public),
+        Some(test_namespaces()),
+    )
 }
 
 impl RetainedResponse {
@@ -246,7 +256,11 @@ fn every_fault_emits_nothing() -> TestResult {
     let public = signing_key().verifying_key();
     let other_id = KeyFileRuntimeSigner::from_signing_key(signing_key(), "other".to_owned());
     assert!(matches!(
-        ended.signed_response(&other_id, AdmittedRuntimeKey::new(KEY_ID, &public), None),
+        ended.signed_response(
+            &other_id,
+            AdmittedRuntimeKey::new(KEY_ID, &public),
+            Some(test_namespaces()),
+        ),
         Err(ResponseFault::Sign(RuntimeSignerError::KeyIdMismatch))
     ));
     let ended = Released {
@@ -259,7 +273,11 @@ fn every_fault_emits_nothing() -> TestResult {
         KEY_ID.to_owned(),
     );
     assert!(matches!(
-        ended.signed_response(&other_key, AdmittedRuntimeKey::new(KEY_ID, &public), None),
+        ended.signed_response(
+            &other_key,
+            AdmittedRuntimeKey::new(KEY_ID, &public),
+            Some(test_namespaces()),
+        ),
         Err(ResponseFault::Sign(RuntimeSignerError::Unverified))
     ));
     Ok(())
@@ -315,7 +333,7 @@ impl RequestedConfiguration for QualifiedStart {
         readback.sort_by(|left, right| {
             (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
         });
-        RequestedConfigurationEvidence::new_systemd(&RequestedConfigurationEvidenceFields {
+        RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,
             status: RequestedConfigurationStatus::Verified,
@@ -356,7 +374,7 @@ fn qualified_release(
 }
 
 fn qualified_grant(bytes: Option<&[u8]>) -> TestResult<(SignedGrant, IssuedGrant)> {
-    let limits = super::limits();
+    let limits = super::limits_with_work(1);
     let authority = super::qualified_authority(&limits);
     let mode = SandboxExecutionMode::AirGapped;
     let authority_fixture = IssuedGrant::fixture(super::AGR1, limits.clone(), mode)
@@ -377,8 +395,7 @@ fn qualified_attempt(
     record_deadlines: bool,
 ) -> TestResult<(EndedAttempt<QualifiedStart>, ProviderNamespaces)> {
     let (signed, grant) = qualified_grant(grant_bytes)?;
-    let mut admission = crate::AttemptAdmission::new(grant, Some(input(true)));
-    admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
+    let admission = crate::AttemptAdmission::new(grant, Some(input(true)));
     let work = (302, 4_096);
     let run = Released {
         work_after: Some(work),
@@ -444,9 +461,8 @@ fn a_qualified_completed_response_is_reissued_with_a_tme2_successor() -> TestRes
     assert_eq!(events, [11, 12]);
     assert_eq!(result.output.map(|output| output.byte_length), Some(70));
     assert!(!first.output().0.is_empty());
-    let original = TerminationEvidence::from_systemd_canonical_cbor(
-        first.records().termination().canonical_bytes(),
-    )?;
+    let original =
+        TerminationEvidence::from_canonical_cbor(first.records().termination().canonical_bytes())?;
     assert_eq!(original.fields().progress, AttemptProgressCode::Released);
     assert!(original.runtime_timeout().is_none());
     assert!(original.fields().previous_termination_digest.is_none());
@@ -487,7 +503,7 @@ fn a_qualified_completed_response_is_reissued_with_a_tme2_successor() -> TestRes
     assert_eq!(events, [11, 12, 10]);
     assert!(result.output.is_none());
     assert!(successor.output().0.is_empty());
-    let reissued = TerminationEvidence::from_systemd_canonical_cbor(
+    let reissued = TerminationEvidence::from_canonical_cbor(
         successor.records().termination().canonical_bytes(),
     )?;
     let mut expected = original.fields().clone();

@@ -10,7 +10,7 @@ use crate::{
 };
 use pos_conformance::SandboxSyscallSetV1;
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, LaunchParameters, SandboxArchitecture, SandboxLimit,
+    LaunchParameters, SandboxArchitecture, SandboxLimit,
 };
 use zbus::{
     wire::{serialized::Context, to_bytes, LE},
@@ -845,29 +845,16 @@ fn request_with_limits(
     mode: LaunchMode,
     effective_limits: &[SandboxLimit],
 ) -> Result<TransientUnitRequest, Box<dyn Error>> {
-    request_with_profile(mode, effective_limits, AttemptEvidenceProfile::Historical)
-}
-
-fn request_with_profile(
-    mode: LaunchMode,
-    effective_limits: &[SandboxLimit],
-    profile: AttemptEvidenceProfile,
-) -> Result<TransientUnitRequest, Box<dyn Error>> {
     let limits = SystemdServiceLimits::from_effective_limits(effective_limits)?;
     Ok(TransientUnitRequest::compile(
         inputs(mode)?,
         filter()?,
         &limits,
-        profile,
     ))
 }
 
 fn systemd_request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
-    request_with_profile(
-        mode,
-        &complete_effective_limits(),
-        AttemptEvidenceProfile::SystemdTerminalHold,
-    )
+    request(mode)
 }
 
 fn complete_effective_limits() -> Vec<SandboxLimit> {
@@ -1200,11 +1187,9 @@ fn a_verified_start_is_recorded_as_a_status_0_rqe1() -> Result<(), Box<dyn Error
             &request.requested_configuration(),
             &readback,
             &manager,
-            AttemptEvidenceProfile::SystemdTerminalHold,
         )?;
-        let decoded = RequestedConfigurationEvidence::from_systemd_canonical_cbor(
-            evidence.canonical_bytes(),
-        )?;
+        let decoded =
+            RequestedConfigurationEvidence::from_canonical_cbor(evidence.canonical_bytes())?;
         assert_eq!(decoded, evidence);
         let fields = evidence.fields();
         assert_eq!(
@@ -1432,7 +1417,6 @@ fn a_verified_start_records_the_stdio_rows() -> Result<(), Box<dyn Error>> {
             SystemdManagerReadbackOnlyProperty::RootImagePolicy,
             "root=verity+signed+absent",
         ),
-        AttemptEvidenceProfile::SystemdTerminalHold,
     )?;
     let fields = evidence.fields();
     let requested = fields.requested.as_ref().ok_or("requested")?;

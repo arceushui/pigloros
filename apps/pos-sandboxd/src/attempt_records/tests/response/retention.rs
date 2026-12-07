@@ -45,7 +45,8 @@ fn lifecycle() -> TestResult<(tempfile::TempDir, AttemptLifecycle, StagingLedger
         registry,
         ledger.clone(),
         &crate::ReconciledRestart::for_test(),
-    );
+    )
+    .with_provider_namespaces(super::test_namespaces());
     Ok((directory, lifecycle, ledger))
 }
 

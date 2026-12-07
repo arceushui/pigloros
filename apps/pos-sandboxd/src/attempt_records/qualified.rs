@@ -1,9 +1,8 @@
 //! Bind TME2 to the admitted execution and authenticate the resulting response.
 
 use pos_reference::sandbox_provider_protocol::{
-    AdmissionGrant, AttemptEvidence, AttemptEvidenceContext, AttemptEvidenceProfile,
-    AttemptResponse, LauncherReady, LocalNetworkAdmission, NamespaceIdentity,
-    SandboxProviderProtocolError,
+    AdmissionGrant, AttemptEvidence, AttemptEvidenceContext, AttemptResponse, LauncherReady,
+    LocalNetworkAdmission, NamespaceIdentity, SandboxProviderProtocolError,
 };
 
 use super::{AttemptRecords, EvidenceFault};
@@ -69,7 +68,6 @@ impl VerifiedQualification {
             .local_network()
             .map_or_else(Vec::new, LocalNetworkAdmission::planned_endpoints);
         let context = AttemptEvidenceContext {
-            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
             attempt_id: admitted.attempt_id,
             agr1_digest: grant.digest(),
             elm1_digest: grant.effective_limits_digest(),

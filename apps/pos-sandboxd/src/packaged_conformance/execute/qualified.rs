@@ -9,9 +9,9 @@ use sha2::{Digest as _, Sha256};
 use pos_reference::provider_transport::guest::{GuestCommitment, GuestExecution};
 use pos_reference::sandbox_provider_protocol::{
     AdmissionGrant, AdmittedSandboxProvider, AttemptEvidence, AttemptEvidenceContext,
-    AttemptEvidenceProfile, AttemptProgressCode, AttemptResponse, CancelSource, CleanupResult,
-    EffectiveLimitRecord, EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode,
-    NamespaceIdentity, RequestedConfigurationEvidence, SandboxArchitecture, SandboxExecutionMode,
+    AttemptProgressCode, AttemptResponse, CancelSource, CleanupResult, EffectiveLimitRecord,
+    EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode, NamespaceIdentity,
+    RequestedConfigurationEvidence, SandboxArchitecture, SandboxExecutionMode,
     SandboxProviderProtocolError, SandboxProviderResult, ServiceResultCode, TerminalCode,
     TerminationEvidence,
 };
@@ -85,7 +85,6 @@ fn check_exchange(
     let (grant, records) = read_exchange(root, received, action)?;
     let ready = records.launcher_ready()?;
     let context = AttemptEvidenceContext {
-        provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
         attempt_id: grant.attempt_id,
         agr1_digest: basis.agr1_digest,
         elm1_digest: basis.elm1_digest,
@@ -228,10 +227,10 @@ impl ExportedRecords {
         action: SignedCase,
     ) -> Result<AttemptEvidence, ConformanceError> {
         let run = || -> Result<AttemptEvidence, SandboxProviderProtocolError> {
-            let termination = TerminationEvidence::from_systemd_canonical_cbor(&self.tme2)?;
+            let termination = TerminationEvidence::from_canonical_cbor(&self.tme2)?;
             require_case(&termination, action)?;
             AttemptEvidence::verify(
-                RequestedConfigurationEvidence::from_systemd_canonical_cbor(&self.rqe1)?,
+                RequestedConfigurationEvidence::from_canonical_cbor(&self.rqe1)?,
                 KernelObservationEvidence::from_canonical_cbor(&self.koe1)?,
                 termination,
                 None,
@@ -480,7 +479,6 @@ mod tests {
         attempt_id: [u8; 16],
     ) -> AttemptEvidenceContext<'a> {
         AttemptEvidenceContext {
-            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
             attempt_id,
             agr1_digest: basis.agr1_digest,
             elm1_digest: basis.elm1_digest,

@@ -287,7 +287,7 @@ impl RequestedConfigurationEvidenceFields {
         ]
     }
 
-    fn decode(fields: &[Value; 7], systemd: bool) -> Result<Self> {
+    fn decode(fields: &[Value; 7]) -> Result<Self> {
         let decoded = Self {
             attempt_id: id16(&fields[2])?,
             agr1_digest: digest(&fields[3])?,
@@ -295,38 +295,26 @@ impl RequestedConfigurationEvidenceFields {
             requested: optional(&fields[5], properties)?,
             readback: optional(&fields[6], properties)?,
         };
-        decoded.validate_profile(systemd).map(|()| decoded)
+        decoded.validate().map(|()| decoded)
     }
 
-    fn validate_profile(&self, systemd: bool) -> Result<()> {
-        if systemd {
-            self.validate(systemd_requested_codes_match, systemd_readback_verified)
-        } else {
-            self.validate(historical_requested_codes_match, readback_verified)
-        }
-    }
-
-    /// The status decides which lists exist; a readback carries the R9
-    /// §4.3 value code of each property, and a verified one exactly the
-    /// requested names and `RootImagePolicy`, with the R10 §4.3 value of
-    /// every stdio property.
-    fn validate(
-        &self,
-        requested_valid: impl Fn(&[DbusProperty]) -> bool,
-        verified_readback: impl Fn(&[DbusProperty], &[DbusProperty]) -> bool,
-    ) -> Result<()> {
+    /// The status decides which lists exist; a readback carries the R9 §4.3
+    /// value code of each property, and a verified one exactly the requested
+    /// names and `RootImagePolicy`, with the R10 §4.3 value of every stdio
+    /// property and the R17 §3.3 terminal-hold properties.
+    fn validate(&self) -> Result<()> {
         use RequestedConfigurationStatus as Status;
         match (self.status, &self.requested, &self.readback) {
             (Status::NotRequested, None, None) => Ok(()),
             (Status::ReadbackUnavailable, Some(requested), None) => {
-                consistent(requested_valid(requested))
+                consistent(requested_codes_match(requested))
             }
-            (Status::Verified, Some(requested), Some(readback)) => {
-                consistent(requested_valid(requested) && verified_readback(requested, readback))
-            }
-            (Status::Mismatch, Some(requested), Some(readback)) => {
-                consistent(requested_valid(requested) && readback_codes_match(requested, readback))
-            }
+            (Status::Verified, Some(requested), Some(readback)) => consistent(
+                requested_codes_match(requested) && readback_verified(requested, readback),
+            ),
+            (Status::Mismatch, Some(requested), Some(readback)) => consistent(
+                requested_codes_match(requested) && readback_codes_match(requested, readback),
+            ),
             _ => Err(SandboxProviderProtocolError::InconsistentFields),
         }
     }
@@ -336,69 +324,37 @@ impl RequestedConfigurationEvidenceFields {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestedConfigurationEvidence {
     fields: RequestedConfigurationEvidenceFields,
-    systemd: bool,
     digest: [u8; 32],
     bytes: Vec<u8>,
 }
 
 impl RequestedConfigurationEvidence {
-    /// Encode and seal `fields`.
+    /// Encode and seal `fields` for the single R17 terminal-hold profile.
     ///
     /// # Errors
-    /// Rejects invalid fields or a property outside the submission table.
+    /// Rejects invalid fields, a property outside the submission table, or a
+    /// request without the exact terminal-hold properties.
     pub fn new(fields: &RequestedConfigurationEvidenceFields) -> Result<Self> {
-        seal(MAGIC, fields.unsigned())
-            .and_then(|bytes| Self::from_canonical_cbor(&bytes))
-            .and_then(|record| {
-                consistent(
-                    record
-                        .fields
-                        .requested
-                        .as_deref()
-                        .is_none_or(requested_codes_match),
-                )
-                .map(|()| record)
-            })
+        seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_canonical_cbor(&bytes))
     }
 
     /// Decode and validate exact canonical RQE1 bytes.
     ///
     /// # Errors
-    /// A closed protocol error for every R9 §6 rule the record alone decides.
+    /// A closed protocol error for every R9 §6 and R17 §3.3 rule the record
+    /// alone decides.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        Self::decode(bytes, false)
-    }
-
-    /// Encode the requested configuration of a TME2 provider attempt.
-    ///
-    /// # Errors
-    /// Rejects an invalid record or a request without the exact terminal hold properties.
-    pub fn new_systemd(fields: &RequestedConfigurationEvidenceFields) -> Result<Self> {
-        seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_systemd_canonical_cbor(&bytes))
-    }
-
-    /// Decode RQE1 for an attempt whose trusted profile requires the terminal hold.
-    ///
-    /// # Errors
-    /// Rejects an invalid record or a request without the exact terminal hold properties.
-    pub fn from_systemd_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        Self::decode(bytes, true)
-    }
-
-    fn decode(bytes: &[u8], systemd: bool) -> Result<Self> {
-        open(bytes, MAGIC, MAX_RECORD_BYTES, |fields| {
-            RequestedConfigurationEvidenceFields::decode(fields, systemd)
-        })
+        open(
+            bytes,
+            MAGIC,
+            MAX_RECORD_BYTES,
+            RequestedConfigurationEvidenceFields::decode,
+        )
         .map(|(fields, digest)| Self {
             fields,
-            systemd,
             digest,
             bytes: bytes.to_vec(),
         })
-    }
-
-    pub(super) const fn is_systemd(&self) -> bool {
-        self.systemd
     }
 
     /// The timeout inference depends on the service type recorded at submission and readback.
@@ -510,30 +466,9 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
     }
 }
 
-/// `RootImagePolicy` is never requested, every requested property the
-/// table fixes has its submitted code, and code 10 appears under no other
-/// name.
-fn historical_requested_codes_match(requested: &[DbusProperty]) -> bool {
-    requested.iter().all(|property| {
-        let name = property.name.as_str();
-        let code = property.value.code();
-        name != ROOT_IMAGE_POLICY
-            && r9_requested_code(name)
-                .or_else(|| stdio_requested_code(name))
-                .map_or(code != DbusValue::Descriptor.code(), |fixed| fixed == code)
-    })
-}
-
-/// Only names and signatures in the submission table may be encoded for new attempts.
+/// Only names and signatures in the submission table may be encoded, together
+/// with the exact R17 §3.3 terminal-hold properties.
 fn requested_codes_match(requested: &[DbusProperty]) -> bool {
-    requested.iter().all(submission_code_matches)
-}
-
-fn submission_code_matches(property: &DbusProperty) -> bool {
-    requested_code(&property.name).is_some_and(|fixed| fixed == property.value.code())
-}
-
-fn systemd_requested_codes_match(requested: &[DbusProperty]) -> bool {
     contains_terminal_hold(requested)
         && requested
             .iter()
@@ -541,8 +476,8 @@ fn systemd_requested_codes_match(requested: &[DbusProperty]) -> bool {
             .all(submission_code_matches)
 }
 
-fn systemd_readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback_verified(requested, readback) && contains_terminal_hold(readback)
+fn submission_code_matches(property: &DbusProperty) -> bool {
+    requested_code(&property.name).is_some_and(|fixed| fixed == property.value.code())
 }
 
 fn contains_terminal_hold(properties: &[DbusProperty]) -> bool {
@@ -607,13 +542,14 @@ fn readback_complete(requested: &[DbusProperty], readback: &[DbusProperty]) -> b
     expected == actual
 }
 
-/// A verified readback carries the R9 §4.3 and R10 §4.3 value code of each
-/// property, exactly the requested names and `RootImagePolicy`, and the
-/// R10 §4.3 value of every stdio property.
+/// A verified readback carries the R9 §4.3, R10 §4.3 and R17 §3.3 value code
+/// of each property, exactly the requested names and `RootImagePolicy`, the
+/// R10 §4.3 value of every stdio property, and the terminal-hold properties.
 fn readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
     readback_codes_match(requested, readback)
         && readback_complete(requested, readback)
         && stdio_verified(readback)
+        && contains_terminal_hold(readback)
 }
 
 /// A verified readback has the R10 §4.3 value of every stdio property it

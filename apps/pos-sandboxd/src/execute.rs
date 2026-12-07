@@ -56,11 +56,10 @@ use std::time::{Duration, Instant};
 use futures_util::future::{join, select, Either};
 use futures_util::TryFutureExt as _;
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, CancelSource, LaunchFailure, LocalNetworkAdmission,
-    LocalNetworkTermination, NetworkCaptureStore, NetworkCaptureStoreError,
-    NetworkEndpointConnector, NetworkExchangePlan, NetworkExchangeTranscript,
-    ReplayedNetworkExchange, SandboxExecutionMode, SandboxProviderProtocolError, StartJobResult,
-    WATCHDOG_GRACE_NS,
+    CancelSource, LaunchFailure, LocalNetworkAdmission, LocalNetworkTermination,
+    NetworkCaptureStore, NetworkCaptureStoreError, NetworkEndpointConnector, NetworkExchangePlan,
+    NetworkExchangeTranscript, ReplayedNetworkExchange, SandboxExecutionMode,
+    SandboxProviderProtocolError, StartJobResult, WATCHDOG_GRACE_NS,
 };
 use rustix::time::{clock_gettime, ClockId};
 use tokio::sync::watch;
@@ -895,7 +894,6 @@ struct ReleasedUnit<S, C, E, N> {
 #[derive(Clone, Copy)]
 struct PrepareUnit<'a> {
     report: &'a RemovalReport,
-    profile: AttemptEvidenceProfile,
 }
 
 type Released<H, N> = ReleasedUnit<
@@ -936,10 +934,7 @@ where
         job,
         recheck,
         guard,
-        PrepareUnit {
-            report,
-            profile: AttemptEvidenceProfile::Historical,
-        },
+        PrepareUnit { report },
     )
     .await?;
     let unit = active.unit_name();
@@ -1358,7 +1353,7 @@ where
     B: LaunchBarrier,
     N: LocalNetworkPort,
 {
-    let PrepareUnit { report, profile } = options;
+    let PrepareUnit { report } = options;
     let ExecuteJob {
         attempt,
         mode,
@@ -1417,7 +1412,6 @@ where
             inputs,
             attempt.system_call_filter(),
             &service_limits,
-            profile,
         ),
         watchdog: service_limits.watchdog(),
         attempt,

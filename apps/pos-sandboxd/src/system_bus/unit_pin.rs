@@ -123,11 +123,6 @@ impl SystemdTransientUnitTransport {
             .build()
             .await;
         let activated = activated_with(unit).await?;
-        if started.profile
-            == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical
-        {
-            return Ok((activated, None));
-        }
         let invocation = cgroup
             .invocation_id()
             .ok_or(SystemdTransientUnitTransportError::InvocationIdMalformed)?;

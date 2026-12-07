@@ -248,20 +248,9 @@ const fn consistent(holds: bool) -> Result<()> {
     }
 }
 
-/// The evidence profile selected for an attempt by trusted provider configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AttemptEvidenceProfile {
-    /// Historical RQE1 and TME1 records.
-    Historical,
-    /// The qualified systemd terminal-hold RQE1 and TME2 records.
-    SystemdTerminalHold,
-}
-
 /// What a verifier holds besides the three records of one attempt.
 #[derive(Clone, Copy, Debug)]
 pub struct AttemptEvidenceContext<'a> {
-    /// The installed provider profile under which the attempt was admitted.
-    pub provider_profile: AttemptEvidenceProfile,
     /// AGR1 `attempt-id`.
     pub attempt_id: [u8; 16],
     /// The AGR1 self-digest.
@@ -349,16 +338,15 @@ impl AttemptEvidence {
 
 impl AttemptEvidence {
     /// Verify the three records of one attempt against what the verifier
-    /// holds. The installed provider profile selects the evidence format.
-    /// `previous` is the verified evidence whose termination the new record
-    /// succeeds, if it is a successor (R9 §4.7).
+    /// holds. `previous` is the verified evidence whose termination the new
+    /// record succeeds, if it is a successor (R9 §4.7).
     ///
-    /// The rules are R9 §6 rules 4, 5 and 9 and the parts of rules 2, 6 and
-    /// 7 that the records, the grant and ELM1 decide: the KOE1 bindings to
-    /// RQE1, `ReadyV1` and the runtime; every attempt and grant binding; the
-    /// nullability that follows the mode and ELM1; the admission ledger and
-    /// the output ceiling; the recomputed contradiction and terminal code;
-    /// and the successor copy rule.
+    /// The rules are R9 §6 rules 4, 5 and 9, R17 §6.3, and the parts of rules
+    /// 2, 6 and 7 that the records, the grant and ELM1 decide: the KOE1
+    /// bindings to RQE1, `ReadyV1` and the runtime; every attempt and grant
+    /// binding; the nullability that follows the mode and ELM1; the admission
+    /// ledger and the output ceiling; the recomputed contradiction and terminal
+    /// code; and the successor copy rule.
     ///
     /// # Errors
     /// `InconsistentFields` when any rule fails.
@@ -375,19 +363,14 @@ impl AttemptEvidence {
             termination,
         };
         evidence
-            .verify_profile(context.provider_profile)
+            .verify_terminal_hold()
             .and_then(|()| evidence.verify_attempt(context, previous))
             .map(|()| evidence)
     }
 
-    fn verify_profile(&self, profile: AttemptEvidenceProfile) -> Result<()> {
-        let systemd = profile == AttemptEvidenceProfile::SystemdTerminalHold;
+    fn verify_terminal_hold(&self) -> Result<()> {
         consistent(
-            self.requested.is_systemd() == systemd && self.termination.is_systemd() == systemd,
-        )?;
-        consistent(
-            !systemd
-                || self.termination.fields().progress != AttemptProgressCode::Released
+            self.termination.fields().progress != AttemptProgressCode::Released
                 || self.requested.fields().status == RequestedConfigurationStatus::Verified,
         )?;
         consistent(

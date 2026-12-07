@@ -78,10 +78,10 @@ use crate::{
     CompletedAttemptCleanup, ExecuteError, ExecuteFailure, ExecuteJob, ExecutionOwnership,
     ImageActivationError, LaunchBarrier, LocalNetworkPort, ModePlan, NetworkEvidence,
     NetworkRemovalFailure, PlannedAttemptIntent, PreparedAttemptDirectory, ReconciledRestart,
-    RecordedRoot, RecoveredAttemptIntent, ReleaseOutcome, ReleaseResources, ResourceEvidence,
-    StagingLedger, SystemdAttemptRegistry, SystemdAttemptRegistryError,
-    SystemdTransientUnitTransport, SystemdVerifiedStart, TransientServiceUnitName, UnitState,
-    VerifiedRootMount, VerifiedStagedInput,
+    RecordedRoot, RecoveredAttemptIntent, ReleaseOutcome, ResourceEvidence, StagingLedger,
+    SystemdAttemptRegistry, SystemdAttemptRegistryError, SystemdTransientUnitTransport,
+    SystemdVerifiedStart, TransientServiceUnitName, UnitState, VerifiedRootMount,
+    VerifiedStagedInput,
 };
 use crate::{AdmittedRuntimeKey, KeyFileRuntimeSigner, ResponseFault, RuntimeAttestationSigner};
 
@@ -603,7 +603,6 @@ pub struct SystemdAttemptSteps<'a, N, F> {
     network: &'a N,
     capture_store: Arc<NetworkCaptureStore>,
     barrier: PhantomData<fn(F)>,
-    profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile,
 }
 
 impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
@@ -613,14 +612,12 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
         transport: &'a SystemdTransientUnitTransport,
         network: &'a N,
         capture_store: Arc<NetworkCaptureStore>,
-        profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile,
     ) -> Self {
         Self {
             transport,
             network,
             capture_store,
             barrier: PhantomData,
-            profile,
         }
     }
 
@@ -635,15 +632,9 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
         B: LaunchBarrier<Evidence = ReleaseOutcome> + Send,
         N: LocalNetworkPort + Sync,
     {
-        match self.profile {
-            pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold => {
-                self.transport.execute_terminal_hold(&mut barrier, self.network, job, recheck, budget).await
-            }
-            pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical => {
-                let executed = crate::execute(self.transport, &mut barrier, self.network, job, recheck).await;
-                with_release(executed, barrier.evidence())
-            }
-        }
+        self.transport
+            .execute_terminal_hold(&mut barrier, self.network, job, recheck, budget)
+            .await
     }
 }
 
@@ -700,40 +691,9 @@ where
         let unit = directory.intent().unit_name().clone();
         let settle_by = settle_deadline(Instant::now(), deadlines.shutdown().grace());
         async move {
-            conclude_for_profile(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
+            conclude_attempt(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
             finish_with(self.transport, directory, cgroup, root, deadlines).await
         }
-    }
-}
-
-/// The production execution's result with what its launcher barrier
-/// established.
-fn with_release<S, C>(
-    executed: Result<
-        AttemptExecution<S, C, ReleaseResources>,
-        ExecuteFailure<C, ReleaseResources, S>,
-    >,
-    release: ReleaseOutcome,
-) -> Executed<S, C> {
-    match executed {
-        Ok(execution) => Ok(AttemptExecution {
-            network_removal: execution.network_removal,
-            attempt_id: execution.attempt_id,
-            started: execution.started,
-            cgroup: execution.cgroup,
-            ending: execution.ending,
-            network: execution.network,
-            evidence: ResourceEvidence::new(Some(execution.evidence), release),
-            adapter: execution.adapter,
-        }),
-        Err(failure) => Err(ExecuteFailure {
-            network_removal: failure.network_removal,
-            error: failure.error,
-            unit: failure.unit,
-            cgroup: failure.cgroup,
-            evidence: Some(ResourceEvidence::new(failure.evidence, release)),
-            started: failure.started,
-        }),
     }
 }
 
@@ -774,7 +734,7 @@ async fn conclude(
     evidence.conclude(bound, terminal);
 }
 
-async fn conclude_for_profile(
+async fn conclude_attempt(
     transport: &SystemdTransientUnitTransport,
     progress: &mut AttemptProgress<SystemdVerifiedStart>,
     unit: &TransientServiceUnitName,

@@ -266,29 +266,20 @@ pub(super) fn run_execute(
     arguments: &[OsString],
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
-    run_with(
-        &Installed,
-        crate::QUALIFY_TERMINAL_EVIDENCE,
-        arguments,
-        report,
-    )
+    run_with(&Installed, arguments, report)
 }
 
 fn run_with<Host: Environment>(
     host: &Host,
-    qualified: bool,
     arguments: &[OsString],
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     let case = ExecuteCase::from_arguments(arguments)?;
     match case.action {
-        None => run_historical(host, case, report),
-        Some(action) if qualified => {
+        None => run_standard(host, case, report),
+        Some(action) => {
             QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
         }
-        Some(_) => Err(refused(
-            "the selected case requires the qualified evidence profile",
-        )),
     }
 }
 
@@ -311,7 +302,7 @@ fn admit_case<Host: Environment>(
     Ok((admitted, grant, client))
 }
 
-fn run_historical<Host: Environment>(
+fn run_standard<Host: Environment>(
     host: &Host,
     case: ExecuteCase,
     report: &mut impl Write,

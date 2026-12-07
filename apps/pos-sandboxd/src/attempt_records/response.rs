@@ -685,21 +685,17 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         mut records: AttemptRecords,
         namespaces: Option<ProviderNamespaces>,
     ) -> Result<AttemptRecords, EvidenceFault> {
-        if records.profile
-            == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold
-        {
-            let namespaces = namespaces.ok_or(EvidenceFault::Unrepresentable)?;
-            let ready = Reached::of(self.progress())
-                .evidence
-                .and_then(|evidence| evidence.release().ready())
-                .cloned();
-            records.qualification = Some(Box::new(VerifiedQualification::first(
-                &records,
-                self.admission().grant(),
-                ready,
-                namespaces,
-            )?));
-        }
+        let namespaces = namespaces.ok_or(EvidenceFault::Unrepresentable)?;
+        let ready = Reached::of(self.progress())
+            .evidence
+            .and_then(|evidence| evidence.release().ready())
+            .cloned();
+        records.qualification = Some(Box::new(VerifiedQualification::first(
+            &records,
+            self.admission().grant(),
+            ready,
+            namespaces,
+        )?));
         Ok(records)
     }
 }

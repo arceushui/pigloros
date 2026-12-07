@@ -240,12 +240,10 @@ fn cgroup_directory() -> TestResult<(tempfile::TempDir, std::path::PathBuf)> {
 fn bound(root: &tempfile::TempDir) -> TestResult<BoundAttemptCgroup> {
     let path = OwnedObjectPath::try_from(UNIT_PATH)?;
     let root = CgroupRoot::for_test(fs::File::open(root.path())?);
-    Ok(BoundAttemptCgroup::open(
-        root,
-        unit_name()?,
-        path,
-        "/attempt".to_owned(),
-    )?)
+    Ok(
+        BoundAttemptCgroup::open(root, unit_name()?, path, "/attempt".to_owned())?
+            .invoked(INVOCATION),
+    )
 }
 
 /// The verified start of the attempt's unit.
@@ -261,7 +259,6 @@ fn verified_start() -> TestResult<SystemdVerifiedStart> {
             "",
         ),
         requested: Vec::new(),
-        profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
     })
 }
 
@@ -275,6 +272,7 @@ impl Fixture {
             invocation: INVOCATION,
             result: "success",
             main_exit: (1, 0),
+            sub_state: "running",
             ..Bus::default()
         }));
         let (server, client) = peer_connections(|server| {
@@ -848,7 +846,18 @@ async fn a_running_unit_is_observed_at_the_release() -> TestResult {
 #[tokio::test]
 async fn a_unit_that_is_not_running_is_not_observed_running() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
-    assert_eq!(running_at_release(&fixture).await?, None);
+    fixture.set(|bus| bus.sub_state = "")?;
+    assert_eq!(
+        fixture.transport.observe_running(&fixture.started).await,
+        None
+    );
+    assert!(matches!(
+        fixture
+            .transport
+            .release_resources(&fixture.started, &fixture.cgroup)
+            .await,
+        Err(SystemdTransientUnitTransportError::NoRunningTimeoutWitness)
+    ));
     Ok(())
 }
 
@@ -859,14 +868,34 @@ async fn an_unreadable_sub_state_is_not_observed_running() -> TestResult {
         bus.sub_state = "running";
         bus.unreadable = Unreadable::SubState;
     })?;
-    assert_eq!(running_at_release(&fixture).await?, None);
+    assert_eq!(
+        fixture.transport.observe_running(&fixture.started).await,
+        None
+    );
+    assert!(matches!(
+        fixture
+            .transport
+            .release_resources(&fixture.started, &fixture.cgroup)
+            .await,
+        Err(SystemdTransientUnitTransportError::RunningTimeout(_))
+    ));
     Ok(())
 }
 
 #[tokio::test]
 async fn an_unserved_unit_is_not_observed_running() -> TestResult {
     let fixture = Fixture::new(&[]).await?;
-    assert_eq!(running_at_release(&fixture).await?, None);
+    assert_eq!(
+        fixture.transport.observe_running(&fixture.started).await,
+        None
+    );
+    assert!(matches!(
+        fixture
+            .transport
+            .release_resources(&fixture.started, &fixture.cgroup)
+            .await,
+        Err(SystemdTransientUnitTransportError::RunningTimeout(_))
+    ));
     Ok(())
 }
 
