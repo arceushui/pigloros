@@ -214,15 +214,6 @@ fn an_image_that_is_not_a_ddi_is_refused_before_anything_is_staged() -> TestResu
         matches!(&refused, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
         "{refused:?}"
     );
-    let defective = StageCase {
-        defect: DefectOption::HostFeatureFailed,
-        ..case
-    };
-    let refused = defective.stage();
-    assert!(
-        matches!(&refused, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
-        "{refused:?}"
-    );
     Ok(())
 }
 

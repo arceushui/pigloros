@@ -447,13 +447,25 @@ fn run_with<Host: Environment>(
         Some(ExecuteAction::Concurrent(attempts)) => {
             run_concurrent(host, &case, attempts.get(), report)
         }
-        Some(ExecuteAction::Qualified(action)) if qualified => {
-            QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
+        Some(ExecuteAction::Qualified(action)) => {
+            run_qualified(host, qualified, case, action, report)
         }
-        Some(ExecuteAction::Qualified(_)) => Err(refused(
-            "the selected case requires the qualified evidence profile",
-        )),
     }
+}
+
+fn run_qualified<Host: Environment>(
+    host: &Host,
+    qualified: bool,
+    case: ExecuteCase,
+    action: QualifiedAction,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    if !qualified {
+        return Err(refused(
+            "the selected case requires the qualified evidence profile",
+        ));
+    }
+    QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
 }
 
 fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
