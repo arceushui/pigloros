@@ -3,6 +3,8 @@
 //! `OptionSpec` revisions, and the reads, the retries and a Decision
 //! Preview answer as the contract states, in every serve mode.
 
+use pos_runtime::decode_export_revision_member_v1;
+
 use super::*;
 use crate::decision_preview::route::tests::body_of;
 use crate::decision_preview::tests::seam;
@@ -453,3 +455,149 @@ async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestRe
     served.stop(driver).await?;
     Ok(())
 }
+
+/// Both revision families, both erasure operations and the export family.
+const EXPORTED: [GatewayOperationV1; 9] = [
+    GatewayOperationV1::CREATE_PREFERENCE,
+    GatewayOperationV1::READ_PREFERENCE,
+    GatewayOperationV1::CREATE_OPTION_SPEC,
+    GatewayOperationV1::READ_OPTION_SPEC,
+    GatewayOperationV1::REQUEST_ERASURE,
+    GatewayOperationV1::READ_ERASURE,
+    GatewayOperationV1::CREATE_EXPORT,
+    GatewayOperationV1::READ_EXPORT,
+    GatewayOperationV1::READ_EXPORT_MEMBER,
+];
+
+/// A world whose Principal holds [`EXPORTED`] and the actor's one consent
+/// that governs `export.create`.
+fn export_world(mode: ServeMode) -> TestResult<World> {
+    mode.provisioned(&LocalPrincipalProvisionV1::try_new_with_consent(
+        &principal()?,
+        [actor()?, other_actor()?],
+        EXPORTED,
+        Some(&LocalConsentDraftV1 {
+            subject: actor()?,
+            grantee: actor()?,
+            grants: vec![LocalConsentGrantDraftV1 {
+                purpose: "operation".to_owned(),
+                data_categories: vec!["export".to_owned()],
+                export_permitted: true,
+            }],
+        }),
+    )?)
+}
+
+/// A Served export world, its driver and the two actors.
+fn serve_exports(
+    mode: ServeMode,
+) -> TestResult<(Served, LocalErasureDriverTaskV1, (EntityId, EntityId))> {
+    let (served, driver) = Served::over(export_world(mode)?, mode, compiled())?;
+    Ok((served, driver, (actor()?, other_actor()?)))
+}
+
+/// The ID of the revisions export `key` of `actor` admits.
+async fn created_export(served: &Served, actor: EntityId, key: &str) -> TestResult<String> {
+    let body = json!({
+        "schema_version": 1,
+        "include": ["revisions"],
+        "external_copy_acknowledged": true,
+    });
+    let answer = served
+        .send("POST", "/v1/me/exports", actor, Some(key), Some(body))
+        .await?;
+    assert_eq!(answer.status, StatusCode::ACCEPTED);
+    Ok(answer.json()?["operation_id"]
+        .as_str()
+        .ok_or("no export id")?
+        .to_owned())
+}
+
+/// The first page of the export `id` as `actor`.
+async fn export_page(served: &Served, actor: EntityId, id: &str) -> TestResult<Value> {
+    let answer = served
+        .send("GET", &format!("/v1/me/exports/{id}"), actor, None, None)
+        .await?;
+    assert_eq!(answer.status, StatusCode::OK);
+    answer.json()
+}
+
+/// The export `page` of the actor's two revisions is `lifecycle` with
+/// `claim`, and each revision member is in `member_state`.
+fn assert_revision_export(page: &Value, (lifecycle, claim, member_state): (&str, &str, &str)) {
+    assert_eq!(page["state"], lifecycle);
+    assert_eq!(page["replay_claim"], claim);
+    assert_eq!(page["member_count"], 3);
+    let members = page["members"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    assert_eq!(members.len(), 3);
+    for member in &members[1..] {
+        assert_eq!(member["class"], "revisions");
+        assert_eq!(member["state"], member_state);
+        assert_eq!(member["replay_claim"], claim);
+    }
+}
+
+/// The first revision member of the export `id` is the tombstone `EXR1`.
+async fn assert_tombstone_member(served: &Served, actor: EntityId, id: &str) -> TestResult {
+    let uri = format!("/v1/me/exports/{id}/members/1");
+    let answer = served.send("GET", &uri, actor, None, None).await?;
+    assert_eq!(answer.status, StatusCode::OK);
+    let member = decode_export_revision_member_v1(&answer.bytes, actor)
+        .map_err(|error| error.to_string())?;
+    assert!(member.present.is_none());
+    Ok(())
+}
+
+/// The actor's revisions export before the erasure lists both revisions
+/// with their content and claims `exact`.
+async fn exported_before_erasure(served: &Served, actor: EntityId) -> TestResult<String> {
+    let id = created_export(served, actor, "export-1").await?;
+    let page = export_page(served, actor, &id).await?;
+    assert_revision_export(&page, ("exported", "exact", "none"));
+    Ok(id)
+}
+
+/// Seed both actors' revisions, then export the first actor's.
+async fn seeded_export(served: &Served, pair: (EntityId, EntityId)) -> TestResult<String> {
+    seed_revisions(served, pair).await?;
+    exported_before_erasure(served, pair.0).await
+}
+
+/// An export admitted after the erasure lists the erased revisions as
+/// tombstone members and claims `structural-only`.
+async fn fresh_export_after_erasure(served: &Served, actor: EntityId) -> TestResult {
+    let id = created_export(served, actor, "export-2").await?;
+    let page = export_page(served, actor, &id).await?;
+    assert_revision_export(&page, ("exported", "structural-only", "structural-only"));
+    assert_tombstone_member(served, actor, &id).await
+}
+
+/// Erase the actor's private subject, then the earlier export reads degraded
+/// and a fresh one lists tombstones.
+async fn erase_and_reexport(served: &Served, actor: EntityId, before: &str) -> TestResult {
+    assert_erasure_projection(served, actor).await?;
+    let degraded = export_page(served, actor, before).await?;
+    assert_revision_export(
+        &degraded,
+        ("degraded", "structural-only", "structural-only"),
+    );
+    fresh_export_after_erasure(served, actor).await
+}
+
+/// Acceptance of the subject export after a served erasure: an export
+/// created before it lists the actor's Preference and `OptionSpec`, reads
+/// `degraded` with the weaker claim once they are erased, and an export
+/// created after it lists them as structural tombstones with that claim
+/// and never the other actor's revision.
+async fn a_served_export_lists_erased_revisions_as_tombstones(mode: ServeMode) -> TestResult {
+    let (served, driver, pair) = serve_exports(mode)?;
+    let before = seeded_export(&served, pair).await?;
+    erase_and_reexport(&served, pair.0, &before).await?;
+    served.stop(driver).await?;
+    Ok(())
+}
+
+in_every_serve_mode!(a_served_export_lists_erased_revisions_as_tombstones);

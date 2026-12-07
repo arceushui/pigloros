@@ -362,7 +362,6 @@ fn export_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
         }
         SubjectExportFailureV1::IdempotencyConflict
         | SubjectExportFailureV1::StaleCursor
-        | SubjectExportFailureV1::RevisionsUnavailable
         | SubjectExportFailureV1::CursorOutOfRange
         | SubjectExportFailureV1::MemberDeleted => request_refusal(error),
         _ => ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR),
@@ -399,11 +398,6 @@ fn request_refusal(error: &SubjectExportFailureV1) -> ProblemV1 {
             Code::AppendConflict,
             StatusCode::CONFLICT,
             "the cursor names an older redaction generation",
-        ),
-        SubjectExportFailureV1::RevisionsUnavailable => (
-            Code::IncompatibleProfile,
-            StatusCode::CONFLICT,
-            "this store cannot export revisions yet",
         ),
         SubjectExportFailureV1::CursorOutOfRange => (
             Code::InvalidRequest,

@@ -39,7 +39,8 @@ use pos_core::{
     ArtifactRedactionStateV1, CanonicalBytes, CoreError, EntityId, ErasureHostErrorV1, Event,
     EventDraft, EventId, GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1,
     GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayRevisionErrorV1,
-    GatewayRevisionKeyV1, Hash, HostTimelineScopeRowV1, Kind, Seq, TimelineId, TimelineMeta,
+    GatewayRevisionKeyV1, GatewayRevisionPortV1, GatewayRevisionStateV1, Hash,
+    HostTimelineScopeRowV1, Kind, Seq, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -550,8 +551,9 @@ fn build_export_claim(
 ) -> ExportResult<ExportClaimV1> {
     let limits = &admission.limits;
     let cut = export_cut(host, commit, &admission.host_roots, limits)?;
+    let revisions = export_revision_pins(host, commit, cut.len(), limits)?;
     let mut budget = export_budget(limits, now);
-    let admitted = build_export_cut(host, commit.actor, &cut, &mut budget, limits)
+    let admitted = build_export_cut(host, commit.actor, (&cut, &revisions), &mut budget, limits)
         .and_then(|built| {
             export_produced_under_epochs(host, &cut, &built, &budget, limits)
                 .map(|epochs| (built, epochs))
@@ -567,7 +569,7 @@ fn build_export_claim(
         mode_profile_digest,
         produced_under_epochs,
         timelines: export_claim_timelines(&cut, &built),
-        revisions: Vec::new(),
+        revisions,
     })
 }
 
@@ -580,18 +582,15 @@ fn export_budget(limits: &ExportLimitsV1, now: Instant) -> ExportReadBudgetV1 {
 }
 
 /// The in-scope Timelines of `commit`'s actor with their heads, a frozen or
-/// withheld one pinned unavailable.
-///
-/// Revisions cannot be pinned yet, so a request that includes them is
-/// refused before anything is read.
+/// withheld one pinned unavailable; none when events are not requested.
 fn export_cut(
     host: &mut ErasureExecutionHostV1,
     commit: &ExportCommitV1,
     host_roots: &[TimelineId],
     limits: &ExportLimitsV1,
 ) -> ExportResult<Vec<ExportCutTimelineV1>> {
-    if commit.include.revisions {
-        return Err(SubjectExportFailureV1::RevisionsUnavailable);
+    if !commit.include.events {
+        return Ok(Vec::new());
     }
     host.read_sender()
         .and_then(|mut reads| {
@@ -599,6 +598,65 @@ fn export_cut(
         })
         .map_err(SubjectExportFailureV1::from)
         .and_then(|rows| export_cut_entries(host, &rows, limits))
+}
+
+/// The revisions of `commit`'s actor, each pinned unavailable once erased;
+/// none when revisions are not requested.
+///
+/// The members of the cut and the revisions together stay within
+/// `limits.data_members`; `cut_members` Timelines are already pinned.
+fn export_revision_pins(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    cut_members: usize,
+    limits: &ExportLimitsV1,
+) -> ExportResult<Vec<ExportClaimRevisionV1>> {
+    if !commit.include.revisions {
+        return Ok(Vec::new());
+    }
+    let room = limits.data_members.saturating_sub(cut_members);
+    host.command_sender()
+        .and_then(|mut commands| {
+            commands.with_gateway_revisions(|port| {
+                pin_subject_revisions(port, commit.actor, (room, limits.data_members))
+            })
+        })
+        .map_err(SubjectExportFailureV1::from)
+        .and_then(|pinned| pinned.map_err(|error| export_admission_failure(error, limits)))
+}
+
+/// Every revision of `actor`, erased ones included, in key order; more than
+/// `room` of them is past the member bound `maximum`.
+fn pin_subject_revisions(
+    port: &dyn GatewayRevisionPortV1,
+    actor: EntityId,
+    (room, maximum): (usize, usize),
+) -> BuildResult<Vec<ExportClaimRevisionV1>> {
+    let keys = port
+        .gateway_revisions_of_subject(actor, room)
+        .map_err(export_revision_failure)?;
+    if keys.len() > room {
+        return Err(ExportBuildErrorV1::TooLarge {
+            maximum: subject_export_bound(maximum),
+        });
+    }
+    keys.into_iter()
+        .map(|key| pin_revision(port, key))
+        .collect()
+}
+
+/// The pin of revision `key`: stored, or erased and so unavailable.
+fn pin_revision(
+    port: &dyn GatewayRevisionPortV1,
+    key: GatewayRevisionKeyV1,
+) -> BuildResult<ExportClaimRevisionV1> {
+    port.load_gateway_revision(key)
+        .map_err(export_revision_failure)
+        .and_then(|state| state.ok_or(ExportBuildErrorV1::Internal))
+        .map(|state| ExportClaimRevisionV1 {
+            key,
+            available_at_creation: matches!(state, GatewayRevisionStateV1::Present(_)),
+        })
 }
 
 /// The cut entries of the scope `rows`, refused when they pass the member
@@ -649,19 +707,46 @@ fn subject_export_bound(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// Build every Timeline of a fresh cut, each under the `Export` fence.
+/// Build every Timeline of a fresh cut, each under the `Export` fence, then
+/// its pinned revisions, under one running total.
 fn build_export_cut(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
-    cut: &[ExportCutTimelineV1],
+    (cut, revisions): (&[ExportCutTimelineV1], &[ExportClaimRevisionV1]),
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<Vec<BuiltExportMemberV1>> {
     let mut total = 0;
-    cut.iter()
+    let mut members = cut
+        .iter()
         .map(|timeline| {
             build_cut_member(host, actor, timeline, budget, limits)
                 .and_then(|member| charge_export_member(&mut total, member, budget, limits))
+        })
+        .collect::<BuildResult<Vec<_>>>()?;
+    members.extend(build_revision_members(
+        host,
+        actor,
+        revisions,
+        (&mut total, budget),
+        limits,
+    )?);
+    Ok(members)
+}
+
+/// The members of the pinned `revisions`, each charged to `total`.
+fn build_revision_members(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    revisions: &[ExportClaimRevisionV1],
+    (total, budget): (&mut usize, &mut ExportReadBudgetV1),
+    limits: &ExportLimitsV1,
+) -> BuildResult<Vec<BuiltExportMemberV1>> {
+    revisions
+        .iter()
+        .map(|pinned| {
+            pinned_revision_member(host, actor, *pinned, budget, limits)
+                .and_then(|member| charge_export_member(total, member, budget, limits))
         })
         .collect()
 }
