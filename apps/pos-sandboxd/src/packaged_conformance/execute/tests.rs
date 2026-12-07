@@ -522,9 +522,11 @@ mod host {
             let lines: Vec<&str> = text.lines().collect();
             let expected = format!("act\t{act}\tdelivered");
             assert_eq!(lines.first(), Some(&"execute\texecuted"));
-            assert!(lines.iter().any(|line| line.starts_with("outcome\t")));
+            assert_eq!(lines.get(1), Some(&"outcome\tCancelled"));
             assert_eq!(lines.last().copied(), Some(expected.as_str()));
             assert_eq!(host.controls(), vec![true]);
+            let waited = host.started_waits.lock().map(|waits| *waits).ok();
+            assert_eq!(waited, Some(usize::from(flag == "--cancel-running")));
         }
         Ok(())
     }
@@ -939,6 +941,7 @@ pub(super) mod fake_exchange {
         pub(in super::super) admits: bool,
         pub(in super::super) exchange: Mutex<Option<FakeExchange>>,
         pub(in super::super) controls: Mutex<Vec<bool>>,
+        pub(in super::super) started_waits: Mutex<usize>,
         pub(in super::super) runtime: (u32, [u8; 32]),
         pub(in super::super) verified: Result<Vec<String>, String>,
     }
@@ -950,6 +953,7 @@ pub(super) mod fake_exchange {
                 admits: true,
                 exchange: Mutex::new(Some(exchange)),
                 controls: Mutex::new(Vec::new()),
+                started_waits: Mutex::new(0),
                 runtime: (1, [0; 32]),
                 verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
             }
@@ -1018,6 +1022,7 @@ pub(super) mod fake_exchange {
             unit: &TransientServiceUnitName,
             exchanged: &AtomicBool,
         ) -> Result<MainProcess, ConformanceError> {
+            self.started_waits.lock().map(|mut waits| *waits += 1).ok();
             self.wait_for_adapter(unit, exchanged)
         }
 

@@ -29,7 +29,7 @@ pub(super) fn execute<Adapter, T: Send>(
     input: &mut Cursor<Vec<u8>>,
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError>
         + Send,
-    effect: impl FnOnce(Adapter, [u8; 16], [u8; 32]) -> Result<T, ConformanceError> + Send,
+    effect: impl FnOnce(Adapter, [u8; 16], [u8; 32], &AtomicBool) -> Result<T, ConformanceError> + Send,
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
     let (attempt_id, unit) = staged_unit(job.spx1)?;
     let (notify, authenticated_grant) = sync_channel(1);
@@ -41,7 +41,7 @@ pub(super) fn execute<Adapter, T: Send>(
                 .recv_timeout(EXECUTE_WINDOW.saturating_add(grant.watchdog))
                 .map_err(refused)?;
             let process = wait(&unit, ended)?;
-            effect(process, attempt_id, agr1_digest)
+            effect(process, attempt_id, agr1_digest, ended)
         });
         let execution = client.execute_observing_grant(
             admitted,
@@ -449,7 +449,7 @@ mod tests {
                 units.lock().map(|mut seen| seen.push(unit.clone())).ok();
                 MainProcess::open(pid).map_err(refused)
             },
-            |_, attempt, digest| Ok((attempt, digest)),
+            |_, attempt, digest, _| Ok((attempt, digest)),
         )?;
         assert_eq!(executed.spy1_bytes(), b"spy1");
         assert_eq!(effected, ([0x61; 16], [9; 32]));
@@ -477,7 +477,7 @@ mod tests {
             |_: &TransientServiceUnitName, _: &AtomicBool| {
                 Err::<MainProcess, _>(refused("never waited"))
             },
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(()),
         );
         assert!(refused_job.is_err());
         let (attempt, unit) = staged_unit(&case.spx1)?;
@@ -499,7 +499,7 @@ mod tests {
             |_: &TransientServiceUnitName, _: &AtomicBool| {
                 Err::<MainProcess, _>(refused("no adapter"))
             },
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(()),
         );
         assert_eq!(
             missing.err().map(|error| error.to_string()),
@@ -513,7 +513,7 @@ mod tests {
             &case.job(),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
-            |_, _, _| Err::<(), _>(refused("effect failed")),
+            |_, _, _, _| Err::<(), _>(refused("effect failed")),
         );
         assert_eq!(
             failing.err().map(|error| error.to_string()),
@@ -533,7 +533,7 @@ mod tests {
             &case.job(),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
-            |_, _, _| -> Result<(), ConformanceError> {
+            |_, _, _, _| -> Result<(), ConformanceError> {
                 std::panic::resume_unwind(Box::new("the effect panicked"))
             },
         );
