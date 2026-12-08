@@ -27,7 +27,7 @@ use crate::community::pass_abort::{
     CommunityObservedFailureV1, CommunityPassAbortFailureCallV1, CommunityPassAbortFailureInputV1,
     CommunityPassAbortFailureV1, CommunityPassAbortScopeV1,
 };
-use crate::community::pass_planner::tests::minted_sources;
+use crate::community::pass_planner::tests::{metadata, minted_sources};
 use crate::community::pass_planner::{
     plan_community_pass_v1, CommunityPassInstallationV1, CommunityPassMemberViewV1,
     CommunityPassObservationUseV1, CommunityPassPlanV1, CommunityPassRequestV1,
@@ -40,7 +40,6 @@ use crate::community::pass_writer::{CommunityMintedObservationV1, CommunityReser
 use crate::community::{CommunityObservationPublicationV1, CommunityObservationSourcesV1};
 use crate::community_initialization_fixture::{
     hash, metadata_authority, metadata_registry, target, Fallible, Roster, GENERATION, HORIZON,
-    INCARNATION,
 };
 
 /// The trust-root seal of the test composition.
@@ -62,6 +61,9 @@ struct ScopeBytes {
 
 /// What the CSB1 and CPV1 of a pass carry besides their digests.
 struct Shape<'a> {
+    incarnation: [u8; 16],
+    ordinal: u64,
+    policy: pos_core::Hash,
     scope_frame: (TimelineId, [u8; 16]),
     provenance_frame: (TimelineId, [u8; 16]),
     members: &'a [CommunityScopeMemberV1],
@@ -70,8 +72,17 @@ struct Shape<'a> {
 }
 
 impl Shape<'_> {
-    fn standard() -> Self {
+    /// The contents a pass of `case` has.
+    fn standard(case: &Case<'_>) -> Self {
+        let domain = &case.domain.world.domain;
+        let highest = domain
+            .pass_states
+            .get(&target())
+            .map_or(0, |state| state.highest_pass_ordinal);
         Self {
+            incarnation: domain.store_incarnation(),
+            ordinal: highest + 1,
+            policy: case.profile.as_input().source_catalogue_digest,
             scope_frame: (target(), GENERATION),
             provenance_frame: (target(), GENERATION),
             members: &[],
@@ -82,17 +93,18 @@ impl Shape<'_> {
 }
 
 impl ScopeBytes {
-    fn new(quote: &CommunityBudgetQuoteV1) -> Fallible<Self> {
-        Self::linked(quote, [None, None])
+    fn new(case: &Case<'_>, quote: &CommunityBudgetQuoteV1) -> Fallible<Self> {
+        Self::linked(case, quote, [None, None])
     }
 
     /// The scope bytes whose CPV1 names `links` in place of the quote and
     /// scope binding it should chain to.
     fn linked(
+        case: &Case<'_>,
         quote: &CommunityBudgetQuoteV1,
         links: [Option<pos_core::Hash>; 2],
     ) -> Fallible<Self> {
-        Self::shaped(quote, links, &Shape::standard())
+        Self::shaped(quote, links, &Shape::standard(case))
     }
 
     /// [`Self::linked`] over the CSB1 and CPV1 contents of `shape`.
@@ -101,24 +113,25 @@ impl ScopeBytes {
         links: [Option<pos_core::Hash>; 2],
         shape: &Shape<'_>,
     ) -> Fallible<Self> {
+        let ordinal = shape.ordinal;
         let key = |(timeline, generation): (TimelineId, [u8; 16])| -> Fallible<_> {
             Ok(CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(
-                timeline, generation, 7,
+                timeline, generation, ordinal,
             )?))
         };
         let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
-            store_incarnation: INCARNATION,
+            store_incarnation: shape.incarnation,
             timeline: shape.scope_frame.0,
             generation: shape.scope_frame.1,
             operation: key(shape.scope_frame)?,
             input_identity: hash(90),
             coverage_rows: CommunityScopeCoverageRowsV1::from_rows(shape.coverage),
             scope_members: CommunityScopeMembersV1::from_members(shape.members),
-            policy_revision: hash(91),
+            policy_revision: shape.policy,
             evidence_not_after_micros: HORIZON,
         })?;
         let provenance = CommunityOriginalProvenanceV1::new(CommunityOriginalProvenanceInputV1 {
-            store_incarnation: INCARNATION,
+            store_incarnation: shape.incarnation,
             timeline: shape.provenance_frame.0,
             generation: shape.provenance_frame.1,
             operation: key(shape.provenance_frame)?,
@@ -180,6 +193,10 @@ struct Parts {
     control_ids: Vec<[u8; 16]>,
     unresolved: bool,
     steps: usize,
+    /// The refs every step reads.
+    refs: Vec<CommunityTypedInputRefV1<'static>>,
+    /// Whether the steps consume the minted observation.
+    consumes: bool,
 }
 
 fn generation(case: &Case<'_>) -> Fallible<[u8; 16]> {
@@ -220,17 +237,21 @@ fn prepared_pair() -> Fallible<Vec<CommunityPreparedInvocationV1<'static>>> {
 fn steps_of<'a>(
     prepared: &'a [CommunityPreparedInvocationV1<'static>],
     count: usize,
+    (refs, consumes): StepRefs<'a>,
 ) -> Vec<CommunityPassStepInputsV1<'a>> {
     prepared
         .iter()
         .take(count)
         .map(|prepared| CommunityPassStepInputsV1 {
             prepared_invocation: *prepared.as_input(),
-            step_inputs: &[],
-            consumes_minted_observation: false,
+            step_inputs: refs,
+            consumes_minted_observation: consumes,
         })
         .collect()
 }
+
+/// The refs every step reads, and whether it consumes the minted observation.
+type StepRefs<'a> = (&'a [CommunityTypedInputRefV1<'static>], bool);
 
 const STATE_LIMITS: [u64; 2] = [64, 64];
 
@@ -266,7 +287,7 @@ struct Demanded {
 fn planned_quote(
     case: &Case<'_>,
     (progress, members): (&CommunityHostProgressV1, &[CommunityPassMemberViewV1]),
-    prepared: &[CommunityPreparedInvocationV1<'static>],
+    (prepared, refs): (&[CommunityPreparedInvocationV1<'static>], StepRefs<'_>),
     observation: CommunityPassObservationUseV1<'_>,
 ) -> Fallible<(CommunityBudgetQuoteV1, Demanded)> {
     let port = &case.domain.world.domain;
@@ -279,7 +300,7 @@ fn planned_quote(
     else {
         return Err("a due pass".into());
     };
-    let steps = steps_of(prepared, prepared.len());
+    let steps = steps_of(prepared, prepared.len(), refs);
     let quoted = due.quote(port, &steps, observation)?;
     let demanded = Demanded {
         pass_rows: quoted.demand().erasure_rows()[1],
@@ -307,6 +328,8 @@ impl Parts {
             control_ids: vec![[0x71; 16], [0x72; 16]],
             unresolved: false,
             steps: 2,
+            refs: Vec::new(),
+            consumes: false,
         };
         parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
         Ok(parts)
@@ -319,8 +342,13 @@ impl Parts {
         observation: CommunityPassObservationUseV1<'_>,
     ) -> TestResult {
         let view = (&self.progress, self.members.as_slice());
-        let (quote, demanded) = planned_quote(case, view, &self.prepared, observation)?;
-        self.bytes = ScopeBytes::new(&quote)?;
+        let (quote, demanded) = planned_quote(
+            case,
+            view,
+            (&self.prepared, (&self.refs, self.consumes)),
+            observation,
+        )?;
+        self.bytes = ScopeBytes::new(case, &quote)?;
         self.demanded = demanded;
         Ok(())
     }
@@ -417,7 +445,7 @@ fn run_with<W: super::CommunityPassWorkerV1>(
         policy,
         ..
     } = case;
-    let steps = steps_of(&parts.prepared, parts.steps);
+    let steps = steps_of(&parts.prepared, parts.steps, (&parts.refs, parts.consumes));
     let requests: Vec<CommunityWorkerRequestV1<'_>> = parts
         .indices
         .iter()
@@ -851,12 +879,12 @@ fn the_reserve_must_carry_the_planned_quote_digest() -> TestResult {
         let (planned, _) = planned_quote(
             case,
             (&parts.progress, &parts.members),
-            &parts.prepared,
+            (&parts.prepared, (&parts.refs, parts.consumes)),
             CommunityPassObservationUseV1::Reused(reference()),
         )?;
         let mut fields = planned.as_input().clone();
         fields.due_members[0].negotiated_tuple_digest = hash(0x55);
-        parts.bytes = ScopeBytes::new(&CommunityBudgetQuoteV1::new(fields)?)?;
+        parts.bytes = ScopeBytes::new(case, &CommunityBudgetQuoteV1::new(fields)?)?;
         let mut worker = CommunityFixtureWorkerV1::new();
         let result = drive(case, &parts, &mut worker, &mut always())?;
         assert_eq!(result.err(), Some(Error::InvalidBinding));
@@ -897,10 +925,10 @@ fn the_pass_provenance_must_chain_to_its_quote_and_scope_binding() -> TestResult
             let (quote, _) = planned_quote(
                 case,
                 (&parts.progress, &parts.members),
-                &parts.prepared,
+                (&parts.prepared, (&parts.refs, parts.consumes)),
                 CommunityPassObservationUseV1::Reused(reference()),
             )?;
-            parts.bytes = ScopeBytes::linked(&quote, links)?;
+            parts.bytes = ScopeBytes::linked(case, &quote, links)?;
             let mut worker = CommunityFixtureWorkerV1::new();
             let result = drive(case, &parts, &mut worker, &mut always())?;
             assert_eq!(result.err(), Some(Error::InvalidBinding));
@@ -1000,31 +1028,31 @@ fn minting_scene(
         CommunityObservationSourcesV1,
     ) -> TestResult,
 ) -> TestResult {
+    minting_scene_over((Vec::new(), false), check)
+}
+
+/// [`minting_scene`] whose steps read `refs` and consume the observation
+/// when `consumes`.
+fn minting_scene_over(
+    (refs, consumes): (Vec<CommunityTypedInputRefV1<'static>>, bool),
+    check: impl FnOnce(
+        &mut Case<'_>,
+        Parts,
+        (CommunityReserveInputV1, CommunityObservationPublicationV1),
+        CommunityObservationSourcesV1,
+    ) -> TestResult,
+) -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let (parts, minted, sources) = minting_prepared(&mut case, &rows)?;
-    check(&mut case, parts, minted, sources)
-}
-
-type Minting = (
-    Parts,
-    (CommunityReserveInputV1, CommunityObservationPublicationV1),
-    CommunityObservationSourcesV1,
-);
-
-/// The parts quoted over the minted observation and the Reserve and
-/// publication built over that quote.
-fn minting_prepared(
-    case: &mut Case<'_>,
-    rows: &[pos_core::community_lifecycle::CommunityProfileMemberV1<'_>],
-) -> Fallible<Minting> {
-    let (sources, plan) = minting_burn(case, rows)?;
-    let mut parts = Parts::new(case)?;
-    parts.requote(case, CommunityPassObservationUseV1::Minted(&sources))?;
+    let (sources, plan) = minting_burn(&mut case, &rows)?;
+    let mut parts = Parts::new(&case)?;
+    parts.refs = refs;
+    parts.consumes = consumes;
+    parts.requote(&case, CommunityPassObservationUseV1::Minted(&sources))?;
     let budget = parts.bytes.digests[0];
-    let minted = minting_reserve(case, &sources, (plan, budget))?;
-    Ok((parts, minted, sources))
+    let minted = minting_reserve(&mut case, &sources, (plan, budget))?;
+    check(&mut case, parts, minted, sources)
 }
 
 #[test]
@@ -1268,16 +1296,17 @@ fn other_timeline() -> TimelineId {
     TimelineId::from_ulid(ulid::Ulid::from_bytes([0x44; 16]))
 }
 
-/// A call whose pass scope bytes have the contents of `shape`.
-fn refused_by_scope_bytes(shape: &Shape<'_>) -> TestResult {
+/// A call whose pass scope bytes have the contents `shape_of` gives.
+fn refused_by_scope_bytes<'a>(shape_of: impl FnOnce(&Case<'_>) -> Shape<'a>) -> TestResult {
     scene(|case, mut parts| {
+        let shape = shape_of(case);
         let (quote, _) = planned_quote(
             case,
             (&parts.progress, &parts.members),
-            &parts.prepared,
+            (&parts.prepared, (&parts.refs, parts.consumes)),
             CommunityPassObservationUseV1::Reused(reference()),
         )?;
-        parts.bytes = ScopeBytes::shaped(&quote, [None, None], shape)?;
+        parts.bytes = ScopeBytes::shaped(&quote, [None, None], &shape)?;
         let input = bound_input(case, &parts)?;
         assert_refused(case, &parts, input);
         Ok(())
@@ -1286,44 +1315,43 @@ fn refused_by_scope_bytes(shape: &Shape<'_>) -> TestResult {
 
 #[test]
 fn the_scope_binding_must_be_for_the_reserves_timeline() -> TestResult {
-    let mut shape = Shape::standard();
-    shape.scope_frame.0 = other_timeline();
-    refused_by_scope_bytes(&shape)
+    refused_by_scope_bytes(|case| Shape {
+        scope_frame: (other_timeline(), GENERATION),
+        ..Shape::standard(case)
+    })
 }
 
 #[test]
 fn the_scope_binding_must_be_for_the_reserves_generation() -> TestResult {
-    let mut shape = Shape::standard();
-    shape.scope_frame.1 = [0x46; 16];
-    refused_by_scope_bytes(&shape)
+    refused_by_scope_bytes(|case| Shape {
+        scope_frame: (target(), [0x46; 16]),
+        ..Shape::standard(case)
+    })
 }
 
 #[test]
 fn the_provenance_must_be_for_the_reserves_timeline() -> TestResult {
-    let mut shape = Shape::standard();
-    shape.provenance_frame.0 = other_timeline();
-    refused_by_scope_bytes(&shape)
+    refused_by_scope_bytes(|case| Shape {
+        provenance_frame: (other_timeline(), GENERATION),
+        ..Shape::standard(case)
+    })
 }
 
 #[test]
 fn the_provenance_must_be_for_the_reserves_generation() -> TestResult {
-    let mut shape = Shape::standard();
-    shape.provenance_frame.1 = [0x46; 16];
-    refused_by_scope_bytes(&shape)
+    refused_by_scope_bytes(|case| Shape {
+        provenance_frame: (target(), [0x46; 16]),
+        ..Shape::standard(case)
+    })
 }
 
 #[test]
 fn the_scope_binding_must_hold_the_quoted_scope_set() -> TestResult {
-    let members = [CommunityScopeMemberV1 {
-        scope_reference: hash(0x50),
-        source_timeline: target(),
-        owner_reference: hash(0x51),
-        retention_lease_reference: hash(0x52),
-        not_after_micros: HORIZON,
-    }];
-    let mut shape = Shape::standard();
-    shape.members = &members;
-    refused_by_scope_bytes(&shape)
+    let members = [scope_member()];
+    refused_by_scope_bytes(|case| Shape {
+        members: &members,
+        ..Shape::standard(case)
+    })
 }
 
 #[test]
@@ -1332,17 +1360,56 @@ fn the_scope_binding_must_cover_the_steps_refs() -> TestResult {
         typed_input_ref_digest: hash(0x53),
         scope_set_digest: hash(0x54),
     }];
-    let mut shape = Shape::standard();
-    shape.coverage = &coverage;
-    refused_by_scope_bytes(&shape)
+    refused_by_scope_bytes(|case| Shape {
+        coverage: &coverage,
+        ..Shape::standard(case)
+    })
 }
 
 #[test]
 fn the_provenance_must_root_the_steps_refs() -> TestResult {
     let refs = [CommunityTypedInputRefV1::Native(reference())];
-    let mut shape = Shape::standard();
-    shape.refs = &refs;
-    refused_by_scope_bytes(&shape)
+    refused_by_scope_bytes(|case| Shape {
+        refs: &refs,
+        ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn the_scope_binding_must_be_of_this_store() -> TestResult {
+    refused_by_scope_bytes(|case| Shape {
+        incarnation: [0x5b; 16],
+        ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn the_scope_binding_must_be_for_the_next_pass() -> TestResult {
+    refused_by_scope_bytes(|case| {
+        let standard = Shape::standard(case);
+        Shape {
+            ordinal: standard.ordinal + 1,
+            ..standard
+        }
+    })
+}
+
+#[test]
+fn the_scope_binding_must_pin_the_installed_source_policy() -> TestResult {
+    refused_by_scope_bytes(|case| Shape {
+        policy: hash(0x5c),
+        ..Shape::standard(case)
+    })
+}
+
+fn scope_member() -> CommunityScopeMemberV1 {
+    CommunityScopeMemberV1 {
+        scope_reference: hash(0x50),
+        source_timeline: target(),
+        owner_reference: hash(0x51),
+        retention_lease_reference: hash(0x52),
+        not_after_micros: HORIZON,
+    }
 }
 
 #[test]
@@ -1387,13 +1454,7 @@ fn a_minted_token_must_carry_the_quoted_rows() -> TestResult {
 #[test]
 fn a_minted_token_must_carry_the_quoted_scope() -> TestResult {
     minted_refused(|token| {
-        token.scope.push(CommunityScopeMemberV1 {
-            scope_reference: hash(0x50),
-            source_timeline: target(),
-            owner_reference: hash(0x51),
-            retention_lease_reference: hash(0x52),
-            not_after_micros: HORIZON,
-        });
+        token.scope.push(scope_member());
     })
 }
 
@@ -1410,4 +1471,75 @@ fn a_minted_token_must_carry_the_quoted_additions() -> TestResult {
 #[test]
 fn a_minted_tokens_record_bytes_must_fit_the_quoted_row() -> TestResult {
     minted_refused(|token| token.additions.encoded_record_bytes = u64::MAX)
+}
+
+#[test]
+fn a_minted_tokens_record_bytes_must_not_be_understated() -> TestResult {
+    minted_refused(|token| token.additions.encoded_record_bytes = 0)
+}
+
+#[test]
+fn a_minted_token_must_carry_the_quoted_edges() -> TestResult {
+    minted_refused(|token| token.additions.edges += 1)
+}
+
+/// A minting call whose steps read one metadata ref and consume the
+/// observation, over scope bytes that carry the observation's ref only when
+/// `observation_ref`.
+fn consuming_call(observation_ref: bool) -> Fallible<Result<CommunityPassRunOutcomeV1, Error>> {
+    let held = metadata(1);
+    let mut result = Err("a call".into());
+    minting_scene_over(
+        (vec![held], true),
+        |case, mut parts, (input, observation), sources| {
+            let native =
+                CommunityTypedInputRefV1::Native(input.minted.as_ref().ok_or("token")?.reference);
+            let all = [native, held];
+            let refs = if observation_ref { &all[..] } else { &all[1..] };
+            let mut coverage: Vec<CommunityScopeCoverageRowV1> = refs
+                .iter()
+                .map(|reference| CommunityScopeCoverageRowV1 {
+                    typed_input_ref_digest: reference.digest(),
+                    scope_set_digest: hash(0x54),
+                })
+                .collect();
+            coverage.sort_by_key(|row| row.typed_input_ref_digest);
+            let (quote, _) = planned_quote(
+                case,
+                (&parts.progress, &parts.members),
+                (&parts.prepared, (&parts.refs, parts.consumes)),
+                CommunityPassObservationUseV1::Minted(&sources),
+            )?;
+            let shape = Shape {
+                coverage: &coverage,
+                refs,
+                ..Shape::standard(case)
+            };
+            parts.bytes = ScopeBytes::shaped(&quote, [None, None], &shape)?;
+            let input = bind(input, &parts)?;
+            let mut worker = CommunityFixtureWorkerV1::new();
+            result = Ok(drive_minted(
+                case,
+                &parts,
+                (input, &sources),
+                Some(observation),
+                &mut worker,
+            ));
+            Ok(())
+        },
+    )?;
+    result
+}
+
+#[test]
+fn the_scope_bytes_may_carry_the_steps_refs_and_the_consumed_observation() -> TestResult {
+    let outcome = consuming_call(true)??;
+    assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+    Ok(())
+}
+
+#[test]
+fn the_scope_bytes_must_carry_the_consumed_observations_ref() -> TestResult {
+    assert_eq!(consuming_call(false)?.err(), Some(Error::InvalidBinding));
+    Ok(())
 }

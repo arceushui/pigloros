@@ -545,8 +545,11 @@ pub struct CommunityPassMintedQuoteV1 {
     pub rows: u64,
     /// Its scope rows.
     pub scope: Vec<CommunityScopeMemberV1>,
-    /// The Observation row's counts, an upper bound of the actual additions.
+    /// The Observation row's counts, at the widest producer ordinal.
     pub terms: CommunityPassTermsV1,
+    /// The bytes of the CES1s the closure already holds, which the row counts
+    /// and the additions do not.
+    pub retained_bytes: u64,
 }
 
 impl CommunityPassQuotedV1 {
@@ -721,6 +724,7 @@ fn share<P: CommunityPassReadPortV1>(
             keys: 0,
             rows: 0,
             scope: Vec::new(),
+            retained_bytes: 0,
         }),
     }
 }
@@ -733,6 +737,7 @@ struct Share {
     /// one's are bound already, even after an Abort (R13.1(4)).
     rows: u64,
     scope: Vec<CommunityScopeMemberV1>,
+    retained_bytes: u64,
 }
 
 impl Share {
@@ -743,6 +748,7 @@ impl Share {
                 rows: self.rows,
                 scope: self.scope.clone(),
                 terms: observation.terms,
+                retained_bytes: self.retained_bytes,
             })
     }
 
@@ -753,6 +759,7 @@ impl Share {
             keys: quote.keys,
             rows: quote.erasure_rows,
             scope: quote.scope,
+            retained_bytes: quote.retained_bytes,
         }
     }
 

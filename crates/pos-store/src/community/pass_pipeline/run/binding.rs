@@ -4,10 +4,10 @@
 use std::collections::BTreeSet;
 
 use pos_core::community_lifecycle::{
-    community_observation_materialization_id_v1, CommunityBudgetQuoteV1,
-    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
-    CommunityOriginalProvenanceV1, CommunityPreparedInvocationInputV1, CommunityScopeBindingV1,
-    CommunitySharedCountsV1, CommunityTypedInputRefV1,
+    community_observation_materialization_id_v1, CommunityArtifactOperationV1,
+    CommunityBudgetQuoteV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
+    CommunityOriginalProvenanceV1, CommunityPassKeyV1, CommunityPreparedInvocationInputV1,
+    CommunityScopeBindingV1, CommunitySharedCountsV1, CommunityTypedInputRefV1,
 };
 use pos_core::Hash;
 
@@ -168,8 +168,11 @@ impl BindingV1<'_> {
         agree((self.reserve.minted.is_some(), self.reserve.reused) == (minting, self.reused))
     }
 
-    /// The minted materialization's token is the quote's: the writer keeps
-    /// its graph, scope and additions without recomputing them.
+    /// The minted materialization's token is the quote's. The writer keeps
+    /// its graph, scope and additions without recomputing them, so each is
+    /// bound here. The additions' record bytes are the quote's Observation
+    /// row less the CES1s the closure holds, within what the allocated
+    /// ordinal saves over the quote's widest one.
     fn check_minted(&self) -> Result<(), Error> {
         match (self.quoted.minted(), self.reserve.minted.as_ref()) {
             (Some(quote), Some(token)) => agree(token_agrees(token, quote)),
@@ -193,6 +196,7 @@ impl BindingV1<'_> {
                 && csb1.digest() == facts.csb1_digest
                 && cpv1.digest() == facts.cpv1_digest
                 && self.frame_agrees(&csb1, &cpv1)
+                && self.identity_agrees(&csb1, &cpv1)
                 && self.scope_agrees(&csb1)
                 && self.refs_agree(&csb1, &cpv1),
         )
@@ -208,6 +212,39 @@ impl BindingV1<'_> {
         let frame = (self.reserve.timeline, self.reserve.generation);
         (scope.timeline, scope.generation) == frame
             && (provenance.timeline, provenance.generation) == frame
+    }
+
+    /// The CSB1 and CPV1 are of this store, for the pass the Reserve will
+    /// allocate, and the CSB1 pins the installed source policy.
+    fn identity_agrees(
+        &self,
+        csb1: &CommunityScopeBindingV1<'_>,
+        cpv1: &CommunityOriginalProvenanceV1<'_>,
+    ) -> bool {
+        let (scope, provenance) = (csb1.as_input(), cpv1.as_input());
+        let incarnation = self.port.store_incarnation();
+        let operation = self.pass_operation();
+        let policy = self
+            .plan
+            .installation
+            .profile
+            .as_input()
+            .source_catalogue_digest;
+        scope.store_incarnation == incarnation
+            && provenance.store_incarnation == incarnation
+            && Some(scope.operation) == operation
+            && Some(provenance.operation) == operation
+            && scope.policy_revision == policy
+    }
+
+    /// The operation of the pass the Reserve allocates: the next pass
+    /// ordinal of T.
+    fn pass_operation(&self) -> Option<CommunityArtifactOperationV1> {
+        let state = self.port.pass_states.get(&self.reserve.timeline)?;
+        let ordinal = state.highest_pass_ordinal.checked_add(1)?;
+        CommunityPassKeyV1::new(self.reserve.timeline, self.reserve.generation, ordinal)
+            .ok()
+            .map(CommunityArtifactOperationV1::Pass)
     }
 
     /// The CSB1's scope members are the quote's pass scope.
@@ -307,6 +344,10 @@ impl BindingV1<'_> {
     }
 }
 
+/// The most bytes a record reference to the producer ordinal can save when
+/// the ordinal is allocated: the quote measures it at nine bytes.
+const ORDINAL_WIDTH_SLACK: u64 = 8;
+
 /// Whether the token a Reserve carries is what the quote derived.
 fn token_agrees(token: &CommunityMintedObservationV1, quote: &CommunityPassMintedQuoteV1) -> bool {
     let counted = CommunitySharedCountsV1 {
@@ -315,12 +356,15 @@ fn token_agrees(token: &CommunityMintedObservationV1, quote: &CommunityPassMinte
         declared_inputs: 0,
         encoded_record_bytes: token.additions.encoded_record_bytes,
     };
+    let ceiling = quote.terms.bytes.saturating_sub(quote.retained_bytes);
+    let slack = ORDINAL_WIDTH_SLACK.saturating_mul(quote.terms.nodes + quote.terms.edges);
+    let floor = ceiling.saturating_sub(slack);
     token.graph == quote.graph
         && token.rows == quote.rows
         && token.scope == quote.scope
         && token.scope_reference == CommunityTypedInputRefV1::Native(token.reference).digest()
         && token.additions == counted
-        && token.additions.encoded_record_bytes <= quote.terms.bytes
+        && (floor..=ceiling).contains(&token.additions.encoded_record_bytes)
 }
 
 const fn agree(holds: bool) -> Result<(), Error> {

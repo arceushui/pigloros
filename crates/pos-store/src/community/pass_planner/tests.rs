@@ -642,7 +642,7 @@ fn refs() -> Vec<CommunityTypedInputRefV1<'static>> {
     vec![artifact(21)]
 }
 
-fn metadata(slot: u16) -> CommunityTypedInputRefV1<'static> {
+pub(in crate::community) fn metadata(slot: u16) -> CommunityTypedInputRefV1<'static> {
     CommunityTypedInputRefV1::Metadata {
         schema: CommunityMetadataSchemaV1::Cmb1,
         locator: CommunityMetadataLocatorV1 {
