@@ -451,7 +451,14 @@ async fn the_stager_exports_one_directory_for_each_concurrent_attempt() -> TestR
     let scratch = tempfile::tempdir()?;
     let mut arguments = stager_arguments(scratch.path())?;
     arguments.insert(arguments.len() - 1, "--concurrent=3".into());
-    run_mode(arguments, io::empty(), &mut Vec::new(), describe, release).await?;
+    run_mode(
+        arguments.clone(),
+        io::empty(),
+        &mut Vec::new(),
+        describe,
+        release,
+    )
+    .await?;
     assert!(!Path::new("/var/lib/pigloros").exists());
 
     let export = scratch.path().join("export");
@@ -471,6 +478,11 @@ async fn the_stager_exports_one_directory_for_each_concurrent_attempt() -> TestR
     attempts.sort_unstable();
     attempts.dedup();
     assert_eq!(attempts.len(), 3);
+
+    // The attempt directories exist now, so a second export into them is refused.
+    let again = run_mode(arguments, io::empty(), &mut Vec::new(), describe, release).await;
+    assert!(matches!(again, Err(ConformanceError::Io(_))));
+    assert!(!Path::new("/var/lib/pigloros").exists());
     Ok(())
 }
 

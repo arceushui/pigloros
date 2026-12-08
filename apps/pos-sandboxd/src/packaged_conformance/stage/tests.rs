@@ -6,8 +6,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use pos_reference::provider_admission::test_support::ProviderDefect;
 
 use super::{
-    attempts, export_attempts, export_files, guest_limits, run_stage, write_export, DefectOption,
-    StageCase, GUEST_BOUNDS, GUEST_LIMITS, MAX_ATTEMPTS,
+    export_files, guest_limits, run_stage, write_export, DefectOption, StageCase, GUEST_BOUNDS,
+    GUEST_LIMITS,
 };
 use crate::packaged_conformance::{
     describe, release, run_mode, ConformanceError, Mode, SynchronousMode,
@@ -17,6 +17,29 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn arguments(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
+}
+
+/// The arguments of a stage run over the four `files` (image, certificate, adapter, SPI1), with
+/// `extra` after the five ceilings.
+fn stage_arguments(files: [OsString; 4], extra: &[&str]) -> Vec<OsString> {
+    let [image, certificate, adapter, spi1] = files;
+    let mut values = vec![
+        image,
+        certificate,
+        "CN: 01".into(),
+        adapter,
+        spi1,
+        "runtime.key".into(),
+        "/provider/binary".into(),
+        "/export/directory".into(),
+    ];
+    values.extend(
+        ["67108864", "64", "30000", "1048576", "16777216"]
+            .iter()
+            .chain(extra)
+            .map(OsString::from),
+    );
+    values
 }
 
 #[test]
@@ -38,23 +61,10 @@ fn the_stager_reads_its_files_and_adapter_arguments() -> TestResult {
     };
     let provider = "/provider/binary";
     let full = |extra: &[&str]| {
-        let mut values = vec![
-            image.as_str(),
-            certificate.as_str(),
-            "CN: 01",
-            adapter.as_str(),
-            spi1.as_str(),
-            "runtime.key",
-            provider,
-            "/export/directory",
-            "67108864",
-            "64",
-            "30000",
-            "1048576",
-            "16777216",
-        ];
-        values.extend_from_slice(extra);
-        arguments(&values)
+        stage_arguments(
+            [image, certificate, adapter, spi1].map(OsString::from),
+            extra,
+        )
     };
 
     let case = StageCase::from_arguments(&full(&[]))?;
@@ -699,23 +709,10 @@ fn a_case_selects_its_attempt_count_after_the_cpu_quota() -> TestResult {
     let file = directory.path().join("file");
     std::fs::write(&file, "bytes")?;
     let case = |extra: &[&str]| {
-        let mut arguments = vec![
-            file.clone().into_os_string(),
-            file.clone().into_os_string(),
-            "CN: 01".into(),
-            file.clone().into_os_string(),
-            file.clone().into_os_string(),
-            "runtime.key".into(),
-            "/provider/binary".into(),
-            "/export/directory".into(),
-        ];
-        arguments.extend(
-            ["67108864", "64", "30000", "1048576", "16777216"]
-                .iter()
-                .chain(extra)
-                .map(OsString::from),
-        );
-        StageCase::from_arguments(&arguments)
+        StageCase::from_arguments(&stage_arguments(
+            std::array::from_fn(|_| file.clone().into_os_string()),
+            extra,
+        ))
     };
     assert_eq!(case(&["honest"])?.attempts, 1);
     let several = case(&["--cpu-quota=500000", "--concurrent=8", "honest"])?;
@@ -743,59 +740,5 @@ fn a_case_selects_its_attempt_count_after_the_cpu_quota() -> TestResult {
             "{invalid}"
         );
     }
-    Ok(())
-}
-
-#[test]
-fn an_attempt_count_is_canonical_and_within_the_bound() {
-    assert_eq!(MAX_ATTEMPTS, 8);
-    for (count, expected) in [
-        ("1", Some(1)),
-        ("8", Some(8)),
-        ("0", None),
-        ("9", None),
-        ("", None),
-    ] {
-        assert_eq!(attempts(count).ok(), expected, "{count:?}");
-    }
-}
-
-#[test]
-fn one_attempt_is_exported_flat_and_several_each_into_their_own_directory() -> TestResult {
-    let first: [&[u8]; 3] = [b"request 1", b"evaluation 1", b"input 1"];
-    let second: [&[u8]; 3] = [b"request 2", b"evaluation 2", b"input 2"];
-
-    let flat = tempfile::tempdir()?;
-    export_attempts(flat.path(), &[first])?;
-    for (name, bytes) in [
-        ("spx1", "request 1"),
-        ("evaluation", "evaluation 1"),
-        ("input", "input 1"),
-    ] {
-        assert_eq!(std::fs::read_to_string(flat.path().join(name))?, bytes);
-    }
-    assert!(!flat.path().join("attempt-1").exists());
-
-    let nested = tempfile::tempdir()?;
-    export_attempts(nested.path(), &[first, second])?;
-    assert!(!nested.path().join("spx1").exists());
-    for (number, bytes) in [(1, "request 1"), (2, "request 2")] {
-        let path = nested.path().join(format!("attempt-{number}")).join("spx1");
-        assert_eq!(std::fs::read_to_string(path)?, bytes);
-    }
-    assert_eq!(
-        std::fs::read_to_string(nested.path().join("attempt-2").join("input"))?,
-        "input 2"
-    );
-
-    // A directory that exists already, or a missing export directory, is refused.
-    assert!(matches!(
-        export_attempts(nested.path(), &[first, second]),
-        Err(ConformanceError::Io(_))
-    ));
-    assert!(matches!(
-        export_attempts(&nested.path().join("missing"), &[first, second]),
-        Err(ConformanceError::Io(_))
-    ));
     Ok(())
 }

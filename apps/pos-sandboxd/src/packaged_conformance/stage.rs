@@ -306,40 +306,59 @@ impl StageCase {
     }
 
     /// The request, evaluation and input of every staged attempt, the first one first.
-    fn attempt_files(staged: &StagedInstallation) -> Vec<[&[u8]; 3]> {
-        std::iter::once([staged.request(), staged.evaluation(), staged.input()])
-            .chain(staged.further_attempts().iter().map(|attempt| {
-                [
-                    attempt.request.as_slice(),
-                    attempt.evaluation.as_slice(),
-                    attempt.input.as_slice(),
-                ]
-            }))
-            .collect()
+    fn attempt_files(staged: &StagedInstallation) -> Vec<AttemptFiles<'_>> {
+        std::iter::once(AttemptFiles {
+            request: staged.request(),
+            evaluation: staged.evaluation(),
+            input: staged.input(),
+        })
+        .chain(
+            staged
+                .further_attempts()
+                .iter()
+                .map(|attempt| AttemptFiles {
+                    request: &attempt.request,
+                    evaluation: &attempt.evaluation,
+                    input: &attempt.input,
+                }),
+        )
+        .collect()
+    }
+}
+
+/// The request, evaluation and input of one staged attempt.
+#[derive(Clone, Copy)]
+struct AttemptFiles<'bytes> {
+    request: &'bytes [u8],
+    evaluation: &'bytes [u8],
+    input: &'bytes [u8],
+}
+
+impl<'bytes> AttemptFiles<'bytes> {
+    /// The files of the attempt under their names.
+    const fn named(self) -> [(&'static str, &'bytes [u8]); 3] {
+        [
+            (SPX1_FILE, self.request),
+            (EVALUATION_FILE, self.evaluation),
+            (INPUT_FILE, self.input),
+        ]
     }
 }
 
 /// Write the files of the attempts: those of the only attempt into `directory`, or those of each
 /// of several into its own directory of it.
-fn export_attempts(directory: &Path, attempts: &[[&[u8]; 3]]) -> Result<(), ConformanceError> {
+fn export_attempts(
+    directory: &Path,
+    attempts: &[AttemptFiles<'_>],
+) -> Result<(), ConformanceError> {
     match attempts {
-        [only] => write_export(directory, &named(*only)),
+        [only] => write_export(directory, &only.named()),
         several => several.iter().zip(1..).try_for_each(|(files, number)| {
             let attempt = directory.join(format!("{ATTEMPT_DIRECTORY}{number}"));
             fs::create_dir(&attempt)?;
-            write_export(&attempt, &named(*files))
+            write_export(&attempt, &files.named())
         }),
     }
-}
-
-/// The request, evaluation and input of one attempt under the names of their files.
-const fn named(files: [&[u8]; 3]) -> [(&'static str, &[u8]); 3] {
-    let [request, evaluation, input] = files;
-    [
-        (SPX1_FILE, request),
-        (EVALUATION_FILE, evaluation),
-        (INPUT_FILE, input),
-    ]
 }
 
 /// Stage the provider installation, one that provider admission refuses when `defect` is set.
@@ -351,7 +370,7 @@ fn stage_installation(
 ) -> Result<StagedInstallation, ConformanceError> {
     match defect {
         ProviderDefect::None => {
-            StagedInstallation::stage_provider_execution_concurrent(provider, limits, attempts)
+            StagedInstallation::stage_provider_execution_limited(provider, limits, attempts)
         }
         defect => StagedInstallation::stage_provider_refused(provider, limits, defect),
     }

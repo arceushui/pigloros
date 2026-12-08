@@ -638,6 +638,15 @@ split_attempts() { # DIR ATTEMPTS DRIVER_STATUS
   rm -- "$1/execute-report"
 }
 
+# The manager's own journal of the attempt units from SINCE on, which the judge sweeps to see the
+# attempts running at once: the client's intervals span each exchange, transport included.
+record_live_attempts() { # DIR SINCE
+  journalctl --sync || true
+  { journalctl --boot --since="@$2" --no-pager --output=short-monotonic _PID=1 \
+    | { grep -F 'pigloros-attempt-' || true; } >"$1/live"; } 2>>"$1/execute-stderr" || true
+  cap_evidence "$1/live"
+}
+
 # The judge reads no diagnostic file beside the attempts of a concurrent case: the guest's own
 # diagnostics of the whole case are kept with the first attempt.
 keep_diagnostics_with_first_attempt() { # DIR
@@ -660,7 +669,7 @@ keep_diagnostics_with_first_attempt() { # DIR
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS ARGUMENT...
   local ceilings=("${@:2:5}") attempts="$7" arguments=("${@:8}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start before option defect concurrent="" binary runtime_up=0
+  local status=0 execute=0 start since before option defect concurrent="" binary runtime_up=0
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
@@ -725,6 +734,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   fi
   if [[ ${runtime_up} -eq 1 ]]; then
     start="$(cut -d ' ' -f 1 /proc/uptime)"
+    since="$(date +%s.%6N)"
     # The exchange's own deadline bounds it; this only keeps a hung driver from hanging the guest.
     # The driver prints its report only after the whole exchange (execute.rs builds every line
     # first), so a driver the timeout kills leaves an empty report, which the judge fails; the
@@ -735,6 +745,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
     printf '%s\n' "${execute}" >"${dir}/execute-status"
     if [[ -n ${concurrent} ]]; then
       split_attempts "${dir}" "${attempts}" "${execute}"
+      record_live_attempts "${dir}" "${since}"
     else
       cap_evidence "${dir}/execute-report"
       if [[ -n ${option} && ${execute} -eq 0 ]]; then

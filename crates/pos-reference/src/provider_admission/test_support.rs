@@ -218,29 +218,20 @@ impl StagedInstallation {
     /// Everything [`Self::stage_provider`] refuses, and invalid fixture
     /// material.
     pub fn stage_provider_execution(provider: &StagedProvider<'_>) -> Result<Self, Box<dyn Error>> {
-        Self::stage_provider_execution_limited(provider, &StagedLimits::DEFAULT)
+        Self::stage_provider_execution_limited(provider, &StagedLimits::DEFAULT, 1)
     }
 
     /// [`Self::stage_provider_execution`] with the broker hard caps, launch
-    /// policy, watchdog and deterministic budget of `limits`.
+    /// policy, watchdog and deterministic budget of `limits`, and `attempts`
+    /// distinct attempts of the same case, each with its own request
+    /// identity, SPX1 nonce and attempt identity. The first is
+    /// [`Self::request`], [`Self::evaluation`] and [`Self::input`]; the
+    /// others are [`Self::further_attempts`]. One installation serves all of
+    /// them.
     ///
     /// # Errors
     /// Everything [`Self::stage_provider_execution`] refuses.
     pub fn stage_provider_execution_limited(
-        provider: &StagedProvider<'_>,
-        limits: &StagedLimits,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::stage_provider_execution_concurrent(provider, limits, 1)
-    }
-
-    /// [`Self::stage_provider_execution_limited`] with `attempts` distinct attempts of the same
-    /// case, each with its own request identity, SPX1 nonce and attempt identity. The first is
-    /// [`Self::request`], [`Self::evaluation`] and [`Self::input`]; the others are
-    /// [`Self::further_attempts`]. One installation serves all of them.
-    ///
-    /// # Errors
-    /// Everything [`Self::stage_provider_execution_limited`] refuses.
-    pub fn stage_provider_execution_concurrent(
         provider: &StagedProvider<'_>,
         limits: &StagedLimits,
         attempts: u8,
@@ -436,7 +427,7 @@ impl StagedInstallation {
         &self.input
     }
 
-    /// The attempts after the first of [`Self::stage_provider_execution_concurrent`].
+    /// The attempts after the first of [`Self::stage_provider_execution_limited`].
     #[must_use]
     pub fn further_attempts(&self) -> &[StagedAttempt] {
         &self.further

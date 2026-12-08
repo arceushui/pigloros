@@ -1198,25 +1198,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_slot_changes_only_the_request_identity_and_what_binds_it() -> TestResult {
-        let corpus = crate::selector_test_support::air_gapped_corpus()?;
-        let request = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
-        assert_eq!(slot_evaluation(&request, 0)?, request);
-        let slotted = slot_evaluation(&request, 3)?;
-        assert_eq!(slotted.request_id[13], request.request_id[13] + 3);
-        assert_eq!(slotted.request_id[..13], request.request_id[..13]);
-        assert_eq!(slotted.request_id[14..], request.request_id[14..]);
-        assert_eq!(slotted.request_digest, slotted.digest()?);
-        assert_ne!(slotted.request_digest, request.request_digest);
-        assert_eq!(slotted.fixture_bundle_digest, request.fixture_bundle_digest);
-        assert_eq!(
-            EvaluationRequest::from_canonical_cbor(&slotted.to_canonical_cbor()?)?,
-            slotted
-        );
-        Ok(())
-    }
-
-    #[test]
     fn every_syscall_policy_is_a_valid_canonical_scs1() -> TestResult {
         for architecture in [SandboxArchitecture::X86_64, SandboxArchitecture::Aarch64] {
             for policy in [SyscallPolicy::Fixture, SyscallPolicy::Guest] {

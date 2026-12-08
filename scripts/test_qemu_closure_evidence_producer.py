@@ -842,7 +842,7 @@ class ProducerShellTests(unittest.TestCase):
             out, case_id="concurrent-attempts", attempts=3, rows=rows, driver_exit=0), COLLECTOR)
         case = out / "provider-cases" / "concurrent-attempts"
         self.assertEqual({path.name for path in case.iterdir()},
-                         {"attempt-1", "attempt-2", "attempt-3", "timings", "leftovers"})
+                         {"attempt-1", "attempt-2", "attempt-3", "timings", "leftovers", "live"})
         for n in (1, 2, 3):
             attempt = case / f"attempt-{n}"
             self.assertEqual((attempt / "execute-report").read_text(),
@@ -868,7 +868,7 @@ class ProducerShellTests(unittest.TestCase):
             rows="1\\texecute\\texecuted\\n1\\tinterval\\t1\\t2\\n"), COLLECTOR)
         case = out / "provider-cases" / "concurrent-attempts"
         self.assertEqual({path.name for path in case.iterdir()},
-                         {"attempt-1", "attempt-2", "timings", "leftovers"})
+                         {"attempt-1", "attempt-2", "timings", "leftovers", "live"})
         self.assertEqual({path.name for path in (case / "attempt-1").iterdir()},
                          {"execute-stderr", "execute-status", "runtime-output"})
         self.assertEqual(list((case / "attempt-2").iterdir()), [])
