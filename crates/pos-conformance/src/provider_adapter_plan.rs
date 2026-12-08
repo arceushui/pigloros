@@ -104,10 +104,18 @@ impl ProviderConformanceCase {
             Self::CancelWhileRunning | Self::RevokedWhileRunning | Self::BrokerCrashRecovery => {
                 past("idle", WATCHDOG_CEILING_MS)
             }
-            Self::ConcurrentAttempts => held("idle", self.attempts()),
-            Self::CancelBeforeRelease | Self::RevokedBeforeAdmission | Self::MissingHostFeature => {
-                plain("honest")
-            }
+            Self::CancelBeforeRelease
+            | Self::RevokedBeforeAdmission
+            | Self::MissingHostFeature
+            | Self::ConcurrentAttempts => self.honest_or_held(),
+        }
+    }
+
+    /// The cases that run no probe: the honest mode, held for each attempt when several run at once.
+    const fn honest_or_held(self) -> AdapterPlan {
+        match self.attempts() {
+            1 => plain("honest"),
+            attempts => held("idle", attempts),
         }
     }
 
