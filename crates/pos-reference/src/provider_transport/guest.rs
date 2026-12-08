@@ -327,7 +327,7 @@ pub trait GuestExchange {
         admitted: &AdmittedSandboxProvider,
         revocation: &ProviderRevocation,
         timeout: Duration,
-    ) -> Result<Vec<[u8; 16]>, GuestRevocationError>;
+    ) -> Result<GuestAcknowledgement, GuestRevocationError>;
 }
 
 impl GuestExchange for GuestProviderClient {
@@ -383,7 +383,7 @@ impl GuestExchange for GuestProviderClient {
         admitted: &AdmittedSandboxProvider,
         revocation: &ProviderRevocation,
         timeout: Duration,
-    ) -> Result<Vec<[u8; 16]>, GuestRevocationError> {
+    ) -> Result<GuestAcknowledgement, GuestRevocationError> {
         self.0
             .exchange_revocation(
                 revocation.context_bytes(),
@@ -394,6 +394,10 @@ impl GuestExchange for GuestProviderClient {
             .and_then(|answer| {
                 revocation
                     .acknowledged_attempts(admitted, &answer)
+                    .map(|attempts| GuestAcknowledgement {
+                        attempts,
+                        digest: *blake3::hash(&answer).as_bytes(),
+                    })
                     .map_err(|_| GuestRevocationError::Rejected)
             })
     }
@@ -856,6 +860,15 @@ pub enum GuestControlError {
     /// The answer failed authentication or contradicted the selector.
     #[error("provider control answer was rejected: {0}")]
     Rejected(SandboxAdmissionError),
+}
+
+/// The authenticated acknowledgement of one revocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestAcknowledgement {
+    /// The attempts that the provider reports cancelled.
+    pub attempts: Vec<[u8; 16]>,
+    /// The BLAKE3 digest of the RCA1 that was authenticated.
+    pub digest: [u8; 32],
 }
 
 /// Why one revocation produced no authenticated acknowledgement.

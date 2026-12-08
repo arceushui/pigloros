@@ -697,6 +697,12 @@ impl ProviderRevocation {
         &self.update_bytes
     }
 
+    /// The request identity of the RCU1.
+    #[must_use]
+    pub const fn request_id(&self) -> [u8; 16] {
+        self.update.request_id
+    }
+
     /// The attempts that an acknowledgement must report cancelled.
     #[must_use]
     pub fn required_attempts(&self) -> &[[u8; 16]] {

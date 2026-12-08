@@ -731,7 +731,8 @@ class ProducerShellTests(unittest.TestCase):
                                       "cancel-before-release"),
                                      ("cancel-while-running", "--cancel-running", "cancel"),
                                      ("revoked-while-running", "--revoke-running", "revoke")):
-            more = "revoke\\t" + "ab" * 32 + "\\tcancelled\\n" if act == "revoke" else ""
+            more = ("revoke\\t" + "ab" * 32 + "\\t" + "cd" * 16 + "\\t" + "ef" * 32 + "\\tcancelled\\n"
+                    if act == "revoke" else "")
             with self.subTest(case_id=case_id):
                 out = self.base / case_id
                 self.shell.out(self.provider_case_script(
@@ -745,7 +746,8 @@ class ProducerShellTests(unittest.TestCase):
                 self.assertRegex(execute[-1], rf"^pos-sandboxd-conformance execute \S+ 4242 {option}$")
                 self.assertEqual((case / "execute-report").read_text(),
                                  "execute\texecuted\noutcome\tCancelled\n")
-                revoke_row = f"revoke\t{'ab' * 32}\tcancelled\n" if act == "revoke" else ""
+                revoke_row = (f"revoke\t{'ab' * 32}\t{'cd' * 16}\t{'ef' * 32}\tcancelled\n"
+                              if act == "revoke" else "")
                 self.assertEqual((case / "act-report").read_text(),
                                  f"act\t{act}\tdelivered\n{revoke_row}")
                 (self.base / "calls").unlink()

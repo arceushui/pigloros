@@ -42,6 +42,7 @@ REFUSAL_CASE = {
     "expect": {"kind": "refused", "codes": ["TrustRevoked", "AuthorityMismatch"]},
 }
 REQUEST = "cd" * 16
+RCA1 = "ef" * 32
 ACTING = [case for case in MANIFEST["cases"] if case["act"] is not None]
 CONCURRENT = CASES["concurrent-attempts"]
 
@@ -49,7 +50,7 @@ CONCURRENT = CASES["concurrent-attempts"]
 def act_rows(case: dict) -> list[str]:
     rows = [f"act\t{case['act']}\tdelivered"]
     if case["act"] == "revoke":
-        rows.append(f"revoke\t{AGR1}\tcancelled")
+        rows.append(f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcancelled")
     return rows + ["broker\trestarted"] if case["act"] == "broker-kill" else rows
 
 
@@ -902,9 +903,30 @@ class ActingCaseTests(TempTestCase):
         case = CASES["revoked-while-running"]
         wrong = {
             "no revoke row": ["act\trevoke\tdelivered"],
-            "another attempt": ["act\trevoke\tdelivered", f"revoke\t{'cd' * 32}\tcancelled"],
-            "not cancelled": ["act\trevoke\tdelivered", f"revoke\t{AGR1}\tcompleted"],
-            "no act row": [f"revoke\t{AGR1}\tcancelled"],
+            "another attempt": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{'cd' * 32}\t{REQUEST}\t{RCA1}\tcancelled",
+            ],
+            "not cancelled": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcompleted",
+            ],
+            "no act row": [f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcancelled"],
+            "no RCU1 and RCA1": ["act\trevoke\tdelivered", f"revoke\t{AGR1}\tcancelled"],
+            "no RCA1": ["act\trevoke\tdelivered", f"revoke\t{AGR1}\t{REQUEST}\tcancelled"],
+            "short RCU1 request": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{'cd' * 8}\t{RCA1}\tcancelled",
+            ],
+            "short RCA1": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{REQUEST}\t{'ef' * 8}\tcancelled",
+            ],
+            "extra field": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcancelled\textra",
+            ],
+            "extra row": [*act_rows(case), "act\trevoke\tdelivered"],
         }
         for name, rows in wrong.items():
             self.write_acting(case, **{"act-report": text(rows)})

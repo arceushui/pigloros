@@ -6,37 +6,62 @@ use std::time::{Duration, Instant};
 
 use pos_reference::provider_admission::test_support::ProviderRevocation;
 use pos_reference::provider_transport::guest::{
-    GuestExchange, GuestExecution, GuestRevocationError,
+    GuestAcknowledgement, GuestExchange, GuestExecution, GuestRevocationError,
 };
 use pos_reference::sandbox_provider_protocol::{SandboxProviderResult, SandboxTerminalOutcome};
 use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
 
 use super::released::Exchange;
 use super::{refused, released, ConformanceError};
+use crate::hex::lower_hex;
 use crate::{MainProcess, TransientServiceUnitName};
 
 const REVOCATION_WINDOW: Duration = Duration::from_secs(30);
 const EXCHANGE_WINDOW: Duration = Duration::from_secs(5);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 
+/// What binds a cancellation to the revocation that caused it.
+pub(super) struct Revoked {
+    agr1: [u8; 32],
+    request_id: [u8; 16],
+    rca1: [u8; 32],
+}
+
+impl Revoked {
+    /// The report row that names the grant, the RCU1 request and the authenticated RCA1.
+    pub(super) fn row(&self) -> String {
+        format!(
+            "revoke\t{}\t{}\t{}\tcancelled",
+            lower_hex(&self.agr1),
+            lower_hex(&self.request_id),
+            lower_hex(&self.rca1)
+        )
+    }
+}
+
 /// Deliver the acknowledged successor revocation snapshot to the provider's control socket
 /// while the released attempt runs, and send no cancellation.
 ///
 /// The attempt can only end cancelled because the revocation cancelled it. The result is the
-/// attempt's terminal execution and the digest of the grant that the cancellation is bound to.
+/// attempt's terminal execution and the grant, revocation request and acknowledgement that the
+/// cancellation is bound to.
 pub(super) fn execute(
     exchange: &Exchange<'_, impl GuestExchange + Sync>,
     admitted: &AdmittedSelectorProvider,
     input: &mut Cursor<Vec<u8>>,
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
         + Send,
-) -> Result<(GuestExecution, [u8; 32]), ConformanceError> {
+) -> Result<(GuestExecution, Revoked), ConformanceError> {
     let client = exchange.client;
     released::execute(exchange, input, wait, |_, attempt_id, agr1_digest, _| {
-        revoke_provider(client, admitted, attempt_id).map(|()| agr1_digest)
+        revoke_provider(client, admitted, attempt_id).map(|(request_id, rca1)| Revoked {
+            agr1: agr1_digest,
+            request_id,
+            rca1,
+        })
     })
-    .and_then(|(execution, agr1_digest, attempt_id)| {
-        bound(&execution, attempt_id).map(|()| (execution, agr1_digest))
+    .and_then(|(execution, revoked, attempt_id)| {
+        bound(&execution, attempt_id).map(|()| (execution, revoked))
     })
 }
 
@@ -44,12 +69,12 @@ fn revoke_provider(
     client: &impl GuestExchange,
     admitted: &AdmittedSelectorProvider,
     attempt_id: [u8; 16],
-) -> Result<(), ConformanceError> {
+) -> Result<([u8; 16], [u8; 32]), ConformanceError> {
     let revocation = ProviderRevocation::of_provider(admitted, &[attempt_id]).map_err(refused)?;
-    let cancelled =
+    let acknowledged =
         revoke_until(client, (admitted, &revocation), REVOCATION_WINDOW).map_err(refused)?;
-    if cancelled == [attempt_id] {
-        Ok(())
+    if acknowledged.attempts == [attempt_id] {
+        Ok((revocation.request_id(), acknowledged.digest))
     } else {
         Err(refused(
             "the acknowledgement does not report the running attempt cancelled",
@@ -60,13 +85,13 @@ fn revoke_provider(
 /// Send the one revocation until the provider acknowledges it or `window` passes.
 ///
 /// The provider bounds a control exchange, and a live attempt takes longer than that to cancel
-/// and clean up. An exchange that ends unanswered has still fenced the provider and cancelled
-/// the attempt, so the identical revocation is resent until it is answered.
+/// and clean up. The identical revocation is resent while the provider has not handed out its
+/// fence snapshot, until it is answered or the window passes.
 fn revoke_until(
     client: &impl GuestExchange,
     (admitted, revocation): (&AdmittedSelectorProvider, &ProviderRevocation),
     window: Duration,
-) -> Result<Vec<[u8; 16]>, GuestRevocationError> {
+) -> Result<GuestAcknowledgement, GuestRevocationError> {
     let deadline = Instant::now() + window;
     loop {
         match client.revoke(admitted.provider(), revocation, EXCHANGE_WINDOW) {
@@ -99,11 +124,13 @@ fn bound(execution: &GuestExecution, attempt_id: [u8; 16]) -> Result<(), Conform
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use pos_reference::provider_transport::guest::{GuestRevocationError, GuestWaitError};
+    use pos_reference::provider_transport::guest::GuestWaitError;
     use pos_reference::sandbox_provider_protocol::SandboxCancellationResult;
 
     use super::super::cancel::tests::{answering, cancelled, granting, Cancelled, TestResult};
-    use super::super::tests::fake_exchange::{execution, runtime_child, Case, FakeExchange};
+    use super::super::tests::fake_exchange::{
+        acknowledged, execution, runtime_child, Case, FakeExchange, RCA1_DIGEST,
+    };
     use super::*;
 
     type Seen = Arc<Mutex<Vec<Vec<[u8; 16]>>>>;
@@ -111,7 +138,7 @@ mod tests {
 
     fn revoking(
         ended: &Cancelled,
-        outcome: Result<Vec<[u8; 16]>, GuestRevocationError>,
+        outcome: Result<GuestAcknowledgement, GuestRevocationError>,
         (seen, cancels): (&Seen, &Cancels),
     ) -> FakeExchange {
         let seen = Arc::clone(seen);
@@ -134,7 +161,7 @@ mod tests {
         fake: &FakeExchange,
         case: &Case,
         pid: u32,
-    ) -> Result<(GuestExecution, [u8; 32]), ConformanceError> {
+    ) -> Result<(GuestExecution, Revoked), ConformanceError> {
         execute(
             &case.exchange(fake),
             &case.selector,
@@ -149,10 +176,25 @@ mod tests {
         let case = Case::new(ended.attempt)?;
         let (_child, pid) = runtime_child()?;
         let (seen, cancels) = (Seen::default(), Cancels::default());
-        let fake = revoking(&ended, Ok(vec![ended.attempt]), (&seen, &cancels));
-        let (execution, agr1) = run(&fake, &case, pid)?;
+        let fake = revoking(
+            &ended,
+            Ok(acknowledged(&[ended.attempt])),
+            (&seen, &cancels),
+        );
+        let (execution, revoked) = run(&fake, &case, pid)?;
         assert_eq!(execution.spy1_bytes(), ended.spy1);
-        assert_eq!(agr1, [0x5e; 32]);
+        let request = ProviderRevocation::of_provider(&case.selector, &[ended.attempt])
+            .map_err(|error| error.to_string())?
+            .request_id();
+        assert_eq!(
+            revoked.row(),
+            format!(
+                "revoke\t{}\t{}\t{}\tcancelled",
+                lower_hex(&[0x5e; 32]),
+                lower_hex(&request),
+                lower_hex(&RCA1_DIGEST)
+            )
+        );
         assert_eq!(
             seen.lock().map(|seen| seen.clone()).ok(),
             Some(vec![vec![ended.attempt]])
@@ -168,7 +210,7 @@ mod tests {
         let (_child, pid) = runtime_child()?;
         for (outcome, text) in [
             (
-                Ok(Vec::new()),
+                Ok(acknowledged(&[])),
                 "the acknowledgement does not report the running attempt cancelled".to_owned(),
             ),
             (
@@ -197,7 +239,7 @@ mod tests {
         let revocation = ProviderRevocation::of_provider(&case.selector, &[ended.attempt])
             .map_err(|error| error.to_string())?;
         let sent = Arc::new(Mutex::new(0_usize));
-        let counting = |answers: Vec<Result<Vec<[u8; 16]>, GuestRevocationError>>| {
+        let counting = |answers: Vec<Result<GuestAcknowledgement, GuestRevocationError>>| {
             let (sent, answers) = (Arc::clone(&sent), Mutex::new(answers));
             FakeExchange::running(|_, _| Err(GuestWaitError::Refused(None))).revoking(move |_| {
                 sent.lock().map(|mut sent| *sent += 1).ok();
@@ -209,9 +251,12 @@ mod tests {
             })
         };
         let pair = (&case.selector, &revocation);
-        let fake = counting(vec![Err(unreachable.clone()), Ok(vec![ended.attempt])]);
+        let fake = counting(vec![
+            Err(unreachable.clone()),
+            Ok(acknowledged(&[ended.attempt])),
+        ]);
         let answered = revoke_until(&fake, pair, Duration::from_secs(5));
-        assert_eq!(answered, Ok(vec![ended.attempt]));
+        assert_eq!(answered, Ok(acknowledged(&[ended.attempt])));
         assert_eq!(sent.lock().map(|sent| *sent).ok(), Some(2));
         let fake = counting(vec![Err(unreachable.clone())]);
         assert_eq!(revoke_until(&fake, pair, Duration::ZERO), Err(unreachable));
@@ -235,7 +280,11 @@ mod tests {
         let ended = cancelled()?;
         let case = Case::new(ended.attempt)?;
         let (seen, cancels) = (Seen::default(), Cancels::default());
-        let fake = revoking(&ended, Ok(vec![ended.attempt]), (&seen, &cancels));
+        let fake = revoking(
+            &ended,
+            Ok(acknowledged(&[ended.attempt])),
+            (&seen, &cancels),
+        );
         assert!(revoke_provider(&fake, &case.selector, [0; 16]).is_err());
         assert_eq!(seen.lock().map(|seen| seen.len()).ok(), Some(0));
         Ok(())
@@ -247,7 +296,11 @@ mod tests {
         let mut case = Case::new(ended.attempt)?;
         let (_child, pid) = runtime_child()?;
         let (seen, cancels) = (Seen::default(), Cancels::default());
-        let fake = revoking(&ended, Ok(vec![ended.attempt]), (&seen, &cancels));
+        let fake = revoking(
+            &ended,
+            Ok(acknowledged(&[ended.attempt])),
+            (&seen, &cancels),
+        );
         case.spx1 = b"not an spx1".to_vec();
         assert!(run(&fake, &case, pid).is_err());
         assert_eq!(seen.lock().map(|seen| seen.len()).ok(), Some(0));

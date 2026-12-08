@@ -1192,7 +1192,13 @@ fn a_revocation_is_acknowledged_for_exactly_the_attempts_it_names() -> TestResul
     let revocation = ProviderRevocation::of_provider(&admitted, &[attempt])?;
     assert_eq!(revocation.required_attempts(), [attempt]);
     for (reported, expected) in [
-        (vec![attempt], Ok(vec![attempt])),
+        (
+            vec![attempt],
+            Ok(GuestAcknowledgement {
+                attempts: vec![attempt],
+                digest: *blake3::hash(&revocation.acknowledgement(&[attempt])?).as_bytes(),
+            }),
+        ),
         (Vec::new(), Err(GuestRevocationError::Rejected)),
     ] {
         let answer = revocation.acknowledgement(&reported)?;
