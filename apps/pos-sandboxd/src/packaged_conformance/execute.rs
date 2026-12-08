@@ -592,14 +592,20 @@ fn run_admission<Host: Environment>(
 /// released and at which it ended.
 type AttemptRun = (Vec<String>, u128, u128);
 
-/// Run one attempt of a concurrent run once every attempt is prepared.
+/// The time between the starts of two consecutive attempts of a concurrent run. The attempts of one
+/// run are long enough to overlap all the same, and their terminal captures, each of which has one
+/// second to finish, do not all fall due at the same moment.
+pub(super) const ATTEMPT_SPACING: Duration = Duration::from_millis(500);
+
+/// Run one attempt of a concurrent run once every attempt is prepared, and its `delay` after that.
 fn concurrent_attempt<Host: Environment>(
     host: &Host,
     case: ExecuteCase,
-    (release, origin): (&Barrier, Instant),
+    (release, origin, delay): (&Barrier, Instant, Duration),
 ) -> Result<AttemptRun, ConformanceError> {
     let prepared = admit_case(host, &case, false);
     release.wait();
+    std::thread::sleep(delay);
     let (admitted, grant, client) = prepared?;
     let started = origin.elapsed().as_nanos();
     let lines = client.execute_report(
@@ -638,9 +644,11 @@ fn run_attempts<Host: Environment>(
     std::thread::scope(|scope| {
         let workers: Vec<_> = cases
             .into_iter()
-            .map(|attempt| {
+            .zip(0_u32..)
+            .map(|(attempt, index)| {
                 let release = &release;
-                scope.spawn(move || concurrent_attempt(host, attempt, (release, origin)))
+                let delay = ATTEMPT_SPACING.saturating_mul(index);
+                scope.spawn(move || concurrent_attempt(host, attempt, (release, origin, delay)))
             })
             .collect();
         workers

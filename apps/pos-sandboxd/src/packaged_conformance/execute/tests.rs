@@ -19,15 +19,21 @@ fn export() -> TestResult<tempfile::TempDir> {
 
 fn export_with(spx1: &[u8]) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
+    write_attempt_files(directory.path(), spx1)?;
+    Ok(directory)
+}
+
+/// The evaluation, SPX1 and input files of one attempt in `directory`.
+fn write_attempt_files(directory: &Path, spx1: &[u8]) -> TestResult {
     let corpus = pos_reference::selector_test_support::air_gapped_corpus()?;
     for (name, bytes) in [
         (EVALUATION_FILE, corpus.request.as_slice()),
         (SPX1_FILE, spx1),
         (INPUT_FILE, b"input bytes"),
     ] {
-        std::fs::write(directory.path().join(name), bytes)?;
+        std::fs::write(directory.join(name), bytes)?;
     }
-    Ok(directory)
+    Ok(())
 }
 
 fn arguments(directory: &Path, pid: &str) -> Vec<OsString> {
@@ -149,18 +155,11 @@ fn a_missing_file_is_an_io_error_and_a_bad_evaluation_is_refused() -> TestResult
 /// An export directory of `attempts` attempt directories, each with its own SPX1 bytes.
 fn concurrent_export(attempts: usize) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
-    let corpus = pos_reference::selector_test_support::air_gapped_corpus()?;
-    for number in 1..=attempts {
+    (1..=attempts).try_for_each(|number| {
         let files = directory.path().join(format!("attempt-{number}"));
         std::fs::create_dir(&files)?;
-        for (name, bytes) in [
-            (EVALUATION_FILE, corpus.request.clone()),
-            (SPX1_FILE, format!("spx1 attempt {number}").into_bytes()),
-            (INPUT_FILE, b"input bytes".to_vec()),
-        ] {
-            std::fs::write(files.join(name), bytes)?;
-        }
-    }
+        write_attempt_files(&files, format!("spx1 attempt {number}").as_bytes())
+    })?;
     Ok(directory)
 }
 
@@ -288,7 +287,7 @@ mod host {
     };
 
     use super::super::{
-        admit_case, run_with, Environment as _, ExecuteCase, Installed, SignedCase,
+        admit_case, run_with, Environment as _, ExecuteCase, Installed, SignedCase, ATTEMPT_SPACING,
     };
     use super::fake_exchange::{
         ends, execution, runtime_child, Case, ChildGuard, FakeExchange, FakeHost, Frames,
@@ -837,7 +836,7 @@ mod host {
             .map_err(|error| error.to_string())?;
         let text = String::from_utf8(report)?;
         let mut lines = text.lines();
-        for number in 1..=3 {
+        for number in 1_u32..=3 {
             for row in &expected {
                 assert_eq!(lines.next(), Some(format!("{number}\t{row}").as_str()));
             }
@@ -847,6 +846,10 @@ mod host {
             assert_eq!(fields[..2], [number.to_string().as_str(), "interval"]);
             let (started, ended): (u128, u128) = (fields[2].parse()?, fields[3].parse()?);
             assert!(started < ended, "{interval}");
+            assert!(
+                started >= ATTEMPT_SPACING.saturating_mul(number - 1).as_nanos(),
+                "{interval}"
+            );
         }
         assert_eq!(lines.next(), None);
         Ok(())

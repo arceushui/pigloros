@@ -294,9 +294,13 @@ impl StageCase {
             key_file_name: &self.key_file_name,
         };
         let limits = guest_limits(self.ceilings, self.cpu_quota, self.attempts);
-        stage_installation(self.defect.resolve()?, &provider, &limits, self.attempts).and_then(
-            |staged| export_attempts(&self.export, &Self::attempt_files(&staged)).map(|()| staged),
-        )
+        stage_installation(self.defect.resolve()?, &provider, &limits, self.attempts)
+            .and_then(|staged| self.export(staged))
+    }
+
+    /// Write the selector's side of the staged attempts into the export directory.
+    fn export(&self, staged: StagedInstallation) -> Result<StagedInstallation, ConformanceError> {
+        export_attempts(&self.export, &Self::attempt_files(&staged)).map(|()| staged)
     }
 
     /// The request, evaluation and input of every staged attempt, the first one first.
