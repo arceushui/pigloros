@@ -249,17 +249,20 @@ impl StageCase {
             key_file_name: &self.key_file_name,
         };
         let limits = guest_limits(self.ceilings, self.cpu_quota);
-        stage_installation(self.defect.resolve()?, &provider, &limits).and_then(|staged| {
-            write_export(
-                &self.export,
-                &[
-                    (SPX1_FILE, staged.request()),
-                    (EVALUATION_FILE, staged.evaluation()),
-                    (INPUT_FILE, staged.input()),
-                ],
-            )
-            .map(|()| staged)
-        })
+        self.defect
+            .resolve()
+            .and_then(|defect| stage_installation(defect, &provider, &limits))
+            .and_then(|staged| {
+                write_export(
+                    &self.export,
+                    &[
+                        (SPX1_FILE, staged.request()),
+                        (EVALUATION_FILE, staged.evaluation()),
+                        (INPUT_FILE, staged.input()),
+                    ],
+                )
+                .map(|()| staged)
+            })
     }
 }
 
