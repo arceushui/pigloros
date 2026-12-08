@@ -252,33 +252,51 @@ impl<I> AttemptLifecycle<I> {
         request: &SandboxCancelRequest,
         recorded: impl FnOnce(),
     ) -> Result<(SandboxCancellationResult, bool), AttemptLifecycleError> {
-        let signalled = {
-            let identity = (request.request.request_id, request.request_digest);
-            let mut attempts = lock(&self.attempts);
-            let signalled = attempts
-                .control(request.attempt_id, request.agr1_digest, identity, true)
-                .and_then(signal)?;
-            if !matches!(signalled, Signalled::Terminal) {
-                attempts.record_control(request.attempt_id, identity);
-            }
-            signalled
-        };
-        let mut ended = match signalled {
-            Signalled::Terminal => return Ok((SandboxCancellationResult::AlreadyTerminal, false)),
+        match self.signal_and_record(request)? {
+            Signalled::Terminal => Ok((SandboxCancellationResult::AlreadyTerminal, false)),
             Signalled::Recorded => {
                 recorded();
-                return Ok((SandboxCancellationResult::CancelledAndCleaned, false));
+                Ok((SandboxCancellationResult::CancelledAndCleaned, false))
             }
-            Signalled::Running(ended) => ended,
-        };
-        recorded();
+            Signalled::Running(ended) => {
+                recorded();
+                self.await_clean_end(request.attempt_id, ended)
+                    .await
+                    .map(|()| (SandboxCancellationResult::CancelledAndCleaned, true))
+            }
+        }
+    }
+
+    /// Wait until the run ended, then require that it ended clean.
+    async fn await_clean_end(
+        &self,
+        attempt_id: [u8; 16],
+        mut ended: watch::Receiver<bool>,
+    ) -> Result<(), AttemptLifecycleError> {
         // A dropped run ends the wait too; the slot then says what is known.
         ended.wait_for(|ended| *ended).await.ok();
-        if self.ended_clean(request.attempt_id) {
-            Ok((SandboxCancellationResult::CancelledAndCleaned, true))
-        } else {
-            Err(AttemptLifecycleError::CleanupFailed)
+        self.ended_clean(attempt_id)
+            .then_some(())
+            .ok_or(AttemptLifecycleError::CleanupFailed)
+    }
+
+    /// Check the ledger, cancel the attempt and, when the cancellation took
+    /// effect on a live attempt, record the request, all under one hold of
+    /// the attempts lock.
+    fn signal_and_record(
+        &self,
+        request: &SandboxCancelRequest,
+    ) -> Result<Signalled, AttemptLifecycleError> {
+        let identity = (request.request.request_id, request.request_digest);
+        let mut attempts = lock(&self.attempts);
+        let signalled = attempts
+            .control(request.attempt_id, request.agr1_digest, identity, true)
+            .and_then(signal)?;
+        if !matches!(signalled, Signalled::Terminal) {
+            attempts.record_control(request.attempt_id, identity);
         }
+        drop(attempts);
+        Ok(signalled)
     }
 
     /// Whether the attempt ended clean: its cleanup was proved, it ended
