@@ -762,6 +762,51 @@ fn sca1_decoding_refuses_each_correctly_digested_invalid_field_on_its_own() -> T
 }
 
 #[test]
+fn sca1_verification_refuses_each_invalid_field_on_its_own() -> TestResult {
+    let good = SandboxCancelRecorded::from_canonical_cbor(&recorded_oracle()?)?;
+    let key = signing_key().verifying_key();
+    good.verify_signature(&key)?;
+    let altered = [
+        (
+            "zero request",
+            SandboxCancelRecorded {
+                request_id: [0; 16],
+                ..good.clone()
+            },
+        ),
+        (
+            "zero attempt",
+            SandboxCancelRecorded {
+                attempt_id: [0; 16],
+                ..good.clone()
+            },
+        ),
+        (
+            "zero AGR1",
+            SandboxCancelRecorded {
+                agr1_digest: [0; 32],
+                ..good.clone()
+            },
+        ),
+        (
+            "empty key id",
+            SandboxCancelRecorded {
+                runtime_attestation_key_id: String::new(),
+                ..good
+            },
+        ),
+    ];
+    for (label, record) in altered {
+        assert_eq!(
+            record.verify_signature(&key).err(),
+            Some(SandboxProviderProtocolError::FieldOutOfBounds),
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn sca1_decoding_refuses_every_altered_field_and_other_record_kinds() -> TestResult {
     let good = recorded_oracle()?;
     SandboxCancelRecorded::from_canonical_cbor(&good)?;
