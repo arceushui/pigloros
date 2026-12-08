@@ -126,7 +126,7 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
             with self.subTest(mutate=mutate):
                 self.refuses(changed)
 
-    def test_the_guest_must_keep_producing_the_cancel_cases(self):
+    def test_the_guest_must_keep_producing_the_control_and_admission_cases(self):
         policy.check_guest_cases(self.producers)
         drift = {
             "the case table": (policy.GUEST, "guestActs = [", "guestActs = [\n    \"unrelated\""),
