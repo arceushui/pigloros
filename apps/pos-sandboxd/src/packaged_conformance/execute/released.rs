@@ -329,6 +329,20 @@ mod tests {
             handling_adapter(&MainProcess::open(pid)?, other),
             Some(false)
         );
+        assert_eq!(
+            started_adapter(&MainProcess::open(pid)?, other),
+            Some(false)
+        );
+        assert_eq!(
+            started_adapter(&MainProcess::open(pid)?, executable),
+            Some(true)
+        );
+        let (_handling, handling_pid) =
+            spawn_ready("trap 'exit 0' TERM; printf 'ready\n'; read -r unused")?;
+        assert_eq!(
+            handling_adapter(&MainProcess::open(handling_pid)?, other),
+            Some(false)
+        );
         let started = Unit {
             pid,
             invocations: Mutex::new([[1; 16]; 2].into_iter()),

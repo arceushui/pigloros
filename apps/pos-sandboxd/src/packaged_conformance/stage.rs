@@ -294,26 +294,9 @@ impl StageCase {
             key_file_name: &self.key_file_name,
         };
         let limits = guest_limits(self.ceilings, self.cpu_quota, self.attempts);
-        self.install(&provider, &limits).and_then(|staged| {
-            export_attempts(&self.export, &Self::attempt_files(&staged)).map(|()| staged)
-        })
-    }
-
-    /// Stage the installation with the case's defect, if it has one.
-    fn install(
-        &self,
-        provider: &StagedProvider<'_>,
-        limits: &StagedLimits,
-    ) -> Result<StagedInstallation, ConformanceError> {
-        match self.defect.resolve()? {
-            ProviderDefect::None => StagedInstallation::stage_provider_execution_concurrent(
-                provider,
-                limits,
-                self.attempts,
-            ),
-            defect => StagedInstallation::stage_provider_refused(provider, limits, defect),
-        }
-        .map_err(|error| ConformanceError::Stage(error.to_string()))
+        stage_installation(self.defect.resolve()?, &provider, &limits, self.attempts).and_then(
+            |staged| export_attempts(&self.export, &Self::attempt_files(&staged)).map(|()| staged),
+        )
     }
 
     /// The request, evaluation and input of every staged attempt, the first one first.
@@ -351,6 +334,22 @@ const fn named(files: [&[u8]; 3]) -> [(&'static str, &[u8]); 3] {
         (EVALUATION_FILE, evaluation),
         (INPUT_FILE, input),
     ]
+}
+
+/// Stage the provider installation, one that provider admission refuses when `defect` is set.
+fn stage_installation(
+    defect: ProviderDefect,
+    provider: &StagedProvider<'_>,
+    limits: &StagedLimits,
+    attempts: u8,
+) -> Result<StagedInstallation, ConformanceError> {
+    match defect {
+        ProviderDefect::None => {
+            StagedInstallation::stage_provider_execution_concurrent(provider, limits, attempts)
+        }
+        defect => StagedInstallation::stage_provider_refused(provider, limits, defect),
+    }
+    .map_err(|error| ConformanceError::Stage(error.to_string()))
 }
 
 /// Write each of `files` as a new file of `directory`, readable and writable
