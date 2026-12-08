@@ -157,7 +157,7 @@ fn unstageable_arguments(directory: &Path, options: &[String]) -> TestResult<Vec
         file("adapter", "adapter")?,
         file("spi1", "s")?,
         "runtime.key".into(),
-        "/provider/binary".into(),
+        file("provider", "provider")?,
         directory.into(),
     ];
     values.extend(["134217728", "256", "57999", "1048576", "16777216"].map(OsString::from));
