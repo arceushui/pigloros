@@ -325,7 +325,6 @@ struct Released {
     /// report one of its times.
     feed_complete: Option<bool>,
     network: NetworkEvidence,
-    /// KOE1 `/work` and TME1 `work-after`: mount ID and capacity.
     work: Option<(u64, u64)>,
     work_after: Option<(u64, u64)>,
     input: Option<TransferRecord>,
@@ -597,8 +596,6 @@ impl Released {
     }
 }
 
-/// TME1 records exactly the classification a verifier recomputes from it
-/// and the RQE1 and KOE1 it binds (R9 §6 rule 7).
 fn assert_recomputed(records: &AttemptRecords) {
     let termination = records.termination();
     let recomputed = termination
@@ -655,9 +652,6 @@ fn a_clean_released_run_is_completed() -> TestResult {
     Ok(())
 }
 
-/// One case per ELM1 limit ID with a TME1 field (R9 §4.6.5 and D6; owner
-/// reading, Redmine #443 journal 22723): IDs 3, 5 and 9 select no code, IDs
-/// 13 and 14 are enforced before AGR1 and ID 15 has no field (O8).
 #[test]
 fn each_cgroup_limit_id_selects_its_code() -> TestResult {
     let cases: [(&str, Released, Option<TerminalCode>); 6] = [
@@ -977,7 +971,6 @@ fn a_reversed_snapshot_is_code_2() -> TestResult {
     Ok(())
 }
 
-/// A released attempt whose counters could not be read has no representable TME1 (R9 §4.6.3).
 #[test]
 fn a_released_attempt_without_its_terminal_snapshot_emits_no_record() -> TestResult {
     for service in [
@@ -1448,8 +1441,6 @@ fn a_failure_before_binding_records_no_unit() -> TestResult {
     Ok(())
 }
 
-/// A time TME1 requires that the clock could not report, or a record that
-/// breaks R9 rule 9, is a provider fault: no records (owner reading G2).
 #[test]
 fn unreadable_times_and_unordered_records_are_faults() -> TestResult {
     let no_input = Released {
@@ -1577,8 +1568,6 @@ fn an_unreadable_pre_release_time_is_a_provider_fault() -> TestResult {
     Ok(())
 }
 
-/// A failure after `ReleaseV1` leaves no ending, which a progress-2 TME1
-/// requires: no records, by the owner's decision (2026-11-19, Q2).
 #[test]
 fn a_failure_after_the_release_is_a_provider_fault() -> TestResult {
     let ended = failed_after_release()?;

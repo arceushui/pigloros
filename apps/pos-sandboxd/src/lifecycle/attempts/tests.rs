@@ -1306,9 +1306,8 @@ mod cases {
         Ok(ended)
     }
 
-    /// ADR-069 R14 N7: a Local network that could not be removed leaves the
-    /// cleanup unproved (TME1 `cleanup.result` 1) and quarantines, whether the
-    /// execution completed or failed.
+    /// A Local network that could not be removed leaves cleanup unproved
+    /// and quarantines, whether the execution completed or failed.
     #[tokio::test(start_paused = true)]
     async fn a_network_that_could_not_be_removed_leaves_the_cleanup_unproved() -> TestResult {
         for behaviour in [Behaviour::Completes, Behaviour::Fails] {
@@ -2172,9 +2171,6 @@ mod cases {
         Ok(())
     }
 
-    /// A cancellation of an attempt awaiting its input is recorded by its
-    /// ending, which commits nothing: the first source wins and stays TME1
-    /// `cancel-source` when the input then fails (#443 journal 22319).
     #[tokio::test(start_paused = true)]
     async fn a_cancellation_awaiting_input_is_recorded_by_its_ending() -> TestResult {
         let runtime = Runtime::new()?;
@@ -3059,7 +3055,6 @@ mod cases {
                     }
                 ))
             ));
-            // TME1 `unit` is the bound invocation and cgroup.
             assert_eq!(
                 evidence.unit(),
                 Some(([7; 16], crate::UnitCgroup::identity(&fixture.bound)))

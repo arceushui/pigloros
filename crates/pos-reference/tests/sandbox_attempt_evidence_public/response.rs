@@ -380,7 +380,6 @@ fn result_record(bound: &Bound, spr1: [u8; 32], plan: &Plan<'_>) -> TestResult<V
         bytes(&ATTEMPT),
         integer(plan.outcome),
         if plan.outcome == 0 {
-            // TME1-A captured 70 bytes (R10 I6).
             Value::Array(vec![integer(70), bytes(&[0x99; 32])])
         } else {
             Value::Null
@@ -413,14 +412,12 @@ const COMPLETED: Plan<'static> = Plan::new(&[11, 12], 0);
 pub(super) fn completed_audit() -> TestResult<Vec<Vec<u8>>> {
     completed(&COMPLETED).map(|built| built.audit)
 }
-/// TME1 progress 0 selects code 2 (missing evidence): one SAU1 event 2.
 const UNSTARTED: Plan<'static> = Plan::new(&[2], 4);
 
 #[test]
 fn a_complete_signed_response_is_accepted() -> TestResult {
     completed(&COMPLETED)?.verify()?;
     unstarted(&UNSTARTED)?.verify()?;
-    // TME1-C: cancelled after release (code 1), so SPY1 is Cancelled.
     build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 1], 1))?.verify()?;
     Ok(())
 }
@@ -672,7 +669,6 @@ fn sau1_binds_the_r9_authority_vectors_and_signs_its_domain() -> TestResult {
         (1, SAU1_EVENT_1_AUTHORITY, TME2_C_DIGEST),
     ] {
         let digests = authority(vector)?;
-        // The last digest is the KOE1 or TME1 the event binds.
         assert_eq!(
             digests.last().map(|digest| digest.to_vec()),
             Some(unhex(evidence)?)

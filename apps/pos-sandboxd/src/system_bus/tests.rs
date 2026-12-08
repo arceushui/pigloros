@@ -1235,8 +1235,6 @@ async fn completed_unit_lookup_failure_is_classified() -> Result<(), Box<dyn Err
 
 #[tokio::test]
 async fn every_non_successful_job_result_fails_closed() -> Result<(), Box<dyn Error>> {
-    // Each result is its TME1 `start-job-result`; one R9 does not name is
-    // none (owner reading G1, Redmine #443 journal 22723).
     let cases = [
         (
             "canceled",
@@ -1562,8 +1560,6 @@ async fn stop_job_ignores_canceled_start_and_matches_stop() -> Result<(), Box<dy
 
 #[tokio::test]
 async fn stop_job_rejects_every_non_done_result() -> Result<(), Box<dyn Error>> {
-    // Each result is its TME1 `start-job-result`; one R9 does not name is
-    // none (owner reading G1, Redmine #443 journal 22723).
     let cases = [
         (
             "canceled",
@@ -1888,7 +1884,6 @@ async fn exact_service_cgroup_is_reverse_mapped_and_kernel_observed() -> Result<
         )
         .await?;
     assert_eq!(reads.load(Ordering::SeqCst), reads_before_binding + 2);
-    // TME1 `unit` names the invocation whose cgroup was bound.
     assert_eq!(bound.invocation_id(), Some([0x11; 16]));
     assert_eq!(bound.control_group(), CONTROL_GROUP_PATH);
     assert_eq!(

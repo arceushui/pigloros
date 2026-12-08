@@ -527,8 +527,6 @@ impl SystemdTransientUnitTransport {
         .await
     }
 
-    /// Read the stop-post state for the retained unit and expected invocation.
-    ///
     /// The same service snapshot must match the terminal-hold command and stop timeout.
     /// The manager's PID is a lookup key for the separate process and cgroup checks.
     ///

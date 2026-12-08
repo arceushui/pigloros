@@ -197,7 +197,6 @@ const fn service(
     }
 }
 
-/// TME1-A: a released attempt that completed cleanly.
 const fn completed() -> TerminationFacts {
     TerminationFacts {
         progress: AttemptProgressCode::Released,
@@ -1722,7 +1721,6 @@ fn candidate_codes(facts: &TerminationFacts) -> Vec<u8> {
 
 #[test]
 fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
-    // TME1-D: one byte over the ceiling, and the adapter exited 1.
     let over = TerminationFacts {
         output_capture: Some(capture(true, false)),
         service: Some(service(
@@ -1732,7 +1730,6 @@ fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
         )),
         ..completed()
     };
-    // TME1-E: the stdin feed stopped early (`EPIPE`).
     let short_feed = TerminationFacts {
         adapter_input_complete: Some(false),
         ..completed()
@@ -1750,7 +1747,6 @@ fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
         (over, vec![7, 8], false),
         (short_feed, vec![10], false),
         (no_feed, vec![2], true),
-        // TME1-F: the aggregate ledger refused the output reservation.
         (
             launch(LaunchFailure::OutputReservationRefused),
             vec![10],

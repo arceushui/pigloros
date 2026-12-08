@@ -505,8 +505,6 @@ fn a_qualified_completed_response_is_reissued_with_a_tme2_successor() -> TestRes
     Ok(())
 }
 
-/// R9 §4.7: the successor copies the stored TME1 but for its output
-/// transfer, predecessor and code, and SAU1 event 10, SPR1 and SPY1 follow.
 #[test]
 fn a_timed_out_output_transfer_is_reissued_once() -> TestResult {
     let first = sign(
@@ -545,7 +543,7 @@ fn a_timed_out_output_transfer_is_reissued_once() -> TestResult {
     assert_eq!(successor.response().audit[..2], first.response().audit[..]);
     assert_eq!(successor.response().release, first.response().release);
     // At most one successor, only of a Completed response, only for an
-    // incomplete transfer; an unordered transfer is refused by TME1.
+    // incomplete transfer; an unordered transfer is refused.
     let complete = TransferRecord {
         accepted_bytes: 70,
         complete: true,

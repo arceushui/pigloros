@@ -193,7 +193,7 @@ pub enum AttemptProgress<S> {
     /// dropped. Nothing was committed and nothing needs cleanup.
     Withdrawn,
     /// The input failed after AGR1 was sent: nothing was committed and
-    /// nothing needs cleanup (TME1 progress 0, `input.complete = false`).
+    /// nothing needs cleanup (TME2 progress 0, `input.complete = false`).
     InputFailed,
     /// No attempt directory was prepared; see the cleanup's error.
     NotPrepared,
@@ -254,7 +254,7 @@ impl<S> AttemptProgress<S> {
 /// The terminal cleanup of an ended attempt.
 ///
 /// It is `Ok(None)` when the attempt ended before anything was committed:
-/// it never started its run, or its input failed (TME1 `cleanup.result = 2`).
+/// it never started its run, or its input failed (TME2 `cleanup.result = 2`).
 pub type AttemptCleanup = Result<Option<CompletedAttemptCleanup>, AttemptLifecycleError>;
 
 /// One attempt after its terminal cleanup.
@@ -286,7 +286,7 @@ impl<S> EndedAttempt<S> {
     }
 
     /// Who first requested cancellation before the attempt ended, if anyone
-    /// did: TME1 `cancel-source`. It outranks every other outcome.
+    /// did: TME2 `cancel-source`. It outranks every other outcome.
     #[must_use]
     pub const fn cancel_source(&self) -> Option<CancelSource> {
         self.cancel_source
@@ -307,7 +307,7 @@ impl<S> EndedAttempt<S> {
         &self.cleanup
     }
 
-    /// TME1 `cleanup.finished-at`: when the terminal cleanup returned,
+    /// TME2 `cleanup.finished-at`: when the terminal cleanup returned,
     /// proved or not, or when the attempt ended with nothing committed, in
     /// `CLOCK_MONOTONIC` nanoseconds; `None` if the clock could not be read.
     #[must_use]
@@ -514,7 +514,7 @@ impl FailedAdmission for FailedInput {
 }
 
 /// The current `CLOCK_MONOTONIC` time in nanoseconds, if the clock could
-/// report it; TME1 records an unreadable time as missing evidence.
+/// report it; TME2 records an unreadable time as missing evidence.
 fn finished_at() -> Option<u64> {
     crate::launcher::clock::monotonic_ns().ok()
 }
@@ -996,7 +996,7 @@ enum Slot<I> {
 enum Cleaned {
     /// Cleanup was not proved; the lifecycle is quarantined.
     Unproved,
-    /// The attempt ended before anything was committed: TME1
+    /// The attempt ended before anything was committed: TME2
     /// `cleanup.result = 2`.
     NothingCommitted,
     /// Cleanup was proved and the intent removed.

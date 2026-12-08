@@ -1175,7 +1175,7 @@ impl GrantedExecution {
     }
 
     /// The failed input of an exchange interrupted before any input byte
-    /// was accepted, finished now: TME1 progress 0, `input.complete =
+    /// was accepted, finished now: TME2 progress 0, `input.complete =
     /// false`, code 10 (Redmine #443 journal 22592).
     pub(super) fn interrupted(&self) -> FailedInput {
         FailedInput {
@@ -1189,7 +1189,7 @@ impl GrantedExecution {
     /// Receive and verify complete SBC1/EAI1 into the retained private
     /// `file`, returning the stream with the result.
     ///
-    /// The input transfer is recorded as TME1 `input`: it started when the
+    /// The input transfer is recorded as TME2 `input`: it started when the
     /// complete SPX1 frame was read, its deadline is the ELM1 ID 16 window
     /// from then, and it finished when the final chunk and the whole-payload
     /// digest verified, or when the input failed. A failed input's final
@@ -1352,7 +1352,7 @@ impl AdmittedProviderExecution {
         &self.grant
     }
 
-    /// TME1 `input`: the complete input transfer; `None` if the clock could
+    /// TME2 `input`: the complete input transfer; `None` if the clock could
     /// not report when it finished.
     #[must_use]
     pub const fn transfer(&self) -> Option<TransferRecord> {
@@ -2759,8 +2759,6 @@ mod tests {
         ))?;
         let completed = source.spx_completed;
         let prepared = ok(admit(source, &ledger, &installation))?;
-        // T6: TME1 `input.start` is the reader's sample, and the enforced
-        // deadline is the ELM1 ID 16 window from the SPX1-completion instant.
         assert_eq!(prepared.execution.window.start, 1_234);
         assert_eq!(
             prepared.execution.input_deadline,

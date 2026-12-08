@@ -32,6 +32,7 @@ pub(crate) fn require_held(state: TerminalHelperState) -> TestResult<VerifiedTer
 
 #[derive(Default)]
 struct Manager {
+    unit_path: &'static str,
     escalation: Arc<Escalation>,
     subscribed: Arc<AtomicBool>,
     main_kill_attempted: Arc<Notify>,
@@ -47,6 +48,15 @@ struct Manager {
     fail_unpin: Arc<AtomicBool>,
 }
 
+impl Manager {
+    fn with_unit_path(unit_path: &'static str) -> Self {
+        Self {
+            unit_path,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct Escalation {
     requested: Notify,
@@ -57,6 +67,12 @@ struct Escalation {
 impl Manager {
     fn subscribe(&self) {
         self.subscribed.store(true, Ordering::Release);
+    }
+
+    fn get_unit(&self, name: &str) -> fdo::Result<OwnedObjectPath> {
+        require_attempt(name)?;
+        OwnedObjectPath::try_from(self.unit_path)
+            .map_err(|error| fdo::Error::Failed(error.to_string()))
     }
 
     async fn stop_unit(&self, name: &str, mode: &str) -> fdo::Result<OwnedObjectPath> {
@@ -624,10 +640,6 @@ impl FixtureProcesses {
         self.control_pid.store(0, Ordering::Release);
     }
 
-    pub(crate) fn control_pid_reads(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.control_pid_reads)
-    }
-
     pub(crate) fn control_pid_gate(&self) -> Arc<ControlPidGate> {
         Arc::clone(&self.control_pid_gate)
     }
@@ -754,7 +766,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let control_pid_reads = Arc::new(AtomicUsize::new(0));
     let control_pid_gate = Arc::new(ControlPidGate::default());
     let result_gate = Arc::new(SettledResultGate::new());
-    let peer = Manager::default();
+    let peer = Manager::with_unit_path(UNIT);
     let escalation = Arc::clone(&peer.escalation);
     let subscribed = Arc::clone(&peer.subscribed);
     let main_kill_attempted = Arc::clone(&peer.main_kill_attempted);

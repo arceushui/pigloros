@@ -149,8 +149,15 @@ impl RetainedResponse {
         Ok(assemble(
             signer,
             admitted,
-            (&admitted_grant, &self.grant),
-            (records, Box::new(qualification), self.sent.clone()),
+            ResponseGrants {
+                admitted: &admitted_grant,
+                issued: &self.grant,
+            },
+            ResponseAssembly {
+                records,
+                qualification: Box::new(qualification),
+                sent: self.sent.clone(),
+            },
             self.chain.clone(),
             None,
         )?)
@@ -183,6 +190,18 @@ struct Sent {
     release: Option<ExecutionRelease>,
     transcripts: Vec<[u8; 32]>,
     output: Option<PayloadDescriptor>,
+}
+
+#[derive(Clone, Copy)]
+struct ResponseGrants<'a> {
+    admitted: &'a AdmissionGrant,
+    issued: &'a IssuedGrant,
+}
+
+struct ResponseAssembly {
+    records: AttemptRecords,
+    qualification: Box<VerifiedQualification>,
+    sent: Sent,
 }
 
 impl Sent {
@@ -387,12 +406,12 @@ fn chain<R: RuntimeAttestationSigner>(
 }
 
 /// SPR1's authority: AGR1's, with the admitted provider binary digest.
-fn receipt_authority(grant: &AdmissionGrant, issued: &IssuedGrant) -> ReceiptAuthority {
-    let admitted = &grant.authority;
+fn receipt_authority(grants: ResponseGrants<'_>) -> ReceiptAuthority {
+    let admitted = &grants.admitted.authority;
     ReceiptAuthority {
-        agr1_digest: grant.grant_digest(),
+        agr1_digest: grants.admitted.grant_digest(),
         spm1_digest: admitted.spm1_digest,
-        provider_binary_digest: issued.provider_binary_digest(),
+        provider_binary_digest: grants.issued.provider_binary_digest(),
         lps1_digest: admitted.lps1_digest,
         sim1_digest: admitted.sim1_digest,
         apt1_digest: admitted.apt1_digest,
@@ -404,15 +423,15 @@ fn receipt_authority(grant: &AdmissionGrant, issued: &IssuedGrant) -> ReceiptAut
 /// The SPR1 body: the grant's authority and epochs, the evidence digests
 /// (ordinals 19 to 22) and the final SAU1 (R9 §4.7 step 8).
 fn receipt_fields(
-    grant: &AdmissionGrant,
-    issued: &IssuedGrant,
+    grants: ResponseGrants<'_>,
     records: &AttemptRecords,
     sent: &Sent,
     sau1_digest: [u8; 32],
 ) -> SandboxProviderReceiptFields {
+    let grant = grants.admitted;
     SandboxProviderReceiptFields {
         attempt_id: grant.attempt_id,
-        authority: receipt_authority(grant, issued),
+        authority: receipt_authority(grants),
         trust_epoch: grant.trust_epoch,
         revocation_epoch: grant.revocation_epoch,
         policy_epoch: grant.policy_epoch,
@@ -423,7 +442,7 @@ fn receipt_fields(
         release1_digest: sent.release_digest(),
         requested_configuration_evidence: records.requested().digest(),
         kernel_observation_evidence: records.observed().digest(),
-        negative_probe_evidence: issued.negative_probe_evidence(),
+        negative_probe_evidence: grants.issued.negative_probe_evidence(),
         termination_evidence: records.termination().digest(),
         sau1_digest,
         runtime_attestation_key_id: grant.runtime_attestation_key_id.clone(),
@@ -500,8 +519,7 @@ fn events_after(
 fn sign_receipt<R: RuntimeAttestationSigner>(
     signer: &R,
     admitted: AdmittedRuntimeKey<'_>,
-    grant: &AdmissionGrant,
-    issued: &IssuedGrant,
+    grants: ResponseGrants<'_>,
     records: &AttemptRecords,
     sent: &Sent,
     sau1: [u8; 32],
@@ -509,7 +527,7 @@ fn sign_receipt<R: RuntimeAttestationSigner>(
     signed(
         signer,
         admitted,
-        SandboxProviderReceipt::self_digested(receipt_fields(grant, issued, records, sent, sau1)),
+        SandboxProviderReceipt::self_digested(receipt_fields(grants, records, sent, sau1)),
         SandboxProviderReceipt::new,
     )
 }
@@ -538,11 +556,12 @@ fn sign_result<R: RuntimeAttestationSigner>(
 fn sign_records<R: RuntimeAttestationSigner>(
     signer: &R,
     admitted: AdmittedRuntimeKey<'_>,
-    (grant, issued): (&AdmissionGrant, &IssuedGrant),
+    grants: ResponseGrants<'_>,
     records: &AttemptRecords,
     sent: &Sent,
     prefix: Vec<SandboxAuditRecord>,
 ) -> Result<Signed, RuntimeSignerError> {
+    let grant = grants.admitted;
     let link = Link::after(&prefix);
     Events::new(events_after(&prefix, records, grant, sent))
         .ok_or(RuntimeSignerError::Protocol(
@@ -551,7 +570,7 @@ fn sign_records<R: RuntimeAttestationSigner>(
         .and_then(|events| chain(signer, admitted, grant.attempt_id, link, events))
         .and_then(|(appended, sau1)| {
             let chain = [prefix, appended].concat();
-            sign_receipt(signer, admitted, grant, issued, records, sent, sau1)
+            sign_receipt(signer, admitted, grants, records, sent, sau1)
                 .map(|receipt| (chain, receipt))
         })
         .and_then(|(chain, receipt)| {
@@ -588,23 +607,29 @@ fn retained_output(
 fn assemble<R: RuntimeAttestationSigner>(
     signer: &R,
     admitted: AdmittedRuntimeKey<'_>,
-    (grant, issued): (&AdmissionGrant, &IssuedGrant),
-    (records, qualification, sent): (AttemptRecords, Box<VerifiedQualification>, Sent),
+    grants: ResponseGrants<'_>,
+    assembly: ResponseAssembly,
     prefix: Vec<SandboxAuditRecord>,
     output: Option<ReleasedOutput>,
 ) -> Result<RetainedResponse, RuntimeSignerError> {
-    let (chain, receipt, result) =
-        sign_records(signer, admitted, (grant, issued), &records, &sent, prefix)?;
-    retained_output(output, grant, &result)
+    let (chain, receipt, result) = sign_records(
+        signer,
+        admitted,
+        grants,
+        &assembly.records,
+        &assembly.sent,
+        prefix,
+    )?;
+    retained_output(output, grants.admitted, &result)
         .and_then(|output| {
-            encoded(&chain, &receipt, &result, sent.release.as_ref())
+            encoded(&chain, &receipt, &result, assembly.sent.release.as_ref())
                 .map(|encoded| (encoded, output))
         })
         .map(|(encoded, output)| RetainedResponse {
-            grant: issued.clone(),
-            records,
-            qualification,
-            sent,
+            grant: grants.issued.clone(),
+            records: assembly.records,
+            qualification: assembly.qualification,
+            sent: assembly.sent,
             chain,
             encoded,
             output,
@@ -650,8 +675,15 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         Ok(assemble(
             signer,
             admitted,
-            (&admitted_grant, &grant),
-            (records, Box::new(qualification), sent),
+            ResponseGrants {
+                admitted: &admitted_grant,
+                issued: &grant,
+            },
+            ResponseAssembly {
+                records,
+                qualification: Box::new(qualification),
+                sent,
+            },
             Vec::new(),
             released(self.into_parts().0),
         )?)

@@ -218,16 +218,16 @@ pub enum GrantFailure<E = Infallible> {
 /// an oversized or a second reservation cannot be expressed here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum OutputReservationRefused {
-    /// The aggregate staging ledger is full (TME1 `launch-failure` 3).
+    /// The aggregate staging ledger is full (TME2 `launch-failure` 3).
     #[error("staging aggregate cap would be exceeded")]
     AggregateExceeded,
-    /// The ledger was closed after a cleanup failure (TME1 `launch-failure`
+    /// The ledger was closed after a cleanup failure (TME2 `launch-failure`
     /// 5, quarantine).
     #[error("staging admission is closed after a cleanup failure")]
     AdmissionClosed,
 }
 
-/// TME1 `launch-failure` of a refused output reservation (ADR-069 R10 §4.7):
+/// TME2 `launch-failure` of a refused output reservation (ADR-069 R10 §4.7):
 /// a full aggregate ledger is 3, a ledger closed after a cleanup failure 5.
 impl From<OutputReservationRefused> for LaunchFailure {
     fn from(refused: OutputReservationRefused) -> Self {
@@ -317,7 +317,7 @@ impl IssuedGrant {
         self.digest
     }
 
-    /// TME1 `admission`: the live attempts (ELM1 ID 13), including this one,
+    /// TME2 `admission`: the live attempts (ELM1 ID 13), including this one,
     /// and the incomplete inputs (ID 14) when AGR1 was issued.
     #[must_use]
     pub const fn admission(&self) -> AdmissionLedger {
@@ -325,7 +325,7 @@ impl IssuedGrant {
     }
 
     /// When AGR1 was completely written, in `CLOCK_MONOTONIC` nanoseconds;
-    /// `None` if the clock could not report it, which TME1 records as
+    /// `None` if the clock could not report it, which TME2 records as
     /// missing evidence.
     #[must_use]
     pub const fn issued_at(&self) -> Option<u64> {
@@ -425,7 +425,7 @@ impl FailedInput {
         &self.grant
     }
 
-    /// TME1 `input`: the transfer as far as it got; `None` if the clock
+    /// TME2 `input`: the transfer as far as it got; `None` if the clock
     /// could not report when it finished.
     #[must_use]
     pub const fn transfer(&self) -> Option<TransferRecord> {
