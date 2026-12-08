@@ -259,6 +259,25 @@ fn cancel_sends_the_exact_scq1_and_authenticates_the_scy1() -> TestResult {
 }
 
 #[test]
+fn a_plain_cancel_accepts_an_acknowledgement_before_the_scy1() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (request, bytes) = fixture
+        .provider
+        .cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
+    let server = provider_frames(
+        vec![sca1(&fixture, (ATTEMPT, AGR1))?, scy1(&fixture)?],
+        None,
+    )?;
+    let verified =
+        server
+            .transport
+            .cancel(&fixture.provider, &request, &bytes, Some(SPY1), TIMEOUT)?;
+    assert_eq!(verified.check(), TerminalEvidenceCheck::Compared);
+    join(server)?;
+    Ok(())
+}
+
+#[test]
 fn each_authenticated_spe1_code_maps_to_its_refusal() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
     let (request, bytes) =

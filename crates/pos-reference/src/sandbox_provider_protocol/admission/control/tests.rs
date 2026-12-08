@@ -274,6 +274,30 @@ fn cancel_recorded_authentication_accepts_only_the_signed_acknowledgement_of_the
 }
 
 #[test]
+fn cancel_recorded_validation_refuses_an_altered_request_or_record_digest() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (request, _) = fixture
+        .provider
+        .cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
+    let signed = sca1(&fixture, (REQUEST_ID, ATTEMPT, AGR1), key_id(&fixture))?;
+    let recorded = SandboxCancelRecorded::from_canonical_cbor(&signed)?;
+    recorded.validate_for_request(&request)?;
+    let mut altered_request = request.clone();
+    altered_request.request_digest[0] ^= 1;
+    assert_eq!(
+        recorded.validate_for_request(&altered_request),
+        Err(SandboxProviderProtocolError::DigestMismatch)
+    );
+    let mut altered_record = recorded;
+    altered_record.response_digest[0] ^= 1;
+    assert_eq!(
+        altered_record.validate_for_request(&request),
+        Err(SandboxProviderProtocolError::DigestMismatch)
+    );
+    Ok(())
+}
+
+#[test]
 fn reconcile_recomputes_the_tuple_when_the_selector_accepted_the_terminal() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
     let provider = &fixture.provider;

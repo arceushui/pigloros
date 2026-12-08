@@ -2015,6 +2015,18 @@ fn cancel_recorded_round_trips_and_binds_the_request() -> TestResult {
     let independent_recorded = independent::SandboxCancelRecorded::from_canonical_cbor(&bytes)?;
     independent_recorded.verify_signature(&key.verifying_key())?;
     independent_recorded.validate_for_request(&independent_cancel)?;
+    let mut altered_cancel = cancel.clone();
+    altered_cancel.request_digest[0] ^= 1;
+    assert_eq!(
+        recorded.validate_for_request(&altered_cancel),
+        Err(SandboxContractErrorV1::DigestMismatch)
+    );
+    let mut altered_recorded = recorded.clone();
+    altered_recorded.response_digest[0] ^= 1;
+    assert_eq!(
+        altered_recorded.validate_for_request(&cancel),
+        Err(SandboxContractErrorV1::DigestMismatch)
+    );
     for foreign in [
         SandboxCancelRecordedV1 {
             request_id: [9; 16],
