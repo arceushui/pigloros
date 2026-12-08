@@ -53,8 +53,10 @@ pub(super) fn execute(
 /// Cancel as soon as the provider knows the attempt, before it can have released the adapter.
 ///
 /// The exchange holds its input back once the grant is authenticated and reads it only after the
-/// cancellation request is written to the provider. The provider records a cancellation of an attempt that awaits its
-/// input or has not started its run, and ends it without a release.
+/// cancellation request is written to the provider. The provider records a cancellation of an
+/// attempt that awaits its input or has not started its run, and ends it without a release.
+/// Provider-side handling of the cancellation and the input is still concurrent; the judge's
+/// `release1` absence check reports a lost race.
 pub(super) fn execute_before_release(
     client: &(impl GuestExchange + Sync),
     admitted: &AdmittedSandboxProvider,
