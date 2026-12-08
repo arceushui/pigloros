@@ -502,8 +502,11 @@ to the TRX1 `export_id`.
   is a withheld row that keeps only its position, and a Fork descendant of another owner has its
   owner field closed. The wall time of an unsigned Event is not exported; a signed Event carries
   the signing context its signature covers. A withheld row has no hash, so the store's chain
-  cannot be re-verified across it. Until the store can enumerate a subject's revisions, an
-  `include` of `revisions` is `409 incompatible-profile`.
+  cannot be re-verified across it. An `include` of `revisions` pins every Preference and
+  `OptionSpec` revision of the acting subject, erased ones included, in key order: a stored
+  revision is an `EXR1` member with its content, an erased one a member that keeps only the
+  revision's identity and subject and is `structural-only`, so an export that lists an erased
+  revision never claims `exact`. No other subject's revision is listed.
 - **Admission.** A malformed body, an `external_copy_acknowledged` that is not `true`, an
   `include` outside `events` and `revisions` and a missing or malformed `Idempotency-Key` are
   `400 invalid-request` before the decision; any `schema_version` number but the integer 1 is
