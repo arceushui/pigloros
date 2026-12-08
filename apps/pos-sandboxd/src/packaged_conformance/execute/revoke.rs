@@ -2,10 +2,12 @@
 
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pos_reference::provider_admission::test_support::ProviderRevocation;
-use pos_reference::provider_transport::guest::{GuestExchange, GuestExecution};
+use pos_reference::provider_transport::guest::{
+    GuestExchange, GuestExecution, GuestRevocationError,
+};
 use pos_reference::sandbox_provider_protocol::{SandboxProviderResult, SandboxTerminalOutcome};
 use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
 
@@ -14,6 +16,8 @@ use super::{refused, released, ConformanceError};
 use crate::{MainProcess, TransientServiceUnitName};
 
 const REVOCATION_WINDOW: Duration = Duration::from_secs(30);
+const EXCHANGE_WINDOW: Duration = Duration::from_secs(5);
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 /// Deliver the acknowledged successor revocation snapshot to the provider's control socket
 /// while the released attempt runs, and send no cancellation.
@@ -42,15 +46,39 @@ fn revoke_provider(
     attempt_id: [u8; 16],
 ) -> Result<(), ConformanceError> {
     let revocation = ProviderRevocation::of_provider(admitted, &[attempt_id]).map_err(refused)?;
-    let cancelled = client
-        .revoke(admitted.provider(), &revocation, REVOCATION_WINDOW)
-        .map_err(refused)?;
+    let cancelled =
+        revoke_until(client, (admitted, &revocation), REVOCATION_WINDOW).map_err(refused)?;
     if cancelled == [attempt_id] {
         Ok(())
     } else {
         Err(refused(
             "the acknowledgement does not report the running attempt cancelled",
         ))
+    }
+}
+
+/// Send the one revocation until the provider acknowledges it or `window` passes.
+///
+/// The provider bounds a control exchange, and a live attempt takes longer than that to cancel
+/// and clean up. An exchange that ends unanswered has still fenced the provider and cancelled
+/// the attempt, so the identical revocation is resent until it is answered.
+fn revoke_until(
+    client: &impl GuestExchange,
+    (admitted, revocation): (&AdmittedSelectorProvider, &ProviderRevocation),
+    window: Duration,
+) -> Result<Vec<[u8; 16]>, GuestRevocationError> {
+    let deadline = Instant::now() + window;
+    loop {
+        match client.revoke(admitted.provider(), revocation, EXCHANGE_WINDOW) {
+            Err(GuestRevocationError::Unreachable(_))
+                if deadline
+                    .checked_duration_since(Instant::now())
+                    .is_some_and(|left| !left.is_zero()) =>
+            {
+                std::thread::sleep(RETRY_PAUSE);
+            }
+            answered => return answered,
+        }
     }
 }
 
@@ -71,7 +99,7 @@ fn bound(execution: &GuestExecution, attempt_id: [u8; 16]) -> Result<(), Conform
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use pos_reference::provider_transport::guest::GuestRevocationError;
+    use pos_reference::provider_transport::guest::{GuestRevocationError, GuestWaitError};
     use pos_reference::sandbox_provider_protocol::SandboxCancellationResult;
 
     use super::super::cancel::tests::{answering, cancelled, granting, Cancelled, TestResult};
@@ -155,6 +183,41 @@ mod tests {
                 Some(format!("the provider exchange could not be set up: {text}"))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unanswered_revocation_is_resent_until_it_is_acknowledged_or_the_window_passes(
+    ) -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let unreachable = GuestRevocationError::Unreachable(
+            pos_reference::selector::SelectorBoundaryError::SelectorUnavailable,
+        );
+        let revocation = ProviderRevocation::of_provider(&case.selector, &[ended.attempt])
+            .map_err(|error| error.to_string())?;
+        let sent = Arc::new(Mutex::new(0_usize));
+        let counting = |answers: Vec<Result<Vec<[u8; 16]>, GuestRevocationError>>| {
+            let (sent, answers) = (Arc::clone(&sent), Mutex::new(answers));
+            FakeExchange::running(|_, _| Err(GuestWaitError::Refused(None))).revoking(move |_| {
+                sent.lock().map(|mut sent| *sent += 1).ok();
+                answers
+                    .lock()
+                    .map_or(Err(GuestRevocationError::Rejected), |mut answers| {
+                        answers.remove(0)
+                    })
+            })
+        };
+        let pair = (&case.selector, &revocation);
+        let fake = counting(vec![Err(unreachable.clone()), Ok(vec![ended.attempt])]);
+        let answered = revoke_until(&fake, pair, Duration::from_secs(5));
+        assert_eq!(answered, Ok(vec![ended.attempt]));
+        assert_eq!(sent.lock().map(|sent| *sent).ok(), Some(2));
+        let fake = counting(vec![Err(unreachable.clone())]);
+        assert_eq!(revoke_until(&fake, pair, Duration::ZERO), Err(unreachable));
+        let fake = counting(vec![Err(GuestRevocationError::Rejected)]);
+        let rejected = revoke_until(&fake, pair, Duration::from_secs(5));
+        assert_eq!(rejected, Err(GuestRevocationError::Rejected));
         Ok(())
     }
 

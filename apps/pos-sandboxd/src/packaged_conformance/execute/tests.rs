@@ -1215,9 +1215,10 @@ pub(super) mod fake_exchange {
             sent: impl FnOnce(),
         ) -> Result<AuthenticatedCancellation, GuestControlError> {
             (self.written)();
-            if self.reports_sent {
-                sent();
-            }
+            self.reports_sent
+                .then_some(sent)
+                .into_iter()
+                .for_each(|sent| sent());
             (self.cancel)(request)
         }
 

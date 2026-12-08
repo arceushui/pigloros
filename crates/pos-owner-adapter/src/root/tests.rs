@@ -372,3 +372,5 @@ fn the_registrar_registers_the_owner_identity_once_per_key_and_epoch() -> TestRe
     root.close()?;
     Ok(())
 }
+
+mod signing_key;
