@@ -127,7 +127,7 @@ fn fixture_with_role<S: EventStore>(
     let key = subject_key(SUBJECT, 1, 0x10)?;
     let mut registry = KeyRegistryStateV1::new();
     for (identity, material) in [(owner_identity, &owner), (gateway_identity, &gateway)] {
-        registry.register_key(KeyRegistrationV1::new(
+        registry.register_key_for_fixture(KeyRegistrationV1::new(
             identity,
             material.material_digest(),
             Some(material.public_verification_key()),

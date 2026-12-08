@@ -234,7 +234,8 @@ impl From<KeyRegistryErrorV1> for ForkManifestPublicationErrorV1 {
             | KeyRegistryErrorV1::MaterialDigestMismatch
             | KeyRegistryErrorV1::DestructionAuthorizationMismatch
             | KeyRegistryErrorV1::DestructionNotPending
-            | KeyRegistryErrorV1::DeletionReceiptMismatch => Self::RegistryUnavailable,
+            | KeyRegistryErrorV1::DeletionReceiptMismatch
+            | KeyRegistryErrorV1::ReservedOwnerId => Self::RegistryUnavailable,
         }
     }
 }
