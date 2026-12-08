@@ -283,7 +283,7 @@ fn every_refusal_answers_its_problem() {
     let quota = Failure::QuotaExceeded {
         retry_after: Duration::from_millis(36_200),
     };
-    let cases: [(Failure, u16, &str, bool, Option<&str>); 16] = [
+    let cases: [(Failure, u16, &str, bool, Option<&str>); 15] = [
         (
             Failure::Gateway(GatewayError::AuthorizationUnavailable),
             401,
@@ -319,13 +319,6 @@ fn every_refusal_answers_its_problem() {
             None,
         ),
         (Failure::MemberDeleted, 403, "deleted", false, None),
-        (
-            Failure::RevisionsUnavailable,
-            409,
-            "incompatible-profile",
-            false,
-            None,
-        ),
         (Failure::Internal, 500, INTERNAL, false, None),
         (
             Failure::Store(CoreError::ErasureContainmentUnavailable),
@@ -1125,10 +1118,7 @@ async fn a_create_request_outside_the_contract_is_refused() {
         (StatusCode::CONFLICT, json!("idempotency-conflict"))
     );
     let revisions = create(&served.app, "k-2", &request_of(&json!(["revisions"]))).await;
-    assert_eq!(
-        (revisions.status, revisions.code()),
-        (StatusCode::CONFLICT, json!("incompatible-profile"))
-    );
+    assert_eq!(revisions.status, StatusCode::ACCEPTED);
     finish(&served).await;
     drop(served);
 }
