@@ -3359,6 +3359,46 @@ mod cases {
             Ok(())
         }
 
+        /// A cancellation that took effect keeps its ledger entry when its
+        /// answer is refused afterwards, and an exact repeat is answered by
+        /// the same refusal, never as exhausted or conflicting.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancellation_refused_at_bind_keeps_its_entry() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let before = runtime.lifecycle.control_entries([1; 16]);
+            let cancel = cancel_with(1, 0x61);
+            let cancelling = runtime.lifecycle.cancel_and_bind(
+                &cancel,
+                Instant::now() + Duration::from_millis(50),
+                Duration::from_secs(5),
+                || {},
+            );
+            let settle = async {
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                runtime
+                    .lifecycle
+                    .record_failed(&FakeFailed(1))
+                    .map(|_: EndedAttempt<()>| ())
+            };
+            let (bound, ended) = tokio::join!(cancelling, settle);
+            ended?;
+            assert!(matches!(bound, Err(AttemptLifecycleError::ResponsePending)));
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            let repeated = runtime
+                .lifecycle
+                .cancel_and_bind(&cancel, Instant::now(), Duration::ZERO, || {})
+                .await;
+            assert!(matches!(
+                repeated,
+                Err(AttemptLifecycleError::ResponsePending)
+            ));
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            Ok(())
+        }
+
         /// Two cancellations that share a request ID but not their bytes:
         /// only the first reports itself recorded, the other conflicts.
         #[tokio::test(start_paused = true)]

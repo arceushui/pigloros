@@ -5,9 +5,10 @@
 //! lock: a recorded request ID with other bytes is `RequestConflict` (SPE1
 //! `16`); an attempt that is unknown, only claimed, or held under another
 //! AGR1 is unknown (`15`); and a further distinct request ID once the
-//! attempt holds four entries is `ControlRequestsExhausted` (`12`). Only an
-//! SCY1 or SRY1 answer, or a cancellation that took effect on a live attempt,
-//! adds an entry, so no refusal can exhaust them. An
+//! attempt holds four entries is `ControlRequestsExhausted` (`12`). An SCY1
+//! or SRY1 answer adds an entry, and so does a cancellation that took effect
+//! on a live attempt; that entry stays even if its answer is later refused,
+//! so four such cancellations with fresh request IDs exhaust the attempt. An
 //! exact repeat of a recorded request is answered from the current state.
 //!
 //! A cancellation records itself on an attempt awaiting its input, fences
@@ -296,7 +297,8 @@ impl<I> AttemptLifecycle<I> {
 
     /// The retained signed response that the SCY1 answering `request` binds
     /// (R15 §3.6 item 2(a)), marked delivered under the attempts lock, so no
-    /// re-issue replaces it; the request is then recorded in the ledger.
+    /// re-issue replaces it; the request is then recorded in the ledger,
+    /// unless the cancellation already recorded it.
     ///
     /// The wait holds no lock. While the attempt is active it waits until
     /// the attempt ended, which happens within the run's own deadlines; then
