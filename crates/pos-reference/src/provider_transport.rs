@@ -752,8 +752,13 @@ impl ProviderTransport {
                 Deadline::new(timeout).map(|deadline| (request, bytes, deadline))
             })
             .and_then(|(request, bytes, deadline)| {
-                self.exchange_on_execute_socket(&bytes, &deadline, |_| Ok(()))
-                    .map(|exchanged| (request, exchanged))
+                self.exchange_on_execute_socket(
+                    &bytes,
+                    &deadline,
+                    |_| Ok(()),
+                    |_| Ok::<_, SelectorBoundaryError>(false),
+                )
+                .map(|exchanged| (request, exchanged))
             })
             .and_then(|(request, (response, process))| {
                 admitted
@@ -764,15 +769,18 @@ impl ProviderTransport {
             .and_then(|process| self.bind_admitted_process(process))
     }
 
-    /// One request frame, write EOF, one response frame and read EOF on the
+    /// One request frame, write EOF, the answer frames and read EOF on the
     /// execute socket. `check` sees the connected provider process before any
-    /// byte is written.
-    fn exchange_on_execute_socket(
+    /// byte is written. Each frame read is first shown to `interim`: one it
+    /// consumes is an interim record and the next frame is read; the first
+    /// one it declines is the answer.
+    fn exchange_on_execute_socket<E: From<SelectorBoundaryError>>(
         &self,
         request: &[u8],
         deadline: &Deadline,
         check: impl FnOnce(ProviderProcessIdentity) -> Result<(), SelectorBoundaryError>,
-    ) -> Result<(Vec<u8>, ProviderProcessIdentity), SelectorBoundaryError> {
+        mut interim: impl FnMut(&[u8]) -> Result<bool, E>,
+    ) -> Result<(Vec<u8>, ProviderProcessIdentity), E> {
         connect_before_deadline(&self.execute_endpoint, deadline)
             .and_then(|connected| check(connected.process).map(|()| connected))
             .and_then(|mut connected| {
@@ -787,15 +795,14 @@ impl ProviderTransport {
                     .map_err(selector_unavailable)
                     .map(|()| connected)
             })
+            .map_err(E::from)
             .and_then(|mut connected| {
-                read_frame(&mut connected.stream, deadline)
-                    .map_err(selector_unavailable)
-                    .and_then(|response| response.ok_or(SelectorBoundaryError::SelectorUnavailable))
+                read_answer(&mut connected.stream, deadline, &mut interim)
                     .map(|response| (response, connected))
             })
             .and_then(|(response, mut connected)| {
                 ensure_eof(&mut connected.stream, deadline)
-                    .map_err(selector_unavailable)
+                    .map_err(|failure| E::from(selector_unavailable(failure)))
                     .map(|()| (response, connected.process))
             })
     }
@@ -1616,6 +1623,24 @@ fn read_frame(
 ) -> Result<Option<Vec<u8>>, ReceiveFailure> {
     control_framing::read_frame(&mut DeadlineStream { stream, deadline }, CONTROL_LIMIT)
         .map_err(frame_receive_failure)
+}
+
+/// Frames of one answer: each one `interim` consumes is skipped, the first
+/// one it declines is the answer.
+fn read_answer<E: From<SelectorBoundaryError>>(
+    stream: &mut UnixStream,
+    deadline: &Deadline,
+    interim: &mut impl FnMut(&[u8]) -> Result<bool, E>,
+) -> Result<Vec<u8>, E> {
+    loop {
+        let frame = read_frame(stream, deadline)
+            .map_err(selector_unavailable)
+            .and_then(|frame| frame.ok_or(SelectorBoundaryError::SelectorUnavailable))
+            .map_err(E::from)?;
+        if !interim(&frame)? {
+            return Ok(frame);
+        }
+    }
 }
 
 fn ensure_eof(stream: &mut UnixStream, deadline: &Deadline) -> Result<(), ReceiveFailure> {

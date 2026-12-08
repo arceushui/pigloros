@@ -6,8 +6,8 @@ use pos_conformance::{
     AdmissionAuthorityV1, AdmissionGrantV1, ExecutionModeV1, LaunchPolicyV1, NetworkCapabilityV1,
     NetworkExchangePlanV1, PartitionDescriptorV1, PartitionRoleV1, PayloadDescriptorV1,
     PayloadDirectionV1, PayloadStreamValidatorV1, Pkcs7ProofV1, ProviderCapabilityV1,
-    ReceiptAuthorityV1, RequestAuthorityV1, SandboxArchitectureV1, SandboxCancelRequestV1,
-    SandboxCancelResponseV1, SandboxCancelResultV1, SandboxContractErrorV1,
+    ReceiptAuthorityV1, RequestAuthorityV1, SandboxArchitectureV1, SandboxCancelRecordedV1,
+    SandboxCancelRequestV1, SandboxCancelResponseV1, SandboxCancelResultV1, SandboxContractErrorV1,
     SandboxDescribeRequestV1, SandboxDescribeResponseV1, SandboxExecuteRequestV1, SandboxLimitV1,
     SandboxLocalErrorCodeV1, SandboxLocalErrorPhaseV1, SandboxLocalErrorV1, SandboxPayloadChunkV1,
     SandboxProviderErrorCodeV1, SandboxProviderErrorV1, SandboxProviderManifestV1,
@@ -1981,6 +1981,60 @@ fn cancel_operation_round_trips_and_binds_response() -> TestResult {
     independent_cancelled.verify_signature(&key.verifying_key())?;
     independent_cancelled.validate_for_request(&independent_cancel)?;
     verify_and_materialize_vector("scy1", &response_bytes)?;
+    Ok(())
+}
+
+#[test]
+fn cancel_recorded_round_trips_and_binds_the_request() -> TestResult {
+    let key = signing_key();
+    let cancel = SandboxCancelRequestV1 {
+        authority: operation_authority(),
+        attempt_id: [8; 16],
+        agr1_digest: digest(9),
+        request_digest: [0; 32],
+    }
+    .seal()?;
+    let independent_cancel =
+        independent::SandboxCancelRequest::from_canonical_cbor(&cancel.to_canonical_cbor()?)?;
+    let recorded = SandboxCancelRecordedV1 {
+        request_id: cancel.authority.request_id,
+        attempt_id: cancel.attempt_id,
+        agr1_digest: cancel.agr1_digest,
+        runtime_attestation_key_id: "runtime-key".to_owned(),
+        response_digest: [0; 32],
+        signature: [0; 64],
+    }
+    .sign(&key)?;
+    let bytes = recorded.to_canonical_cbor()?;
+    recorded.validate_for_request(&cancel)?;
+    recorded.verify_signature(&key.verifying_key())?;
+    assert_eq!(
+        SandboxCancelRecordedV1::from_canonical_cbor(&bytes)?,
+        recorded
+    );
+    let independent_recorded = independent::SandboxCancelRecorded::from_canonical_cbor(&bytes)?;
+    independent_recorded.verify_signature(&key.verifying_key())?;
+    independent_recorded.validate_for_request(&independent_cancel)?;
+    for foreign in [
+        SandboxCancelRecordedV1 {
+            request_id: [9; 16],
+            ..recorded.clone()
+        },
+        SandboxCancelRecordedV1 {
+            attempt_id: [9; 16],
+            ..recorded.clone()
+        },
+        SandboxCancelRecordedV1 {
+            agr1_digest: digest(10),
+            ..recorded
+        },
+    ] {
+        assert_eq!(
+            foreign.sign(&key)?.validate_for_request(&cancel),
+            Err(SandboxContractErrorV1::InconsistentFields)
+        );
+    }
+    verify_and_materialize_vector("sca1", &bytes)?;
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use super::codec::{
     signed, text_value, uint, uint_value, valid_key_id, validate_magic, verify_digest,
     verify_signature, MAX_SAFE_DETAIL_BYTES,
 };
-use super::{SandboxProviderProtocolError, Scy1, Sdy1, SelfDigested, Sry1, Verified};
+use super::{SandboxProviderProtocolError, Sca1, Scy1, Sdy1, SelfDigested, Sry1, Verified};
 
 /// Closed Sandbox Provider operation identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -369,6 +369,30 @@ pub struct SandboxCancelResponse {
     pub attempt_id: [u8; 16],
     pub result: SandboxCancellationResult,
     pub terminal_spy1_digest: [u8; 32],
+    pub runtime_attestation_key_id: String,
+    pub response_digest: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+/// The signed body of an SCA1 before its digest and signature exist.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxCancelRecordedFields {
+    /// The SCQ1 request whose cancellation was recorded.
+    pub request_id: [u8; 16],
+    /// The attempt the request named.
+    pub attempt_id: [u8; 16],
+    /// The AGR1 digest the request named.
+    pub agr1_digest: [u8; 32],
+    /// Provider runtime-attestation key ID.
+    pub runtime_attestation_key_id: String,
+}
+
+/// Signed SCA1: the provider recorded the cancellation of a live attempt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxCancelRecorded {
+    pub request_id: [u8; 16],
+    pub attempt_id: [u8; 16],
+    pub agr1_digest: [u8; 32],
     pub runtime_attestation_key_id: String,
     pub response_digest: [u8; 32],
     pub signature: [u8; 64],
@@ -893,6 +917,129 @@ impl SandboxCancelResponse {
             &request.request,
             request.attempt_id,
         )
+    }
+}
+
+signed_response_codec!(
+    SandboxCancelRecorded,
+    "SCA1",
+    6,
+    |fields: &[Value; 6], digest, signature| Ok(Self {
+        request_id: id16(&fields[2])?,
+        attempt_id: id16(&fields[3])?,
+        agr1_digest: digest32(&fields[4])?,
+        runtime_attestation_key_id: key_id(&fields[5])?,
+        response_digest: digest,
+        signature,
+    }),
+    |record: &SandboxCancelRecorded| [
+        text_value("SCA1"),
+        uint_value(1),
+        bytes_value(&record.request_id),
+        bytes_value(&record.attempt_id),
+        bytes_value(&record.agr1_digest),
+        text_value(&record.runtime_attestation_key_id),
+    ]
+);
+
+impl SandboxCancelRecorded {
+    /// Validate the fields and self-digest them: the only input the
+    /// runtime-attestation signer accepts for an SCA1 (ADR-069 R9 §5).
+    ///
+    /// # Errors
+    /// Rejects a zero identity or AGR1 digest and an invalid key ID.
+    pub fn self_digested(
+        fields: SandboxCancelRecordedFields,
+    ) -> Result<SelfDigested<Sca1>, SandboxProviderProtocolError> {
+        if fields.request_id == [0; 16]
+            || fields.attempt_id == [0; 16]
+            || fields.agr1_digest == [0; 32]
+            || !valid_key_id(&fields.runtime_attestation_key_id)
+        {
+            return Err(SandboxProviderProtocolError::FieldOutOfBounds);
+        }
+        let unsigned = [
+            text_value("SCA1"),
+            uint_value(1),
+            bytes_value(&fields.request_id),
+            bytes_value(&fields.attempt_id),
+            bytes_value(&fields.agr1_digest),
+            text_value(&fields.runtime_attestation_key_id),
+        ];
+        record_digest("SCA1", &Value::Array(unsigned.to_vec()))
+            .map(|digest| SelfDigested::sealed(fields, digest))
+    }
+
+    /// The signed record of a signature that verified under `key`, the
+    /// admitted runtime-attestation key.
+    ///
+    /// # Errors
+    /// `SignatureInvalid` when the signature verified under another key.
+    pub fn new(
+        verified: Verified<Sca1>,
+        key: &ed25519_dalek::VerifyingKey,
+    ) -> Result<Self, SandboxProviderProtocolError> {
+        if verified.key() == key {
+            let (fields, response_digest, signature) = verified.into_parts();
+            Ok(Self {
+                request_id: fields.request_id,
+                attempt_id: fields.attempt_id,
+                agr1_digest: fields.agr1_digest,
+                runtime_attestation_key_id: fields.runtime_attestation_key_id,
+                response_digest,
+                signature,
+            })
+        } else {
+            Err(SandboxProviderProtocolError::SignatureInvalid)
+        }
+    }
+
+    /// Exact canonical SCA1 bytes.
+    ///
+    /// # Errors
+    /// Returns an encoding error if the record cannot be serialized.
+    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxProviderProtocolError> {
+        encode(&Value::Array(vec![
+            Value::Array(self.unsigned_value().to_vec()),
+            bytes_value(&self.response_digest),
+            bytes_value(&self.signature),
+        ]))
+    }
+
+    fn validate(&self, unsigned: &[Value; 6]) -> Result<(), SandboxProviderProtocolError> {
+        if self.request_id == [0; 16]
+            || self.attempt_id == [0; 16]
+            || self.agr1_digest == [0; 32]
+            || !valid_key_id(&self.runtime_attestation_key_id)
+        {
+            return Err(SandboxProviderProtocolError::FieldOutOfBounds);
+        }
+        require_signature(&self.signature)?;
+        verify_digest("SCA1", unsigned, self.response_digest)
+    }
+
+    /// Validate the exact request, attempt and AGR1 identity this record
+    /// acknowledges.
+    ///
+    /// # Errors
+    /// Returns a closed protocol error when either record is invalid or identities differ.
+    pub fn validate_for_request(
+        &self,
+        request: &SandboxCancelRequest,
+    ) -> Result<(), SandboxProviderProtocolError> {
+        request.validate()?;
+        self.validate(&self.unsigned_value())?;
+        validate_response_identity(
+            self.request_id,
+            self.attempt_id,
+            &request.request,
+            request.attempt_id,
+        )?;
+        if self.agr1_digest == request.agr1_digest {
+            Ok(())
+        } else {
+            Err(SandboxProviderProtocolError::InconsistentFields)
+        }
     }
 }
 

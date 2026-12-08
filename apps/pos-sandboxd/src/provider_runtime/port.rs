@@ -25,9 +25,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pos_reference::sandbox_provider_protocol::{
-    NetworkCaptureStore, SandboxCancelRequest, SandboxCancelResponse, SandboxCancelResponseFields,
-    SandboxExecutionMode, SandboxProviderErrorCode, SandboxReconcileRequest,
-    SandboxReconcileResponse, SandboxReconcileResponseFields,
+    NetworkCaptureStore, SandboxCancelRecorded, SandboxCancelRecordedFields, SandboxCancelRequest,
+    SandboxCancelResponse, SandboxCancelResponseFields, SandboxExecutionMode,
+    SandboxProviderErrorCode, SandboxReconcileRequest, SandboxReconcileResponse,
+    SandboxReconcileResponseFields,
 };
 use tokio::runtime::Runtime;
 
@@ -163,6 +164,24 @@ impl BarrierFactory for RuntimeBarriers {
     }
 }
 
+/// The canonical SCA1 that acknowledges the cancellation `request` made,
+/// signed under the admitted key; `None` when it cannot be built or signed.
+fn recorded_acknowledgement(
+    request: &SandboxCancelRequest,
+    (signer, key): (&KeyFileRuntimeSigner, AdmittedRuntimeKey<'_>),
+) -> Option<Vec<u8>> {
+    SandboxCancelRecorded::self_digested(SandboxCancelRecordedFields {
+        request_id: request.request.request_id,
+        attempt_id: request.attempt_id,
+        agr1_digest: request.agr1_digest,
+        runtime_attestation_key_id: signer.runtime_attestation_key_id().to_owned(),
+    })
+    .ok()
+    .and_then(|record| sign_verified(signer, key, record).ok())
+    .and_then(|verified| SandboxCancelRecorded::new(verified, key.key()).ok())
+    .and_then(|recorded| recorded.to_canonical_cbor().ok())
+}
+
 impl ExecutePort {
     /// Whether execute admission is still open on the port.
     pub(super) fn open(&self) -> bool {
@@ -202,23 +221,35 @@ impl ExecutePort {
     /// after the end when it was still active. An exact repeat is answered
     /// from the current state.
     ///
+    /// A cancellation that took effect on a live attempt first hands
+    /// `acknowledge` the signed SCA1 that says so, before any wait. It is
+    /// not called for an attempt that already ended or for a refusal.
+    ///
     /// # Errors
     /// `Some` SPE1 code: the lifecycle's refusal (see [`control_code`]).
     /// `None` when the SCY1 cannot be built or signed under the admitted
     /// key: a provider fault, which emits nothing and closes execute
     /// admission (R9 §5). The response it would have bound stays delivered:
-    /// no re-issue replaces it.
+    /// no re-issue replaces it. An SCA1 that cannot be built or signed is
+    /// the same fault: nothing is acknowledged, admission closes, and the
+    /// cancellation stays recorded.
     pub(super) fn cancel(
         &self,
         request: &SandboxCancelRequest,
         (until, interval): (Instant, Duration),
         (signer, key): (&KeyFileRuntimeSigner, AdmittedRuntimeKey<'_>),
+        acknowledge: impl FnOnce(Vec<u8>),
     ) -> Result<Vec<u8>, Option<SandboxProviderErrorCode>> {
         let (result, response) = self
             .runtime
             .block_on(
                 self.lifecycle
-                    .cancel_and_bind(request, until.into(), interval),
+                    .cancel_and_bind(request, until.into(), interval, || {
+                        match recorded_acknowledgement(request, (signer, key)) {
+                            Some(bytes) => acknowledge(bytes),
+                            None => self.close(),
+                        }
+                    }),
             )
             .map_err(|error| Some(control_code(&error)))?;
         SandboxCancelResponse::self_digested(SandboxCancelResponseFields {

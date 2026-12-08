@@ -80,6 +80,24 @@ fn scy1(
     )
 }
 
+fn sca1(
+    fixture: &TransportAdmissionFixture,
+    (request_id, attempt_id, agr1): ([u8; 16], [u8; 16], [u8; 32]),
+    key: Value,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fixture.sign_runtime_record(
+        "SCA1",
+        Value::Array(vec![
+            Value::Text("SCA1".to_owned()),
+            uint(1),
+            Value::Bytes(request_id.to_vec()),
+            Value::Bytes(attempt_id.to_vec()),
+            Value::Bytes(agr1.to_vec()),
+            key,
+        ]),
+    )
+}
+
 fn recomputed_digest() -> Result<[u8; 32], SandboxProviderProtocolError> {
     ReconciliationEvidence::new(&accepted()).map(|evidence| evidence.digest())
 }
@@ -193,6 +211,65 @@ fn cancel_authentication_accepts_only_the_signed_answer_to_the_request() -> Test
         provider.authenticate_cancel_response(&foreign_key, &request, None),
         Err(SandboxAdmissionError::ConformanceMismatch)
     );
+    Ok(())
+}
+
+#[test]
+fn cancel_recorded_authentication_accepts_only_the_signed_acknowledgement_of_the_request(
+) -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let provider = &fixture.provider;
+    let (request, _) = provider.cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
+    let signed = sca1(&fixture, (REQUEST_ID, ATTEMPT, AGR1), key_id(&fixture))?;
+    let recorded = provider.authenticate_cancel_recorded(&signed, &request)?;
+    assert_eq!(
+        (
+            recorded.request_id,
+            recorded.attempt_id,
+            recorded.agr1_digest
+        ),
+        (REQUEST_ID, ATTEMPT, AGR1)
+    );
+    let protocol = |error| Err(SandboxAdmissionError::Protocol(error));
+    assert_eq!(
+        provider
+            .authenticate_cancel_recorded(&flip_last_byte(signed), &request)
+            .map(|_| ()),
+        protocol(SandboxProviderProtocolError::SignatureInvalid)
+    );
+    assert!(provider
+        .authenticate_cancel_recorded(b"not cbor", &request)
+        .is_err());
+    for (ids, label) in [
+        ((REQUEST_ID, ATTEMPT, [99; 32]), "another AGR1"),
+        ((REQUEST_ID, [99; 16], AGR1), "another attempt"),
+        (([99; 16], ATTEMPT, AGR1), "another request"),
+    ] {
+        let foreign = sca1(&fixture, ids, key_id(&fixture))?;
+        assert_eq!(
+            provider
+                .authenticate_cancel_recorded(&foreign, &request)
+                .map(|_| ()),
+            protocol(SandboxProviderProtocolError::InconsistentFields),
+            "{label}"
+        );
+    }
+    let foreign_key = sca1(
+        &fixture,
+        (REQUEST_ID, ATTEMPT, AGR1),
+        Value::Text("foreign".to_owned()),
+    )?;
+    assert_eq!(
+        provider
+            .authenticate_cancel_recorded(&foreign_key, &request)
+            .map(|_| ()),
+        Err(SandboxAdmissionError::ConformanceMismatch)
+    );
+    // An SCY1 is not an acknowledgement.
+    let answer = scy1(&fixture, REQUEST_ID, 1, key_id(&fixture))?;
+    assert!(provider
+        .authenticate_cancel_recorded(&answer, &request)
+        .is_err());
     Ok(())
 }
 

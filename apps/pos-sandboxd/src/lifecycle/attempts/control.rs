@@ -205,13 +205,20 @@ impl<I> AttemptLifecycle<I> {
         &self,
         request: &SandboxCancelRequest,
     ) -> Result<SandboxCancellationResult, AttemptLifecycleError> {
-        self.cancelled(request).await.map(|(result, _)| result)
+        self.cancelled(request, || {})
+            .await
+            .map(|(result, _)| result)
     }
 
     /// [`Self::cancel`], then [`Self::bind_cancel`]: the SCY1 result and the
     /// response it binds (R15 §3.6 item 2(a)). When the cancellation waited
     /// for a started run to end, the wait for its response is one
     /// `interval` from that end, not from `until`.
+    ///
+    /// `recorded` runs once, holding no lock, after the cancellation was
+    /// recorded or signalled on a live attempt and before any wait for its
+    /// end. It does not run for an attempt that already ended, or for a
+    /// request the ledger refuses.
     ///
     /// # Errors
     /// Those of [`Self::cancel`] and [`Self::bind_cancel`].
@@ -220,8 +227,9 @@ impl<I> AttemptLifecycle<I> {
         request: &SandboxCancelRequest,
         until: Instant,
         interval: Duration,
+        recorded: impl FnOnce(),
     ) -> Result<(SandboxCancellationResult, Arc<RetainedResponse>), AttemptLifecycleError> {
-        let (result, waited) = self.cancelled(request).await?;
+        let (result, waited) = self.cancelled(request, recorded).await?;
         let until = if waited {
             Instant::now() + interval
         } else {
@@ -233,10 +241,12 @@ impl<I> AttemptLifecycle<I> {
     }
 
     /// The cancellation of `request`, and whether it waited for a started
-    /// run to end.
+    /// run to end. `recorded` runs once for a live attempt, after the
+    /// cancellation took effect under the attempts lock and before the wait.
     async fn cancelled(
         &self,
         request: &SandboxCancelRequest,
+        recorded: impl FnOnce(),
     ) -> Result<(SandboxCancellationResult, bool), AttemptLifecycleError> {
         let signalled = {
             let mut attempts = lock(&self.attempts);
@@ -252,10 +262,12 @@ impl<I> AttemptLifecycle<I> {
         let mut ended = match signalled? {
             Signalled::Terminal => return Ok((SandboxCancellationResult::AlreadyTerminal, false)),
             Signalled::Recorded => {
-                return Ok((SandboxCancellationResult::CancelledAndCleaned, false))
+                recorded();
+                return Ok((SandboxCancellationResult::CancelledAndCleaned, false));
             }
             Signalled::Running(ended) => ended,
         };
+        recorded();
         // A dropped run ends the wait too; the slot then says what is known.
         ended.wait_for(|ended| *ended).await.ok();
         if self.ended_clean(request.attempt_id) {

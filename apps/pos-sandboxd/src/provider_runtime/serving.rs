@@ -45,6 +45,13 @@
 //! `11`, and an `Open` runtime answers from its lifecycle, also once fenced
 //! or with execute admission closed (R15 §3.3).
 //!
+//! A cancel that takes effect on a live attempt is acknowledged before its
+//! answer: the SCA1 is written as its own frame as soon as the cancellation is
+//! recorded or signalled, and the SCY1 or SPE1 follows when the attempt ended.
+//! A cancel of an ended attempt, and every refusal, gets the one answer frame.
+//! The SCA1 is written inside the control place the cancel already holds, so
+//! the control pool bound is unchanged.
+//!
 //! A root control connection is answered by the one
 //! [`super::RevocationUpdateResponder`] (R11 §8), on the acceptor itself:
 //! every exchange ends 100 ms after its accept, its fence included, so the
@@ -631,7 +638,10 @@ impl<'a> Responder<'a> {
             ControlRoute::Silent => {}
             ControlRoute::Answer(port) => {
                 drop(place);
-                Self::conclude(stream, self.control_answer(port, identity, &control, until));
+                Self::conclude(
+                    stream,
+                    self.control_answer(port, identity, &control, (until, stream)),
+                );
             }
             ControlRoute::Refused(code) => {
                 let reader = place.is_none().then(|| self.refusals.wait(until)).flatten();
@@ -646,13 +656,14 @@ impl<'a> Responder<'a> {
     }
 
     /// The SCY1 or SRY1 that answers `control`, or its SPE1; nothing when
-    /// the answer cannot be signed (R9 §5).
+    /// the answer cannot be signed (R9 §5). A cancellation of a live attempt
+    /// first writes its SCA1 to `stream`.
     fn control_answer(
         &self,
         port: &ExecutePort,
         identity: RequestIdentity,
         control: &Control,
-        until: Instant,
+        (until, stream): (Instant, &UnixStream),
     ) -> Option<Vec<u8>> {
         let signing = (&**self.signer, self.key());
         let answered = match control {
@@ -663,6 +674,7 @@ impl<'a> Responder<'a> {
                     control_interval(self.admitted.provider().broker_hard_caps()),
                 ),
                 signing,
+                |recorded| Self::write_interim(stream, &recorded),
             ),
             Control::Reconcile(request) => port.reconcile(request, until, signing),
         };
@@ -733,6 +745,16 @@ impl<'a> Responder<'a> {
         )
         .ok();
         Self::conclude(stream, self.refuse(unserved_reader()));
+    }
+
+    /// Write the interim record `bytes` as one frame under its own deadline,
+    /// leaving the exchange open for the answer. A frame that cannot be
+    /// written closes the exchange, so no later frame follows a broken one.
+    fn write_interim(stream: &UnixStream, bytes: &[u8]) {
+        let mut writing = Deadlined::new(stream, RESPONSE_DEADLINE);
+        if control_framing::write_frame(&mut writing, bytes, FRAME_LIMIT).is_err() {
+            stream.shutdown(std::net::Shutdown::Both).ok();
+        }
     }
 
     /// Write `response`, if any, under its own deadline, then send server

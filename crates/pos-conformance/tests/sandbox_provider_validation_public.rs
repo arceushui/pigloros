@@ -1,12 +1,12 @@
 use ciborium::value::Value;
 use ed25519_dalek::SigningKey;
 use pos_conformance::{
-    AdmissionGrantV1, LaunchPolicyV1, SandboxCancelRequestV1, SandboxCancelResponseV1,
-    SandboxContractErrorV1, SandboxDescribeRequestV1, SandboxDescribeResponseV1,
-    SandboxExecuteRequestV1, SandboxPayloadChunkV1, SandboxProviderErrorV1,
-    SandboxProviderManifestV1, SandboxProviderReceiptV1, SandboxProviderResultV1,
-    SandboxReconcileRequestV1, SandboxReconcileResponseV1, SandboxSyscallSetV1,
-    SignedImageManifestV1,
+    AdmissionGrantV1, LaunchPolicyV1, SandboxCancelRecordedV1, SandboxCancelRequestV1,
+    SandboxCancelResponseV1, SandboxContractErrorV1, SandboxDescribeRequestV1,
+    SandboxDescribeResponseV1, SandboxExecuteRequestV1, SandboxPayloadChunkV1,
+    SandboxProviderErrorV1, SandboxProviderManifestV1, SandboxProviderReceiptV1,
+    SandboxProviderResultV1, SandboxReconcileRequestV1, SandboxReconcileResponseV1,
+    SandboxSyscallSetV1, SignedImageManifestV1,
 };
 use pos_reference::sandbox_provider_protocol as independent;
 
@@ -179,6 +179,14 @@ fn every_signed_public_surface_propagates_validation_failures() -> TestResult {
             "../vectors/sandbox-provider-v1/scy1.cbor"
         ))?,
         |value: &mut SandboxCancelResponseV1| value.request_id = [0; 16],
+        response_digest,
+        key
+    );
+    assert_signed_surface_rejects!(
+        SandboxCancelRecordedV1::from_canonical_cbor(include_bytes!(
+            "../vectors/sandbox-provider-v1/sca1.cbor"
+        ))?,
+        |value: &mut SandboxCancelRecordedV1| value.request_id = [0; 16],
         response_digest,
         key
     );
