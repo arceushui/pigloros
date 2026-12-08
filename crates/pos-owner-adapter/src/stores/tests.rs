@@ -110,6 +110,26 @@ fn enrollment_stages_registers_and_unlock_reads_the_registered_root() -> TestRes
 }
 
 #[test]
+fn unlock_reads_the_registered_root_without_a_timeline_for_the_subject() -> TestResult {
+    let fixture = installed()?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let subject = EntityId::new();
+    let request = registration(subject, 1)?;
+    let owner_id = request.owner_id.as_str();
+    let mut enrolling =
+        QualifiedOwnerStores::new(root.seams().store, [(subject, TimelineId::new())]);
+    assert!(enrolling.commit_staging_record(owner_id, 1).is_ok());
+    assert_eq!(enrolling.register(&request), Ok(()));
+    let mut unlocking = QualifiedOwnerStores::new(root.seams().store, []);
+    assert_eq!(
+        unlocking.registered_root_material_digest(owner_id, subject, 1),
+        Ok(DIGEST)
+    );
+    root.close()?;
+    Ok(())
+}
+
+#[test]
 fn a_deleted_staging_record_cannot_register_and_deleting_twice_succeeds() -> TestResult {
     let fixture = installed()?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
