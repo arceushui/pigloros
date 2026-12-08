@@ -78,7 +78,7 @@ fn an_unknown_attempt_is_refused(
     let refused = Some(GuestControlError::Refused(GuestRefusal::UnknownAttempt));
     assert_eq!(
         client
-            .cancel(provider, &cancel, &cancel_bytes, None, LIMIT)
+            .cancel(provider, &cancel, &cancel_bytes, None, LIMIT, || {})
             .err(),
         refused
     );
@@ -125,6 +125,7 @@ fn a_terminal_attempt_is_already_cancelled(
         &bytes,
         Some(accepted.terminal_spy1_digest),
         LIMIT,
+        || {},
     )?;
     assert_eq!(
         verified.response().result,

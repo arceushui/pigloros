@@ -760,6 +760,7 @@ pub(super) mod fake_exchange {
     pub(in super::super) struct FakeExchange {
         run: Box<Run>,
         cancel: Box<Cancel>,
+        written: Box<dyn Fn() + Send + Sync>,
     }
 
     impl FakeExchange {
@@ -776,7 +777,17 @@ pub(super) mod fake_exchange {
             Self {
                 run: Box::new(run),
                 cancel: Box::new(|_| Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))),
+                written: Box::new(|| {}),
             }
+        }
+
+        /// Run `written` when a cancellation request is on the wire, before it is reported sent.
+        pub(in super::super) fn writing(
+            mut self,
+            written: impl Fn() + Send + Sync + 'static,
+        ) -> Self {
+            self.written = Box::new(written);
+            self
         }
 
         pub(in super::super) fn cancelling(
@@ -811,7 +822,10 @@ pub(super) mod fake_exchange {
             _: &[u8],
             _: Option<[u8; 32]>,
             _: Duration,
+            sent: impl FnOnce(),
         ) -> Result<AuthenticatedCancellation, GuestControlError> {
+            (self.written)();
+            sent();
             (self.cancel)(request)
         }
     }
