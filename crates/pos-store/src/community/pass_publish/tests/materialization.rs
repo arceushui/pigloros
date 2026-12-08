@@ -774,6 +774,32 @@ pub(in crate::community) fn minting_burn(
     minting_plan(case, rows, (None, false), KeyFacts::default())
 }
 
+/// [`minting_burn`] whose observation retains its first CES1.
+pub(in crate::community) fn minting_burn_retaining(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    minting_plan(case, rows, (None, true), KeyFacts::default())
+}
+
+/// The selected closure of T holds the first CES1 of `sources`.
+pub(in crate::community) fn hold_first_source(
+    case: &mut Case<'_>,
+    sources: &CommunityObservationSourcesV1,
+) -> Fallible<()> {
+    let bytes = sources.event_sources().next().ok_or("a source")?;
+    let digest = CommunityEventSourceV1::from_canonical_cbor(bytes)?.digest();
+    case.domain
+        .world
+        .domain
+        .pass_states
+        .get_mut(&target())
+        .ok_or("state")?
+        .closure
+        .insert(digest);
+    Ok(())
+}
+
 /// The Reserve that mints `sources`' observation and the publication of its
 /// materialization, whose provenance names the pass quote `budget`.
 pub(in crate::community) fn minting_reserve(

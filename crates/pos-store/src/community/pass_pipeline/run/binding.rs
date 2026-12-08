@@ -170,9 +170,7 @@ impl BindingV1<'_> {
 
     /// The minted materialization's token is the quote's. The writer keeps
     /// its graph, scope and additions without recomputing them, so each is
-    /// bound here. The additions' record bytes are the quote's Observation
-    /// row less the CES1s the closure holds, within what the allocated
-    /// ordinal saves over the quote's widest one.
+    /// bound here, the record bytes exactly.
     fn check_minted(&self) -> Result<(), Error> {
         match (self.quoted.minted(), self.reserve.minted.as_ref()) {
             (Some(quote), Some(token)) => agree(token_agrees(token, quote)),
@@ -347,13 +345,40 @@ impl BindingV1<'_> {
     }
 }
 
-/// The most bytes one encoding of the producer ordinal can save when it is
-/// allocated: the quote measures it at nine bytes and an allocated ordinal
-/// takes at least one. It is encoded in each of the `1 + g` nodes and, when
-/// the inputs are grouped, in each of the `g` group references the
-/// Observation node holds: `2 * nodes - 1` times. Nothing else in the
-/// records depends on it.
-const ORDINAL_WIDTH_SLACK: u64 = 8;
+/// The width in bytes of the CBOR encoding of the unsigned integer `value`.
+pub(super) fn cbor_uint_width(value: u64) -> u64 {
+    if value < 24 {
+        1
+    } else if u8::try_from(value).is_ok() {
+        2
+    } else if u16::try_from(value).is_ok() {
+        3
+    } else if u32::try_from(value).is_ok() {
+        5
+    } else {
+        9
+    }
+}
+
+/// The record bytes the token's materialization adds: the quote's
+/// Observation row, measured with the producer ordinal at its widest nine
+/// bytes, at the width the allocated ordinal takes, less the CES1s the
+/// closure already holds. The ordinal is encoded in each of the `1 + g`
+/// nodes and, when the inputs are grouped, in each of the `g` group
+/// references the Observation node holds: `2 * nodes - 1` times. Nothing
+/// else in the records depends on it.
+fn additions_bytes(
+    token: &CommunityMintedObservationV1,
+    quote: &CommunityPassMintedQuoteV1,
+) -> u64 {
+    let encodings = (2 * quote.terms.nodes).saturating_sub(1);
+    let saved = (9 - cbor_uint_width(token.reference.producer_ordinal)) * encodings;
+    quote
+        .terms
+        .bytes
+        .saturating_sub(quote.retained_bytes)
+        .saturating_sub(saved)
+}
 
 /// Whether the token a Reserve carries is what the quote derived.
 fn token_agrees(token: &CommunityMintedObservationV1, quote: &CommunityPassMintedQuoteV1) -> bool {
@@ -361,17 +386,13 @@ fn token_agrees(token: &CommunityMintedObservationV1, quote: &CommunityPassMinte
         nodes: quote.terms.nodes,
         edges: quote.terms.edges,
         declared_inputs: 0,
-        encoded_record_bytes: token.additions.encoded_record_bytes,
+        encoded_record_bytes: additions_bytes(token, quote),
     };
-    let ceiling = quote.terms.bytes.saturating_sub(quote.retained_bytes);
-    let slack = ORDINAL_WIDTH_SLACK.saturating_mul((2 * quote.terms.nodes).saturating_sub(1));
-    let floor = ceiling.saturating_sub(slack);
     token.graph == quote.graph
         && token.rows == quote.rows
         && token.scope == quote.scope
         && token.scope_reference == CommunityTypedInputRefV1::Native(token.reference).digest()
         && token.additions == counted
-        && (floor..=ceiling).contains(&token.additions.encoded_record_bytes)
 }
 
 const fn agree(holds: bool) -> Result<(), Error> {
