@@ -236,6 +236,16 @@ pub fn register_owner_signing_key(
     )
 }
 
+/// Whether the registry holds any epoch of the owner's own signing identity.
+///
+/// # Errors
+/// Returns the registry read's failure.
+pub fn owner_signing_identity_registered(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<bool, CoreError> {
+    binding.store().owner_signing_identity_registered()
+}
+
 /// Require that the store still holds the lease generation `expected`.
 ///
 /// # Errors
