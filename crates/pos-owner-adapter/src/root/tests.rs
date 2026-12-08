@@ -150,6 +150,20 @@ fn the_encryptor_lock_is_held_for_the_root_lifetime() -> TestResult {
 }
 
 #[test]
+fn the_seams_hand_out_the_held_encryptor_lock() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let seams_lock = std::ptr::from_ref(root.seams().lock);
+    assert!(std::ptr::eq(root.lock(), seams_lock));
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    root.close()?;
+    Ok(())
+}
+
+#[test]
 fn a_held_exclusive_mode_lock_is_reported_before_the_store_opens() -> TestResult {
     let fixture = installed(true)?;
     let holder = OwnerStoreRootGuardV1::lock_lease_free(
