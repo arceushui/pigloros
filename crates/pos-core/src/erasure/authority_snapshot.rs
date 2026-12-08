@@ -487,7 +487,8 @@ const fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
     }
 }
 
-/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect.
+/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect;
+/// every other effect commits no owner record and yields an empty tag.
 const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> &'static str {
     match effect {
         LocalOwnerEffectV1::ArtifactDisposition(_) => "ELAD1",
