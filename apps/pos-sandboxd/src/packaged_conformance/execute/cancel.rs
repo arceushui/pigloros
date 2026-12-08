@@ -86,12 +86,8 @@ fn bound(
 /// Whether a cancellation the provider did not recognise may be sent again: `deadline` has not
 /// passed and the exchange has not ended.
 fn may_retry(deadline: Instant, exchanged: &AtomicBool) -> bool {
-    [
-        !deadline.saturating_duration_since(Instant::now()).is_zero(),
-        !exchanged.load(Ordering::Acquire),
-    ]
-    .into_iter()
-    .all(std::convert::identity)
+    !deadline.saturating_duration_since(Instant::now()).is_zero()
+        && !exchanged.load(Ordering::Acquire)
 }
 
 /// Send the cancellation, again with a fresh identity while the provider does not know the
@@ -476,60 +472,53 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_cancellation_gives_up_at_its_deadline_and_never_repeats_another_refusal() -> TestResult {
+    fn a_cancellation_gives_up_at_its_deadline_or_the_end_of_the_exchange() -> TestResult {
         let ended = cancelled()?;
         let case = Case::new(ended.attempt)?;
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let never = granting(ended.spy1.clone()).cancelling(counting(
-            &calls,
-            usize::MAX,
-            answer(
-                SandboxCancellationResult::CancelledAndCleaned,
-                ended.digest,
-                ended.attempt,
-            ),
-        ));
+        let exchanged = Arc::new(AtomicBool::new(false));
+        let (seen, ending) = (Arc::clone(&calls), Arc::clone(&exchanged));
+        let ends_after_three = granting(ended.spy1.clone()).cancelling(move |request| {
+            let count = seen
+                .lock()
+                .map(|mut seen| {
+                    seen.push(request.request.request_id);
+                    seen.len()
+                })
+                .unwrap_or_default();
+            ending.store(count == 3, Ordering::Release);
+            Err(GuestControlError::Refused(if count > RETRY_CAP {
+                GuestRefusal::Other
+            } else {
+                GuestRefusal::UnknownAttempt
+            }))
+        });
         let unknown = format!(
             "the provider exchange could not be set up: {}",
             GuestControlError::Refused(GuestRefusal::UnknownAttempt)
         );
-        let exchanged = AtomicBool::new(false);
-        let given_up = |deadline| {
+        let given_up = |deadline, exchanged: &AtomicBool| {
             cancel_by(
                 deadline,
-                &exchanged,
-                &never,
+                exchanged,
+                &ends_after_three,
                 case.provider(),
                 (ended.attempt, GRANT),
             )
+            .err()
+            .map(|error| error.to_string())
         };
-        assert_eq!(
-            given_up(Instant::now())
-                .err()
-                .map(|error| error.to_string()),
-            Some(unknown.clone())
-        );
+        let far = Instant::now() + Duration::from_hours(1);
+        assert_eq!(given_up(far, exchanged.as_ref()), Some(unknown.clone()));
+        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(3));
+        calls.lock().map(|mut seen| seen.clear()).ok();
+        let passed = Instant::now();
+        assert_eq!(given_up(passed, &AtomicBool::new(false)), Some(unknown));
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
-        assert_eq!(
-            given_up(Instant::now() + Duration::from_millis(200))
-                .err()
-                .map(|error| error.to_string()),
-            Some(unknown.clone())
-        );
-        assert!(calls.lock().map(|seen| seen.len()).unwrap_or_default() >= 3);
-        let before = calls.lock().map(|seen| seen.len()).unwrap_or_default();
-        exchanged.store(true, Ordering::Release);
-        assert_eq!(
-            given_up(Instant::now() + Duration::from_secs(30))
-                .err()
-                .map(|error| error.to_string()),
-            Some(unknown)
-        );
-        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(before + 1));
         let other = granting(ended.spy1)
             .cancelling(|_| Err(GuestControlError::Refused(GuestRefusal::Other)));
         assert!(cancel_by(
-            Instant::now() + Duration::from_secs(30),
+            far,
             &AtomicBool::new(false),
             &other,
             case.provider(),
