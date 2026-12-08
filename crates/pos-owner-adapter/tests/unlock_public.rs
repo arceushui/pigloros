@@ -245,10 +245,19 @@ fn open<'a>(
 /// Run one unlock of `adapter` through a bridge over `page`, started one Get
 /// after enrollment's confirmation so its counter passes the enrolled one.
 fn unlock(
+    page: HonestConfig,
+    adapter: &mut OwnerUnlockAdapter<'_>,
+) -> TestResult<Result<SubjectKeyringEntry, BridgeError>> {
+    unlock_from(1, page, adapter)
+}
+
+/// Run one unlock whose authenticator counter starts at `start_counter`.
+fn unlock_from(
+    start_counter: u32,
     mut page: HonestConfig,
     adapter: &mut OwnerUnlockAdapter<'_>,
 ) -> TestResult<Result<SubjectKeyringEntry, BridgeError>> {
-    page.start_counter = 1;
+    page.start_counter = start_counter;
     let request = adapter.request();
     let binding = request.binding()?;
     let outcome = bridge(page)?.unlock(&binding, request.prf_input(), adapter);
@@ -451,11 +460,8 @@ fn a_second_entry_for_an_unlocked_epoch_is_refused_and_keeps_the_first_root() ->
     let first = unlock(honest(), &mut adapter)??;
     drop(adapter);
     let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
-    let mut page = honest();
-    page.start_counter = 2;
-    let request = adapter.request();
-    let binding = request.binding()?;
-    let second = bridge(page)?.unlock(&binding, request.prf_input(), &mut adapter)?;
+    // The first unlock stored counter 1, so a second authenticator must pass it.
+    let second = unlock_from(2, honest(), &mut adapter)??;
     drop(adapter);
     assert_eq!(first.install_into(&mut keys), Ok(keys.key_identity(1)));
     assert_eq!(
