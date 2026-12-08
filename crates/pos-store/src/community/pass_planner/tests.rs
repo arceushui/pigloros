@@ -922,9 +922,13 @@ fn the_pass_scope_records_bound_refs_rows_and_member_scopes() -> TestResult {
         broad.scopes.insert(
             *artifact(21).digest().as_bytes(),
             (0..rows)
-                .map(|index| CommunityScopeMemberV1 {
-                    not_after_micros: u64::from(index),
-                    ..row(30)
+                .map(|index| {
+                    let mut reference = [1_u8; 32];
+                    reference[..2].copy_from_slice(&index.to_be_bytes());
+                    CommunityScopeMemberV1 {
+                        scope_reference: pos_core::Hash::from_bytes(reference),
+                        ..row(30)
+                    }
                 })
                 .collect(),
         );

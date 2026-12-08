@@ -1217,7 +1217,7 @@ fn the_reserve_must_carry_the_rosters_quarantine_keys() -> TestResult {
 #[test]
 fn the_reserve_must_carry_the_views_member_digests() -> TestResult {
     refused_after_requote(|parts| {
-        parts.members[1].member_binding_digest = hash(0x64);
+        parts.members[1].member_binding_digest = hash(0x69);
         Ok(())
     })
 }
