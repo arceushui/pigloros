@@ -151,8 +151,8 @@ other `LEC` test.
   says the evaluator "reports unavailable fields and the ReplayClaim". The
   public offline evaluator, `ReplayClaimEvaluatorV1`, reports per artifact
   (class, digest, from and to claim, redaction state, authoritative use). It
-  has no field-level output, and the Gateway has no subject-export route.
-  Test 10 is therefore covered at artifact level through the runtime seam.
+  has no field-level output. Test 10 is therefore covered at artifact level:
+  at the Gateway through the served export routes, and at the runtime seam.
 - **The service refuses a Fork of an affected parent after the freeze (tests
   2 and 11, ADR errata, owner 2026-11-20):** the ADR says "Forks of
   affected Timelines are always in
@@ -331,7 +331,8 @@ served only over `SQLite`.
 
 | Bullet | Test | Adapters | Note |
 |---|---|---|---|
-| A subject-scoped export, then erasure, then the post-erasure export through the public offline evaluator, which reports the unavailable artifact and the weakened claim | `LEC::an_export_after_the_erasure_reports_its_unavailable_artifact` | `SQLite` | Recipient-export catalog exception. Deviation: artifact level, not field level, and through the runtime seam, not the Gateway (see the deviations). |
+| A subject-scoped export, then erasure, then the post-erasure export through the public offline evaluator, which reports the unavailable artifact and the weakened claim | `LEC::an_export_after_the_erasure_reports_its_unavailable_artifact` | `SQLite` | Recipient-export catalog exception. Deviation: artifact level, not field level (see the deviations). Runtime seam. |
+| One served export of `events` and `revisions` is read, the actor's private subject is erased, and the same export is reread: its Timeline member is `evidence-missing` without digest or size, both revision members are `structural-only`, the lifecycle is `degraded`, the claim is `unverifiable-artifacts-missing`, and the manifest and provenance digests differ. The `EXM1` bytes fetched before and after (member 0) are decoded and evaluated by the public offline evaluator, which reports three intact `exact` members and then the missing Timeline, the two structural members and the weakened claim | `ER::a_served_export_of_events_and_revisions_rereads_weakened_after_erasure` | `SQLite` | Served in every serve mode (Local, managed Local Fork admission, Air-Gapped). Deviation: artifact level, not field level (see the deviations). |
 
 ## Conformance cases
 
