@@ -25,6 +25,8 @@ pub mod inventory;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod root;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod stores;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod unlock;
 
 /// The relying party of every owner credential (ADR-097 §5).

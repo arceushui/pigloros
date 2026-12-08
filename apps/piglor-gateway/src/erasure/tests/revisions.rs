@@ -3,6 +3,12 @@
 //! `OptionSpec` revisions, and the reads, the retries and a Decision
 //! Preview answer as the contract states, in every serve mode.
 
+use pos_core::ArtifactRedactionStateV1;
+use pos_runtime::{
+    decode_export_manifest_v1, decode_export_revision_member_v1, evaluate_export_manifest_v1,
+    export_manifest_digest_v1, ExportEvaluationV1, ExportMemberEvaluationV1,
+};
+
 use super::*;
 use crate::decision_preview::route::tests::body_of;
 use crate::decision_preview::tests::seam;
@@ -453,3 +459,462 @@ async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestRe
     served.stop(driver).await?;
     Ok(())
 }
+
+/// Both revision families, both erasure operations and the export family.
+const EXPORTED: [GatewayOperationV1; 9] = [
+    GatewayOperationV1::CREATE_PREFERENCE,
+    GatewayOperationV1::READ_PREFERENCE,
+    GatewayOperationV1::CREATE_OPTION_SPEC,
+    GatewayOperationV1::READ_OPTION_SPEC,
+    GatewayOperationV1::REQUEST_ERASURE,
+    GatewayOperationV1::READ_ERASURE,
+    GatewayOperationV1::CREATE_EXPORT,
+    GatewayOperationV1::READ_EXPORT,
+    GatewayOperationV1::READ_EXPORT_MEMBER,
+];
+
+/// A world whose Principal holds [`EXPORTED`] and the actor's one consent
+/// that governs `export.create`.
+fn export_world(mode: ServeMode) -> TestResult<World> {
+    let (actor, other) = (actor()?, other_actor()?);
+    mode.provisioned(&LocalPrincipalProvisionV1::try_new_with_consent(
+        &principal()?,
+        [actor, other],
+        EXPORTED,
+        Some(&export_consent(actor)),
+    )?)
+}
+
+/// The actor's consent that governs `export.create`.
+fn export_consent(actor: EntityId) -> LocalConsentDraftV1 {
+    LocalConsentDraftV1 {
+        subject: actor,
+        grantee: actor,
+        grants: vec![LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: vec!["export".to_owned()],
+            export_permitted: true,
+        }],
+    }
+}
+
+/// A Served export world, its driver and the two actors.
+fn serve_exports(
+    mode: ServeMode,
+) -> TestResult<(Served, LocalErasureDriverTaskV1, (EntityId, EntityId))> {
+    let (served, driver) = Served::over(export_world(mode)?, mode, compiled())?;
+    Ok((served, driver, (actor()?, other_actor()?)))
+}
+
+/// The ID of the revisions export `key` of `actor` admits.
+async fn created_export(served: &Served, actor: EntityId, key: &str) -> TestResult<String> {
+    created_export_of(served, actor, key, &json!(["revisions"])).await
+}
+
+/// The ID of the export of the classes `include` that `key` of `actor` admits.
+async fn created_export_of(
+    served: &Served,
+    actor: EntityId,
+    key: &str,
+    include: &Value,
+) -> TestResult<String> {
+    let body = json!({
+        "schema_version": 1,
+        "include": include,
+        "external_copy_acknowledged": true,
+    });
+    let answer = served
+        .send("POST", "/v1/me/exports", actor, Some(key), Some(body))
+        .await?;
+    assert_eq!(answer.status, StatusCode::ACCEPTED);
+    Ok(answer.json()?["operation_id"]
+        .as_str()
+        .ok_or("no export id")?
+        .to_owned())
+}
+
+/// The first page of the export `id` as `actor`.
+async fn export_page(served: &Served, actor: EntityId, id: &str) -> TestResult<Value> {
+    let answer = served
+        .send("GET", &format!("/v1/me/exports/{id}"), actor, None, None)
+        .await?;
+    assert_eq!(answer.status, StatusCode::OK);
+    answer.json()
+}
+
+/// The export `page` of the actor's two revisions is `lifecycle` with
+/// `claim`, and each revision member is in `member_state`.
+fn assert_revision_export(page: &Value, (lifecycle, claim, member_state): (&str, &str, &str)) {
+    assert_eq!(page["state"], lifecycle);
+    assert_eq!(page["replay_claim"], claim);
+    assert_eq!(page["member_count"], 3);
+    let members = page["members"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    assert_eq!(members.len(), 3);
+    for member in &members[1..] {
+        assert_eq!(member["class"], "revisions");
+        assert_eq!(member["state"], member_state);
+        assert_eq!(member["replay_claim"], claim);
+    }
+}
+
+/// The first revision member of the export `id` is the tombstone `EXR1`.
+async fn assert_tombstone_member(served: &Served, actor: EntityId, id: &str) -> TestResult {
+    let uri = format!("/v1/me/exports/{id}/members/1");
+    let answer = served.send("GET", &uri, actor, None, None).await?;
+    assert_eq!(answer.status, StatusCode::OK);
+    let member = decode_export_revision_member_v1(&answer.bytes, actor)
+        .map_err(|error| error.to_string())?;
+    assert!(member.present.is_none());
+    Ok(())
+}
+
+/// The actor's revisions export before the erasure lists both revisions
+/// with their content and claims `exact`.
+async fn exported_before_erasure(served: &Served, actor: EntityId) -> TestResult<String> {
+    let id = created_export(served, actor, "export-1").await?;
+    let page = export_page(served, actor, &id).await?;
+    assert_revision_export(&page, ("exported", "exact", "none"));
+    Ok(id)
+}
+
+/// Seed both actors' revisions, then export the first actor's.
+async fn seeded_export(served: &Served, pair: (EntityId, EntityId)) -> TestResult<String> {
+    seed_revisions(served, pair).await?;
+    exported_before_erasure(served, pair.0).await
+}
+
+/// An export admitted after the erasure lists the erased revisions as
+/// tombstone members and claims `structural-only`.
+async fn fresh_export_after_erasure(served: &Served, actor: EntityId) -> TestResult {
+    let id = created_export(served, actor, "export-2").await?;
+    let page = export_page(served, actor, &id).await?;
+    assert_revision_export(&page, ("exported", "structural-only", "structural-only"));
+    assert_tombstone_member(served, actor, &id).await
+}
+
+/// Erase the actor's private subject, then the earlier export reads degraded
+/// and a fresh one lists tombstones.
+async fn erase_and_reexport(served: &Served, actor: EntityId, before: &str) -> TestResult {
+    assert_erasure_projection(served, actor).await?;
+    let degraded = export_page(served, actor, before).await?;
+    assert_revision_export(
+        &degraded,
+        ("degraded", "structural-only", "structural-only"),
+    );
+    fresh_export_after_erasure(served, actor).await
+}
+
+/// Acceptance of the subject export after a served erasure: an export
+/// created before it lists the actor's Preference and `OptionSpec`, reads
+/// `degraded` with the weaker claim once they are erased, and an export
+/// created after it lists them as structural tombstones with that claim
+/// and never the other actor's revision.
+async fn a_served_export_lists_erased_revisions_as_tombstones(mode: ServeMode) -> TestResult {
+    let (served, driver, pair) = serve_exports(mode)?;
+    let before = seeded_export(&served, pair).await?;
+    erase_and_reexport(&served, pair.0, &before).await?;
+    served.stop(driver).await?;
+    Ok(())
+}
+
+in_every_serve_mode!(a_served_export_lists_erased_revisions_as_tombstones);
+
+/// [`EXPORTED`] and the creation of a Timeline and of a Signal on it.
+const FULL_EXPORT: [GatewayOperationV1; 11] = [
+    GatewayOperationV1::CREATE_PREFERENCE,
+    GatewayOperationV1::READ_PREFERENCE,
+    GatewayOperationV1::CREATE_OPTION_SPEC,
+    GatewayOperationV1::READ_OPTION_SPEC,
+    GatewayOperationV1::REQUEST_ERASURE,
+    GatewayOperationV1::READ_ERASURE,
+    GatewayOperationV1::CREATE_EXPORT,
+    GatewayOperationV1::READ_EXPORT,
+    GatewayOperationV1::READ_EXPORT_MEMBER,
+    GatewayOperationV1::CREATE_TIMELINE,
+    GatewayOperationV1::APPEND_SIGNAL,
+];
+
+/// The actor's consent that governs the export, the Timeline and the Signal.
+fn full_export_consent(actor: EntityId) -> LocalConsentDraftV1 {
+    LocalConsentDraftV1 {
+        subject: actor,
+        grantee: actor,
+        grants: vec![LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: ["export", "timeline", "society.signal"]
+                .map(str::to_owned)
+                .to_vec(),
+            export_permitted: true,
+        }],
+    }
+}
+
+/// A world whose Principal holds [`FULL_EXPORT`] under that consent.
+fn full_export_world(mode: ServeMode) -> TestResult<World> {
+    let actor = actor()?;
+    mode.provisioned(&LocalPrincipalProvisionV1::try_new_with_consent(
+        &principal()?,
+        [actor, other_actor()?],
+        FULL_EXPORT,
+        Some(&full_export_consent(actor)),
+    )?)
+}
+
+/// A Served full-export world, its driver and the two actors.
+fn serve_full_exports(
+    mode: ServeMode,
+) -> TestResult<(Served, LocalErasureDriverTaskV1, (EntityId, EntityId))> {
+    let (served, driver) = Served::over(full_export_world(mode)?, mode, compiled())?;
+    Ok((served, driver, (actor()?, other_actor()?)))
+}
+
+/// What a read of an export committed to: its manifest digest and its
+/// provenance digest, and the manifest bytes.
+struct ExportSnapshot {
+    id: String,
+    digests: [String; 2],
+    manifest: Vec<u8>,
+}
+
+/// The manifest and provenance digests of the export `page`.
+fn digests_of(page: &Value) -> TestResult<[String; 2]> {
+    let text = |value: &Value| value.as_str().map(str::to_owned).ok_or("no digest");
+    Ok([
+        text(&page["repro_manifest"]["digest"])?,
+        text(&page["provenance"]["digest"])?,
+    ])
+}
+
+/// `digest` in lower-case hex.
+fn digest_hex(digest: [u8; 32]) -> String {
+    blake3::Hash::from_bytes(digest).to_hex().to_string()
+}
+
+/// The `EXM1` bytes of the export `id`, member 0, as `actor`.
+async fn manifest_bytes(served: &Served, actor: EntityId, id: &str) -> TestResult<Vec<u8>> {
+    let uri = format!("/v1/me/exports/{id}/members/0");
+    let answer = served.send("GET", &uri, actor, None, None).await?;
+    assert_eq!(answer.status, StatusCode::OK);
+    Ok(answer.bytes)
+}
+
+/// The evaluation of the `EXM1` `bytes` by the public offline evaluator.
+fn offline_evaluation(bytes: &[u8]) -> TestResult<ExportEvaluationV1> {
+    let manifest = decode_export_manifest_v1(bytes).map_err(|error| error.to_string())?;
+    Ok(evaluate_export_manifest_v1(&manifest).map_err(|error| error.to_string())?)
+}
+
+/// The evaluated member in `state` with `replay_claim`.
+const fn evaluated_member(
+    state: ArtifactRedactionStateV1,
+    replay_claim: ErasureReplayClaimV1,
+) -> ExportMemberEvaluationV1 {
+    ExportMemberEvaluationV1 {
+        state,
+        replay_claim,
+    }
+}
+
+/// The offline evaluation of `bytes` claims `claim` and rates the Timeline
+/// member and both revision members as `members` in that order.
+fn assert_offline_evaluation(
+    bytes: &[u8],
+    claim: ErasureReplayClaimV1,
+    members: [ExportMemberEvaluationV1; 3],
+) -> TestResult {
+    let evaluation = offline_evaluation(bytes)?;
+    assert_eq!(evaluation.replay_claim, claim);
+    assert_eq!(evaluation.members, members);
+    Ok(())
+}
+
+/// The manifest `bytes` of the export before the erasure evaluate to an
+/// exact claim over three members with nothing redacted.
+fn assert_exact_manifest(bytes: &[u8]) -> TestResult {
+    let intact = evaluated_member(ArtifactRedactionStateV1::None, ErasureReplayClaimV1::Exact);
+    assert_offline_evaluation(bytes, ErasureReplayClaimV1::Exact, [intact; 3])
+}
+
+/// The manifest `bytes` of the export after the erasure evaluate to the
+/// weakest claim, the Timeline as missing evidence and both revisions as
+/// structure only.
+fn assert_unavailable_manifest(bytes: &[u8]) -> TestResult {
+    let missing = evaluated_member(
+        ArtifactRedactionStateV1::EvidenceMissing,
+        ErasureReplayClaimV1::UnverifiableArtifactsMissing,
+    );
+    let structural = evaluated_member(
+        ArtifactRedactionStateV1::StructuralOnly,
+        ErasureReplayClaimV1::StructuralOnly,
+    );
+    assert_offline_evaluation(
+        bytes,
+        ErasureReplayClaimV1::UnverifiableArtifactsMissing,
+        [missing, structural, structural],
+    )
+}
+
+/// The members of the export `page`.
+fn page_members(page: &Value) -> &[Value] {
+    page["members"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// A page member of `class` in `state` with `claim`.
+fn assert_member(member: &Value, (class, (state, claim)): (&str, (&str, &str))) {
+    assert_eq!(member["class"], class);
+    assert_eq!(member["state"], state);
+    assert_eq!(member["replay_claim"], claim);
+}
+
+/// The export `page` of one Timeline and two revisions is `lifecycle` with
+/// `claim`, and its Timeline member and revision members are rated
+/// `(events, revisions)` as `(state, claim)`.
+fn assert_full_export(
+    page: &Value,
+    (lifecycle, claim): (&str, &str),
+    (events, revisions): ((&str, &str), (&str, &str)),
+) {
+    assert_eq!(page["state"], lifecycle);
+    assert_eq!(page["replay_claim"], claim);
+    assert_eq!(page["include"], json!(["events", "revisions"]));
+    assert_eq!(page["member_count"], 4);
+    let members = page_members(page);
+    assert_eq!(members.len(), 4);
+    assert_eq!(members[0]["class"], "repro-manifest");
+    assert_member(&members[1], ("events", events));
+    for member in &members[2..] {
+        assert_member(member, ("revisions", revisions));
+    }
+}
+
+/// The Timeline member of the export `page` has neither digest nor size and
+/// is the one withheld member.
+fn assert_timeline_withheld(page: &Value) {
+    let timeline = &page_members(page)[1];
+    assert_eq!(timeline["digest"], Value::Null);
+    assert_eq!(timeline["byte_size"], Value::Null);
+    assert_eq!(
+        page["availability"],
+        json!({
+            "state": "partial",
+            "withheld": [{"member": "/members/1/digest", "reason": "deleted"}],
+        })
+    );
+}
+
+/// The actor's Timeline with one Signal and the two actors' revisions.
+async fn seed_full(served: &Served, pair: (EntityId, EntityId)) -> TestResult {
+    let timeline = created_timeline(served, pair.0, "owned").await?;
+    let body = json!({"entity_id": pair.0.to_string(), "dimension": "trust", "value": 0.4});
+    let uri = format!("/v1/timelines/{timeline}/signals");
+    let signal = served.send("POST", &uri, pair.0, None, Some(body)).await?;
+    assert_eq!(signal.status, StatusCode::CREATED);
+    seed_revisions(served, pair).await?;
+    Ok(())
+}
+
+/// The snapshot of the export `id` read as `page` and checked as exact.
+async fn exact_snapshot(
+    served: &Served,
+    actor: EntityId,
+    id: String,
+    page: &Value,
+) -> TestResult<ExportSnapshot> {
+    let manifest = manifest_bytes(served, actor, &id).await?;
+    assert_eq!(
+        page["repro_manifest"]["digest"],
+        digest_hex(export_manifest_digest_v1(&manifest))
+    );
+    assert_exact_manifest(&manifest)?;
+    Ok(ExportSnapshot {
+        id,
+        digests: digests_of(page)?,
+        manifest,
+    })
+}
+
+/// Seed the Timeline and the revisions, then export both classes: the
+/// export reads exported, exact and each member intact.
+async fn exported_events_and_revisions(
+    served: &Served,
+    pair: (EntityId, EntityId),
+) -> TestResult<ExportSnapshot> {
+    seed_full(served, pair).await?;
+    let include = json!(["events", "revisions"]);
+    let id = created_export_of(served, pair.0, "export-1", &include).await?;
+    let page = export_page(served, pair.0, &id).await?;
+    assert_full_export(
+        &page,
+        ("exported", "exact"),
+        (("none", "exact"), ("none", "exact")),
+    );
+    exact_snapshot(served, pair.0, id, &page).await
+}
+
+/// The reread export `page` and its manifest differ from `before`, and the
+/// manifest evaluates offline to the weakened claim.
+async fn assert_changed_commitments(
+    served: &Served,
+    actor: EntityId,
+    before: &ExportSnapshot,
+    page: &Value,
+) -> TestResult {
+    let [manifest_digest, provenance_digest] = digests_of(page)?;
+    assert_ne!(manifest_digest, before.digests[0]);
+    assert_ne!(provenance_digest, before.digests[1]);
+    let manifest = manifest_bytes(served, actor, &before.id).await?;
+    assert_ne!(manifest, before.manifest);
+    assert_eq!(
+        manifest_digest,
+        digest_hex(export_manifest_digest_v1(&manifest))
+    );
+    assert_unavailable_manifest(&manifest)
+}
+
+/// Erase the actor's private subject, then the same export reads degraded
+/// with the Timeline withheld, both revisions structural-only and every
+/// commitment changed.
+async fn erase_and_reread(served: &Served, actor: EntityId, before: &ExportSnapshot) -> TestResult {
+    let last = erase_privately(served, actor, "private-subject-data").await?;
+    assert_eq!(last["state"], "partial-failure");
+    assert_eq!(last["replay_claim"], "structural-only");
+    let page = export_page(served, actor, &before.id).await?;
+    let unavailable = "unverifiable-artifacts-missing";
+    assert_full_export(
+        &page,
+        ("degraded", unavailable),
+        (
+            ("evidence-missing", unavailable),
+            ("structural-only", "structural-only"),
+        ),
+    );
+    assert_timeline_withheld(&page);
+    assert_changed_commitments(served, actor, before, &page).await
+}
+
+/// Acceptance of one served export of both classes across an erasure: it
+/// lists the Timeline and the actor's two revisions intact with an exact
+/// claim; after the actor's private-subject erasure the same export reads
+/// `degraded`, its Timeline member is `evidence-missing` without a digest,
+/// its revision members are `structural-only`, the claim is
+/// `unverifiable-artifacts-missing` and the manifest and provenance digests
+/// differ; the public offline evaluator, run over the `EXM1` bytes fetched
+/// before and after, reports exact members and then the unavailable and
+/// structural artifacts with the weakened claim.
+async fn a_served_export_of_events_and_revisions_rereads_weakened_after_erasure(
+    mode: ServeMode,
+) -> TestResult {
+    let (served, driver, pair) = serve_full_exports(mode)?;
+    let before = exported_events_and_revisions(&served, pair).await?;
+    erase_and_reread(&served, pair.0, &before).await?;
+    served.stop(driver).await?;
+    Ok(())
+}
+
+in_every_serve_mode!(a_served_export_of_events_and_revisions_rereads_weakened_after_erasure);
