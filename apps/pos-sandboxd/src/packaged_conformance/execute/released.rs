@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 use std::future::Future;
-use std::io::Cursor;
+use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
@@ -21,16 +21,42 @@ const ADAPTER_PATH: &str = "/adapter";
 const RELEASE_WINDOW: Duration = Duration::from_mins(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-pub(super) fn execute<T: Send>(
-    client: &(impl GuestExchange + Sync),
-    admitted: &AdmittedSandboxProvider,
-    grant: &GuestCommitment,
-    job: &GuestExecuteJob<'_>,
-    input: &mut Cursor<Vec<u8>>,
-    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
+/// One attempt's exchange with the provider: the guest client, the admitted provider, the grant
+/// commitment and the execute job.
+pub(super) struct Exchange<'a, Client> {
+    pub(super) client: &'a Client,
+    pub(super) admitted: &'a AdmittedSandboxProvider,
+    pub(super) grant: &'a GuestCommitment,
+    pub(super) job: GuestExecuteJob<'a>,
+}
+
+pub(super) fn execute<Adapter, T: Send>(
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
+    input: &mut (impl Read + Seek),
+    wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError>
         + Send,
-    effect: impl FnOnce(MainProcess, [u8; 16], [u8; 32]) -> Result<T, ConformanceError> + Send,
+    effect: impl FnOnce(Adapter, [u8; 16], [u8; 32], &AtomicBool) -> Result<T, ConformanceError> + Send,
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
+    execute_holding(exchange, input, || {}, (wait, effect))
+}
+
+/// [`execute`], calling `on_grant` on the exchange's own thread as soon as the grant is
+/// authenticated, before the exchange sends its input.
+pub(super) fn execute_holding<Adapter, T: Send>(
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
+    input: &mut (impl Read + Seek),
+    mut on_grant: impl FnMut(),
+    (wait, effect): (
+        impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError> + Send,
+        impl FnOnce(Adapter, [u8; 16], [u8; 32], &AtomicBool) -> Result<T, ConformanceError> + Send,
+    ),
+) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
+    let Exchange {
+        client,
+        admitted,
+        grant,
+        job,
+    } = exchange;
     let (attempt_id, unit) = staged_unit(job.spx1)?;
     let (notify, authenticated_grant) = sync_channel(1);
     let exchanged = AtomicBool::new(false);
@@ -41,7 +67,7 @@ pub(super) fn execute<T: Send>(
                 .recv_timeout(EXECUTE_WINDOW.saturating_add(grant.watchdog))
                 .map_err(refused)?;
             let process = wait(&unit, ended)?;
-            effect(process, attempt_id, agr1_digest)
+            effect(process, attempt_id, agr1_digest, ended)
         });
         let execution = client.execute_observing_grant(
             admitted,
@@ -50,6 +76,7 @@ pub(super) fn execute<T: Send>(
             input,
             (&GuestInstantClock::start(), EXECUTE_WINDOW),
             move |digest| {
+                on_grant();
                 notify.try_send(digest).ok();
             },
         );
@@ -78,6 +105,22 @@ pub(super) fn wait_for_adapter(
     unit: &TransientServiceUnitName,
     exchanged: &AtomicBool,
 ) -> Result<MainProcess, ConformanceError> {
+    wait_until(unit, exchanged, handling_adapter)
+}
+
+/// [`wait_for_adapter`] for an adapter that is running, whether or not it handles termination.
+pub(super) fn wait_for_started_adapter(
+    unit: &TransientServiceUnitName,
+    exchanged: &AtomicBool,
+) -> Result<MainProcess, ConformanceError> {
+    wait_until(unit, exchanged, started_adapter)
+}
+
+fn wait_until(
+    unit: &TransientServiceUnitName,
+    exchanged: &AtomicBool,
+    ready: fn(&MainProcess, &str) -> Option<bool>,
+) -> Result<MainProcess, ConformanceError> {
     crate::packaged_conformance::runtime().and_then(|runtime| {
         runtime.block_on(within(
             RELEASE_WINDOW,
@@ -85,6 +128,7 @@ pub(super) fn wait_for_adapter(
                 SystemdTransientUnitTransport::connect_system(),
                 unit,
                 exchanged,
+                ready,
             ),
         ))
     })
@@ -104,11 +148,12 @@ async fn poll_connected<Transport: UnitIdentitySource + Sync, Failure: Display>(
     connect: impl Future<Output = Result<Transport, Failure>>,
     unit: &TransientServiceUnitName,
     exchanged: &AtomicBool,
+    ready: fn(&MainProcess, &str) -> Option<bool>,
 ) -> Result<MainProcess, ConformanceError> {
     let found = match connect.await {
         Ok(transport) => {
             poll_until_exchanged(exchanged, || {
-                adapter_is_main_process(&transport, unit, ADAPTER_PATH)
+                adapter_is_main_process(&transport, unit, ADAPTER_PATH, ready)
             })
             .await
         }
@@ -137,10 +182,11 @@ async fn adapter_is_main_process(
     transport: &(impl UnitIdentitySource + Sync),
     unit: &TransientServiceUnitName,
     adapter_path: &str,
+    ready: fn(&MainProcess, &str) -> Option<bool>,
 ) -> Option<MainProcess> {
     let identity = unit_identity(transport, unit).await?;
     let process = MainProcess::open(identity.1).ok()?;
-    if !running_adapter(&process, adapter_path)? {
+    if !ready(&process, adapter_path)? {
         return None;
     }
     let latest = unit_identity(transport, unit).await;
@@ -158,18 +204,23 @@ async fn unit_identity(
     (invocation != [0; 16]).then_some((invocation, pid))
 }
 
-fn running_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
+fn handling_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
+    let termination_handler = process.catches_termination().ok()?;
+    started_adapter(process, adapter_path)
+        .map(|started| (started, termination_handler) == (true, true))
+}
+
+fn started_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
     let executable = process.executable().ok()?;
     let image = crate::launcher::process_identity::descriptor_identity(executable)?;
     let adapter = process.adapter(adapter_path).ok()?;
-    let termination_handler = process.catches_termination().ok()?;
-    Some((image, termination_handler) == (adapter, true))
+    Some(image == adapter)
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::io::{self, BufRead as _, BufReader};
+    use std::io::{self, BufRead as _, BufReader, Cursor};
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
@@ -261,15 +312,17 @@ mod tests {
                 pid,
                 invocations: Mutex::new(invocations.into_iter()),
             };
-            assert!(adapter_is_main_process(&unit, &name, executable)
-                .await
-                .is_none());
+            assert!(
+                adapter_is_main_process(&unit, &name, executable, handling_adapter)
+                    .await
+                    .is_none()
+            );
         }
         let unit = Unit {
             pid,
             invocations: Mutex::new([[1; 16]; 2].into_iter()),
         };
-        let target = adapter_is_main_process(&unit, &name, executable)
+        let target = adapter_is_main_process(&unit, &name, executable, handling_adapter)
             .await
             .ok_or("the unchanged invocation did not supply its process")?;
         target.signal_qualification_kill()?;
@@ -290,16 +343,49 @@ mod tests {
             pid,
             invocations: Mutex::new([[1; 16]; 2].into_iter()),
         };
-        assert!(adapter_is_main_process(&unit, &name, executable)
-            .await
-            .is_none());
+        assert!(
+            adapter_is_main_process(&unit, &name, executable, handling_adapter)
+                .await
+                .is_none()
+        );
+        let other = std::env::current_exe()?.canonicalize()?;
+        let other = other.to_str().ok_or("invalid test executable path")?;
+        assert_eq!(
+            handling_adapter(&MainProcess::open(pid)?, other),
+            Some(false)
+        );
+        assert_eq!(
+            started_adapter(&MainProcess::open(pid)?, other),
+            Some(false)
+        );
+        assert_eq!(
+            started_adapter(&MainProcess::open(pid)?, executable),
+            Some(true)
+        );
+        let (_handling, handling_pid) =
+            spawn_ready("trap 'exit 0' TERM; printf 'ready\n'; read -r unused")?;
+        assert_eq!(
+            handling_adapter(&MainProcess::open(handling_pid)?, other),
+            Some(false)
+        );
+        let started = Unit {
+            pid,
+            invocations: Mutex::new([[1; 16]; 2].into_iter()),
+        };
+        assert!(
+            adapter_is_main_process(&started, &name, executable, started_adapter)
+                .await
+                .is_some()
+        );
         let again = Unit {
             pid,
             invocations: Mutex::new([[1; 16]; 2].into_iter()),
         };
-        assert!(adapter_is_main_process(&again, &name, "/another/adapter")
-            .await
-            .is_none());
+        assert!(
+            adapter_is_main_process(&again, &name, "/another/adapter", handling_adapter)
+                .await
+                .is_none()
+        );
         Ok(())
     }
 
@@ -312,7 +398,12 @@ mod tests {
         };
         let exchanged = AtomicBool::new(false);
         let (polled, ()) = tokio::join!(
-            poll_connected(std::future::ready(Ok::<_, String>(unit)), &name, &exchanged),
+            poll_connected(
+                std::future::ready(Ok::<_, String>(unit)),
+                &name,
+                &exchanged,
+                handling_adapter
+            ),
             async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 exchanged.store(true, Ordering::Release);
@@ -328,6 +419,7 @@ mod tests {
             std::future::ready(Err::<Unit, _>("no bus")),
             &name,
             &AtomicBool::new(false),
+            handling_adapter,
         )
         .await;
         assert_eq!(
@@ -370,6 +462,7 @@ mod tests {
     fn the_production_wait_ends_with_an_exchange_that_already_ended() -> TestResult {
         let name = TransientServiceUnitName::from_attempt_id([3; 16])?;
         assert!(wait_for_adapter(&name, &AtomicBool::new(true)).is_err());
+        assert!(wait_for_started_adapter(&name, &AtomicBool::new(true)).is_err());
         Ok(())
     }
 
@@ -388,16 +481,13 @@ mod tests {
         let (_child, pid) = runtime_child()?;
         let units = Mutex::new(Vec::new());
         let (executed, effected, attempt) = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |unit: &TransientServiceUnitName, _: &AtomicBool| {
                 units.lock().map(|mut seen| seen.push(unit.clone())).ok();
                 MainProcess::open(pid).map_err(refused)
             },
-            |_, attempt, digest| Ok((attempt, digest)),
+            |_, attempt, digest, _| Ok((attempt, digest)),
         )?;
         assert_eq!(executed.spy1_bytes(), b"spy1");
         assert_eq!(effected, ([0x61; 16], [9; 32]));
@@ -417,13 +507,15 @@ mod tests {
             spx1: b"not an spx1",
         };
         let refused_job = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &job,
+            &Exchange {
+                job,
+                ..case.exchange(&fake)
+            },
             &mut Cursor::new(Vec::new()),
-            |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("never waited")),
-            |_, _, _| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| {
+                Err::<MainProcess, _>(refused("never waited"))
+            },
+            |_, _, _, _| Ok(()),
         );
         assert!(refused_job.is_err());
         let (attempt, unit) = staged_unit(&case.spx1)?;
@@ -437,13 +529,12 @@ mod tests {
     fn an_adapter_that_never_appears_or_an_effect_that_fails_ends_the_run() -> TestResult {
         let (case, fake) = released_job()?;
         let missing = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
-            |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("no adapter")),
-            |_, _, _| Ok(()),
+            |_: &TransientServiceUnitName, _: &AtomicBool| {
+                Err::<MainProcess, _>(refused("no adapter"))
+            },
+            |_, _, _, _| Ok(()),
         );
         assert_eq!(
             missing.err().map(|error| error.to_string()),
@@ -451,13 +542,10 @@ mod tests {
         );
         let (_child, pid) = runtime_child()?;
         let failing = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
-            |_, _, _| Err::<(), _>(refused("effect failed")),
+            |_, _, _, _| Err::<(), _>(refused("effect failed")),
         );
         assert_eq!(
             failing.err().map(|error| error.to_string()),
@@ -471,13 +559,10 @@ mod tests {
         let (case, fake) = released_job()?;
         let (_child, pid) = runtime_child()?;
         let stopped = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
-            |_, _, _| -> Result<(), ConformanceError> {
+            |_, _, _, _| -> Result<(), ConformanceError> {
                 std::panic::resume_unwind(Box::new("the effect panicked"))
             },
         );
