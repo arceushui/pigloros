@@ -367,7 +367,7 @@ pub(super) fn cbor_uint_width(value: u64) -> u64 {
 /// nodes and, when the inputs are grouped, in each of the `g` group
 /// references the Observation node holds: `2 * nodes - 1` times. Nothing
 /// else in the records depends on it.
-fn additions_bytes(
+pub(super) fn additions_bytes(
     token: &CommunityMintedObservationV1,
     quote: &CommunityPassMintedQuoteV1,
 ) -> u64 {

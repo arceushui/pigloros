@@ -34,7 +34,7 @@ use crate::community::pass_planner::{
     CommunityPassStepInputsV1, CommunityPassViewV1,
 };
 use crate::community::pass_publish::tests::materialization::{
-    hold_first_source, minting_burn, minting_burn_retaining, minting_reserve,
+    grouped_token, hold_first_source, minting_burn, minting_burn_retaining, minting_reserve,
 };
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
 use crate::community::pass_record::CommunityPassStatusV1;
@@ -1718,4 +1718,34 @@ fn a_materialization_may_retain_a_ces1_the_closure_holds() -> TestResult {
 #[test]
 fn a_retained_ces1_is_not_counted_in_the_record_bytes() -> TestResult {
     minted_refused_in(true, |token| token.additions.encoded_record_bytes += 1)
+}
+
+#[test]
+fn the_scope_binding_must_carry_the_reserves_input_identity() -> TestResult {
+    refused_by_scope_bytes(|case| Shape {
+        pinned: [Some(hash(0x5d)), None],
+        ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn the_provenance_must_carry_the_reserves_input_identity() -> TestResult {
+    refused_by_scope_bytes(|case| Shape {
+        pinned: [None, Some(hash(0x5d))],
+        ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn grouped_record_bytes_match_the_real_records_at_every_ordinal_width() -> TestResult {
+    use super::binding::additions_bytes;
+    for ordinal in [1, 24, 256, 65_536, 1 << 32] {
+        let (token, quote) = grouped_token(ordinal)?;
+        assert!(quote.terms.nodes > 1);
+        assert_eq!(
+            additions_bytes(&token, &quote),
+            token.additions.encoded_record_bytes
+        );
+    }
+    Ok(())
 }
