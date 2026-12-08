@@ -780,6 +780,21 @@ fn the_requests_must_run_the_planned_invocations() -> TestResult {
 }
 
 #[test]
+fn a_request_may_differ_from_the_planned_invocation_in_its_provenance_root() -> TestResult {
+    scene(|case, mut parts| {
+        let held = *parts.asked[1].as_input();
+        parts.asked[1] = CommunityPreparedInvocationV1::new(CommunityPreparedInvocationInputV1 {
+            provenance_root: [0xee; 32],
+            ..held
+        })?;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let outcome = drive(case, &parts, &mut worker, &mut always())??;
+        assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+        Ok(())
+    })
+}
+
+#[test]
 fn the_requests_must_carry_the_installed_state_limit() -> TestResult {
     refused_with(|_, parts| {
         parts.state_bytes += 1;
@@ -953,12 +968,28 @@ fn minting_scene(
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let (sources, plan) = minting_burn(&mut case, &rows)?;
-    let mut parts = Parts::new(&case)?;
-    parts.requote(&case, CommunityPassObservationUseV1::Minted(&sources))?;
-    let budget = parts.bytes.digests[0];
-    let minted = minting_reserve(&mut case, &sources, (plan, budget))?;
+    let (parts, minted, sources) = minting_prepared(&mut case, &rows)?;
     check(&mut case, parts, minted, sources)
+}
+
+type Minting = (
+    Parts,
+    (CommunityReserveInputV1, CommunityObservationPublicationV1),
+    CommunityObservationSourcesV1,
+);
+
+/// The parts quoted over the minted observation and the Reserve and
+/// publication built over that quote.
+fn minting_prepared(
+    case: &mut Case<'_>,
+    rows: &[pos_core::community_lifecycle::CommunityProfileMemberV1<'_>],
+) -> Fallible<Minting> {
+    let (sources, plan) = minting_burn(case, rows)?;
+    let mut parts = Parts::new(case)?;
+    parts.requote(case, CommunityPassObservationUseV1::Minted(&sources))?;
+    let budget = parts.bytes.digests[0];
+    let minted = minting_reserve(case, &sources, (plan, budget))?;
+    Ok((parts, minted, sources))
 }
 
 #[test]
