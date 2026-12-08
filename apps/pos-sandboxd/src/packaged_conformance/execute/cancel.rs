@@ -1,7 +1,8 @@
 //! Cancel the exact running adapter witnessed by the guest selector.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pos_reference::provider_transport::guest::{
@@ -50,6 +51,10 @@ pub(super) fn execute(
 }
 
 /// Cancel as soon as the provider knows the attempt, before it can have released the adapter.
+///
+/// The exchange holds its input back once the grant is authenticated and sends it only after the
+/// cancellation is being sent. The provider records a cancellation of an attempt that awaits its
+/// input or has not started its run, and ends it without a release.
 pub(super) fn execute_before_release(
     client: &(impl GuestExchange + Sync),
     admitted: &AdmittedSandboxProvider,
@@ -57,24 +62,101 @@ pub(super) fn execute_before_release(
     job: &GuestExecuteJob<'_>,
     input: &mut Cursor<Vec<u8>>,
 ) -> Result<GuestExecution, ConformanceError> {
-    released::execute(
+    let gate = Gate::default();
+    released::execute_holding(
         client,
         admitted,
         grant,
         job,
-        input,
-        |_, _| Ok(()),
-        |(), attempt_id, agr1_digest, exchanged| {
-            cancel_by(
-                Instant::now() + KNOWN_WINDOW,
-                exchanged,
-                client,
-                admitted,
-                (attempt_id, agr1_digest),
-            )
-        },
+        &mut HeldInput { input, gate: &gate },
+        || gate.hold(),
+        (
+            |_: &_, _: &_| Ok(()),
+            |(), attempt_id, agr1_digest, exchanged: &AtomicBool| {
+                gate.open();
+                cancel_by(
+                    Instant::now() + KNOWN_WINDOW,
+                    exchanged,
+                    client,
+                    admitted,
+                    (attempt_id, agr1_digest),
+                )
+            },
+        ),
     )
     .and_then(bound)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Hold {
+    Free,
+    Held,
+    Open,
+}
+
+/// Holds back the reads of an input from the grant until the cancellation opens it.
+struct Gate {
+    state: Mutex<Hold>,
+    changed: Condvar,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(Hold::Free),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl Gate {
+    fn hold(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *state = if *state == Hold::Free {
+            Hold::Held
+        } else {
+            *state
+        };
+    }
+
+    fn open(&self) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Hold::Open;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self, window: Duration) -> io::Result<()> {
+        let (_guard, waited) = self
+            .changed
+            .wait_timeout_while(
+                self.state.lock().unwrap_or_else(PoisonError::into_inner),
+                window,
+                |state| *state == Hold::Held,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct HeldInput<'gate, 'input> {
+    input: &'input mut Cursor<Vec<u8>>,
+    gate: &'gate Gate,
+}
+
+impl Read for HeldInput<'_, '_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.gate.pass(KNOWN_WINDOW)?;
+        self.input.read(buffer)
+    }
+}
+
+impl Seek for HeldInput<'_, '_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.input.seek(position)
+    }
 }
 
 fn bound(
@@ -560,8 +642,9 @@ pub(super) mod tests {
         let case = Case::new(ended.attempt)?;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (requests, spy1) = (Arc::clone(&calls), ended.spy1.clone());
-        let fake = FakeExchange::running(move |_, granted| {
+        let fake = FakeExchange::running(move |input, granted| {
             granted(GRANT);
+            assert!(input.read(&mut [0_u8; 1]).is_ok());
             (0..500).any(|_| {
                 let answered = requests.lock().is_ok_and(|seen| seen.len() >= 2);
                 if !answered {
@@ -590,5 +673,47 @@ pub(super) mod tests {
         assert_eq!(execution.spy1_bytes(), ended.spy1);
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(2));
         Ok(())
+    }
+
+    #[test]
+    fn the_input_is_held_from_the_grant_until_the_cancellation_opens_it() -> TestResult {
+        let gate = Gate::default();
+        let mut input = Cursor::new(b"input".to_vec());
+        let mut held = HeldInput {
+            input: &mut input,
+            gate: &gate,
+        };
+        let mut buffer = [0_u8; 5];
+        held.read_exact(&mut buffer)?;
+        assert_eq!(&buffer, b"input");
+        assert_eq!(held.seek(SeekFrom::Start(0))?, 0);
+        gate.hold();
+        gate.hold();
+        let (started, running) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                started.send(()).ok();
+                held.read_exact(&mut buffer)
+            });
+            running.recv().ok();
+            assert!(!reader.is_finished());
+            gate.open();
+            assert!(reader.join().is_ok_and(|read| read.is_ok()));
+        });
+        gate.hold();
+        assert!(gate.pass(Duration::from_millis(1)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_input_that_is_never_opened_times_out() {
+        let gate = Gate::default();
+        gate.hold();
+        let timed_out = gate.pass(Duration::from_millis(1));
+        assert_eq!(
+            timed_out.err().map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert!(Gate::default().pass(Duration::from_millis(1)).is_ok());
     }
 }
