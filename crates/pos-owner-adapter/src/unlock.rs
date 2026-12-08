@@ -45,7 +45,7 @@
 
 use std::sync::Mutex;
 
-use pos_core::EntityId;
+use pos_core::{EntityId, KeyIdentityV1};
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
 };
@@ -59,6 +59,7 @@ use pos_owner_bridge_codec::{
     encode_subject_credential_binding, SubjectCredentialBindingV1, SubjectId,
     MAX_SUBJECT_CREDENTIAL_BINDING_BYTES,
 };
+use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectKeyringV1};
 use ulid::Ulid;
 
 use crate::inventory::{Inventory, Parsed, StoredBinding};
@@ -134,6 +135,23 @@ impl SubjectKeyringEntry {
     #[must_use]
     pub fn root_material_digest(&self) -> [u8; 32] {
         *self.root.material_digest().as_bytes()
+    }
+
+    /// Hand the opened root and its wrap to `keyring` for the wrap's epoch,
+    /// consuming the entry.
+    ///
+    /// The root was opened and checked against the registry identity by this
+    /// adapter, so the keyring takes it without the PRF output. No key
+    /// material is exposed.
+    ///
+    /// # Errors
+    /// Returns the keyring's refusal for another subject's wrap or an epoch
+    /// that is already unlocked; the root is wiped and the keyring unchanged.
+    pub fn install_into(
+        self,
+        keyring: &mut SubjectKeyringV1,
+    ) -> Result<KeyIdentityV1, SubjectDataConsumerErrorV1> {
+        keyring.install_opened(self.wrap, self.root)
     }
 }
 

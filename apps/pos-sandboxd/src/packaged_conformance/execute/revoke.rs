@@ -5,12 +5,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use pos_reference::provider_admission::test_support::ProviderRevocation;
-use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
-};
+use pos_reference::provider_transport::guest::{GuestExchange, GuestExecution};
 use pos_reference::sandbox_provider_protocol::{SandboxProviderResult, SandboxTerminalOutcome};
 use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
 
+use super::released::Exchange;
 use super::{refused, released, ConformanceError};
 use crate::{MainProcess, TransientServiceUnitName};
 
@@ -22,25 +21,16 @@ const REVOCATION_WINDOW: Duration = Duration::from_secs(30);
 /// The attempt can only end cancelled because the revocation cancelled it. The result is the
 /// attempt's terminal execution and the digest of the grant that the cancellation is bound to.
 pub(super) fn execute(
-    client: &(impl GuestExchange + Sync),
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
     admitted: &AdmittedSelectorProvider,
-    grant: &GuestCommitment,
-    job: &GuestExecuteJob<'_>,
     input: &mut Cursor<Vec<u8>>,
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
         + Send,
 ) -> Result<(GuestExecution, [u8; 32]), ConformanceError> {
-    released::execute(
-        client,
-        admitted.provider(),
-        grant,
-        job,
-        input,
-        wait,
-        |_, attempt_id, agr1_digest, _| {
-            revoke_provider(client, admitted, attempt_id).map(|()| agr1_digest)
-        },
-    )
+    let client = exchange.client;
+    released::execute(exchange, input, wait, |_, attempt_id, agr1_digest, _| {
+        revoke_provider(client, admitted, attempt_id).map(|()| agr1_digest)
+    })
     .and_then(|(execution, agr1_digest, attempt_id)| {
         bound(&execution, attempt_id).map(|()| (execution, agr1_digest))
     })
@@ -118,10 +108,8 @@ mod tests {
         pid: u32,
     ) -> Result<(GuestExecution, [u8; 32]), ConformanceError> {
         execute(
-            fake,
+            &case.exchange(fake),
             &case.selector,
-            &case.grant,
-            &case.job(),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
         )

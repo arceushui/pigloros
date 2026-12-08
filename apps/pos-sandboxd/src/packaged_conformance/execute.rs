@@ -65,6 +65,8 @@ mod qualified;
 mod released;
 mod revoke;
 
+use self::released::Exchange;
+
 /// The file the stager writes the SPX1 request to, and this mode reads.
 pub(super) const SPX1_FILE: &str = "spx1";
 /// The file of the EVR1 evaluation.
@@ -108,16 +110,6 @@ enum ControlCase {
     CancelBeforeRelease,
     CancelRunning,
     RevokeRunning,
-}
-
-impl ControlCase {
-    const fn act(self) -> &'static str {
-        match self {
-            Self::CancelBeforeRelease => "cancel-before-release",
-            Self::CancelRunning => "cancel",
-            Self::RevokeRunning => "revoke",
-        }
-    }
 }
 
 /// A conformance case whose provider admission is refused before any attempt.
@@ -469,45 +461,48 @@ fn run_control<Host: Environment>(
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     let (admitted, grant, client) = admit_case(host, &case, true)?;
-    let job = GuestExecuteJob {
-        evaluation: &case.evaluation,
-        spx1: &case.spx1,
+    let exchange = Exchange {
+        client: &client,
+        admitted: admitted.provider(),
+        grant: &grant,
+        job: GuestExecuteJob {
+            evaluation: &case.evaluation,
+            spx1: &case.spx1,
+        },
     };
     let mut input = Cursor::new(case.input);
-    let (mut execution, rows) = match control {
-        ControlCase::CancelBeforeRelease => {
-            cancel::execute_before_release(&client, admitted.provider(), &grant, &job, &mut input)
-                .map(|execution| (execution, Vec::new()))
-        }
-        ControlCase::CancelRunning => cancel::execute(
-            &client,
-            admitted.provider(),
-            &grant,
-            &job,
-            &mut input,
-            |unit, exchanged| host.wait_for_started_adapter(unit, exchanged),
-        )
-        .map(|execution| (execution, Vec::new())),
-        ControlCase::RevokeRunning => revoke::execute(
-            &client,
-            &admitted,
-            &grant,
-            &job,
-            &mut input,
-            |unit, exchanged| host.wait_for_started_adapter(unit, exchanged),
-        )
-        .map(|(execution, agr1)| {
-            (
-                execution,
-                vec![format!("revoke\t{}\tcancelled", lower_hex(&agr1))],
-            )
-        }),
-    }?;
+    let (act, outcome) = match control {
+        ControlCase::CancelBeforeRelease => (
+            "cancel-before-release",
+            cancel::execute_before_release(&exchange, &mut input)
+                .map(|execution| (execution, Vec::new())),
+        ),
+        ControlCase::CancelRunning => (
+            "cancel",
+            cancel::execute(&exchange, &mut input, |unit, exchanged| {
+                host.wait_for_started_adapter(unit, exchanged)
+            })
+            .map(|execution| (execution, Vec::new())),
+        ),
+        ControlCase::RevokeRunning => (
+            "revoke",
+            revoke::execute(&exchange, &admitted, &mut input, |unit, exchanged| {
+                host.wait_for_started_adapter(unit, exchanged)
+            })
+            .map(|(execution, agr1)| {
+                (
+                    execution,
+                    vec![format!("revoke\t{}\tcancelled", lower_hex(&agr1))],
+                )
+            }),
+        ),
+    };
+    let (mut execution, rows) = outcome?;
     execution
         .report()
         .map_err(refused)?
         .into_iter()
-        .chain([format!("act\t{}\tdelivered", control.act())])
+        .chain([format!("act\t{act}\tdelivered")])
         .chain(rows)
         .try_for_each(|line| report_line(report, &line))
 }
@@ -633,19 +628,21 @@ fn run_signed(
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
         + Send,
 ) -> Result<GuestExecution, ConformanceError> {
+    let exchange = Exchange {
+        client,
+        admitted,
+        grant,
+        job: *job,
+    };
     match action {
-        SignedCase::Cancel => cancel::execute(client, admitted, grant, job, &mut input, wait),
+        SignedCase::Cancel => cancel::execute(&exchange, &mut input, wait),
         SignedCase::FailInput => input_failure::execute(client, admitted, grant, job, input),
-        SignedCase::SignalAdapter => released::execute(
-            client,
-            admitted,
-            grant,
-            job,
-            &mut input,
-            wait,
-            |process, _, _, _| process.signal_qualification_kill().map_err(refused),
-        )
-        .map(|(execution, (), _)| execution),
+        SignedCase::SignalAdapter => {
+            released::execute(&exchange, &mut input, wait, |process, _, _, _| {
+                process.signal_qualification_kill().map_err(refused)
+            })
+            .map(|(execution, (), _)| execution)
+        }
         SignedCase::Run => client
             .execute_when_open(
                 admitted,
