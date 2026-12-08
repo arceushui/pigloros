@@ -9,15 +9,19 @@ use pos_core::community_lifecycle::{
     CommunityOriginalProvenanceV1, CommunityPreparedInvocationInputV1, CommunityScopeBindingV1,
 };
 
+use super::super::super::pass_install::community_roster_quarantine_keys_v1;
+
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::pass_abort::CommunityPassAbortScopeV1;
 use super::super::super::pass_planner::{CommunityPassQuotedV1, CommunityPassStepInputsV1};
 use super::super::super::pass_writer::CommunityReserveInputV1;
 use super::super::super::store_domain::CommunityStoreDomainV1;
 use super::super::CommunityWorkerRequestV1;
+use super::CommunityPassPlanInputV1;
 
 /// What the planner and the quote judged, and what the caller supplied.
 pub(super) struct BindingV1<'a> {
+    pub(super) plan: CommunityPassPlanInputV1<'a>,
     pub(super) due: &'a [usize],
     pub(super) quoted: &'a CommunityPassQuotedV1,
     pub(super) reserve: &'a CommunityReserveInputV1,
@@ -38,6 +42,8 @@ impl BindingV1<'_> {
         self.check_roster()?;
         self.check_requests()?;
         self.check_quote()?;
+        self.check_demand()?;
+        self.check_frame()?;
         self.check_observation()?;
         self.check_scope()?;
         self.check_controls()
@@ -95,6 +101,58 @@ impl BindingV1<'_> {
             input.maximum_required_bytes,
         ];
         agree(facts.cbq1_digest == quote.digest() && facts.quote_maxima == maxima)
+    }
+
+    /// The facts the writer sizes the pass's entries and keys from are the
+    /// quote's demand and scope set.
+    fn check_demand(&self) -> Result<(), Error> {
+        let demand = self.quoted.demand();
+        let facts = &self.reserve.pass;
+        agree(
+            self.reserve.pass_rows == demand.erasure_rows()[1]
+                && facts.own_keys == demand.own_keys()
+                && facts.scope_set_digest == self.quoted.scope_set_digest(),
+        )
+    }
+
+    /// The Reserve is for the Timeline and generation the view was read
+    /// at, under the planner's sample, the installed profile and the
+    /// roster's quarantine keys, and names the members' CMB1 digests the
+    /// view and the quote carry.
+    fn check_frame(&self) -> Result<(), Error> {
+        let progress = self.plan.view.host_progress;
+        let reserve = self.reserve;
+        let profile = self.plan.installation.profile;
+        let sampled =
+            self.plan.request.reservation_sample_micros == reserve.reservation_sample_micros;
+        agree(
+            progress.timeline() == reserve.timeline
+                && progress.generation() == reserve.generation
+                && sampled
+                && profile.digest() == reserve.request.profile_digest
+                && self.keys_agree()
+                && self.members_agree(),
+        )
+    }
+
+    fn keys_agree(&self) -> bool {
+        community_roster_quarantine_keys_v1(self.plan.installation.profile, self.reserve.timeline)
+            .is_ok_and(|keys| keys == self.reserve.roster_quarantine_keys)
+    }
+
+    fn members_agree(&self) -> bool {
+        let viewed = self
+            .due
+            .iter()
+            .map(|index| self.plan.view.members.get(*index));
+        self.reserve
+            .pass
+            .members
+            .iter()
+            .zip(viewed)
+            .all(|(member, view)| {
+                view.is_some_and(|view| view.member_binding_digest == member.cmb1_digest)
+            })
     }
 
     fn check_observation(&self) -> Result<(), Error> {

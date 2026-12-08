@@ -16,7 +16,10 @@
 //! the call checks that they agree with the plan: the Reserve's members, the
 //! requests and the control identities name the due members, the quote's
 //! digest and maxima and the observation use are the Reserve's, and the pass
-//! scope bytes match the pass facts. The writer then checks the rest itself.
+//! scope bytes match the pass facts. The Reserve's rows, keys and scope set
+//! are the quote's; its Timeline, generation, sample, profile, quarantine
+//! keys and member digests are the view's and the plan's. The writer then
+//! checks the rest itself.
 //! The call holds the guard from entry to the end of a failure Abort, and
 //! the record stays live until the pass is resolved.
 //!
@@ -67,7 +70,8 @@ use super::{
 pub struct CommunityPassPlanInputV1<'a> {
     /// The installed composition.
     pub installation: CommunityPassInstallationV1<'a>,
-    /// T's selected state, read under the call's guard.
+    /// T's selected state, read by the caller: the writer re-checks the
+    /// generation, head and counters.
     pub view: CommunityPassViewV1<'a>,
     /// The request values the planner judges.
     pub request: CommunityPassRequestV1,
@@ -247,6 +251,7 @@ impl MemoryCommunityDomainV1 {
         planned.admit(self, reused.is_none())?;
         let quoted = planned.quote(self, due.plan.steps, due.plan.observation)?;
         BindingV1 {
+            plan: due.plan,
             due: planned.due_members(),
             quoted: &quoted,
             reserve: &reserve.input,

@@ -141,6 +141,8 @@ struct Parts {
     /// The State limit each request carries.
     state_bytes: u64,
     bytes: ScopeBytes,
+    /// The quote's erasure rows, own keys and scope set digest.
+    demanded: Demanded,
     control_ids: Vec<[u8; 16]>,
     unresolved: bool,
     steps: usize,
@@ -218,14 +220,21 @@ const REQUEST: CommunityPassRequestV1 = CommunityPassRequestV1 {
     reservation_sample_micros: SAMPLE,
 };
 
+/// The facts of the planner's demand that the Reserve carries.
+struct Demanded {
+    pass_rows: u64,
+    own_keys: u64,
+    scope_set_digest: pos_core::Hash,
+}
+
 /// The CBQ1 the planner quotes for the due members `prepared` over
-/// `observation`.
+/// `observation`, and its demand.
 fn planned_quote(
     case: &Case<'_>,
     (progress, members): (&CommunityHostProgressV1, &[CommunityPassMemberViewV1]),
     prepared: &[CommunityPreparedInvocationV1<'static>],
     observation: CommunityPassObservationUseV1<'_>,
-) -> Fallible<CommunityBudgetQuoteV1> {
+) -> Fallible<(CommunityBudgetQuoteV1, Demanded)> {
     let port = &case.domain.world.domain;
     let installation = CommunityPassInstallationV1 {
         profile: &case.profile,
@@ -237,11 +246,13 @@ fn planned_quote(
         return Err("a due pass".into());
     };
     let steps = steps_of(prepared, prepared.len());
-    Ok(due
-        .quote(port, &steps, observation)?
-        .quote()
-        .quote()
-        .clone())
+    let quoted = due.quote(port, &steps, observation)?;
+    let demanded = Demanded {
+        pass_rows: quoted.demand().erasure_rows()[1],
+        own_keys: quoted.demand().own_keys(),
+        scope_set_digest: quoted.scope_set_digest(),
+    };
+    Ok((quoted.quote().quote().clone(), demanded))
 }
 
 impl Parts {
@@ -254,6 +265,11 @@ impl Parts {
             indices: vec![0, 1],
             state_bytes: STATE_LIMITS[0],
             bytes: ScopeBytes::unset(),
+            demanded: Demanded {
+                pass_rows: 0,
+                own_keys: 0,
+                scope_set_digest: pos_core::Hash::zero(),
+            },
             control_ids: vec![[0x71; 16], [0x72; 16]],
             unresolved: false,
             steps: 2,
@@ -269,8 +285,9 @@ impl Parts {
         observation: CommunityPassObservationUseV1<'_>,
     ) -> TestResult {
         let view = (&self.progress, self.members.as_slice());
-        let quote = planned_quote(case, view, &self.prepared, observation)?;
+        let (quote, demanded) = planned_quote(case, view, &self.prepared, observation)?;
         self.bytes = ScopeBytes::new(&quote)?;
+        self.demanded = demanded;
         Ok(())
     }
 }
@@ -303,6 +320,9 @@ fn bind(mut input: CommunityReserveInputV1, parts: &Parts) -> Fallible<Community
     input.pass.csb1_digest = parts.bytes.digests[1];
     input.pass.cpv1_digest = parts.bytes.digests[2];
     input.pass.quote_maxima = parts.bytes.maxima;
+    input.pass_rows = parts.demanded.pass_rows;
+    input.pass.own_keys = parts.demanded.own_keys;
+    input.pass.scope_set_digest = parts.demanded.scope_set_digest;
     Ok(input)
 }
 
@@ -813,7 +833,7 @@ fn the_requests_must_be_the_due_members() -> TestResult {
 #[test]
 fn the_reserve_must_carry_the_planned_quote_digest() -> TestResult {
     scene(|case, mut parts| {
-        let planned = planned_quote(
+        let (planned, _) = planned_quote(
             case,
             (&parts.progress, &parts.members),
             &parts.prepared,
@@ -859,7 +879,7 @@ fn the_reserve_must_use_the_planned_observation() -> TestResult {
 fn the_pass_provenance_must_chain_to_its_quote_and_scope_binding() -> TestResult {
     for links in [[Some(hash(0x6a)), None], [None, Some(hash(0x6b))]] {
         scene(|case, mut parts| {
-            let quote = planned_quote(
+            let (quote, _) = planned_quote(
                 case,
                 (&parts.progress, &parts.members),
                 &parts.prepared,
@@ -1083,6 +1103,97 @@ fn a_refused_abort_hands_back_the_failures_to_abort_again() -> TestResult {
             },
         )?;
         assert_eq!(status(case), Some(CommunityPassStatusV1::Aborted));
+        Ok(())
+    })
+}
+
+/// A call whose Reserve is bound after `edit` changed the parts the plan
+/// reads, so that only the edited agreement is broken.
+fn refused_after_requote(edit: impl FnOnce(&mut Parts) -> TestResult) -> TestResult {
+    scene(|case, mut parts| {
+        edit(&mut parts)?;
+        parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
+        let input = bound_input(case, &parts)?;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive_with(case, &parts, input, &mut worker, &mut always());
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(worker.invoked().is_empty());
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_quoted_erasure_rows() -> TestResult {
+    refused_with(|input, _| {
+        input.pass_rows += 1;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_quoted_own_keys() -> TestResult {
+    refused_with(|input, _| {
+        input.pass.own_keys += 1;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_pass_scope_set() -> TestResult {
+    refused_with(|input, _| {
+        input.pass.scope_set_digest = hash(0x66);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_be_for_the_views_timeline() -> TestResult {
+    refused_after_requote(|parts| {
+        let other = pos_core::TimelineId::from_ulid(ulid::Ulid::from_bytes([0x44; 16]));
+        parts.progress =
+            CommunityHostProgressV1::new(other, parts.progress.generation(), None, None)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_be_for_the_views_generation() -> TestResult {
+    refused_after_requote(|parts| {
+        parts.progress = CommunityHostProgressV1::new(target(), [0x45; 16], None, None)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_planned_reservation_sample() -> TestResult {
+    refused_with(|input, _| {
+        input.reservation_sample_micros += 1;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_installed_profile_digest() -> TestResult {
+    refused_with(|input, _| {
+        input.request.profile_digest = hash(0x67);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_rosters_quarantine_keys() -> TestResult {
+    refused_with(|input, _| {
+        input.roster_quarantine_keys[0] = hash(0x65);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_views_member_digests() -> TestResult {
+    refused_after_requote(|parts| {
+        parts.members[1].member_binding_digest = hash(0x64);
         Ok(())
     })
 }
