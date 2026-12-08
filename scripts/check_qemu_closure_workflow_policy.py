@@ -256,25 +256,26 @@ def load_workflow(text: str) -> dict:
 VECTOR = "crates/pos-conformance/tests/vectors/provider-cases-v1.json"
 GUEST = "deploy/nixos/qemu-evidence/guest.nix"
 COLLECTOR = "deploy/nixos/qemu-evidence/collect-evidence.sh"
-# The control cases the guest drives, by case id, with the act the committed vector gives each.
-GUEST_CONTROL_CASES = {"cancel-before-release": "cancel-before-release", "cancel-while-running": "cancel"}
+# The control cases the guest does not drive yet, by case id.
+GUEST_UNDRIVEN_CASES = frozenset({"broker-crash-recovery"})
 
 
 def check_guest_cases(producers: dict[str, str]) -> None:
-    """The guest must still produce the control cases the judge no longer lets go unrun.
+    """The guest must produce every driven control and admission case the judge lets go unrun.
 
     The judge allows a whole runner to stay `not run`, so a case table or collector that drifted
-    from the vector would hide a missing cancel case instead of failing it.
+    from the vector would hide a missing case instead of failing it.
     """
-    control = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
-               if case["runner"] == "control"}
+    driven = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
+              if case["runner"] in ("control", "admission")
+              and case["id"] not in GUEST_UNDRIVEN_CASES}
     listed = re.search(r"guestActs = \[(.*?)\];", producers[GUEST], re.DOTALL)
     acts = set(re.findall(r'"([^"]+)"', listed.group(1))) if listed else set()
-    if acts != set(GUEST_CONTROL_CASES.values()):
-        raise PolicyError("the guest case table does not run the cancel cases")
-    for case_id, act in GUEST_CONTROL_CASES.items():
-        if control.get(case_id) != act or f"{case_id})" not in producers[COLLECTOR]:
-            raise PolicyError(f"the guest does not run the control case {case_id}")
+    if acts != set(driven.values()):
+        raise PolicyError("the guest case table does not run the control and admission cases")
+    for case_id in driven:
+        if f"{case_id})" not in producers[COLLECTOR]:
+            raise PolicyError(f"the guest does not run the case {case_id}")
 
 
 def check(workflow: dict, producers: dict[str, str]) -> None:
