@@ -16,6 +16,9 @@ test-support = [
   "pos-owner-bridge/test-support",
   "dep:pos-store",
   "pos-store/test-support",
+  "dep:ed25519-dalek",
+  "dep:rand",
+  "dep:rustix",
 ]
 
 [dependencies]
@@ -30,17 +33,21 @@ thiserror = { workspace = true }
 ulid = { workspace = true }
 zeroize = { workspace = true }
 
-# The owner signing key file custody (root/signing_key.rs) is Linux-only.
+# The owner signing key file custody (root/signing_key.rs) is Linux-only and
+# exists only with test-support until activation.
 [target.'cfg(target_os = "linux")'.dependencies]
-ed25519-dalek = { workspace = true }
-libc = { workspace = true }
-rustix = { workspace = true, features = ["process"] }
+ed25519-dalek = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["process"] }
 
 [dev-dependencies]
 # Unit tests build the gated modules under cfg(test), which needs the gated
 # encryptor lock and the bridge fakes.
 pos-owner-bridge = { path = "../pos-owner-bridge", features = ["test-support"] }
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 # The acceptance matrix runs over the durable subject key staging store.
 pos-store = { path = "../pos-store", features = ["test-support"] }
 tempfile = "3"

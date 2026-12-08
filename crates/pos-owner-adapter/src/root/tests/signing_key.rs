@@ -122,14 +122,18 @@ fn a_symlink_a_directory_and_a_second_link_are_refused() -> TestResult {
 }
 
 #[test]
-fn a_lost_key_file_never_replaces_the_registered_identity() -> TestResult {
+fn a_lost_key_file_is_not_recreated_at_the_same_or_a_later_epoch() -> TestResult {
     let fixture = installed(true)?;
     seeded(&fixture)?;
     fs::remove_file(key_path(&fixture))?;
-    assert_eq!(
-        refused_with(&fixture, 1)?,
-        Some(OwnerRootErrorV1::SigningIdentityRefused)
-    );
+    for epoch in [1, 2] {
+        assert_eq!(
+            refused_with(&fixture, epoch)?,
+            Some(OwnerRootErrorV1::SigningIdentityRefused)
+        );
+        assert!(!key_path(&fixture).exists());
+        assert!(!fixture.leaf().join("owner-signing-key.v1.new").exists());
+    }
     Ok(())
 }
 
@@ -138,6 +142,8 @@ fn a_key_that_differs_from_the_registered_identity_is_refused() -> TestResult {
     let fixture = installed(true)?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
     root.register_signing_identity(1, &signing_material())?;
+    fs::write(key_path(&fixture), derived::<32>("placed owner key"))?;
+    set_mode(&key_path(&fixture), 0o600)?;
     assert_eq!(
         root.load_or_create_signing_identity(1).err(),
         Some(OwnerRootErrorV1::SigningIdentityRefused)
