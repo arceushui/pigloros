@@ -13,7 +13,7 @@ use pos_core::{
     ids::{EntityId, EventId, TimelineId},
     EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash,
     KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1,
-    OwnerIdV1, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
+    OwnerIdV1, PublicKey, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
 };
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
@@ -571,6 +571,22 @@ fn pending_destructions_list_the_registry_requests() -> TestResult {
             signing_keys: Vec::new(),
         }
     );
+    Ok(())
+}
+
+#[test]
+fn the_owner_signing_identity_registers_in_the_guarded_transaction() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let key = Hash::from_bytes(*blake3::hash(b"owner signing material").as_bytes());
+    let public = PublicKey::from_bytes(*blake3::hash(b"owner signing public key").as_bytes());
+    let registered =
+        store.guarded(|binding| register_owner_signing_key(binding, 1, key, public))??;
+    assert_eq!(registered, KeyRegistrationOutcomeV1::Registered);
+    let replayed =
+        store.guarded(|binding| register_owner_signing_key(binding, 1, key, public))??;
+    assert_eq!(replayed, KeyRegistrationOutcomeV1::AlreadyRegistered);
+    let stale = store.guarded(|binding| register_owner_signing_key(binding, 0, key, public))?;
+    assert_refused(&stale);
     Ok(())
 }
 

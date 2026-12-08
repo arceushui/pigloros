@@ -72,7 +72,7 @@ fn registry_of<S: ConsentSeedingStoreV1>(
 ) -> TestResult<KeyRegistryStateV1> {
     let mut registry = store.load_key_registry()?.unwrap_or_default();
     for signer in signers {
-        registry.register_key(signer.registration())?;
+        registry.register_key_for_fixture(signer.registration())?;
     }
     Ok(registry)
 }
@@ -131,7 +131,8 @@ impl<S: ConsentSeedingStoreV1> Ledger<S> {
 
     /// Register `next` as the active identity, retaining earlier keys.
     pub(crate) fn rotate(&mut self, next: &Signer) -> TestResult {
-        self.registry.register_key(next.registration())?;
+        self.registry
+            .register_key_for_fixture(next.registration())?;
         self.store.save_key_registry(&self.registry)?;
         Ok(())
     }

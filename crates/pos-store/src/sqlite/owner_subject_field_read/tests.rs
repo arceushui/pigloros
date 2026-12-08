@@ -188,7 +188,7 @@ fn register_signing(
     identity: KeyIdentityV1,
     material: &SigningKeyMaterial,
 ) -> TestResult {
-    registry.register_key(KeyRegistrationV1::new(
+    registry.register_key_for_fixture(KeyRegistrationV1::new(
         identity,
         material.material_digest(),
         Some(material.public_verification_key()),

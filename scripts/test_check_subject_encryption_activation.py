@@ -25,6 +25,7 @@ class ActivationPolicyTests(unittest.TestCase):
         # The lease constructor, the root guard and the permit minter.
         for name in [
             "OwnerStoreRootGuardV1",
+            "register_owner_process_key",
             "acquire_gateway_consent_lease",
             "mint_owner_consent_permit",
             "destroy_subject_key",

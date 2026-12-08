@@ -146,7 +146,7 @@ fn register_signing(
     registry: &mut KeyRegistryStateV1,
     (material, identity): &(SigningKeyMaterial, KeyIdentityV1),
 ) -> TestResult {
-    registry.register_key(KeyRegistrationV1::new(
+    registry.register_key_for_fixture(KeyRegistrationV1::new(
         *identity,
         material.material_digest(),
         Some(material.public_verification_key()),
