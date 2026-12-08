@@ -654,3 +654,101 @@ fn the_qualified_open_validates_the_receipt_and_staging_tables() -> TestResult {
     closed(installed("PRAGMA user_version = 0")?.open()?)?;
     Ok(())
 }
+
+fn seed_owned_timeline(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    id: &str,
+    parent: Option<&str>,
+    owner: &str,
+) -> TestResult {
+    let conn = &binding.store().conn;
+    conn.execute(
+        "INSERT INTO timelines (id, mode, parent_id, chain_head) VALUES (?1, 'live', ?2, x'00')",
+        rusqlite::params![id, parent],
+    )?;
+    conn.execute(
+        "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
+        rusqlite::params![id, owner],
+    )?;
+    Ok(())
+}
+
+fn assert_subject_timeline_refused(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    subject: EntityId,
+) {
+    assert!(
+        matches!(
+            subject_root_timeline(binding, subject),
+            Err(CoreError::Storage(text)) if text == "subject timeline lookup was refused"
+        ),
+        "{subject:?}"
+    );
+}
+
+#[test]
+fn the_subject_root_timeline_is_read_inside_the_guarded_transaction() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let subject = EntityId::new();
+    let other = EntityId::new();
+    let root = TimelineId::new();
+    store.guarded(|binding| {
+        seed_owned_timeline(binding, &root.to_string(), None, &subject.to_string())?;
+        seed_owned_timeline(
+            binding,
+            &TimelineId::new().to_string(),
+            Some(&root.to_string()),
+            &subject.to_string(),
+        )?;
+        seed_owned_timeline(
+            binding,
+            &TimelineId::new().to_string(),
+            None,
+            &other.to_string(),
+        )?;
+        assert_eq!(subject_root_timeline(binding, subject)?, root);
+        assert_subject_timeline_refused(binding, EntityId::new());
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    store.guarded(|binding| {
+        assert_eq!(subject_root_timeline(binding, subject)?, root);
+        Ok::<_, CoreError>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn a_subject_owning_a_second_imported_style_root_is_refused() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let subject = EntityId::new();
+    store.guarded(|binding| {
+        for _ in 0..2 {
+            seed_owned_timeline(
+                binding,
+                &TimelineId::new().to_string(),
+                None,
+                &subject.to_string(),
+            )?;
+        }
+        assert_subject_timeline_refused(binding, subject);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn an_unparsable_or_unreadable_timeline_row_is_refused() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let subject = EntityId::new();
+    store.guarded(|binding| {
+        seed_owned_timeline(binding, "not-a-timeline-id", None, &subject.to_string())?;
+        assert_subject_timeline_refused(binding, subject);
+        binding
+            .store()
+            .conn
+            .execute_batch("DROP TABLE timeline_owners")?;
+        assert_subject_timeline_refused(binding, subject);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
