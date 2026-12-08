@@ -882,8 +882,11 @@ async fn assert_changed_commitments(
 /// commitment changed.
 async fn erase_and_reread(served: &Served, actor: EntityId, before: &ExportSnapshot) -> TestResult {
     let last = erase_privately(served, actor, "private-subject-data").await?;
-    assert_eq!(last["state"], "complete");
-    assert_ne!(last["replay_claim"], "exact");
+    assert_eq!(last["state"], "partial-failure");
+    assert_eq!(
+        last["replay_claim"],
+        "exact-authoritative-with-redacted-views"
+    );
     let page = export_page(served, actor, &before.id).await?;
     let unavailable = "unverifiable-artifacts-missing";
     assert_full_export(
