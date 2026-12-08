@@ -848,7 +848,7 @@ fn public_of(identity: KeyIdentityV1, seed: u8) -> Option<PublicKey> {
 /// Register `identity` in the stored registry.
 fn register_identity(store: &mut SqliteStore, identity: KeyIdentityV1, seed: u8) -> TestResult {
     let mut registry = load_registry(store)?;
-    registry.register_key(KeyRegistrationV1::new(
+    registry.register_key_for_fixture(KeyRegistrationV1::new(
         identity,
         digest(seed),
         public_of(identity, seed),

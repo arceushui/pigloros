@@ -16,7 +16,10 @@
 //! undoes only itself and an `Err` from the caller's operation undoes all of
 //! it. Everything here stays test-support gated until owner activation.
 
-use pos_core::{error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, Hash, WallTime};
+use pos_core::{
+    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, Hash, KeyRegistrationOutcomeV1,
+    PublicKey, WallTime,
+};
 
 use super::gateway_consent_lease::{
     require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
@@ -211,6 +214,26 @@ pub fn pending_key_destructions(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
 ) -> Result<PendingKeyDestructionsV1, CoreError> {
     binding.store().pending_subject_key_destructions()
+}
+
+/// Register the owner's own signing identity, the fixed owner id and role, at
+/// `epoch`.
+///
+/// # Errors
+/// Fails closed with the staging refusal for epoch zero, an epoch below the
+/// highest registered one, a different key at a registered epoch, reserved
+/// material or a failed write.
+pub fn register_owner_signing_key(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    epoch: u64,
+    private_material_digest: Hash,
+    public_verification_key: PublicKey,
+) -> Result<KeyRegistrationOutcomeV1, CoreError> {
+    binding.store().register_owner_signing_key(
+        epoch,
+        private_material_digest,
+        public_verification_key,
+    )
 }
 
 /// Require that the store still holds the lease generation `expected`.
