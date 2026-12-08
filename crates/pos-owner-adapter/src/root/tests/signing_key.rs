@@ -183,3 +183,30 @@ fn an_unwritable_leaf_refuses_creation() -> TestResult {
     assert!(!key_path(&fixture).exists());
     Ok(())
 }
+
+#[test]
+fn a_second_link_left_by_an_interrupted_create_is_removed_on_the_next_load() -> TestResult {
+    let fixture = installed(true)?;
+    let first = load(&fixture, 1)?.map_err(|error| format!("{error:?}"))?;
+    let temporary = fixture.leaf().join("owner-signing-key.v1.new");
+    fs::hard_link(key_path(&fixture), &temporary)?;
+    let second = load(&fixture, 1)?.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(first.material_digest(), second.material_digest());
+    assert!(!temporary.exists());
+    Ok(())
+}
+
+#[test]
+fn epoch_zero_keeps_the_key_and_a_later_epoch_registers_the_same_key() -> TestResult {
+    let fixture = installed(true)?;
+    assert_eq!(
+        refused_with(&fixture, 0)?,
+        Some(OwnerRootErrorV1::SigningIdentityRefused)
+    );
+    let kept = fs::read(key_path(&fixture))?;
+    let loaded = load(&fixture, 1)?.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(fs::read(key_path(&fixture))?, kept);
+    let reloaded = load(&fixture, 1)?.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(loaded.material_digest(), reloaded.material_digest());
+    Ok(())
+}

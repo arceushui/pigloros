@@ -49,10 +49,9 @@ impl OwnerRootV1 {
     /// place. Returns `SigningIdentityRefused` when the key file is missing
     /// although an owner signing identity is registered (no file is
     /// written), and when the registry refuses the key, including a key that
-    /// differs from the identity registered at the epoch. When the store's guarded
-    /// read of the registry did not run, returns the store's reported refusal
-    /// (`StoreLockUnavailable` or `InterfaceUnavailable`), and
-    /// `InterfaceUnavailable` when that read failed.
+    /// differs from the identity registered at the epoch. When the guarded
+    /// read of the registry did not run, returns the store's reported
+    /// refusal, and `InterfaceUnavailable` when that read failed.
     pub fn load_or_create_signing_identity(
         &mut self,
         epoch: u64,
@@ -72,6 +71,7 @@ impl OwnerRootV1 {
 
 fn load_or_create(leaf: &Path, registered: bool) -> Result<SigningKeyMaterial, OwnerRootErrorV1> {
     let path = leaf.join(SIGNING_KEY_FILE_NAME);
+    drop(fs::remove_file(leaf.join(NEW_FILE_NAME)));
     let mut seed: Seed = Box::new(Zeroizing::new([0; 32]));
     match read_seed(&path, &mut seed) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && registered => {
@@ -119,11 +119,11 @@ fn read_seed(path: &Path, seed: &mut Seed) -> io::Result<()> {
 }
 
 /// Fill `seed` and publish it under the reserved name without replacing an
-/// existing entry. The temporary name is unlinked on every outcome, so a
-/// partial or abandoned seed never stays behind.
+/// existing entry. The temporary name is unlinked on every outcome, and a
+/// stale one is removed by the next load, so a partial or abandoned seed never
+/// stays behind.
 fn create_seed(leaf: &Path, path: &Path, seed: &mut Seed) -> io::Result<()> {
     let temporary = leaf.join(NEW_FILE_NAME);
-    drop(fs::remove_file(&temporary));
     let published = SysRng
         .try_fill_bytes(seed.as_mut_slice())
         .map_err(io::Error::other)
