@@ -1114,12 +1114,7 @@ fn refused_after_requote(edit: impl FnOnce(&mut Parts) -> TestResult) -> TestRes
         edit(&mut parts)?;
         parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
         let input = bound_input(case, &parts)?;
-        let mut worker = CommunityFixtureWorkerV1::new();
-        let result = drive_with(case, &parts, input, &mut worker, &mut always());
-        assert_eq!(result.err(), Some(Error::InvalidBinding));
-        assert_eq!(status(case), None);
-        assert!(worker.invoked().is_empty());
-        assert!(released(case));
+        assert_refused(case, &parts, input);
         Ok(())
     })
 }
@@ -1148,12 +1143,26 @@ fn the_reserve_must_carry_the_pass_scope_set() -> TestResult {
     })
 }
 
+/// `input` driven over `case`: it must be refused as an invalid binding
+/// before anything is reserved.
+fn assert_refused(case: &mut Case<'_>, parts: &Parts, input: CommunityReserveInputV1) {
+    let mut worker = CommunityFixtureWorkerV1::new();
+    let result = drive_with(case, parts, input, &mut worker, &mut always());
+    assert_eq!(result.err(), Some(Error::InvalidBinding));
+    assert_eq!(status(case), None);
+    assert!(worker.invoked().is_empty());
+    assert!(released(case));
+}
+
 #[test]
 fn the_reserve_must_be_for_the_views_timeline() -> TestResult {
-    refused_after_requote(|parts| {
+    scene(|case, parts| {
         let other = pos_core::TimelineId::from_ulid(ulid::Ulid::from_bytes([0x44; 16]));
-        parts.progress =
-            CommunityHostProgressV1::new(other, parts.progress.generation(), None, None)?;
+        let mut input = bound_input(case, &parts)?;
+        input.timeline = other;
+        input.roster_quarantine_keys =
+            crate::community::community_roster_quarantine_keys_v1(&case.profile, other)?;
+        assert_refused(case, &parts, input);
         Ok(())
     })
 }
@@ -1176,8 +1185,22 @@ fn the_reserve_must_carry_the_planned_reservation_sample() -> TestResult {
 
 #[test]
 fn the_reserve_must_carry_the_installed_profile_digest() -> TestResult {
-    refused_with(|input, _| {
-        input.request.profile_digest = hash(0x67);
+    scene(|case, parts| {
+        let other = hash(0x67);
+        let mut input = bound_input(case, &parts)?;
+        input.request.profile_digest = other;
+        let domain = &mut case.domain.world.domain;
+        domain
+            .pass_horizons
+            .as_mut()
+            .ok_or("horizons")?
+            .profile_digest = other;
+        domain
+            .pass_states
+            .get_mut(&target())
+            .ok_or("state")?
+            .profile_digest = other;
+        assert_refused(case, &parts, input);
         Ok(())
     })
 }

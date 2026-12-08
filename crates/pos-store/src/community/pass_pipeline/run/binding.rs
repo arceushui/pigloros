@@ -9,10 +9,9 @@ use pos_core::community_lifecycle::{
     CommunityOriginalProvenanceV1, CommunityPreparedInvocationInputV1, CommunityScopeBindingV1,
 };
 
-use super::super::super::pass_install::community_roster_quarantine_keys_v1;
-
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::pass_abort::CommunityPassAbortScopeV1;
+use super::super::super::pass_install::community_roster_quarantine_keys_v1;
 use super::super::super::pass_planner::{CommunityPassQuotedV1, CommunityPassStepInputsV1};
 use super::super::super::pass_writer::CommunityReserveInputV1;
 use super::super::super::store_domain::CommunityStoreDomainV1;

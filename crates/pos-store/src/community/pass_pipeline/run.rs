@@ -18,7 +18,7 @@
 //! digest and maxima and the observation use are the Reserve's, and the pass
 //! scope bytes match the pass facts. The Reserve's rows, keys and scope set
 //! are the quote's; its Timeline, generation, sample, profile, quarantine
-//! keys and member digests are the view's and the plan's. The writer then
+//! keys and member digests are the plan's. The writer then
 //! checks the rest itself.
 //! The call holds the guard from entry to the end of a failure Abort, and
 //! the record stays live until the pass is resolved.
