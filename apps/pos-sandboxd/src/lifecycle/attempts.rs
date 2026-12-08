@@ -636,7 +636,14 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
         N: LocalNetworkPort + Sync,
     {
         self.transport
-            .execute_terminal_hold(&mut barrier, self.network, job, recheck, budget)
+            .execute_terminal_hold(
+                self.transport,
+                &mut barrier,
+                self.network,
+                job,
+                recheck,
+                budget,
+            )
             .await
     }
 }

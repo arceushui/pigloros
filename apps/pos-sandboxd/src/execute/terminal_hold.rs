@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::{
     release_unit, AttemptEnding, AttemptExecution, Bound, CancelSignal, ExecuteError,
     ExecuteFailure, ExecuteJob, Failure, LaunchBarrier, NetworkEvidence, ReleasedUnit,
-    SubmissionGuard, UnitHost as _, UnitState,
+    SubmissionGuard, UnitHost, UnitState,
 };
 use crate::network_removal::RemovalReport;
 use crate::terminal_capture::{
@@ -255,8 +255,9 @@ impl Drop for TerminalWorkers {
 }
 
 impl SystemdTransientUnitTransport {
-    pub(crate) async fn execute_terminal_hold<B, N>(
+    pub(crate) async fn execute_terminal_hold<H, B, N>(
         &self,
+        host: &H,
         barrier: &mut B,
         network: &N,
         job: ExecuteJob,
@@ -264,6 +265,11 @@ impl SystemdTransientUnitTransport {
         cleanup_budget: CleanupBudget,
     ) -> Result<SystemdExecution, SystemdFailure>
     where
+        H: UnitHost<
+                Started = SystemdVerifiedStart,
+                Cgroup = BoundAttemptCgroup,
+                Evidence = crate::ReleaseResources,
+            > + Sync,
         B: LaunchBarrier<Evidence = ReleaseOutcome> + Send,
         N: LocalNetworkPort + Sync,
     {
@@ -281,10 +287,10 @@ impl SystemdTransientUnitTransport {
         let mut guard = SubmissionGuard::new();
         let report = RemovalReport::default();
         let released =
-            release_unit(self, barrier, network, job, recheck, &mut guard, &report).await;
+            release_unit(host, barrier, network, job, recheck, &mut guard, &report).await;
         let release = barrier.evidence();
         let result = self
-            .settle_release(released, release, cleanup_budget, &report)
+            .settle_release::<H, _>(released, release, cleanup_budget, &report)
             .await;
         guard.disarm();
         result.map_err(|failure| ExecuteFailure {
@@ -293,17 +299,22 @@ impl SystemdTransientUnitTransport {
         })
     }
 
-    async fn settle_release<C>(
+    async fn settle_release<H, C>(
         &self,
         released: Result<
             ReleasedUnit<SystemdVerifiedStart, BoundAttemptCgroup, crate::ReleaseResources, C>,
-            Failure<Self>,
+            Failure<H>,
         >,
         release: ReleaseOutcome,
         cleanup_budget: CleanupBudget,
         report: &RemovalReport,
     ) -> Result<SystemdExecution, SystemdFailure>
     where
+        H: UnitHost<
+            Started = SystemdVerifiedStart,
+            Cgroup = BoundAttemptCgroup,
+            Evidence = crate::ReleaseResources,
+        >,
         C: NetworkEndpointConnector + Send + 'static,
     {
         match released {
@@ -311,7 +322,7 @@ impl SystemdTransientUnitTransport {
                 self.supervise_terminal_hold(released, release, cleanup_budget, report)
                     .await
             }
-            Err(failure) => Err(qualified_start_failure(failure, release)),
+            Err(failure) => Err(qualified_start_failure::<H>(failure, release)),
         }
     }
 
@@ -646,10 +657,14 @@ fn timeout_proof(
     }))
 }
 
-fn qualified_start_failure(
-    failure: Failure<SystemdTransientUnitTransport>,
-    release: ReleaseOutcome,
-) -> SystemdFailure {
+fn qualified_start_failure<H>(failure: Failure<H>, release: ReleaseOutcome) -> SystemdFailure
+where
+    H: UnitHost<
+        Started = SystemdVerifiedStart,
+        Cgroup = BoundAttemptCgroup,
+        Evidence = crate::ReleaseResources,
+    >,
+{
     ExecuteFailure {
         error: failure.error,
         unit: failure.unit,

@@ -366,9 +366,9 @@ impl RequestedConfigurationEvidenceFields {
             ),
             (Status::Mismatch, Some(requested), Some(readback)) => consistent(
                 requested_with_hold(requested)
-                    && readback
-                        .iter()
-                        .all(|actual| readback_property_matches(requested, actual, false)),
+                    && readback.iter().all(|actual| {
+                        readback_property_matches(requested, actual, ReadbackMatchMode::CodesOnly)
+                    }),
             ),
             _ => Err(SandboxProviderProtocolError::InconsistentFields),
         }
@@ -625,15 +625,21 @@ fn readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> b
 
 fn readback_matches_requested(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
     readback_complete(requested, readback)
-        && readback
-            .iter()
-            .all(|actual| readback_property_matches(requested, actual, true))
+        && readback.iter().all(|actual| {
+            readback_property_matches(requested, actual, ReadbackMatchMode::VerifiedValues)
+        })
+}
+
+#[derive(Clone, Copy)]
+enum ReadbackMatchMode {
+    CodesOnly,
+    VerifiedValues,
 }
 
 fn readback_property_matches(
     requested: &[DbusProperty],
     actual: &DbusProperty,
-    verify_value: bool,
+    mode: ReadbackMatchMode,
 ) -> bool {
     let expected = requested
         .iter()
@@ -641,26 +647,31 @@ fn readback_property_matches(
         .map(|property| &property.value);
     match actual.name.as_str() {
         ROOT_IMAGE_POLICY => actual.value.code() == 1,
-        EXTRA_FILE_DESCRIPTORS => {
-            actual.value.code() == 4
-                && (!verify_value
-                    || matches!(
-                        (expected, &actual.value),
-                        (
-                            Some(DbusValue::DescriptorNames(expected)),
-                            DbusValue::StringArray(actual)
-                        ) if expected == actual
-                    ))
-        }
-        name if STDIO_DESCRIPTORS.contains(&name) => {
-            actual.value.code() == 1
-                && (!verify_value
-                    || (matches!(expected, Some(DbusValue::Descriptor))
-                        && actual.value == DbusValue::String(String::new())))
-        }
+        EXTRA_FILE_DESCRIPTORS => match mode {
+            ReadbackMatchMode::CodesOnly => actual.value.code() == 4,
+            ReadbackMatchMode::VerifiedValues => {
+                actual.value.code() == 4
+                    && matches!(
+                    (expected, &actual.value),
+                    (
+                        Some(DbusValue::DescriptorNames(expected)),
+                        DbusValue::StringArray(actual)
+                    ) if expected == actual
+                    )
+            }
+        },
+        name if STDIO_DESCRIPTORS.contains(&name) => match mode {
+            ReadbackMatchMode::CodesOnly => actual.value.code() == 1,
+            ReadbackMatchMode::VerifiedValues => {
+                actual.value.code() == 1
+                    && matches!(expected, Some(DbusValue::Descriptor))
+                    && actual.value == DbusValue::String(String::new())
+            }
+        },
         "SystemCallFilter" => expected.is_some_and(|value| value.code() == actual.value.code()),
-        _ => expected.is_some_and(|value| {
-            value.code() == actual.value.code() && (!verify_value || value == &actual.value)
+        _ => expected.is_some_and(|value| match mode {
+            ReadbackMatchMode::CodesOnly => value.code() == actual.value.code(),
+            ReadbackMatchMode::VerifiedValues => value == &actual.value,
         }),
     }
 }

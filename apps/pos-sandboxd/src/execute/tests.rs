@@ -1799,6 +1799,7 @@ async fn the_terminal_hold_owner_reports_a_failed_network_setup_removal() -> Tes
     let budget =
         crate::CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
     let failed = Box::pin(manager.transport.execute_terminal_hold(
+        &manager.transport,
         &mut UnusedReleaseBarrier,
         &UnremovedNetwork,
         job,

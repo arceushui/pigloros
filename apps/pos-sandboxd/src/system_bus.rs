@@ -319,6 +319,38 @@ impl SystemdVerifiedStart {
             requested: Vec::new(),
         })
     }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn for_test_request(
+        unit_name: TransientServiceUnitName,
+        unit_path: &str,
+        request: &TransientUnitRequest,
+    ) -> zbus::Result<Self> {
+        let mut started = Self::for_test(unit_name, unit_path)?;
+        started.requested = request.requested_configuration();
+        started.requested_readback = started
+            .requested
+            .iter()
+            .map(|property| {
+                let value = match property.value() {
+                    crate::RequestedConfigurationValue::Typed(value) => value.clone(),
+                    crate::RequestedConfigurationValue::DescriptorNames(names) => {
+                        SystemdTransientUnitReadbackValue::StringArray(names.clone())
+                    }
+                    crate::RequestedConfigurationValue::Descriptor => {
+                        SystemdTransientUnitReadbackValue::String(String::new())
+                    }
+                };
+                SystemdTransientUnitReadback::new(property.name(), value)
+            })
+            .collect();
+        started.manager_readback = SystemdManagerReadback::new(
+            SystemdManagerReadbackOnlyProperty::RootImagePolicy,
+            "root=verity+signed",
+        );
+        Ok(started)
+    }
 }
 
 impl crate::RequestedConfiguration for SystemdVerifiedStart {
