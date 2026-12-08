@@ -223,6 +223,7 @@ impl BindingV1<'_> {
     ) -> bool {
         let (scope, provenance) = (csb1.as_input(), cpv1.as_input());
         let incarnation = self.port.store_incarnation();
+        let identity = self.reserve.request.prepared_input_set_digest;
         let operation = self.pass_operation();
         let policy = self
             .plan
@@ -235,6 +236,8 @@ impl BindingV1<'_> {
             && Some(scope.operation) == operation
             && Some(provenance.operation) == operation
             && scope.policy_revision == policy
+            && scope.input_identity == identity
+            && provenance.input_identity == identity
     }
 
     /// The operation of the pass the Reserve allocates: the next pass
@@ -344,8 +347,12 @@ impl BindingV1<'_> {
     }
 }
 
-/// The most bytes a record reference to the producer ordinal can save when
-/// the ordinal is allocated: the quote measures it at nine bytes.
+/// The most bytes one encoding of the producer ordinal can save when it is
+/// allocated: the quote measures it at nine bytes and an allocated ordinal
+/// takes at least one. It is encoded in each of the `1 + g` nodes and, when
+/// the inputs are grouped, in each of the `g` group references the
+/// Observation node holds: `2 * nodes - 1` times. Nothing else in the
+/// records depends on it.
 const ORDINAL_WIDTH_SLACK: u64 = 8;
 
 /// Whether the token a Reserve carries is what the quote derived.
@@ -357,7 +364,7 @@ fn token_agrees(token: &CommunityMintedObservationV1, quote: &CommunityPassMinte
         encoded_record_bytes: token.additions.encoded_record_bytes,
     };
     let ceiling = quote.terms.bytes.saturating_sub(quote.retained_bytes);
-    let slack = ORDINAL_WIDTH_SLACK.saturating_mul(quote.terms.nodes + quote.terms.edges);
+    let slack = ORDINAL_WIDTH_SLACK.saturating_mul((2 * quote.terms.nodes).saturating_sub(1));
     let floor = ceiling.saturating_sub(slack);
     token.graph == quote.graph
         && token.rows == quote.rows
