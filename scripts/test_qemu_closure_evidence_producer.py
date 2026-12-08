@@ -651,7 +651,8 @@ class ProducerShellTests(unittest.TestCase):
                              case_id: str = "work-area-exhaustion", polls: int = 600,
                              noisy: bool = False, rows: str = "execute\\texecuted\\n",
                              driver_exit: int = 3, attempts: int = 1,
-                             reconciled: bool = False, recover_exit: int = 0) -> str:
+                             reconciled: bool = False, recover_exit: int = 0,
+                             invocation: str = "4242") -> str:
         """Stub every command provider_case runs and return the script that calls it.
 
         `stager` is how the stub stager behaves: "staged" reports and holds, "refuses" exits
@@ -677,7 +678,8 @@ class ProducerShellTests(unittest.TestCase):
         log("systemd-run", "exit 1" if start_fails else "")
         finished = "echo 'pos-sandboxd: restart reconciliation finished'; " if reconciled else ""
         log("journalctl", f'if [[ $1 != --sync ]]; then {finished}echo "journal line of $*"; fi')
-        log("systemctl", 'if [[ $1 == show ]]; then echo 4242; fi')
+        log("systemctl", 'if [[ $1 == show ]]; then '
+            f'if [[ $* == *InvocationID* ]]; then echo "{invocation}"; else echo 4242; fi; fi')
         if timeout_exit is not None:
             # The real `timeout` kills a hung driver and exits 124; the stub is that outcome.
             log("timeout", f'printf "partial" >&2\nexit {timeout_exit}')
@@ -833,6 +835,18 @@ class ProducerShellTests(unittest.TestCase):
                     calls = (self.base / "calls").read_text()
                     self.assertEqual(calls.count("systemd-run --quiet"), 1)
                 (self.base / "calls").unlink()
+
+    def test_a_restarted_runtime_without_an_invocation_is_not_recorded_as_restarted(self):
+        rows = "execute\\texecuted\\nact\\tbroker-kill\\tdelivered\\n"
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="broker-crash-recovery", rows=rows, driver_exit=0, reconciled=True,
+            invocation=""), COLLECTOR)
+        case = out / "provider-cases" / "broker-crash-recovery"
+        self.assertEqual((case / "act-report").read_text(), "act\tbroker-kill\tdelivered\n")
+        calls = (self.base / "calls").read_text()
+        self.assertEqual(calls.count("systemd-run --quiet"), 2)
+        self.assertNotIn("_SYSTEMD_INVOCATION_ID", calls)
 
     def test_a_broker_kill_driver_that_fails_restarts_nothing(self):
         out = self.base / "out"

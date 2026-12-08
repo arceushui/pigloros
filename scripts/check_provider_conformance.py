@@ -73,7 +73,8 @@ line and the first of its `Main process exited`, `Deactivated successfully` or
 `Failed with result` lines mark when an attempt was running. The judge requires
 exactly one unit, named `pigloros-attempt-` and the attempt identity, for each
 attempt the intervals report, each with a start and an end (a unit that no
-attempt reported, or an attempt without a unit, is malformed evidence), and sweeps both the intervals and the live spans itself: all of each must share
+attempt reported, or an attempt without a unit, is malformed evidence), and
+sweeps both the intervals and the live spans itself: all of each must share
 one instant (ends before starts at an equal time), or the case fails as
 `serialized`. Every attempt is judged against the case's expectation
 and the attempts must name distinct identities (the AGR1 digest).
