@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pos_core::EntityId;
+use pos_core::{EntityId, KeyIdentityV1, KeyRoleV1, PublicKey};
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
@@ -37,6 +37,7 @@ use pos_owner_bridge_codec::{
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId,
     MAX_SUBJECT_CREDENTIAL_BINDING_BYTES,
 };
+use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectKeyringV1};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -414,6 +415,46 @@ fn unlock_cross_checks_updates_the_binding_and_releases_the_root_and_wrap() -> T
     }
     assert_eq!(fixture.read(&wrap_name(1))?, wraps[0]);
     assert_eq!(fixture.read(&wrap_name(2))?, wraps[1]);
+    Ok(())
+}
+
+fn keyring(subject: SubjectId) -> TestResult<SubjectKeyringV1> {
+    Ok(SubjectKeyringV1::new(
+        entity(subject),
+        KeyIdentityV1::new("piglor-owner", KeyRoleV1::TimelineIntegritySigning, 1),
+        PublicKey::from_bytes(derived("timeline-anchor")),
+    )?)
+}
+
+#[test]
+fn an_unlocked_entry_installs_its_root_into_a_keyring_for_its_epoch() -> TestResult {
+    let mut fixture = Fixture::enrolled(honest())?;
+    let mut keys = keyring(SUBJECT)?;
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    let entry = unlock(honest(), &mut adapter)??;
+    drop(adapter);
+    assert_eq!(entry.install_into(&mut keys), Ok(keys.key_identity(1)));
+    assert_eq!(
+        keys.root_material_digest(1)
+            .map(|digest| *digest.as_bytes()),
+        Some(fixture.digest(1)?)
+    );
+    assert_eq!(keys.root_material_digest(2), None);
+    Ok(())
+}
+
+#[test]
+fn an_entry_is_refused_by_another_subjects_keyring_and_leaves_it_locked() -> TestResult {
+    let mut fixture = Fixture::enrolled(honest())?;
+    let mut keys = keyring(OTHER)?;
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    let entry = unlock(honest(), &mut adapter)??;
+    drop(adapter);
+    assert_eq!(
+        entry.install_into(&mut keys),
+        Err(SubjectDataConsumerErrorV1::WrapSubjectMismatch)
+    );
+    assert_eq!(keys.root_material_digest(1), None);
     Ok(())
 }
 

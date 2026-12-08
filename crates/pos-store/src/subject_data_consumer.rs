@@ -184,28 +184,51 @@ impl SubjectKeyringV1 {
         wrap: SubjectKeyWrapV1,
         prf: &SubjectPrfOutputV1,
     ) -> Result<KeyIdentityV1, SubjectDataConsumerErrorV1> {
+        self.admit(&wrap).and_then(|()| {
+            wrap.open(prf)
+                .map_err(|_| SubjectDataConsumerErrorV1::UnlockFailed)
+                .map(|root| self.hold(wrap, root))
+        })
+    }
+
+    /// Hold `root`, already opened from `wrap` and checked against the
+    /// registered identity by the caller, for the wrap's epoch.
+    ///
+    /// # Errors
+    /// Returns [`SubjectDataConsumerErrorV1::WrapSubjectMismatch`] for another
+    /// subject's wrap and [`SubjectDataConsumerErrorV1::AlreadyUnlocked`] when
+    /// the epoch already holds a root; neither changes the keyring.
+    pub fn install_opened(
+        &mut self,
+        wrap: SubjectKeyWrapV1,
+        root: SubjectRootKeyV1,
+    ) -> Result<KeyIdentityV1, SubjectDataConsumerErrorV1> {
+        self.admit(&wrap).map(|()| self.hold(wrap, root))
+    }
+
+    fn admit(&self, wrap: &SubjectKeyWrapV1) -> Result<(), SubjectDataConsumerErrorV1> {
         if wrap.params().subject_id != self.subject {
-            return Err(SubjectDataConsumerErrorV1::WrapSubjectMismatch);
+            Err(SubjectDataConsumerErrorV1::WrapSubjectMismatch)
+        } else if self.epochs.contains_key(&wrap.params().epoch) {
+            Err(SubjectDataConsumerErrorV1::AlreadyUnlocked)
+        } else {
+            Ok(())
         }
+    }
+
+    fn hold(&mut self, wrap: SubjectKeyWrapV1, root: SubjectRootKeyV1) -> KeyIdentityV1 {
         let epoch = wrap.params().epoch;
-        if self.epochs.contains_key(&epoch) {
-            return Err(SubjectDataConsumerErrorV1::AlreadyUnlocked);
-        }
-        wrap.open(prf)
-            .map(|root| {
-                let unlocked = UnlockedEpoch {
-                    #[cfg(all(feature = "sqlite", target_os = "linux"))]
-                    wrap,
-                    root,
-                    #[cfg(all(feature = "sqlite", target_os = "linux"))]
-                    last_data_counter: 0,
-                    #[cfg(all(feature = "sqlite", target_os = "linux"))]
-                    last_bootstrap_counter: 0,
-                };
-                self.epochs.insert(epoch, unlocked);
-                self.key_identity(epoch)
-            })
-            .map_err(|_| SubjectDataConsumerErrorV1::UnlockFailed)
+        let unlocked = UnlockedEpoch {
+            #[cfg(all(feature = "sqlite", target_os = "linux"))]
+            wrap,
+            root,
+            #[cfg(all(feature = "sqlite", target_os = "linux"))]
+            last_data_counter: 0,
+            #[cfg(all(feature = "sqlite", target_os = "linux"))]
+            last_bootstrap_counter: 0,
+        };
+        self.epochs.insert(epoch, unlocked);
+        self.key_identity(epoch)
     }
 
     /// Drop the root held for `epoch`, if any, with its counter high-water.
