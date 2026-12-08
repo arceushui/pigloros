@@ -1418,12 +1418,13 @@ fn load_export_revision(
 /// A failure of the revision store: a malformed stored record is the
 /// internal-failure arm, any other failure the retryable `503` of a host
 /// that cannot read.
-const fn export_revision_failure(error: GatewayRevisionErrorV1) -> ExportBuildErrorV1 {
-    if matches!(error, GatewayRevisionErrorV1::InvalidRecord) {
-        ExportBuildErrorV1::Internal
-    } else {
-        ExportBuildErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable)
-    }
+fn export_revision_failure(error: GatewayRevisionErrorV1) -> ExportBuildErrorV1 {
+    Some(error)
+        .filter(|failure| matches!(failure, GatewayRevisionErrorV1::InvalidRecord))
+        .map_or(
+            ExportBuildErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable),
+            |_| ExportBuildErrorV1::Internal,
+        )
 }
 
 /// Charge one revision's stored content and its 64-byte overhead.
