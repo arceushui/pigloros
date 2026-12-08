@@ -709,6 +709,59 @@ fn sca1_refuses_zero_identities_a_zero_agr1_and_a_foreign_key() -> TestResult {
 }
 
 #[test]
+fn sca1_decoding_refuses_each_correctly_digested_invalid_field_on_its_own() -> TestResult {
+    let shapes = [
+        (
+            "zero request",
+            SandboxCancelRecordedFields {
+                request_id: [0; 16],
+                ..recorded_fields()
+            },
+        ),
+        (
+            "zero attempt",
+            SandboxCancelRecordedFields {
+                attempt_id: [0; 16],
+                ..recorded_fields()
+            },
+        ),
+        (
+            "zero AGR1",
+            SandboxCancelRecordedFields {
+                agr1_digest: [0; 32],
+                ..recorded_fields()
+            },
+        ),
+        (
+            "empty key id",
+            SandboxCancelRecordedFields {
+                runtime_attestation_key_id: String::new(),
+                ..recorded_fields()
+            },
+        ),
+    ];
+    for (label, fields) in shapes {
+        let encoded = oracle(
+            "SCA1",
+            vec![
+                Value::Text("SCA1".to_owned()),
+                int(1),
+                bytes(&fields.request_id),
+                bytes(&fields.attempt_id),
+                bytes(&fields.agr1_digest),
+                Value::Text(fields.runtime_attestation_key_id),
+            ],
+        )?;
+        assert_eq!(
+            SandboxCancelRecorded::from_canonical_cbor(&encoded).err(),
+            Some(SandboxProviderProtocolError::FieldOutOfBounds),
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn sca1_decoding_refuses_every_altered_field_and_other_record_kinds() -> TestResult {
     let good = recorded_oracle()?;
     SandboxCancelRecorded::from_canonical_cbor(&good)?;
