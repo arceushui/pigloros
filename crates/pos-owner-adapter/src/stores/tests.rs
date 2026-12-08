@@ -1,5 +1,6 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use pos_core::{
     EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
@@ -37,21 +38,36 @@ fn private_directory() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
+fn open_path(path: &Path) -> TestResult<SqliteStore> {
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+fn bind_mode(store: &mut SqliteStore) -> TestResult {
+    let profile = GatewayModeProfileRefV1::try_new("stores-test", [3; 32])?;
+    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    Ok(())
+}
+
+fn seed_store(store: &mut SqliteStore) -> TestResult {
+    store.save_key_registry(&KeyRegistryStateV1::new())?;
+    bind_mode(store)
+}
+
+fn create_store(path: &Path) -> TestResult {
+    let mut store = open_path(path)?;
+    seed_store(&mut store)?;
+    drop(store);
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
 /// An installed store, bound to a mode, with an empty P1 registry.
 fn installed() -> TestResult<Fixture> {
     let fixture = Fixture {
         state: private_directory()?,
         database: private_directory()?,
     };
-    let path = fixture.database.path().join(MAIN);
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
-    store.save_key_registry(&KeyRegistryStateV1::new())?;
-    store.bind_empty_store_mode(
-        GatewayModeBindingHostV1::new()
-            .authorize_bind(GatewayModeProfileRefV1::try_new("stores-test", [3; 32])?),
-    )?;
-    drop(store);
-    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    create_store(&fixture.database.path().join(MAIN))?;
     install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
     Ok(fixture)
 }
