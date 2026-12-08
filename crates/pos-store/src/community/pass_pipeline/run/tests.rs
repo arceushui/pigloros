@@ -53,6 +53,15 @@ struct ScopeBytes {
 
 impl ScopeBytes {
     fn new(quote: &CommunityBudgetQuoteV1) -> Fallible<Self> {
+        Self::linked(quote, [None, None])
+    }
+
+    /// The scope bytes whose CPV1 names `links` in place of the quote and
+    /// scope binding it should chain to.
+    fn linked(
+        quote: &CommunityBudgetQuoteV1,
+        links: [Option<pos_core::Hash>; 2],
+    ) -> Fallible<Self> {
         let operation =
             CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(target(), GENERATION, 7)?);
         let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
@@ -72,10 +81,10 @@ impl ScopeBytes {
             generation: GENERATION,
             operation,
             input_identity: hash(90),
-            scope_binding_digest: scope.digest(),
+            scope_binding_digest: links[1].unwrap_or_else(|| scope.digest()),
             source_root_refs: CommunityTypedInputRefsV1::from_references(&[]),
             rule_bundle_digest: hash(92),
-            budget_identity: quote.digest(),
+            budget_identity: links[0].unwrap_or_else(|| quote.digest()),
             evidence_not_after_micros: HORIZON,
         })?;
         Ok(Self {
@@ -622,7 +631,33 @@ fn the_reserve_must_carry_the_planned_quote_maxima() -> TestResult {
 
 #[test]
 fn the_reserve_must_use_the_planned_observation() -> TestResult {
-    refused_with(|input, _| input.reused = None)
+    scene(|case, parts| {
+        let mut input = bound_input(case, &parts)?;
+        let mut other = reference();
+        other.node_ordinal += 1;
+        input.reused = Some(other);
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive_with(case, &parts, input, &mut worker, &mut always());
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_pass_provenance_must_chain_to_its_quote_and_scope_binding() -> TestResult {
+    for links in [[Some(hash(0x6a)), None], [None, Some(hash(0x6b))]] {
+        scene(|case, mut parts| {
+            let quote = planned_quote(case, &parts.progress, &parts.members, &parts.prepared)?;
+            parts.bytes = ScopeBytes::linked(&quote, links)?;
+            let mut worker = CommunityFixtureWorkerV1::new();
+            let result = drive(case, &parts, &mut worker, &mut always())?;
+            assert_eq!(result.err(), Some(Error::InvalidBinding));
+            assert_eq!(status(case), None);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
