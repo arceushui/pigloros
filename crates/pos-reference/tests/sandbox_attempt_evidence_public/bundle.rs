@@ -1,7 +1,3 @@
-//! `AttemptEvidence`: R9 §6 rules 4 to 7 and 9 across RQE1, KOE1, TME2,
-//! the grant, ELM1, `ReadyV1` and SPR1, with the R14 §3.5 additions to
-//! rules 2 and 4.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ciborium::value::Value;

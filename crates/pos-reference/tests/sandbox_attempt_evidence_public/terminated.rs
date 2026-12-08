@@ -1149,8 +1149,6 @@ fn tme2_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
     Ok(())
 }
 
-/// R14 §4.6: launch failures 6 and 7 require progress 0, so TME2-G at
-/// progress 1 (a start job, no unit) is refused.
 #[test]
 fn tme2_r14_launch_failures_6_and_7_require_progress_0() -> TestResult {
     for vector in [TME2_G, TME2_H] {

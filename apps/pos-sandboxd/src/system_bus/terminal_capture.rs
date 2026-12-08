@@ -20,14 +20,10 @@ use crate::{
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
 
-/// The manager's stop-post state for one released invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StopPostState {
-    /// The invocation is transitioning, or the manager still reports a control process.
     Pending,
-    /// The unit is held in stop-post with its configured helper running.
-    Held(SystemdStopPostObservation),
-    /// The unit is inactive or failed; terminal capture must prove populated zero.
+    Observed(SystemdStopPostObservation),
     Ended,
 }
 
@@ -185,7 +181,7 @@ impl VerifiedTerminalHelper {
                 .read_stop_post_state(&self.started, self.invocation),
         )
         .await??;
-        if observed == StopPostState::Held(self.observation) {
+        if observed == StopPostState::Observed(self.observation) {
             Ok(())
         } else {
             Err(TerminalCaptureError::Changed)
@@ -367,7 +363,7 @@ impl SystemdTransientUnitTransport {
         let observation = match by(cutoff, self.read_stop_post_state(started, invocation)).await?? {
             StopPostState::Pending => return Ok(TerminalHelperState::Pending),
             StopPostState::Ended => return Ok(TerminalHelperState::Ended),
-            StopPostState::Held(observation) => observation,
+            StopPostState::Observed(observation) => observation,
         };
         let kernel = open_helper_kernel(cgroup, released, attempt, observation, cutoff).await?;
         let verified = VerifiedTerminalHelper {

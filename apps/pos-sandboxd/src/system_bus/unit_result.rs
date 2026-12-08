@@ -580,7 +580,7 @@ async fn read_stop_post_state_with_proxy(
         service.and_then(|service| after.map(|after| (service, after)))?;
     if before.same_run(&after_state) {
         match stop_post_observation(service, after) {
-            Ok(observation) => Ok(StopPostState::Held(observation)),
+            Ok(observation) => Ok(StopPostState::Observed(observation)),
             Err(SystemdUnitResultError::MissingStopPostControlPid) => Ok(StopPostState::Pending),
             Err(error) => Err(error),
         }
@@ -1138,7 +1138,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_post_report_is_bound_to_the_started_invocation() -> TestResult {
-        let StopPostState::Held(observed) =
+        let StopPostState::Observed(observed) =
             read_stop_post_from(stopping(), Some(exited_service())).await??
         else {
             return Err("missing stop-post report".into());
@@ -1259,7 +1259,7 @@ mod tests {
             result: "timeout".to_owned(),
             ..exited_service()
         };
-        let StopPostState::Held(observation) =
+        let StopPostState::Observed(observation) =
             read_stop_post_from(stopping(), Some(timed_out())).await??
         else {
             return Err("missing stop-post report".into());

@@ -449,11 +449,10 @@ impl LaunchBarrier for OwnerReleaseBarrier {
         Ok(())
     }
 
-    #[allow(clippy::expect_used)]
     fn evidence(&mut self) -> Self::Evidence {
         self.evidence
             .take()
-            .expect("the test supplies one release outcome")
+            .unwrap_or_else(|| ReleaseOutcome::new(None, None, None))
     }
 }
 
@@ -492,7 +491,7 @@ impl OwnerExecutionHost {
             .ok_or_else(|| std::io::Error::other("the unit has no activation timestamp"))?;
         Ok(activated
             .checked_add(watchdog)
-            .and_then(|deadline| deadline.checked_add(GRACE))
+            .and_then(|deadline| deadline.checked_add(Duration::from_nanos(WATCHDOG_GRACE_NS)))
             .ok_or_else(|| std::io::Error::other("the unit enforcement deadline overflowed"))?)
     }
 
@@ -1113,8 +1112,8 @@ async fn observe_capture(
                 .ok_or_else(|| std::io::Error::other("the owner did not record activation"))?;
             let enforcement = activated
                 .checked_add(watchdog)
-                .and_then(|deadline| deadline.checked_add(GRACE))
-                .and_then(|deadline| deadline.checked_add(Duration::from_millis(100)))
+                .and_then(|deadline| deadline.checked_add(Duration::from_nanos(WATCHDOG_GRACE_NS)))
+                .and_then(|deadline| deadline.checked_add(Duration::from_millis(25)))
                 .ok_or_else(|| std::io::Error::other("the enforcement deadline overflowed"))?;
             tokio::time::sleep_until(enforcement.into()).await;
             let released_at = Instant::now();

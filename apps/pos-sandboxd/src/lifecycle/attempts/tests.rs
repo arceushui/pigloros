@@ -1306,8 +1306,6 @@ mod cases {
         Ok(ended)
     }
 
-    /// A Local network that could not be removed leaves cleanup unproved
-    /// and quarantines, whether the execution completed or failed.
     #[tokio::test(start_paused = true)]
     async fn a_network_that_could_not_be_removed_leaves_the_cleanup_unproved() -> TestResult {
         for behaviour in [Behaviour::Completes, Behaviour::Fails] {
