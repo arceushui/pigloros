@@ -126,6 +126,7 @@ fn composing_an_installed_store_binds_the_permit_and_creates_the_key() -> TestRe
         bind_owner_consent_permit(seams.store, mint_owner_consent_permit()?),
         Err(OwnerStoreBindingErrorV1::Unavailable)
     );
+    root.close()?;
     Ok(())
 }
 
@@ -144,6 +145,7 @@ fn the_encryptor_lock_is_held_for_the_root_lifetime() -> TestResult {
         Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
     assert!(std::ptr::eq(root.lock(), std::ptr::addr_of!(root.lock)));
+    root.close()?;
     Ok(())
 }
 
@@ -160,7 +162,7 @@ fn a_held_exclusive_mode_lock_is_reported_before_the_store_opens() -> TestResult
         Some(OwnerRootErrorV1::StoreLockUnavailable)
     );
     drop(holder);
-    assert!(OwnerRootV1::compose(&fixture.paths()).is_ok());
+    assert_eq!(OwnerRootV1::compose(&fixture.paths())?.close(), Ok(()));
     Ok(())
 }
 
@@ -214,7 +216,7 @@ fn a_key_refusal_after_the_open_closes_the_store() -> TestResult {
         Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
     fs::remove_dir(blocked)?;
-    assert!(OwnerRootV1::compose(&fixture.paths()).is_ok());
+    assert_eq!(OwnerRootV1::compose(&fixture.paths())?.close(), Ok(()));
     Ok(())
 }
 
@@ -309,6 +311,7 @@ fn the_nonce_seam_reserves_through_the_held_ledger_for_the_proven_store() -> Tes
         Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
     );
     assert_eq!(ledger_data_next(&fixture)?, 13);
+    root.close()?;
     Ok(())
 }
 
@@ -332,6 +335,7 @@ fn the_nonce_seam_refuses_without_a_ledger_and_creates_none() -> TestResult {
         Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
     );
     assert!(!fixture.leaf().join(LEDGER).exists());
+    root.close()?;
     Ok(())
 }
 
@@ -364,5 +368,6 @@ fn the_registrar_registers_the_owner_identity_once_per_key_and_epoch() -> TestRe
         root.register_signing_identity(2, &signing_material()),
         Ok(KeyRegistrationOutcomeV1::Registered)
     );
+    root.close()?;
     Ok(())
 }
