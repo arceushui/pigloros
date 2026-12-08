@@ -2,19 +2,21 @@
 //! test plan). The fixtures are shared with the Gateway-level tests of
 //! [`crate::subject_export`].
 
-use std::{fmt::Debug, io::Write};
+use std::{cell::Cell, fmt::Debug, io::Write};
 
 use pos_core::{
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
+    GatewayRevisionStateV1, GatewayRevisionTombstoneV1,
 };
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
     export_claim_entity_v1, subject_export_claim_key_v1, ErasureCoordinatorCompositionV1,
-    ExportWithheldReasonV1, SubjectExportLifecycleV1, EXPORT_READ_CHUNK_EVENTS_V1,
-    MAX_EXPORT_MEMBER_BYTES_V1,
+    ExportWithheldReasonV1, PreviewRevisionRefV1, SubjectExportLifecycleV1,
+    EXPORT_READ_CHUNK_EVENTS_V1, MAX_EXPORT_MEMBER_BYTES_V1,
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
+use serde::Serialize;
 use ulid::Ulid;
 
 use super::*;
@@ -24,12 +26,13 @@ use crate::{
     mode_profile::{
         bind_test_store, test_attach_host, test_binding, test_bound_host, GatewayModeProfileIdV1,
     },
+    revision::{GatewayRevisionFamilyV1, OptionSpecFamily, PreferenceFamily},
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
 };
 
 /// The Principal of every fixture claim.
 pub(crate) const PRINCIPAL: [u8; 16] = [9; 16];
-/// The `events`-only request, the one a store without P6 can admit.
+/// The `events`-only request.
 pub(crate) const EVENTS: ExportIncludeV1 = ExportIncludeV1 {
     events: true,
     revisions: false,
@@ -1208,22 +1211,11 @@ fn the_ceiling_refuses_a_claim_past_exports_per_store() {
     assert_eq!(refusal_text(require_export_headroom(&[], 0)), "StoreFull");
 }
 
-/// Without P6 a request for revisions is refused before anything is read,
-/// and an unbound store cannot name the binding of field 7.
+/// An unbound store cannot name the binding of field 7.
 #[test]
-fn revisions_and_an_unbound_store_are_refused() {
-    let mut host = export_host();
+fn an_unbound_store_is_refused() {
     let actor = EntityId::new();
     let served = export_admission_of(ExportLimitsV1::SERVED);
-    assert_eq!(
-        refusal_text(admit_export(
-            &mut host,
-            &fresh_export_commit(actor, "k-1", BOTH),
-            &served
-        )),
-        "RevisionsUnavailable"
-    );
-    assert!(!export_ok(export_timeline_recorded(&mut host)).must());
     let mut unbound = unbound_host();
     assert_eq!(
         refusal_text(admit_export(
@@ -1233,6 +1225,575 @@ fn revisions_and_an_unbound_store_are_refused() {
         )),
         "Store(ModeBindingStale)"
     );
+}
+
+/// The `revisions`-only request.
+const REVISIONS_ONLY: ExportIncludeV1 = ExportIncludeV1 {
+    events: false,
+    revisions: true,
+};
+
+/// The CBOR of `value`.
+fn encoded(value: &impl Serialize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).must();
+    bytes
+}
+
+/// The canonical content of revision 1 of the `kind` resource `id`, with one
+/// entry of its family.
+fn canonical_content(kind: GatewayRevisionKindV1, id: Ulid, subject: EntityId) -> Vec<u8> {
+    match kind {
+        GatewayRevisionKindV1::Preference => encoded(&(
+            PreferenceFamily::SCHEMA_ID,
+            1_u64,
+            id.to_string(),
+            1_u64,
+            None::<u64>,
+            subject.to_string(),
+            vec![("quiet".to_owned(), 500_000_i64)],
+        )),
+        GatewayRevisionKindV1::OptionSpec => encoded(&(
+            OptionSpecFamily::SCHEMA_ID,
+            1_u64,
+            id.to_string(),
+            1_u64,
+            None::<u64>,
+            subject.to_string(),
+            vec![(
+                "a".to_owned(),
+                "A".to_owned(),
+                vec!["t".to_owned()],
+                Some(1_i64),
+                Some((5_i64, -5_i64)),
+            )],
+        )),
+    }
+}
+
+/// Commit canonical revision 1 of a fresh `kind` resource of `subject`.
+fn stored_revision(
+    host: &mut ErasureExecutionHostV1,
+    kind: GatewayRevisionKindV1,
+    subject: EntityId,
+) -> PreviewRevisionRefV1 {
+    let id = EntityId::new().inner();
+    raw_revision(
+        host,
+        kind,
+        id,
+        subject,
+        canonical_content(kind, id, subject),
+    )
+    .must()
+}
+
+/// Commit one revision of `kind` of `subject`, erased when `erased`.
+fn committed_revision(
+    host: &mut ErasureExecutionHostV1,
+    kind: GatewayRevisionKindV1,
+    subject: EntityId,
+    erased: bool,
+) -> GatewayRevisionKeyV1 {
+    let reference = stored_revision(host, kind, subject);
+    if erased {
+        erase(host, kind, &reference).must();
+    }
+    GatewayRevisionKeyV1::new(kind, reference.id.to_bytes(), reference.revision)
+}
+
+const fn pinned_revision(key: GatewayRevisionKeyV1, available: bool) -> ExportClaimRevisionV1 {
+    ExportClaimRevisionV1 {
+        key,
+        available_at_creation: available,
+    }
+}
+
+/// A request for revisions pins every revision of its subject in key order,
+/// an erased one unavailable, and no other subject's revision.
+#[test]
+fn a_fresh_export_pins_the_revisions_of_its_subject_only() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let root = owned_root(&mut host, actor, 1);
+    let spec = committed_revision(&mut host, GatewayRevisionKindV1::OptionSpec, actor, true);
+    let preference = committed_revision(&mut host, GatewayRevisionKindV1::Preference, actor, false);
+    let foreign = committed_revision(
+        &mut host,
+        GatewayRevisionKindV1::Preference,
+        EntityId::new(),
+        false,
+    );
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", BOTH),
+        &admission,
+    ))
+    .must();
+    assert_eq!(
+        admitted.claim.revisions,
+        [
+            pinned_revision(preference, true),
+            pinned_revision(spec, false)
+        ]
+    );
+    assert!(admitted
+        .claim
+        .revisions
+        .iter()
+        .all(|pinned| pinned.key != foreign));
+    assert_eq!(
+        admitted.claim.timelines,
+        [pinned_export_timeline(root, 1, true)]
+    );
+    assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+    let page = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(page.member_count, 4);
+    let states: Vec<_> = page.members[2..]
+        .iter()
+        .map(|member| (member.class, member.state, member.replay_claim))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (
+                SubjectExportClassV1::Revisions,
+                ArtifactRedactionStateV1::None,
+                ErasureReplayClaimV1::Exact
+            ),
+            (
+                SubjectExportClassV1::Revisions,
+                ArtifactRedactionStateV1::StructuralOnly,
+                ErasureReplayClaimV1::StructuralOnly
+            ),
+        ]
+    );
+    assert_eq!(page.replay_claim, ErasureReplayClaimV1::StructuralOnly);
+    assert_eq!(page.lifecycle, SubjectExportLifecycleV1::Exported);
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 3)).must();
+    let tombstone = decode_export_revision_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
+    assert_eq!((tombstone.key, tombstone.present), (spec, None));
+}
+
+/// A revision stored at creation and erased later degrades the export and
+/// weakens its claim without a new claim.
+#[test]
+fn a_revision_erased_after_the_cut_degrades_the_export() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let reference = stored_revision(&mut host, GatewayRevisionKindV1::Preference, actor);
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", REVISIONS_ONLY),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    assert!(admitted.claim.timelines.is_empty());
+    assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+    let before = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(
+        (before.replay_claim, before.lifecycle),
+        (
+            ErasureReplayClaimV1::Exact,
+            SubjectExportLifecycleV1::Exported
+        )
+    );
+    erase(&mut host, GatewayRevisionKindV1::Preference, &reference).must();
+    let after = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(
+        (after.replay_claim, after.lifecycle, after.member_count),
+        (
+            ErasureReplayClaimV1::StructuralOnly,
+            SubjectExportLifecycleV1::Degraded,
+            2
+        )
+    );
+}
+
+/// A host holding one stored Preference revision of the returned subject.
+fn host_with_one_revision() -> (ErasureExecutionHostV1, EntityId) {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    committed_revision(&mut host, GatewayRevisionKindV1::Preference, actor, false);
+    (host, actor)
+}
+
+/// The refusal text of a revisions-only export under `limits`, or `ok`.
+fn revisions_export_outcome(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    key: &str,
+    limits: ExportLimitsV1,
+) -> String {
+    let outcome = admit_export(
+        host,
+        &fresh_export_commit(actor, key, REVISIONS_ONLY),
+        &export_admission_of(limits),
+    );
+    if outcome.is_ok() {
+        "ok".to_owned()
+    } else {
+        refusal_text(outcome)
+    }
+}
+
+/// The encoded size of the one revision member of `actor`.
+fn revision_member_len(host: &mut ErasureExecutionHostV1, actor: EntityId) -> usize {
+    let admitted = export_ok(admit_export(
+        host,
+        &fresh_export_commit(actor, "k-size", REVISIONS_ONLY),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    export_ok(member_bytes_of(host, actor, admitted.export_id, 1))
+        .must()
+        .len()
+}
+
+/// A revision member counts against `export_bytes` at its exact size.
+#[test]
+fn a_revision_member_trips_the_export_byte_limit_at_its_exact_size() {
+    let (mut host, actor) = host_with_one_revision();
+    let size = revision_member_len(&mut host, actor);
+    let limits = |bytes| ExportLimitsV1 {
+        bytes,
+        ..ExportLimitsV1::SERVED
+    };
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-1", limits(size - 1)),
+        format!("Gateway(ExportBuildTooLarge {{ maximum: {} }})", size - 1)
+    );
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-2", limits(size)),
+        "ok"
+    );
+}
+
+/// What loading one stored `kind` revision of `actor` costs `export_read_bytes`:
+/// its content and 64 bytes.
+fn revision_read_cost(kind: GatewayRevisionKindV1, actor: EntityId) -> u64 {
+    subject_export_bound(canonical_content(kind, Ulid::nil(), actor).len())
+        + EXPORT_READ_EVENT_OVERHEAD_V1
+}
+
+/// The refusal text of a revisions-only export whose read total is
+/// `read_bytes`, or `ok`.
+fn read_bytes_outcome(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    key: &str,
+    read_bytes: u64,
+) -> String {
+    let limits = ExportLimitsV1 {
+        read_bytes,
+        ..ExportLimitsV1::SERVED
+    };
+    revisions_export_outcome(host, actor, key, limits)
+}
+
+/// A revision charges its content and 64 bytes to `export_read_bytes`.
+#[test]
+fn a_revision_member_trips_the_read_byte_limit_at_its_exact_cost() {
+    let (mut host, actor) = host_with_one_revision();
+    let cost = revision_read_cost(GatewayRevisionKindV1::Preference, actor);
+    assert_eq!(
+        read_bytes_outcome(&mut host, actor, "k-1", cost - 1),
+        format!("Gateway(ExportBuildTooLarge {{ maximum: {} }})", cost - 1)
+    );
+    assert_eq!(read_bytes_outcome(&mut host, actor, "k-2", cost), "ok");
+}
+
+/// Pinning charges every revision it loads, an erased one its 64 bytes, and
+/// refuses at the first one past the read total.
+#[test]
+fn pinning_charges_each_revision_against_the_read_total() {
+    let (mut host, actor) = host_with_one_revision();
+    committed_revision(&mut host, GatewayRevisionKindV1::OptionSpec, actor, false);
+    committed_revision(&mut host, GatewayRevisionKindV1::Preference, actor, true);
+    let cost = revision_read_cost(GatewayRevisionKindV1::Preference, actor)
+        + revision_read_cost(GatewayRevisionKindV1::OptionSpec, actor)
+        + EXPORT_READ_EVENT_OVERHEAD_V1;
+    assert_eq!(
+        read_bytes_outcome(&mut host, actor, "k-1", cost - 1),
+        format!("Gateway(ExportBuildTooLarge {{ maximum: {} }})", cost - 1)
+    );
+    assert_eq!(read_bytes_outcome(&mut host, actor, "k-2", cost), "ok");
+}
+
+/// A stored revision contributes its commit epoch to `mode_profiles`.
+#[test]
+fn a_revision_member_trips_the_mode_profiles_limit_at_its_epoch_count() {
+    let (mut host, actor) = host_with_one_revision();
+    let limits = |mode_profiles| ExportLimitsV1 {
+        mode_profiles,
+        ..ExportLimitsV1::SERVED
+    };
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-1", limits(0)),
+        "Gateway(ExportBuildTooLarge { maximum: 0 })"
+    );
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-2", limits(1)),
+        "ok"
+    );
+}
+
+/// A revision erased between the pin and the first read is rebuilt by its
+/// current state: a tombstone member and a structural-only claim.
+#[test]
+fn a_revision_erased_between_the_pin_and_the_first_read_is_a_tombstone() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let kind = GatewayRevisionKindV1::Preference;
+    let reference = stored_revision(&mut host, kind, actor);
+    let key = GatewayRevisionKeyV1::new(kind, reference.id.to_bytes(), reference.revision);
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", REVISIONS_ONLY),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    assert_eq!(admitted.claim.revisions, [pinned_revision(key, true)]);
+    erase(&mut host, kind, &reference).must();
+    let read = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(
+        (read.members[1].state, read.replay_claim),
+        (
+            ArtifactRedactionStateV1::StructuralOnly,
+            ErasureReplayClaimV1::StructuralOnly
+        )
+    );
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 1)).must();
+    let tombstone = decode_export_revision_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
+    assert_eq!((tombstone.key, tombstone.present), (key, None));
+}
+
+/// An export that does not ask for revisions pins none, and a subject whose
+/// only revision is erased contributes no produced-under epoch.
+#[test]
+fn revisions_are_pinned_only_when_requested_and_an_erased_one_has_no_epoch() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    committed_revision(&mut host, GatewayRevisionKindV1::Preference, actor, true);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let events = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &admission,
+    ))
+    .must();
+    assert!(events.claim.revisions.is_empty());
+    let revisions = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-2", REVISIONS_ONLY),
+        &admission,
+    ))
+    .must();
+    assert_eq!(revisions.claim.revisions.len(), 1);
+    assert!(revisions.claim.produced_under_epochs.is_empty());
+}
+
+/// The cut's Timelines and the revisions together are bound by
+/// `export_members`: the last member fits, one more is refused and nothing
+/// is appended.
+#[test]
+fn the_revisions_count_against_the_member_bound() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 0);
+    committed_revision(&mut host, GatewayRevisionKindV1::Preference, actor, false);
+    let limits = |data_members| {
+        export_admission_of(ExportLimitsV1 {
+            data_members,
+            ..ExportLimitsV1::SERVED
+        })
+    };
+    assert_eq!(
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", BOTH),
+            &limits(1)
+        )),
+        "Gateway(ExportBuildTooLarge { maximum: 1 })"
+    );
+    assert_eq!(
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", REVISIONS_ONLY),
+            &limits(0)
+        )),
+        "Gateway(ExportBuildTooLarge { maximum: 0 })"
+    );
+    assert!(!export_ok(export_timeline_recorded(&mut host)).must());
+    committed_revision(&mut host, GatewayRevisionKindV1::OptionSpec, actor, false);
+    assert_eq!(
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", BOTH),
+            &limits(2)
+        )),
+        "Gateway(ExportBuildTooLarge { maximum: 2 })"
+    );
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", BOTH),
+        &limits(3),
+    ))
+    .must();
+    assert_eq!(admitted.claim.revisions.len(), 2);
+}
+
+/// The revision port a pin reads: its answers are fixed.
+struct StubRevisionsV1 {
+    keys: Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1>,
+    state: Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>,
+    loads: Cell<usize>,
+}
+
+impl GatewayRevisionPortV1 for StubRevisionsV1 {
+    fn commit_gateway_revision(
+        &mut self,
+        _draft: pos_core::GatewayRevisionDraftV1,
+    ) -> Result<pos_core::GatewayRevisionCommitV1, GatewayRevisionErrorV1> {
+        Err(GatewayRevisionErrorV1::Unavailable)
+    }
+
+    fn load_gateway_revision(
+        &self,
+        _key: GatewayRevisionKeyV1,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        self.loads.set(self.loads.get() + 1);
+        self.state.clone()
+    }
+
+    fn gateway_revisions_of_subject(
+        &self,
+        _subject: EntityId,
+        _maximum: usize,
+    ) -> Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1> {
+        self.keys.clone()
+    }
+
+    fn erase_gateway_revision(
+        &mut self,
+        _permit: pos_core::GatewayRevisionErasurePermitV1,
+    ) -> Result<Option<pos_core::GatewayRevisionTombstoneV1>, GatewayRevisionErrorV1> {
+        Err(GatewayRevisionErrorV1::Unavailable)
+    }
+
+    fn erase_gateway_revisions(
+        &mut self,
+        _permits: Vec<pos_core::GatewayRevisionErasurePermitV1>,
+    ) -> Result<Vec<Option<pos_core::GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1> {
+        Err(GatewayRevisionErrorV1::Unavailable)
+    }
+}
+
+/// The count of revisions a pin over `keys` returns, whose every load
+/// answers `state`, and the number of loads it made.
+fn stub_pin(
+    keys: Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1>,
+    state: Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>,
+    budget: &mut ExportReadBudgetV1,
+) -> (BuildResult<usize>, usize) {
+    let port = StubRevisionsV1 {
+        keys,
+        state,
+        loads: Cell::new(0),
+    };
+    let limits = ExportLimitsV1::SERVED;
+    let pinned = pin_subject_revisions(&port, EntityId::new(), (4, 4), (budget, &limits));
+    (pinned.map(|members| members.len()), port.loads.get())
+}
+
+fn stub_key() -> GatewayRevisionKeyV1 {
+    GatewayRevisionKeyV1::new(GatewayRevisionKindV1::Preference, [1; 16], NonZeroU64::MIN)
+}
+
+fn erased_state() -> GatewayRevisionStateV1 {
+    GatewayRevisionStateV1::Erased(GatewayRevisionTombstoneV1::new(
+        stub_key(),
+        EntityId::new(),
+        [0; 32],
+    ))
+}
+
+/// A budget with `remaining_read_bytes` that ends `ends_in` from now.
+fn stub_budget(remaining_read_bytes: u64, ends_in: Duration) -> ExportReadBudgetV1 {
+    ExportReadBudgetV1 {
+        deadline: Instant::now() + ends_in,
+        remaining_read_bytes,
+    }
+}
+
+/// A store that cannot enumerate or load a pinned revision is an unavailable
+/// host, a malformed record or a listed revision it cannot load is the
+/// internal-failure arm.
+#[test]
+fn a_pin_over_a_failing_revision_store_fails_closed() {
+    let key = stub_key();
+    let unavailable = ExportBuildErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable);
+    let pin = |keys, state| {
+        let mut budget = stub_budget(1_000, Duration::from_mins(1));
+        stub_pin(keys, state, &mut budget).0
+    };
+    assert_eq!(
+        pin(Err(GatewayRevisionErrorV1::Unavailable), Ok(None)),
+        Err(unavailable)
+    );
+    assert_eq!(
+        pin(Err(GatewayRevisionErrorV1::InvalidRecord), Ok(None)),
+        Err(ExportBuildErrorV1::Internal)
+    );
+    assert_eq!(
+        pin(Ok(vec![key]), Err(GatewayRevisionErrorV1::Unavailable)),
+        Err(unavailable)
+    );
+    assert_eq!(
+        pin(Ok(vec![key]), Err(GatewayRevisionErrorV1::InvalidRecord)),
+        Err(ExportBuildErrorV1::Internal)
+    );
+    assert_eq!(
+        pin(Ok(vec![key]), Ok(None)),
+        Err(ExportBuildErrorV1::Internal)
+    );
+}
+
+/// Each pinned revision is charged its 64 bytes when it is loaded: a total of
+/// exactly two charges pins two, one byte less stops at the second.
+#[test]
+fn a_pin_charges_each_loaded_revision_and_stops_at_the_first_overrun() {
+    let state = Ok(Some(erased_state()));
+    let overhead = EXPORT_READ_EVENT_OVERHEAD_V1;
+    let mut exact = stub_budget(2 * overhead, Duration::from_mins(1));
+    let pinned = stub_pin(Ok(vec![stub_key(); 2]), state.clone(), &mut exact);
+    assert_eq!(pinned, (Ok(2), 2));
+    assert_eq!(exact.remaining_read_bytes, 0);
+    let mut short = stub_budget(2 * overhead - 1, Duration::from_mins(1));
+    let pinned = stub_pin(Ok(vec![stub_key(); 3]), state, &mut short);
+    let overrun = ExportBuildErrorV1::TooLarge {
+        maximum: ExportLimitsV1::SERVED.read_bytes,
+    };
+    assert_eq!(pinned, (Err(overrun), 2));
+    assert_eq!(short.remaining_read_bytes, overhead - 1);
+}
+
+/// Pinning checks the build deadline after each load, so it stops at the
+/// first revision once the deadline has passed.
+#[test]
+fn a_pin_stops_at_the_first_load_once_the_deadline_has_passed() {
+    let keys = Ok(vec![stub_key(); 3]);
+    let state = Ok(Some(erased_state()));
+    let mut expired = stub_budget(1_000, Duration::ZERO);
+    let pinned = stub_pin(keys.clone(), state.clone(), &mut expired);
+    assert_eq!(pinned, (Err(ExportBuildErrorV1::DeadlineExceeded), 1));
+    let mut open = stub_budget(1_000, Duration::from_mins(1));
+    assert_eq!(stub_pin(keys, state, &mut open), (Ok(3), 3));
 }
 
 /// P34 step 5: before the first export, and for an Event that is no claim
@@ -1415,18 +1976,10 @@ fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() {
 fn a_pinned_revision_is_rebuilt_from_its_current_state() {
     let mut host = export_host();
     let actor = EntityId::new();
-    let id = EntityId::new().inner();
-    let reference = raw_revision(
-        &mut host,
-        GatewayRevisionKindV1::Preference,
-        id,
-        actor,
-        vec![1, 2],
-    )
-    .must();
+    let reference = stored_revision(&mut host, GatewayRevisionKindV1::Preference, actor);
     let key = GatewayRevisionKeyV1::new(
         GatewayRevisionKindV1::Preference,
-        id.to_bytes(),
+        reference.id.to_bytes(),
         reference.revision,
     );
     let revision = ExportClaimRevisionV1 {
@@ -1450,9 +2003,10 @@ fn a_pinned_revision_is_rebuilt_from_its_current_state() {
         .present
         .ok_or("a stored revision has content")
         .must();
+    let canonical = canonical_content(GatewayRevisionKindV1::Preference, reference.id, actor);
     assert_eq!(
         (content.content, content.mode.binding_epoch().get()),
-        (vec![1, 2], 1)
+        (canonical, 1)
     );
     erase(&mut host, GatewayRevisionKindV1::Preference, &reference).must();
     let read = export_ok(read_export_page(&mut host, actor, export_id, None)).must();
@@ -1477,18 +2031,14 @@ fn a_store_inconsistent_with_the_pinned_cut_is_the_internal_failure_arm() {
     let root = owned_root(&mut host, actor, 2);
     let key =
         |revision| GatewayRevisionKeyV1::new(GatewayRevisionKindV1::OptionSpec, [4; 16], revision);
-    let other = EntityId::new().inner();
-    raw_revision(
+    let other = stored_revision(
         &mut host,
         GatewayRevisionKindV1::Preference,
-        other,
         EntityId::new(),
-        vec![3],
-    )
-    .must();
+    );
     let foreign = GatewayRevisionKeyV1::new(
         GatewayRevisionKindV1::Preference,
-        other.to_bytes(),
+        other.id.to_bytes(),
         NonZeroU64::MIN,
     );
     let cases = [
@@ -2081,19 +2631,73 @@ fn every_local_sequence_is_looked_up_exactly_once() {
     assert_eq!(epochs.len(), 1);
 }
 
-/// A failing revision store is an unavailable host, never the
-/// internal-failure arm.
+/// A malformed stored record is the internal-failure arm; an unavailable
+/// store is the retryable unavailable host.
 #[test]
-fn a_revision_store_failure_is_an_unavailable_host() {
-    for error in [
-        GatewayRevisionErrorV1::InvalidRecord,
-        GatewayRevisionErrorV1::Unavailable,
-    ] {
-        assert_eq!(
-            export_revision_failure(error),
-            ExportBuildErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable)
-        );
-    }
+fn a_revision_store_failure_maps_to_its_answer() {
+    assert_eq!(
+        export_revision_failure(GatewayRevisionErrorV1::InvalidRecord),
+        ExportBuildErrorV1::Internal
+    );
+    assert_eq!(
+        export_revision_failure(GatewayRevisionErrorV1::Unavailable),
+        ExportBuildErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable)
+    );
+}
+
+/// The refusal text of a revisions-only export of one revision of `kind`
+/// with raw `content`, or `ok`.
+fn raw_content_outcome(kind: GatewayRevisionKindV1, content: Vec<u8>) -> String {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    raw_revision(&mut host, kind, EntityId::new().inner(), actor, content).must();
+    revisions_export_outcome(&mut host, actor, "k-1", ExportLimitsV1::SERVED)
+}
+
+/// Stored content that does not decode, decodes but does not encode back to
+/// its bytes, or belongs to the other family is never exported as exact.
+#[test]
+fn malformed_revision_content_is_the_internal_failure_arm() {
+    let preference = GatewayRevisionKindV1::Preference;
+    let option_spec = GatewayRevisionKindV1::OptionSpec;
+    let id = Ulid::nil();
+    let actor = EntityId::new();
+    let mut trailing = canonical_content(preference, id, actor);
+    trailing.push(0);
+    assert!(crate::revision::preview_weights(&trailing).is_some());
+    assert_eq!(raw_content_outcome(preference, vec![1, 2]), "Internal");
+    assert_eq!(raw_content_outcome(preference, trailing), "Internal");
+    assert_eq!(
+        raw_content_outcome(preference, canonical_content(option_spec, id, actor)),
+        "Internal"
+    );
+    assert_eq!(
+        raw_content_outcome(option_spec, canonical_content(preference, id, actor)),
+        "Internal"
+    );
+    assert_eq!(
+        raw_content_outcome(preference, canonical_content(preference, id, actor)),
+        "ok"
+    );
+    assert_eq!(
+        raw_content_outcome(option_spec, canonical_content(option_spec, id, actor)),
+        "ok"
+    );
+}
+
+/// Pinning stops at the build deadline: a passed deadline is the time-bound
+/// answer of an export of stored revisions.
+#[test]
+fn a_passed_build_deadline_stops_the_revision_pin() {
+    let (mut host, actor) = host_with_one_revision();
+    let expired = ExportLimitsV1 {
+        build_budget: Duration::ZERO,
+        ..ExportLimitsV1::SERVED
+    };
+    assert_eq!(
+        revisions_export_outcome(&mut host, actor, "k-1", expired),
+        "Gateway(EventReadTimeExceeded { maximum_micros: 0 })"
+    );
 }
 
 /// An append that answers no Event is the internal-failure arm.

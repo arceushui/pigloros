@@ -24,12 +24,14 @@
 //! the append-MAC key, the bound permit and the durable nonce reservation over
 //! the held ledger lock. [`OwnerRootV1::register_signing_identity`] registers
 //! the owner's own signing identity as the fixed owner id and role pair that
-//! the startup destruction recovery resumes.
+//! the startup destruction recovery resumes, and
+//! [`OwnerRootV1::load_or_create_signing_identity`] keeps that key as a `0600`
+//! file in the same state directory leaf and registers it.
 //!
 //! The root stays test-support gated, and the owner executable stays
 //! unavailable, until owner activation.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
@@ -51,6 +53,8 @@ use pos_store::subject_nonce_reservation::{
 /// The leaf of the E16 state directory that holds the lock, the ledger and the
 /// append-MAC key.
 const STATE_LEAF: &str = "pigloros";
+
+mod signing_key;
 
 /// Where the owner root finds its state and its store.
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +127,7 @@ pub struct OwnerRootV1 {
     store: QualifiedSqliteStoreV1,
     mac_key: SubjectAppendMacKeyV1,
     permit: OwnerConsentPermitV1,
+    state_leaf: PathBuf,
     // Declared last so the encryptor lock is released after the store.
     lock: SubjectEncryptorLock,
 }
@@ -146,6 +151,7 @@ impl OwnerRootV1 {
                 store,
                 mac_key,
                 permit,
+                state_leaf: paths.state_directory.join(STATE_LEAF),
                 lock,
             }),
             Err(error) => {
