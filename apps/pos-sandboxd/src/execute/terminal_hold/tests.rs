@@ -105,7 +105,7 @@ enum ProcessObservation {
     },
     ProtocolFailureKill,
     MainProcessKill,
-    IndependentExitAfterKillFailure,
+    FailedKillFallback,
     CancelAfterFailedKillFallback,
     Untouched,
     Escalate {
@@ -119,7 +119,7 @@ impl ProcessObservation {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
             Self::ProtocolFailureKill | Self::MainProcessKill | Self::Untouched => false,
-            Self::IndependentExitAfterKillFailure | Self::CancelAfterFailedKillFallback => true,
+            Self::FailedKillFallback | Self::CancelAfterFailedKillFallback => true,
             Self::Escalate { wait_for_stop, .. } => wait_for_stop,
         }
     }
@@ -176,7 +176,7 @@ impl FinishScenario {
             },
             Finish::WatchdogKillFails => Self {
                 main_kill: MainKill::Fails,
-                processes: ProcessObservation::IndependentExitAfterKillFailure,
+                processes: ProcessObservation::FailedKillFallback,
                 ..Self::STANDARD
             },
             Finish::WatchdogKillStalls => Self {
@@ -301,7 +301,7 @@ impl FinishScenario {
             },
             Finish::LocalProtocolFailureKillFails => Self {
                 network: NetworkObservation::LocalProtocolFailure,
-                processes: ProcessObservation::IndependentExitAfterKillFailure,
+                processes: ProcessObservation::FailedKillFallback,
                 main_kill: MainKill::Fails,
                 ..Self::STANDARD
             },
@@ -592,7 +592,7 @@ async fn observe_processes(
         ProcessObservation::MainProcessKill => {
             processes.finish_after_main_kill(LIMIT).await.map(|()| None)
         }
-        ProcessObservation::IndependentExitAfterKillFailure => processes
+        ProcessObservation::FailedKillFallback => processes
             .await_failed_kill_fallback(LIMIT)
             .await
             .map(|()| None),

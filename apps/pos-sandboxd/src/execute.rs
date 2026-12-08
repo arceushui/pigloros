@@ -1330,19 +1330,6 @@ where
     within(call, async { host.stop(unit.clone()).await.ok() }).await;
 }
 
-/// The stop-post control process of the held unit; unreadable when the host does not answer by
-/// `deadline`.
-async fn held_process<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    deadline: Instant,
-) -> Option<NonZeroU32>
-where
-    H: UnitHost + Sync,
-{
-    until(deadline, host.control_pid(unit)).await.flatten()
-}
-
 /// Terminate the unit after `error`, retaining any bound cgroup.
 async fn abort<H>(
     host: &H,
@@ -1418,7 +1405,7 @@ async fn finish_unacknowledged_kill<H>(
 ) where
     H: UnitHost + Sync,
 {
-    let held = held_process(host, unit, Instant::now() + call).await;
+    let held = within(call, host.control_pid(unit)).await.flatten();
     finish_kill(host, unit, cgroup, held, call).await;
 }
 
