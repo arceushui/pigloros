@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pos_core::EntityId;
+use pos_core::{EntityId, KeyIdentityV1, KeyRoleV1, PublicKey};
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
@@ -37,6 +37,7 @@ use pos_owner_bridge_codec::{
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId,
     MAX_SUBJECT_CREDENTIAL_BINDING_BYTES,
 };
+use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectKeyringV1};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -244,10 +245,19 @@ fn open<'a>(
 /// Run one unlock of `adapter` through a bridge over `page`, started one Get
 /// after enrollment's confirmation so its counter passes the enrolled one.
 fn unlock(
+    page: HonestConfig,
+    adapter: &mut OwnerUnlockAdapter<'_>,
+) -> TestResult<Result<SubjectKeyringEntry, BridgeError>> {
+    unlock_from(1, page, adapter)
+}
+
+/// Run one unlock whose authenticator counter starts at `start_counter`.
+fn unlock_from(
+    start_counter: u32,
     mut page: HonestConfig,
     adapter: &mut OwnerUnlockAdapter<'_>,
 ) -> TestResult<Result<SubjectKeyringEntry, BridgeError>> {
-    page.start_counter = 1;
+    page.start_counter = start_counter;
     let request = adapter.request();
     let binding = request.binding()?;
     let outcome = bridge(page)?.unlock(&binding, request.prf_input(), adapter);
@@ -414,6 +424,70 @@ fn unlock_cross_checks_updates_the_binding_and_releases_the_root_and_wrap() -> T
     }
     assert_eq!(fixture.read(&wrap_name(1))?, wraps[0]);
     assert_eq!(fixture.read(&wrap_name(2))?, wraps[1]);
+    Ok(())
+}
+
+fn keyring(subject: SubjectId) -> TestResult<SubjectKeyringV1> {
+    Ok(SubjectKeyringV1::new(
+        entity(subject),
+        KeyIdentityV1::new("piglor-owner", KeyRoleV1::TimelineIntegritySigning, 1),
+        PublicKey::from_bytes(derived("timeline-anchor")),
+    )?)
+}
+
+#[test]
+fn an_unlocked_entry_installs_its_root_into_a_keyring_for_its_epoch() -> TestResult {
+    let mut fixture = Fixture::enrolled(honest())?;
+    let mut keys = keyring(SUBJECT)?;
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    let entry = unlock(honest(), &mut adapter)??;
+    drop(adapter);
+    assert_eq!(entry.install_into(&mut keys), Ok(keys.key_identity(1)));
+    assert_eq!(
+        keys.root_material_digest(1)
+            .map(|digest| *digest.as_bytes()),
+        Some(fixture.digest(1)?)
+    );
+    assert_eq!(keys.root_material_digest(2), None);
+    Ok(())
+}
+
+#[test]
+fn a_second_entry_for_an_unlocked_epoch_is_refused_and_keeps_the_first_root() -> TestResult {
+    let mut fixture = Fixture::enrolled(honest())?;
+    let mut keys = keyring(SUBJECT)?;
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    let first = unlock(honest(), &mut adapter)??;
+    drop(adapter);
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    // The first unlock stored counter 1, so a second authenticator must pass it.
+    let second = unlock_from(2, honest(), &mut adapter)??;
+    drop(adapter);
+    assert_eq!(first.install_into(&mut keys), Ok(keys.key_identity(1)));
+    assert_eq!(
+        second.install_into(&mut keys),
+        Err(SubjectDataConsumerErrorV1::AlreadyUnlocked)
+    );
+    assert_eq!(
+        keys.root_material_digest(1)
+            .map(|digest| *digest.as_bytes()),
+        Some(fixture.digest(1)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_entry_is_refused_by_another_subjects_keyring_and_leaves_it_locked() -> TestResult {
+    let mut fixture = Fixture::enrolled(honest())?;
+    let mut keys = keyring(OTHER)?;
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    let entry = unlock(honest(), &mut adapter)??;
+    drop(adapter);
+    assert_eq!(
+        entry.install_into(&mut keys),
+        Err(SubjectDataConsumerErrorV1::WrapSubjectMismatch)
+    );
+    assert_eq!(keys.root_material_digest(1), None);
     Ok(())
 }
 
