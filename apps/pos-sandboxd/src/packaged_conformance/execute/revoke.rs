@@ -85,8 +85,8 @@ fn revoke_provider(
 /// Send the one revocation until the provider acknowledges it or `window` passes.
 ///
 /// The provider bounds a control exchange, and a live attempt takes longer than that to cancel
-/// and clean up. The identical revocation is resent while the provider has not handed out its
-/// fence snapshot, until it is answered or the window passes.
+/// and clean up. The identical revocation is resent while the exchange is unreachable, until it is
+/// answered or the window passes.
 fn revoke_until(
     client: &impl GuestExchange,
     (admitted, revocation): (&AdmittedSelectorProvider, &ProviderRevocation),

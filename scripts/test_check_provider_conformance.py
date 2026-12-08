@@ -957,7 +957,7 @@ class ActingCaseTests(TempTestCase):
 
     def test_a_provider_that_does_not_cancel_on_revoke_fails(self) -> None:
         case = CASES["revoked-while-running"]
-        completed = perfect(CASES["watchdog-expiry"]) + [f"release1\tpresent"]
+        completed = perfect(CASES["watchdog-expiry"]) + ["release1\tpresent"]
         self.write_acting(case, **{"execute-report": text(completed)})
         self.assertEqual(self.judged(case)["failure"], "outcome")
 
