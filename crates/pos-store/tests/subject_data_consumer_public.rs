@@ -306,6 +306,29 @@ fn unlock_refusals_leave_the_keyring_locked() -> TestResult {
 }
 
 #[test]
+fn an_opened_root_is_installed_once_and_only_for_its_own_subject() -> TestResult {
+    let (owner, owner_identity) = signing("piglor-owner");
+    let mut keys = SubjectKeyringV1::new(SUBJECT, owner_identity, owner.public_verification_key())?;
+    let other = subject_key(OTHER, 1, 0x10)?;
+    assert_eq!(
+        keys.install_opened(other.wrap.clone(), SubjectRootKeyV1::from_bytes(other.root)),
+        Err(Refusal::WrapSubjectMismatch)
+    );
+    let own = subject_key(SUBJECT, 1, 0x10)?;
+    let identity = keys.key_identity(1);
+    assert_eq!(
+        keys.install_opened(own.wrap.clone(), SubjectRootKeyV1::from_bytes(own.root)),
+        Ok(identity)
+    );
+    assert_eq!(keys.root_material_digest(1), Some(own.digest()));
+    assert_eq!(
+        keys.install_opened(own.wrap.clone(), SubjectRootKeyV1::from_bytes(own.root)),
+        Err(Refusal::AlreadyUnlocked)
+    );
+    Ok(())
+}
+
+#[test]
 fn the_nil_subject_cannot_hold_a_keyring() {
     let (owner, identity) = signing("piglor-owner");
     let public = owner.public_verification_key();
