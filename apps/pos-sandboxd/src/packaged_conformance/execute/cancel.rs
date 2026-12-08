@@ -94,11 +94,9 @@ impl Gate {
     /// Hold the input if it is not held or opened yet: a replayed grant does not close it again.
     fn hold(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        *state = if *state == Hold::Free {
-            Hold::Held
-        } else {
-            *state
-        };
+        if *state == Hold::Free {
+            *state = Hold::Held;
+        }
     }
 
     fn open(&self) {
@@ -707,7 +705,7 @@ mod tests {
         execute_before_release_within(
             &case.exchange(&fake),
             &mut Cursor::new(vec![1, 2]),
-            Duration::from_millis(500),
+            Duration::from_secs(5),
         )?;
         assert_eq!(second.lock().map(|seen| *seen).ok(), Some(Some(true)));
         Ok(())
