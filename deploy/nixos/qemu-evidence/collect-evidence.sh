@@ -569,32 +569,25 @@ skip_provider_case() { # DIR
   printf 'leak\tmount\truntime-root-not-removed\n' >"$1/leftovers"
 }
 
-# The driver option of a case that acts on its attempt, nothing for any other case.
-case_option() { # ID
+# The driver option of a case that delivers an act, then the stager option that gives it a refused
+# installation when its provider admission is refused before any provider starts (a case that
+# runs no runtime). Nothing for any other case.
+case_options() { # ID
   case $1 in
     cancel-before-release) printf '%s\n' --cancel-before-release ;;
     cancel-while-running) printf '%s\n' --cancel-running ;;
     revoked-while-running) printf '%s\n' --revoke-running ;;
-    revoked-before-admission) printf '%s\n' --revoked-admission ;;
-    missing-host-feature) printf '%s\n' --missing-host-feature ;;
     broker-crash-recovery) printf '%s\n' --broker-kill ;;
+    revoked-before-admission) printf '%s %s\n' --revoked-admission "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
+    missing-host-feature) printf '%s %s\n' --missing-host-feature --host-feature-failed ;;
   esac
 }
 
-# The stager option that gives a case its refused installation, nothing for any other case. Such
-# a case runs no runtime: its provider admission is refused before any provider starts.
-stage_defect() { # ID
-  case $1 in
-    revoked-before-admission) printf '%s\n' "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
-    missing-host-feature) printf '%s\n' --host-feature-failed ;;
-  esac
-}
-
-# Move the act rows a control driver appended to the report into the case's own act-report, so
-# that the report keeps only the rows of the exchange. No act row leaves no act-report.
+# Move the act rows a driver appended to the report into the case's own act-report, so that the
+# report keeps only the rows of the exchange. No act row leaves no act-report.
 split_act_report() { # DIR
-  awk -F '\t' '$1 == "act" || $1 == "broker"' "$1/execute-report" >"$1/act-report"
-  awk -F '\t' '$1 != "act" && $1 != "broker"' "$1/execute-report" >"$1/execute-report.rows"
+  awk -F '\t' '$1 == "act" || $1 == "broker" || $1 == "revoke"' "$1/execute-report" >"$1/act-report"
+  awk -F '\t' '$1 != "act" && $1 != "broker" && $1 != "revoke"' "$1/execute-report" >"$1/execute-report.rows"
   mv -- "$1/execute-report.rows" "$1/execute-report"
   [[ -s $1/act-report ]] || rm -- "$1/act-report"
 }
@@ -659,25 +652,24 @@ keep_diagnostics_with_first_attempt() { # DIR
   done
 }
 
-# One single-execute or control case of the provider conformance suite: stage the
-# installation with the case's own ceilings as the attempt limits and its
-# arguments for the adapter, start the composed runtime as the staged binary,
-# run the selector's one `execute` exchange, then stop and unstage. Everything
-# is raw output under provider-cases/ID (execute-report, execute-stderr,
-# execute-status, timings, leftovers, and act-report for a control case); the judge owns
-# every verdict.
+# One single-execute, control or admission case of the provider conformance suite: stage the
+# installation with the case's own ceilings as the attempt limits and its arguments for the
+# adapter, start the composed runtime as the staged binary, run the selector's one `execute`
+# exchange, then stop and unstage. A case whose admission is refused stages a refused installation
+# and starts no runtime. Everything is raw output under provider-cases/ID (execute-report,
+# execute-stderr, execute-status, timings, leftovers, and act-report for a control or admission
+# case); the judge owns every verdict.
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS ARGUMENT...
   local ceilings=("${@:2:5}") attempts="$7" arguments=("${@:8}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start since before option defect concurrent="" binary runtime_up=0
+  local status=0 execute=0 start since before option defect concurrent="" binary driver_runs=0
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
     return 1
   fi
   mkdir -p "${dir}"
-  option="$(case_option "$1")"
-  defect="$(stage_defect "$1")"
+  read -r option defect < <(case_options "$1") || true
   # A case of several attempts runs them all against one runtime: each attempt gets its own export
   # directory, and the driver runs them at once.
   if [[ ${attempts} -gt 1 ]]; then
@@ -726,13 +718,13 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   if [[ ${line} == staged$'\t'* ]]; then
     binary="${line#*$'\t'}"
     if [[ -n ${defect} ]]; then
-      runtime_up=1
+      driver_runs=1
     elif start_runtime "${binary}" 2>>"${dir}/execute-stderr"; then
-      runtime_up=1
+      driver_runs=1
       main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
     fi
   fi
-  if [[ ${runtime_up} -eq 1 ]]; then
+  if [[ ${driver_runs} -eq 1 ]]; then
     start="$(cut -d ' ' -f 1 /proc/uptime)"
     since="$(date +%s.%6N)"
     # The exchange's own deadline bounds it; this only keeps a hung driver from hanging the guest.
@@ -773,10 +765,10 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # Cut first, so that a noisy stderr cannot lose the stager's status line.
   cap_evidence "${dir}/execute-stderr"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
+  rm -- "${fifo}"
   if [[ -n ${concurrent} ]]; then
     keep_diagnostics_with_first_attempt "${dir}"
   fi
-  rm -- "${fifo}"
   record_leftovers "${dir}/leftovers" "${before}"
   rm -rf -- "${exports}" "${report}" "${before}"
   clear_runtime_root

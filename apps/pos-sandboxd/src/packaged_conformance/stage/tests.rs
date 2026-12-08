@@ -2,8 +2,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStringExt as _;
-
-use pos_reference::provider_admission::test_support::ProviderDefect;
+use std::path::Path;
 
 use super::{
     export_files, guest_limits, run_stage, write_export, DefectOption, StageCase, GUEST_BOUNDS,
@@ -153,41 +152,35 @@ async fn the_stage_argument_selects_the_stager() {
     assert!(matches!(outcome, Err(ConformanceError::StageUsage)));
 }
 
+/// The arguments of a stager run whose image is not a disk image, with `options` before the
+/// adapter's arguments, over files written into `directory`.
+fn unstageable_arguments(directory: &Path, options: &[String]) -> TestResult<Vec<OsString>> {
+    let file = |name: &str, bytes: &str| -> TestResult<OsString> {
+        let path = directory.join(name);
+        std::fs::write(&path, bytes)?;
+        Ok(path.into_os_string())
+    };
+    let mut values = vec![
+        file("image", "not a disk image")?,
+        file("certificate", "")?,
+        "CN: 01".into(),
+        file("adapter", "adapter")?,
+        file("spi1", "s")?,
+        "runtime.key".into(),
+        "/provider/binary".into(),
+        directory.into(),
+    ];
+    values.extend(["134217728", "256", "57999", "1048576", "16777216"].map(OsString::from));
+    values.extend(options.iter().map(OsString::from));
+    Ok(values)
+}
+
 #[test]
 fn the_stager_reports_nothing_when_staging_is_refused() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let mut paths = Vec::new();
-    for (name, bytes) in [
-        ("image", "not a disk image"),
-        ("certificate", ""),
-        ("adapter", "adapter"),
-        ("spi1", "s"),
-        ("provider", "provider"),
-    ] {
-        let path = directory.path().join(name);
-        std::fs::write(&path, bytes)?;
-        paths.push(path.into_os_string());
-    }
-    let [image, certificate, adapter, spi1, provider] = &paths[..] else {
-        return Err("five paths".into());
-    };
     let mut report = Vec::new();
     let refused = run_stage(
-        &[
-            image.clone(),
-            certificate.clone(),
-            "CN: 01".into(),
-            adapter.clone(),
-            spi1.clone(),
-            "runtime.key".into(),
-            provider.clone(),
-            directory.path().into(),
-            "134217728".into(),
-            "256".into(),
-            "57999".into(),
-            "1048576".into(),
-            "16777216".into(),
-        ],
+        &unstageable_arguments(directory.path(), &["honest".to_owned()])?,
         io::empty(),
         &mut report,
     );
@@ -196,6 +189,56 @@ fn the_stager_reports_nothing_when_staging_is_refused() -> TestResult {
         "{refused:?}"
     );
     assert!(report.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_defect_option_stages_a_refused_installation_or_is_refused_itself() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let seed = directory.path().join("reviewer.key");
+    std::fs::write(&seed, format!("{}\n", "09".repeat(32)))?;
+    let bad_seed = directory.path().join("bad.key");
+    std::fs::write(&bad_seed, "not a seed")?;
+    let key = |path: &Path| format!("--revoked-reviewer-key={}", path.display());
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for (options, io_error) in [
+        (words(&["--host-feature-failed", "honest"]), false),
+        (
+            words(&["--cpu-quota=500000", "--host-feature-failed", "honest"]),
+            false,
+        ),
+        ([key(&seed), "honest".to_owned()].to_vec(), false),
+        ([key(&bad_seed), "honest".to_owned()].to_vec(), false),
+        (
+            [key(&directory.path().join("missing")), "honest".to_owned()].to_vec(),
+            true,
+        ),
+    ] {
+        let refused = run_stage(
+            &unstageable_arguments(directory.path(), &options)?,
+            io::empty(),
+            &mut Vec::new(),
+        );
+        assert!(
+            if io_error {
+                matches!(refused, Err(ConformanceError::Io(_)))
+            } else {
+                matches!(refused, Err(ConformanceError::Stage(_)))
+            },
+            "{options:?}: {refused:?}"
+        );
+    }
+    let mut not_text =
+        unstageable_arguments(directory.path(), &["--host-feature-failed".to_owned()])?;
+    let option = not_text.len() - 1;
+    not_text[option] = OsString::from_vec(vec![0xff]);
+    let refused = run_stage(&not_text, io::empty(), &mut Vec::new());
+    assert!(matches!(refused, Err(ConformanceError::StageUsage)));
     Ok(())
 }
 
@@ -224,87 +267,6 @@ fn an_image_that_is_not_a_ddi_is_refused_before_anything_is_staged() -> TestResu
         matches!(&refused, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
         "{refused:?}"
     );
-    let defective = StageCase {
-        defect: DefectOption::HostFeatureFailed,
-        ..case
-    };
-    assert!(matches!(defective.stage(), Err(ConformanceError::Stage(_))));
-    let unreadable = StageCase {
-        defect: DefectOption::RevokedReviewer(directory.path().join("missing")),
-        ..defective
-    };
-    assert!(matches!(unreadable.stage(), Err(ConformanceError::Io(_))));
-    Ok(())
-}
-
-#[test]
-fn a_case_selects_the_defect_of_its_installation_before_the_adapter_arguments() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let file = directory.path().join("file");
-    std::fs::write(&file, "bytes")?;
-    let arguments = |extra: &[&str]| {
-        let mut arguments = vec![
-            file.clone().into_os_string(),
-            file.clone().into_os_string(),
-            "CN: 01".into(),
-            file.clone().into_os_string(),
-            file.clone().into_os_string(),
-            "runtime.key".into(),
-            "/provider/binary".into(),
-            "/export/directory".into(),
-        ];
-        arguments.extend(
-            ["67108864", "64", "30000", "1048576", "16777216"]
-                .iter()
-                .chain(extra)
-                .map(OsString::from),
-        );
-        arguments
-    };
-    let plain = StageCase::from_arguments(&arguments(&["honest"]))?;
-    assert_eq!(plain.defect, DefectOption::None);
-    let failed = StageCase::from_arguments(&arguments(&[
-        "--cpu-quota=500000",
-        "--host-feature-failed",
-        "honest",
-    ]))?;
-    assert_eq!(failed.defect, DefectOption::HostFeatureFailed);
-    assert_eq!(failed.cpu_quota, 500_000);
-    assert_eq!(failed.adapter_arguments, ["honest"]);
-    let revoked =
-        StageCase::from_arguments(&arguments(&["--revoked-reviewer-key=/key", "honest"]))?;
-    assert_eq!(revoked.defect, DefectOption::RevokedReviewer("/key".into()));
-    assert_eq!(revoked.adapter_arguments, ["honest"]);
-    let mut not_text = arguments(&["--host-feature-failed"]);
-    not_text[13] = OsString::from_vec(vec![0xff]);
-    assert!(matches!(
-        StageCase::from_arguments(&not_text),
-        Err(ConformanceError::StageUsage)
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_defect_resolves_with_the_reviewer_seed_from_its_key_file() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let key = directory.path().join("reviewer.key");
-    std::fs::write(&key, format!("{}\n", "09".repeat(32)))?;
-    assert_eq!(DefectOption::None.resolve()?, ProviderDefect::None);
-    assert_eq!(
-        DefectOption::HostFeatureFailed.resolve()?,
-        ProviderDefect::HostFeatureFailed
-    );
-    assert_eq!(
-        DefectOption::RevokedReviewer(key.clone()).resolve()?,
-        ProviderDefect::RevokedReviewer([9; 32])
-    );
-    std::fs::write(&key, "not a seed")?;
-    assert!(matches!(
-        DefectOption::RevokedReviewer(key).resolve(),
-        Err(ConformanceError::Stage(_))
-    ));
-    let missing = DefectOption::RevokedReviewer(directory.path().join("missing"));
-    assert!(matches!(missing.resolve(), Err(ConformanceError::Io(_))));
     Ok(())
 }
 

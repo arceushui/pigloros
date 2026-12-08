@@ -368,13 +368,8 @@ fn stage_installation(
     limits: &StagedLimits,
     attempts: u8,
 ) -> Result<StagedInstallation, ConformanceError> {
-    match defect {
-        ProviderDefect::None => {
-            StagedInstallation::stage_provider_execution_limited(provider, limits, attempts)
-        }
-        defect => StagedInstallation::stage_provider_refused(provider, limits, defect),
-    }
-    .map_err(|error| ConformanceError::Stage(error.to_string()))
+    StagedInstallation::stage_provider_with_defect(provider, limits, defect, attempts)
+        .map_err(|error| ConformanceError::Stage(error.to_string()))
 }
 
 /// Write each of `files` as a new file of `directory`, readable and writable

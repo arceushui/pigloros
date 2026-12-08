@@ -5,41 +5,30 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
-};
+use pos_reference::provider_transport::guest::{GuestExchange, GuestExecution};
 use pos_reference::sandbox_provider_protocol::{
     AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelRequest,
     SandboxCancelResponse, SandboxCancellationResult, SandboxProviderResult,
     SandboxTerminalOutcome,
 };
 
-use super::{refused, released, ConformanceError};
+use super::released::{self, Exchange};
+use super::{refused, ConformanceError};
 use crate::{MainProcess, TransientServiceUnitName};
 const CONTROL_WINDOW: Duration = Duration::from_secs(30);
 const KNOWN_WINDOW: Duration = Duration::from_secs(30);
 
 pub(super) fn execute(
-    client: &(impl GuestExchange + Sync),
-    admitted: &AdmittedSandboxProvider,
-    grant: &GuestCommitment,
-    job: &GuestExecuteJob<'_>,
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut Cursor<Vec<u8>>,
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
         + Send,
 ) -> Result<GuestExecution, ConformanceError> {
-    released::execute(
-        client,
-        admitted,
-        grant,
-        job,
-        input,
-        wait,
-        |_, attempt_id, agr1_digest, _| {
-            cancel_once(client, admitted, (attempt_id, agr1_digest), || {})
-        },
-    )
-    .and_then(bound)
+    let (client, admitted) = (exchange.client, exchange.admitted);
+    released::execute(exchange, input, wait, |_, attempt_id, agr1_digest, _| {
+        cancel_once(client, admitted, (attempt_id, agr1_digest), || {})
+    })
+    .and_then(ensure_cancelled)
 }
 
 /// Cancel the granted attempt before it can have released the adapter.
@@ -50,32 +39,33 @@ pub(super) fn execute(
 /// Provider-side handling of the cancellation and the input is still concurrent; the judge's
 /// `release1` absence check reports a lost race.
 pub(super) fn execute_before_release(
-    client: &(impl GuestExchange + Sync),
-    admitted: &AdmittedSandboxProvider,
-    grant: &GuestCommitment,
-    job: &GuestExecuteJob<'_>,
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut Cursor<Vec<u8>>,
 ) -> Result<GuestExecution, ConformanceError> {
-    let gate = Gate::default();
+    execute_before_release_within(exchange, input, KNOWN_WINDOW)
+}
+
+/// [`execute_before_release`], failing the held input read if it is not opened within `window`.
+fn execute_before_release_within(
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
+    input: &mut Cursor<Vec<u8>>,
+    window: Duration,
+) -> Result<GuestExecution, ConformanceError> {
+    let (client, admitted) = (exchange.client, exchange.admitted);
+    let gate = Gate::new(window);
     released::execute_holding(
-        client,
-        admitted,
-        grant,
-        job,
+        exchange,
         &mut HeldInput { input, gate: &gate },
         || gate.hold(),
         (
             |_: &_, _: &_| Ok(()),
             |(), attempt_id, agr1_digest, _: &AtomicBool| {
-                let cancelled = cancel_once(client, admitted, (attempt_id, agr1_digest), || {
-                    gate.open();
-                });
-                gate.open();
-                cancelled
+                let _opens = Opens(&gate);
+                cancel_once(client, admitted, (attempt_id, agr1_digest), || gate.open())
             },
         ),
     )
-    .and_then(bound)
+    .and_then(ensure_cancelled)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -89,25 +79,20 @@ enum Hold {
 struct Gate {
     state: Mutex<Hold>,
     changed: Condvar,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(Hold::Free),
-            changed: Condvar::new(),
-        }
-    }
+    window: Duration,
 }
 
 impl Gate {
+    const fn new(window: Duration) -> Self {
+        Self {
+            state: Mutex::new(Hold::Free),
+            changed: Condvar::new(),
+            window,
+        }
+    }
+
     fn hold(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        *state = if *state == Hold::Free {
-            Hold::Held
-        } else {
-            *state
-        };
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Hold::Held;
     }
 
     fn open(&self) {
@@ -115,12 +100,12 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    fn pass(&self, window: Duration) -> io::Result<()> {
-        let (_guard, waited) = self
+    fn pass(&self) -> io::Result<()> {
+        let (_state, waited) = self
             .changed
             .wait_timeout_while(
                 self.state.lock().unwrap_or_else(PoisonError::into_inner),
-                window,
+                self.window,
                 |state| *state == Hold::Held,
             )
             .unwrap_or_else(PoisonError::into_inner);
@@ -132,6 +117,15 @@ impl Gate {
     }
 }
 
+/// Opens the gate when dropped, so a held input is never left waiting.
+struct Opens<'gate>(&'gate Gate);
+
+impl Drop for Opens<'_> {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 struct HeldInput<'gate, 'input> {
     input: &'input mut Cursor<Vec<u8>>,
     gate: &'gate Gate,
@@ -139,7 +133,7 @@ struct HeldInput<'gate, 'input> {
 
 impl Read for HeldInput<'_, '_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.gate.pass(KNOWN_WINDOW)?;
+        self.gate.pass()?;
         self.input.read(buffer)
     }
 }
@@ -150,7 +144,9 @@ impl Seek for HeldInput<'_, '_> {
     }
 }
 
-fn bound(
+/// The execution of a cancelled attempt, once the provider's answer is shown to bind its terminal
+/// result.
+fn ensure_cancelled(
     (execution, cancellation, attempt_id): (GuestExecution, AuthenticatedCancellation, [u8; 16]),
 ) -> Result<GuestExecution, ConformanceError> {
     check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id).map(|()| execution)
@@ -223,39 +219,15 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::super::tests::fake_exchange::{execution, runtime_child, Case, FakeExchange};
+    use super::super::tests::fake_exchange::{
+        cancel_answer, execution, runtime_child, Case, FakeExchange,
+    };
     use super::*;
     use crate::RetainedResponse;
     use pos_reference::provider_transport::guest::{GuestControlError, GuestRefusal};
     use pos_reference::sandbox_provider_protocol::TerminalEvidenceCheck;
 
     pub(in super::super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
-
-    fn answer(
-        result: SandboxCancellationResult,
-        terminal_spy1_digest: [u8; 32],
-        attempt_id: [u8; 16],
-    ) -> SandboxCancelResponse {
-        SandboxCancelResponse {
-            request_id: [1; 16],
-            attempt_id,
-            result,
-            terminal_spy1_digest,
-            runtime_attestation_key_id: String::new(),
-            response_digest: [2; 32],
-            signature: [3; 64],
-        }
-    }
-
-    #[test]
-    fn the_request_and_nonce_are_the_halves_of_one_derived_identity() {
-        let attempt = [9; 16];
-        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &attempt);
-        let (request_id, nonce) = fixture_ids(attempt);
-        assert_eq!(request_id[..], derived[..16]);
-        assert_eq!(nonce[..], derived[16..]);
-        assert_ne!(fixture_ids([8; 16]), (request_id, nonce));
-    }
 
     #[test]
     fn only_the_cancellation_of_the_cancelled_attempt_is_accepted() -> TestResult {
@@ -265,14 +237,14 @@ pub(super) mod tests {
         assert_eq!(result.outcome, SandboxTerminalOutcome::Cancelled);
         let (attempt, digest) = (result.attempt_id, result.result_digest());
         let cancelled = SandboxCancellationResult::CancelledAndCleaned;
-        check_cancelled(spy1, &answer(cancelled, digest, attempt), attempt)?;
+        check_cancelled(spy1, &cancel_answer(cancelled, digest, attempt), attempt)?;
         for (response, expected) in [
             (
-                answer(SandboxCancellationResult::AlreadyTerminal, digest, attempt),
+                cancel_answer(SandboxCancellationResult::AlreadyTerminal, digest, attempt),
                 attempt,
             ),
-            (answer(cancelled, [0x11; 32], attempt), attempt),
-            (answer(cancelled, digest, attempt), [0x22; 16]),
+            (cancel_answer(cancelled, [0x11; 32], attempt), attempt),
+            (cancel_answer(cancelled, digest, attempt), [0x22; 16]),
         ] {
             assert_eq!(
                 check_cancelled(spy1, &response, expected)
@@ -294,7 +266,7 @@ pub(super) mod tests {
         let spy1 = failed.response().result;
         let result = SandboxProviderResult::from_canonical_cbor(spy1)?;
         assert_ne!(result.outcome, SandboxTerminalOutcome::Cancelled);
-        let matching = answer(
+        let matching = cancel_answer(
             SandboxCancellationResult::CancelledAndCleaned,
             result.result_digest(),
             result.attempt_id,
@@ -348,7 +320,7 @@ pub(super) mod tests {
                 .map(|mut seen| seen.push((request.attempt_id, request.agr1_digest)))
                 .ok();
             Ok(AuthenticatedCancellation::from_response_for_test(
-                answer(result, digest, attempt),
+                cancel_answer(result, digest, attempt),
                 TerminalEvidenceCheck::Unverified,
             ))
         }
@@ -367,10 +339,7 @@ pub(super) mod tests {
             &requests,
         ));
         let execution = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
         )?;
@@ -396,14 +365,7 @@ pub(super) mod tests {
             ended.attempt,
             &requests,
         ));
-        let failed = execute(
-            &unbound,
-            case.provider(),
-            &case.grant,
-            &case.job(),
-            &mut Cursor::new(Vec::new()),
-            wait,
-        );
+        let failed = execute(&case.exchange(&unbound), &mut Cursor::new(Vec::new()), wait);
         assert_eq!(
             failed.err().map(|error| error.to_string()),
             Some(
@@ -414,10 +376,7 @@ pub(super) mod tests {
         );
         let refused_cancel = granting(ended.spy1);
         let failed = execute(
-            &refused_cancel,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&refused_cancel),
             &mut Cursor::new(Vec::new()),
             wait,
         );
@@ -441,10 +400,7 @@ pub(super) mod tests {
             ))
             });
         let failed = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| Err(refused("no adapter")),
         );
@@ -486,7 +442,7 @@ pub(super) mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fake = granting(ended.spy1).cancelling(counting(
             &calls,
-            answer(
+            cancel_answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 ended.digest,
                 ended.attempt,
@@ -502,6 +458,27 @@ pub(super) mod tests {
         );
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
+        cancel_once(&fake, case.provider(), (ended.attempt, GRANT), || {})?;
+        cancel_once(&fake, case.provider(), ([8; 16], GRANT), || {})?;
+        let identities = calls.lock().map(|seen| seen.clone()).unwrap_or_default();
+        assert_eq!(identities.len(), 3);
+        assert!(identities[0] == identities[1] && identities[1] != identities[2]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let recording = granting(Vec::new()).cancelling(move |request| {
+            recorder
+                .lock()
+                .map(|mut seen| seen.push((request.request.request_id, request.request.nonce)))
+                .ok();
+            Err(GuestControlError::Refused(GuestRefusal::Other))
+        });
+        assert!(cancel_once(&recording, case.provider(), (ended.attempt, GRANT), || {}).is_err());
+        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &ended.attempt);
+        let identity = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+        assert_eq!(identity.len(), 1);
+        assert_eq!(identity[0].0[..], derived[..16]);
+        assert_eq!(identity[0].1[..], derived[16..]);
+        assert_ne!(identity[0].0, identity[0].1);
         let refused_by_the_provider = granting(Vec::new());
         assert!(cancel_once(
             &refused_by_the_provider,
@@ -520,7 +497,7 @@ pub(super) mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fake = granting(ended.spy1).cancelling(counting(
             &calls,
-            answer(
+            cancel_answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 [1; 32],
                 ended.attempt,
@@ -543,19 +520,14 @@ pub(super) mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fake = granting(ended.spy1.clone()).cancelling(counting(
             &calls,
-            answer(
+            cancel_answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 ended.digest,
                 ended.attempt,
             ),
         ));
-        let execution = execute_before_release(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
-            &mut Cursor::new(Vec::new()),
-        )?;
+        let execution =
+            execute_before_release(&case.exchange(&fake), &mut Cursor::new(Vec::new()))?;
         assert_eq!(execution.spy1_bytes(), ended.spy1);
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
         Ok(())
@@ -590,7 +562,7 @@ pub(super) mod tests {
             });
             answered.store(seen, Ordering::SeqCst);
             Ok(AuthenticatedCancellation::from_response_for_test(
-                answer(
+                cancel_answer(
                     SandboxCancellationResult::CancelledAndCleaned,
                     digest,
                     attempt,
@@ -598,13 +570,7 @@ pub(super) mod tests {
                 TerminalEvidenceCheck::Unverified,
             ))
         });
-        execute_before_release(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
-            &mut Cursor::new(vec![1]),
-        )?;
+        execute_before_release(&case.exchange(&fake), &mut Cursor::new(vec![1]))?;
         assert!(read_before_answer.load(Ordering::SeqCst));
         Ok(())
     }
@@ -616,6 +582,8 @@ pub(super) mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (reading, writing, spy1) = (Arc::clone(&log), Arc::clone(&log), ended.spy1);
         let fake = FakeExchange::running(move |input, granted| {
+            assert!(input.seek(SeekFrom::Start(0)).is_ok());
+            assert!(input.read(&mut [0_u8; 1]).is_ok());
             granted(GRANT);
             assert!(input.read(&mut [0_u8; 1]).is_ok());
             reading.lock().map(|mut seen| seen.push("read")).ok();
@@ -627,19 +595,13 @@ pub(super) mod tests {
         })
         .cancelling(counting(
             &Arc::new(Mutex::new(Vec::new())),
-            answer(
+            cancel_answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 ended.digest,
                 ended.attempt,
             ),
         ));
-        execute_before_release(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
-            &mut Cursor::new(vec![1]),
-        )?;
+        execute_before_release(&case.exchange(&fake), &mut Cursor::new(vec![1, 2]))?;
         assert_eq!(
             log.lock().map(|seen| seen.clone()).ok(),
             Some(vec!["written", "read"])
@@ -658,57 +620,60 @@ pub(super) mod tests {
             reading.store(input.read(&mut [0_u8; 1]).is_ok(), Ordering::SeqCst);
             Ok(execution(&spy1))
         });
-        let failed = execute_before_release(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
-            &mut Cursor::new(vec![1]),
-        );
+        let failed = execute_before_release(&case.exchange(&fake), &mut Cursor::new(vec![1]));
         assert!(failed.is_err());
         assert!(read.load(Ordering::SeqCst));
         Ok(())
     }
 
     #[test]
-    fn the_input_is_held_from_the_grant_until_the_cancellation_opens_it() -> TestResult {
-        let gate = Gate::default();
-        let mut input = Cursor::new(b"input".to_vec());
-        let mut held = HeldInput {
-            input: &mut input,
-            gate: &gate,
-        };
-        let mut buffer = [0_u8; 5];
-        held.read_exact(&mut buffer)?;
-        assert_eq!(&buffer, b"input");
-        assert_eq!(held.seek(SeekFrom::Start(0))?, 0);
-        gate.hold();
-        gate.hold();
-        let (started, running) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| {
-                started.send(()).ok();
-                held.read_exact(&mut buffer)
+    fn an_input_that_is_never_opened_fails_its_read_instead_of_hanging() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let kind = Arc::new(Mutex::new(None));
+        let (reading, recorded, waiting) =
+            (Arc::clone(&kind), Arc::clone(&kind), Arc::clone(&timed_out));
+        let spy1 = ended.spy1.clone();
+        let (digest, attempt) = (ended.digest, ended.attempt);
+        let fake = FakeExchange::running(move |input, granted| {
+            granted(GRANT);
+            let read = input.read(&mut [0_u8; 1]);
+            reading
+                .lock()
+                .map(|mut seen| *seen = read.err().map(|error| error.kind()))
+                .ok();
+            Ok(execution(&spy1))
+        })
+        .unreported()
+        .cancelling(move |_| {
+            (0..500).any(|_| {
+                let seen = recorded.lock().is_ok_and(|seen| seen.is_some());
+                if !seen {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                seen
             });
-            running.recv().ok();
-            assert!(!reader.is_finished());
-            gate.open();
-            assert!(reader.join().is_ok_and(|read| read.is_ok()));
+            waiting.store(true, Ordering::SeqCst);
+            Ok(AuthenticatedCancellation::from_response_for_test(
+                cancel_answer(
+                    SandboxCancellationResult::CancelledAndCleaned,
+                    digest,
+                    attempt,
+                ),
+                TerminalEvidenceCheck::Unverified,
+            ))
         });
-        gate.hold();
-        assert!(gate.pass(Duration::from_millis(1)).is_ok());
-        Ok(())
-    }
-
-    #[test]
-    fn a_held_input_that_is_never_opened_times_out() {
-        let gate = Gate::default();
-        gate.hold();
-        let timed_out = gate.pass(Duration::from_millis(1));
+        execute_before_release_within(
+            &case.exchange(&fake),
+            &mut Cursor::new(vec![1]),
+            Duration::from_millis(50),
+        )?;
+        assert!(timed_out.load(Ordering::SeqCst));
         assert_eq!(
-            timed_out.err().map(|error| error.kind()),
-            Some(io::ErrorKind::TimedOut)
+            kind.lock().map(|seen| *seen).ok(),
+            Some(Some(io::ErrorKind::TimedOut))
         );
-        assert!(Gate::default().pass(Duration::from_millis(1)).is_ok());
+        Ok(())
     }
 }
