@@ -52,9 +52,11 @@ broker kill also the row `broker<TAB>restarted`. Without it the case fails as
 `no_evidence`; any other content is `malformed_evidence`. The execute report's
 `release1` row must say `absent` for a cancel before release and `present` for
 a cancel or a revoke while running, else the case fails as `release_state`. A revoke
-also adds the row `revoke<TAB>AGR1<TAB>cancelled`, AGR1 being the digest of the execute
-report's own `agr1` row: the revocation, with no cancellation request before it, is what
-ended the attempt cancelled.
+also adds the row `revoke<TAB>AGR1<TAB>RCU1_REQUEST<TAB>RCA1_DIGEST<TAB>cancelled`. AGR1 is
+the digest of the execute report's own `agr1` row, RCU1_REQUEST the request identity of the
+revocation (32 hex digits) and RCA1_DIGEST the digest of the authenticated acknowledgement
+(64 hex digits): the revocation, with no cancellation request before it, is what ended the
+attempt cancelled.
 
 A concurrent case holds no execute files of its own. It holds one directory
 `attempt-N` (N from 1 to the manifest's attempts) per attempt, each with the
@@ -421,11 +423,21 @@ def _not_run(case: dict[str, Any]) -> dict[str, Any]:
     return {"id": case["id"], "status": "not run", "runner": case["runner"], "reason": reason}
 
 
-def _act_rows(act: str, agr1: str | None) -> list[str]:
-    rows = [f"act\t{act}\tdelivered"]
+def _act_shown(act: str, agr1: str | None, rows: list[str]) -> bool:
+    """Whether `rows` show `act` delivered, and for a revoke the cancellation it caused."""
+    expected = [f"act\t{act}\tdelivered"]
     if act == "revoke":
-        rows.append(f"revoke\t{agr1}\tcancelled")
-    return rows + ["broker\trestarted"] if act == "broker-kill" else rows
+        fields = rows[1].split("\t") if len(rows) == 2 else []
+        revoke = (
+            len(fields) == 5
+            and fields[0] == "revoke"
+            and fields[1] == agr1
+            and REQUEST.match(fields[2]) is not None
+            and DIGEST.match(fields[3]) is not None
+            and fields[4] == "cancelled"
+        )
+        return rows[:1] == expected and revoke
+    return rows == expected + (["broker\trestarted"] if act == "broker-kill" else [])
 
 
 def judge_case(
@@ -445,7 +457,7 @@ def judge_case(
     try:
         report = parse_report(lines)
         leaked = None if leftovers is None else parse_leftovers(leftovers)
-        if case["act"] is not None and act != _act_rows(case["act"], report.get("agr1")):
+        if case["act"] is not None and not _act_shown(case["act"], report.get("agr1"), act):
             raise EvidenceError(f"the act-report does not show {case['act']} delivered")
     except EvidenceError as error:
         return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
