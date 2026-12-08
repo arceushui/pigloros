@@ -153,11 +153,13 @@ fn a_key_that_differs_from_the_registered_identity_is_refused() -> TestResult {
 }
 
 #[test]
-fn a_new_epoch_registers_the_same_key() -> TestResult {
+fn a_new_epoch_with_the_same_key_is_refused_because_material_is_never_reused() -> TestResult {
     let fixture = installed(true)?;
-    let first = load(&fixture, 1)?.map_err(|error| format!("{error:?}"))?;
-    let second = load(&fixture, 2)?.map_err(|error| format!("{error:?}"))?;
-    assert_eq!(first.material_digest(), second.material_digest());
+    load(&fixture, 1)?.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        refused_with(&fixture, 2)?,
+        Some(OwnerRootErrorV1::SigningIdentityRefused)
+    );
     Ok(())
 }
 
