@@ -30,6 +30,12 @@ thiserror = { workspace = true }
 ulid = { workspace = true }
 zeroize = { workspace = true }
 
+# The owner signing key file custody (root/signing_key.rs) is Linux-only.
+[target.'cfg(target_os = "linux")'.dependencies]
+ed25519-dalek = { workspace = true }
+libc = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
+
 [dev-dependencies]
 # Unit tests build the gated modules under cfg(test), which needs the gated
 # encryptor lock and the bridge fakes.
