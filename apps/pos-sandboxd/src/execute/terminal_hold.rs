@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use super::{
-    release_unit, with_removal, AttemptEnding, AttemptExecution, Bound, CancelSignal, ExecuteError,
+    release_unit, AttemptEnding, AttemptExecution, Bound, CancelSignal, ExecuteError,
     ExecuteFailure, ExecuteJob, Failure, LaunchBarrier, NetworkEvidence, ReleasedUnit,
     SubmissionGuard, UnitHost as _, UnitState,
 };
@@ -283,9 +283,14 @@ impl SystemdTransientUnitTransport {
         let released =
             release_unit(self, barrier, network, job, recheck, &mut guard, &report).await;
         let release = barrier.evidence();
-        let result = self.settle_release(released, release, cleanup_budget).await;
+        let result = self
+            .settle_release(released, release, cleanup_budget, &report)
+            .await;
         guard.disarm();
-        with_removal(result, &report)
+        result.map_err(|failure| ExecuteFailure {
+            network_removal: report.take(),
+            ..failure
+        })
     }
 
     async fn settle_release<C>(
@@ -296,13 +301,14 @@ impl SystemdTransientUnitTransport {
         >,
         release: ReleaseOutcome,
         cleanup_budget: CleanupBudget,
+        report: &RemovalReport,
     ) -> Result<SystemdExecution, SystemdFailure>
     where
         C: NetworkEndpointConnector + Send + 'static,
     {
         match released {
             Ok(released) => {
-                self.supervise_terminal_hold(released, release, cleanup_budget)
+                self.supervise_terminal_hold(released, release, cleanup_budget, report)
                     .await
             }
             Err(failure) => Err(qualified_start_failure(failure, release)),
@@ -319,6 +325,7 @@ impl SystemdTransientUnitTransport {
         >,
         release: ReleaseOutcome,
         cleanup_budget: CleanupBudget,
+        report: &RemovalReport,
     ) -> Result<SystemdExecution, SystemdFailure>
     where
         C: NetworkEndpointConnector + Send + 'static,
@@ -383,7 +390,7 @@ impl SystemdTransientUnitTransport {
                     network: settled.network,
                     evidence: resources,
                     adapter: settled.adapter,
-                    network_removal: None,
+                    network_removal: report.take(),
                 })
             }
             Err(AbortedHold { error, unit }) => {

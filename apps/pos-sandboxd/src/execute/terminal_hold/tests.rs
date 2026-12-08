@@ -4,6 +4,7 @@ use pos_reference::sandbox_provider_protocol::{
 
 use super::super::{recheck_and_open, AttemptCancel, Bounds};
 use super::*;
+use crate::network_removal::RemovalReport;
 use crate::terminal_capture::custody_tests::{
     require_held, terminal_fixture, terminal_fixture_with_delayed_helper_exec,
     terminal_fixture_without_payload_pidfd, TerminalFixture, EXIT_CODE, INVOCATION, SIGNALLED,
@@ -14,6 +15,7 @@ use crate::{
     ExecuteFailureCleanup, ReleaseResources, SystemdUnitResultError, TerminalServiceError,
 };
 use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener};
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::sync::Arc;
 
@@ -120,6 +122,7 @@ enum HelperSetup {
 #[derive(Clone, Copy)]
 enum NetworkObservation {
     None,
+    LocalSuccessfulExchange,
     LocalProtocolFailure,
     LocalServeFailure,
     LocalIdle,
@@ -246,6 +249,10 @@ impl SupervisorScenario {
     const LOCAL_PROTOCOL_FAILURE: Self = Self {
         network: NetworkObservation::LocalProtocolFailure,
         processes: ProcessObservation::ProtocolFailureKill,
+        ..Self::STANDARD
+    };
+    const LOCAL_SUCCESSFUL_EXCHANGE_REMOVAL_FAILS: Self = Self {
+        network: NetworkObservation::LocalSuccessfulExchange,
         ..Self::STANDARD
     };
     const LOCAL_PROTOCOL_FAILURE_KILL_FAILS: Self = Self {
@@ -375,6 +382,12 @@ fn local_attempt(attempt: &AdmittedAttempt) -> TestResult<AdmittedAttempt> {
 
 struct TestConnector {
     panics: bool,
+    fail_removal: bool,
+}
+
+struct NetworkBinding {
+    bound: Bound<crate::network_removal::OwnedConnector<TestConnector>>,
+    remote: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
 }
 
 impl crate::NetworkReadback for TestConnector {
@@ -389,7 +402,11 @@ impl crate::NetworkReadback for TestConnector {
 
 impl crate::RemoveNetwork for TestConnector {
     fn remove(&mut self) -> Result<(), crate::NetworkRemovalFailure> {
-        Ok(())
+        if self.fail_removal {
+            Err(crate::NetworkRemovalFailure::new("the kernel refused"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -406,21 +423,47 @@ impl NetworkEndpointConnector for TestConnector {
     }
 }
 
-fn network_bound(observation: NetworkObservation) -> TestResult<Bound<TestConnector>> {
+fn network_bound(
+    observation: NetworkObservation,
+    report: &RemovalReport,
+) -> TestResult<NetworkBinding> {
     let panics = matches!(observation, NetworkObservation::LocalServeFailure);
     match observation {
-        NetworkObservation::None => Ok(Bound::None),
+        NetworkObservation::None => Ok(NetworkBinding {
+            bound: Bound::None,
+            remote: None,
+        }),
         NetworkObservation::LocalProtocolFailure
         | NetworkObservation::LocalServeFailure
-        | NetworkObservation::LocalIdle => {
+        | NetworkObservation::LocalIdle
+        | NetworkObservation::LocalSuccessfulExchange => {
             let plan = crate::test_fixtures::plan()?;
+            let (address, remote) =
+                if matches!(observation, NetworkObservation::LocalSuccessfulExchange) {
+                    let (address, server) = local_remote()?;
+                    (address, Some(server))
+                } else {
+                    (SocketAddr::from(([127, 0, 0, 1], 9)), None)
+                };
             let (adapter, binding, connector) = crate::test_fixtures::bound_proxy(
                 plan.clone(),
-                std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
-                TestConnector { panics },
+                address,
+                TestConnector {
+                    panics,
+                    fail_removal: matches!(
+                        observation,
+                        NetworkObservation::LocalSuccessfulExchange
+                    ),
+                },
             )?;
             let mut adapter = UnixStream::from(OwnedFd::from(adapter));
             if panics {
+                pos_reference::sandbox_provider_protocol::NetworkExchangeRequest::new(
+                    &plan, REQUEST,
+                )?
+                .write_to(&mut adapter)?;
+                std::thread::spawn(move || adapter.read_to_end(&mut Vec::new()));
+            } else if matches!(observation, NetworkObservation::LocalSuccessfulExchange) {
                 pos_reference::sandbox_provider_protocol::NetworkExchangeRequest::new(
                     &plan, REQUEST,
                 )?
@@ -432,9 +475,56 @@ fn network_bound(observation: NetworkObservation) -> TestResult<Bound<TestConnec
                 adapter.write_all(&[0, 0, 0, 0])?;
                 drop(adapter);
             }
-            Ok(Bound::Local(Box::new(binding), connector))
+            Ok(NetworkBinding {
+                bound: Bound::Local(
+                    Box::new(binding),
+                    crate::network_removal::OwnedConnector::new(connector, report),
+                ),
+                remote,
+            })
         }
     }
+}
+
+fn local_remote() -> TestResult<(
+    SocketAddr,
+    std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut request = vec![0; REQUEST.len()];
+        stream.read_exact(&mut request)?;
+        stream.write_all(crate::test_fixtures::RESPONSE)?;
+        Ok(request)
+    });
+    Ok((address, server))
+}
+
+fn verify_remote_exchange(
+    remote: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+) -> TestResult<()> {
+    if let Some(remote) = remote {
+        let request = remote.join().map_err(|_| "the local remote panicked")??;
+        assert_eq!(request, REQUEST);
+    }
+    Ok(())
 }
 
 struct SupervisorRun {
@@ -466,7 +556,8 @@ async fn run_supervisor(
         mut processes,
     } = fixture;
     let (store_root, store) = capture_store()?;
-    let bound = network_bound(scenario.network)?;
+    let report = RemovalReport::default();
+    let NetworkBinding { bound, remote } = network_bound(scenario.network, &report)?;
     let cancel = AttemptCancel::new();
     let signal = cancel.signal();
     if scenario.cancel_before_capture {
@@ -520,7 +611,7 @@ async fn run_supervisor(
         LIMIT,
     )?;
     let started_at = Instant::now();
-    let execution = Box::pin(manager.supervise_terminal_hold(released, release, cleanup));
+    let execution = Box::pin(manager.supervise_terminal_hold(released, release, cleanup, &report));
     let (execution, observations) = tokio::join!(
         execution,
         observe_run(
@@ -532,25 +623,46 @@ async fn run_supervisor(
             deadline,
         ),
     );
-    let (stop_seen, capture_release_at) = observations?;
-    let cgroup_killed = processes.cgroup_kill_requested()?;
-    let cgroup_empty = processes.cgroup_empty()?;
-    let stop_calls = processes.stop_calls();
-    let main_kill_calls = processes.main_kill_calls();
     let completed_at = Instant::now();
+    verify_remote_exchange(remote)?;
     drop((store_root, held_stdio));
+    finish_supervisor_run(
+        execution,
+        observations,
+        &processes,
+        started_at,
+        completed_at,
+        running,
+        deadline,
+    )
+}
+
+fn finish_supervisor_run(
+    execution: Result<SystemdExecution, SystemdFailure>,
+    observations: std::io::Result<(Option<Instant>, Option<Instant>)>,
+    processes: &crate::terminal_capture::custody_tests::FixtureProcesses,
+    started_at: Instant,
+    completed_at: Instant,
+    running: Option<RunningTimeoutWitness>,
+    enforcement: Instant,
+) -> TestResult<SupervisorRun> {
+    let (stop_seen, capture_release_at) = observations?;
+    let (cgroup_killed, cgroup_empty) = (
+        processes.cgroup_kill_requested()?,
+        processes.cgroup_empty()?,
+    );
     Ok(SupervisorRun {
         execution,
         unpinned: processes.unpinned(),
         cgroup_killed,
         cgroup_empty,
-        stop_calls,
+        stop_calls: processes.stop_calls(),
         started_at,
         completed_at,
         stop_seen,
         running,
-        main_kill_calls,
-        enforcement: deadline,
+        main_kill_calls: processes.main_kill_calls(),
+        enforcement,
         capture_release_at,
     })
 }
@@ -783,6 +895,21 @@ async fn a_local_protocol_failure_kills_main_and_keeps_terminal_capture() -> Tes
         .ok_or("the Local protocol failure lost terminal evidence")?;
     assert!(terminal.terminal().is_ok());
     assert!(terminal.unpinned().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successful_local_exchange_reports_failed_network_removal() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        SupervisorScenario::LOCAL_SUCCESSFUL_EXCHANGE_REMOVAL_FAILS,
+        INVOCATION,
+    ))
+    .await?;
+    let execution = run.execution.map_err(|failure| failure.error)?;
+    assert_eq!(
+        execution.network_removal,
+        Some(crate::NetworkRemovalFailure::new("the kernel refused"))
+    );
     Ok(())
 }
 

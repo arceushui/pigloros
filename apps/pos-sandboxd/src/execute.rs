@@ -761,24 +761,6 @@ struct Prepared<C> {
     channels: AdapterChannels,
 }
 
-/// `result`, with the first network removal failure of the execution.
-fn with_removal<S, C, E>(
-    result: Result<AttemptExecution<S, C, E>, ExecuteFailure<C, E, S>>,
-    report: &RemovalReport,
-) -> Result<AttemptExecution<S, C, E>, ExecuteFailure<C, E, S>> {
-    let network_removal = report.take();
-    match result {
-        Ok(execution) => Ok(AttemptExecution {
-            network_removal,
-            ..execution
-        }),
-        Err(failure) => Err(ExecuteFailure {
-            network_removal,
-            ..failure
-        }),
-    }
-}
-
 /// The failure of an execution over the host `H`.
 type Failure<H> =
     ExecuteFailure<<H as UnitHost>::Cgroup, <H as UnitHost>::Evidence, <H as UnitHost>::Started>;

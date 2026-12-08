@@ -365,7 +365,10 @@ impl RequestedConfigurationEvidenceFields {
                 requested_with_hold(requested) && readback_with_hold(requested, readback),
             ),
             (Status::Mismatch, Some(requested), Some(readback)) => consistent(
-                requested_with_hold(requested) && readback_codes_match(requested, readback),
+                requested_with_hold(requested)
+                    && readback
+                        .iter()
+                        .all(|actual| readback_property_matches(requested, actual, false)),
             ),
             _ => Err(SandboxProviderProtocolError::InconsistentFields),
         }
@@ -594,28 +597,6 @@ fn property_value<'a>(properties: &'a [DbusProperty], name: &str) -> Option<&'a 
         .map(|property| &property.value)
 }
 
-/// Every readback entry has its R9 §4.3 or R10 §4.3 value code:
-/// `RootImagePolicy` and the three stdio descriptors (read back as their
-/// names) are `s`, `ExtraFileDescriptors` is read back as `as`, and every
-/// other property is read back with the code it was requested with, so
-/// code 10 is never read back. A mismatch may read back
-/// `ExtraFileDescriptors` or a stdio descriptor without having requested
-/// it, as the tables allow.
-fn readback_codes_match(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback.iter().all(|property| {
-        let expected = match property.name.as_str() {
-            ROOT_IMAGE_POLICY => Some(1),
-            EXTRA_FILE_DESCRIPTORS => Some(4),
-            name if STDIO_DESCRIPTORS.contains(&name) => Some(1),
-            name => requested
-                .iter()
-                .find(|requested| requested.name == name)
-                .map(|requested| requested.value.code()),
-        };
-        expected == Some(property.value.code())
-    })
-}
-
 /// A verified readback names exactly the requested properties and
 /// `RootImagePolicy`.
 fn readback_complete(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
@@ -639,37 +620,49 @@ fn readback_with_hold(requested: &[DbusProperty], readback: &[DbusProperty]) -> 
 }
 
 fn readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback_codes_match(requested, readback)
-        && readback_matches_requested(requested, readback)
-        && stdio_verified(readback)
+    readback_matches_requested(requested, readback) && stdio_verified(readback)
 }
 
 fn readback_matches_requested(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback_complete(requested, readback) && readback_values_match(requested, readback)
+    readback_complete(requested, readback)
+        && readback
+            .iter()
+            .all(|actual| readback_property_matches(requested, actual, true))
 }
 
-fn readback_values_match(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback.iter().all(|actual| {
-        let expected = requested
-            .iter()
-            .find(|property| property.name == actual.name)
-            .map(|property| &property.value);
-        match actual.name.as_str() {
-            ROOT_IMAGE_POLICY | "SystemCallFilter" => true,
-            EXTRA_FILE_DESCRIPTORS => matches!(
-                (expected, &actual.value),
-                (
-                    Some(DbusValue::DescriptorNames(expected)),
-                    DbusValue::StringArray(actual)
-                ) if expected == actual
-            ),
-            name if STDIO_DESCRIPTORS.contains(&name) => {
-                matches!(expected, Some(DbusValue::Descriptor))
-                    && actual.value == DbusValue::String(String::new())
-            }
-            _ => expected.is_some_and(|expected| expected == &actual.value),
+fn readback_property_matches(
+    requested: &[DbusProperty],
+    actual: &DbusProperty,
+    verify_value: bool,
+) -> bool {
+    let expected = requested
+        .iter()
+        .find(|property| property.name == actual.name)
+        .map(|property| &property.value);
+    match actual.name.as_str() {
+        ROOT_IMAGE_POLICY => actual.value.code() == 1,
+        EXTRA_FILE_DESCRIPTORS => {
+            actual.value.code() == 4
+                && (!verify_value
+                    || matches!(
+                        (expected, &actual.value),
+                        (
+                            Some(DbusValue::DescriptorNames(expected)),
+                            DbusValue::StringArray(actual)
+                        ) if expected == actual
+                    ))
         }
-    })
+        name if STDIO_DESCRIPTORS.contains(&name) => {
+            actual.value.code() == 1
+                && (!verify_value
+                    || (matches!(expected, Some(DbusValue::Descriptor))
+                        && actual.value == DbusValue::String(String::new())))
+        }
+        "SystemCallFilter" => expected.is_some_and(|value| value.code() == actual.value.code()),
+        _ => expected.is_some_and(|value| {
+            value.code() == actual.value.code() && (!verify_value || value == &actual.value)
+        }),
+    }
 }
 
 /// A verified readback has the R10 §4.3 value of every stdio property it

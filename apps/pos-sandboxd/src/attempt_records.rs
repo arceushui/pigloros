@@ -125,8 +125,6 @@ impl AttemptRecords {
     > {
         let transfer = self.reissued_transfer(transfer)?;
         let stored = self.termination.fields();
-        // The transfer carries the retained output and starts after the
-        // teardown the stored TME2 records.
         let bound = stored
             .output_capture
             .is_some_and(|capture| capture.accepted_bytes == transfer.expected_bytes)

@@ -1749,10 +1749,39 @@ impl LocalNetworkPort for UnremovedNetwork {
     }
 }
 
+struct UnusedReleaseBarrier;
+
+impl LaunchBarrier for UnusedReleaseBarrier {
+    type Error = std::io::Error;
+    type Evidence = crate::ReleaseOutcome;
+
+    fn prepare(
+        &mut self,
+        _attempt: &AdmittedAttempt,
+    ) -> Result<(LauncherInvocation, OwnedFd), Self::Error> {
+        Err(std::io::Error::other("the network setup should fail first"))
+    }
+
+    fn release(
+        &mut self,
+        _attempt: &ActiveAttempt,
+        _cgroup: CgroupView<'_>,
+        _network: Option<&(dyn crate::NetworkReadback + Sync)>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        std::future::ready(Err(std::io::Error::other(
+            "the network setup should fail first",
+        )))
+    }
+
+    fn evidence(&mut self) -> Self::Evidence {
+        crate::ReleaseOutcome::new(None, None, None)
+    }
+}
+
 #[tokio::test]
-async fn a_setup_that_could_not_be_removed_is_reported_beside_its_launch_failure() -> TestResult {
+async fn the_terminal_hold_owner_reports_a_failed_network_setup_removal() -> TestResult {
     let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
-    let mut scenario = Scenario::new()?;
+    let scenario = Scenario::new()?;
     let job = scenario.job(
         ATTEMPT,
         SandboxExecutionMode::Local,
@@ -1760,55 +1789,30 @@ async fn a_setup_that_could_not_be_removed_is_reported_beside_its_launch_failure
         GENEROUS_WATCHDOG_MS,
     )?;
     let recheck = root_for(&scenario.log, &job.attempt);
-    let failed = failure(scenario.run_on(&UnremovedNetwork, job, recheck).await)?;
+    let manager = crate::test_fixtures::TeardownFixture::new(
+        1,
+        crate::test_fixtures::TeardownStop::Empty,
+        crate::test_fixtures::TeardownReset::Unload,
+    )
+    .await?;
+    let seconds = Duration::from_secs;
+    let budget =
+        crate::CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+    let failed = Box::pin(manager.transport.execute_terminal_hold(
+        &mut UnusedReleaseBarrier,
+        &UnremovedNetwork,
+        job,
+        recheck,
+        budget,
+    ))
+    .await
+    .err()
+    .ok_or("expected the Local network setup to fail")?;
     assert!(matches!(failed.error, ExecuteError::Network(_)));
     assert_eq!(
-        failed.error.launch_failure(),
-        Some(pos_reference::sandbox_provider_protocol::LaunchFailure::NetworkSetupFailed)
+        failed.network_removal,
+        Some(NetworkRemovalFailure::new("the kernel refused"))
     );
-    assert!(failed.network_removal.is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn with_removal_attaches_network_removal_to_ok_and_err_results() -> TestResult {
-    let mut scenario = Scenario::new()?;
-    let released = scenario.air_gapped().await??;
-    let (ended, on_end) = watch::channel(Some(true));
-    let adapter = released.channels.run(on_end).await;
-    drop(ended);
-    let execution = AttemptExecution {
-        network_removal: None,
-        attempt_id: released.active.attempt_id(),
-        started: released.started,
-        cgroup: released.cgroup,
-        ending: AttemptEnding::CgroupEmpty,
-        network: NetworkEvidence::None,
-        evidence: released.evidence,
-        adapter,
-    };
-    let report = RemovalReport::default();
-    report.record(NetworkRemovalFailure::new("removal failed"));
-    let updated = with_removal(Ok(execution), &report).map_err(|failed| failed.error)?;
-    assert!(updated.network_removal.is_some());
-
-    let report = RemovalReport::default();
-    report.record(NetworkRemovalFailure::new("removal failed"));
-    let failed = with_removal::<String, FakeCgroup, u64>(
-        Err(ExecuteFailure {
-            network_removal: None,
-            error: ExecuteError::ModeMismatch,
-            unit: UnitState::NotStarted,
-            cgroup: None,
-            evidence: None,
-            started: None,
-            cleanup: ExecuteFailureCleanup::Finish,
-        }),
-        &report,
-    )
-    .err()
-    .ok_or("expected Err")?;
-    assert!(failed.network_removal.is_some());
     Ok(())
 }
 
