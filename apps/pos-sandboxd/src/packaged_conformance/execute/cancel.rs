@@ -39,11 +39,11 @@ pub(super) fn execute(
         wait,
         |_, attempt_id, agr1_digest, exchanged| {
             cancel_by(
-                Instant::now(),
-                exchanged,
+                (Instant::now(), exchanged),
                 client,
                 admitted,
                 (attempt_id, agr1_digest),
+                || {},
             )
         },
     )
@@ -52,8 +52,8 @@ pub(super) fn execute(
 
 /// Cancel as soon as the provider knows the attempt, before it can have released the adapter.
 ///
-/// The exchange holds its input back once the grant is authenticated and sends it only after the
-/// cancellation is being sent. The provider records a cancellation of an attempt that awaits its
+/// The exchange holds its input back once the grant is authenticated and reads it only after the
+/// cancellation request is written to the provider. The provider records a cancellation of an attempt that awaits its
 /// input or has not started its run, and ends it without a release.
 pub(super) fn execute_before_release(
     client: &(impl GuestExchange + Sync),
@@ -73,14 +73,15 @@ pub(super) fn execute_before_release(
         (
             |_: &_, _: &_| Ok(()),
             |(), attempt_id, agr1_digest, exchanged: &AtomicBool| {
-                gate.open();
-                cancel_by(
-                    Instant::now() + KNOWN_WINDOW,
-                    exchanged,
+                let cancelled = cancel_by(
+                    (Instant::now() + KNOWN_WINDOW, exchanged),
                     client,
                     admitted,
                     (attempt_id, agr1_digest),
-                )
+                    || gate.open(),
+                );
+                gate.open();
+                cancelled
             },
         ),
     )
@@ -94,7 +95,7 @@ enum Hold {
     Open,
 }
 
-/// Holds back the reads of an input from the grant until the cancellation opens it.
+/// Holds back the reads of an input from the grant until the cancellation request is written.
 struct Gate {
     state: Mutex<Hold>,
     changed: Condvar,
@@ -173,18 +174,19 @@ fn may_retry(deadline: Instant, exchanged: &AtomicBool) -> bool {
 }
 
 /// Send the cancellation, again with a fresh identity while the provider does not know the
-/// attempt yet and [`may_retry`] holds.
+/// attempt yet and [`may_retry`] holds. `sent` runs each time a request is written, before its
+/// answer is read.
 fn cancel_by(
-    deadline: Instant,
-    exchanged: &AtomicBool,
+    (deadline, exchanged): (Instant, &AtomicBool),
     client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
     (attempt_id, agr1_digest): ([u8; 16], [u8; 32]),
+    sent: impl Fn(),
 ) -> Result<AuthenticatedCancellation, ConformanceError> {
     let mut tries = 0_u32;
     loop {
         let (request, bytes) = cancel_request(admitted, attempt_id, agr1_digest, tries)?;
-        match client.cancel(admitted, &request, &bytes, None, CONTROL_WINDOW) {
+        match client.cancel(admitted, &request, &bytes, None, CONTROL_WINDOW, &sent) {
             Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))
                 if may_retry(deadline, exchanged) =>
             {
@@ -249,6 +251,7 @@ pub(super) fn check_cancelled(
 pub(super) mod tests {
     use std::error::Error;
 
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
     use super::super::tests::fake_exchange::{execution, runtime_child, Case, FakeExchange};
@@ -536,13 +539,20 @@ pub(super) mod tests {
                 ended.attempt,
             ),
         ));
+        let sent = AtomicUsize::new(0);
         let answered = cancel_by(
-            Instant::now() + Duration::from_secs(30),
-            &AtomicBool::new(false),
+            (
+                Instant::now() + Duration::from_secs(30),
+                &AtomicBool::new(false),
+            ),
             &fake,
             case.provider(),
             (ended.attempt, GRANT),
+            || {
+                sent.fetch_add(1, Ordering::SeqCst);
+            },
         )?;
+        assert_eq!(sent.load(Ordering::SeqCst), 3);
         assert_eq!(
             answered.response().result,
             SandboxCancellationResult::CancelledAndCleaned
@@ -581,11 +591,11 @@ pub(super) mod tests {
         );
         let given_up = |deadline, exchanged: &AtomicBool| {
             cancel_by(
-                deadline,
-                exchanged,
+                (deadline, exchanged),
                 &ends_after_three,
                 case.provider(),
                 (ended.attempt, GRANT),
+                || {},
             )
             .err()
             .map(|error| error.to_string())
@@ -600,11 +610,11 @@ pub(super) mod tests {
         let other = granting(ended.spy1)
             .cancelling(|_| Err(GuestControlError::Refused(GuestRefusal::Other)));
         assert!(cancel_by(
-            far,
-            &AtomicBool::new(false),
+            (far, &AtomicBool::new(false)),
             &other,
             case.provider(),
-            (ended.attempt, GRANT)
+            (ended.attempt, GRANT),
+            || {}
         )
         .is_err());
         Ok(())
@@ -624,15 +634,19 @@ pub(super) mod tests {
                 ended.attempt,
             ),
         ));
+        let sent = AtomicUsize::new(0);
         let failed = cancel_by(
-            Instant::now(),
-            &AtomicBool::new(false),
+            (Instant::now(), &AtomicBool::new(false)),
             &fake,
             case.provider(),
             (ended.attempt, [0; 32]),
+            || {
+                sent.fetch_add(1, Ordering::SeqCst);
+            },
         );
         assert!(failed.is_err());
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(0));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
@@ -672,6 +686,68 @@ pub(super) mod tests {
         )?;
         assert_eq!(execution.spy1_bytes(), ended.spy1);
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn the_input_is_read_only_after_the_cancellation_request_is_written() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (reading, writing, spy1) = (Arc::clone(&log), Arc::clone(&log), ended.spy1);
+        let fake = FakeExchange::running(move |input, granted| {
+            granted(GRANT);
+            assert!(input.read(&mut [0_u8; 1]).is_ok());
+            reading.lock().map(|mut seen| seen.push("read")).ok();
+            Ok(execution(&spy1))
+        })
+        .writing(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            writing.lock().map(|mut seen| seen.push("written")).ok();
+        })
+        .cancelling(counting(
+            &Arc::new(Mutex::new(Vec::new())),
+            0,
+            answer(
+                SandboxCancellationResult::CancelledAndCleaned,
+                ended.digest,
+                ended.attempt,
+            ),
+        ));
+        execute_before_release(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(vec![1]),
+        )?;
+        assert_eq!(
+            log.lock().map(|seen| seen.clone()).ok(),
+            Some(vec!["written", "read"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancellation_that_cannot_be_built_still_lets_the_exchange_read_its_input() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let read = Arc::new(AtomicBool::new(false));
+        let (reading, spy1) = (Arc::clone(&read), ended.spy1);
+        let fake = FakeExchange::running(move |input, granted| {
+            granted([0; 32]);
+            reading.store(input.read(&mut [0_u8; 1]).is_ok(), Ordering::SeqCst);
+            Ok(execution(&spy1))
+        });
+        let failed = execute_before_release(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(vec![1]),
+        );
+        assert!(failed.is_err());
+        assert!(read.load(Ordering::SeqCst));
         Ok(())
     }
 

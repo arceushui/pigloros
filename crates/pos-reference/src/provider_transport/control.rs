@@ -41,6 +41,28 @@ impl ProviderTransport {
         accepted_spy1_digest: Option<[u8; 32]>,
         timeout: Duration,
     ) -> Result<AuthenticatedCancellation, ProviderControlError> {
+        self.cancel_observing_send(
+            admitted,
+            request,
+            (bytes, accepted_spy1_digest),
+            timeout,
+            || {},
+        )
+    }
+
+    /// [`Self::cancel`], calling `sent` once the SCQ1 is written and its write side closed,
+    /// before the SCY1 is read. It is not called when the request is not written.
+    ///
+    /// # Errors
+    /// As [`Self::cancel`].
+    pub(crate) fn cancel_observing_send(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request: &SandboxCancelRequest,
+        (bytes, accepted_spy1_digest): (&[u8], Option<[u8; 32]>),
+        timeout: Duration,
+        sent: impl FnOnce(),
+    ) -> Result<AuthenticatedCancellation, ProviderControlError> {
         let control = ControlRequest {
             operation: SandboxProviderOperation::Cancel,
             authority: &request.request,
@@ -48,7 +70,7 @@ impl ProviderTransport {
             attempt_id: request.attempt_id,
             bytes,
         };
-        self.control_answer(admitted, &control, timeout)
+        self.control_answer(admitted, &control, timeout, sent)
             .and_then(|answer| {
                 admitted
                     .authenticate_cancel_response(&answer, request, accepted_spy1_digest)
@@ -77,7 +99,7 @@ impl ProviderTransport {
             attempt_id: request.attempt_id,
             bytes,
         };
-        self.control_answer(admitted, &control, timeout)
+        self.control_answer(admitted, &control, timeout, || {})
             .and_then(|answer| {
                 admitted
                     .authenticate_reconcile_response(&answer, request, accepted)
@@ -91,12 +113,16 @@ impl ProviderTransport {
         admitted: &AdmittedSandboxProvider,
         control: &ControlRequest<'_>,
         timeout: Duration,
+        sent: impl FnOnce(),
     ) -> Result<Vec<u8>, ProviderControlError> {
         Deadline::new(timeout)
             .and_then(|deadline| {
-                self.exchange_on_execute_socket(control.bytes, &deadline, |process| {
-                    self.require_admitted_process(process)
-                })
+                self.exchange_on_execute_socket(
+                    control.bytes,
+                    &deadline,
+                    |process| self.require_admitted_process(process),
+                    sent,
+                )
             })
             .map_err(ProviderControlError::from)
             .and_then(|(answer, _)| {

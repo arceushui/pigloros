@@ -277,14 +277,17 @@ fn an_unreachable_provider_fails_cancel_and_reconcile_through_the_one_transport(
         fixture
             .provider
             .cancel_request([5; 16], derived_nonce("guest tests"), [7; 16], [8; 32])?;
+    let mut sent = 0_u32;
     let cancelled = served.client.cancel(
         &fixture.provider,
         &cancel,
         &cancel_bytes,
         None,
         Duration::from_secs(2),
+        || sent += 1,
     );
     assert_eq!(cancelled.err(), unreachable);
+    assert_eq!(sent, 0);
     let (reconcile, reconcile_bytes) = fixture.provider.reconcile_request(
         [5; 16],
         derived_nonce("guest tests"),
