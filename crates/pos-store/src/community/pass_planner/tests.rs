@@ -1119,7 +1119,9 @@ fn with_minted_profile<T>(
 
 /// The stage-1 sources of a root Timeline with `events` Events, prepared
 /// over a real Memory domain.
-fn minted_sources(events: usize) -> Fallible<CommunityObservationSourcesV1> {
+pub(in crate::community) fn minted_sources(
+    events: usize,
+) -> Fallible<CommunityObservationSourcesV1> {
     static SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
     let catalogue = source_catalogue()?;
     let (domain, root, stored) = history(events)?;

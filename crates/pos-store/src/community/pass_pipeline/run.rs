@@ -25,7 +25,9 @@
 //! - outputs for every due member end the call with those outputs, and the
 //!   pass stays Reserved;
 //! - a failed invocation or a launch refusal is a failure Abort, decided
-//!   under the guard the call already holds;
+//!   under the guard the call already holds. When the Abort is refused after
+//!   the Reserve, the pass stays Reserved and live and the call returns the
+//!   refusal with the failures, so the caller can Abort it again;
 //! - a failure that records nothing latches the context closed and gives 17.
 
 mod binding;
@@ -125,6 +127,19 @@ pub enum CommunityPassRunOutcomeV1 {
     Workers(Vec<CommunityPassWorkerOutputV1>),
     /// A member failed and the pass was Aborted.
     Aborted(CommunityPassAbortReceiptV1),
+    /// A member failed and the Abort was refused. The pass stays Reserved and
+    /// live, and the refusal carries what a new Abort needs.
+    AbortRefused(CommunityPassAbortRefusalV1),
+}
+
+/// A failure Abort the domain refused after the Reserve.
+pub struct CommunityPassAbortRefusalV1 {
+    /// Why the Abort was refused.
+    pub error: Error,
+    /// The Abort reason the failures call for.
+    pub reason: Reason,
+    /// The failures the workers reported, in the order the members ran.
+    pub failures: Vec<CommunityPassWorkFailureV1>,
 }
 
 /// What the planner, the quote and the bindings read.
@@ -229,6 +244,7 @@ impl MemoryCommunityDomainV1 {
             reserve: &reserve.input,
             requests: due.requests,
             reused,
+            port: self,
             scope: due.abort.scope,
             control_operation_ids: due.abort.control_operation_ids,
         }
@@ -258,18 +274,36 @@ impl MemoryCommunityDomainV1 {
                 held.latch();
                 Err(Error::ContextClosed)
             }
-            CommunityPassWorkStopV1::Failed(failures) => self.abort_failures(
+            CommunityPassWorkStopV1::Failed(failures) => Ok(self.abort_stopped(
                 seal,
-                (Reason::ValidatedInvocationFailure, failures.as_slice()),
+                (Reason::ValidatedInvocationFailure, failures),
                 abort,
                 authority,
-            ),
-            CommunityPassWorkStopV1::Refused(failure) => self.abort_failures(
+            )),
+            CommunityPassWorkStopV1::Refused(failure) => Ok(self.abort_stopped(
                 seal,
-                (Reason::AdmissionRefused, std::slice::from_ref(&*failure)),
+                (Reason::AdmissionRefused, vec![*failure]),
                 abort,
                 authority,
-            ),
+            )),
+        }
+    }
+
+    /// The failure Abort, or the refusal that hands the failures back.
+    fn abort_stopped(
+        &mut self,
+        seal: &'static AuthorityTrustRootSealV1,
+        (reason, failures): (Reason, Vec<CommunityPassWorkFailureV1>),
+        abort: AbortCallV1<'_>,
+        authority: CommunityPassAuthorityV1<'_>,
+    ) -> CommunityPassRunOutcomeV1 {
+        match self.abort_failures(seal, (reason, &failures), abort, authority) {
+            Ok(receipt) => CommunityPassRunOutcomeV1::Aborted(receipt),
+            Err(error) => CommunityPassRunOutcomeV1::AbortRefused(CommunityPassAbortRefusalV1 {
+                error,
+                reason,
+                failures,
+            }),
         }
     }
 
@@ -282,7 +316,7 @@ impl MemoryCommunityDomainV1 {
             lifecycle,
             metadata,
         }: CommunityPassAuthorityV1<'_>,
-    ) -> Result<CommunityPassRunOutcomeV1, Error> {
+    ) -> Result<CommunityPassAbortReceiptV1, Error> {
         let rows: Vec<CommunityObservedFailureV1<'_>> = failures
             .iter()
             .filter_map(|failure| failure_row(failure, abort.input.control_operation_ids))
@@ -306,7 +340,6 @@ impl MemoryCommunityDomainV1 {
                 scope: abort.input.scope,
             },
         )
-        .map(CommunityPassRunOutcomeV1::Aborted)
     }
 }
 

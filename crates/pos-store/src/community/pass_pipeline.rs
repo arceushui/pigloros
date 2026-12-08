@@ -397,8 +397,9 @@ mod run;
 #[cfg(any(test, feature = "test-support"))]
 pub use fixture::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
 pub use run::{
-    CommunityPassAbortInputV1, CommunityPassAuthorityV1, CommunityPassPlanInputV1,
-    CommunityPassReserveV1, CommunityPassRunOutcomeV1, CommunityPassRunV1,
+    CommunityPassAbortInputV1, CommunityPassAbortRefusalV1, CommunityPassAuthorityV1,
+    CommunityPassPlanInputV1, CommunityPassReserveV1, CommunityPassRunOutcomeV1,
+    CommunityPassRunV1,
 };
 
 #[cfg(test)]

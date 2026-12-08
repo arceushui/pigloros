@@ -5,9 +5,8 @@ use pos_core::community_lifecycle::{
     CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityArtifactOperationV1,
     CommunityBudgetQuoteV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassKeyV1,
-    CommunityPluginHostErrorV1, CommunityPreparedInvocationV1, CommunityScopeBindingInputV1,
-    CommunityScopeBindingV1, CommunityScopeCoverageRowsV1, CommunityScopeMembersV1,
-    CommunityTypedInputRefsV1, ComponentTrapClassV1, TrapReproductionV1,
+    CommunityPreparedInvocationV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
+    CommunityScopeCoverageRowsV1, CommunityScopeMembersV1, CommunityTypedInputRefsV1,
 };
 use pos_core::AuthorityTrustRootSealV1;
 
@@ -21,6 +20,7 @@ use crate::community::pass_abort::{
     CommunityObservedFailureV1, CommunityPassAbortFailureCallV1, CommunityPassAbortFailureInputV1,
     CommunityPassAbortFailureV1, CommunityPassAbortScopeV1,
 };
+use crate::community::pass_planner::tests::minted_sources;
 use crate::community::pass_planner::{
     plan_community_pass_v1, CommunityPassInstallationV1, CommunityPassMemberViewV1,
     CommunityPassObservationUseV1, CommunityPassPlanV1, CommunityPassRequestV1,
@@ -29,6 +29,7 @@ use crate::community::pass_planner::{
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
 use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community::pass_writer::CommunityReserveInputV1;
+use crate::community::CommunityObservationSourcesV1;
 use crate::community_initialization_fixture::{
     hash, metadata_authority, metadata_registry, target, Fallible, Roster, GENERATION, HORIZON,
     INCARNATION,
@@ -267,6 +268,28 @@ fn drive_with<W: super::CommunityPassWorkerV1>(
     worker: &mut W,
     gate: &mut impl FnMut() -> bool,
 ) -> Result<CommunityPassRunOutcomeV1, Error> {
+    let observation = CommunityPassObservationUseV1::Reused(reference());
+    run_with(case, parts, (input, observation), worker, gate)
+}
+
+/// A call whose plan mints the observation of `sources`.
+fn drive_minted<W: super::CommunityPassWorkerV1>(
+    case: &mut Case<'_>,
+    parts: &Parts,
+    (input, sources): (CommunityReserveInputV1, &CommunityObservationSourcesV1),
+    worker: &mut W,
+) -> Result<CommunityPassRunOutcomeV1, Error> {
+    let observation = CommunityPassObservationUseV1::Minted(sources);
+    run_with(case, parts, (input, observation), worker, &mut always())
+}
+
+fn run_with<W: super::CommunityPassWorkerV1>(
+    case: &mut Case<'_>,
+    parts: &Parts,
+    (input, observation): (CommunityReserveInputV1, CommunityPassObservationUseV1<'_>),
+    worker: &mut W,
+    gate: &mut impl FnMut() -> bool,
+) -> Result<CommunityPassRunOutcomeV1, Error> {
     let Case {
         domain,
         profile,
@@ -289,7 +312,7 @@ fn drive_with<W: super::CommunityPassWorkerV1>(
             view,
             request: REQUEST,
             steps: &steps,
-            observation: CommunityPassObservationUseV1::Reused(reference()),
+            observation,
         },
         reserve: CommunityPassReserveV1 {
             input,
@@ -457,7 +480,12 @@ fn a_refusal_after_a_failed_invocation_leaves_the_failed_invocation() -> TestRes
 
 #[test]
 fn every_due_member_needs_a_control_identity_before_anything_is_reserved() -> TestResult {
-    for ids in [vec![], vec![[0x71; 16]], vec![[0x71; 16], [0; 16]]] {
+    for ids in [
+        vec![],
+        vec![[0x71; 16]],
+        vec![[0x71; 16], [0; 16]],
+        vec![[0x71; 16], [0x71; 16]],
+    ] {
         scene(|case, mut parts| {
             parts.control_ids = ids.clone();
             let mut worker = CommunityFixtureWorkerV1::new();
@@ -470,6 +498,23 @@ fn every_due_member_needs_a_control_identity_before_anything_is_reserved() -> Te
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn a_control_identity_the_domain_already_uses_is_refused_before_a_reserve() -> TestResult {
+    scene(|case, parts| {
+        case.domain
+            .world
+            .domain
+            .materialization_ids
+            .insert((target(), parts.control_ids[1]));
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &parts, &mut worker, &mut always())?;
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(released(case));
+        Ok(())
+    })
 }
 
 #[test]
@@ -640,6 +685,7 @@ fn the_reserve_must_use_the_planned_observation() -> TestResult {
         let result = drive_with(case, &parts, input, &mut worker, &mut always());
         assert_eq!(result.err(), Some(Error::InvalidBinding));
         assert_eq!(status(case), None);
+        assert!(released(case));
         Ok(())
     })
 }
@@ -654,6 +700,7 @@ fn the_pass_provenance_must_chain_to_its_quote_and_scope_binding() -> TestResult
             let result = drive(case, &parts, &mut worker, &mut always())?;
             assert_eq!(result.err(), Some(Error::InvalidBinding));
             assert_eq!(status(case), None);
+            assert!(released(case));
             Ok(())
         })?;
     }
@@ -670,6 +717,7 @@ fn the_pass_scope_bytes_must_be_the_reserves() -> TestResult {
         let result = drive(case, &parts, &mut worker, &mut always())?;
         assert_eq!(result.err(), Some(Error::InvalidBinding));
         assert_eq!(status(case), None);
+        assert!(released(case));
         Ok(())
     })
 }
@@ -692,35 +740,55 @@ fn a_reused_observation_needs_no_control_operation() -> TestResult {
 }
 
 #[test]
-fn a_refused_abort_leaves_the_pass_for_the_caller_to_abort() -> TestResult {
+fn a_minted_observation_needs_a_control_operation() -> TestResult {
+    scene(|case, parts| {
+        let domain = &mut case.domain.world.domain;
+        let state = domain.pass_states.get_mut(&target()).ok_or("state")?;
+        state
+            .generations
+            .entry(state.generation)
+            .or_default()
+            .materializations = pos_core::community_lifecycle::COMMUNITY_CONTROL_OPERATIONS_V1;
+        let sources = minted_sources(0)?;
+        let mut input = bound_input(case, &parts)?;
+        input.reused = None;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive_minted(case, &parts, (input, &sources), &mut worker);
+        assert_eq!(result.err(), Some(Error::CapacityExhausted));
+        assert_eq!(status(case), None);
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refused_abort_hands_back_the_failures_to_abort_again() -> TestResult {
     scene(|case, parts| {
         let mut denied = metadata_authority(&SEAL, metadata_registry(&SEAL)?, 0)?;
         std::mem::swap(&mut case.domain.metadata, &mut denied);
         let mut worker =
             CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Invocation);
-        let refused = drive(case, &parts, &mut worker, &mut always())?;
-        assert_eq!(refused.err(), Some(Error::EvidenceUnavailable));
+        let outcome = drive(case, &parts, &mut worker, &mut always())??;
         std::mem::swap(&mut case.domain.metadata, &mut denied);
+        let CommunityPassRunOutcomeV1::AbortRefused(refusal) = outcome else {
+            return Err("a refused Abort".into());
+        };
+        assert_eq!(refusal.error, Error::EvidenceUnavailable);
         assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
         assert!(live(case));
         assert!(released(case));
-        let trapped = [CommunityObservedFailureV1 {
-            member_binding_digest: hash(MEMBERS[0]),
-            invocation_id: Some([MEMBERS[0]; 16]),
-            host_failure: CommunityPluginHostErrorV1::ComponentTrap {
-                class: ComponentTrapClassV1::Other,
-                reproduction: TrapReproductionV1::Unverified,
-            },
-            guest_error: None,
-            control_operation_id: Some(parts.control_ids[0]),
-        }];
+        let rows: Vec<CommunityObservedFailureV1<'_>> = refusal
+            .failures
+            .iter()
+            .filter_map(|failure| failure.observed(Some(parts.control_ids[failure.roster_index()])))
+            .collect();
         let sealed = CommunityPassAbortFailureV1::new(
             &SEAL,
             CommunityPassAbortFailureInputV1 {
                 timeline: target(),
                 reservation_operation_id: OPERATION,
-                reason: Reason::ValidatedInvocationFailure,
-                failures: &trapped,
+                reason: refusal.reason,
+                failures: &rows,
             },
         );
         let Case {

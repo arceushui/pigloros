@@ -821,4 +821,4 @@ fn input_rows<P: CommunityPassReadPortV1>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
