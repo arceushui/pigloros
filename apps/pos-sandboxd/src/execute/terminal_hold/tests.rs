@@ -40,6 +40,7 @@ enum Finish {
     PayloadPidfdUnavailable,
     LocalProtocolFailure,
     LocalProtocolFailureKillFails,
+    CancelledDuringLocalProtocolFailureKill,
     CancelledLocalProtocolFailure,
     WatchdogKill,
     WatchdogKillFails,
@@ -107,6 +108,7 @@ enum ProcessObservation {
     MainProcessKill,
     FailedKillFallback,
     CancelAfterFailedKillFallback,
+    CancelAfterMainKillAttempt,
     Untouched,
     Escalate {
         wait_for_stop: bool,
@@ -119,7 +121,9 @@ impl ProcessObservation {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
             Self::ProtocolFailureKill | Self::MainProcessKill | Self::Untouched => false,
-            Self::FailedKillFallback | Self::CancelAfterFailedKillFallback => true,
+            Self::FailedKillFallback
+            | Self::CancelAfterFailedKillFallback
+            | Self::CancelAfterMainKillAttempt => true,
             Self::Escalate { wait_for_stop, .. } => wait_for_stop,
         }
     }
@@ -303,6 +307,12 @@ impl FinishScenario {
                 network: NetworkObservation::LocalProtocolFailure,
                 processes: ProcessObservation::FailedKillFallback,
                 main_kill: MainKill::Fails,
+                ..Self::STANDARD
+            },
+            Finish::CancelledDuringLocalProtocolFailureKill => Self {
+                network: NetworkObservation::LocalProtocolFailure,
+                processes: ProcessObservation::CancelAfterMainKillAttempt,
+                main_kill: MainKill::Stalls,
                 ..Self::STANDARD
             },
             Finish::CancelledLocalProtocolFailure => Self {
@@ -582,6 +592,12 @@ async fn observe_processes(
             cancel.cancel(CancelSource::CancelRequest);
             Ok(None)
         }
+        ProcessObservation::CancelAfterMainKillAttempt => {
+            processes.wait_for_main_kill_attempt(LIMIT).await?;
+            cancel.cancel(CancelSource::CancelRequest);
+            processes.finish_after_retirement(true, LIMIT).await?;
+            Ok(None)
+        }
         ProcessObservation::RetirePayload { await_stop } => processes
             .finish_after_retirement(await_stop, LIMIT)
             .await
@@ -695,6 +711,36 @@ async fn a_failed_local_protocol_kill_aborts_capture_with_no_terminal_evidence()
     assert_eq!(run.main_kill_calls, 1);
     let Err(failure) = run.execution else {
         return Err("an unacknowledged Local kill cannot produce terminal evidence".into());
+    };
+    assert!(failure
+        .evidence
+        .as_ref()
+        .is_some_and(|evidence| evidence.terminal().is_none()));
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not report the unacknowledged kill".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::MainKillUnacknowledged)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_during_a_local_protocol_kill_keeps_its_unacknowledged_result() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        Finish::CancelledDuringLocalProtocolFailureKill,
+        INVOCATION,
+    ))
+    .await?;
+    assert!(run.cgroup_killed);
+    assert!(!run.unpinned);
+    assert_eq!(run.stop_calls, 1);
+    assert_eq!(run.main_kill_calls, 1);
+    let Err(failure) = run.execution else {
+        return Err(
+            "an in-flight unacknowledged Local kill cannot produce terminal evidence".into(),
+        );
     };
     assert!(failure
         .evidence

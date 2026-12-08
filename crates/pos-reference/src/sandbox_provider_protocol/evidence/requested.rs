@@ -519,9 +519,9 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
 }
 
 fn requested_with_hold(requested: &[DbusProperty]) -> bool {
-    requested_inventory_matches(requested)
+    requested_codes_match(requested)
+        && requested_inventory_matches(requested)
         && contains_terminal_hold(requested)
-        && requested_codes_match(requested)
 }
 
 fn requested_inventory_matches(requested: &[DbusProperty]) -> bool {
@@ -622,7 +622,32 @@ fn readback_with_hold(requested: &[DbusProperty], readback: &[DbusProperty]) -> 
 fn readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
     readback_codes_match(requested, readback)
         && readback_complete(requested, readback)
+        && readback_values_match(requested, readback)
         && stdio_verified(readback)
+}
+
+fn readback_values_match(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
+    readback.iter().all(|actual| {
+        let expected = requested
+            .iter()
+            .find(|property| property.name == actual.name)
+            .map(|property| &property.value);
+        match actual.name.as_str() {
+            ROOT_IMAGE_POLICY | "SystemCallFilter" => true,
+            EXTRA_FILE_DESCRIPTORS => matches!(
+                (expected, &actual.value),
+                (
+                    Some(DbusValue::DescriptorNames(expected)),
+                    DbusValue::StringArray(actual)
+                ) if expected == actual
+            ),
+            name if STDIO_DESCRIPTORS.contains(&name) => {
+                matches!(expected, Some(DbusValue::Descriptor))
+                    && actual.value == DbusValue::String(String::new())
+            }
+            _ => expected.is_some_and(|expected| expected == &actual.value),
+        }
+    })
 }
 
 /// A verified readback has the R10 §4.3 value of every stdio property it

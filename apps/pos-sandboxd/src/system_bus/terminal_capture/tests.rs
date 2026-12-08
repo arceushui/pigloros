@@ -505,6 +505,13 @@ impl FixtureProcesses {
         self.finish_after_retirement(false, limit).await
     }
 
+    pub(crate) async fn wait_for_main_kill_attempt(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.main_kill_attempted.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
     pub(crate) async fn await_failed_kill_fallback(&self, limit: Duration) -> std::io::Result<()> {
         tokio::time::timeout(limit, async {
             self.main_kill_attempted.notified().await;

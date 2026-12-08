@@ -209,10 +209,7 @@ fn terminal_hold_rqe1_readback(
     let mut readback = requested.to_vec();
     for property in &mut readback {
         property.value = match property.name.as_str() {
-            "ExtraFileDescriptors" => match &property.value {
-                DbusValue::DescriptorNames(names) => DbusValue::StringArray(names.clone()),
-                value => value.clone(),
-            },
+            "ExtraFileDescriptors" => DbusValue::StringArray(vec!["release".to_owned()]),
             "StandardInputFileDescriptor"
             | "StandardOutputFileDescriptor"
             | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),

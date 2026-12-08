@@ -736,10 +736,14 @@ fn rqe1_rule_3_readback_codes_follow_the_table() -> TestResult {
                 "status {status} accepted {name}"
             );
         }
-        // A changed value under the right code is a mismatch, not a code error.
+        let changed_memory_max = decode(&readback_with(status, "MemoryMax", &dbus(2, integer(7)))?);
         assert_eq!(
-            decode(&readback_with(status, "MemoryMax", &dbus(2, integer(7)))?),
-            Ok(())
+            changed_memory_max,
+            if status == 0 {
+                Err(ProtocolError::InconsistentFields)
+            } else {
+                Ok(())
+            }
         );
     }
     Ok(())
@@ -871,6 +875,13 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         decode(&requested_with_hold(vec![entry(
             "RootImagePolicy",
             dbus(1, text("x"))
+        )])?),
+        Err(ProtocolError::InconsistentFields)
+    );
+    assert_eq!(
+        decode(&requested_with_hold(vec![entry(
+            "ExecStopPost",
+            dbus(8, Value::Array(Vec::new()))
         )])?),
         Err(ProtocolError::InconsistentFields)
     );
