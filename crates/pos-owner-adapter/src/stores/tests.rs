@@ -172,7 +172,7 @@ fn a_subject_without_a_timeline_refuses_enrollment() -> TestResult {
 }
 
 #[test]
-fn a_subject_with_several_root_timelines_refuses_enrollment() -> TestResult {
+fn a_subject_owning_a_second_imported_style_root_refuses_enrollment() -> TestResult {
     let subject = EntityId::new();
     let fixture = installed(&[subject, subject])?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;

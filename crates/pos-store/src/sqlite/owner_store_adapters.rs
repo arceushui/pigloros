@@ -76,9 +76,12 @@ pub fn purge_expired_append_receipts(
 
 /// The root Timeline the store records as owned by `subject`.
 ///
-/// Reads the owner rows the store keeps for subject-owned Timelines and
-/// ignores Forks, which are owned too; it needs no host permit and changes
-/// nothing.
+/// The contract is exactly one: the accepted design speaks of the subject's
+/// Timeline in the singular and does not say how to choose among several, so a
+/// subject that owns more than one root, whether created by the Gateway or
+/// imported, is refused rather than guessed at. Forks are owned too but are
+/// ignored; the enrollment fence is therefore checked on the root only. The
+/// read needs no host permit and changes nothing.
 ///
 /// # Errors
 /// Fails closed with a fixed refusal when the subject owns no root Timeline,

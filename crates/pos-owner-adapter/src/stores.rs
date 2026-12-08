@@ -5,7 +5,8 @@
 //! each store step as one guarded transaction. The registry keys its B6
 //! fence by Timeline while the adapter traits name the subject, so enrollment
 //! reads the subject's root Timeline from the owner rows of the same guarded
-//! transaction; a subject without exactly one refuses, and unlock needs none.
+//! transaction; a subject without exactly one root Timeline refuses, including
+//! a subject that also owns an imported root, and unlock needs none.
 //! Every store failure becomes the one registry refusal, because the adapter
 //! cannot tell a definite refusal from an unknown commit.
 

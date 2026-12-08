@@ -663,7 +663,7 @@ fn seed_owned_timeline(
 ) -> TestResult {
     let conn = &binding.store().conn;
     conn.execute(
-        "INSERT INTO timelines (id, mode, parent_id, chain_head) VALUES (?1, 'Dag', ?2, x'00')",
+        "INSERT INTO timelines (id, mode, parent_id, chain_head) VALUES (?1, 'live', ?2, x'00')",
         rusqlite::params![id, parent],
     )?;
     conn.execute(
@@ -718,7 +718,7 @@ fn the_subject_root_timeline_is_read_inside_the_guarded_transaction() -> TestRes
 }
 
 #[test]
-fn a_subject_with_several_root_timelines_is_refused() -> TestResult {
+fn a_subject_owning_a_second_imported_style_root_is_refused() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = EntityId::new();
     store.guarded(|binding| {
