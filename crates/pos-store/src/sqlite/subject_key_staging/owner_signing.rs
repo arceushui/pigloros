@@ -15,6 +15,24 @@ use super::{refusal, OWNER_SIGNING_OWNER_ID, OWNER_SIGNING_ROLE};
 use crate::sqlite::SqliteStore;
 
 impl SqliteStore {
+    /// Whether the registry holds any epoch of the owner's own signing
+    /// identity, including a pending or destroyed one.
+    ///
+    /// # Errors
+    /// Returns the registry read's failure.
+    pub fn owner_signing_identity_registered(&self) -> Result<bool, CoreError> {
+        self.load_key_registry().map(|registry| {
+            registry.is_some_and(|registry| {
+                registry
+                    .highest_epoch(
+                        &OwnerIdV1::from_static(OWNER_SIGNING_OWNER_ID),
+                        OWNER_SIGNING_ROLE,
+                    )
+                    .is_some()
+            })
+        })
+    }
+
     /// Register the owner's own signing identity at `epoch`, creating the
     /// registry when the store holds none.
     ///
@@ -121,6 +139,15 @@ mod tests {
             record.public_verification_key,
             Some(PublicKey::from_bytes(derived("one/public")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_registered_check_sees_no_registry_then_the_pair() -> TestResult {
+        let store = SqliteStore::open_in_memory()?;
+        assert!(!store.owner_signing_identity_registered()?);
+        register(&store, 1, "one")?;
+        assert!(store.owner_signing_identity_registered()?);
         Ok(())
     }
 

@@ -499,6 +499,19 @@ pub(crate) fn preview_options(content: &[u8]) -> Option<Vec<PreviewOptionV1>> {
         })
 }
 
+/// Whether `content` is canonical content of a `kind` revision: it decodes
+/// and encodes back to exactly its bytes.
+pub(crate) fn is_canonical_content(kind: GatewayRevisionKindV1, content: &[u8]) -> bool {
+    match kind {
+        GatewayRevisionKindV1::Preference => encodes_back::<WeightV1>(content),
+        GatewayRevisionKindV1::OptionSpec => encodes_back::<OptionV1>(content),
+    }
+}
+
+fn encodes_back<E: Serialize + DeserializeOwned>(content: &[u8]) -> bool {
+    ciborium::from_reader::<ContentV1<E>, _>(content).is_ok_and(|decoded| cbor(&decoded) == content)
+}
+
 /// The provenance digest of `record`.
 pub(crate) fn provenance_digest(record: &GatewayRevisionRecordV1) -> [u8; 32] {
     let tombstone = record.tombstone();

@@ -88,11 +88,6 @@ pub enum SubjectExportFailureV1 {
     CursorOutOfRange,
     /// The member's evidence is missing, so it has no bytes (P39 step 7).
     MemberDeleted,
-    /// The request includes `revisions`, which the store cannot enumerate yet.
-    ///
-    /// ADR-142 P6 assigns `gateway_revisions_of_subject` to #1574, which has
-    /// not landed; until it does, no revision can be pinned.
-    RevisionsUnavailable,
     /// The store is inconsistent: the closed internal-failure arm (P32).
     Internal,
     /// The store refused or failed the operation.
