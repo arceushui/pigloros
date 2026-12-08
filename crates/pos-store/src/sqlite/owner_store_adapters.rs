@@ -17,8 +17,8 @@
 //! it. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, Hash, KeyRegistrationOutcomeV1,
-    PublicKey, WallTime,
+    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, Hash,
+    KeyRegistrationOutcomeV1, PublicKey, WallTime,
 };
 
 use super::gateway_consent_lease::{
@@ -34,6 +34,8 @@ use super::subject_key_staging::{
     PendingKeyDestructionsV1, SubjectKeyLifecycleV1, SubjectKeyStagingIdentityV1,
     SubjectKeyStagingRecordV1,
 };
+
+const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
 
 /// Look up the receipt of `operation_key` against the request's digest.
 ///
@@ -70,6 +72,43 @@ pub fn purge_expired_append_receipts(
     now: WallTime,
 ) -> Result<usize, SubjectAppendReceiptRefusalV1> {
     purge_expired_subject_append_receipts(&binding.store().conn, now)
+}
+
+/// The root Timeline the store records as owned by `subject`.
+///
+/// The contract is exactly one: the accepted design speaks of the subject's
+/// Timeline in the singular and does not say how to choose among several, so a
+/// subject that owns more than one root, whether created by the Gateway or
+/// imported, is refused rather than guessed at. Forks are owned too but are
+/// ignored; the enrollment fence is therefore checked on the root only. The
+/// read needs no host permit and changes nothing.
+///
+/// # Errors
+/// Fails closed with a fixed refusal when the subject owns no root Timeline,
+/// owns more than one, or the rows cannot be read or do not parse.
+pub fn subject_root_timeline(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    subject: EntityId,
+) -> Result<TimelineId, CoreError> {
+    let refused = || CoreError::Storage(SUBJECT_TIMELINE_REFUSED.to_owned());
+    binding
+        .store()
+        .conn
+        .prepare(
+            "SELECT o.timeline_id FROM timeline_owners o \
+             JOIN timelines t ON t.id = o.timeline_id \
+             WHERE o.owner_id = ?1 AND t.parent_id IS NULL LIMIT 2",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([subject.to_string()], |row| row.get::<_, String>(0))
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        })
+        .ok()
+        .and_then(|rows| <[String; 1]>::try_from(rows).ok())
+        .and_then(|[id]| id.parse::<ulid::Ulid>().ok())
+        .map(TimelineId::from_ulid)
+        .ok_or_else(refused)
 }
 
 /// The highest epoch the registry holds for the subject owner, or zero.

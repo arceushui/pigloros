@@ -3,24 +3,21 @@
 //!
 //! [`QualifiedOwnerStores`] holds the owner root's qualified store and runs
 //! each store step as one guarded transaction. The registry keys its B6
-//! fence by Timeline while the adapter traits name the subject, so the owner
-//! supplies the Timeline of each subject when it builds the stores; enrollment
-//! of a subject without one refuses, and unlock needs none. The store has no
-//! subject to Timeline lookup of its own: the only subject-scoped Timeline
-//! read is the erasure host's, which needs a host permit and lives outside the
-//! guarded store path. Every store failure becomes the one registry refusal,
-//! because the adapter cannot tell a definite refusal from an unknown commit.
+//! fence by Timeline while the adapter traits name the subject, so enrollment
+//! reads the subject's root Timeline from the owner rows of the same guarded
+//! transaction; a subject without exactly one root Timeline refuses, including
+//! a subject that also owns an imported root, and unlock needs none.
+//! Every store failure becomes the one registry refusal, because the adapter
+//! cannot tell a definite refusal from an unknown commit.
 
-use std::collections::BTreeMap;
-
-use pos_core::{error::CoreError, ids::TimelineId, EntityId, Hash};
+use pos_core::{error::CoreError, EntityId, Hash};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use pos_owner_bridge::{OwnerError, OwnerErrorKind};
 use pos_store::owner_store_binding::{ProtectedStoreFileBindingV1, QualifiedSqliteStoreV1};
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, delete_key_staging_record, register_staged_key,
-    registered_key_root_digest, staging_epoch_ceiling,
+    registered_key_root_digest, staging_epoch_ceiling, subject_root_timeline,
 };
 
 use crate::enrollment::{EnrollmentStore, SubjectKeyRegistration};
@@ -32,23 +29,12 @@ const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 #[derive(Debug)]
 pub struct QualifiedOwnerStores<'store> {
     store: &'store mut QualifiedSqliteStoreV1,
-    timelines: BTreeMap<EntityId, TimelineId>,
 }
 
 impl<'store> QualifiedOwnerStores<'store> {
-    /// The stores over `store`, with the Timeline of each subject.
-    pub fn new(
-        store: &'store mut QualifiedSqliteStoreV1,
-        timelines: impl IntoIterator<Item = (EntityId, TimelineId)>,
-    ) -> Self {
-        Self {
-            store,
-            timelines: timelines.into_iter().collect(),
-        }
-    }
-
-    fn timeline(&self, subject_id: EntityId) -> Result<TimelineId, OwnerError> {
-        self.timelines.get(&subject_id).copied().ok_or(REGISTRY)
+    /// The stores over `store`.
+    pub const fn new(store: &'store mut QualifiedSqliteStoreV1) -> Self {
+        Self { store }
     }
 
     fn run<T>(
@@ -69,8 +55,9 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
         owner_id: &str,
         subject_id: EntityId,
     ) -> Result<u64, OwnerError> {
-        self.timeline(subject_id).and_then(|timeline| {
-            self.run(|binding| staging_epoch_ceiling(binding, owner_id, timeline))
+        self.run(|binding| {
+            subject_root_timeline(binding, subject_id)
+                .and_then(|timeline| staging_epoch_ceiling(binding, owner_id, timeline))
         })
     }
 
@@ -85,8 +72,8 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
-        self.timeline(registration.subject_id).and_then(|timeline| {
-            self.run(|binding| {
+        self.run(|binding| {
+            subject_root_timeline(binding, registration.subject_id).and_then(|timeline| {
                 register_staged_key(
                     binding,
                     &registration.owner_id,
