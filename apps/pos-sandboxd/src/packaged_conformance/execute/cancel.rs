@@ -582,8 +582,11 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (reading, writing, spy1) = (Arc::clone(&log), Arc::clone(&log), ended.spy1);
         let fake = FakeExchange::running(move |input, granted| {
-            assert!(input.seek(SeekFrom::Start(0)).is_ok());
-            assert!(input.read(&mut [0_u8; 1]).is_ok());
+            let mut byte = [0_u8; 1];
+            assert_eq!(input.seek(SeekFrom::Start(1)).ok(), Some(1));
+            assert!(input.read(&mut byte).is_ok());
+            assert_eq!(byte, [2]);
+            assert_eq!(input.seek(SeekFrom::Start(0)).ok(), Some(0));
             granted(GRANT);
             assert!(input.read(&mut [0_u8; 1]).is_ok());
             reading.lock().map(|mut seen| seen.push("read")).ok();
