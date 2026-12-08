@@ -726,15 +726,17 @@ class ProducerShellTests(unittest.TestCase):
 
     def test_a_control_case_selects_its_driver_option_and_keeps_its_act_rows_apart(self):
         import check_provider_conformance as judge
-        rows = "execute\\texecuted\\noutcome\\tCancelled\\nact\\t{act}\\tdelivered\\n"
+        rows = "execute\\texecuted\\noutcome\\tCancelled\\nact\\t{act}\\tdelivered\\n{more}"
         for case_id, option, act in (("cancel-before-release", "--cancel-before-release",
                                       "cancel-before-release"),
                                      ("cancel-while-running", "--cancel-running", "cancel"),
                                      ("revoked-while-running", "--revoke-running", "revoke")):
+            more = "revoke\\t" + "ab" * 32 + "\\tcancelled\\n" if act == "revoke" else ""
             with self.subTest(case_id=case_id):
                 out = self.base / case_id
                 self.shell.out(self.provider_case_script(
-                    out, case_id=case_id, rows=rows.format(act=act), driver_exit=0), COLLECTOR)
+                    out, case_id=case_id, driver_exit=0,
+                    rows=rows.format(act=act, more=more)), COLLECTOR)
                 case = out / "provider-cases" / case_id
                 self.assertEqual({path.name for path in case.iterdir()},
                                  {*judge.CASE_FILES, "act-report"})
@@ -743,7 +745,9 @@ class ProducerShellTests(unittest.TestCase):
                 self.assertRegex(execute[-1], rf"^pos-sandboxd-conformance execute \S+ 4242 {option}$")
                 self.assertEqual((case / "execute-report").read_text(),
                                  "execute\texecuted\noutcome\tCancelled\n")
-                self.assertEqual((case / "act-report").read_text(), f"act\t{act}\tdelivered\n")
+                revoke_row = f"revoke\t{'ab' * 32}\tcancelled\n" if act == "revoke" else ""
+                self.assertEqual((case / "act-report").read_text(),
+                                 f"act\t{act}\tdelivered\n{revoke_row}")
                 (self.base / "calls").unlink()
 
     def test_an_admission_case_stages_a_refused_installation_and_runs_no_runtime(self):

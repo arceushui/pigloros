@@ -544,10 +544,16 @@ mod host {
             assert!(outcome.is_ok(), "{flag}: {}", written(outcome));
             let text = String::from_utf8(report)?;
             let lines: Vec<&str> = text.lines().collect();
-            let expected = format!("act\t{act}\tdelivered");
+            let mut expected = vec![format!("act\t{act}\tdelivered")];
+            if flag == "--revoke-running" {
+                expected.push(format!(
+                    "revoke\t{}\tcancelled",
+                    crate::hex::lower_hex(&GRANT)
+                ));
+            }
             assert_eq!(lines.first(), Some(&"execute\texecuted"));
             assert_eq!(lines.get(1), Some(&"outcome\tCancelled"));
-            assert_eq!(lines.last().copied(), Some(expected.as_str()));
+            assert_eq!(lines[lines.len() - expected.len()..], expected[..]);
             assert_eq!(host.controls(), vec![true]);
             let waited = host.started_waits.lock().map(|waits| *waits).ok();
             assert_eq!(waited, Some(usize::from(flag != "--cancel-before-release")));

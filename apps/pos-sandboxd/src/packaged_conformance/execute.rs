@@ -128,17 +128,14 @@ enum AdmissionCase {
 }
 
 impl AdmissionCase {
-    const fn act(self) -> &'static str {
+    /// The act the case delivers and the refusal it expects.
+    const fn outcome(self) -> (&'static str, SandboxProviderErrorCode) {
         match self {
-            Self::RevokedAdmission => "revoke-fixture",
-            Self::MissingHostFeature => "missing-feature",
-        }
-    }
-
-    const fn expected(self) -> SandboxProviderErrorCode {
-        match self {
-            Self::RevokedAdmission => SandboxProviderErrorCode::TrustRevoked,
-            Self::MissingHostFeature => SandboxProviderErrorCode::ProviderCapabilityMissing,
+            Self::RevokedAdmission => ("revoke-fixture", SandboxProviderErrorCode::TrustRevoked),
+            Self::MissingHostFeature => (
+                "missing-feature",
+                SandboxProviderErrorCode::ProviderCapabilityMissing,
+            ),
         }
     }
 }
@@ -477,9 +474,10 @@ fn run_control<Host: Environment>(
         spx1: &case.spx1,
     };
     let mut input = Cursor::new(case.input);
-    let mut execution = match control {
+    let (mut execution, rows) = match control {
         ControlCase::CancelBeforeRelease => {
             cancel::execute_before_release(&client, admitted.provider(), &grant, &job, &mut input)
+                .map(|execution| (execution, Vec::new()))
         }
         ControlCase::CancelRunning => cancel::execute(
             &client,
@@ -488,7 +486,8 @@ fn run_control<Host: Environment>(
             &job,
             &mut input,
             |unit, exchanged| host.wait_for_started_adapter(unit, exchanged),
-        ),
+        )
+        .map(|execution| (execution, Vec::new())),
         ControlCase::RevokeRunning => revoke::execute(
             &client,
             &admitted,
@@ -496,13 +495,20 @@ fn run_control<Host: Environment>(
             &job,
             &mut input,
             |unit, exchanged| host.wait_for_started_adapter(unit, exchanged),
-        ),
+        )
+        .map(|(execution, agr1)| {
+            (
+                execution,
+                vec![format!("revoke\t{}\tcancelled", lower_hex(&agr1))],
+            )
+        }),
     }?;
     execution
         .report()
         .map_err(refused)?
         .into_iter()
         .chain([format!("act\t{}\tdelivered", control.act())])
+        .chain(rows)
         .try_for_each(|line| report_line(report, &line))
 }
 
@@ -512,18 +518,18 @@ fn run_admission<Host: Environment>(
     admission: AdmissionCase,
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
+    let (act, expected) = admission.outcome();
     let code = host.admission_refusal()?;
-    if code != admission.expected() {
+    if code != expected {
         return Err(refused(format!(
-            "the admission was refused with {code:?}, not {:?}",
-            admission.expected()
+            "the admission was refused with {code:?}, not {expected:?}"
         )));
     }
     let request = SandboxExecuteRequest::from_canonical_cbor(&case.spx1).map_err(refused)?;
     [
         format!("execute\trefused\t{code:?}"),
         format!("request\t{}", lower_hex(&request.request.request_id)),
-        format!("act\t{}\tdelivered", admission.act()),
+        format!("act\t{act}\tdelivered"),
     ]
     .iter()
     .try_for_each(|line| report_line(report, line))

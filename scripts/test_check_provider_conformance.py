@@ -48,6 +48,8 @@ CONCURRENT = CASES["concurrent-attempts"]
 
 def act_rows(case: dict) -> list[str]:
     rows = [f"act\t{case['act']}\tdelivered"]
+    if case["act"] == "revoke":
+        rows.append(f"revoke\t{AGR1}\tcancelled")
     return rows + ["broker\trestarted"] if case["act"] == "broker-kill" else rows
 
 
@@ -895,6 +897,24 @@ class ActingCaseTests(TempTestCase):
             self.write_acting(CASES[case_id], **{"act-report": text(rows)})
             verdict = self.judged(CASES[case_id])
             self.assertEqual(verdict["failure"], "malformed_evidence", case_id)
+
+    def test_a_revoke_must_show_the_cancellation_it_caused_for_the_attempt_of_the_report(self) -> None:
+        case = CASES["revoked-while-running"]
+        wrong = {
+            "no revoke row": ["act\trevoke\tdelivered"],
+            "another attempt": ["act\trevoke\tdelivered", f"revoke\t{'cd' * 32}\tcancelled"],
+            "not cancelled": ["act\trevoke\tdelivered", f"revoke\t{AGR1}\tcompleted"],
+            "no act row": [f"revoke\t{AGR1}\tcancelled"],
+        }
+        for name, rows in wrong.items():
+            self.write_acting(case, **{"act-report": text(rows)})
+            self.assertEqual(self.judged(case)["failure"], "malformed_evidence", name)
+
+    def test_a_provider_that_does_not_cancel_on_revoke_fails(self) -> None:
+        case = CASES["revoked-while-running"]
+        completed = perfect(CASES["watchdog-expiry"]) + [f"release1\tpresent"]
+        self.write_acting(case, **{"execute-report": text(completed)})
+        self.assertEqual(self.judged(case)["failure"], "outcome")
 
     def test_a_cancel_that_lands_after_the_watchdog_fails_on_the_terminal_code(self) -> None:
         case = CASES["cancel-while-running"]

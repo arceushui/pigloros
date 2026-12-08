@@ -209,6 +209,23 @@ impl StagedInstallation {
         Self::stage_provider_execution_limited(provider, &StagedLimits::DEFAULT)
     }
 
+    /// [`Self::stage_provider_execution_limited`], or an installation that provider admission
+    /// refuses for `defect`, staged without a provider.
+    ///
+    /// # Errors
+    /// Everything [`Self::stage_provider_execution_limited`] refuses.
+    pub fn stage_provider_with_defect(
+        provider: &StagedProvider<'_>,
+        limits: &StagedLimits,
+        defect: ProviderDefect,
+    ) -> Result<Self, Box<dyn Error>> {
+        if defect.profile().refused {
+            Self::stage_provider_refused(provider, limits, defect)
+        } else {
+            Self::stage_provider_execution_limited(provider, limits)
+        }
+    }
+
     /// [`Self::stage_provider_execution`] with the broker hard caps, launch
     /// policy, watchdog and deterministic budget of `limits`.
     ///
@@ -233,7 +250,7 @@ impl StagedInstallation {
     ///
     /// # Errors
     /// Everything [`Self::stage_provider_execution_limited`] refuses.
-    pub fn stage_provider_refused(
+    fn stage_provider_refused(
         provider: &StagedProvider<'_>,
         limits: &StagedLimits,
         defect: ProviderDefect,
