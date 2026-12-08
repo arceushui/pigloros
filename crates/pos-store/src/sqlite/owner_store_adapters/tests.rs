@@ -579,9 +579,11 @@ fn the_owner_signing_identity_registers_in_the_guarded_transaction() -> TestResu
     let (_fixture, mut store) = opened()?;
     let key = Hash::from_bytes(*blake3::hash(b"owner signing material").as_bytes());
     let public = PublicKey::from_bytes(*blake3::hash(b"owner signing public key").as_bytes());
+    assert!(!store.guarded(owner_signing_identity_registered)??);
     let registered =
         store.guarded(|binding| register_owner_signing_key(binding, 1, key, public))??;
     assert_eq!(registered, KeyRegistrationOutcomeV1::Registered);
+    assert!(store.guarded(owner_signing_identity_registered)??);
     let replayed =
         store.guarded(|binding| register_owner_signing_key(binding, 1, key, public))??;
     assert_eq!(replayed, KeyRegistrationOutcomeV1::AlreadyRegistered);
