@@ -736,15 +736,17 @@ fn build_export_cut(
             build_cut_member(host, actor, timeline, budget, limits)
                 .and_then(|member| charge_export_member(&mut total, member, budget, limits))
         })
-        .collect::<BuildResult<Vec<_>>>()?;
-    append_revision_members(
-        members,
-        host,
-        actor,
-        revisions,
-        (&mut total, budget),
-        limits,
-    )
+        .collect::<BuildResult<Vec<_>>>();
+    members.and_then(|members| {
+        append_revision_members(
+            members,
+            host,
+            actor,
+            revisions,
+            (&mut total, budget),
+            limits,
+        )
+    })
 }
 
 /// `members` followed by the members of the pinned `revisions`.
