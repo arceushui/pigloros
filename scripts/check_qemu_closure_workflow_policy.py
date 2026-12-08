@@ -46,7 +46,7 @@ PRODUCER_SHA256 = {
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "64ad9106023f2229f807b854e36c32ea43682a8f01cc5f455345f0e004019fd2",
-    "scripts/check_provider_conformance.py": "dfb5b838e62e0399e46982e3f415dc4e77e52938747889bc95c1c4253696f83d",
+    "scripts/check_provider_conformance.py": "61d6a3be471f3e6e7b39bb232287fd8838b5dbf55e3f621874fa78a5889986e7",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "954d3e30e87faba855862b2553551b212de04c9fa8e37f568ad883c77a08c5fb",
     "scripts/check_qemu_closure_evidence.py": "335292a304a7e59d8b84da1ea9168e9177390cd0b130928c6ee298d37ddbb284",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
@@ -170,6 +170,7 @@ EXPECTED = {
                         f" {EVIDENCE}\n"},
                 {"name": "Judge the provider conformance cases",
                  "run": "python scripts/check_provider_conformance.py"
+                        " --require-run cancel-before-release,cancel-while-running,revoked-while-running,revoked-before-admission,missing-host-feature"
                         " crates/pos-conformance/tests/vectors/provider-cases-v1.json"
                         ' "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"\n'},
                 {"name": "Hash every evidence file",

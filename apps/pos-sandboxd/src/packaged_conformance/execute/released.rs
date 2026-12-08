@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 use std::future::Future;
-use std::io::Cursor;
+use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
@@ -26,10 +26,27 @@ pub(super) fn execute<Adapter, T: Send>(
     admitted: &AdmittedSandboxProvider,
     grant: &GuestCommitment,
     job: &GuestExecuteJob<'_>,
-    input: &mut Cursor<Vec<u8>>,
+    input: &mut (impl Read + Seek),
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError>
         + Send,
     effect: impl FnOnce(Adapter, [u8; 16], [u8; 32], &AtomicBool) -> Result<T, ConformanceError> + Send,
+) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
+    execute_holding(client, admitted, grant, job, input, || {}, (wait, effect))
+}
+
+/// [`execute`], calling `on_grant` on the exchange's own thread as soon as the grant is
+/// authenticated, before the exchange sends its input.
+pub(super) fn execute_holding<Adapter, T: Send>(
+    client: &(impl GuestExchange + Sync),
+    admitted: &AdmittedSandboxProvider,
+    grant: &GuestCommitment,
+    job: &GuestExecuteJob<'_>,
+    input: &mut (impl Read + Seek),
+    mut on_grant: impl FnMut(),
+    (wait, effect): (
+        impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError> + Send,
+        impl FnOnce(Adapter, [u8; 16], [u8; 32], &AtomicBool) -> Result<T, ConformanceError> + Send,
+    ),
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
     let (attempt_id, unit) = staged_unit(job.spx1)?;
     let (notify, authenticated_grant) = sync_channel(1);
@@ -50,6 +67,7 @@ pub(super) fn execute<Adapter, T: Send>(
             input,
             (&GuestInstantClock::start(), EXECUTE_WINDOW),
             move |digest| {
+                on_grant();
                 notify.try_send(digest).ok();
             },
         );
@@ -195,7 +213,7 @@ fn started_adapter(process: &MainProcess, adapter_path: &str) -> Option<bool> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::io::{self, BufRead as _, BufReader};
+    use std::io::{self, BufRead as _, BufReader, Cursor};
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
