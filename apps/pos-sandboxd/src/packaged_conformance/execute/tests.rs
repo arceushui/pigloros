@@ -734,6 +734,7 @@ pub(super) mod fake_exchange {
         run: Box<Run>,
         cancel: Box<Cancel>,
         written: Box<dyn Fn() + Send + Sync>,
+        reports_sent: bool,
     }
 
     impl FakeExchange {
@@ -751,7 +752,14 @@ pub(super) mod fake_exchange {
                 run: Box::new(run),
                 cancel: Box::new(|_| Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))),
                 written: Box::new(|| {}),
+                reports_sent: true,
             }
+        }
+
+        /// Never report a cancellation request as sent.
+        pub(in super::super) fn unreported(mut self) -> Self {
+            self.reports_sent = false;
+            self
         }
 
         /// Run `written` when a cancellation request is on the wire, before it is reported sent.
@@ -828,7 +836,9 @@ pub(super) mod fake_exchange {
             sent: impl FnOnce(),
         ) -> Result<AuthenticatedCancellation, GuestControlError> {
             (self.written)();
-            sent();
+            if self.reports_sent {
+                sent();
+            }
             (self.cancel)(request)
         }
     }

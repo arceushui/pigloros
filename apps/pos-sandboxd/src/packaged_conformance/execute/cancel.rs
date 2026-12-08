@@ -16,6 +16,7 @@ use super::released::{self, Exchange};
 use super::{refused, ConformanceError};
 use crate::{MainProcess, TransientServiceUnitName};
 const CONTROL_WINDOW: Duration = Duration::from_secs(30);
+const KNOWN_WINDOW: Duration = Duration::from_secs(30);
 
 pub(super) fn execute(
     exchange: &Exchange<'_, impl GuestExchange + Sync>,
@@ -41,8 +42,17 @@ pub(super) fn execute_before_release(
     exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut Cursor<Vec<u8>>,
 ) -> Result<GuestExecution, ConformanceError> {
+    execute_before_release_within(exchange, input, KNOWN_WINDOW)
+}
+
+/// [`execute_before_release`], failing the held input read if it is not opened within `window`.
+fn execute_before_release_within(
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
+    input: &mut Cursor<Vec<u8>>,
+    window: Duration,
+) -> Result<GuestExecution, ConformanceError> {
     let (client, admitted) = (exchange.client, exchange.admitted);
-    let gate = Gate::default();
+    let gate = Gate::new(window);
     released::execute_holding(
         exchange,
         &mut HeldInput { input, gate: &gate },
@@ -69,25 +79,20 @@ enum Hold {
 struct Gate {
     state: Mutex<Hold>,
     changed: Condvar,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(Hold::Free),
-            changed: Condvar::new(),
-        }
-    }
+    window: Duration,
 }
 
 impl Gate {
+    const fn new(window: Duration) -> Self {
+        Self {
+            state: Mutex::new(Hold::Free),
+            changed: Condvar::new(),
+            window,
+        }
+    }
+
     fn hold(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        *state = if *state == Hold::Free {
-            Hold::Held
-        } else {
-            *state
-        };
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Hold::Held;
     }
 
     fn open(&self) {
@@ -95,15 +100,20 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    fn pass(&self) {
-        drop(
-            self.changed
-                .wait_while(
-                    self.state.lock().unwrap_or_else(PoisonError::into_inner),
-                    |state| *state == Hold::Held,
-                )
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+    fn pass(&self) -> io::Result<()> {
+        let (_state, waited) = self
+            .changed
+            .wait_timeout_while(
+                self.state.lock().unwrap_or_else(PoisonError::into_inner),
+                self.window,
+                |state| *state == Hold::Held,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -123,7 +133,7 @@ struct HeldInput<'gate, 'input> {
 
 impl Read for HeldInput<'_, '_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.gate.pass();
+        self.gate.pass()?;
         self.input.read(buffer)
     }
 }
@@ -453,6 +463,22 @@ mod tests {
         let identities = calls.lock().map(|seen| seen.clone()).unwrap_or_default();
         assert_eq!(identities.len(), 3);
         assert!(identities[0] == identities[1] && identities[1] != identities[2]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let recording = granting(Vec::new()).cancelling(move |request| {
+            recorder
+                .lock()
+                .map(|mut seen| seen.push((request.request.request_id, request.request.nonce)))
+                .ok();
+            Err(GuestControlError::Refused(GuestRefusal::Other))
+        });
+        assert!(cancel_once(&recording, case.provider(), (ended.attempt, GRANT), || {}).is_err());
+        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &ended.attempt);
+        let identity = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+        assert_eq!(identity.len(), 1);
+        assert_eq!(identity[0].0[..], derived[..16]);
+        assert_eq!(identity[0].1[..], derived[16..]);
+        assert_ne!(identity[0].0, identity[0].1);
         let refused_by_the_provider = granting(Vec::new());
         assert!(cancel_once(
             &refused_by_the_provider,
@@ -597,6 +623,57 @@ mod tests {
         let failed = execute_before_release(&case.exchange(&fake), &mut Cursor::new(vec![1]));
         assert!(failed.is_err());
         assert!(read.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[test]
+    fn an_input_that_is_never_opened_fails_its_read_instead_of_hanging() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let kind = Arc::new(Mutex::new(None));
+        let (reading, recorded, waiting) =
+            (Arc::clone(&kind), Arc::clone(&kind), Arc::clone(&timed_out));
+        let spy1 = ended.spy1.clone();
+        let (digest, attempt) = (ended.digest, ended.attempt);
+        let fake = FakeExchange::running(move |input, granted| {
+            granted(GRANT);
+            let read = input.read(&mut [0_u8; 1]);
+            reading
+                .lock()
+                .map(|mut seen| *seen = read.err().map(|error| error.kind()))
+                .ok();
+            Ok(execution(&spy1))
+        })
+        .unreported()
+        .cancelling(move |_| {
+            (0..500).any(|_| {
+                let seen = recorded.lock().is_ok_and(|seen| seen.is_some());
+                if !seen {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                seen
+            });
+            waiting.store(true, Ordering::SeqCst);
+            Ok(AuthenticatedCancellation::from_response_for_test(
+                cancel_answer(
+                    SandboxCancellationResult::CancelledAndCleaned,
+                    digest,
+                    attempt,
+                ),
+                TerminalEvidenceCheck::Unverified,
+            ))
+        });
+        execute_before_release_within(
+            &case.exchange(&fake),
+            &mut Cursor::new(vec![1]),
+            Duration::from_millis(50),
+        )?;
+        assert!(timed_out.load(Ordering::SeqCst));
+        assert_eq!(
+            kind.lock().map(|seen| *seen).ok(),
+            Some(Some(io::ErrorKind::TimedOut))
+        );
         Ok(())
     }
 }
