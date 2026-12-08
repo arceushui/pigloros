@@ -7,11 +7,73 @@ license.workspace = true
 publish.workspace = true
 description = "Local owner executable entry point (ADR-110)"
 
+[features]
+# ADR-110 E15: the Linux owner commands are part of the subject-encryption
+# activation surface, so they exist only with this feature (or in this crate's
+# own unit tests) until activation (#1438). Never enable it in a deployable
+# graph; enforced by scripts/check_test_support_features.py.
+test-support = [
+  "pos-owner-bridge/test-support",
+  "dep:pos-owner-adapter",
+  "pos-owner-adapter/test-support",
+  "dep:pos-owner-ctap",
+  "pos-owner-ctap/test-support",
+  "dep:pos-store",
+  "pos-store/test-support",
+  "dep:pos-core",
+  "dep:pos-crypto",
+  "dep:pos-owner-bridge-codec",
+  "dep:blake3",
+  "dep:ulid",
+  "dep:zeroize",
+  "dep:rustix",
+]
+
 [dependencies]
+blake3 = { workspace = true, optional = true }
+pos-core = { path = "../../crates/pos-core", optional = true }
+pos-crypto = { path = "../../crates/pos-crypto", optional = true }
+pos-owner-adapter = { path = "../../crates/pos-owner-adapter", optional = true }
 pos-owner-bridge = { path = "../../crates/pos-owner-bridge" }
+pos-owner-bridge-codec = { path = "../../crates/pos-owner-bridge-codec", optional = true }
+pos-owner-ctap = { path = "../../crates/pos-owner-ctap", optional = true }
+pos-store = { path = "../../crates/pos-store", optional = true }
+ulid = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, optional = true, features = ["termios"] }
 
 [target.'cfg(windows)'.dependencies]
 pos-owner-bridge-windows = { path = "../../crates/pos-owner-bridge-windows" }
 
+[dev-dependencies]
+blake3 = { workspace = true }
+pos-core = { path = "../../crates/pos-core" }
+pos-crypto = { path = "../../crates/pos-crypto" }
+pos-owner-adapter = { path = "../../crates/pos-owner-adapter", features = [
+  "test-support",
+] }
+pos-owner-bridge = { path = "../../crates/pos-owner-bridge", features = [
+  "test-support",
+] }
+pos-owner-bridge-codec = { path = "../../crates/pos-owner-bridge-codec" }
+pos-owner-ctap = { path = "../../crates/pos-owner-ctap", features = [
+  "test-support",
+] }
+pos-store = { path = "../../crates/pos-store", features = ["test-support"] }
+sha2 = { workspace = true }
+tempfile = "3"
+ulid = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["termios", "pty"] }
+
 [lints]
 workspace = true
+
+[[test]]
+name = "owner_commands_public"
+path = "tests/owner_commands_public.rs"
+required-features = ["test-support"]
