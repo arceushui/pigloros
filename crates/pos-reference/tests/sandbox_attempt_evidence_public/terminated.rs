@@ -19,15 +19,22 @@ use pos_reference::sandbox_provider_protocol::{
 
 use super::oracle::{
     bounds_raw_size, checks_envelope, edit, filled, integer, rejects_every_retyped_node,
-    rejects_malformed_encodings, set, text, unhex, unsigned, with, TestResult,
+    rejects_malformed_encodings, seal, set, text, unhex, unsigned, with, TestResult,
 };
 use super::vectors::{
-    KOE1_A, KOE1_A_DIGEST, KOE1_B_DIGEST, TME1_A, TME2_A, TME2_B, TME2_C, TME2_D, TME2_E, TME2_F,
-    TME2_G, TME2_H,
+    KOE1_A, KOE1_A_DIGEST, KOE1_B_DIGEST, TME2_A, TME2_B, TME2_C, TME2_D, TME2_E, TME2_F, TME2_G,
+    TME2_H,
 };
 
 pub(super) fn decode(bytes: &[u8]) -> Result<(), ProtocolError> {
     TerminationEvidence::from_canonical_cbor(bytes).map(|_| ())
+}
+
+fn legacy_tme1_shape() -> TestResult<Vec<u8>> {
+    let mut fields = unsigned(&unhex(TME2_A)?)?;
+    fields.truncate(fields.len() - 1);
+    fields[0] = text("TME1");
+    seal("TME1", fields)
 }
 
 const CGROUP: CgroupIdentity = CgroupIdentity {
@@ -201,7 +208,7 @@ fn tme2_binds_the_runtime_timeout_observations_in_ordinal_28() -> TestResult {
     assert_eq!(record.runtime_timeout(), Some(proof));
     assert_eq!(TerminationEvidence::from_canonical_cbor(&expected)?, record);
     assert_eq!(
-        TerminationEvidence::from_canonical_cbor(&unhex(TME1_A)?),
+        TerminationEvidence::from_canonical_cbor(&legacy_tme1_shape()?),
         Err(ProtocolError::InvalidEncoding)
     );
     assert_eq!(
@@ -541,7 +548,7 @@ fn every_field_present() -> TestResult<Vec<u8>> {
 #[test]
 fn tme2_vectors_decode_and_encode_byte_for_byte() -> TestResult {
     assert_eq!(
-        TerminationEvidence::from_canonical_cbor(&unhex(TME1_A)?),
+        TerminationEvidence::from_canonical_cbor(&legacy_tme1_shape()?),
         Err(ProtocolError::InvalidEncoding)
     );
     for (vector, fields) in [

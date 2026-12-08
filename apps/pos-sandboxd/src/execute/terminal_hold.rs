@@ -571,16 +571,14 @@ async fn kill_for_protocol_failure(
     end: Instant,
     signals: &WorkerSignals,
 ) -> MainProcessKill {
-    let kill_by = end.min(Instant::now() + control.call);
-    tokio::select! {
-        biased;
-        () = control.cancel.clone().requested() => MainProcessKill::NotRequested,
-        result = by(kill_by, control.manager.kill_main(control.unit.clone())) => {
-            let acknowledged = matches!(result, Ok(Ok(())));
-            signals.kill.send_replace(!acknowledged);
-            MainProcessKill::ProtocolFailure { acknowledged }
-        }
+    if control.cancel.is_requested() {
+        return MainProcessKill::NotRequested;
     }
+    let kill_by = end.min(Instant::now() + control.call);
+    let result = by(kill_by, control.manager.kill_main(control.unit.clone())).await;
+    let acknowledged = matches!(result, Ok(Ok(())));
+    signals.kill.send_replace(!acknowledged);
+    MainProcessKill::ProtocolFailure { acknowledged }
 }
 
 impl TerminalOwner<'_> {
@@ -658,7 +656,7 @@ impl TerminalOwner<'_> {
             biased;
             () = tokio::time::sleep_until(cutoff.into()) => HelperEvent::Deadline,
             () = raised(self.proxy_failed.clone()) => HelperEvent::ProxyFailed,
-            () = raised(self.kill_failed.clone()), if !stop_requested => HelperEvent::KillFailed,
+            () = raised(self.kill_failed.clone()) => HelperEvent::KillFailed,
             () = self.cancel.clone().requested(), if !stop_requested => HelperEvent::Cancel,
             () = poll_pending(&mut wait.pending_stop) => HelperEvent::StopFinished,
             helper = async {

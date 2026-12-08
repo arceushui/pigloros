@@ -270,51 +270,16 @@ impl RequestedConfiguration for String {
         pos_reference::sandbox_provider_protocol::SandboxProviderProtocolError,
     > {
         use pos_reference::sandbox_provider_protocol::{
-            DbusProperty, DbusValue, RequestedConfigurationEvidence,
-            RequestedConfigurationEvidenceFields, RequestedConfigurationStatus,
-            SandboxProviderProtocolError,
+            RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
+            RequestedConfigurationStatus, SandboxProviderProtocolError,
         };
         if self.is_empty() {
             return Err(SandboxProviderProtocolError::FieldOutOfBounds);
         }
-        let launcher = "/.pigloros/release-launcher";
-        let mut requested = vec![
-            DbusProperty {
-                name: "Type".to_owned(),
-                value: DbusValue::String("exec".to_owned()),
-            },
-            DbusProperty {
-                name: "KillSignal".to_owned(),
-                value: DbusValue::I32(9),
-            },
-            DbusProperty {
-                name: "ExecStopPost".to_owned(),
-                value: DbusValue::Commands(vec![(
-                    launcher.to_owned(),
-                    vec![launcher.to_owned(), "terminal-hold".to_owned()],
-                    true,
-                )]),
-            },
-            DbusProperty {
-                name: "RootDirectory".to_owned(),
-                value: DbusValue::String(format!("/attempts/{self}")),
-            },
-            DbusProperty {
-                name: "TimeoutStopUSec".to_owned(),
-                value: DbusValue::U64(60_000_000),
-            },
-            DbusProperty {
-                name: "SystemCallErrorNumber".to_owned(),
-                value: DbusValue::I32(1),
-            },
-        ];
-        crate::test_fixtures::sort_properties(&mut requested);
-        let mut readback = requested.clone();
-        readback.push(DbusProperty {
-            name: "RootImagePolicy".to_owned(),
-            value: DbusValue::String(Self::new()),
-        });
-        crate::test_fixtures::sort_properties(&mut readback);
+        let (requested, readback) = crate::test_fixtures::terminal_hold_rqe1_properties(
+            format!("/attempts/{self}"),
+            Self::new(),
+        );
         RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,

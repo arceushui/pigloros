@@ -218,7 +218,7 @@ struct Bound {
     elm1: [u8; 32],
     rqe1: [u8; 32],
     koe1: [u8; 32],
-    tme1: [u8; 32],
+    tme2: [u8; 32],
     ready: Option<[u8; 32]>,
 }
 
@@ -233,7 +233,7 @@ fn build(fixture: Fixture, plan: &Plan<'_>) -> TestResult<Built> {
     let mut fixture = fixture
         .rqe1(&[3], bytes(&agr1))?
         .koe1(&[3], bytes(&agr1))?
-        .tme1(&[3], bytes(&agr1))?;
+        .tme2(&[3], bytes(&agr1))?;
     fixture.grant.1 = agr1;
     let evidence = fixture.accepts()?;
     let (requested, observed, termination, _) = fixture.records()?;
@@ -242,7 +242,7 @@ fn build(fixture: Fixture, plan: &Plan<'_>) -> TestResult<Built> {
         elm1,
         rqe1: requested.digest(),
         koe1: observed.digest(),
-        tme1: termination.digest(),
+        tme2: termination.digest(),
         ready: fixture.ready.as_ref().map(|ready| ready.digest),
     };
     let released = termination.fields().progress == AttemptProgressCode::Released;
@@ -305,7 +305,7 @@ fn audit_chain(bound: &Bound, rls1: Option<[u8; 32]>, plan: &Plan<'_>) -> TestRe
         let authority: Vec<[u8; 32]> = match event {
             11 | 13 => vec![bound.agr1, ready?, bound.koe1],
             12 => vec![bound.agr1, ready?, rls1.ok_or("no ReleaseV1")?, bound.koe1],
-            _ => vec![bound.agr1, bound.elm1, bound.tme1],
+            _ => vec![bound.agr1, bound.elm1, bound.tme2],
         };
         let record = plan.signed(
             "SAU1",
@@ -364,7 +364,7 @@ fn receipt_record(
         bytes(&bound.rqe1),
         bytes(&bound.koe1),
         bytes(&NEGATIVE_PROBE),
-        bytes(&bound.tme1),
+        bytes(&bound.tme2),
         bytes(&sau1),
         text(RUNTIME_KEY),
     ];
@@ -511,8 +511,8 @@ fn rule_6_the_release_binds_koe1_and_exists_exactly_when_spr1_names_it() -> Test
     let failed = Fixture::released(TME2_A)?
         .koe1(&[4], integer(2))?
         .koe1(&[7], Value::Null)?
-        .tme1(&[21], Value::Null)?
-        .tme1(&[26], integer(2))?;
+        .tme2(&[21], Value::Null)?
+        .tme2(&[26], integer(2))?;
     build(failed, &Plan::new(&[11, 12, 2], 4))?
         .rejects("a ReleaseV1 binding a KOE1 whose observation failed");
 

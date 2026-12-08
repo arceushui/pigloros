@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidence, AttemptProgressCode, CancelSource, DbusProperty, DbusValue, LauncherReady,
-    LauncherReadyFields, RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
+    AttemptEvidence, AttemptProgressCode, CancelSource, LauncherReady, LauncherReadyFields,
+    RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
     RequestedConfigurationStatus, SandboxArchitecture, SandboxAuditRecord, SandboxExecutionMode,
     SandboxProviderProtocolError, SandboxProviderResult, SandboxTerminalOutcome, TerminalCode,
     TerminationEvidence, TransferRecord,
@@ -315,32 +315,10 @@ impl RequestedConfiguration for QualifiedStart {
         attempt_id: [u8; 16],
         agr1_digest: [u8; 32],
     ) -> Result<RequestedConfigurationEvidence, SandboxProviderProtocolError> {
-        let property = |name: &str, value| DbusProperty {
-            name: name.to_owned(),
-            value,
-        };
-        let launcher = "/.pigloros/release-launcher";
-        let mut requested = vec![
-            property("Type", DbusValue::String("exec".to_owned())),
-            property("KillSignal", DbusValue::I32(9)),
-            property(
-                "ExecStopPost",
-                DbusValue::Commands(vec![(
-                    launcher.to_owned(),
-                    vec![launcher.to_owned(), "terminal-hold".to_owned()],
-                    true,
-                )]),
-            ),
-            property("TimeoutStopUSec", DbusValue::U64(60_000_000)),
-            property("SystemCallErrorNumber", DbusValue::I32(1)),
-        ];
-        crate::test_fixtures::sort_properties(&mut requested);
-        let mut readback = requested.clone();
-        readback.push(property(
-            "RootImagePolicy",
-            DbusValue::String("root=verity".to_owned()),
-        ));
-        crate::test_fixtures::sort_properties(&mut readback);
+        let (requested, readback) = crate::test_fixtures::terminal_hold_rqe1_properties(
+            "/run/root".to_owned(),
+            "root=verity".to_owned(),
+        );
         RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
             attempt_id,
             agr1_digest,

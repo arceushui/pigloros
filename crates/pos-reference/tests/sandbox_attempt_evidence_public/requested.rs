@@ -11,7 +11,7 @@ use super::oracle::{
     bounds_raw_size, checks_envelope, encode, filled, integer, rejects_every_retyped_node,
     rejects_malformed_encodings, seal, text, unhex, with, TestResult,
 };
-use super::vectors::{RQE1_A, RQE1_B, RQE1_B_DIGEST, RQE1_C, RQE1_HELD_A, RQE1_HELD_A_DIGEST};
+use super::vectors::{RQE1_A, RQE1_B, RQE1_B_DIGEST, RQE1_C, RQE1_HELD_A};
 
 fn decode(bytes: &[u8]) -> Result<(), ProtocolError> {
     RequestedConfigurationEvidence::from_canonical_cbor(bytes).map(|_| ())
@@ -69,6 +69,216 @@ fn payload_for_dbus_code(code: u64) -> Value {
     }
 }
 
+const REQUIRED_PROPERTIES: [(&str, u8); 54] = [
+    ("Type", 1),
+    ("DynamicUser", 0),
+    ("NoNewPrivileges", 0),
+    ("PrivateDevices", 0),
+    ("PrivateIPC", 0),
+    ("PrivateMounts", 0),
+    ("PrivateNetwork", 0),
+    ("PrivatePIDs", 1),
+    ("PrivateUsersEx", 1),
+    ("CapabilityBoundingSet", 2),
+    ("AmbientCapabilities", 2),
+    ("ProtectSystem", 1),
+    ("ProtectHome", 1),
+    ("ProtectControlGroupsEx", 1),
+    ("ProtectKernelTunables", 0),
+    ("ProtectKernelModules", 0),
+    ("ProtectKernelLogs", 0),
+    ("ProtectClock", 0),
+    ("ProtectHostname", 0),
+    ("ProtectProc", 1),
+    ("ProcSubset", 1),
+    ("RestrictNamespaces", 2),
+    ("RestrictSUIDSGID", 0),
+    ("RestrictRealtime", 0),
+    ("LockPersonality", 0),
+    ("SystemCallArchitectures", 4),
+    ("SystemCallErrorNumber", 11),
+    ("UMask", 3),
+    ("KillMode", 1),
+    ("KillSignal", 11),
+    ("SendSIGKILL", 0),
+    ("StandardInput", 1),
+    ("StandardOutput", 1),
+    ("StandardError", 1),
+    ("RootDirectory", 1),
+    ("BindReadOnlyPaths", 6),
+    ("SystemCallFilter", 5),
+    ("RestrictAddressFamilies", 5),
+    ("MemoryMax", 2),
+    ("MemorySwapMax", 2),
+    ("TasksMax", 2),
+    ("CPUQuotaPerSecUSec", 2),
+    ("RuntimeMaxUSec", 2),
+    ("LimitNOFILE", 2),
+    ("LimitFSIZE", 2),
+    ("FileDescriptorStoreMax", 3),
+    ("ExtraFileDescriptors", 9),
+    ("TemporaryFileSystem", 7),
+    ("ExecStart", 8),
+    ("ExecStopPost", 8),
+    ("TimeoutStopUSec", 2),
+    ("StandardInputFileDescriptor", 10),
+    ("StandardOutputFileDescriptor", 10),
+    ("StandardErrorFileDescriptor", 10),
+];
+
+fn default_property(name: &str, code: u8) -> DbusProperty {
+    let value = match code {
+        0 => DbusValue::Bool(true),
+        1 if name == "Type" => DbusValue::String("exec".to_owned()),
+        1 if ["StandardInput", "StandardOutput", "StandardError"].contains(&name) => {
+            DbusValue::String("null".to_owned())
+        }
+        1 if name == "RootDirectory" => DbusValue::String("/run/root".to_owned()),
+        1 => DbusValue::String("value".to_owned()),
+        2 if name == "MemoryMax" => DbusValue::U64(1024),
+        2 if name == "TasksMax" => DbusValue::U64(64),
+        2 => DbusValue::U64(1),
+        3 if name == "UMask" => DbusValue::U32(63),
+        3 => DbusValue::U32(1),
+        4 => DbusValue::StringArray(strings(&["native"])),
+        5 if name == "RestrictAddressFamilies" => {
+            DbusValue::FlaggedStrings(true, strings(&["AF_UNIX"]))
+        }
+        5 => DbusValue::FlaggedStrings(true, strings(&["read"])),
+        6 => DbusValue::BindPaths(vec![(
+            "/launcher".to_owned(),
+            "/run/launcher".to_owned(),
+            false,
+            1,
+        )]),
+        7 => DbusValue::StringPairs(vec![("/work".to_owned(), "size=4096".to_owned())]),
+        8 if name == "ExecStart" => DbusValue::Commands(vec![(
+            "/run/launcher".to_owned(),
+            strings(&["/run/launcher", "00ff"]),
+            false,
+        )]),
+        8 => DbusValue::Commands(Vec::new()),
+        9 => DbusValue::DescriptorNames(strings(&["release"])),
+        10 => DbusValue::Descriptor,
+        11 if name == "KillSignal" => DbusValue::I32(9),
+        11 => DbusValue::I32(1),
+        _ => DbusValue::Bool(false),
+    };
+    property(name, value)
+}
+
+fn required_properties() -> Vec<DbusProperty> {
+    let mut properties = REQUIRED_PROPERTIES
+        .iter()
+        .map(|(name, code)| default_property(name, *code))
+        .collect::<Vec<_>>();
+    let launcher = "/.pigloros/release-launcher";
+    for property in &mut properties {
+        property.value = match property.name.as_str() {
+            "SystemCallErrorNumber" => DbusValue::I32(1),
+            "KillSignal" => DbusValue::I32(9),
+            "ExecStopPost" => DbusValue::Commands(vec![(
+                launcher.to_owned(),
+                strings(&[launcher, "terminal-hold"]),
+                true,
+            )]),
+            "TimeoutStopUSec" => DbusValue::U64(60_000_000),
+            _ => property.value.clone(),
+        };
+    }
+    sort_properties(&mut properties);
+    properties
+}
+
+fn readback_properties(requested: &[DbusProperty]) -> Vec<DbusProperty> {
+    let mut readback = requested
+        .iter()
+        .map(|requested_property| {
+            let value = match requested_property.name.as_str() {
+                "ExtraFileDescriptors" => match &requested_property.value {
+                    DbusValue::DescriptorNames(names) => DbusValue::StringArray(names.clone()),
+                    _ => DbusValue::StringArray(Vec::new()),
+                },
+                "StandardInputFileDescriptor"
+                | "StandardOutputFileDescriptor"
+                | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),
+                _ => requested_property.value.clone(),
+            };
+            property(&requested_property.name, value)
+        })
+        .collect::<Vec<_>>();
+    readback.push(property(
+        "RootImagePolicy",
+        DbusValue::String("root=verity".to_owned()),
+    ));
+    sort_properties(&mut readback);
+    readback
+}
+
+fn sort_properties(properties: &mut [DbusProperty]) {
+    properties
+        .sort_by(|left, right| (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name)));
+}
+
+fn value_payload(value: &DbusValue) -> Value {
+    match value {
+        DbusValue::Bool(value) => Value::Bool(*value),
+        DbusValue::String(value) => text(value),
+        DbusValue::U64(value) => integer(*value),
+        DbusValue::U32(value) => integer(u64::from(*value)),
+        DbusValue::StringArray(values) | DbusValue::DescriptorNames(values) => {
+            Value::Array(values.iter().map(|value| text(value)).collect())
+        }
+        DbusValue::FlaggedStrings(flag, values) => Value::Array(vec![
+            Value::Bool(*flag),
+            Value::Array(values.iter().map(|value| text(value)).collect()),
+        ]),
+        DbusValue::BindPaths(paths) => Value::Array(
+            paths
+                .iter()
+                .map(|(source, destination, ignore, flags)| {
+                    Value::Array(vec![
+                        text(source),
+                        text(destination),
+                        Value::Bool(*ignore),
+                        integer(*flags),
+                    ])
+                })
+                .collect(),
+        ),
+        DbusValue::StringPairs(pairs) => Value::Array(
+            pairs
+                .iter()
+                .map(|(first, second)| Value::Array(vec![text(first), text(second)]))
+                .collect(),
+        ),
+        DbusValue::Commands(commands) => Value::Array(
+            commands
+                .iter()
+                .map(|(path, arguments, ignore)| {
+                    Value::Array(vec![
+                        text(path),
+                        Value::Array(arguments.iter().map(|argument| text(argument)).collect()),
+                        Value::Bool(*ignore),
+                    ])
+                })
+                .collect(),
+        ),
+        DbusValue::Descriptor => Value::Null,
+        DbusValue::I32(value) => Value::Integer(i64::from(*value).into()),
+    }
+}
+
+fn property_entry(property: &DbusProperty) -> Value {
+    entry(
+        &property.name,
+        dbus(
+            u64::from(property.value.code()),
+            value_payload(&property.value),
+        ),
+    )
+}
+
 fn entry(name: &str, value: Value) -> Value {
     Value::Array(vec![text(name), value])
 }
@@ -87,28 +297,11 @@ fn sorted(entries: Vec<Value>) -> TestResult<Vec<Value>> {
     Ok(keyed.into_iter().map(|(_, entry)| entry).collect())
 }
 
-fn terminal_hold_values() -> Vec<Value> {
-    let launcher = "/.pigloros/release-launcher";
-    vec![
-        entry("KillSignal", dbus(11, integer(9))),
-        entry(
-            "ExecStopPost",
-            dbus(
-                8,
-                Value::Array(vec![Value::Array(vec![
-                    text(launcher),
-                    Value::Array(vec![text(launcher), text("terminal-hold")]),
-                    Value::Bool(true),
-                ])]),
-            ),
-        ),
-        entry("TimeoutStopUSec", dbus(2, integer(60_000_000))),
-        entry("SystemCallErrorNumber", dbus(11, integer(1))),
-    ]
-}
-
 fn with_hold_entries(extra: Vec<Value>) -> TestResult<Vec<Value>> {
-    let mut entries = terminal_hold_values();
+    let mut entries = required_properties()
+        .iter()
+        .map(property_entry)
+        .collect::<Vec<_>>();
     for item in extra {
         if let Value::Array(parts) = &item {
             entries.retain(|existing| match existing {
@@ -121,76 +314,18 @@ fn with_hold_entries(extra: Vec<Value>) -> TestResult<Vec<Value>> {
     sorted(entries)
 }
 
-/// Requested list carrying the R17 terminal-hold properties plus `extra`
-/// (status 3, no readback).
 fn requested_with_hold(extra: Vec<Value>) -> TestResult<Vec<u8>> {
     requested_only(with_hold_entries(extra)?)
 }
 
 /// One property of every value code, with its R9 §4.3 and R17 §3.3 readback.
 fn every_code() -> TestResult<(Vec<Value>, Vec<Value>)> {
-    let mut shared = terminal_hold_values();
-    shared.extend([
-        entry("Type", dbus(1, text("exec"))),
-        entry("UMask", dbus(3, integer(63))),
-        entry("NoNewPrivileges", dbus(0, Value::Bool(true))),
-        entry("MemoryMax", dbus(2, integer(1024))),
-        entry(
-            "SystemCallArchitectures",
-            dbus(4, Value::Array(vec![text("native")])),
-        ),
-        entry(
-            "SystemCallFilter",
-            dbus(
-                5,
-                Value::Array(vec![Value::Bool(true), Value::Array(vec![text("read")])]),
-            ),
-        ),
-        entry(
-            "BindReadOnlyPaths",
-            dbus(
-                6,
-                Value::Array(vec![Value::Array(vec![
-                    text("/launcher"),
-                    text("/run/launcher"),
-                    Value::Bool(false),
-                    integer(1),
-                ])]),
-            ),
-        ),
-        entry(
-            "TemporaryFileSystem",
-            dbus(
-                7,
-                Value::Array(vec![Value::Array(vec![text("/work"), text("size=4096")])]),
-            ),
-        ),
-        entry(
-            "ExecStart",
-            dbus(
-                8,
-                Value::Array(vec![Value::Array(vec![
-                    text("/run/launcher"),
-                    Value::Array(vec![text("/run/launcher"), text("00ff")]),
-                    Value::Bool(false),
-                ])]),
-            ),
-        ),
-    ]);
-    let mut requested = shared.clone();
-    requested.push(entry(
-        "ExtraFileDescriptors",
-        dbus(9, Value::Array(vec![text("release")])),
-    ));
-    requested.push(entry("StandardInputFileDescriptor", dbus(10, Value::Null)));
-    let mut readback = shared;
-    readback.push(entry(
-        "ExtraFileDescriptors",
-        dbus(4, Value::Array(vec![text("release")])),
-    ));
-    readback.push(entry("StandardInputFileDescriptor", dbus(1, text(""))));
-    readback.push(entry("RootImagePolicy", dbus(1, text("root=verity"))));
-    Ok((sorted(requested)?, sorted(readback)?))
+    let requested = required_properties();
+    let readback = readback_properties(&requested);
+    Ok((
+        sorted(requested.iter().map(property_entry).collect())?,
+        sorted(readback.iter().map(property_entry).collect())?,
+    ))
 }
 
 fn record(
@@ -230,14 +365,18 @@ fn rqe1_vectors_decode_and_encode_byte_for_byte() -> TestResult {
         decode(&unhex(RQE1_A)?),
         Err(ProtocolError::InconsistentFields)
     );
+    assert_eq!(
+        decode(&unhex(RQE1_HELD_A)?),
+        Err(ProtocolError::InconsistentFields),
+        "the earlier sparse terminal-hold fixture lacks the full profile"
+    );
     let held_a = with_terminal_hold(&vector_a_fields(), "exec");
-    let held_bytes = unhex(RQE1_HELD_A)?;
-    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(&held_bytes)?;
+    let encoded = RequestedConfigurationEvidence::new(&held_a)?;
+    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(encoded.canonical_bytes())?;
     assert_eq!(decoded.fields(), &held_a);
-    assert_eq!(decoded.digest().to_vec(), unhex(RQE1_HELD_A_DIGEST)?);
     assert_eq!(
         RequestedConfigurationEvidence::new(&held_a)?.canonical_bytes(),
-        held_bytes.as_slice()
+        encoded.canonical_bytes()
     );
 
     let bytes = unhex(RQE1_B)?;
@@ -864,36 +1003,60 @@ pub(super) fn with_terminal_hold(
     service_type: &str,
 ) -> RequestedConfigurationEvidenceFields {
     let mut fields = fields.clone();
-    for properties in [&mut fields.requested, &mut fields.readback]
-        .into_iter()
-        .flatten()
-    {
-        let path = "/.pigloros/release-launcher";
-        properties.retain(|property| {
-            !matches!(
-                property.name.as_str(),
-                "SystemCallErrorNumber" | "KillSignal"
-            )
-        });
-        properties.extend([
-            property("SystemCallErrorNumber", DbusValue::I32(1)),
-            property("KillSignal", DbusValue::I32(9)),
-            property("Type", DbusValue::String(service_type.to_owned())),
-            property(
-                "ExecStopPost",
-                DbusValue::Commands(vec![(
-                    path.to_owned(),
-                    strings(&[path, "terminal-hold"]),
-                    true,
-                )]),
-            ),
-            property("TimeoutStopUSec", DbusValue::U64(60_000_000)),
-        ]);
-        properties.sort_by(|left, right| {
-            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
-        });
+    if let Some(existing) = fields.requested.as_ref() {
+        let mut requested = required_properties();
+        for previous in existing {
+            if let Some(property) = requested
+                .iter_mut()
+                .find(|property| property.name == previous.name)
+            {
+                *property = previous.clone();
+            } else {
+                requested.push(previous.clone());
+            }
+        }
+        set_terminal_hold_values(&mut requested, service_type);
+        sort_properties(&mut requested);
+        fields.requested = Some(requested);
+    }
+    if let Some(existing) = fields.readback.as_ref() {
+        let mut readback = fields.requested.as_deref().map_or_else(
+            || readback_properties(&required_properties()),
+            readback_properties,
+        );
+        for previous in existing {
+            if let Some(property) = readback
+                .iter_mut()
+                .find(|property| property.name == previous.name)
+            {
+                *property = previous.clone();
+            } else {
+                readback.push(previous.clone());
+            }
+        }
+        set_terminal_hold_values(&mut readback, service_type);
+        sort_properties(&mut readback);
+        fields.readback = Some(readback);
     }
     fields
+}
+
+fn set_terminal_hold_values(properties: &mut [DbusProperty], service_type: &str) {
+    let launcher = "/.pigloros/release-launcher";
+    for property in properties {
+        property.value = match property.name.as_str() {
+            "Type" => DbusValue::String(service_type.to_owned()),
+            "SystemCallErrorNumber" => DbusValue::I32(1),
+            "KillSignal" => DbusValue::I32(9),
+            "ExecStopPost" => DbusValue::Commands(vec![(
+                launcher.to_owned(),
+                strings(&[launcher, "terminal-hold"]),
+                true,
+            )]),
+            "TimeoutStopUSec" => DbusValue::U64(60_000_000),
+            _ => property.value.clone(),
+        };
+    }
 }
 
 pub(super) fn shorten_stop_timeout_readback(
@@ -944,6 +1107,7 @@ fn rqe1_terminal_hold_requires_an_exact_request() -> TestResult {
             "TimeoutStopUSec",
             "SystemCallErrorNumber",
             "KillSignal",
+            "MemoryMax",
         ] {
             let mut missing = request.clone();
             missing

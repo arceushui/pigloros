@@ -81,7 +81,7 @@ fn attempt_evidence_requires_verified_configuration_at_release() -> TestResult {
                 _ => {}
             }
             if progress == 2 && status != Status::Verified {
-                fixture.tme1 = with(&fixture.tme1, &[26], integer(10))?;
+                fixture.tme2 = with(&fixture.tme2, &[26], integer(10))?;
             }
             let requested = RequestedConfigurationEvidence::new(&fields)?;
             fixture.rqe1 = requested.canonical_bytes().to_vec();
@@ -180,7 +180,7 @@ pub(super) fn elm1_digest(limits: &[SandboxLimit]) -> TestResult<[u8; 32]> {
 pub(super) struct Fixture {
     rqe1: Vec<u8>,
     koe1: Vec<u8>,
-    tme1: Vec<u8>,
+    tme2: Vec<u8>,
     previous: Option<Vec<u8>>,
     pub(super) ready: Option<LauncherReady>,
     pub(super) limits: Vec<SandboxLimit>,
@@ -194,8 +194,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    /// Terminal-hold RQE1 and KOE1-A, bound to a real `ReadyV1`, with `tme1`.
-    fn observed(tme1: Vec<u8>) -> TestResult<Self> {
+    fn observed(tme2: Vec<u8>) -> TestResult<Self> {
         let ready = LauncherReady::new(ready_fields())?;
         let rqe1 =
             RequestedConfigurationEvidence::new(&with_terminal_hold(&vector_a_fields(), "exec"))?
@@ -205,7 +204,7 @@ impl Fixture {
         let mut fixture = Self {
             rqe1,
             koe1,
-            tme1,
+            tme2,
             previous: None,
             ready: Some(ready),
             limits: limits(OUTPUT_LIMIT, WORK_LIMIT, 1, 0),
@@ -240,9 +239,8 @@ impl Fixture {
         Self::unstarted(at_progress(0)?)
     }
 
-    /// RQE1-B, KOE1-B and the progress-0 `tme1`.
-    fn unstarted(tme1: Vec<u8>) -> TestResult<Self> {
-        let mut fixture = Self::observed(tme1)?;
+    fn unstarted(tme2: Vec<u8>) -> TestResult<Self> {
+        let mut fixture = Self::observed(tme2)?;
         fixture.rqe1 = unhex(RQE1_B)?;
         fixture.koe1 = unhex(KOE1_B)?;
         fixture.ready = None;
@@ -258,7 +256,7 @@ impl Fixture {
             Value::Bytes(wrapped_digest(&self.rqe1)?.to_vec()),
         )?;
         let elm1 = elm1_digest(&self.limits)?;
-        self.tme1 = edit(&self.tme1, |fields| {
+        self.tme2 = edit(&self.tme2, |fields| {
             fields[4] = Value::Bytes(elm1.to_vec());
             fields[5] = Value::Bytes(wrapped_digest(&self.koe1)?.to_vec());
             Ok(())
@@ -281,8 +279,8 @@ impl Fixture {
         self.rebind().map(|()| self)
     }
 
-    pub(super) fn tme1(mut self, path: &[usize], value: Value) -> TestResult<Self> {
-        self.tme1 = with(&self.tme1, path, value)?;
+    pub(super) fn tme2(mut self, path: &[usize], value: Value) -> TestResult<Self> {
+        self.tme2 = with(&self.tme2, path, value)?;
         Ok(self)
     }
 
@@ -290,7 +288,7 @@ impl Fixture {
         Ok((
             RequestedConfigurationEvidence::from_canonical_cbor(&self.rqe1)?,
             KernelObservationEvidence::from_canonical_cbor(&self.koe1)?,
-            TerminationEvidence::from_canonical_cbor(&self.tme1)?,
+            TerminationEvidence::from_canonical_cbor(&self.tme2)?,
             self.previous
                 .as_deref()
                 .map(TerminationEvidence::from_canonical_cbor)
@@ -439,21 +437,21 @@ fn rule_5_one_attempt_and_grant_throughout() -> TestResult {
         .koe1(&[3], digest.clone())?
         .rejects("KOE1 grant")?;
     Fixture::released(TME2_A)?
-        .tme1(&[2], attempt)?
+        .tme2(&[2], attempt)?
         .rejects("TME1 attempt")?;
     Fixture::released(TME2_A)?
-        .tme1(&[3], digest.clone())?
+        .tme2(&[3], digest.clone())?
         .rejects("TME1 grant")?;
     Fixture::released(TME2_A)?
-        .tme1(&[4], digest.clone())?
+        .tme2(&[4], digest.clone())?
         .rejects("TME1 ELM1")?;
     Fixture::released(TME2_A)?
-        .tme1(&[5], digest.clone())?
+        .tme2(&[5], digest.clone())?
         .rejects("TME1 KOE1")?;
     let mut unbound = Fixture::released(TME2_A)?;
     unbound.koe1 = with(&unbound.koe1, &[6], digest)?;
-    unbound.tme1 = with(
-        &unbound.tme1,
+    unbound.tme2 = with(
+        &unbound.tme2,
         &[5],
         Value::Bytes(wrapped_digest(&unbound.koe1)?.to_vec()),
     )?;
@@ -466,7 +464,7 @@ fn rule_6_rqe1_is_not_requested_exactly_at_progress_0() -> TestResult {
     requested.rqe1 = Fixture::released(TME2_A)?.rqe1;
     requested.rebind()?;
     requested.rejects("verified RQE1 at progress 0")?;
-    let mut unrequested = Fixture::released(TME2_A)?.tme1(&[26], integer(2))?;
+    let mut unrequested = Fixture::released(TME2_A)?.tme2(&[26], integer(2))?;
     unrequested.rqe1 = unhex(RQE1_B)?;
     unrequested.rebind()?;
     unrequested.rejects("unrequested RQE1 at progress 2")
@@ -494,8 +492,8 @@ fn rule_4_koe1_binds_the_accepted_ready_v1() -> TestResult {
     let failed = Fixture::released(TME2_A)?
         .koe1(&[4], integer(2))?
         .koe1(&[7], Value::Null)?
-        .tme1(&[21], Value::Null)?
-        .tme1(&[26], integer(2))?;
+        .tme2(&[21], Value::Null)?
+        .tme2(&[26], integer(2))?;
     let (requested, observed, termination, _) = failed.records()?;
     failed.accepts()?;
     let classification = termination.facts(&requested, &observed).classify();
@@ -570,7 +568,7 @@ fn work(limit: u64, capacity: u64) -> TestResult<Fixture> {
     Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, limit, 1, 0))?
         .koe1(&[7, 11, 1], integer(capacity))?
-        .tme1(&[21, 1], integer(capacity))
+        .tme2(&[21, 1], integer(capacity))
 }
 
 #[test]
@@ -598,12 +596,12 @@ fn rule_4_work_capacity_is_exactly_the_limit_rounded_up_to_a_block() -> TestResu
     work(u64::MAX - 1, u64::MAX)?.rejects("a rounding that overflows")?;
     let unobserved = Fixture::released(TME2_A)?
         .koe1(&[7, 11], Value::Null)?
-        .tme1(&[26], integer(2))?;
+        .tme2(&[26], integer(2))?;
     unobserved.rejects("no KOE1 work with a nonzero limit")?;
     let none = Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, 0, 1, 0))?
         .koe1(&[7, 11], Value::Null)?
-        .tme1(&[21], Value::Null)?;
+        .tme2(&[21], Value::Null)?;
     none.accepts().map(|_| ())
 }
 
@@ -614,11 +612,11 @@ fn rule_2_local_network_and_work_after_follow_mode_and_elm1() -> TestResult {
         .local(KOE1_C, Vec::new())?
         .rejects("Local released without a proxy session")?;
     Fixture::released(TME2_A)?
-        .tme1(&[19], network.clone())?
+        .tme2(&[19], network.clone())?
         .local(KOE1_C, Vec::new())?
         .accepts()?;
     Fixture::released(TME2_A)?
-        .tme1(&[19], network.clone())?
+        .tme2(&[19], network.clone())?
         .rejects("air-gapped with a proxy session")?;
 
     Fixture::observed(at_progress(1)?)?
@@ -633,10 +631,10 @@ fn rule_2_local_network_and_work_after_follow_mode_and_elm1() -> TestResult {
     let unlimited = Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, 0, 1, 0))?
         .koe1(&[7, 11], Value::Null)?
-        .tme1(&[26], integer(2))?;
+        .tme2(&[26], integer(2))?;
     unlimited.rejects("work-after without a /work limit")?;
     Fixture::observed(at_progress(1)?)?
-        .tme1(&[21], Value::Null)?
+        .tme2(&[21], Value::Null)?
         .rejects("a null work-after recorded as anything but code 2")?;
     let unbound = edit(&at_progress(1)?, |fields| {
         for index in [9, 10, 11, 21] {
@@ -656,10 +654,10 @@ fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
     };
     ledger(OUTPUT_LIMIT, 0, 0)?.rejects("live attempts above ELM1 13")?;
     ledger(OUTPUT_LIMIT, 1, 0)?
-        .tme1(&[20, 1], integer(1))?
+        .tme2(&[20, 1], integer(1))?
         .rejects("incomplete inputs above ELM1 14")?;
     ledger(OUTPUT_LIMIT, 1, 1)?
-        .tme1(&[20, 1], integer(1))?
+        .tme2(&[20, 1], integer(1))?
         .accepts()?;
     let ceiling = Value::Array(vec![
         integer(OUTPUT_LIMIT),
@@ -667,12 +665,12 @@ fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
         Value::Bool(false),
     ]);
     ledger(OUTPUT_LIMIT, 1, 0)?
-        .tme1(&[17], ceiling.clone())?
-        .tme1(&[26], integer(7))?
+        .tme2(&[17], ceiling.clone())?
+        .tme2(&[26], integer(7))?
         .accepts()?;
     ledger(OUTPUT_LIMIT + 1, 1, 0)?
-        .tme1(&[17], ceiling)?
-        .tme1(&[26], integer(7))?
+        .tme2(&[17], ceiling)?
+        .tme2(&[26], integer(7))?
         .rejects("ceiling reached below ELM1 8")?;
     // Exactly ELM1[8] framed bytes, then end of stream, is Completed.
     ledger(OUTPUT_LIMIT, 1, 0)?.accepts()?;
@@ -697,13 +695,13 @@ fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
 #[test]
 fn rule_7_contradiction_and_terminal_code_are_recomputed() -> TestResult {
     Fixture::released(TME2_A)?
-        .tme1(&[26], integer(8))?
+        .tme2(&[26], integer(8))?
         .rejects("Completed recorded as a crash")?;
     Fixture::released(TME2_A)?
-        .tme1(&[12], integer(0))?
+        .tme2(&[12], integer(0))?
         .rejects("a contradiction that does not hold")?;
     Fixture::released(TME2_B)?
-        .tme1(&[12], Value::Null)?
+        .tme2(&[12], Value::Null)?
         .rejects("an omitted contradiction")
 }
 
@@ -729,8 +727,8 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
     let first = Fixture::released(TME2_A)?;
     let successor = |change: &dyn Fn(&mut Vec<Value>) -> TestResult| -> TestResult<Fixture> {
         let mut fixture = Fixture::released(TME2_A)?;
-        fixture.tme1 = edit(&successor_of(&first.tme1)?, |fields| change(fields))?;
-        fixture.previous = Some(first.tme1.clone());
+        fixture.tme2 = edit(&successor_of(&first.tme2)?, |fields| change(fields))?;
+        fixture.previous = Some(first.tme2.clone());
         Ok(fixture)
     };
     successor(&|_| Ok(()))?.accepts()?;
@@ -738,10 +736,10 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
     orphan.previous = None;
     orphan.rejects("a successor without its predecessor")?;
     let mut first_with_previous = Fixture::released(TME2_A)?;
-    first_with_previous.previous = Some(first.tme1.clone());
+    first_with_previous.previous = Some(first.tme2.clone());
     first_with_previous.rejects("a first TME1 given a predecessor")?;
     let mut wrong = successor(&|_| Ok(()))?;
-    wrong.previous = Some(Fixture::released(TME2_C)?.tme1);
+    wrong.previous = Some(Fixture::released(TME2_C)?.tme2);
     wrong.rejects("another predecessor")?;
     successor(&|fields| set(fields, &[22], integer(1_005_000_000_001)))?
         .rejects("a changed field")?;
@@ -758,15 +756,15 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
     })?
     .rejects("no output transfer")?;
 
-    let second = successor_of(&successor(&|_| Ok(()))?.tme1)?;
+    let second = successor_of(&successor(&|_| Ok(()))?.tme2)?;
     let mut chained = Fixture::released(TME2_A)?;
-    chained.previous = Some(successor(&|_| Ok(()))?.tme1);
-    chained.tme1 = second;
+    chained.previous = Some(successor(&|_| Ok(()))?.tme2);
+    chained.tme2 = second;
     chained.rejects("a successor of a successor")?;
 
     // R9 §4.7: the output transfer is "now present", so a predecessor had
     // none.
-    let transferred = Fixture::released(TME2_A)?.tme1(
+    let transferred = Fixture::released(TME2_A)?.tme2(
         &[18],
         Value::Array(vec![
             integer(1_001_000_000_000),
@@ -779,8 +777,8 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
     )?;
     transferred.accepts()?;
     let mut after_transfer = Fixture::released(TME2_A)?;
-    after_transfer.tme1 = successor_of(&transferred.tme1)?;
-    after_transfer.previous = Some(transferred.tme1);
+    after_transfer.tme2 = successor_of(&transferred.tme2)?;
+    after_transfer.previous = Some(transferred.tme2);
     after_transfer.rejects("a predecessor whose output transfer had started")
 }
 
@@ -884,11 +882,11 @@ fn rules_5_and_6_spr1_binds_the_records() -> TestResult {
 fn r10_rule_7_the_feed_and_launch_failures_select_their_codes() -> TestResult {
     // A released attempt without `adapter-input` lacks evidence: code 2.
     Fixture::released(TME2_A)?
-        .tme1(&[27], Value::Null)?
-        .tme1(&[26], integer(2))?
+        .tme2(&[27], Value::Null)?
+        .tme2(&[26], integer(2))?
         .accepts()?;
     Fixture::released(TME2_A)?
-        .tme1(&[27], Value::Null)?
+        .tme2(&[27], Value::Null)?
         .rejects("Completed without the stdin feed")?;
     // A closed ledger quarantines (code 2); a channel failure is code 9.
     for (failure, code) in [(5, 2), (4, 9)] {
@@ -901,7 +899,7 @@ fn r10_rule_7_the_feed_and_launch_failures_select_their_codes() -> TestResult {
             .rejects(&format!("launch failure {failure} as code 10"))?;
     }
     Fixture::released(TME2_E)?
-        .tme1(&[26], Value::Null)?
+        .tme2(&[26], Value::Null)?
         .rejects("an incomplete feed recorded as Completed")
 }
 
@@ -920,8 +918,8 @@ fn rule_2_work_after_follows_a_status_0_koe1() -> TestResult {
     // Status 0 with a null `work-after`: missing evidence, code 2 and
     // quarantine; the D5 `/work` identity check is skipped.
     let unread = Fixture::released(TME2_A)?
-        .tme1(&[21], Value::Null)?
-        .tme1(&[26], integer(2))?;
+        .tme2(&[21], Value::Null)?
+        .tme2(&[26], integer(2))?;
     let (requested, observed, termination, _) = unread.records()?;
     unread.accepts()?;
     let classification = termination.facts(&requested, &observed).classify();
@@ -967,7 +965,7 @@ fn rule_2_work_after_follows_a_status_0_koe1() -> TestResult {
     Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, 0, 1, 0))?
         .koe1(&[7, 11], Value::Null)?
-        .tme1(&[26], integer(2))?
+        .tme2(&[26], integer(2))?
         .rejects("work-after without a /work limit")
 }
 
@@ -975,7 +973,7 @@ fn rule_2_work_after_follows_a_status_0_koe1() -> TestResult {
 fn local_released(koe1: &str, endpoints: Vec<SocketAddr>) -> TestResult<Fixture> {
     let network = Value::Array(vec![Value::Null, Value::Bool(false)]);
     Fixture::released(TME2_A)?
-        .tme1(&[19], network)?
+        .tme2(&[19], network)?
         .local(koe1, endpoints)
 }
 

@@ -254,6 +254,7 @@ def malformed_report_rows() -> list[list[str]]:
         good + ["mystery\t1"],
         good + ["ready1\tmaybe"],
         good + ["rqe1\tNOT"],
+        good + [f"tme1\t{AGR1}"],
         good + ["raw\tagr1\tab"],
         good + ["raw\tsau1\tx\t" + AGR1],
         good + ["output\t-1\t" + AGR1],

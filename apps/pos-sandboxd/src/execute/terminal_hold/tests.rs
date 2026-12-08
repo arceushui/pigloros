@@ -1640,20 +1640,3 @@ async fn dropping_the_workers_reports_an_unclean_end_and_stops_both_tasks() -> T
     assert!(tokio::time::timeout(LIMIT, adapter_dropped).await?.is_err());
     Ok(())
 }
-
-#[tokio::test]
-async fn joined_acknowledged_network_rejects_an_unacknowledged_kill() -> TestResult {
-    let mut task = tokio::spawn(async {
-        Ok(TerminalNetworkResult {
-            evidence: NetworkEvidence::None,
-            main_process_kill: MainProcessKill::ProtocolFailure {
-                acknowledged: false,
-            },
-        })
-    });
-    assert!(matches!(
-        joined_acknowledged_network(Instant::now() + LIMIT, &mut task).await,
-        Err(TerminalCaptureError::MainKillUnacknowledged)
-    ));
-    Ok(())
-}

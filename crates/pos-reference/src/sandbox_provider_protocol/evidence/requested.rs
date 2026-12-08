@@ -52,6 +52,62 @@ const STDIO_DESCRIPTORS: [&str; 3] = [
 const STDIO_ENUMS: [&str; 3] = ["StandardInput", "StandardOutput", "StandardError"];
 /// The R10 §4.3 verified value of a stdio enum.
 const STDIO_ENUM_VALUE: &str = "null";
+const TERMINAL_HOLD_REQUESTED_PROPERTIES: [&str; 54] = [
+    "Type",
+    "DynamicUser",
+    "NoNewPrivileges",
+    "PrivateDevices",
+    "PrivateIPC",
+    "PrivateMounts",
+    "PrivateNetwork",
+    "PrivatePIDs",
+    "PrivateUsersEx",
+    "CapabilityBoundingSet",
+    "AmbientCapabilities",
+    "ProtectSystem",
+    "ProtectHome",
+    "ProtectControlGroupsEx",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectKernelLogs",
+    "ProtectClock",
+    "ProtectHostname",
+    "ProtectProc",
+    "ProcSubset",
+    "RestrictNamespaces",
+    "RestrictSUIDSGID",
+    "RestrictRealtime",
+    "LockPersonality",
+    "SystemCallArchitectures",
+    "SystemCallErrorNumber",
+    "UMask",
+    "KillMode",
+    "KillSignal",
+    "SendSIGKILL",
+    "StandardInput",
+    "StandardOutput",
+    "StandardError",
+    "RootDirectory",
+    "BindReadOnlyPaths",
+    "SystemCallFilter",
+    "RestrictAddressFamilies",
+    "MemoryMax",
+    "MemorySwapMax",
+    "TasksMax",
+    "CPUQuotaPerSecUSec",
+    "RuntimeMaxUSec",
+    "LimitNOFILE",
+    "LimitFSIZE",
+    "FileDescriptorStoreMax",
+    "ExtraFileDescriptors",
+    "TemporaryFileSystem",
+    "ExecStart",
+    "ExecStopPost",
+    "TimeoutStopUSec",
+    "StandardInputFileDescriptor",
+    "StandardOutputFileDescriptor",
+    "StandardErrorFileDescriptor",
+];
 
 /// One typed D-Bus value as RQE1 records it; its variant is its value code.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,10 +354,6 @@ impl RequestedConfigurationEvidenceFields {
         decoded.validate().map(|()| decoded)
     }
 
-    /// The status decides which lists exist; a readback carries the expected
-    /// value code of each property, and a verified one carries exactly the
-    /// requested names and `RootImagePolicy`, with verified stdio and
-    /// terminal-hold properties.
     fn validate(&self) -> Result<()> {
         use RequestedConfigurationStatus as Status;
         match (self.status, &self.requested, &self.readback) {
@@ -466,10 +518,24 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
     }
 }
 
-/// Only names and signatures in the submission table may be encoded, together
-/// with the exact terminal-hold properties.
 fn requested_with_hold(requested: &[DbusProperty]) -> bool {
-    contains_terminal_hold(requested) && requested_codes_match(requested)
+    requested_inventory_matches(requested)
+        && contains_terminal_hold(requested)
+        && requested_codes_match(requested)
+}
+
+fn requested_inventory_matches(requested: &[DbusProperty]) -> bool {
+    if requested.len() != TERMINAL_HOLD_REQUESTED_PROPERTIES.len() {
+        return false;
+    }
+    let actual = requested
+        .iter()
+        .map(|property| property.name.as_str())
+        .collect::<BTreeSet<_>>();
+    actual.len() == TERMINAL_HOLD_REQUESTED_PROPERTIES.len()
+        && TERMINAL_HOLD_REQUESTED_PROPERTIES
+            .iter()
+            .all(|name| actual.contains(name))
 }
 
 // `requested_with_hold` validates `STOP_POST` and `STOP_TIMEOUT` via `contains_terminal_hold`.
