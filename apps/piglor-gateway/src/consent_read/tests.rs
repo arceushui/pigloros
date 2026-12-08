@@ -252,9 +252,9 @@ fn only_owner_signing_identities_of_the_registry_are_anchors() -> TestResult {
     );
     let mut registry = KeyRegistryStateV1::new();
     for registered in [&first, &second, &stranger, &attribution] {
-        registry.register_key(registered.registration())?;
+        registry.register_key_for_fixture(registered.registration())?;
     }
-    registry.register_key(keyless)?;
+    registry.register_key_for_fixture(keyless)?;
     let keyless_records = registry
         .key_records()
         .filter(|record| record.public_verification_key.is_none())

@@ -16,7 +16,12 @@ use thiserror::Error;
 
 use crate::{Hash, PublicKey};
 
+/// The owner id reserved for the owner process. Only the owner composition
+/// root registers a key identity under it.
+pub const RESERVED_OWNER_PROCESS_OWNER_ID: &str = "piglor-owner";
+
 mod durable_cbor;
+mod owner_process;
 mod read_guard;
 
 pub use read_guard::{
@@ -495,6 +500,9 @@ pub enum KeyRegistryErrorV1 {
     /// The deletion receipt does not match the pending material and request.
     #[error("private-material deletion receipt is invalid")]
     DeletionReceiptMismatch,
+    /// The owner id is reserved for the owner process.
+    #[error("owner identifier is reserved for the owner process")]
+    ReservedOwnerId,
 }
 
 /// Registry operations needed by the core and its storage adapters.
@@ -1038,8 +1046,18 @@ impl KeyRegistryStateV1 {
     /// # Errors
     ///
     /// Returns a closed [`KeyRegistryErrorV1`] when the epoch, role material,
-    /// or identity conflicts with registry state.
+    /// or identity conflicts with registry state, and
+    /// [`KeyRegistryErrorV1::ReservedOwnerId`], with no effect, for the owner
+    /// id reserved for the owner process.
     pub fn register_key(
+        &mut self,
+        registration: KeyRegistrationV1,
+    ) -> Result<KeyRegistrationOutcomeV1, KeyRegistryErrorV1> {
+        require_unreserved_owner(&registration)?;
+        self.register_key_unchecked(registration)
+    }
+
+    fn register_key_unchecked(
         &mut self,
         registration: KeyRegistrationV1,
     ) -> Result<KeyRegistrationOutcomeV1, KeyRegistryErrorV1> {
@@ -1510,6 +1528,14 @@ impl KeyRegistryHistoricalDecryptionPortV1 for KeyRegistryStateV1 {
         F: FnOnce() -> T,
     {
         Self::with_decryption_authorization(self, identity, private_material_digest, operation)
+    }
+}
+
+fn require_unreserved_owner(registration: &KeyRegistrationV1) -> Result<(), KeyRegistryErrorV1> {
+    if registration.identity.owner_id.as_str() == RESERVED_OWNER_PROCESS_OWNER_ID {
+        Err(KeyRegistryErrorV1::ReservedOwnerId)
+    } else {
+        Ok(())
     }
 }
 

@@ -161,7 +161,7 @@ fn subject_registration() -> TestResult<KeyRegistrationV1> {
 fn registry_with(registrations: Vec<KeyRegistrationV1>) -> TestResult<KeyRegistryStateV1> {
     let mut registry = KeyRegistryStateV1::new();
     for registration in registrations {
-        registry.register_key(registration)?;
+        registry.register_key_for_fixture(registration)?;
     }
     Ok(registry)
 }

@@ -1794,7 +1794,7 @@ pub mod owner_seed {
 
     fn ledger_over(mut store: SqliteStore, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
         let mut registry = store.load_key_registry()?.unwrap_or_default();
-        registry.register_key(owner.registration())?;
+        registry.register_key_for_fixture(owner.registration())?;
         store.save_key_registry(&registry)?;
         Ok(Ledger {
             store,

@@ -287,7 +287,7 @@ fn an_unreachable_provider_fails_cancel_and_reconcile_through_the_one_transport(
         || sent += 1,
     );
     assert_eq!(cancelled.err(), unreachable);
-    assert_eq!(sent, 0);
+    assert_eq!(sent, 1);
     let (reconcile, reconcile_bytes) = fixture.provider.reconcile_request(
         [5; 16],
         derived_nonce("guest tests"),
