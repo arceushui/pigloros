@@ -580,8 +580,6 @@ async fn observe_processes(
         ProcessObservation::CancelAfterFailedKillFallback => {
             processes.await_failed_kill_fallback(LIMIT).await?;
             cancel.cancel(CancelSource::CancelRequest);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            processes.finish_after_retirement(false, LIMIT).await?;
             Ok(None)
         }
         ProcessObservation::RetirePayload { await_stop } => processes
@@ -595,7 +593,7 @@ async fn observe_processes(
             processes.finish_after_main_kill(LIMIT).await.map(|()| None)
         }
         ProcessObservation::IndependentExitAfterKillFailure => processes
-            .exit_payload_after_failed_kill(LIMIT)
+            .await_failed_kill_fallback(LIMIT)
             .await
             .map(|()| None),
         ProcessObservation::Escalate {

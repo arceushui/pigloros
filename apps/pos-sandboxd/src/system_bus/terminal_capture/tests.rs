@@ -515,14 +515,6 @@ impl FixtureProcesses {
         .map_err(std::io::Error::other)
     }
 
-    pub(crate) async fn exit_payload_after_failed_kill(
-        &mut self,
-        limit: Duration,
-    ) -> std::io::Result<()> {
-        self.await_failed_kill_fallback(limit).await?;
-        self.finish_after_retirement(false, limit).await
-    }
-
     pub(crate) fn helper_is_running(&mut self) -> std::io::Result<bool> {
         self.helper.0.try_wait().map(|status| status.is_none())
     }
