@@ -1,13 +1,12 @@
 //! Cancel the exact running adapter witnessed by the guest selector.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestControlError, GuestExchange, GuestExecuteJob, GuestExecution,
-    GuestRefusal,
+    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
 };
 use pos_reference::sandbox_provider_protocol::{
     AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelRequest,
@@ -19,7 +18,6 @@ use super::{refused, released, ConformanceError};
 use crate::{MainProcess, TransientServiceUnitName};
 const CONTROL_WINDOW: Duration = Duration::from_secs(30);
 const KNOWN_WINDOW: Duration = Duration::from_secs(30);
-const RETRY_PAUSE: Duration = Duration::from_millis(2);
 
 pub(super) fn execute(
     client: &(impl GuestExchange + Sync),
@@ -37,20 +35,14 @@ pub(super) fn execute(
         job,
         input,
         wait,
-        |_, attempt_id, agr1_digest, exchanged| {
-            cancel_by(
-                (Instant::now(), exchanged),
-                client,
-                admitted,
-                (attempt_id, agr1_digest),
-                || {},
-            )
+        |_, attempt_id, agr1_digest, _| {
+            cancel_once(client, admitted, (attempt_id, agr1_digest), || {})
         },
     )
     .and_then(bound)
 }
 
-/// Cancel as soon as the provider knows the attempt, before it can have released the adapter.
+/// Cancel the granted attempt before it can have released the adapter.
 ///
 /// The exchange holds its input back once the grant is authenticated and reads it only after the
 /// cancellation request is written to the provider. The provider records a cancellation of an
@@ -74,14 +66,10 @@ pub(super) fn execute_before_release(
         || gate.hold(),
         (
             |_: &_, _: &_| Ok(()),
-            |(), attempt_id, agr1_digest, exchanged: &AtomicBool| {
-                let cancelled = cancel_by(
-                    (Instant::now() + KNOWN_WINDOW, exchanged),
-                    client,
-                    admitted,
-                    (attempt_id, agr1_digest),
-                    || gate.open(),
-                );
+            |(), attempt_id, agr1_digest, _: &AtomicBool| {
+                let cancelled = cancel_once(client, admitted, (attempt_id, agr1_digest), || {
+                    gate.open();
+                });
                 gate.open();
                 cancelled
             },
@@ -168,54 +156,33 @@ fn bound(
     check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id).map(|()| execution)
 }
 
-/// Whether a cancellation the provider did not recognise may be sent again: `deadline` has not
-/// passed and the exchange has not ended.
-fn may_retry(deadline: Instant, exchanged: &AtomicBool) -> bool {
-    !deadline.saturating_duration_since(Instant::now()).is_zero()
-        && !exchanged.load(Ordering::Acquire)
-}
-
-/// Send the cancellation, again with a fresh identity while the provider does not know the
-/// attempt yet and [`may_retry`] holds. `sent` runs each time a request is written, before its
-/// answer is read.
-fn cancel_by(
-    (deadline, exchanged): (Instant, &AtomicBool),
+/// Send the cancellation once. `sent` runs when the request is written, before its answer is read.
+fn cancel_once(
     client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
     (attempt_id, agr1_digest): ([u8; 16], [u8; 32]),
-    sent: impl Fn(),
+    sent: impl FnOnce(),
 ) -> Result<AuthenticatedCancellation, ConformanceError> {
-    let mut tries = 0_u32;
-    loop {
-        let (request, bytes) = cancel_request(admitted, attempt_id, agr1_digest, tries)?;
-        match client.cancel(admitted, &request, &bytes, None, CONTROL_WINDOW, &sent) {
-            Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))
-                if may_retry(deadline, exchanged) =>
-            {
-                std::thread::sleep(RETRY_PAUSE);
-                tries = tries.saturating_add(1);
-            }
-            answer => return answer.map_err(refused),
-        }
-    }
+    cancel_request(admitted, attempt_id, agr1_digest).and_then(|(request, bytes)| {
+        client
+            .cancel(admitted, &request, &bytes, None, CONTROL_WINDOW, sent)
+            .map_err(refused)
+    })
 }
 
 fn cancel_request(
     admitted: &AdmittedSandboxProvider,
     attempt_id: [u8; 16],
     agr1_digest: [u8; 32],
-    tries: u32,
 ) -> Result<(SandboxCancelRequest, Vec<u8>), ConformanceError> {
-    let (request_id, nonce) = fixture_ids(attempt_id, tries);
+    let (request_id, nonce) = fixture_ids(attempt_id);
     admitted
         .cancel_request(request_id, nonce, attempt_id, agr1_digest)
         .map_err(refused)
 }
 
-fn fixture_ids(attempt_id: [u8; 16], tries: u32) -> ([u8; 16], [u8; 16]) {
-    let mut seed = attempt_id.to_vec();
-    seed.extend(tries.to_le_bytes());
-    let identity = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &seed);
+fn fixture_ids(attempt_id: [u8; 16]) -> ([u8; 16], [u8; 16]) {
+    let identity = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &attempt_id);
     (
         std::array::from_fn(|index| identity[index]),
         std::array::from_fn(|index| identity[index + 16]),
@@ -253,12 +220,13 @@ fn check_cancelled(
 mod tests {
     use std::error::Error;
 
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::super::tests::fake_exchange::{execution, runtime_child, Case, FakeExchange};
     use super::*;
     use crate::RetainedResponse;
+    use pos_reference::provider_transport::guest::{GuestControlError, GuestRefusal};
     use pos_reference::sandbox_provider_protocol::TerminalEvidenceCheck;
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -282,14 +250,11 @@ mod tests {
     #[test]
     fn the_request_and_nonce_are_the_halves_of_one_derived_identity() {
         let attempt = [9; 16];
-        let mut seed = attempt.to_vec();
-        seed.extend(0_u32.to_le_bytes());
-        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &seed);
-        let (request_id, nonce) = fixture_ids(attempt, 0);
+        let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &attempt);
+        let (request_id, nonce) = fixture_ids(attempt);
         assert_eq!(request_id[..], derived[..16]);
         assert_eq!(nonce[..], derived[16..]);
-        assert_ne!(fixture_ids([8; 16], 0), (request_id, nonce));
-        assert_ne!(fixture_ids(attempt, 1), (request_id, nonce));
+        assert_ne!(fixture_ids([8; 16]), (request_id, nonce));
     }
 
     #[test]
@@ -494,12 +459,8 @@ mod tests {
         Ok(())
     }
 
-    /// More repeats than any bounded retry makes: a loop that does not stop ends here, fast.
-    const RETRY_CAP: usize = 300;
-
     fn counting(
         calls: &Arc<Mutex<Vec<[u8; 16]>>>,
-        unknown: usize,
         granted: SandboxCancelResponse,
     ) -> impl Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
            + Send
@@ -507,34 +468,24 @@ mod tests {
            + use<> {
         let calls = Arc::clone(calls);
         move |request| {
-            let seen = calls
+            calls
                 .lock()
-                .map(|mut seen| {
-                    seen.push(request.request.request_id);
-                    seen.len()
-                })
-                .unwrap_or_default();
-            if seen > RETRY_CAP {
-                Err(GuestControlError::Refused(GuestRefusal::Other))
-            } else if seen <= unknown {
-                Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))
-            } else {
-                Ok(AuthenticatedCancellation::from_response_for_test(
-                    granted.clone(),
-                    TerminalEvidenceCheck::Unverified,
-                ))
-            }
+                .map(|mut seen| seen.push(request.request.request_id))
+                .ok();
+            Ok(AuthenticatedCancellation::from_response_for_test(
+                granted.clone(),
+                TerminalEvidenceCheck::Unverified,
+            ))
         }
     }
 
     #[test]
-    fn a_cancellation_is_repeated_with_a_fresh_identity_until_the_attempt_is_known() -> TestResult {
+    fn a_cancellation_is_sent_once_and_reports_its_write() -> TestResult {
         let ended = cancelled()?;
         let case = Case::new(ended.attempt)?;
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let fake = granting(ended.spy1.clone()).cancelling(counting(
+        let fake = granting(ended.spy1).cancelling(counting(
             &calls,
-            2,
             answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 ended.digest,
@@ -542,78 +493,18 @@ mod tests {
             ),
         ));
         let sent = AtomicUsize::new(0);
-        let answered = cancel_by(
-            (
-                Instant::now() + Duration::from_secs(30),
-                &AtomicBool::new(false),
-            ),
-            &fake,
-            case.provider(),
-            (ended.attempt, GRANT),
-            || {
-                sent.fetch_add(1, Ordering::SeqCst);
-            },
-        )?;
-        assert_eq!(sent.load(Ordering::SeqCst), 3);
+        let answered = cancel_once(&fake, case.provider(), (ended.attempt, GRANT), || {
+            sent.fetch_add(1, Ordering::SeqCst);
+        })?;
         assert_eq!(
             answered.response().result,
             SandboxCancellationResult::CancelledAndCleaned
         );
-        let identities = calls.lock().map(|seen| seen.clone()).unwrap_or_default();
-        assert_eq!(identities.len(), 3);
-        assert!(identities[0] != identities[1] && identities[1] != identities[2]);
-        Ok(())
-    }
-
-    #[test]
-    fn a_cancellation_gives_up_at_its_deadline_or_the_end_of_the_exchange() -> TestResult {
-        let ended = cancelled()?;
-        let case = Case::new(ended.attempt)?;
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let exchanged = Arc::new(AtomicBool::new(false));
-        let (seen, ending) = (Arc::clone(&calls), Arc::clone(&exchanged));
-        let ends_after_three = granting(ended.spy1.clone()).cancelling(move |request| {
-            let count = seen
-                .lock()
-                .map(|mut seen| {
-                    seen.push(request.request.request_id);
-                    seen.len()
-                })
-                .unwrap_or_default();
-            ending.store(count == 3, Ordering::Release);
-            Err(GuestControlError::Refused(if count > RETRY_CAP {
-                GuestRefusal::Other
-            } else {
-                GuestRefusal::UnknownAttempt
-            }))
-        });
-        let unknown = format!(
-            "the provider exchange could not be set up: {}",
-            GuestControlError::Refused(GuestRefusal::UnknownAttempt)
-        );
-        let given_up = |deadline, exchanged: &AtomicBool| {
-            cancel_by(
-                (deadline, exchanged),
-                &ends_after_three,
-                case.provider(),
-                (ended.attempt, GRANT),
-                || {},
-            )
-            .err()
-            .map(|error| error.to_string())
-        };
-        let far = Instant::now() + Duration::from_hours(1);
-        assert_eq!(given_up(far, exchanged.as_ref()), Some(unknown.clone()));
-        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(3));
-        calls.lock().map(|mut seen| seen.clear()).ok();
-        let passed = Instant::now();
-        assert_eq!(given_up(passed, &AtomicBool::new(false)), Some(unknown));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
-        let other = granting(ended.spy1)
-            .cancelling(|_| Err(GuestControlError::Refused(GuestRefusal::Other)));
-        assert!(cancel_by(
-            (far, &AtomicBool::new(false)),
-            &other,
+        let refused_by_the_provider = granting(Vec::new());
+        assert!(cancel_once(
+            &refused_by_the_provider,
             case.provider(),
             (ended.attempt, GRANT),
             || {}
@@ -629,7 +520,6 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fake = granting(ended.spy1).cancelling(counting(
             &calls,
-            0,
             answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 [1; 32],
@@ -637,15 +527,9 @@ mod tests {
             ),
         ));
         let sent = AtomicUsize::new(0);
-        let failed = cancel_by(
-            (Instant::now(), &AtomicBool::new(false)),
-            &fake,
-            case.provider(),
-            (ended.attempt, [0; 32]),
-            || {
-                sent.fetch_add(1, Ordering::SeqCst);
-            },
-        );
+        let failed = cancel_once(&fake, case.provider(), (ended.attempt, [0; 32]), || {
+            sent.fetch_add(1, Ordering::SeqCst);
+        });
         assert!(failed.is_err());
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(0));
         assert_eq!(sent.load(Ordering::SeqCst), 0);
@@ -657,22 +541,8 @@ mod tests {
         let ended = cancelled()?;
         let case = Case::new(ended.attempt)?;
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let (requests, spy1) = (Arc::clone(&calls), ended.spy1.clone());
-        let fake = FakeExchange::running(move |input, granted| {
-            granted(GRANT);
-            assert!(input.read(&mut [0_u8; 1]).is_ok());
-            (0..500).any(|_| {
-                let answered = requests.lock().is_ok_and(|seen| seen.len() >= 2);
-                if !answered {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                answered
-            });
-            Ok(execution(&spy1))
-        })
-        .cancelling(counting(
+        let fake = granting(ended.spy1.clone()).cancelling(counting(
             &calls,
-            1,
             answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 ended.digest,
@@ -687,7 +557,55 @@ mod tests {
             &mut Cursor::new(Vec::new()),
         )?;
         assert_eq!(execution.spy1_bytes(), ended.spy1);
-        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(2));
+        assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn the_input_opens_at_the_write_of_the_cancellation_not_at_its_answer() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let read = Arc::new(AtomicBool::new(false));
+        let read_before_answer = Arc::new(AtomicBool::new(false));
+        let (reading, waiting, answered) = (
+            Arc::clone(&read),
+            Arc::clone(&read),
+            Arc::clone(&read_before_answer),
+        );
+        let spy1 = ended.spy1.clone();
+        let (digest, attempt) = (ended.digest, ended.attempt);
+        let fake = FakeExchange::running(move |input, granted| {
+            granted(GRANT);
+            assert!(input.read(&mut [0_u8; 1]).is_ok());
+            reading.store(true, Ordering::SeqCst);
+            Ok(execution(&spy1))
+        })
+        .cancelling(move |_| {
+            let seen = (0..500).any(|_| {
+                let seen = waiting.load(Ordering::SeqCst);
+                if !seen {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                seen
+            });
+            answered.store(seen, Ordering::SeqCst);
+            Ok(AuthenticatedCancellation::from_response_for_test(
+                answer(
+                    SandboxCancellationResult::CancelledAndCleaned,
+                    digest,
+                    attempt,
+                ),
+                TerminalEvidenceCheck::Unverified,
+            ))
+        });
+        execute_before_release(
+            &fake,
+            case.provider(),
+            &case.grant,
+            &case.job(),
+            &mut Cursor::new(vec![1]),
+        )?;
+        assert!(read_before_answer.load(Ordering::SeqCst));
         Ok(())
     }
 
@@ -709,7 +627,6 @@ mod tests {
         })
         .cancelling(counting(
             &Arc::new(Mutex::new(Vec::new())),
-            0,
             answer(
                 SandboxCancellationResult::CancelledAndCleaned,
                 ended.digest,
